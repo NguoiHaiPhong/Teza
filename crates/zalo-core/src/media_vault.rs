@@ -17,11 +17,17 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 
 use crate::data_dir::{self, StoragePaths};
 use crate::dpapi;
-use crate::session::{normalize_allowed_media_url, MediaDownloadError, Session};
+use crate::relay::RelayConfig;
+use crate::session::{
+    format_media_network_error, infer_streamed_media_mime, is_forbidden_svg_mime,
+    normalize_allowed_media_url, parse_content_disposition_filename, MediaDownloadError, Session,
+    SessionError, StreamedMediaMeta,
+};
 use crate::store::{
     MediaObjectRecord, MediaVaultStatsDto, MessageMediaRecord, MessageStore,
     MEDIA_CDN_STATUS_EXPIRED, MEDIA_CDN_STATUS_OK, MEDIA_CDN_STATUS_UNKNOWN,
@@ -34,6 +40,14 @@ const TOUCH_FLUSH_THRESHOLD: usize = 32;
 const IO_BUF_LEN: usize = 64 * 1024;
 const MIME_PROBE_WINDOW_BYTES: usize = 64 * 1024;
 const CLEAR_CACHE_TMP_STALE_AGE: Duration = Duration::from_secs(3600);
+const PARTIAL_DOWNLOAD_STALE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Remote files at or above this size (`10 MiB`) activate durable `1 MiB` Range checkpoints
+/// so network drops or restarts resume from the last completed chunk instead of restarting at 0%.
+pub const RESUMABLE_DOWNLOAD_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
+/// Default chunk size (`1 MiB`) for HTTP Range requests and `FileBitmask` checkpoints.
+pub const RESUMABLE_PART_CHUNK_BYTES: u64 = 1024 * 1024;
+const PART_CHECKPOINT_VERSION: u32 = 1;
 
 static NEXT_VAULT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1202,6 +1216,872 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
+/// Compact bitmask tracking completed `chunk_size` parts of a resumable large-file download
+/// (inspired by TDLib's `PartsManager` / `FileBitmask`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileBitmask {
+    total_parts: usize,
+    bits: Vec<u8>,
+}
+
+impl FileBitmask {
+    pub fn new(total_size: u64, chunk_size: u64) -> Self {
+        let total_parts = if total_size == 0 || chunk_size == 0 {
+            0
+        } else {
+            usize::try_from(total_size.div_ceil(chunk_size)).unwrap_or(0)
+        };
+        let byte_len = total_parts.div_ceil(8);
+        Self {
+            total_parts,
+            bits: vec![0u8; byte_len],
+        }
+    }
+
+    pub fn from_hex(total_parts: usize, hex: &str) -> Result<Self> {
+        let expected_bytes = total_parts.div_ceil(8);
+        let raw = hex.trim().as_bytes();
+        if raw.len() != expected_bytes * 2 {
+            bail!(
+                "Bitmask tải tệp không khớp kích thước (cần {} ký tự hex, nhận {})",
+                expected_bytes * 2,
+                raw.len()
+            );
+        }
+        let hex_nibble = |b: u8| -> Result<u8> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                b'A'..=b'F' => Ok(b - b'A' + 10),
+                _ => bail!("Ký tự hex bitmask không hợp lệ"),
+            }
+        };
+        let mut bits = Vec::with_capacity(expected_bytes);
+        for i in 0..expected_bytes {
+            let hi = hex_nibble(raw[i * 2])?;
+            let lo = hex_nibble(raw[i * 2 + 1])?;
+            bits.push((hi << 4) | lo);
+        }
+        // Mask off any trailing unused bits in the final byte.
+        let rem = total_parts % 8;
+        if rem != 0 {
+            if let Some(last) = bits.last_mut() {
+                *last &= (1u8 << rem) - 1;
+            }
+        }
+        Ok(Self { total_parts, bits })
+    }
+
+    pub fn to_hex(&self) -> String {
+        encode_hex_lower(&self.bits)
+    }
+
+    pub fn total_parts(&self) -> usize {
+        self.total_parts
+    }
+
+    pub fn is_set(&self, idx: usize) -> bool {
+        if idx >= self.total_parts {
+            return false;
+        }
+        (self.bits[idx / 8] & (1u8 << (idx % 8))) != 0
+    }
+
+    pub fn set(&mut self, idx: usize) {
+        if idx < self.total_parts {
+            self.bits[idx / 8] |= 1u8 << (idx % 8);
+        }
+    }
+
+    pub fn clear(&mut self, idx: usize) {
+        if idx < self.total_parts {
+            self.bits[idx / 8] &= !(1u8 << (idx % 8));
+        }
+    }
+
+    pub fn completed_parts(&self) -> usize {
+        self.bits.iter().map(|b| b.count_ones() as usize).sum()
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.total_parts > 0 && self.completed_parts() == self.total_parts
+    }
+
+    pub fn next_missing_part(&self) -> Option<usize> {
+        (0..self.total_parts).find(|&idx| !self.is_set(idx))
+    }
+
+    pub fn part_byte_bounds(idx: usize, total_size: u64, chunk_size: u64) -> Option<(u64, u64)> {
+        if total_size == 0 || chunk_size == 0 {
+            return None;
+        }
+        let start = (idx as u64).checked_mul(chunk_size)?;
+        if start >= total_size {
+            return None;
+        }
+        let end_excl = start.saturating_add(chunk_size).min(total_size);
+        Some((start, end_excl - 1))
+    }
+
+    pub fn completed_bytes(&self, total_size: u64, chunk_size: u64) -> u64 {
+        let mut total = 0u64;
+        for idx in 0..self.total_parts {
+            if self.is_set(idx) {
+                if let Some((start, end_incl)) = Self::part_byte_bounds(idx, total_size, chunk_size)
+                {
+                    total = total.saturating_add(end_incl - start + 1);
+                }
+            }
+        }
+        total.min(total_size)
+    }
+
+    /// Ensures no claimed bit extends past the actual `.part` length on disk (crash recovery).
+    pub fn reconcile_with_file_len(&mut self, file_len: u64, total_size: u64, chunk_size: u64) {
+        for idx in 0..self.total_parts {
+            if self.is_set(idx) {
+                let Some((_, end_incl)) = Self::part_byte_bounds(idx, total_size, chunk_size) else {
+                    self.clear(idx);
+                    continue;
+                };
+                if file_len <= end_incl {
+                    self.clear(idx);
+                }
+            }
+        }
+    }
+}
+
+/// Durable checkpoint stored alongside `vault/partial/{url_hash}.part` so interrupted
+/// large-file downloads resume seamlessly across transient disconnects and app restarts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartDownloadCheckpoint {
+    pub version: u32,
+    pub url_hash: String,
+    pub total_size: u64,
+    pub chunk_size: u64,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub mime: String,
+    pub file_name: Option<String>,
+    pub bitmask_hex: String,
+    pub updated_ts: i64,
+}
+
+impl PartDownloadCheckpoint {
+    pub fn load(meta_path: &Path, expected_url_hash: &str) -> Option<(Self, FileBitmask)> {
+        let raw = std::fs::read_to_string(meta_path).ok()?;
+        let cp: Self = serde_json::from_str(&raw).ok()?;
+        if cp.version != PART_CHECKPOINT_VERSION
+            || cp.url_hash != expected_url_hash
+            || cp.total_size == 0
+            || cp.chunk_size == 0
+            || is_forbidden_svg_mime(&cp.mime)
+        {
+            return None;
+        }
+        let total_parts = usize::try_from(cp.total_size.div_ceil(cp.chunk_size)).ok()?;
+        let bitmask = FileBitmask::from_hex(total_parts, &cp.bitmask_hex).ok()?;
+        Some((cp, bitmask))
+    }
+
+    pub fn save_atomic(&self, meta_path: &Path) -> Result<()> {
+        if let Some(parent) = meta_path.parent() {
+            data_dir::ensure_private_dir(parent)?;
+        }
+        let tmp_name = format!(
+            "{}.tmp-{}",
+            meta_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("part.meta"),
+            NEXT_VAULT_TMP_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let tmp_path = meta_path.with_file_name(tmp_name);
+        let payload = serde_json::to_vec(self)?;
+        let write_res: Result<()> = (|| {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            f.write_all(&payload)?;
+            f.flush()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(rename_err) = std::fs::rename(&tmp_path, meta_path) {
+            let _ = std::fs::remove_file(meta_path);
+            if let Err(retry_err) = std::fs::rename(&tmp_path, meta_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(anyhow!(
+                    "Không lưu được checkpoint tải tệp ({rename_err}; retry: {retry_err})"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validator_header(&self) -> Option<&str> {
+        self.etag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.last_modified
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ResumableDownloadOptions {
+    pub threshold_bytes: u64,
+    pub chunk_bytes: u64,
+    pub max_chunk_retries: usize,
+    pub retry_base_delay_ms: u64,
+}
+
+impl Default for ResumableDownloadOptions {
+    fn default() -> Self {
+        Self {
+            threshold_bytes: RESUMABLE_DOWNLOAD_THRESHOLD_BYTES,
+            chunk_bytes: RESUMABLE_PART_CHUNK_BYTES,
+            max_chunk_retries: 3,
+            retry_base_delay_ms: 250,
+        }
+    }
+}
+
+/// Parses an HTTP `Content-Range: bytes <start>-<end>/<total>` header.
+pub fn parse_content_range_header(val: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = val.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))?;
+    let (range_part, total_part) = rest.trim().split_once('/')?;
+    let total = total_part.trim().parse::<u64>().ok()?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if start <= end && end < total {
+        Some((start, end, total))
+    } else {
+        None
+    }
+}
+
+pub fn supports_byte_ranges(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get_all(reqwest::header::ACCEPT_RANGES)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
+            v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("bytes"))
+        })
+}
+
+struct ResponseMediaHeaders {
+    mime: String,
+    file_name: Option<String>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+fn extract_response_media_headers(resp: &reqwest::Response) -> Result<ResponseMediaHeaders> {
+    let raw_ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if is_forbidden_svg_mime(&raw_ct) {
+        return Err(MediaDownloadError::ForbiddenSvg.into());
+    }
+    let file_name = resp
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+        .and_then(parse_content_disposition_filename);
+    let mime = infer_streamed_media_mime(resp.url().as_str(), file_name.as_deref(), &raw_ct);
+    if is_forbidden_svg_mime(&mime) {
+        return Err(MediaDownloadError::ForbiddenSvg.into());
+    }
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let last_modified = resp
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(ResponseMediaHeaders {
+        mime,
+        file_name,
+        etag,
+        last_modified,
+    })
+}
+
+fn check_http_download_status(status: reqwest::StatusCode) -> Result<()> {
+    let code = status.as_u16();
+    if matches!(code, 403 | 404 | 410) {
+        return Err(MediaDownloadError::CdnExpired { status: code }.into());
+    }
+    if !status.is_success() {
+        return Err(MediaDownloadError::HttpStatus { status: code }.into());
+    }
+    Ok(())
+}
+
+async fn cleanup_partial_files(part_path: &Path, meta_path: &Path) {
+    let _ = tokio::fs::remove_file(part_path).await;
+    let _ = tokio::fs::remove_file(meta_path).await;
+}
+
+/// Streams a `200 OK` full response into `part_path`, writing durable `FileBitmask` checkpoints
+/// whenever `checkpoint_opt` is `Some(...)` (for large Range-capable files).
+///
+/// Returns `Ok(Some(meta))` if the entire response streamed cleanly, or `Ok(None)` if a large
+/// Range-capable stream dropped mid-way AFTER initializing/advancing a durable checkpoint so
+/// the caller can seamlessly resume missing parts via HTTP Range requests.
+async fn stream_full_response_with_optional_checkpoints<F>(
+    mut resp: reqwest::Response,
+    part_path: &Path,
+    meta_path: &Path,
+    relay: &RelayConfig,
+    mut checkpoint_state: Option<(&mut PartDownloadCheckpoint, &mut FileBitmask)>,
+    on_progress: &mut F,
+) -> Result<Option<StreamedMediaMeta>>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let status_code = resp.status().as_u16();
+    let ResponseMediaHeaders {
+        mime,
+        file_name,
+        etag: _,
+        last_modified: _,
+    } = extract_response_media_headers(&resp)?;
+    let total_bytes = resp.content_length();
+    let resp_url = resp.url().clone();
+
+    if let Some(parent) = part_path.parent() {
+        data_dir::ensure_private_dir(parent)?;
+    }
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        open_opts.mode(0o600);
+    }
+    let file = open_opts
+        .open(part_path)
+        .await
+        .with_context(|| format!("Không tạo được tệp tạm {}", part_path.display()))?;
+    let mut writer = tokio::io::BufWriter::with_capacity(IO_BUF_LEN, file);
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+    let mut next_part_to_commit: usize = 0;
+    let mut last_emit = std::time::Instant::now();
+
+    on_progress(0, total_bytes);
+
+    let stream_res: Result<()> = async {
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            SessionError::Network(format_media_network_error(&resp_url, relay, &e))
+        })? {
+            hasher.update(&chunk);
+            writer
+                .write_all(&chunk)
+                .await
+                .with_context(|| format!("Không ghi được tệp tạm {}", part_path.display()))?;
+            written = written.saturating_add(chunk.len() as u64);
+
+            if let Some((cp, bitmask)) = checkpoint_state.as_mut() {
+                let mut committed_any = false;
+                while next_part_to_commit < bitmask.total_parts() {
+                    let Some((_, end_incl)) = FileBitmask::part_byte_bounds(
+                        next_part_to_commit,
+                        cp.total_size,
+                        cp.chunk_size,
+                    ) else {
+                        break;
+                    };
+                    if written > end_incl {
+                        if !committed_any {
+                            writer.flush().await.with_context(|| {
+                                format!("Không đồng bộ được tệp tạm {}", part_path.display())
+                            })?;
+                            committed_any = true;
+                        }
+                        bitmask.set(next_part_to_commit);
+                        next_part_to_commit += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if committed_any {
+                    cp.bitmask_hex = bitmask.to_hex();
+                    cp.updated_ts = chrono::Utc::now().timestamp_millis();
+                    let _ = cp.save_atomic(meta_path);
+                }
+            }
+
+            if last_emit.elapsed() >= Duration::from_millis(80) {
+                on_progress(written, total_bytes);
+                last_emit = std::time::Instant::now();
+            }
+        }
+        writer
+            .flush()
+            .await
+            .with_context(|| format!("Không đồng bộ được tệp tạm {}", part_path.display()))?;
+        Ok(())
+    }
+    .await;
+
+    drop(writer);
+
+    let truncated_large = total_bytes.is_some_and(|expected| written < expected);
+    if stream_res.is_err() || truncated_large {
+        if let Some((cp, bitmask)) = checkpoint_state {
+            // Reconcile on-disk length so any flushed chunks remain resumable.
+            let disk_len = tokio::fs::metadata(part_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            bitmask.reconcile_with_file_len(disk_len, cp.total_size, cp.chunk_size);
+            cp.bitmask_hex = bitmask.to_hex();
+            cp.updated_ts = chrono::Utc::now().timestamp_millis();
+            let _ = cp.save_atomic(meta_path);
+            return Ok(None);
+        }
+        let _ = tokio::fs::remove_file(part_path).await;
+        return match stream_res {
+            Err(err) => Err(err),
+            Ok(()) => Err(SessionError::Network(format!(
+                "Kết nối tải tệp bị ngắt giữa chừng ({written}/{} bytes)",
+                total_bytes.unwrap_or(0)
+            ))
+            .into()),
+        };
+    }
+
+    let _ = tokio::fs::remove_file(meta_path).await;
+    on_progress(written, total_bytes.or(Some(written)));
+    let digest = hasher.finalize();
+    let sha256_hex = encode_hex_lower(&digest);
+
+    Ok(Some(StreamedMediaMeta {
+        mime,
+        file_name,
+        size_bytes: written,
+        sha256_hex,
+        status_code,
+    }))
+}
+
+/// Core TDLib-inspired resumable downloader using `FileBitmask` + `1 MiB` HTTP Range checkpoints.
+///
+/// - Files below `opts.threshold_bytes` (default `10 MiB`) or servers without `Accept-Ranges: bytes`
+///   stream in a single request with zero extra overhead.
+/// - Large Range-capable files checkpoint each completed `opts.chunk_bytes` (`1 MiB`) part into
+///   `meta_path` while writing `part_path`; transient mid-stream disconnects or restarts resume
+///   from the exact next unset bitmask chunk via `Range` + `If-Range`, then hash SHA-256 once
+///   all parts are complete.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_resumable_with_fetcher<Fetch, Fut, Prog>(
+    url_hash: &str,
+    part_path: &Path,
+    meta_path: &Path,
+    relay: &RelayConfig,
+    opts: ResumableDownloadOptions,
+    mut fetch: Fetch,
+    mut on_progress: Prog,
+) -> Result<StreamedMediaMeta>
+where
+    Fetch: FnMut(Option<(u64, Option<u64>)>, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response>>,
+    Prog: FnMut(u64, Option<u64>),
+{
+    // 1. Check whether a valid partial checkpoint already exists on disk (e.g. post-disconnect/restart).
+    let mut active_state: Option<(PartDownloadCheckpoint, FileBitmask)> =
+        PartDownloadCheckpoint::load(meta_path, url_hash).and_then(|(mut cp, mut bitmask)| {
+            let meta = std::fs::metadata(part_path).ok()?;
+            let disk_len = meta.len();
+            if disk_len > cp.total_size {
+                return None;
+            }
+            bitmask.reconcile_with_file_len(disk_len, cp.total_size, cp.chunk_size);
+            if bitmask.completed_parts() == 0 {
+                return None;
+            }
+            cp.bitmask_hex = bitmask.to_hex();
+            Some((cp, bitmask))
+        });
+
+    let mut restarted_from_scratch = false;
+
+    loop {
+        // 2. Fresh download (no usable checkpoint yet): send a single normal GET (0 extra RTT!).
+        if active_state.is_none() {
+            let resp = fetch(None, None).await?;
+            if let Err(err) = check_http_download_status(resp.status()) {
+                cleanup_partial_files(part_path, meta_path).await;
+                return Err(err);
+            }
+            let ResponseMediaHeaders {
+                mime,
+                file_name,
+                etag,
+                last_modified,
+            } = match extract_response_media_headers(&resp) {
+                Ok(h) => h,
+                Err(err) => {
+                    cleanup_partial_files(part_path, meta_path).await;
+                    return Err(err);
+                }
+            };
+            let total_opt = resp.content_length();
+            let range_capable = supports_byte_ranges(resp.headers());
+
+            if let Some(total_size) = total_opt.filter(|&n| n >= opts.threshold_bytes && range_capable)
+            {
+                let chunk_size = opts.chunk_bytes.max(1);
+                let mut bitmask = FileBitmask::new(total_size, chunk_size);
+                let mut cp = PartDownloadCheckpoint {
+                    version: PART_CHECKPOINT_VERSION,
+                    url_hash: url_hash.to_string(),
+                    total_size,
+                    chunk_size,
+                    etag,
+                    last_modified,
+                    mime,
+                    file_name,
+                    bitmask_hex: bitmask.to_hex(),
+                    updated_ts: chrono::Utc::now().timestamp_millis(),
+                };
+                let _ = cp.save_atomic(meta_path);
+                if let Some(done_meta) = stream_full_response_with_optional_checkpoints(
+                    resp,
+                    part_path,
+                    meta_path,
+                    relay,
+                    Some((&mut cp, &mut bitmask)),
+                    &mut on_progress,
+                )
+                .await?
+                {
+                    return Ok(done_meta);
+                }
+                // Stream was interrupted mid-way; continue in Range resume loop below!
+                active_state = Some((cp, bitmask));
+            } else {
+                // Small file or non-Range server: single-pass stream.
+                let done_meta = stream_full_response_with_optional_checkpoints(
+                    resp,
+                    part_path,
+                    meta_path,
+                    relay,
+                    None,
+                    &mut on_progress,
+                )
+                .await?
+                .ok_or_else(|| {
+                    anyhow!(SessionError::Network(
+                        "Tải tệp thất bại trước khi hoàn tất".to_string()
+                    ))
+                })?;
+                return Ok(done_meta);
+            }
+        }
+
+        // 3. Resumable Range chunk download loop driven by `FileBitmask`.
+        let (mut cp, mut bitmask) = active_state.take().expect("active_state checked above");
+        on_progress(
+            bitmask.completed_bytes(cp.total_size, cp.chunk_size),
+            Some(cp.total_size),
+        );
+
+        let mut restart_fresh = false;
+        while let Some(part_idx) = bitmask.next_missing_part() {
+            let (start, end_incl) =
+                FileBitmask::part_byte_bounds(part_idx, cp.total_size, cp.chunk_size)
+                    .ok_or_else(|| anyhow!("Phạm vi khối tải tệp không hợp lệ"))?;
+            let expected_len = (end_incl - start + 1) as usize;
+            let validator = cp.validator_header().map(str::to_string);
+
+            let mut last_err: Option<anyhow::Error> = None;
+            let mut part_done = false;
+            let mut full_200_resp: Option<reqwest::Response> = None;
+
+            for attempt in 0..=opts.max_chunk_retries {
+                if attempt > 0 {
+                    let delay_ms = opts
+                        .retry_base_delay_ms
+                        .saturating_mul(1u64 << (attempt - 1).min(4))
+                        .min(2_000);
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                }
+
+                let resp = match fetch(Some((start, Some(end_incl))), validator.clone()).await {
+                    Ok(r) => r,
+                    Err(err) => {
+                        if err
+                            .downcast_ref::<MediaDownloadError>()
+                            .is_some_and(|e| {
+                                e.is_cdn_expired()
+                                    || matches!(
+                                        e,
+                                        MediaDownloadError::ForbiddenSvg
+                                            | MediaDownloadError::UntrustedUrl { .. }
+                                    )
+                            })
+                        {
+                            cleanup_partial_files(part_path, meta_path).await;
+                            return Err(err);
+                        }
+                        last_err = Some(err);
+                        continue;
+                    }
+                };
+
+                let status = resp.status();
+                let code = status.as_u16();
+                if matches!(code, 403 | 404 | 410) {
+                    cleanup_partial_files(part_path, meta_path).await;
+                    return Err(MediaDownloadError::CdnExpired { status: code }.into());
+                }
+                if code == 416 {
+                    // Stale range against modified server object -> restart fresh once.
+                    cleanup_partial_files(part_path, meta_path).await;
+                    restart_fresh = true;
+                    break;
+                }
+                if code == 200 {
+                    // Server ignored Range or `If-Range` validator changed -> stream full body cleanly.
+                    let _ = tokio::fs::remove_file(meta_path).await;
+                    full_200_resp = Some(resp);
+                    break;
+                }
+                if status.is_server_error() {
+                    last_err = Some(MediaDownloadError::HttpStatus { status: code }.into());
+                    continue;
+                }
+                if code != 206 {
+                    cleanup_partial_files(part_path, meta_path).await;
+                    return Err(MediaDownloadError::HttpStatus { status: code }.into());
+                }
+
+                if let Err(err) = extract_response_media_headers(&resp) {
+                    cleanup_partial_files(part_path, meta_path).await;
+                    return Err(err);
+                }
+
+                let cr_ok = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_header);
+                match cr_ok {
+                    Some((cr_start, cr_end, cr_total))
+                        if cr_start == start && cr_end == end_incl && cr_total == cp.total_size => {}
+                    Some((_, _, cr_total)) if cr_total != cp.total_size => {
+                        cleanup_partial_files(part_path, meta_path).await;
+                        restart_fresh = true;
+                        break;
+                    }
+                    _ => {
+                        last_err = Some(anyhow!(
+                            "Phản hồi Content-Range không khớp cho khối {part_idx} ({start}-{end_incl})"
+                        ));
+                        continue;
+                    }
+                }
+
+                let resp_url = resp.url().clone();
+                let mut resp = resp;
+                let mut chunk_buf = Vec::with_capacity(expected_len);
+                let mut read_err: Option<anyhow::Error> = None;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(bytes)) => {
+                            if chunk_buf.len().saturating_add(bytes.len()) > expected_len {
+                                read_err = Some(anyhow!(
+                                    "Khối dữ liệu vượt quá kích thước Range yêu cầu ({expected_len})"
+                                ));
+                                break;
+                            }
+                            chunk_buf.extend_from_slice(&bytes);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            read_err = Some(
+                                SessionError::Network(format_media_network_error(
+                                    &resp_url, relay, &e,
+                                ))
+                                .into(),
+                            );
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = read_err {
+                    last_err = Some(err);
+                    continue;
+                }
+                if chunk_buf.len() != expected_len {
+                    last_err = Some(
+                        SessionError::Network(format!(
+                            "Khối {part_idx} bị ngắt sớm ({}/{expected_len} bytes)",
+                            chunk_buf.len()
+                        ))
+                        .into(),
+                    );
+                    continue;
+                }
+
+                // Write chunk at exact byte offset and atomically persist updated bitmask checkpoint.
+                if let Some(parent) = part_path.parent() {
+                    data_dir::ensure_private_dir(parent)?;
+                }
+                let mut open_opts = tokio::fs::OpenOptions::new();
+                open_opts.read(true).write(true).create(true);
+                #[cfg(unix)]
+                {
+                    open_opts.mode(0o600);
+                }
+                let mut file = open_opts.open(part_path).await.with_context(|| {
+                    format!("Không mở được tệp tải dở {}", part_path.display())
+                })?;
+                file.seek(SeekFrom::Start(start)).await?;
+                file.write_all(&chunk_buf).await?;
+                file.flush().await?;
+                drop(file);
+
+                bitmask.set(part_idx);
+                cp.bitmask_hex = bitmask.to_hex();
+                cp.updated_ts = chrono::Utc::now().timestamp_millis();
+                cp.save_atomic(meta_path)?;
+
+                on_progress(
+                    bitmask.completed_bytes(cp.total_size, cp.chunk_size),
+                    Some(cp.total_size),
+                );
+                part_done = true;
+                break;
+            }
+
+            if let Some(resp_200) = full_200_resp {
+                let done_meta = stream_full_response_with_optional_checkpoints(
+                    resp_200,
+                    part_path,
+                    meta_path,
+                    relay,
+                    None,
+                    &mut on_progress,
+                )
+                .await?
+                .ok_or_else(|| {
+                    anyhow!(SessionError::Network(
+                        "Tải lại tệp từ đầu thất bại giữa chừng".to_string()
+                    ))
+                })?;
+                return Ok(done_meta);
+            }
+
+            if restart_fresh {
+                if restarted_from_scratch {
+                    return Err(anyhow!(
+                        "Tệp trên máy chủ thay đổi liên tục, không thể nối tiếp tải xuống"
+                    ));
+                }
+                restarted_from_scratch = true;
+                break;
+            }
+
+            if !part_done {
+                // Keep `.part` + `.part.meta` intact if we made progress so a later retry/restart
+                // resumes from this exact missing part instead of restarting at 0%!
+                if bitmask.completed_parts() == 0 {
+                    cleanup_partial_files(part_path, meta_path).await;
+                }
+                return Err(last_err.unwrap_or_else(|| {
+                    SessionError::Network(format!("Không thể tải khối dữ liệu #{part_idx}")).into()
+                }));
+            }
+        }
+
+        if restart_fresh {
+            continue;
+        }
+
+        // 4. All parts complete: stream-hash the assembled `.part` file and verify exact length.
+        let part_owned = part_path.to_path_buf();
+        let expected_total = cp.total_size;
+        let (sha256_hex, _sha_bytes, hashed_len) =
+            tokio::task::spawn_blocking(move || hash_file_streaming(&part_owned))
+                .await
+                .context("Luồng băm SHA-256 bị hủy")??;
+        if hashed_len != expected_total {
+            cleanup_partial_files(part_path, meta_path).await;
+            bail!(
+                "Kích thước tệp tải xuống không khớp ({hashed_len} != {expected_total} bytes)"
+            );
+        }
+        let _ = tokio::fs::remove_file(meta_path).await;
+        on_progress(hashed_len, Some(hashed_len));
+
+        return Ok(StreamedMediaMeta {
+            mime: cp.mime,
+            file_name: cp.file_name,
+            size_bytes: hashed_len,
+            sha256_hex,
+            status_code: 206,
+        });
+    }
+}
+
+/// Cleans abandoned `.part` / `.part.meta` files older than `max_age` while preserving
+/// recent resumable partial downloads across disconnects and app restarts.
+fn wipe_stale_partial_contents(dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 pub struct MediaVault {
     vault_dir: PathBuf,
     config: StdRwLock<MediaVaultConfig>,
@@ -1380,6 +2260,9 @@ impl MediaVault {
         let tmp_dir = vault_dir.join("tmp");
         data_dir::ensure_private_dir(&tmp_dir)?;
         wipe_dir_contents(&tmp_dir);
+        let partial_dir = vault_dir.join("partial");
+        data_dir::ensure_private_dir(&partial_dir)?;
+        wipe_stale_partial_contents(&partial_dir, PARTIAL_DOWNLOAD_STALE_AGE);
 
         let key_path = paths.media_vault_key_file(uid);
         let key = Arc::new(VaultKey::load_or_create(&key_path)?);
@@ -1452,6 +2335,25 @@ impl MediaVault {
     /// Allocates a unique scratch file path inside `vault/tmp/` (auto-cleaned on next vault open).
     pub fn next_cloud_tmp_path(&self, prefix: &str, ext: &str) -> PathBuf {
         self.next_tmp_path(prefix, ext)
+    }
+
+    /// Deterministic `(part_path, meta_path)` pair inside `vault/partial/` for resumable downloads.
+    pub fn partial_paths(&self, url_hash: &str) -> (PathBuf, PathBuf) {
+        let safe_hash: String = url_hash
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .take(64)
+            .collect();
+        let stem = if safe_hash.is_empty() {
+            "unknown"
+        } else {
+            safe_hash.as_str()
+        };
+        let dir = self.vault_dir.join("partial");
+        (
+            dir.join(format!("{stem}.part")),
+            dir.join(format!("{stem}.part.meta")),
+        )
     }
 
     fn record_access_touch(&self, sha256: &str) -> usize {
@@ -1992,18 +2894,29 @@ impl MediaVault {
             return Ok(hit);
         }
 
-        let tmp_path = self.next_tmp_path("dl", "part");
-        let meta = match session
-            .download_media_to_temp_file(url, &tmp_path, &mut on_progress)
-            .await
+        let (part_path, meta_path) = self.partial_paths(&url_hash);
+        let meta = match download_resumable_with_fetcher(
+            &url_hash,
+            &part_path,
+            &meta_path,
+            &session.relay,
+            ResumableDownloadOptions::default(),
+            |range, if_range| async move {
+                session
+                    .send_media_get_with_range(url, range, if_range.as_deref())
+                    .await
+            },
+            &mut on_progress,
+        )
+        .await
         {
             Ok(meta) => meta,
             Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
                 if err
                     .downcast_ref::<MediaDownloadError>()
                     .is_some_and(MediaDownloadError::is_cdn_expired)
                 {
+                    cleanup_partial_files(&part_path, &meta_path).await;
                     let guard = store.lock().await;
                     let updated = guard
                         .mark_media_cdn_status(&url_hash, MEDIA_CDN_STATUS_EXPIRED)
@@ -2035,7 +2948,7 @@ impl MediaVault {
         let sha256_bytes = match decode_sha256_hex(&meta.sha256_hex) {
             Ok(b) => b,
             Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
+                cleanup_partial_files(&part_path, &meta_path).await;
                 drop(leader_guard);
                 return Err(err);
             }
@@ -2045,7 +2958,7 @@ impl MediaVault {
         let ingest_res = self
             .ingest_file_with_precomputed_hash(
                 store,
-                &tmp_path,
+                &part_path,
                 meta.sha256_hex,
                 sha256_bytes,
                 meta.size_bytes,
@@ -2058,7 +2971,7 @@ impl MediaVault {
                 false,
             )
             .await;
-        let _ = tokio::fs::remove_file(&tmp_path).await;
+        cleanup_partial_files(&part_path, &meta_path).await;
         drop(leader_guard);
 
         let obj = ingest_res?;
@@ -2267,8 +3180,10 @@ impl MediaVault {
         let rels: Vec<String> = blobs.into_iter().map(|(_, rel)| rel).collect();
         self.unlink_rel_paths(&rels).await;
         let tmp_dir = self.vault_dir.join("tmp");
+        let partial_dir = self.vault_dir.join("partial");
         let _ = tokio::task::spawn_blocking(move || {
-            wipe_stale_tmp_contents(&tmp_dir, CLEAR_CACHE_TMP_STALE_AGE)
+            wipe_stale_tmp_contents(&tmp_dir, CLEAR_CACHE_TMP_STALE_AGE);
+            wipe_stale_partial_contents(&partial_dir, CLEAR_CACHE_TMP_STALE_AGE);
         })
         .await;
         Ok(stats)
@@ -3451,6 +4366,384 @@ mod tests {
             "non-transfer scratch file should still be removed by clear_cache"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_bitmask_and_checkpoint_roundtrip_and_crash_reconciliation() {
+        let chunk = 64 * 1024u64;
+        let total = 210 * 1024u64; // 4 parts: 64K, 64K, 64K, 18K
+        let mut bm = FileBitmask::new(total, chunk);
+        assert_eq!(bm.total_parts(), 4);
+        assert_eq!(bm.completed_parts(), 0);
+        assert_eq!(bm.next_missing_part(), Some(0));
+        assert_eq!(FileBitmask::part_byte_bounds(0, total, chunk), Some((0, 65535)));
+        assert_eq!(
+            FileBitmask::part_byte_bounds(3, total, chunk),
+            Some((196608, 215039))
+        );
+        assert_eq!(FileBitmask::part_byte_bounds(4, total, chunk), None);
+
+        bm.set(0);
+        bm.set(1);
+        bm.set(2);
+        assert_eq!(bm.completed_parts(), 3);
+        assert_eq!(bm.completed_bytes(total, chunk), 192 * 1024);
+        assert_eq!(bm.next_missing_part(), Some(3));
+        assert!(!bm.is_complete());
+
+        let hex = bm.to_hex();
+        let mut decoded = FileBitmask::from_hex(4, &hex).unwrap();
+        assert_eq!(decoded, bm);
+
+        // Simulate power-loss truncation: disk file only has 140 KiB, so part 2 (128K..192K)
+        // must be automatically cleared while parts 0 and 1 remain trusted.
+        decoded.reconcile_with_file_len(140 * 1024, total, chunk);
+        assert!(decoded.is_set(0));
+        assert!(decoded.is_set(1));
+        assert!(!decoded.is_set(2));
+        assert_eq!(decoded.next_missing_part(), Some(2));
+        assert_eq!(decoded.completed_bytes(total, chunk), 128 * 1024);
+
+        // Atomic checkpoint save/load roundtrip
+        let dir = test_temp_dir("bitmask-cp");
+        let meta_path = dir.join("sample.part.meta");
+        let cp = PartDownloadCheckpoint {
+            version: PART_CHECKPOINT_VERSION,
+            url_hash: "abcdef0123456789".into(),
+            total_size: total,
+            chunk_size: chunk,
+            etag: Some("\"etag-v1\"".into()),
+            last_modified: None,
+            mime: "video/mp4".into(),
+            file_name: Some("clip.mp4".into()),
+            bitmask_hex: decoded.to_hex(),
+            updated_ts: 1_700_000_000_000,
+        };
+        cp.save_atomic(&meta_path).unwrap();
+        let (loaded_cp, loaded_bm) =
+            PartDownloadCheckpoint::load(&meta_path, "abcdef0123456789").unwrap();
+        assert_eq!(loaded_cp, cp);
+        assert_eq!(loaded_bm, decoded);
+        assert_eq!(loaded_cp.validator_header(), Some("\"etag-v1\""));
+        assert!(PartDownloadCheckpoint::load(&meta_path, "wrong-hash").is_none());
+
+        // Content-Range parser checks
+        assert_eq!(
+            parse_content_range_header("bytes 131072-196607/215040"),
+            Some((131072, 196607, 215040))
+        );
+        assert_eq!(parse_content_range_header("bytes 215040-215040/215040"), None);
+        assert_eq!(parse_content_range_header("items 0-10/100"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resumable_download_recovers_midstream_drop_and_across_restart_via_range_checkpoints() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let dir = test_temp_dir("resumable-range-e2e");
+        let paths = StoragePaths::from_dir(&dir).unwrap();
+        let store = Arc::new(AsyncMutex::new(
+            MessageStore::open(&paths.history_db(Some("u_resume"))).unwrap(),
+        ));
+        let vault =
+            MediaVault::open(&paths, Some("u_resume"), MediaVaultConfig::default()).unwrap();
+
+        let total_len = 210 * 1024usize; // 4 parts of 64 KiB (last 18 KiB)
+        let chunk_len = 64 * 1024u64;
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..total_len)
+                .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+                .collect(),
+        );
+        let expected_sha = encode_hex_lower(&Sha256::digest(&*payload));
+
+        let payload_v2: Arc<Vec<u8>> = Arc::new(
+            (0..total_len)
+                .map(|i| ((i.wrapping_mul(73).wrapping_add(19)) & 0xff) as u8)
+                .collect(),
+        );
+        let expected_sha_v2 = encode_hex_lower(&Sha256::digest(&*payload_v2));
+
+        type RecordedRangeReq = (Option<String>, Option<String>);
+        let recorded_ranges: Arc<StdMutex<Vec<RecordedRangeReq>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        // Phase 0: initial GET drops after 140 KiB; Phase 1: Range serves 206; Phase 2: If-Range mismatch -> 200 v2
+        let server_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let p1 = payload.clone();
+        let p2 = payload_v2.clone();
+        let rec = recorded_ranges.clone();
+        let mode = server_mode.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let p1 = p1.clone();
+                let p2 = p2.clone();
+                let rec = rec.clone();
+                let mode = mode.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    let mut range_hdr = None;
+                    let mut if_range_hdr = None;
+                    for line in req_str.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("range") {
+                                range_hdr = Some(v.trim().to_string());
+                            } else if k.eq_ignore_ascii_case("if-range") {
+                                if_range_hdr = Some(v.trim().to_string());
+                            }
+                        }
+                    }
+                    rec.lock()
+                        .unwrap()
+                        .push((range_hdr.clone(), if_range_hdr.clone()));
+
+                    let cur_mode = mode.load(Ordering::SeqCst);
+                    if cur_mode == 0 {
+                        if range_hdr.is_none() {
+                            // Advertise full 210 KiB + Accept-Ranges, write only 140 KiB, then sever connection!
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nETag: \"v1-etag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                p1.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&p1[..140 * 1024]).await;
+                            let _ = sock.shutdown().await;
+                        } else {
+                            // Simulate network still down for subsequent Range attempt in Run 1
+                            let _ = sock.shutdown().await;
+                        }
+                        return;
+                    }
+
+                    if cur_mode == 2 {
+                        // Simulate ETag changed on CDN -> respond 200 OK with v2 body despite Range/If-Range
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nETag: \"v2-etag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            p2.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&p2).await;
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+
+                    // Mode 1: honor Range requests with 206 Partial Content
+                    if let Some(rh) = range_hdr {
+                        let range_spec = rh.trim().strip_prefix("bytes=").unwrap();
+                        let (s_str, e_str) = range_spec.split_once('-').unwrap();
+                        let start: usize = s_str.parse().unwrap();
+                        let end: usize = e_str.parse().unwrap();
+                        let slice = &p1[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nETag: \"v1-etag\"\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            p1.len(),
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                        let _ = sock.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/video.mp4");
+        let url_hash = MediaVault::sha256_url(&url);
+        let (part_path, meta_path) = vault.partial_paths(&url_hash);
+        let opts = ResumableDownloadOptions {
+            threshold_bytes: 128 * 1024,
+            chunk_bytes: chunk_len,
+            max_chunk_retries: 0,
+            retry_base_delay_ms: 1,
+        };
+        let relay = RelayConfig::default();
+
+        // Run 1: stream drops at 140 KiB & Range fails -> must fail BUT preserve durable 128 KiB checkpoint!
+        let c1 = client.clone();
+        let u1 = url.clone();
+        let err = download_resumable_with_fetcher(
+            &url_hash,
+            &part_path,
+            &meta_path,
+            &relay,
+            opts,
+            move |range, if_range| {
+                let c = c1.clone();
+                let u = u1.clone();
+                async move {
+                    let mut req = c.get(&u);
+                    if let Some((s, Some(e))) = range {
+                        req = req.header(reqwest::header::RANGE, format!("bytes={s}-{e}"));
+                    }
+                    if let Some(ir) = if_range {
+                        req = req.header(reqwest::header::IF_RANGE, ir);
+                    }
+                    Ok(req.send().await?)
+                }
+            },
+            |_, _| {},
+        )
+        .await;
+        assert!(err.is_err(), "Run 1 should fail when network stays down");
+        assert!(part_path.exists(), ".part file must be preserved for resume");
+        assert!(meta_path.exists(), ".part.meta checkpoint must be preserved");
+        let (saved_cp, saved_bm) = PartDownloadCheckpoint::load(&meta_path, &url_hash).unwrap();
+        assert_eq!(saved_cp.total_size, total_len as u64);
+        assert!(saved_bm.is_set(0) && saved_bm.is_set(1));
+        assert!(!saved_bm.is_set(2) && !saved_bm.is_set(3));
+
+        // Simulate app restart: re-open MediaVault and verify `vault/partial/` survived!
+        drop(vault);
+        let vault_restarted =
+            MediaVault::open(&paths, Some("u_resume"), MediaVaultConfig::default()).unwrap();
+        assert!(
+            part_path.exists() && meta_path.exists(),
+            "recent partial checkpoint must survive MediaVault::open() across restarts"
+        );
+
+        // Run 2: network restored -> resumes ONLY chunks 2 & 3 with If-Range: "v1-etag"!
+        recorded_ranges.lock().unwrap().clear();
+        server_mode.store(1, Ordering::SeqCst);
+        let mut progress_points: Vec<(u64, Option<u64>)> = Vec::new();
+        let c2 = client.clone();
+        let u2 = url.clone();
+        let meta = download_resumable_with_fetcher(
+            &url_hash,
+            &part_path,
+            &meta_path,
+            &relay,
+            opts,
+            move |range, if_range| {
+                let c = c2.clone();
+                let u = u2.clone();
+                async move {
+                    let mut req = c.get(&u);
+                    if let Some((s, Some(e))) = range {
+                        req = req.header(reqwest::header::RANGE, format!("bytes={s}-{e}"));
+                    }
+                    if let Some(ir) = if_range {
+                        req = req.header(reqwest::header::IF_RANGE, ir);
+                    }
+                    Ok(req.send().await?)
+                }
+            },
+            |done, total| progress_points.push((done, total)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(meta.size_bytes, total_len as u64);
+        assert_eq!(meta.sha256_hex, expected_sha);
+        assert!(!meta_path.exists(), "meta checkpoint must be removed on completion");
+        assert_eq!(progress_points[0], (128 * 1024, Some(total_len as u64)));
+
+        let reqs = recorded_ranges.lock().unwrap().clone();
+        assert_eq!(
+            reqs,
+            vec![
+                (
+                    Some("bytes=131072-196607".to_string()),
+                    Some("\"v1-etag\"".to_string())
+                ),
+                (
+                    Some("bytes=196608-215039".to_string()),
+                    Some("\"v1-etag\"".to_string())
+                ),
+            ]
+        );
+
+        // Seal into 64 KiB AEAD vault blob and verify full decrypted bytes match original payload
+        let sha_bytes = decode_sha256_hex(&meta.sha256_hex).unwrap();
+        let obj = vault_restarted
+            .ingest_file_with_precomputed_hash(
+                &store,
+                &part_path,
+                meta.sha256_hex,
+                sha_bytes,
+                meta.size_bytes,
+                "video",
+                &meta.mime,
+                Some(&url),
+                None,
+                Some("video.mp4"),
+                MEDIA_CDN_STATUS_OK,
+                false,
+            )
+            .await
+            .unwrap();
+        let decrypted = vault_restarted
+            .read_range(&obj, 0, (total_len - 1) as u64)
+            .await
+            .unwrap();
+        assert_eq!(decrypted, *payload);
+        let _ = std::fs::remove_file(&part_path);
+
+        // Run 3: Test If-Range validator mismatch -> server returns 200 OK v2, client resets & completes cleanly
+        let mut stale_bm = FileBitmask::new(total_len as u64, chunk_len);
+        stale_bm.set(0);
+        std::fs::write(&part_path, &payload[..chunk_len as usize]).unwrap();
+        let stale_cp = PartDownloadCheckpoint {
+            version: PART_CHECKPOINT_VERSION,
+            url_hash: url_hash.clone(),
+            total_size: total_len as u64,
+            chunk_size: chunk_len,
+            etag: Some("\"v1-etag\"".into()),
+            last_modified: None,
+            mime: "video/mp4".into(),
+            file_name: Some("video.mp4".into()),
+            bitmask_hex: stale_bm.to_hex(),
+            updated_ts: chrono::Utc::now().timestamp_millis(),
+        };
+        stale_cp.save_atomic(&meta_path).unwrap();
+        server_mode.store(2, Ordering::SeqCst);
+
+        let c3 = client.clone();
+        let u3 = url.clone();
+        let meta_v2 = download_resumable_with_fetcher(
+            &url_hash,
+            &part_path,
+            &meta_path,
+            &relay,
+            opts,
+            move |range, if_range| {
+                let c = c3.clone();
+                let u = u3.clone();
+                async move {
+                    let mut req = c.get(&u);
+                    if let Some((s, Some(e))) = range {
+                        req = req.header(reqwest::header::RANGE, format!("bytes={s}-{e}"));
+                    }
+                    if let Some(ir) = if_range {
+                        req = req.header(reqwest::header::IF_RANGE, ir);
+                    }
+                    Ok(req.send().await?)
+                }
+            },
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(meta_v2.sha256_hex, expected_sha_v2);
+        assert_eq!(meta_v2.size_bytes, total_len as u64);
+        assert!(!meta_path.exists());
+
+        server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

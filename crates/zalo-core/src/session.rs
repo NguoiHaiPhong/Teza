@@ -294,7 +294,7 @@ fn is_retryable_decoded_error(err: &anyhow::Error) -> bool {
     }
 }
 
-fn format_media_network_error(
+pub(crate) fn format_media_network_error(
     url: &reqwest::Url,
     relay: &RelayConfig,
     err: &dyn std::error::Error,
@@ -1575,14 +1575,43 @@ impl Session {
     }
 
     async fn send_media_get(&self, url: &str) -> Result<reqwest::Response> {
-        self.send_media_get_with_validator(url, normalize_allowed_media_url)
+        self.send_media_get_with_validator_and_range(url, normalize_allowed_media_url, None, None)
             .await
+    }
+
+    pub(crate) async fn send_media_get_with_range(
+        &self,
+        url: &str,
+        range: Option<(u64, Option<u64>)>,
+        if_range: Option<&str>,
+    ) -> Result<reqwest::Response> {
+        self.send_media_get_with_validator_and_range(
+            url,
+            normalize_allowed_media_url,
+            range,
+            if_range,
+        )
+        .await
     }
 
     async fn send_media_get_with_validator<F>(
         &self,
         url: &str,
         validate_url: F,
+    ) -> Result<reqwest::Response>
+    where
+        F: Fn(&str) -> std::result::Result<reqwest::Url, String>,
+    {
+        self.send_media_get_with_validator_and_range(url, validate_url, None, None)
+            .await
+    }
+
+    async fn send_media_get_with_validator_and_range<F>(
+        &self,
+        url: &str,
+        validate_url: F,
+        range: Option<(u64, Option<u64>)>,
+        if_range: Option<&str>,
     ) -> Result<reqwest::Response>
     where
         F: Fn(&str) -> std::result::Result<reqwest::Url, String>,
@@ -1595,19 +1624,29 @@ impl Session {
             }
         };
 
+        let range_header = range.map(|(start, end_opt)| match end_opt {
+            Some(end) => format!("bytes={start}-{end}"),
+            None => format!("bytes={start}-"),
+        });
+        let if_range_clean = if_range.map(str::trim).filter(|s| !s.is_empty());
+
         const MAX_MANUAL_REDIRECT_HOPS: usize = 5;
         let mut hops = 0usize;
         loop {
             let mut retried = false;
             let r = loop {
-                match self
+                let mut req = self
                     .media_http
                     .get(current_url.clone())
                     .header(REFERER, "https://chat.zalo.me/")
-                    .header(ORIGIN, "https://chat.zalo.me")
-                    .send()
-                    .await
-                {
+                    .header(ORIGIN, "https://chat.zalo.me");
+                if let Some(ref range_val) = range_header {
+                    req = req.header(reqwest::header::RANGE, range_val.as_str());
+                    if let Some(ir) = if_range_clean {
+                        req = req.header(reqwest::header::IF_RANGE, ir);
+                    }
+                }
+                match req.send().await {
                     Ok(resp) => break resp,
                     Err(e) => {
                         if !retried && should_retry_media_send_error(&self.relay, &e) {

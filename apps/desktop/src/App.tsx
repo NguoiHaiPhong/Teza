@@ -11050,6 +11050,7 @@ export default function App() {
                         onOpenProfile={handleOpenProfileModal}
                         onOpenContactCardChat={handleOpenContactCardChat}
                         onLookupPhone={handleLookupContactCardPhone}
+                        contactCardCandidates={contactCardCandidates}
                         mentionMembers={messageMentionCandidates}
                         onForward={handleForwardSingle}
                         onTranslate={handleTranslateSingle}

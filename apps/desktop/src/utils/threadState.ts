@@ -2,7 +2,12 @@ import type { ChatFolderDto, MessageDto, PollDto, ReactionSummary, ThreadDto } f
 import type { UiLanguage } from "../i18n/types.ts";
 import { uiLanguageToLocale } from "../i18n/types.ts";
 import { isThreadCurrentlyMuted } from "./notifyPrefs.ts";
-import { POLL_PREFIX, parsePollPayload } from "./richMessage.ts";
+import {
+  CONTACT_CARD_PREFIX,
+  POLL_PREFIX,
+  parseContactCardPayload,
+  parsePollPayload,
+} from "./richMessage.ts";
 import { looksLikeInternationalPhoneQuery } from "./searchNormalize.ts";
 
 export function dayKey(ts: number): string {
@@ -280,6 +285,40 @@ export function applyPollUpdateToMessages(
   return next;
 }
 
+function mergeContactCardMessages(existing: MessageDto, incoming: MessageDto): MessageDto {
+  if (incoming.is_recalled || existing.is_recalled) {
+    return incoming;
+  }
+  const existingHasStructured = Boolean(existing.attachment_name?.startsWith(CONTACT_CARD_PREFIX));
+  if (!existingHasStructured) {
+    return incoming;
+  }
+  const existingCard = parseContactCardPayload(existing);
+  if (!existingCard) {
+    return incoming;
+  }
+  const incomingCard = parseContactCardPayload(incoming);
+  const pick = (incVal?: string, extVal?: string) => {
+    const a = (incVal || "").trim();
+    if (a && a !== "Danh thiếp") return a;
+    return (extVal || "").trim();
+  };
+  const merged = {
+    userId: pick(incomingCard?.userId, existingCard.userId),
+    displayName: pick(incomingCard?.displayName, existingCard.displayName),
+    avatar: pick(incomingCard?.avatar, existingCard.avatar),
+    phone: pick(incomingCard?.phone, existingCard.phone),
+    qrCodeUrl: pick(incomingCard?.qrCodeUrl, existingCard.qrCodeUrl),
+  };
+  return {
+    ...incoming,
+    msg_type: "chat.card",
+    text: merged.displayName ? `Danh thiếp: ${merged.displayName}` : "[Danh thiếp]",
+    attachment_url: null,
+    attachment_name: `${CONTACT_CARD_PREFIX}${JSON.stringify(merged)}`,
+  };
+}
+
 export function upsertMsg(list: MessageDto[], incoming: MessageDto): MessageDto[] {
   const { pollId: incomingPollId, poll: incomingPoll } = extractPollIdForDedupe(incoming);
 
@@ -293,6 +332,8 @@ export function upsertMsg(list: MessageDto[], incoming: MessageDto): MessageDto[
       if (existingPoll && existingPoll.poll_id === incomingPollId) {
         replacement = withMergedPollPayload(incoming, mergePollDto(existingPoll, incomingPoll));
       }
+    } else if (existing.attachment_name?.startsWith(CONTACT_CARD_PREFIX)) {
+      replacement = mergeContactCardMessages(existing, incoming);
     }
     next[idx] = replacement;
     return incomingPollId > 0
@@ -1011,7 +1052,9 @@ export function reconcileUpdatedMessage(
       next[idx] = withMergedPollPayload(normalized, mergePollDto(existingPoll, incomingPoll));
       return dedupePollGroups(next, { threadId: normalized.thread_id, pollId: incomingPoll.poll_id });
     }
-    next[idx] = normalized;
+    next[idx] = list[idx].attachment_name?.startsWith(CONTACT_CARD_PREFIX)
+      ? mergeContactCardMessages(list[idx], normalized)
+      : normalized;
     return next;
   }
   const { pollId: incomingPollId, poll: incomingPoll } = extractPollIdForDedupe(normalized);

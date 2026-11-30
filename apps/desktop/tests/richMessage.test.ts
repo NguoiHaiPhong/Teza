@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { MessageDto } from "../src/types.ts";
 import {
+  enrichContactCardFromCandidates,
   formatReminderCountdown,
   isCallMessage,
   isContactCardMessage,
@@ -211,9 +212,179 @@ test("parseContactCardPayload parses structured teza-card, rescues legacy Zalo c
     msg_id: "lnk1",
     msg_type: "chat.recommended",
     text: "Teza Desktop\nhttps://github.com/NguoiHaiPhong/Teza",
-    attachment_url: null,
-    attachment_name: null,
+    attachment_url: "https://photo-stal-6.zdn.vn/og_thumb.jpg",
+    attachment_name: "Teza Desktop",
   });
   assert.equal(isContactCardMessage(forwardedLink), false);
   assert.equal(parseContactCardPayload(forwardedLink), null);
+
+  // Legacy cached SQLite `chat.recommended` with `zaloapp.com/qr/p/...`, numeric UID in text,
+  // avatar thumb on `zadn.vn`, and displayName in `attachment_name`
+  const legacyZaloAppQr = makeMsg({
+    msg_id: "cc4",
+    msg_type: "chat.recommended",
+    text: "4291827364512345678\nhttps://zaloapp.com/qr/p/1a2b3c4d5e",
+    attachment_url: "https://s120-ava-talk.zadn.vn/1/2/ava.jpg",
+    attachment_name: "Lê Thị B",
+  });
+  assert.equal(isContactCardMessage(legacyZaloAppQr), true);
+  assert.deepEqual(parseContactCardPayload(legacyZaloAppQr), {
+    userId: "4291827364512345678",
+    displayName: "Lê Thị B",
+    avatar: "https://s120-ava-talk.zadn.vn/1/2/ava.jpg",
+    phone: "",
+    qrCodeUrl: "",
+  });
+
+  // Legacy cached `chat.recommended` with real `mget-qr` CDN image (`f*-zpg-r.zdn.vn`)
+  const legacyZpgQr = makeMsg({
+    msg_id: "cc5",
+    msg_type: "chat.recommended",
+    text: "Phạm C\nhttps://f48-zpg-r.zdn.vn/999/qr.jpg",
+    attachment_url: "https://s240-ava-talk.zadn.vn/c.jpg",
+    attachment_name: "Phạm C",
+  });
+  assert.equal(isContactCardMessage(legacyZpgQr), true);
+  assert.deepEqual(parseContactCardPayload(legacyZpgQr), {
+    userId: "",
+    displayName: "Phạm C",
+    avatar: "https://s240-ava-talk.zadn.vn/c.jpg",
+    phone: "",
+    qrCodeUrl: "https://f48-zpg-r.zdn.vn/999/qr.jpg",
+  });
+
+  // Shared QR card delivered as `chat.link` with `zaloapp.com/qr/p/...`
+  const linkQrCard = makeMsg({
+    msg_id: "cc6",
+    msg_type: "chat.link",
+    text: "Hoàng D\nhttps://zaloapp.com/qr/p/xyz987",
+    attachment_url: "https://s120-ava-talk.zadn.vn/d.jpg",
+    attachment_name: "Hoàng D",
+  });
+  assert.equal(isContactCardMessage(linkQrCard), true);
+  assert.deepEqual(parseContactCardPayload(linkQrCard), {
+    userId: "",
+    displayName: "Hoàng D",
+    avatar: "https://s120-ava-talk.zadn.vn/d.jpg",
+    phone: "",
+    qrCodeUrl: "",
+  });
+
+  // Regular external `chat.link` must NEVER be hijacked
+  const normalWebLink = makeMsg({
+    msg_id: "lnk2",
+    msg_type: "chat.link",
+    text: "VnExpress\nhttps://vnexpress.net/tin-tuc.html",
+    attachment_url: "https://photo-stal-6.zdn.vn/og.jpg",
+    attachment_name: "VnExpress",
+  });
+  assert.equal(isContactCardMessage(normalWebLink), false);
+
+  // Real-world legacy cached `chat.recommended` from Zalo `recommened.user` with bare
+  // `https://zaloapp.com` and dot-form `s120.avatar.talk.zdn.vn` avatar thumb
+  const legacyBareZaloApp = makeMsg({
+    msg_id: "8544827769418",
+    msg_type: "chat.recommended",
+    text: "Tinh Thần Thép\nhttps://zaloapp.com",
+    attachment_url:
+      "https://s120.avatar.talk.zdn.vn/d/6/8/c/16/120/e211c8cd2dde36db9f6e2dca4388f448.jpg",
+    attachment_name: "Tinh Thần Thép",
+  });
+  assert.equal(isContactCardMessage(legacyBareZaloApp), true);
+  assert.deepEqual(parseContactCardPayload(legacyBareZaloApp), {
+    userId: "",
+    displayName: "Tinh Thần Thép",
+    avatar:
+      "https://s120.avatar.talk.zdn.vn/d/6/8/c/16/120/e211c8cd2dde36db9f6e2dca4388f448.jpg",
+    phone: "",
+    qrCodeUrl: "",
+  });
+});
+
+test("enrichContactCardFromCandidates rescues missing userId via avatar hash or unique displayName", () => {
+  const candidates = [
+    {
+      userId: "842918273645123456",
+      displayName: "Tinh Thần Thép",
+      avatar:
+        "https://s240-ava-talk.zadn.vn/d/6/8/c/16/240/e211c8cd2dde36db9f6e2dca4388f448.jpg",
+    },
+    {
+      userId: "111222333444",
+      displayName: "Trùng Tên",
+      avatar: "https://s120-ava-talk.zadn.vn/a/1/11111111111111111111111111111111.jpg",
+    },
+    {
+      userId: "555666777888",
+      displayName: "Trùng Tên",
+      avatar: "https://s120-ava-talk.zadn.vn/a/2/22222222222222222222222222222222.jpg",
+    },
+    {
+      userId: "999888777666",
+      displayName: "Nguyễn Độc Nhất",
+      avatar: "https://s120-ava-talk.zadn.vn/a/3/33333333333333333333333333333333.jpg",
+    },
+  ];
+
+  // 1. Matches across different Zalo CDN avatar sizes (s120.avatar.talk.zdn.vn vs s240-ava-talk.zadn.vn)
+  const sparseByAvatar = enrichContactCardFromCandidates(
+    {
+      userId: "",
+      displayName: "Tinh Thần Thép",
+      avatar:
+        "https://s120.avatar.talk.zdn.vn/d/6/8/c/16/120/e211c8cd2dde36db9f6e2dca4388f448.jpg",
+      phone: "",
+      qrCodeUrl: "",
+    },
+    candidates,
+  );
+  assert.equal(sparseByAvatar.userId, "842918273645123456");
+
+  // 2. Falls back to unique normalized displayName when avatar is missing
+  const sparseByName = enrichContactCardFromCandidates(
+    {
+      userId: "",
+      displayName: "  nguyễn độc nhất ",
+      avatar: "",
+      phone: "",
+      qrCodeUrl: "",
+    },
+    candidates,
+  );
+  assert.equal(sparseByName.userId, "999888777666");
+  assert.equal(
+    sparseByName.avatar,
+    "https://s120-ava-talk.zadn.vn/a/3/33333333333333333333333333333333.jpg",
+  );
+
+  // 3. Refuses ambiguous duplicate displayName without a distinguishing avatar hash
+  const ambiguous = enrichContactCardFromCandidates(
+    {
+      userId: "",
+      displayName: "Trùng Tên",
+      avatar: "",
+      phone: "",
+      qrCodeUrl: "",
+    },
+    candidates,
+  );
+  assert.equal(ambiguous.userId, "");
+
+  // 4. Existing userId is preserved and backfills missing avatar
+  const alreadyHasUid = enrichContactCardFromCandidates(
+    {
+      userId: "999888777666",
+      displayName: "Danh thiếp",
+      avatar: "",
+      phone: "",
+      qrCodeUrl: "",
+    },
+    candidates,
+  );
+  assert.equal(alreadyHasUid.userId, "999888777666");
+  assert.equal(alreadyHasUid.displayName, "Nguyễn Độc Nhất");
+  assert.equal(
+    alreadyHasUid.avatar,
+    "https://s120-ava-talk.zadn.vn/a/3/33333333333333333333333333333333.jpg",
+  );
 });

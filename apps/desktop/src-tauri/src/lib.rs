@@ -72,7 +72,7 @@ use zalo_core::socket::{self, WsSignal};
 use zalo_core::store::{
     AiSessionDto, AiStoredMessageDto, ApiAuditLogDto, ApiClientDto, CloudMediaBreakdown,
     CreatedApiClientDto, MediaObjectRecord, MediaVaultStatsDto, MessageMediaRecord, MessageStore,
-    NewScheduledMessageInput, ScheduledMessageDto, UpdateScheduledMessageInput,
+    MessageStoreReader, NewScheduledMessageInput, ScheduledMessageDto, UpdateScheduledMessageInput,
     MEDIA_CDN_STATUS_EXPIRED, MEDIA_CDN_STATUS_OK, MEDIA_LOCAL_STATE_LOCAL,
     MEDIA_LOCAL_STATE_MISSING,
 };
@@ -98,6 +98,7 @@ pub struct AppState {
     pub paths: StoragePaths,
     pub session: Arc<Mutex<Session>>,
     pub store: Arc<Mutex<MessageStore>>,
+    pub store_reader: Arc<RwLock<Arc<MessageStoreReader>>>,
     pub media_vault: Arc<RwLock<Arc<MediaVault>>>,
     pub media_protocol_token: String,
     pub gdrive: Arc<GDriveRuntime>,
@@ -280,6 +281,33 @@ fn expired_code(err: &anyhow::Error) -> Option<i64> {
     }
 }
 
+async fn rebind_store_and_reader(
+    store_arc: &Arc<Mutex<MessageStore>>,
+    store_reader_arc: &Arc<RwLock<Arc<MessageStoreReader>>>,
+    db_path: &Path,
+    recover_schedules: bool,
+) {
+    let db_path_owned = db_path.to_path_buf();
+    let opened = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<(MessageStore, MessageStoreReader)> {
+            let store = MessageStore::open_deferred_fts(&db_path_owned)?;
+            if recover_schedules {
+                let _ = store.recover_stuck_sending_schedules(chrono_now_ms());
+            }
+            let reader = store.create_reader()?;
+            store.spawn_background_fts_warmup();
+            Ok((store, reader))
+        },
+    )
+    .await;
+    if let Ok(Ok((new_store, new_reader))) = opened {
+        let mut store_guard = store_arc.lock().await;
+        let mut reader_guard = store_reader_arc.write().await;
+        *store_guard = new_store;
+        *reader_guard = Arc::new(new_reader);
+    }
+}
+
 pub(crate) async fn clear_expired_session(
     app: &AppHandle,
     sess_arc: &Arc<Mutex<Session>>,
@@ -320,10 +348,7 @@ pub(crate) async fn clear_expired_session(
         // #4: Swap store to anonymous `history.db` (matching `auth_logout`) so
         // expired sessions never leave the previous account's SQLite DB mounted.
         let fallback_db = st.paths.history_db(None);
-        if let Ok(anon_store) = MessageStore::open(&fallback_db) {
-            let mut store = st.store.lock().await;
-            *store = anon_store;
-        }
+        rebind_store_and_reader(&st.store, &st.store_reader, &fallback_db, false).await;
         st.scheduler.notify_changed();
         rebind_media_vault_unlocked(&st.media_vault, &st.paths, None).await;
         st.gdrive
@@ -1284,6 +1309,7 @@ async fn auth_start_qr(
 
     let sess_arc = state.session.clone();
     let store_arc = state.store.clone();
+    let store_reader_arc = state.store_reader.clone();
     let media_vault_arc = state.media_vault.clone();
     let gdrive_arc = state.gdrive.clone();
     let relay_cfg_arc = state.relay_cfg.clone();
@@ -1354,11 +1380,7 @@ async fn auth_start_qr(
                     let prev_vault = media_vault_arc.read().await.clone();
                     prev_vault.flush_access_touches(&store_arc).await;
                     let db_path = paths.history_db(Some(&profile.uid));
-                    if let Ok(new_store) = MessageStore::open(&db_path) {
-                        let _ = new_store.recover_stuck_sending_schedules(chrono_now_ms());
-                        let mut guard = store_arc.lock().await;
-                        *guard = new_store;
-                    }
+                    rebind_store_and_reader(&store_arc, &store_reader_arc, &db_path, true).await;
                     scheduler_for_qr.notify_changed();
                     rebind_media_vault_unlocked(&media_vault_arc, &paths, Some(&profile.uid)).await;
                     gdrive_arc
@@ -1433,10 +1455,7 @@ async fn auth_logout(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
         prev_vault.flush_access_touches(&state.store).await;
     }
     let fallback_db = state.paths.history_db(None);
-    if let Ok(anon_store) = MessageStore::open(&fallback_db) {
-        let mut store = state.store.lock().await;
-        *store = anon_store;
-    }
+    rebind_store_and_reader(&state.store, &state.store_reader, &fallback_db, false).await;
     state.scheduler.notify_changed();
     rebind_media_vault_unlocked(&state.media_vault, &state.paths, None).await;
     state
@@ -1528,8 +1547,10 @@ async fn threads_list(
     state: State<'_, AppState>,
     folder: FolderFilter,
 ) -> Result<Vec<ThreadDto>, String> {
-    let store = state.store.lock().await;
-    store.list_threads(folder).map_err(|e| e.to_string())
+    let reader = state.store_reader.read().await.clone();
+    tokio::task::spawn_blocking(move || reader.list_threads(folder).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 fn spawn_best_effort_thread_sync<F>(
@@ -1815,24 +1836,25 @@ async fn thread_get_details(
     thread_id: String,
 ) -> Result<ThreadDetailsDto, String> {
     let (kind, media_items, file_items, link_items, known_profiles) = {
-        let store = state.store.lock().await;
-        let kind = store
-            .get_thread_kind(&thread_id)
-            .ok()
-            .flatten()
-            .unwrap_or(ThreadKind::Direct);
-        let (media, files) = store
-            .list_thread_media(&thread_id, 60)
-            .unwrap_or_default();
-        let links = store
-            .list_thread_links(&thread_id, 60)
-            .unwrap_or_default();
-        let known = if kind == ThreadKind::Group {
-            store.resolve_known_profiles().unwrap_or_default()
-        } else {
-            Default::default()
-        };
-        (kind, media, files, links, known)
+        let reader = state.store_reader.read().await.clone();
+        let tid = thread_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let kind = reader
+                .get_thread_kind(&tid)
+                .ok()
+                .flatten()
+                .unwrap_or(ThreadKind::Direct);
+            let (media, files) = reader.list_thread_media(&tid, 60).unwrap_or_default();
+            let links = reader.list_thread_links(&tid, 60).unwrap_or_default();
+            let known = if kind == ThreadKind::Group {
+                reader.resolve_known_profiles().unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            (kind, media, files, links, known)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     };
 
     let mut total_members = None;
@@ -3330,18 +3352,47 @@ async fn messages_load(
     sync_remote: Option<bool>,
 ) -> Result<MessagesPageDto, String> {
     let limit = limit.unwrap_or(50).clamp(1, 200);
-    let mut cached = {
-        let store = state.store.lock().await;
-        if before_ts.is_none()
-            && (thread_id.starts_with('g')
-                || store.get_thread_kind(&thread_id).ok().flatten() == Some(ThreadKind::Group))
-        {
-            let _ = store.dedupe_duplicate_poll_messages_in_thread(&thread_id);
-        }
-        store
-            .load_messages_before(&thread_id, before_ts, before_msg_id.as_deref(), limit + 1)
-            .map_err(|e| e.to_string())?
+    let reader = state.store_reader.read().await.clone();
+    let (mut cached, cached_kind, needs_poll_dedupe) = {
+        let r = reader.clone();
+        let tid = thread_id.clone();
+        let b_mid = before_msg_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<(Vec<MessageDto>, ThreadKind, bool), String> {
+            let kind = r
+                .get_thread_kind(&tid)
+                .ok()
+                .flatten()
+                .unwrap_or(ThreadKind::Direct);
+            let needs_dedupe = before_ts.is_none()
+                && (tid.starts_with('g') || kind == ThreadKind::Group)
+                && r.count_poll_candidates(&tid).unwrap_or(0) >= 2;
+            let msgs = r
+                .load_messages_before(&tid, before_ts, b_mid.as_deref(), limit + 1)
+                .map_err(|e| e.to_string())?;
+            Ok((msgs, kind, needs_dedupe))
+        })
+        .await
+        .map_err(|e| e.to_string())??
     };
+    if needs_poll_dedupe {
+        let deduped = {
+            let store = state.store.lock().await;
+            store
+                .dedupe_duplicate_poll_messages_in_thread(&thread_id)
+                .unwrap_or(0)
+        };
+        if deduped > 0 {
+            let r = reader.clone();
+            let tid = thread_id.clone();
+            let b_mid = before_msg_id.clone();
+            cached = tokio::task::spawn_blocking(move || {
+                r.load_messages_before(&tid, before_ts, b_mid.as_deref(), limit + 1)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+    }
 
     let sess_snapshot = {
         let sess = state.session.lock().await;
@@ -3355,14 +3406,7 @@ async fn messages_load(
     let mut remote_has_more: Option<bool> = None;
 
     if let Some(sess) = sess_snapshot {
-        let kind = {
-            let store = state.store.lock().await;
-            store
-                .get_thread_kind(&thread_id)
-                .ok()
-                .flatten()
-                .unwrap_or(ThreadKind::Direct)
-        };
+        let kind = cached_kind;
 
         if before_ts.is_none() && cached.is_empty() {
             let ctx = RemoteThreadSyncCtx {
@@ -3378,10 +3422,14 @@ async fn messages_load(
             };
             remote_has_more = sync_remote_thread_history(&ctx).await;
             if remote_has_more.is_some() {
-                let store = state.store.lock().await;
-                cached = store
-                    .load_messages_before(&thread_id, None, None, limit + 1)
-                    .map_err(|e| e.to_string())?;
+                let r = reader.clone();
+                let tid = thread_id.clone();
+                cached = tokio::task::spawn_blocking(move || {
+                    r.load_messages_before(&tid, None, None, limit + 1)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| e.to_string())??;
             }
         } else if before_ts.is_none() && sync_remote == Some(true) {
             let prev_has_more = cached.len() > limit || (is_authed && !cached.is_empty());
@@ -3402,14 +3450,19 @@ async fn messages_load(
                 kind,
                 limit,
             };
+            let bg_reader = reader.clone();
             tokio::spawn(async move {
                 if let Some(rm_has_more) = sync_remote_thread_history(&ctx).await {
-                    let latest = {
-                        let store = ctx.store.lock().await;
-                        store
-                            .load_messages_before(&ctx.thread_id, None, None, ctx.limit + 1)
+                    let tid = ctx.thread_id.clone();
+                    let fetch_limit = ctx.limit + 1;
+                    let latest = tokio::task::spawn_blocking(move || {
+                        bg_reader
+                            .load_messages_before(&tid, None, None, fetch_limit)
                             .ok()
-                    };
+                    })
+                    .await
+                    .ok()
+                    .flatten();
                     if let Some(mut msgs) = latest {
                         let synced_has_more = msgs.len() > ctx.limit || rm_has_more;
                         if msgs.len() > ctx.limit {
@@ -3431,7 +3484,7 @@ async fn messages_load(
                 }
             });
         } else if before_ts.is_some() && cached.len() <= limit {
-            let cursor_id = cached
+            let mut cursor_id = cached
                 .iter()
                 .find(|m| is_server_msg_id(&m.msg_id))
                 .map(|m| m.msg_id.clone())
@@ -3440,26 +3493,20 @@ async fn messages_load(
                         .as_deref()
                         .filter(|s| is_server_msg_id(s))
                         .map(str::to_string)
-                })
-                .or_else(|| {
-                    // Fallback when oldest visible bubble in UI has a local synthetic ID
-                    let store = state.store.try_lock().ok()?;
-                    store
-                        .oldest_server_msg_id(&thread_id)
+                });
+            if cursor_id.is_none() {
+                let r = reader.clone();
+                let tid = thread_id.clone();
+                cursor_id = tokio::task::spawn_blocking(move || {
+                    r.oldest_server_msg_id(&tid)
                         .ok()
                         .flatten()
                         .map(|(_, id)| id)
-                });
-            let cursor_id = if cursor_id.is_some() {
-                cursor_id
-            } else {
-                let store = state.store.lock().await;
-                store
-                    .oldest_server_msg_id(&thread_id)
-                    .ok()
-                    .flatten()
-                    .map(|(_, id)| id)
-            };
+                })
+                .await
+                .ok()
+                .flatten();
+            }
             if let Some(cursor_id) = cursor_id {
                 match threads::fetch_older_thread_history_page(
                     &sess,
@@ -3472,10 +3519,14 @@ async fn messages_load(
                 {
                     Ok(mut page) => {
                         let hit_clear_watermark = {
-                            let store = state.store.lock().await;
-                            page.messages
-                                .iter()
-                                .any(|m| store.is_ts_cleared(&thread_id, m.ts))
+                            let r = reader.clone();
+                            let tid = thread_id.clone();
+                            let ts_list: Vec<i64> = page.messages.iter().map(|m| m.ts).collect();
+                            tokio::task::spawn_blocking(move || {
+                                ts_list.into_iter().any(|ts| r.is_ts_cleared(&tid, ts))
+                            })
+                            .await
+                            .unwrap_or(false)
                         };
                         remote_has_more = Some(page.has_more && !hit_clear_watermark);
                         if !page.messages.is_empty() {
@@ -3489,15 +3540,15 @@ async fn messages_load(
                                 false,
                             )
                             .await;
-                            let store = state.store.lock().await;
-                            cached = store
-                                .load_messages_before(
-                                    &thread_id,
-                                    before_ts,
-                                    before_msg_id.as_deref(),
-                                    limit + 1,
-                                )
-                                .map_err(|e| e.to_string())?;
+                            let r = reader.clone();
+                            let tid = thread_id.clone();
+                            let b_mid = before_msg_id.clone();
+                            cached = tokio::task::spawn_blocking(move || {
+                                r.load_messages_before(&tid, before_ts, b_mid.as_deref(), limit + 1)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await
+                            .map_err(|e| e.to_string())??;
                         }
                     }
                     Err(e) => {
@@ -3545,28 +3596,42 @@ async fn messages_load_around(
     thread_id: String,
     target_ts: i64,
 ) -> Result<MessagesAroundResult, String> {
-    let store = state.store.lock().await;
-    if thread_id.starts_with('g')
-        || store.get_thread_kind(&thread_id).ok().flatten() == Some(ThreadKind::Group)
-    {
+    let reader = state.store_reader.read().await.clone();
+    let needs_dedupe = {
+        let r = reader.clone();
+        let tid = thread_id.clone();
+        tokio::task::spawn_blocking(move || {
+            (tid.starts_with('g') || r.get_thread_kind(&tid).ok().flatten() == Some(ThreadKind::Group))
+                && r.count_poll_candidates(&tid).unwrap_or(0) >= 2
+        })
+        .await
+        .unwrap_or(false)
+    };
+    if needs_dedupe {
+        let store = state.store.lock().await;
         let _ = store.dedupe_duplicate_poll_messages_in_thread(&thread_id);
     }
-    let (msgs, has_newer) = store
-        .load_messages_around_with_meta(&thread_id, target_ts, 25, 1000)
-        .map_err(|e| e.to_string())?;
-    let has_more = if let Some(first) = msgs.first() {
-        !store
-            .load_messages(&thread_id, Some(first.ts), 1)
-            .map_err(|e| e.to_string())?
-            .is_empty()
-    } else {
-        false
-    };
-    Ok(MessagesAroundResult {
-        messages: msgs,
-        has_more,
-        has_newer,
+    let tid = thread_id.clone();
+    tokio::task::spawn_blocking(move || -> Result<MessagesAroundResult, String> {
+        let (msgs, has_newer) = reader
+            .load_messages_around_with_meta(&tid, target_ts, 25, 1000)
+            .map_err(|e| e.to_string())?;
+        let has_more = if let Some(first) = msgs.first() {
+            !reader
+                .load_messages(&tid, Some(first.ts), 1)
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        } else {
+            false
+        };
+        Ok(MessagesAroundResult {
+            messages: msgs,
+            has_more,
+            has_newer,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3574,15 +3639,21 @@ async fn messages_list_pinned(
     state: State<'_, AppState>,
     thread_id: String,
 ) -> Result<Vec<MessageDto>, String> {
+    let reader = state.store_reader.read().await.clone();
     let (kind, known_titles) = {
-        let store = state.store.lock().await;
-        let kind = store
-            .get_thread_kind(&thread_id)
-            .ok()
-            .flatten()
-            .unwrap_or(ThreadKind::Direct);
-        let titles = store.resolve_known_titles().unwrap_or_default();
-        (kind, titles)
+        let r = reader.clone();
+        let tid = thread_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let kind = r
+                .get_thread_kind(&tid)
+                .ok()
+                .flatten()
+                .unwrap_or(ThreadKind::Direct);
+            let titles = r.resolve_known_titles().unwrap_or_default();
+            (kind, titles)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     };
     let sess_snapshot = {
         let sess = state.session.lock().await;
@@ -3609,10 +3680,14 @@ async fn messages_list_pinned(
             }
         }
     }
-    let store = state.store.lock().await;
-    store
-        .list_pinned_messages(&thread_id, 50)
-        .map_err(|e| e.to_string())
+    let tid = thread_id.clone();
+    tokio::task::spawn_blocking(move || {
+        reader
+            .list_pinned_messages(&tid, 50)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3621,10 +3696,14 @@ async fn message_get_by_id(
     thread_id: String,
     msg_id: String,
 ) -> Result<Option<MessageDto>, String> {
-    let store = state.store.lock().await;
-    store
-        .get_message(&thread_id, &msg_id)
-        .map_err(|e| e.to_string())
+    let reader = state.store_reader.read().await.clone();
+    tokio::task::spawn_blocking(move || {
+        reader
+            .get_message(&thread_id, &msg_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -6549,10 +6628,14 @@ async fn search_global(
     limit: Option<usize>,
 ) -> Result<Vec<MessageDto>, String> {
     let capped_limit = clamp_search_global_limit(limit);
-    let store = state.store.lock().await;
-    store
-        .search_messages(&query, capped_limit)
-        .map_err(|e| e.to_string())
+    let reader = state.store_reader.read().await.clone();
+    tokio::task::spawn_blocking(move || {
+        reader
+            .search_messages(&query, capped_limit)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -12114,7 +12197,7 @@ fn quarantine_corrupt_store_files(db_path: &Path, ts: i64) {
 }
 
 fn open_message_store_with_recovery(db_path: &Path) -> MessageStore {
-    match MessageStore::open(db_path) {
+    match MessageStore::open_deferred_fts(db_path) {
         Ok(store) => store,
         Err(first_err) => {
             eprintln!(
@@ -12123,14 +12206,14 @@ fn open_message_store_with_recovery(db_path: &Path) -> MessageStore {
             );
             let ts = chrono_now_ms().max(1);
             quarantine_corrupt_store_files(db_path, ts);
-            MessageStore::open(db_path).unwrap_or_else(|second_err| {
+            MessageStore::open_deferred_fts(db_path).unwrap_or_else(|second_err| {
                 eprintln!(
                     "[teza][startup] Fresh history database {} also failed ({second_err}); falling back to temporary store",
                     db_path.display()
                 );
                 let fallback_path =
                     std::env::temp_dir().join(format!("teza_recovery_history_{ts}.db"));
-                MessageStore::open(&fallback_path)
+                MessageStore::open_deferred_fts(&fallback_path)
                     .expect("Failed to open fallback SQLite history database")
             })
         }
@@ -12150,6 +12233,10 @@ pub fn run() {
     };
     let db_path = paths.history_db(uid);
     let store = open_message_store_with_recovery(&db_path);
+    let store_reader = store
+        .create_reader()
+        .expect("Failed to open SQLite WAL read-only pool");
+    store.spawn_background_fts_warmup();
     let gdrive_last_sync_ts = store.get_gdrive_last_sync_ts().ok().flatten();
     let gdrive_last_history_sync_ts = store.get_gdrive_last_history_sync_ts().ok().flatten();
     let media_cfg = MediaVaultConfig::load_from_file(&paths.media_config_file());
@@ -12172,6 +12259,7 @@ pub fn run() {
     let mcp_bridge = Arc::new(mcp_bridge::TezaMcpBridge::new(paths.clone()));
     let sess_arc = Arc::new(Mutex::new(session));
     let store_arc = Arc::new(Mutex::new(store));
+    let store_reader_arc = Arc::new(RwLock::new(Arc::new(store_reader)));
     let media_vault_arc = Arc::new(RwLock::new(Arc::new(media_vault)));
     let relay_cfg_arc = Arc::new(Mutex::new(relay_cfg));
     let ws_task_arc = Arc::new(Mutex::new(None));
@@ -12208,6 +12296,7 @@ pub fn run() {
         paths,
         session: sess_arc,
         store: store_arc,
+        store_reader: store_reader_arc,
         media_vault: media_vault_arc,
         media_protocol_token,
         gdrive,

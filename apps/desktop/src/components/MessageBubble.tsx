@@ -78,11 +78,13 @@ import {
   normalizeMediaRequestUrl,
 } from "../utils/mediaCache";
 import {
+  enrichContactCardFromCandidates,
   formatReminderCountdown,
   parseCallPayload,
   parseContactCardPayload,
   parsePollPayload,
   parseReminderPayload,
+  type ContactCardCandidateLike,
 } from "../utils/richMessage";
 import { tokenizeMentions, type MentionCandidate } from "../utils/mentions";
 import { isImeComposingEvent } from "../utils/searchNormalize";
@@ -162,6 +164,7 @@ interface Props {
     avatar?: string;
   }) => void;
   onLookupPhone?: (phone: string) => void;
+  contactCardCandidates?: ReadonlyArray<ContactCardCandidateLike>;
   mentionMembers?: MentionCandidate[];
   onForward?: (msg: MessageDto) => void;
   onTranslate?: (msg: MessageDto) => void;
@@ -502,6 +505,7 @@ export const MessageBubble = memo(function MessageBubble({
   onOpenProfile,
   onOpenContactCardChat,
   onLookupPhone,
+  contactCardCandidates,
   mentionMembers = [],
   onForward,
   onTranslate,
@@ -642,10 +646,13 @@ export const MessageBubble = memo(function MessageBubble({
   }, [pollClosedFlag, pollData?.poll_id]);
   const callData =
     !isRecalledTombstoneOnly && !reminderData && !pollData ? parseCallPayload(msg) : null;
-  const contactCardData =
+  const rawContactCardData =
     !isRecalledTombstoneOnly && !reminderData && !pollData && !callData
       ? parseContactCardPayload(msg)
       : null;
+  const contactCardData = rawContactCardData
+    ? enrichContactCardFromCandidates(rawContactCardData, contactCardCandidates)
+    : null;
   const isRichCard = Boolean(reminderData || pollData || callData || contactCardData);
   const isBuzz = !isRichCard && isBuzzMessage(msg);
   const isStickerKind =
@@ -2604,12 +2611,19 @@ export const MessageBubble = memo(function MessageBubble({
                 onOpenProfile(contactCardData.userId);
               } else if (contactCardData.phone && onLookupPhone) {
                 onLookupPhone(contactCardData.phone);
+              } else if (contactCardData.qrCodeUrl) {
+                onOpenImage(
+                  contactCardData.qrCodeUrl,
+                  `${t("contactCardBadge")} - ${contactCardData.displayName}`,
+                  { threadId: msg.thread_id, msgId: msg.msg_id },
+                );
               }
             }}
             className={`my-0.5 w-[264px] max-w-full overflow-hidden rounded-xl shadow-xs transition ${
               !selectMode &&
               ((contactCardData.userId && onOpenProfile) ||
-                (contactCardData.phone && onLookupPhone))
+                (contactCardData.phone && onLookupPhone) ||
+                Boolean(contactCardData.qrCodeUrl))
                 ? "cursor-pointer hover:brightness-[1.03]"
                 : ""
             }`}

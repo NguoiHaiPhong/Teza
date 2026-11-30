@@ -12,12 +12,14 @@ use chrono::{
     Utc,
 };
 use md5::{Digest, Md5};
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::chat::parser::{canonicalize_reaction_emoji, clean_group_id, normalize_ts_ms};
 use crate::chat::{
@@ -873,10 +875,516 @@ fn sanitize_rate_limit_per_min(raw: u32) -> u32 {
     }
 }
 
+pub const MSG_INDEX_PHOTO: i64 = 1 << 0;
+pub const MSG_INDEX_VIDEO: i64 = 1 << 1;
+pub const MSG_INDEX_FILE: i64 = 1 << 2;
+pub const MSG_INDEX_VOICE: i64 = 1 << 3;
+pub const MSG_INDEX_LINK: i64 = 1 << 4;
+pub const MSG_INDEX_PINNED: i64 = 1 << 5;
+pub const MSG_INDEX_POLL: i64 = 1 << 6;
+
+/// Compute the SQLite `index_mask` bitmask for a message row.
+///
+/// Matches the exact filtering rules of `list_thread_media`, `list_thread_links`,
+/// `list_pinned_messages`, and poll deduplication so SQLite partial indexes can
+/// satisfy those queries in O(log N) without scanning or decrypting non-matching rows.
+pub fn compute_message_index_mask(
+    msg_id: &str,
+    msg_type: &str,
+    text: &str,
+    is_recalled: bool,
+    is_pinned: bool,
+    attachment_url: Option<&str>,
+    attachment_name: Option<&str>,
+) -> i64 {
+    let mt_trimmed = msg_type.trim();
+    let mt_lower = mt_trimmed.to_ascii_lowercase();
+    let mut mask: i64 = 0;
+
+    if mt_lower.contains("poll")
+        || is_synthetic_poll_msg_id(msg_id)
+        || attachment_name.is_some_and(|n| n.starts_with("teza-poll:"))
+    {
+        mask |= MSG_INDEX_POLL;
+    }
+
+    if is_recalled {
+        return mask;
+    }
+
+    if is_pinned {
+        mask |= MSG_INDEX_PINNED;
+    }
+
+    let text_lower = text.to_ascii_lowercase();
+    if text_lower.contains("http://") || text_lower.contains("https://") {
+        mask |= MSG_INDEX_LINK;
+    }
+
+    let excluded_media_type = mt_lower.contains("sticker")
+        || mt_lower.contains("reminder")
+        || mt_lower.contains("poll")
+        || mt_lower == "chat.card"
+        || mt_lower.contains("recommended")
+        || mt_lower.contains("ecard")
+        || mt_lower.ends_with(".link")
+        || matches!(
+            mt_lower.as_str(),
+            "chat.link"
+                | "share.link"
+                | "link"
+                | "chat.location"
+                | "chat.location.new"
+                | "chat.recommended"
+                | "chat.ecard"
+        )
+        || matches!(mt_trimmed, "5" | "35" | "36" | "38" | "43");
+
+    if !excluded_media_type {
+        if let Some(raw_url) = attachment_url.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(normalized_url) = crate::session::normalize_allowed_media_url(raw_url) {
+                let url_lower = normalized_url.as_str().to_lowercase();
+                if !url_lower.contains("/reminder_") && !url_lower.contains("/reminder-") {
+                    let is_video = mt_lower.contains("video")
+                        || mt_trimmed == "4"
+                        || mt_trimmed == "44"
+                        || [".mp4", ".mov", ".webm"]
+                            .iter()
+                            .any(|ext| url_lower.contains(ext));
+                    let is_photo = !is_video
+                        && (mt_lower.contains("photo")
+                            || mt_trimmed == "2"
+                            || mt_lower.contains("gif")
+                            || [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]
+                                .iter()
+                                .any(|ext| url_lower.contains(ext)));
+                    let is_voice = !is_video
+                        && !is_photo
+                        && (mt_lower.contains("voice")
+                            || mt_trimmed == "3"
+                            || [".aac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".amr"]
+                                .iter()
+                                .any(|ext| url_lower.contains(ext)));
+                    if is_video {
+                        mask |= MSG_INDEX_VIDEO;
+                    } else if is_photo {
+                        mask |= MSG_INDEX_PHOTO;
+                    } else if is_voice {
+                        mask |= MSG_INDEX_VOICE;
+                    } else {
+                        mask |= MSG_INDEX_FILE;
+                    }
+                }
+            }
+        }
+    }
+
+    mask
+}
+
+const WAL_READER_POOL_SIZE: usize = 3;
+const FTS_WARMUP_BATCH_SIZE: i64 = 500;
+const FTS_FALLBACK_SCAN_LIMIT: i64 = 2_000;
+
+/// Background warm-up lifecycle state for the in-memory FTS5 search index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FtsWarmupStatus {
+    Pending = 0,
+    Warming = 1,
+    Ready = 2,
+}
+
+struct FtsInner {
+    conn: Connection,
+    live_touched: HashSet<(String, String)>,
+    deleted_threads: HashSet<String>,
+}
+
+struct SharedFts {
+    inner: StdMutex<FtsInner>,
+    status: AtomicU8,
+    cancel: AtomicBool,
+}
+
+impl SharedFts {
+    fn new() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE messages_fts USING fts5(
+                msg_id UNINDEXED,
+                thread_id UNINDEXED,
+                ts UNINDEXED,
+                sender_name,
+                text_norm
+            );",
+        )?;
+        Ok(Self {
+            inner: StdMutex::new(FtsInner {
+                conn,
+                live_touched: HashSet::new(),
+                deleted_threads: HashSet::new(),
+            }),
+            status: AtomicU8::new(FtsWarmupStatus::Pending as u8),
+            cancel: AtomicBool::new(false),
+        })
+    }
+
+    fn status(&self) -> FtsWarmupStatus {
+        match self.status.load(Ordering::Acquire) {
+            1 => FtsWarmupStatus::Warming,
+            2 => FtsWarmupStatus::Ready,
+            _ => FtsWarmupStatus::Pending,
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.status() == FtsWarmupStatus::Ready
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    fn mark_ready(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.live_touched.clear();
+        guard.deleted_threads.clear();
+        self.status
+            .store(FtsWarmupStatus::Ready as u8, Ordering::Release);
+    }
+
+    fn upsert_row(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        ts: i64,
+        sender_norm: &str,
+        text_norm: &str,
+    ) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_ready() {
+            guard
+                .live_touched
+                .insert((thread_id.to_string(), msg_id.to_string()));
+        }
+        let tx = guard.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM messages_fts WHERE thread_id = ?1 AND msg_id = ?2",
+            params![thread_id, msg_id],
+        )?;
+        tx.execute(
+            "INSERT INTO messages_fts (msg_id, thread_id, ts, sender_name, text_norm) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![msg_id, thread_id, ts, sender_norm, text_norm],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn delete_row(&self, thread_id: &str, msg_id: &str) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_ready() {
+            guard
+                .live_touched
+                .insert((thread_id.to_string(), msg_id.to_string()));
+        }
+        guard.conn.execute(
+            "DELETE FROM messages_fts WHERE thread_id = ?1 AND msg_id = ?2",
+            params![thread_id, msg_id],
+        )?;
+        Ok(())
+    }
+
+    fn delete_thread(&self, thread_id: &str) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_ready() {
+            guard.deleted_threads.insert(thread_id.to_string());
+        }
+        guard.conn.execute(
+            "DELETE FROM messages_fts WHERE thread_id = ?1",
+            params![thread_id],
+        )?;
+        Ok(())
+    }
+
+    fn apply_batch(
+        &self,
+        deletes: &[(String, Option<String>)],
+        upserts: &[(String, String, i64, String, String)],
+    ) -> Result<()> {
+        if deletes.is_empty() && upserts.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let track_live = !self.is_ready();
+        if track_live {
+            for (tid, mid_opt) in deletes {
+                if let Some(mid) = mid_opt {
+                    guard.live_touched.insert((tid.clone(), mid.clone()));
+                } else {
+                    guard.deleted_threads.insert(tid.clone());
+                }
+            }
+            for (mid, tid, _, _, _) in upserts {
+                guard.live_touched.insert((tid.clone(), mid.clone()));
+            }
+        }
+        let tx = guard.conn.unchecked_transaction()?;
+        for (tid, mid_opt) in deletes {
+            if let Some(mid) = mid_opt {
+                tx.execute(
+                    "DELETE FROM messages_fts WHERE thread_id = ?1 AND msg_id = ?2",
+                    params![tid, mid],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM messages_fts WHERE thread_id = ?1",
+                    params![tid],
+                )?;
+            }
+        }
+        for (mid, tid, ts, sender_norm, text_norm) in upserts {
+            tx.execute(
+                "DELETE FROM messages_fts WHERE thread_id = ?1 AND msg_id = ?2",
+                params![tid, mid],
+            )?;
+            tx.execute(
+                "INSERT INTO messages_fts (msg_id, thread_id, ts, sender_name, text_norm) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![mid, tid, ts, sender_norm, text_norm],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_warmup_batch(&self, rows: &[(String, String, i64, String, String)]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let FtsInner {
+            conn,
+            live_touched,
+            deleted_threads,
+        } = &mut *guard;
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO messages_fts (msg_id, thread_id, ts, sender_name, text_norm)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (tid, mid, ts, sender_norm, text_norm) in rows {
+                if deleted_threads.contains(tid)
+                    || live_touched.contains(&(tid.clone(), mid.clone()))
+                {
+                    continue;
+                }
+                stmt.execute(params![mid, tid, ts, sender_norm, text_norm])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn is_in_memory_db_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw == ":memory:" || raw.starts_with("file::memory:") || raw.contains("mode=memory")
+}
+
+fn open_readonly_wal_connection(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(conn)
+}
+
+/// Concurrent WAL read-only connection pool decoupled from the writer `MessageStore` mutex.
+///
+/// Shares the in-memory `DbCipher` and `SharedFts` index so UI read commands (thread listing,
+/// chat pagination, media/links/pinned drawer queries, global search) never block behind
+/// background WebSocket ingest or Google Drive delta sync writes.
+pub struct MessageStoreReader {
+    pool: Vec<StdMutex<Connection>>,
+    next_slot: AtomicUsize,
+    cipher: Arc<DbCipher>,
+    fts: Arc<SharedFts>,
+}
+
+impl MessageStoreReader {
+    fn open_pool(
+        path: &Path,
+        pool_size: usize,
+        cipher: Arc<DbCipher>,
+        fts: Arc<SharedFts>,
+    ) -> Result<Self> {
+        let count = pool_size.max(1);
+        let mut pool = Vec::with_capacity(count);
+        for _ in 0..count {
+            pool.push(StdMutex::new(open_readonly_wal_connection(path)?));
+        }
+        Ok(Self {
+            pool,
+            next_slot: AtomicUsize::new(0),
+            cipher,
+            fts,
+        })
+    }
+
+    fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let len = self.pool.len();
+        let start = self.next_slot.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            if let Ok(guard) = self.pool[idx].try_lock() {
+                return f(&guard);
+            }
+        }
+        let guard = self.pool[start].lock().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
+    }
+
+    pub fn fts_warmup_status(&self) -> FtsWarmupStatus {
+        self.fts.status()
+    }
+
+    pub fn list_threads(&self, folder: FolderFilter) -> Result<Vec<ThreadDto>> {
+        self.with_conn(|conn| MessageStore::list_threads_with_conn(conn, &self.cipher, folder))
+    }
+
+    pub fn get_thread_kind(&self, thread_id: &str) -> Result<Option<ThreadKind>> {
+        self.with_conn(|conn| MessageStore::get_thread_kind_with_conn(conn, thread_id))
+    }
+
+    pub fn resolve_known_profiles(
+        &self,
+    ) -> Result<std::collections::HashMap<String, (String, String)>> {
+        self.with_conn(|conn| MessageStore::resolve_known_profiles_with_conn(conn, &self.cipher))
+    }
+
+    pub fn resolve_known_titles(&self) -> Result<std::collections::HashMap<String, String>> {
+        Ok(self
+            .resolve_known_profiles()?
+            .into_iter()
+            .filter_map(|(id, (title, _))| {
+                (!title.is_empty() && title != id).then_some((id, title))
+            })
+            .collect())
+    }
+
+    pub fn list_thread_media(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<MessageDto>, Vec<MessageDto>)> {
+        self.with_conn(|conn| {
+            MessageStore::list_thread_media_with_conn(conn, &self.cipher, thread_id, limit)
+        })
+    }
+
+    pub fn list_thread_links(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageDto>> {
+        self.with_conn(|conn| {
+            MessageStore::list_thread_links_with_conn(conn, &self.cipher, thread_id, limit)
+        })
+    }
+
+    pub fn list_pinned_messages(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageDto>> {
+        self.with_conn(|conn| {
+            MessageStore::list_pinned_messages_with_conn(conn, &self.cipher, thread_id, limit)
+        })
+    }
+
+    pub fn get_message(&self, thread_id: &str, msg_id: &str) -> Result<Option<MessageDto>> {
+        self.with_conn(|conn| {
+            MessageStore::get_message_with_conn(conn, &self.cipher, thread_id, msg_id)
+        })
+    }
+
+    pub fn load_messages_before(
+        &self,
+        thread_id: &str,
+        before_ts: Option<i64>,
+        before_msg_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MessageDto>> {
+        self.with_conn(|conn| {
+            MessageStore::load_messages_before_with_conn(
+                conn,
+                &self.cipher,
+                thread_id,
+                before_ts,
+                before_msg_id,
+                limit,
+            )
+        })
+    }
+
+    pub fn load_messages(
+        &self,
+        thread_id: &str,
+        before_ts: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<MessageDto>> {
+        self.load_messages_before(thread_id, before_ts, None, limit)
+    }
+
+    pub fn load_messages_around_with_meta(
+        &self,
+        thread_id: &str,
+        target_ts: i64,
+        context_before: usize,
+        max_after: usize,
+    ) -> Result<(Vec<MessageDto>, bool)> {
+        self.with_conn(|conn| {
+            MessageStore::load_messages_around_with_meta_with_conn(
+                conn,
+                &self.cipher,
+                thread_id,
+                target_ts,
+                context_before,
+                max_after,
+            )
+        })
+    }
+
+    pub fn oldest_server_msg_id(&self, thread_id: &str) -> Result<Option<(i64, String)>> {
+        self.with_conn(|conn| MessageStore::oldest_server_msg_id_with_conn(conn, thread_id))
+    }
+
+    pub fn is_ts_cleared(&self, thread_id: &str, ts: i64) -> bool {
+        self.with_conn(|conn| Ok(MessageStore::is_ts_cleared_with_conn(conn, thread_id, ts)))
+            .unwrap_or(false)
+    }
+
+    pub fn count_poll_candidates(&self, thread_id: &str) -> Result<usize> {
+        self.with_conn(|conn| MessageStore::count_poll_candidates_with_conn(conn, thread_id))
+    }
+
+    pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
+        self.with_conn(|conn| {
+            MessageStore::search_messages_with_conn(conn, &self.cipher, &self.fts, query, limit)
+        })
+    }
+}
+
 pub struct MessageStore {
     conn: Connection,
-    fts_conn: Connection,
-    cipher: DbCipher,
+    fts: Arc<SharedFts>,
+    cipher: Arc<DbCipher>,
+    db_path: Option<PathBuf>,
+}
+
+impl Drop for MessageStore {
+    fn drop(&mut self) {
+        self.fts.cancel();
+    }
 }
 
 fn is_synthetic_poll_msg_id(msg_id: &str) -> bool {
@@ -887,6 +1395,56 @@ fn parse_poll_dto_from_attachment_name(attachment_name: Option<&str>) -> Option<
     attachment_name
         .and_then(|s| s.strip_prefix("teza-poll:"))
         .and_then(|json| serde_json::from_str::<PollDto>(json).ok())
+}
+
+/// Monotonically merge `teza-card:{...}` metadata so a sparser WS echo or history sync
+/// never erases `userId`, `phone`, `avatar`, `qrCodeUrl`, or `displayName` previously
+/// stored when the contact card was sent.
+fn merge_contact_card_attachment_name(
+    existing_att_name: Option<&str>,
+    incoming_att_name: Option<&str>,
+) -> Option<(String, String)> {
+    let parse_card = |s: Option<&str>| -> Option<serde_json::Map<String, serde_json::Value>> {
+        s.and_then(|v| v.strip_prefix("teza-card:"))
+            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+            .and_then(|v| v.as_object().cloned())
+    };
+    let existing = parse_card(existing_att_name)?;
+    let incoming = parse_card(incoming_att_name).unwrap_or_default();
+    let pick = |key: &str| -> String {
+        incoming
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                existing
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("")
+            .to_string()
+    };
+    let user_id = pick("userId");
+    let display_name = pick("displayName");
+    let avatar = pick("avatar");
+    let phone = pick("phone");
+    let qr_code_url = pick("qrCodeUrl");
+    let merged = serde_json::json!({
+        "userId": user_id,
+        "displayName": display_name,
+        "avatar": avatar,
+        "phone": phone,
+        "qrCodeUrl": qr_code_url,
+    });
+    let text = if display_name.is_empty() {
+        "[Danh thiếp]".to_string()
+    } else {
+        format!("Danh thiếp: {display_name}")
+    };
+    Some((format!("teza-card:{merged}"), text))
 }
 
 fn extract_poll_id_from_message(msg: &MessageDto) -> Option<i64> {
@@ -988,38 +1546,190 @@ fn normalize_reaction_summaries(reactions: &mut Vec<ReactionSummary>) -> bool {
 }
 
 impl MessageStore {
-    pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            data_dir::ensure_private_dir(parent)?;
+    fn open_internal(path: &Path, defer_fts: bool) -> Result<Self> {
+        let in_memory = is_in_memory_db_path(path);
+        if !in_memory {
+            if let Some(parent) = path.parent() {
+                data_dir::ensure_private_dir(parent)?;
+            }
         }
-        let db_existed = path.exists();
+        let db_existed = !in_memory && path.exists();
         let (cipher, _had_key_file) = DbCipher::load_or_create(path)?;
 
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "secure_delete", "ON")?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        if !in_memory {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.pragma_update(None, "synchronous", "NORMAL")?;
+        }
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
 
-        let fts_conn = Connection::open_in_memory()?;
-        fts_conn.execute_batch(
-            "CREATE VIRTUAL TABLE messages_fts USING fts5(
-                msg_id UNINDEXED,
-                thread_id UNINDEXED,
-                ts UNINDEXED,
-                sender_name,
-                text_norm
-            );",
-        )?;
+        let fts = Arc::new(SharedFts::new()?);
 
         let store = Self {
             conn,
-            fts_conn,
-            cipher,
+            fts,
+            cipher: Arc::new(cipher),
+            db_path: if in_memory {
+                None
+            } else {
+                Some(path.to_path_buf())
+            },
         };
         store.migrate(db_existed)?;
-        store.rebuild_in_memory_fts()?;
+        if !defer_fts {
+            store.rebuild_in_memory_fts()?;
+        }
         Ok(store)
+    }
+
+    /// Open `MessageStore` and synchronously populate the in-memory FTS5 index.
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::open_internal(path, false)
+    }
+
+    /// Open `MessageStore` without blocking on `rebuild_in_memory_fts()`.
+    ///
+    /// Call `spawn_background_fts_warmup()` right after opening to hydrate FTS5
+    /// asynchronously in batches over a dedicated WAL read-only connection.
+    /// Searches issued before warm-up completes automatically use the fast
+    /// lightweight WAL fallback scan.
+    pub fn open_deferred_fts(path: &Path) -> Result<Self> {
+        Self::open_internal(path, true)
+    }
+
+    pub fn fts_warmup_status(&self) -> FtsWarmupStatus {
+        self.fts.status()
+    }
+
+    /// Create a concurrent WAL read-only reader pool sharing the cipher and FTS5 index.
+    pub fn create_reader(&self) -> Result<MessageStoreReader> {
+        let Some(ref path) = self.db_path else {
+            bail!("Cannot create separate WAL reader pool for an in-memory MessageStore");
+        };
+        MessageStoreReader::open_pool(
+            path,
+            WAL_READER_POOL_SIZE,
+            Arc::clone(&self.cipher),
+            Arc::clone(&self.fts),
+        )
+    }
+
+    /// Spawn a background thread that hydrates the in-memory FTS5 index in batches
+    /// using an independent WAL read-only connection so neither the writer lock nor
+    /// UI startup is blocked. Returns `true` if a new warm-up job was launched.
+    pub fn spawn_background_fts_warmup(&self) -> bool {
+        if self
+            .fts
+            .status
+            .compare_exchange(
+                FtsWarmupStatus::Pending as u8,
+                FtsWarmupStatus::Warming as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let Some(db_path) = self.db_path.clone() else {
+            // In-memory store cannot open a separate file reader; build directly.
+            let _ = self.rebuild_in_memory_fts();
+            return true;
+        };
+        let cipher = Arc::clone(&self.cipher);
+        let fts = Arc::clone(&self.fts);
+        let spawn_res = std::thread::Builder::new()
+            .name("teza-fts-warmup".into())
+            .spawn(move || {
+                if let Err(err) = Self::run_background_fts_warmup_loop(&db_path, &cipher, &fts) {
+                    eprintln!("[teza][fts] Background FTS5 warm-up failed: {err}");
+                    // Reset back to Pending only if not cancelled so a fallback or retry remains safe.
+                    if !fts.is_cancelled() {
+                        fts.status
+                            .store(FtsWarmupStatus::Pending as u8, Ordering::Release);
+                    }
+                }
+            });
+        if spawn_res.is_err() {
+            self.fts
+                .status
+                .store(FtsWarmupStatus::Pending as u8, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    fn run_background_fts_warmup_loop(
+        db_path: &Path,
+        cipher: &DbCipher,
+        fts: &SharedFts,
+    ) -> Result<()> {
+        let reader_conn = open_readonly_wal_connection(db_path)?;
+        let mut last_rowid: i64 = 0;
+        let mut batch_plain: Vec<(String, String, i64, String, String)> =
+            Vec::with_capacity(FTS_WARMUP_BATCH_SIZE as usize);
+
+        loop {
+            if fts.is_cancelled() {
+                return Ok(());
+            }
+            batch_plain.clear();
+            let mut next_last_rowid = last_rowid;
+            let mut fetched = 0usize;
+            {
+                let mut stmt = reader_conn.prepare_cached(
+                    "SELECT rowid, thread_id, msg_id, ts, sender_name, text
+                     FROM messages
+                     WHERE rowid > ?1
+                     ORDER BY rowid ASC
+                     LIMIT ?2",
+                )?;
+                let mut rows = stmt.query(params![last_rowid, FTS_WARMUP_BATCH_SIZE])?;
+                while let Some(r) = rows.next()? {
+                    let rowid: i64 = r.get(0)?;
+                    let tid: String = r.get(1)?;
+                    let mid: String = r.get(2)?;
+                    let ts: i64 = r.get(3)?;
+                    let enc_sender: String = r.get(4)?;
+                    let enc_text: String = r.get(5)?;
+                    next_last_rowid = rowid;
+                    fetched += 1;
+                    let aad = msg_aad(&tid, &mid);
+                    let sender_name = cipher
+                        .decrypt_or_legacy(&aad, &enc_sender)
+                        .unwrap_or_default();
+                    let text = cipher
+                        .decrypt_or_legacy(&aad, &enc_text)
+                        .unwrap_or_default();
+                    batch_plain.push((
+                        tid,
+                        mid,
+                        ts,
+                        strip_vi_accents(&sender_name),
+                        strip_vi_accents(&text),
+                    ));
+                }
+            }
+            if fetched == 0 {
+                break;
+            }
+            if fts.is_cancelled() {
+                return Ok(());
+            }
+            fts.insert_warmup_batch(&batch_plain)?;
+            last_rowid = next_last_rowid;
+            if (fetched as i64) < FTS_WARMUP_BATCH_SIZE {
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        if !fts.is_cancelled() {
+            fts.mark_ready();
+        }
+        Ok(())
     }
 
     fn migrate(&self, db_existed: bool) -> Result<()> {
@@ -1070,6 +1780,7 @@ impl MessageStore {
                 attachment_url TEXT,
                 attachment_name TEXT,
                 updated_ts INTEGER NOT NULL DEFAULT 0,
+                index_mask INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (thread_id, msg_id)
             );
             CREATE INDEX IF NOT EXISTS idx_messages_thread_ts
@@ -1266,6 +1977,7 @@ impl MessageStore {
         self.ensure_column("messages", "cli_msg_id", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("messages", "reaction_actors_json", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("messages", "updated_ts", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("messages", "index_mask", "INTEGER NOT NULL DEFAULT 0")?;
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_thread_cli_msg_id ON messages(thread_id, cli_msg_id)",
             [],
@@ -1273,6 +1985,23 @@ impl MessageStore {
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_updated_ts ON messages(updated_ts)",
             [],
+        )?;
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_messages_mask_photo_video
+                 ON messages(thread_id, ts DESC, msg_id DESC)
+                 WHERE (index_mask & 3) != 0;
+             CREATE INDEX IF NOT EXISTS idx_messages_mask_file_voice
+                 ON messages(thread_id, ts DESC, msg_id DESC)
+                 WHERE (index_mask & 12) != 0;
+             CREATE INDEX IF NOT EXISTS idx_messages_mask_link
+                 ON messages(thread_id, ts DESC, msg_id DESC)
+                 WHERE (index_mask & 16) != 0;
+             CREATE INDEX IF NOT EXISTS idx_messages_mask_pinned
+                 ON messages(thread_id, ts DESC, msg_id DESC)
+                 WHERE (index_mask & 32) != 0;
+             CREATE INDEX IF NOT EXISTS idx_messages_mask_poll
+                 ON messages(thread_id, ts ASC, msg_id ASC)
+                 WHERE (index_mask & 64) != 0;",
         )?;
         let backfilled_recalled_updated_ts: Option<String> = self
             .conn
@@ -1471,6 +2200,71 @@ impl MessageStore {
                  INSERT OR REPLACE INTO store_meta (k, v) VALUES ('backfill_read_watermarks_v1', '1');",
             )?;
         }
+        let backfilled_index_mask: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT v FROM store_meta WHERE k = 'backfilled_index_mask_v1' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if backfilled_index_mask.is_none() {
+            let tx = self.conn.unchecked_transaction()?;
+            let mut updates: Vec<(String, String, i64)> = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT thread_id, msg_id, msg_type, text, is_recalled, is_pinned, attachment_url, attachment_name
+                     FROM messages",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let thread_id: String = r.get(0)?;
+                    let msg_id: String = r.get(1)?;
+                    let msg_type: String = r.get(2)?;
+                    let enc_text: String = r.get(3)?;
+                    let is_recalled = r.get::<_, i64>(4)? != 0;
+                    let is_pinned = r.get::<_, i64>(5)? != 0;
+                    let enc_att_url: Option<String> = r.get(6)?;
+                    let enc_att_name: Option<String> = r.get(7)?;
+                    let aad = msg_aad(&thread_id, &msg_id);
+                    let plain_text = self
+                        .cipher
+                        .decrypt_or_legacy(&aad, &enc_text)
+                        .unwrap_or_default();
+                    let plain_att_url = enc_att_url
+                        .as_deref()
+                        .and_then(|s| self.cipher.decrypt_or_legacy(&aad, s).ok());
+                    let plain_att_name = enc_att_name
+                        .as_deref()
+                        .and_then(|s| self.cipher.decrypt_or_legacy(&aad, s).ok());
+                    let mask = compute_message_index_mask(
+                        &msg_id,
+                        &msg_type,
+                        &plain_text,
+                        is_recalled,
+                        is_pinned,
+                        plain_att_url.as_deref(),
+                        plain_att_name.as_deref(),
+                    );
+                    if mask != 0 {
+                        updates.push((thread_id, msg_id, mask));
+                    }
+                }
+            }
+            if !updates.is_empty() {
+                let mut upd = tx.prepare(
+                    "UPDATE messages SET index_mask = ?3 WHERE thread_id = ?1 AND msg_id = ?2",
+                )?;
+                for (thread_id, msg_id, mask) in updates {
+                    upd.execute(params![thread_id, msg_id, mask])?;
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO store_meta (k, v) VALUES ('backfilled_index_mask_v1', '1')",
+                [],
+            )?;
+            tx.commit()?;
+        }
         if had_disk_fts || migrated_rows {
             self.conn.execute_batch("VACUUM;")?;
         }
@@ -1590,25 +2384,39 @@ impl MessageStore {
             ))
         })?;
 
-        let tx = self.fts_conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM messages_fts", [])?;
+        let mut plain_rows = Vec::new();
         for row in rows {
             let (tid, mid, ts, enc_sender, enc_text) = row?;
             let aad = msg_aad(&tid, &mid);
             let sender_name = self.cipher.decrypt_or_legacy(&aad, &enc_sender)?;
             let text = self.cipher.decrypt_or_legacy(&aad, &enc_text)?;
-            tx.execute(
-                "INSERT INTO messages_fts (msg_id, thread_id, ts, sender_name, text_norm) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    mid,
-                    tid,
-                    ts,
-                    strip_vi_accents(&sender_name),
-                    strip_vi_accents(&text)
-                ],
-            )?;
+            plain_rows.push((
+                mid,
+                tid,
+                ts,
+                strip_vi_accents(&sender_name),
+                strip_vi_accents(&text),
+            ));
         }
-        tx.commit()?;
+        {
+            let mut guard = self.fts.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = guard.conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM messages_fts", [])?;
+            {
+                let mut ins = tx.prepare_cached(
+                    "INSERT INTO messages_fts (msg_id, thread_id, ts, sender_name, text_norm) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for (mid, tid, ts, sender_norm, text_norm) in plain_rows {
+                    ins.execute(params![mid, tid, ts, sender_norm, text_norm])?;
+                }
+            }
+            tx.commit()?;
+            guard.live_touched.clear();
+            guard.deleted_threads.clear();
+        }
+        self.fts
+            .status
+            .store(FtsWarmupStatus::Ready as u8, Ordering::Release);
         Ok(())
     }
 
@@ -1733,7 +2541,11 @@ impl MessageStore {
         Ok(())
     }
 
-    pub fn list_threads(&self, folder: FolderFilter) -> Result<Vec<ThreadDto>> {
+    fn list_threads_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        folder: FolderFilter,
+    ) -> Result<Vec<ThreadDto>> {
         let where_clause = match folder {
             FolderFilter::All => "",
             FolderFilter::Unread => "WHERE unread_count > 0",
@@ -1745,7 +2557,7 @@ impl MessageStore {
             "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived
              FROM threads {where_clause} ORDER BY is_pinned DESC, last_ts DESC"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -1783,9 +2595,9 @@ impl MessageStore {
                 archived,
             ) = r?;
             let aad = thread_aad(&id);
-            let title = self.cipher.decrypt_str(&aad, &enc_title)?;
-            let avatar = self.cipher.decrypt_str(&aad, &enc_avatar)?;
-            let last_preview = self.cipher.decrypt_str(&aad, &enc_preview)?;
+            let title = cipher.decrypt_str(&aad, &enc_title)?;
+            let avatar = cipher.decrypt_str(&aad, &enc_avatar)?;
+            let last_preview = cipher.decrypt_str(&aad, &enc_preview)?;
             let kind = match kind_str.as_str() {
                 "group" => ThreadKind::Group,
                 "cloud" => ThreadKind::Cloud,
@@ -1812,6 +2624,10 @@ impl MessageStore {
             });
         }
         Ok(out)
+    }
+
+    pub fn list_threads(&self, folder: FolderFilter) -> Result<Vec<ThreadDto>> {
+        Self::list_threads_with_conn(&self.conn, &self.cipher, folder)
     }
 
     fn next_local_mutation_ts_on_conn(conn: &Connection) -> Result<i64> {
@@ -2091,26 +2907,33 @@ impl MessageStore {
         .unwrap_or(0)
     }
 
-    pub fn get_thread_cleared_before_ts(&self, thread_id: &str) -> i64 {
+    fn get_thread_cleared_before_ts_with_conn(conn: &Connection, thread_id: &str) -> i64 {
         let tid = thread_id.trim();
         if tid.is_empty() {
             return 0;
         }
-        self.conn
-            .query_row(
-                "SELECT cleared_before_ts FROM thread_clear_watermarks WHERE thread_id = ?1 LIMIT 1",
-                params![tid],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .unwrap_or(0)
+        conn.query_row(
+            "SELECT cleared_before_ts FROM thread_clear_watermarks WHERE thread_id = ?1 LIMIT 1",
+            params![tid],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+    }
+
+    pub fn get_thread_cleared_before_ts(&self, thread_id: &str) -> i64 {
+        Self::get_thread_cleared_before_ts_with_conn(&self.conn, thread_id)
+    }
+
+    fn is_ts_cleared_with_conn(conn: &Connection, thread_id: &str, ts: i64) -> bool {
+        let cleared_before_ts = Self::get_thread_cleared_before_ts_with_conn(conn, thread_id);
+        cleared_before_ts > 0 && normalize_ts_ms(ts) <= cleared_before_ts
     }
 
     pub fn is_ts_cleared(&self, thread_id: &str, ts: i64) -> bool {
-        let cleared_before_ts = self.get_thread_cleared_before_ts(thread_id);
-        cleared_before_ts > 0 && normalize_ts_ms(ts) <= cleared_before_ts
+        Self::is_ts_cleared_with_conn(&self.conn, thread_id, ts)
     }
 
     fn upsert_message_row_in_tx(
@@ -2138,12 +2961,14 @@ impl MessageStore {
         struct ExistingUpsertMsg {
             is_recalled: i64,
             is_pinned: i64,
+            msg_type: String,
             enc_text: String,
+            enc_att_url: Option<String>,
             enc_att_name: Option<String>,
         }
         let existing_row: Option<ExistingUpsertMsg> = tx
             .query_row(
-                "SELECT is_recalled, is_pinned, text, attachment_name
+                "SELECT is_recalled, is_pinned, msg_type, text, attachment_url, attachment_name
                  FROM messages
                  WHERE thread_id = ?1 AND msg_id = ?2
                  LIMIT 1",
@@ -2152,8 +2977,10 @@ impl MessageStore {
                     Ok(ExistingUpsertMsg {
                         is_recalled: r.get(0)?,
                         is_pinned: r.get(1)?,
-                        enc_text: r.get(2)?,
-                        enc_att_name: r.get(3)?,
+                        msg_type: r.get(2)?,
+                        enc_text: r.get(3)?,
+                        enc_att_url: r.get(4)?,
+                        enc_att_name: r.get(5)?,
                     })
                 },
             )
@@ -2238,12 +3065,46 @@ impl MessageStore {
         };
         let insert_updated_ts = if insert_needs_mut_ts { mut_ts } else { 0 };
 
+        let existing_att_name_plain = existing_row.as_ref().and_then(|cur| {
+            cur.enc_att_name
+                .as_deref()
+                .and_then(|s| cipher.decrypt_or_legacy(&aad, s).ok())
+        });
+        let merged_card_override =
+            if !strip_recall_attachments && !preserve_existing_recall && !preserve_existing_content_on_recall {
+                merge_contact_card_attachment_name(
+                    existing_att_name_plain.as_deref(),
+                    m.attachment_name.as_deref(),
+                )
+            } else {
+                None
+            };
+
         let enc_sender_id = cipher.encrypt_str(&aad, &m.sender_id)?;
         let enc_sender_name = cipher.encrypt_str(&aad, &m.sender_name)?;
-        let effective_text = if strip_recall_attachments {
+        let effective_msg_type: &str = if merged_card_override.is_some() {
+            "chat.card"
+        } else {
+            m.msg_type.as_str()
+        };
+        let effective_text: &str = if strip_recall_attachments {
             "[Tin nhắn đã thu hồi]"
+        } else if let Some((_, ref card_text)) = merged_card_override {
+            card_text.as_str()
         } else {
             m.text.as_str()
+        };
+        let insert_att_url_plain = if strip_recall_attachments || merged_card_override.is_some() {
+            None
+        } else {
+            m.attachment_url.as_deref()
+        };
+        let insert_att_name_plain = if strip_recall_attachments {
+            None
+        } else if let Some((ref card_att_name, _)) = merged_card_override {
+            Some(card_att_name.as_str())
+        } else {
+            m.attachment_name.as_deref()
         };
         let enc_text = cipher.encrypt_str(&aad, effective_text)?;
         let enc_quote = if strip_recall_attachments {
@@ -2252,15 +3113,93 @@ impl MessageStore {
             cipher.encrypt_opt(&aad, quote_json.as_deref())?
         };
         let enc_reactions = cipher.encrypt_str(&aad, &reactions_json)?;
-        let enc_att_url = if strip_recall_attachments {
-            None
+        let enc_att_url = cipher.encrypt_opt(&aad, insert_att_url_plain)?;
+        let enc_att_name = cipher.encrypt_opt(&aad, insert_att_name_plain)?;
+        let insert_index_mask = compute_message_index_mask(
+            &m.msg_id,
+            effective_msg_type,
+            effective_text,
+            m.is_recalled,
+            m.is_pinned,
+            insert_att_url_plain,
+            insert_att_name_plain,
+        );
+        let merged_index_mask = if let Some(cur) = &existing_row {
+            let final_recalled = cur.is_recalled != 0 || m.is_recalled;
+            let final_pinned = cur.is_pinned != 0 || m.is_pinned;
+            let keep_cur = preserve_existing_recall || preserve_existing_content_on_recall;
+            let final_msg_type = if keep_cur {
+                cur.msg_type.as_str()
+            } else {
+                effective_msg_type
+            };
+            let final_text = if keep_cur {
+                cipher
+                    .decrypt_or_legacy(&aad, &cur.enc_text)
+                    .unwrap_or_default()
+            } else {
+                effective_text.to_string()
+            };
+            let cur_att_url_plain = cur
+                .enc_att_url
+                .as_deref()
+                .and_then(|s| cipher.decrypt_or_legacy(&aad, s).ok());
+            let cur_att_name_plain = existing_att_name_plain.clone();
+            let excluded_mt_lower = effective_msg_type.to_lowercase();
+            let final_att_url = if (!keep_recalled && final_recalled)
+                || matches!(
+                    excluded_mt_lower.as_str(),
+                    "chat.reminder" | "chat.poll" | "chat.card"
+                ) {
+                None
+            } else if keep_cur {
+                cur_att_url_plain
+            } else if matches!(
+                excluded_mt_lower.as_str(),
+                "chat.link"
+                    | "link"
+                    | "chat.location"
+                    | "chat.location.new"
+                    | "chat.recommended"
+                    | "chat.ecard"
+            ) {
+                insert_att_url_plain.map(str::to_string)
+            } else {
+                insert_att_url_plain
+                    .map(str::to_string)
+                    .or(cur_att_url_plain)
+            };
+            let final_att_name = if !keep_recalled && final_recalled {
+                None
+            } else if keep_cur {
+                cur_att_name_plain
+            } else if matches!(
+                excluded_mt_lower.as_str(),
+                "chat.link"
+                    | "link"
+                    | "chat.location"
+                    | "chat.location.new"
+                    | "chat.recommended"
+                    | "chat.ecard"
+            ) && insert_att_url_plain.is_none()
+            {
+                None
+            } else {
+                insert_att_name_plain
+                    .map(str::to_string)
+                    .or(cur_att_name_plain)
+            };
+            compute_message_index_mask(
+                &m.msg_id,
+                final_msg_type,
+                &final_text,
+                final_recalled,
+                final_pinned,
+                final_att_url.as_deref(),
+                final_att_name.as_deref(),
+            )
         } else {
-            cipher.encrypt_opt(&aad, m.attachment_url.as_deref())?
-        };
-        let enc_att_name = if strip_recall_attachments {
-            None
-        } else {
-            cipher.encrypt_opt(&aad, m.attachment_name.as_deref())?
+            insert_index_mask
         };
         let cli_msg_id = m
             .cli_msg_id
@@ -2273,8 +3212,8 @@ impl MessageStore {
 
         tx.execute(
             r#"
-            INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, text_norm, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, updated_ts)
-            VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19)
+            INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, text_norm, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, updated_ts, index_mask)
+            VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19, ?22)
             ON CONFLICT(thread_id, msg_id) DO UPDATE SET
                 text = CASE
                     WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?20 = 1 THEN messages.text
@@ -2316,7 +3255,8 @@ impl MessageStore {
                       OR excluded.is_pinned > messages.is_pinned
                     THEN ?17
                     ELSE messages.updated_ts
-                END
+                END,
+                index_mask = ?23
             "#,
             params![
                 m.msg_id,
@@ -2324,7 +3264,7 @@ impl MessageStore {
                 enc_sender_id,
                 enc_sender_name,
                 enc_text,
-                m.msg_type,
+                effective_msg_type,
                 ts,
                 m.is_outgoing as i64,
                 m.is_recalled as i64,
@@ -2340,6 +3280,8 @@ impl MessageStore {
                 insert_updated_ts,
                 keep_existing_on_recall_flag,
                 keep_recalled_flag,
+                insert_index_mask,
+                merged_index_mask,
             ],
         )?;
         if !m.is_outgoing {
@@ -2374,16 +3316,8 @@ impl MessageStore {
         };
         tx.commit()?;
 
-        let fts_tx = self.fts_conn.transaction()?;
-        fts_tx.execute(
-            "DELETE FROM messages_fts WHERE thread_id = ?1 AND msg_id = ?2",
-            params![m.thread_id, m.msg_id],
-        )?;
-        fts_tx.execute(
-            "INSERT INTO messages_fts (msg_id, thread_id, ts, sender_name, text_norm) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![m.msg_id, m.thread_id, ts, sender_norm, text_norm],
-        )?;
-        fts_tx.commit()?;
+        self.fts
+            .upsert_row(&m.thread_id, &m.msg_id, ts, &sender_norm, &text_norm)?;
         Ok(orphaned_paths)
     }
 
@@ -2408,12 +3342,7 @@ impl MessageStore {
                     is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
              FROM messages
              WHERE thread_id = ?1
-               AND (
-                   LOWER(msg_type) LIKE '%poll%'
-                   OR msg_id LIKE 'poll-%'
-                   OR msg_id LIKE 'local-poll-%'
-                   OR (attachment_name IS NOT NULL AND attachment_url IS NULL)
-               )
+               AND (index_mask & 64) != 0
              ORDER BY ts ASC, msg_id ASC",
         )?;
         for tid in tid_candidates {
@@ -2484,16 +3413,13 @@ impl MessageStore {
             };
             tx.commit()?;
 
-            let fts_tx = self.fts_conn.unchecked_transaction()?;
-            fts_tx.execute(
-                "DELETE FROM messages_fts WHERE thread_id = ?1 AND msg_id = ?2",
-                params![&incoming.thread_id, &incoming.msg_id],
+            self.fts.upsert_row(
+                &incoming.thread_id,
+                &incoming.msg_id,
+                ts,
+                &sender_norm,
+                &text_norm,
             )?;
-            fts_tx.execute(
-                "INSERT INTO messages_fts (msg_id, thread_id, ts, sender_name, text_norm) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![&incoming.msg_id, &incoming.thread_id, ts, sender_norm, text_norm],
-            )?;
-            fts_tx.commit()?;
 
             let mut saved = incoming.clone();
             saved.ts = ts;
@@ -2614,22 +3540,20 @@ impl MessageStore {
         saved.ts = ts;
         tx.commit()?;
 
-        let fts_tx = self.fts_conn.unchecked_transaction()?;
-        for (del_tid, del_mid) in &to_delete {
-            fts_tx.execute(
-                "DELETE FROM messages_fts WHERE thread_id = ?1 AND msg_id = ?2",
-                params![del_tid, del_mid],
-            )?;
-        }
-        fts_tx.execute(
-            "DELETE FROM messages_fts WHERE thread_id = ?1 AND msg_id = ?2",
-            params![&saved.thread_id, &saved.msg_id],
+        let fts_deletes: Vec<(String, Option<String>)> = to_delete
+            .iter()
+            .map(|(del_tid, del_mid)| (del_tid.clone(), Some(del_mid.clone())))
+            .collect();
+        self.fts.apply_batch(
+            &fts_deletes,
+            &[(
+                saved.msg_id.clone(),
+                saved.thread_id.clone(),
+                ts,
+                sender_norm,
+                text_norm,
+            )],
         )?;
-        fts_tx.execute(
-            "INSERT INTO messages_fts (msg_id, thread_id, ts, sender_name, text_norm) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![&saved.msg_id, &saved.thread_id, ts, sender_norm, text_norm],
-        )?;
-        fts_tx.commit()?;
 
         Ok((saved, was_updated_existing))
     }
@@ -2739,24 +3663,15 @@ impl MessageStore {
         }
         tx.commit()?;
 
-        let fts_tx = self.fts_conn.unchecked_transaction()?;
-        for (del_tid, del_mid) in &to_delete {
-            fts_tx.execute(
-                "DELETE FROM messages_fts WHERE thread_id = ?1 AND msg_id = ?2",
-                params![del_tid, del_mid],
-            )?;
-        }
-        for (tid, mid, ts, sender_norm, text_norm) in fts_updates {
-            fts_tx.execute(
-                "DELETE FROM messages_fts WHERE thread_id = ?1 AND msg_id = ?2",
-                params![&tid, &mid],
-            )?;
-            fts_tx.execute(
-                "INSERT INTO messages_fts (msg_id, thread_id, ts, sender_name, text_norm) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![&mid, &tid, ts, sender_norm, text_norm],
-            )?;
-        }
-        fts_tx.commit()?;
+        let fts_deletes: Vec<(String, Option<String>)> = to_delete
+            .iter()
+            .map(|(del_tid, del_mid)| (del_tid.clone(), Some(del_mid.clone())))
+            .collect();
+        let fts_upserts: Vec<(String, String, i64, String, String)> = fts_updates
+            .into_iter()
+            .map(|(tid, mid, ts, sender_norm, text_norm)| (mid, tid, ts, sender_norm, text_norm))
+            .collect();
+        self.fts.apply_batch(&fts_deletes, &fts_upserts)?;
 
         Ok(to_delete.len())
     }
@@ -2775,22 +3690,25 @@ impl MessageStore {
         Ok(())
     }
 
-    fn decrypt_raw_message_tuple(&self, row: &rusqlite::Row<'_>) -> Result<MessageDto> {
+    fn decrypt_raw_message_tuple_with_cipher(
+        cipher: &DbCipher,
+        row: &rusqlite::Row<'_>,
+    ) -> Result<MessageDto> {
         let msg_id: String = row.get(0)?;
         let thread_id: String = row.get(1)?;
         let aad = msg_aad(&thread_id, &msg_id);
-        let sender_id = self.cipher.decrypt_str(&aad, &row.get::<_, String>(2)?)?;
-        let sender_name = self.cipher.decrypt_str(&aad, &row.get::<_, String>(3)?)?;
-        let text = self.cipher.decrypt_str(&aad, &row.get::<_, String>(4)?)?;
+        let sender_id = cipher.decrypt_str(&aad, &row.get::<_, String>(2)?)?;
+        let sender_name = cipher.decrypt_str(&aad, &row.get::<_, String>(3)?)?;
+        let text = cipher.decrypt_str(&aad, &row.get::<_, String>(4)?)?;
         let msg_type: String = row.get(5)?;
         let ts: i64 = row.get(6)?;
         let is_outgoing = row.get::<_, i64>(7)? != 0;
         let is_recalled = row.get::<_, i64>(8)? != 0;
         let is_pinned = row.get::<_, i64>(9)? != 0;
-        let quote_json = self.cipher.decrypt_opt(&aad, row.get(10)?)?;
-        let reactions_json = self.cipher.decrypt_str(&aad, &row.get::<_, String>(11)?)?;
-        let attachment_url = self.cipher.decrypt_opt(&aad, row.get(12)?)?;
-        let attachment_name = self.cipher.decrypt_opt(&aad, row.get(13)?)?;
+        let quote_json = cipher.decrypt_opt(&aad, row.get(10)?)?;
+        let reactions_json = cipher.decrypt_str(&aad, &row.get::<_, String>(11)?)?;
+        let attachment_url = cipher.decrypt_opt(&aad, row.get(12)?)?;
+        let attachment_name = cipher.decrypt_opt(&aad, row.get(13)?)?;
         let raw_cli_msg_id: String = row.get(14).unwrap_or_default();
         let cli_msg_id = {
             let trimmed = raw_cli_msg_id.trim();
@@ -2826,23 +3744,60 @@ impl MessageStore {
         })
     }
 
-    fn query_messages<P: rusqlite::Params>(&self, sql: &str, params: P) -> Result<Vec<MessageDto>> {
-        let mut stmt = self.conn.prepare(sql)?;
+    fn decrypt_raw_message_tuple(&self, row: &rusqlite::Row<'_>) -> Result<MessageDto> {
+        Self::decrypt_raw_message_tuple_with_cipher(&self.cipher, row)
+    }
+
+    fn query_messages_with_conn<P: rusqlite::Params>(
+        conn: &Connection,
+        cipher: &DbCipher,
+        sql: &str,
+        params: P,
+    ) -> Result<Vec<MessageDto>> {
+        let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query(params)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            out.push(self.decrypt_raw_message_tuple(row)?);
+            out.push(Self::decrypt_raw_message_tuple_with_cipher(cipher, row)?);
         }
         Ok(out)
     }
 
-    pub fn get_message(&self, thread_id: &str, msg_id: &str) -> Result<Option<MessageDto>> {
-        let mut msgs = self.query_messages(
+    fn query_messages<P: rusqlite::Params>(&self, sql: &str, params: P) -> Result<Vec<MessageDto>> {
+        Self::query_messages_with_conn(&self.conn, &self.cipher, sql, params)
+    }
+
+    fn get_message_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        thread_id: &str,
+        msg_id: &str,
+    ) -> Result<Option<MessageDto>> {
+        let mut msgs = Self::query_messages_with_conn(
+            conn,
+            cipher,
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
              FROM messages WHERE thread_id = ?1 AND msg_id = ?2 LIMIT 1",
             params![thread_id, msg_id],
         )?;
         Ok(msgs.pop())
+    }
+
+    pub fn get_message(&self, thread_id: &str, msg_id: &str) -> Result<Option<MessageDto>> {
+        Self::get_message_with_conn(&self.conn, &self.cipher, thread_id, msg_id)
+    }
+
+    fn count_poll_candidates_with_conn(conn: &Connection, thread_id: &str) -> Result<usize> {
+        let tid_candidates = poll_thread_id_candidates(thread_id, None);
+        let mut total = 0usize;
+        let mut stmt = conn.prepare(
+            "SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND (index_mask & 64) != 0",
+        )?;
+        for tid in &tid_candidates {
+            let count: i64 = stmt.query_row(params![tid], |r| r.get(0))?;
+            total = total.saturating_add(count.max(0) as usize);
+        }
+        Ok(total)
     }
 
     /// Resolves thread title, message timestamp, same-second album index, and stored
@@ -3136,10 +4091,7 @@ impl MessageStore {
         }
         tx.commit()?;
 
-        self.fts_conn.execute(
-            "DELETE FROM messages_fts WHERE thread_id = ?1 AND msg_id = ?2",
-            params![thread_id, msg_id],
-        )?;
+        self.fts.delete_row(thread_id, msg_id)?;
         Ok(affected > 0)
     }
 
@@ -3276,10 +4228,7 @@ impl MessageStore {
         }
         tx.commit()?;
 
-        self.fts_conn.execute(
-            "DELETE FROM messages_fts WHERE thread_id = ?1",
-            params![tid],
-        )?;
+        self.fts.delete_thread(tid)?;
 
         Ok(orphaned_paths)
     }
@@ -3469,7 +4418,14 @@ impl MessageStore {
     ) -> Result<Option<MessageDto>> {
         let mut_ts = self.next_local_mutation_ts()?;
         let affected = self.conn.execute(
-            "UPDATE messages SET is_pinned = ?3, updated_ts = ?4 WHERE thread_id = ?1 AND msg_id = ?2",
+            "UPDATE messages
+             SET is_pinned = ?3,
+                 index_mask = CASE
+                     WHEN ?3 = 1 AND is_recalled = 0 THEN (index_mask | 32)
+                     ELSE (index_mask & ~32)
+                 END,
+                 updated_ts = ?4
+             WHERE thread_id = ?1 AND msg_id = ?2",
             params![thread_id, msg_id, pinned as i64, mut_ts],
         )?;
         if affected == 0 {
@@ -4319,12 +5275,11 @@ impl MessageStore {
         Ok(())
     }
 
-    pub fn resolve_known_profiles(
-        &self,
+    fn resolve_known_profiles_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
     ) -> Result<std::collections::HashMap<String, (String, String)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, title, avatar FROM threads WHERE kind = 'direct'")?;
+        let mut stmt = conn.prepare("SELECT id, title, avatar FROM threads WHERE kind = 'direct'")?;
         let mut rows = stmt.query([])?;
         let mut map = std::collections::HashMap::new();
         while let Some(row) = rows.next()? {
@@ -4332,14 +5287,20 @@ impl MessageStore {
             let enc_title: String = row.get(1)?;
             let enc_avatar: String = row.get(2)?;
             let aad = thread_aad(&id);
-            if let Ok(title) = self.cipher.decrypt_str(&aad, &enc_title) {
-                let avatar = self.cipher.decrypt_str(&aad, &enc_avatar).unwrap_or_default();
+            if let Ok(title) = cipher.decrypt_str(&aad, &enc_title) {
+                let avatar = cipher.decrypt_str(&aad, &enc_avatar).unwrap_or_default();
                 if (!title.is_empty() && title != id) || !avatar.is_empty() {
                     map.insert(id, (title, avatar));
                 }
             }
         }
         Ok(map)
+    }
+
+    pub fn resolve_known_profiles(
+        &self,
+    ) -> Result<std::collections::HashMap<String, (String, String)>> {
+        Self::resolve_known_profiles_with_conn(&self.conn, &self.cipher)
     }
 
     pub fn resolve_known_titles(&self) -> Result<std::collections::HashMap<String, String>> {
@@ -4352,88 +5313,69 @@ impl MessageStore {
             .collect())
     }
 
+    fn list_thread_media_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<MessageDto>, Vec<MessageDto>)> {
+        let limit_i64 = limit as i64;
+        let media_rows = Self::query_messages_with_conn(
+            conn,
+            cipher,
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+             FROM messages
+             WHERE thread_id = ?1
+               AND is_recalled = 0
+               AND (index_mask & 3) != 0
+             ORDER BY ts DESC, msg_id DESC
+             LIMIT ?2",
+            params![thread_id, limit_i64],
+        )?;
+        let file_rows = Self::query_messages_with_conn(
+            conn,
+            cipher,
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+             FROM messages
+             WHERE thread_id = ?1
+               AND is_recalled = 0
+               AND (index_mask & 12) != 0
+             ORDER BY ts DESC, msg_id DESC
+             LIMIT ?2",
+            params![thread_id, limit_i64],
+        )?;
+        let normalize_rows = |rows: Vec<MessageDto>| -> Vec<MessageDto> {
+            let mut out = Vec::with_capacity(rows.len());
+            for mut m in rows {
+                let Some(raw_url) = m.attachment_url.as_deref() else {
+                    continue;
+                };
+                let Ok(normalized_url) = crate::session::normalize_allowed_media_url(raw_url) else {
+                    continue;
+                };
+                let url_str = normalized_url.to_string();
+                let url_lower = url_str.to_lowercase();
+                if url_lower.contains("/reminder_") || url_lower.contains("/reminder-") {
+                    continue;
+                }
+                m.attachment_url = Some(url_str);
+                out.push(m);
+            }
+            out
+        };
+        Ok((normalize_rows(media_rows), normalize_rows(file_rows)))
+    }
+
     pub fn list_thread_media(
         &self,
         thread_id: &str,
         limit: usize,
     ) -> Result<(Vec<MessageDto>, Vec<MessageDto>)> {
-        let scan_limit = limit.saturating_mul(6).max(300) as i64;
-        let rows = self.query_messages(
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
-             FROM messages
-             WHERE thread_id = ?1
-               AND is_recalled = 0
-               AND attachment_url IS NOT NULL
-               AND attachment_url != ''
-               AND LOWER(msg_type) NOT IN ('chat.sticker', 'sticker', '35', '36')
-             ORDER BY ts DESC, msg_id DESC
-             LIMIT ?2",
-            params![thread_id, scan_limit],
-        )?;
-        let mut media = Vec::new();
-        let mut files = Vec::new();
-        for mut m in rows {
-            if media.len() >= limit && files.len() >= limit {
-                break;
-            }
-            let mt_lower = m.msg_type.to_lowercase();
-            if mt_lower.contains("sticker")
-                || mt_lower.contains("reminder")
-                || mt_lower.contains("poll")
-                || mt_lower == "chat.card"
-                || mt_lower.contains("recommended")
-                || mt_lower.contains("ecard")
-                || mt_lower.ends_with(".link")
-                || matches!(
-                    mt_lower.as_str(),
-                    "chat.link"
-                        | "share.link"
-                        | "link"
-                        | "chat.location"
-                        | "chat.location.new"
-                        | "chat.recommended"
-                        | "chat.ecard"
-                )
-                || matches!(m.msg_type.as_str(), "5" | "35" | "36" | "38" | "43")
-            {
-                continue;
-            }
-            let Some(raw_url) = m.attachment_url.as_deref() else {
-                continue;
-            };
-            let Ok(normalized_url) = crate::session::normalize_allowed_media_url(raw_url) else {
-                continue;
-            };
-            let url_str = normalized_url.to_string();
-            let url_lower = url_str.to_lowercase();
-            if url_lower.contains("/reminder_") || url_lower.contains("/reminder-") {
-                continue;
-            }
-            m.attachment_url = Some(url_str);
-            let is_img_or_video = m.msg_type.contains("photo")
-                || m.msg_type == "2"
-                || m.msg_type.contains("video")
-                || m.msg_type == "4"
-                || m.msg_type == "44"
-                || m.msg_type.contains("gif")
-                || [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mp4", ".mov", ".webm"]
-                    .iter()
-                    .any(|ext| url_lower.contains(ext));
-            if is_img_or_video {
-                if media.len() < limit {
-                    media.push(m);
-                }
-            } else if files.len() < limit {
-                files.push(m);
-            }
-        }
-        Ok((media, files))
+        Self::list_thread_media_with_conn(&self.conn, &self.cipher, thread_id, limit)
     }
 
-    pub fn get_thread_kind(&self, thread_id: &str) -> Result<Option<ThreadKind>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT kind FROM threads WHERE id = ?1 LIMIT 1")?;
+    fn get_thread_kind_with_conn(conn: &Connection, thread_id: &str) -> Result<Option<ThreadKind>> {
+        let mut stmt = conn.prepare("SELECT kind FROM threads WHERE id = ?1 LIMIT 1")?;
         let kind_str: Option<String> = stmt
             .query_map(params![thread_id], |r| r.get(0))?
             .next()
@@ -4445,27 +5387,39 @@ impl MessageStore {
         }))
     }
 
-    pub fn list_thread_links(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageDto>> {
-        let scan_limit = limit.saturating_mul(10).max(400) as i64;
-        let rows = self.query_messages(
+    pub fn get_thread_kind(&self, thread_id: &str) -> Result<Option<ThreadKind>> {
+        Self::get_thread_kind_with_conn(&self.conn, thread_id)
+    }
+
+    fn list_thread_links_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageDto>> {
+        let rows = Self::query_messages_with_conn(
+            conn,
+            cipher,
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
              FROM messages
-             WHERE thread_id = ?1 AND is_recalled = 0
+             WHERE thread_id = ?1
+               AND is_recalled = 0
+               AND (index_mask & 16) != 0
              ORDER BY ts DESC, msg_id DESC
              LIMIT ?2",
-            params![thread_id, scan_limit],
+            params![thread_id, limit as i64],
         )?;
-        let mut links = Vec::new();
-        for m in rows {
-            if links.len() >= limit {
-                break;
-            }
-            let lower = m.text.to_ascii_lowercase();
-            if lower.contains("http://") || lower.contains("https://") {
-                links.push(m);
-            }
-        }
-        Ok(links)
+        Ok(rows
+            .into_iter()
+            .filter(|m| {
+                let lower = m.text.to_ascii_lowercase();
+                lower.contains("http://") || lower.contains("https://")
+            })
+            .collect())
+    }
+
+    pub fn list_thread_links(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageDto>> {
+        Self::list_thread_links_with_conn(&self.conn, &self.cipher, thread_id, limit)
     }
 
     pub fn list_chat_folders(&self) -> Result<Vec<ChatFolderDto>> {
@@ -4674,11 +5628,20 @@ impl MessageStore {
         Ok(out)
     }
 
-    pub fn list_pinned_messages(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageDto>> {
-        let mut msgs = self.query_messages(
+    fn list_pinned_messages_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageDto>> {
+        let mut msgs = Self::query_messages_with_conn(
+            conn,
+            cipher,
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
              FROM messages
-             WHERE thread_id = ?1 AND is_pinned = 1 AND is_recalled = 0
+             WHERE thread_id = ?1
+               AND is_recalled = 0
+               AND (index_mask & 32) != 0
              ORDER BY ts DESC, msg_id DESC
              LIMIT ?2",
             params![thread_id, limit as i64],
@@ -4687,8 +5650,13 @@ impl MessageStore {
         Ok(msgs)
     }
 
-    pub fn load_messages_before(
-        &self,
+    pub fn list_pinned_messages(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageDto>> {
+        Self::list_pinned_messages_with_conn(&self.conn, &self.cipher, thread_id, limit)
+    }
+
+    fn load_messages_before_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
         thread_id: &str,
         before_ts: Option<i64>,
         before_msg_id: Option<&str>,
@@ -4696,7 +5664,9 @@ impl MessageStore {
     ) -> Result<Vec<MessageDto>> {
         let cutoff_ts = before_ts.unwrap_or(i64::MAX);
         let mut msgs = match before_msg_id.filter(|s| !s.trim().is_empty()) {
-            Some(cutoff_id) if before_ts.is_some() => self.query_messages(
+            Some(cutoff_id) if before_ts.is_some() => Self::query_messages_with_conn(
+                conn,
+                cipher,
                 "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
                  FROM messages
                  WHERE thread_id = ?1 AND (ts < ?2 OR (ts = ?2 AND msg_id < ?3))
@@ -4704,7 +5674,9 @@ impl MessageStore {
                  LIMIT ?4",
                 params![thread_id, cutoff_ts, cutoff_id, limit as i64],
             )?,
-            _ => self.query_messages(
+            _ => Self::query_messages_with_conn(
+                conn,
+                cipher,
                 "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
                  FROM messages
                  WHERE thread_id = ?1 AND ts < ?2
@@ -4717,6 +5689,23 @@ impl MessageStore {
         Ok(msgs)
     }
 
+    pub fn load_messages_before(
+        &self,
+        thread_id: &str,
+        before_ts: Option<i64>,
+        before_msg_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MessageDto>> {
+        Self::load_messages_before_with_conn(
+            &self.conn,
+            &self.cipher,
+            thread_id,
+            before_ts,
+            before_msg_id,
+            limit,
+        )
+    }
+
     pub fn load_messages(
         &self,
         thread_id: &str,
@@ -4726,8 +5715,11 @@ impl MessageStore {
         self.load_messages_before(thread_id, before_ts, None, limit)
     }
 
-    pub fn oldest_server_msg_id(&self, thread_id: &str) -> Result<Option<(i64, String)>> {
-        let mut stmt = self.conn.prepare(
+    fn oldest_server_msg_id_with_conn(
+        conn: &Connection,
+        thread_id: &str,
+    ) -> Result<Option<(i64, String)>> {
+        let mut stmt = conn.prepare(
             "SELECT ts, msg_id FROM messages
              WHERE thread_id = ?1
                AND msg_id NOT LIKE 'local-%'
@@ -4743,18 +5735,22 @@ impl MessageStore {
         }
     }
 
-    /// Load messages starting from a historical timestamp (with `context_before` earlier messages
-    /// and up to `max_after` messages from `target_ts` onward), returning `(messages, has_newer)`
-    /// where `has_newer` is `true` iff additional messages exist after the returned slice.
-    pub fn load_messages_around_with_meta(
-        &self,
+    pub fn oldest_server_msg_id(&self, thread_id: &str) -> Result<Option<(i64, String)>> {
+        Self::oldest_server_msg_id_with_conn(&self.conn, thread_id)
+    }
+
+    fn load_messages_around_with_meta_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
         thread_id: &str,
         target_ts: i64,
         context_before: usize,
         max_after: usize,
     ) -> Result<(Vec<MessageDto>, bool)> {
         let mut msgs = if context_before > 0 {
-            let mut before = self.query_messages(
+            let mut before = Self::query_messages_with_conn(
+                conn,
+                cipher,
                 "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
                  FROM messages WHERE thread_id = ?1 AND ts < ?2
                  ORDER BY ts DESC, msg_id DESC LIMIT ?3",
@@ -4767,7 +5763,9 @@ impl MessageStore {
         };
 
         let fetch_after = i64::try_from(max_after.saturating_add(1)).unwrap_or(i64::MAX);
-        let mut after = self.query_messages(
+        let mut after = Self::query_messages_with_conn(
+            conn,
+            cipher,
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
              FROM messages WHERE thread_id = ?1 AND ts >= ?2
              ORDER BY ts ASC, msg_id ASC LIMIT ?3",
@@ -4779,6 +5777,26 @@ impl MessageStore {
         }
         msgs.extend(after);
         Ok((msgs, has_newer))
+    }
+
+    /// Load messages starting from a historical timestamp (with `context_before` earlier messages
+    /// and up to `max_after` messages from `target_ts` onward), returning `(messages, has_newer)`
+    /// where `has_newer` is `true` iff additional messages exist after the returned slice.
+    pub fn load_messages_around_with_meta(
+        &self,
+        thread_id: &str,
+        target_ts: i64,
+        context_before: usize,
+        max_after: usize,
+    ) -> Result<(Vec<MessageDto>, bool)> {
+        Self::load_messages_around_with_meta_with_conn(
+            &self.conn,
+            &self.cipher,
+            thread_id,
+            target_ts,
+            context_before,
+            max_after,
+        )
     }
 
     /// Load messages starting from a historical timestamp (with `context_before` earlier messages
@@ -4795,9 +5813,61 @@ impl MessageStore {
         Ok(msgs)
     }
 
-    /// Accent-insensitive full-text search across decrypted in-memory index (`Ctrl+K`),
-    /// combining FTS5 prefix search with Hangul/CJK substring and Korean Choseong matching.
-    pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
+    fn search_messages_fallback_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        raw_tokens: &[String],
+        has_choseong_token: bool,
+        safe_limit: usize,
+    ) -> Result<Vec<MessageDto>> {
+        let mut stmt = conn.prepare(
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+             FROM messages
+             WHERE is_recalled = 0
+             ORDER BY ts DESC, msg_id DESC
+             LIMIT ?1",
+        )?;
+        let mut rows = stmt.query(params![FTS_FALLBACK_SCAN_LIMIT])?;
+        let mut results = Vec::with_capacity(safe_limit.min(64));
+        while let Some(row) = rows.next()? {
+            let dto = Self::decrypt_raw_message_tuple_with_cipher(cipher, row)?;
+            let sender_norm = strip_vi_accents(&dto.sender_name);
+            let text_norm = strip_vi_accents(&dto.text);
+            let matched = if !has_choseong_token {
+                raw_tokens.iter().all(|tok| {
+                    text_norm.contains(tok.as_str()) || sender_norm.contains(tok.as_str())
+                })
+            } else {
+                let sender_cho = extract_korean_choseong(&sender_norm);
+                let text_cho = extract_korean_choseong(&text_norm);
+                raw_tokens.iter().all(|tok| {
+                    if is_korean_choseong_query(tok) {
+                        text_norm.contains(tok.as_str())
+                            || sender_norm.contains(tok.as_str())
+                            || text_cho.contains(tok.as_str())
+                            || sender_cho.contains(tok.as_str())
+                    } else {
+                        text_norm.contains(tok.as_str()) || sender_norm.contains(tok.as_str())
+                    }
+                })
+            };
+            if matched {
+                results.push(dto);
+                if results.len() >= safe_limit {
+                    break;
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    fn search_messages_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        fts: &SharedFts,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageDto>> {
         let safe_limit = limit.clamp(1, 200);
         let safe_limit_i64 = safe_limit as i64;
         let clean = strip_vi_accents(query);
@@ -4821,61 +5891,37 @@ impl MessageStore {
         let is_cjk_or_hangul = contains_cjk_or_hangul(&clean);
         let has_choseong_token = raw_tokens.iter().any(|t| is_korean_choseong_query(t));
 
+        // If background FTS5 warm-up has not completed yet (e.g. Ctrl+K pressed during the
+        // first 1-2s after startup), serve immediate results via lightweight WAL fallback scan.
+        if !fts.is_ready() {
+            return Self::search_messages_fallback_with_conn(
+                conn,
+                cipher,
+                &raw_tokens,
+                has_choseong_token,
+                safe_limit,
+            );
+        }
+
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut ranked: Vec<(i64, String, String)> = Vec::new();
 
-        // 1. Fast FTS5 prefix query for Latin/Vietnamese and word-initial hits.
-        let fts_tokens: Vec<String> = raw_tokens.iter().map(|t| format!("\"{t}\"*")).collect();
-        let fts_query = fts_tokens.join(" ");
         {
-            let mut stmt = self.fts_conn.prepare(
-                "SELECT thread_id, msg_id, CAST(ts AS INTEGER)
-                 FROM messages_fts
-                 WHERE messages_fts MATCH ?1
-                 ORDER BY CAST(ts AS INTEGER) DESC LIMIT ?2",
-            )?;
-            let rows = stmt
-                .query_map(params![fts_query, safe_limit_i64], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            for (tid, mid, ts) in rows {
-                if seen.insert((tid.clone(), mid.clone())) {
-                    ranked.push((ts, tid, mid));
-                }
-            }
-        }
+            let guard = fts.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let fts_conn = &guard.conn;
 
-        // 2. Substring + Korean Choseong scan across in-memory `messages_fts` when query
-        //    contains Hangul/CJK, contains Korean Choseong tokens, or FTS5 returned < limit.
-        if is_cjk_or_hangul || has_choseong_token || ranked.len() < safe_limit {
-            if !has_choseong_token {
-                let mut clauses = Vec::with_capacity(raw_tokens.len());
-                for idx in 1..=raw_tokens.len() {
-                    clauses.push(format!(
-                        "(INSTR(text_norm, ?{idx}) > 0 OR INSTR(sender_name, ?{idx}) > 0)"
-                    ));
-                }
-                let limit_param = raw_tokens.len() + 1;
-                let sql = format!(
+            // 1. Fast FTS5 prefix query for Latin/Vietnamese and word-initial hits.
+            let fts_tokens: Vec<String> = raw_tokens.iter().map(|t| format!("\"{t}\"*")).collect();
+            let fts_query = fts_tokens.join(" ");
+            {
+                let mut stmt = fts_conn.prepare(
                     "SELECT thread_id, msg_id, CAST(ts AS INTEGER)
                      FROM messages_fts
-                     WHERE {}
-                     ORDER BY CAST(ts AS INTEGER) DESC LIMIT ?{limit_param}",
-                    clauses.join(" AND ")
-                );
-                let mut stmt = self.fts_conn.prepare(&sql)?;
-                let mut sql_params: Vec<rusqlite::types::Value> = raw_tokens
-                    .iter()
-                    .map(|t| rusqlite::types::Value::Text(t.clone()))
-                    .collect();
-                sql_params.push(rusqlite::types::Value::Integer(safe_limit_i64));
+                     WHERE messages_fts MATCH ?1
+                     ORDER BY CAST(ts AS INTEGER) DESC LIMIT ?2",
+                )?;
                 let rows = stmt
-                    .query_map(rusqlite::params_from_iter(sql_params), |r| {
+                    .query_map(params![fts_query, safe_limit_i64], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -4888,55 +5934,96 @@ impl MessageStore {
                         ranked.push((ts, tid, mid));
                     }
                 }
-            } else {
-                let (choseong_tokens, plain_tokens): (Vec<&String>, Vec<&String>) = raw_tokens
-                    .iter()
-                    .partition(|t| is_korean_choseong_query(t));
-                let mut sql_params: Vec<rusqlite::types::Value> =
-                    Vec::with_capacity(plain_tokens.len());
-                let where_clause = if plain_tokens.is_empty() {
-                    String::new()
-                } else {
-                    let mut clauses = Vec::with_capacity(plain_tokens.len());
-                    for (i, tok) in plain_tokens.iter().enumerate() {
-                        let idx = i + 1;
+            }
+
+            // 2. Substring + Korean Choseong scan across in-memory `messages_fts` when query
+            //    contains Hangul/CJK, contains Korean Choseong tokens, or FTS5 returned < limit.
+            if is_cjk_or_hangul || has_choseong_token || ranked.len() < safe_limit {
+                if !has_choseong_token {
+                    let mut clauses = Vec::with_capacity(raw_tokens.len());
+                    for idx in 1..=raw_tokens.len() {
                         clauses.push(format!(
                             "(INSTR(text_norm, ?{idx}) > 0 OR INSTR(sender_name, ?{idx}) > 0)"
                         ));
-                        sql_params.push(rusqlite::types::Value::Text((*tok).clone()));
                     }
-                    format!("WHERE {}", clauses.join(" AND "))
-                };
-                let sql = format!(
-                    "SELECT thread_id, msg_id, CAST(ts AS INTEGER), sender_name, text_norm
-                     FROM messages_fts
-                     {where_clause}
-                     ORDER BY CAST(ts AS INTEGER) DESC"
-                );
-                let mut stmt = self.fts_conn.prepare(&sql)?;
-                let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
-                let mut matched_scan = 0usize;
-                while let Some(r) = rows.next()? {
-                    let tid: String = r.get(0)?;
-                    let mid: String = r.get(1)?;
-                    let ts: i64 = r.get(2)?;
-                    let sender_norm: String = r.get(3)?;
-                    let text_norm: String = r.get(4)?;
-                    let sender_cho = extract_korean_choseong(&sender_norm);
-                    let text_cho = extract_korean_choseong(&text_norm);
-                    let all_match = choseong_tokens.iter().all(|tok| {
-                        text_norm.contains(tok.as_str())
-                            || sender_norm.contains(tok.as_str())
-                            || text_cho.contains(tok.as_str())
-                            || sender_cho.contains(tok.as_str())
-                    });
-                    if all_match {
+                    let limit_param = raw_tokens.len() + 1;
+                    let sql = format!(
+                        "SELECT thread_id, msg_id, CAST(ts AS INTEGER)
+                         FROM messages_fts
+                         WHERE {}
+                         ORDER BY CAST(ts AS INTEGER) DESC LIMIT ?{limit_param}",
+                        clauses.join(" AND ")
+                    );
+                    let mut stmt = fts_conn.prepare(&sql)?;
+                    let mut sql_params: Vec<rusqlite::types::Value> = raw_tokens
+                        .iter()
+                        .map(|t| rusqlite::types::Value::Text(t.clone()))
+                        .collect();
+                    sql_params.push(rusqlite::types::Value::Integer(safe_limit_i64));
+                    let rows = stmt
+                        .query_map(rusqlite::params_from_iter(sql_params), |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)?,
+                            ))
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    for (tid, mid, ts) in rows {
                         if seen.insert((tid.clone(), mid.clone())) {
                             ranked.push((ts, tid, mid));
                         }
-                        matched_scan += 1;
-                        if matched_scan >= safe_limit {
-                            break;
+                    }
+                } else {
+                    let (choseong_tokens, plain_tokens): (Vec<&String>, Vec<&String>) = raw_tokens
+                        .iter()
+                        .partition(|t| is_korean_choseong_query(t));
+                    let mut sql_params: Vec<rusqlite::types::Value> =
+                        Vec::with_capacity(plain_tokens.len());
+                    let where_clause = if plain_tokens.is_empty() {
+                        String::new()
+                    } else {
+                        let mut clauses = Vec::with_capacity(plain_tokens.len());
+                        for (i, tok) in plain_tokens.iter().enumerate() {
+                            let idx = i + 1;
+                            clauses.push(format!(
+                                "(INSTR(text_norm, ?{idx}) > 0 OR INSTR(sender_name, ?{idx}) > 0)"
+                            ));
+                            sql_params.push(rusqlite::types::Value::Text((*tok).clone()));
+                        }
+                        format!("WHERE {}", clauses.join(" AND "))
+                    };
+                    let sql = format!(
+                        "SELECT thread_id, msg_id, CAST(ts AS INTEGER), sender_name, text_norm
+                         FROM messages_fts
+                         {where_clause}
+                         ORDER BY CAST(ts AS INTEGER) DESC"
+                    );
+                    let mut stmt = fts_conn.prepare(&sql)?;
+                    let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
+                    let mut matched_scan = 0usize;
+                    while let Some(r) = rows.next()? {
+                        let tid: String = r.get(0)?;
+                        let mid: String = r.get(1)?;
+                        let ts: i64 = r.get(2)?;
+                        let sender_norm: String = r.get(3)?;
+                        let text_norm: String = r.get(4)?;
+                        let sender_cho = extract_korean_choseong(&sender_norm);
+                        let text_cho = extract_korean_choseong(&text_norm);
+                        let all_match = choseong_tokens.iter().all(|tok| {
+                            text_norm.contains(tok.as_str())
+                                || sender_norm.contains(tok.as_str())
+                                || text_cho.contains(tok.as_str())
+                                || sender_cho.contains(tok.as_str())
+                        });
+                        if all_match {
+                            if seen.insert((tid.clone(), mid.clone())) {
+                                ranked.push((ts, tid, mid));
+                            }
+                            matched_scan += 1;
+                            if matched_scan >= safe_limit {
+                                break;
+                            }
                         }
                     }
                 }
@@ -4948,11 +6035,17 @@ impl MessageStore {
 
         let mut results = Vec::with_capacity(ranked.len());
         for (_ts, tid, mid) in ranked {
-            if let Some(msg) = self.get_message(&tid, &mid)? {
+            if let Some(msg) = Self::get_message_with_conn(conn, cipher, &tid, &mid)? {
                 results.push(msg);
             }
         }
         Ok(results)
+    }
+
+    /// Accent-insensitive full-text search across decrypted in-memory index (`Ctrl+K`),
+    /// combining FTS5 prefix search with Hangul/CJK substring and Korean Choseong matching.
+    pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
+        Self::search_messages_with_conn(&self.conn, &self.cipher, &self.fts, query, limit)
     }
 
     fn decode_media_object_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaObjectRecord> {
@@ -7221,6 +8314,8 @@ impl MessageStore {
         struct ExistingMsgMeta {
             is_recalled: i64,
             is_pinned: i64,
+            msg_type: String,
+            text: String,
             quote_json: Option<String>,
             reactions_json: String,
             attachment_url: Option<String>,
@@ -7267,7 +8362,7 @@ impl MessageStore {
                 .unwrap_or("");
             let existing: Option<ExistingMsgMeta> = tx
                 .query_row(
-                    "SELECT is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+                    "SELECT is_recalled, is_pinned, msg_type, text, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
                      FROM messages
                      WHERE thread_id = ?1 AND msg_id = ?2
                      LIMIT 1",
@@ -7276,11 +8371,13 @@ impl MessageStore {
                         Ok(ExistingMsgMeta {
                             is_recalled: r.get(0)?,
                             is_pinned: r.get(1)?,
-                            quote_json: r.get(2)?,
-                            reactions_json: r.get(3)?,
-                            attachment_url: r.get(4)?,
-                            attachment_name: r.get(5)?,
-                            cli_msg_id: r.get(6).unwrap_or_default(),
+                            msg_type: r.get(2)?,
+                            text: r.get(3)?,
+                            quote_json: r.get(4)?,
+                            reactions_json: r.get(5)?,
+                            attachment_url: r.get(6)?,
+                            attachment_name: r.get(7)?,
+                            cli_msg_id: r.get(8).unwrap_or_default(),
                         })
                     },
                 )
@@ -7303,6 +8400,23 @@ impl MessageStore {
                     } else {
                         m.text.as_str()
                     };
+                    let insert_index_mask = compute_message_index_mask(
+                        &m.msg_id,
+                        &m.msg_type,
+                        effective_text,
+                        m.is_recalled,
+                        m.is_pinned,
+                        if wipe_recalled {
+                            None
+                        } else {
+                            m.attachment_url.as_deref()
+                        },
+                        if wipe_recalled {
+                            None
+                        } else {
+                            m.attachment_name.as_deref()
+                        },
+                    );
                     let enc_sender_id = self.cipher.encrypt_str(&aad, &m.sender_id)?;
                     let enc_sender_name = self.cipher.encrypt_str(&aad, &m.sender_name)?;
                     let enc_text = self.cipher.encrypt_str(&aad, effective_text)?;
@@ -7319,8 +8433,8 @@ impl MessageStore {
                         self.cipher.encrypt_opt(&aad, m.attachment_name.as_deref())?
                     };
                     tx.execute(
-                        "INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, text_norm, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, updated_ts)
-                         VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0)",
+                        "INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, text_norm, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, updated_ts, index_mask)
+                         VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16)",
                         params![
                             m.msg_id,
                             m.thread_id,
@@ -7337,6 +8451,7 @@ impl MessageStore {
                             enc_att_url,
                             enc_att_name,
                             incoming_cli_msg_id,
+                            insert_index_mask,
                         ],
                     )?;
                     if !m.is_outgoing {
@@ -7367,7 +8482,7 @@ impl MessageStore {
                         if keep_recalled {
                             tx.execute(
                                 "UPDATE messages
-                                 SET is_recalled = 1
+                                 SET is_recalled = 1, index_mask = (index_mask & 64)
                                  WHERE thread_id = ?1 AND msg_id = ?2",
                                 params![m.thread_id, m.msg_id],
                             )?;
@@ -7376,7 +8491,7 @@ impl MessageStore {
                                 self.cipher.encrypt_str(&aad, "[Tin nhắn đã thu hồi]")?;
                             tx.execute(
                                 "UPDATE messages
-                                 SET is_recalled = 1, text = ?3, quote_json = NULL, attachment_url = NULL, attachment_name = NULL
+                                 SET is_recalled = 1, text = ?3, quote_json = NULL, attachment_url = NULL, attachment_name = NULL, index_mask = (index_mask & 64)
                                  WHERE thread_id = ?1 AND msg_id = ?2",
                                 params![m.thread_id, m.msg_id, enc_text],
                             )?;
@@ -7453,6 +8568,39 @@ impl MessageStore {
                         None
                     };
 
+                    let merged_card_update: Option<(String, String)> = if m
+                        .msg_type
+                        .eq_ignore_ascii_case("chat.card")
+                        && m.attachment_name
+                            .as_deref()
+                            .is_some_and(|s| s.starts_with("teza-card:"))
+                    {
+                        let cur_att_plain = cur
+                            .attachment_name
+                            .as_deref()
+                            .and_then(|s| self.cipher.decrypt_or_legacy(&aad, s).ok());
+                        if cur_att_plain
+                            .as_deref()
+                            .is_some_and(|s| s.starts_with("teza-card:"))
+                        {
+                            merge_contact_card_attachment_name(
+                                cur_att_plain.as_deref(),
+                                m.attachment_name.as_deref(),
+                            )
+                            .filter(|(merged_att, _)| {
+                                cur_att_plain.as_deref() != Some(merged_att.as_str())
+                                    || !cur.msg_type.eq_ignore_ascii_case("chat.card")
+                            })
+                        } else {
+                            // Upgrade legacy cached `chat.recommended` row to structured `chat.card`.
+                            m.attachment_name
+                                .as_ref()
+                                .map(|att| (att.clone(), m.text.clone()))
+                        }
+                    } else {
+                        None
+                    };
+
                     if pin_upgraded
                         || fill_quote
                         || fill_att_url
@@ -7460,6 +8608,7 @@ impl MessageStore {
                         || upgrade_reactions
                         || fill_cli_msg_id
                         || merged_poll_att_name.is_some()
+                        || merged_card_update.is_some()
                     {
                         let new_pinned = (cur.is_pinned != 0 || m.is_pinned) as i64;
                         let new_quote = if fill_quote {
@@ -7478,12 +8627,68 @@ impl MessageStore {
                         } else {
                             cur.reactions_json
                         };
-                        let new_att_url = if fill_att_url {
+                        let cur_att_url_plain = cur
+                            .attachment_url
+                            .as_deref()
+                            .and_then(|s| self.cipher.decrypt_or_legacy(&aad, s).ok());
+                        let cur_att_name_plain = cur
+                            .attachment_name
+                            .as_deref()
+                            .and_then(|s| self.cipher.decrypt_or_legacy(&aad, s).ok());
+                        let new_msg_type = if merged_card_update.is_some() {
+                            "chat.card".to_string()
+                        } else {
+                            cur.msg_type.clone()
+                        };
+                        let new_att_url_plain = if merged_card_update.is_some() {
+                            None
+                        } else if fill_att_url {
+                            m.attachment_url.clone()
+                        } else {
+                            cur_att_url_plain
+                        };
+                        let new_att_name_plain = if let Some((ref card_att, _)) = merged_card_update {
+                            Some(card_att.clone())
+                        } else if let Some(ref poll_att) = merged_poll_att_name {
+                            Some(poll_att.clone())
+                        } else if fill_att_name {
+                            m.attachment_name.clone()
+                        } else {
+                            cur_att_name_plain
+                        };
+                        let cur_text_plain = self
+                            .cipher
+                            .decrypt_or_legacy(&aad, &cur.text)
+                            .unwrap_or_default();
+                        let new_text_plain = if let Some((_, ref card_text)) = merged_card_update {
+                            card_text.clone()
+                        } else {
+                            cur_text_plain
+                        };
+                        let new_index_mask = compute_message_index_mask(
+                            &m.msg_id,
+                            &new_msg_type,
+                            &new_text_plain,
+                            false,
+                            new_pinned != 0,
+                            new_att_url_plain.as_deref(),
+                            new_att_name_plain.as_deref(),
+                        );
+                        let new_text = if merged_card_update.is_some() {
+                            self.cipher.encrypt_str(&aad, &new_text_plain)?
+                        } else {
+                            cur.text
+                        };
+                        let new_att_url = if merged_card_update.is_some() {
+                            None
+                        } else if fill_att_url {
                             self.cipher.encrypt_opt(&aad, m.attachment_url.as_deref())?
                         } else {
                             cur.attachment_url
                         };
-                        let new_att_name = if let Some(ref poll_att) = merged_poll_att_name {
+                        let new_att_name = if let Some((ref card_att, _)) = merged_card_update {
+                            self.cipher.encrypt_opt(&aad, Some(card_att.as_str()))?
+                        } else if let Some(ref poll_att) = merged_poll_att_name {
                             self.cipher.encrypt_opt(&aad, Some(poll_att.as_str()))?
                         } else if fill_att_name {
                             self.cipher
@@ -7499,7 +8704,8 @@ impl MessageStore {
                         tx.execute(
                             "UPDATE messages
                              SET is_pinned = ?3, quote_json = ?4, reactions_json = ?5,
-                                 attachment_url = ?6, attachment_name = ?7, cli_msg_id = ?8
+                                 attachment_url = ?6, attachment_name = ?7, cli_msg_id = ?8,
+                                 index_mask = ?9, msg_type = ?10, text = ?11
                              WHERE thread_id = ?1 AND msg_id = ?2",
                             params![
                                 m.thread_id,
@@ -7510,6 +8716,9 @@ impl MessageStore {
                                 new_att_url,
                                 new_att_name,
                                 new_cli_msg_id,
+                                new_index_mask,
+                                new_msg_type,
+                                new_text,
                             ],
                         )?;
                         applied_count += 1;
@@ -7651,32 +8860,7 @@ impl MessageStore {
         tx.commit()?;
 
         if !fts_deletes.is_empty() || !fts_updates.is_empty() {
-            let fts_tx = self.fts_conn.unchecked_transaction()?;
-            for (tid, mid_opt) in fts_deletes {
-                if let Some(mid) = mid_opt {
-                    fts_tx.execute(
-                        "DELETE FROM messages_fts WHERE thread_id = ?1 AND msg_id = ?2",
-                        params![tid, mid],
-                    )?;
-                } else {
-                    fts_tx.execute(
-                        "DELETE FROM messages_fts WHERE thread_id = ?1",
-                        params![tid],
-                    )?;
-                }
-            }
-            for (mid, tid, ts, sender_norm, text_norm) in fts_updates {
-                fts_tx.execute(
-                    "DELETE FROM messages_fts WHERE thread_id = ?1 AND msg_id = ?2",
-                    params![tid, mid],
-                )?;
-                fts_tx.execute(
-                    "INSERT INTO messages_fts (msg_id, thread_id, ts, sender_name, text_norm)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![mid, tid, ts, sender_norm, text_norm],
-                )?;
-            }
-            fts_tx.commit()?;
+            self.fts.apply_batch(&fts_deletes, &fts_updates)?;
         }
 
         report.applied_messages = applied_count;
@@ -17523,6 +18707,477 @@ mod tests {
         assert!(media_items.is_empty());
         assert!(file_items.is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_mask_backfill_partial_indexes_and_mutations_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "litechat-store-index-mask-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("index_mask.db");
+        let mut store = MessageStore::open(&db_path).unwrap();
+        let t_base = 1_700_600_000_000i64;
+
+        // 1. Insert representative rows covering all 7 bits + exclusions
+        let rows = vec![
+            MessageDto {
+                msg_id: "m-file-deep".into(),
+                cli_msg_id: None,
+                thread_id: "t-mask".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: "[Tập tin] proposal.pdf".into(),
+                msg_type: "share.file".into(),
+                ts: t_base,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: Some("https://f.zdn.vn/proposal.pdf".into()),
+                attachment_name: Some("proposal.pdf".into()),
+            },
+            MessageDto {
+                msg_id: "m-voice".into(),
+                cli_msg_id: None,
+                thread_id: "t-mask".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: "[Tin nhắn thoại]".into(),
+                msg_type: "chat.voice".into(),
+                ts: t_base + 1_000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: Some("https://f.zdn.vn/voice.aac".into()),
+                attachment_name: Some("voice.aac".into()),
+            },
+            MessageDto {
+                msg_id: "m-video".into(),
+                cli_msg_id: None,
+                thread_id: "t-mask".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: "[Video]".into(),
+                msg_type: "chat.video".into(),
+                ts: t_base + 2_000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: Some("https://f.zdn.vn/clip.mp4".into()),
+                attachment_name: Some("clip.mp4".into()),
+            },
+            MessageDto {
+                msg_id: "m-link-pin".into(),
+                cli_msg_id: None,
+                thread_id: "t-mask".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: "Xem tài liệu tại https://docs.teza.app/guide".into(),
+                msg_type: "chat.text".into(),
+                ts: t_base + 3_000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: true,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            },
+            MessageDto {
+                msg_id: "poll-999".into(),
+                cli_msg_id: None,
+                thread_id: "t-mask".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: "[Bình chọn] Chọn ngày họp".into(),
+                msg_type: "chat.poll".into(),
+                ts: t_base + 4_000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: Some("teza-poll:{\"poll_id\":999}".into()),
+            },
+            MessageDto {
+                msg_id: "m-card".into(),
+                cli_msg_id: None,
+                thread_id: "t-mask".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: "Danh thiếp: Minh".into(),
+                msg_type: "chat.card".into(),
+                ts: t_base + 5_000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: Some("teza-card:{\"userId\":\"123\"}".into()),
+            },
+        ];
+        for r in &rows {
+            store.upsert_message(r).unwrap();
+        }
+        // Insert 350 newer photos to verify deep file is never truncated by a scan cap
+        for i in 0..350i64 {
+            store
+                .upsert_message(&MessageDto {
+                    msg_id: format!("m-photo-{i:03}"),
+                    cli_msg_id: None,
+                    thread_id: "t-mask".into(),
+                    sender_id: "u1".into(),
+                    sender_name: "An".into(),
+                    text: "[Hình ảnh]".into(),
+                    msg_type: "chat.photo".into(),
+                    ts: t_base + 10_000 + i * 1_000,
+                    is_outgoing: false,
+                    is_recalled: false,
+                    is_pinned: false,
+                    quote: None,
+                    reactions: Vec::new(),
+                    attachment_url: Some(format!("https://f.zdn.vn/p-{i}.jpg")),
+                    attachment_name: None,
+                })
+                .unwrap();
+        }
+
+        let mask_of = |s: &MessageStore, mid: &str| -> i64 {
+            s.conn
+                .query_row(
+                    "SELECT index_mask FROM messages WHERE thread_id = 't-mask' AND msg_id = ?1",
+                    params![mid],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(mask_of(&store, "m-file-deep"), MSG_INDEX_FILE);
+        assert_eq!(mask_of(&store, "m-voice"), MSG_INDEX_VOICE);
+        assert_eq!(mask_of(&store, "m-video"), MSG_INDEX_VIDEO);
+        assert_eq!(mask_of(&store, "m-photo-000"), MSG_INDEX_PHOTO);
+        assert_eq!(mask_of(&store, "m-link-pin"), MSG_INDEX_LINK | MSG_INDEX_PINNED);
+        assert_eq!(mask_of(&store, "poll-999"), MSG_INDEX_POLL);
+        assert_eq!(mask_of(&store, "m-card"), 0);
+
+        // 2. Verify SQLite uses partial indexes via EXPLAIN QUERY PLAN
+        let explain = |sql: &str| -> String {
+            let mut stmt = store.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let details: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect();
+            details.join(" | ")
+        };
+        assert!(
+            explain("SELECT msg_id FROM messages WHERE thread_id = 't-mask' AND is_recalled = 0 AND (index_mask & 3) != 0 ORDER BY ts DESC, msg_id DESC LIMIT 20")
+                .contains("idx_messages_mask_photo_video")
+        );
+        assert!(
+            explain("SELECT msg_id FROM messages WHERE thread_id = 't-mask' AND is_recalled = 0 AND (index_mask & 12) != 0 ORDER BY ts DESC, msg_id DESC LIMIT 20")
+                .contains("idx_messages_mask_file_voice")
+        );
+        assert!(
+            explain("SELECT msg_id FROM messages WHERE thread_id = 't-mask' AND is_recalled = 0 AND (index_mask & 16) != 0 ORDER BY ts DESC, msg_id DESC LIMIT 20")
+                .contains("idx_messages_mask_link")
+        );
+        assert!(
+            explain("SELECT msg_id FROM messages WHERE thread_id = 't-mask' AND is_recalled = 0 AND (index_mask & 32) != 0 ORDER BY ts DESC, msg_id DESC LIMIT 20")
+                .contains("idx_messages_mask_pinned")
+        );
+        assert!(
+            explain("SELECT msg_id FROM messages WHERE thread_id = 't-mask' AND (index_mask & 64) != 0 ORDER BY ts ASC, msg_id ASC")
+                .contains("idx_messages_mask_poll")
+        );
+
+        // 3. Deep file is found immediately even past 350 newer photos
+        let (media, files) = store.list_thread_media("t-mask", 20).unwrap();
+        assert_eq!(media.len(), 20);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].msg_id, "m-voice");
+        assert_eq!(files[1].msg_id, "m-file-deep");
+
+        // 4. Pin/unpin and recall mutate index_mask accurately
+        store.set_message_pinned("t-mask", "m-link-pin", false).unwrap();
+        assert_eq!(mask_of(&store, "m-link-pin"), MSG_INDEX_LINK);
+        assert!(store.list_pinned_messages("t-mask", 10).unwrap().is_empty());
+
+        store.set_message_pinned("t-mask", "m-video", true).unwrap();
+        assert_eq!(mask_of(&store, "m-video"), MSG_INDEX_VIDEO | MSG_INDEX_PINNED);
+        assert_eq!(store.list_pinned_messages("t-mask", 10).unwrap().len(), 1);
+
+        store.mark_recalled("t-mask", "m-video").unwrap();
+        assert_eq!(mask_of(&store, "m-video"), 0);
+        assert!(store.list_pinned_messages("t-mask", 10).unwrap().is_empty());
+
+        // 5. Simulate legacy DB (all index_mask = 0 + no sentinel) and verify Rust backfill on reopen
+        store
+            .conn
+            .execute_batch(
+                "UPDATE messages SET index_mask = 0;
+                 DELETE FROM store_meta WHERE k = 'backfilled_index_mask_v1';",
+            )
+            .unwrap();
+        drop(store);
+
+        let reopened = MessageStore::open(&db_path).unwrap();
+        assert_eq!(mask_of(&reopened, "m-file-deep"), MSG_INDEX_FILE);
+        assert_eq!(mask_of(&reopened, "m-voice"), MSG_INDEX_VOICE);
+        assert_eq!(mask_of(&reopened, "m-video"), 0); // recalled stays 0
+        assert_eq!(mask_of(&reopened, "m-link-pin"), MSG_INDEX_LINK);
+        assert_eq!(mask_of(&reopened, "poll-999"), MSG_INDEX_POLL);
+        assert_eq!(reopened.list_thread_links("t-mask", 10).unwrap().len(), 1);
+        let (_, files_after) = reopened.list_thread_media("t-mask", 10).unwrap();
+        assert_eq!(files_after.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_reader_pool_reads_concurrently_and_async_fts_warmup_preserves_live_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "litechat-store-wal-fts-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("wal_fts.db");
+        let t_base = 1_700_700_000_000i64;
+
+        // 1. Seed a file-backed DB with 620 messages (spans >1 warm-up batch of 500)
+        {
+            let mut store = MessageStore::open(&db_path).unwrap();
+            store
+                .upsert_thread(&ThreadDto {
+                    id: "t-wal".into(),
+                    title: "Nhóm WAL".into(),
+                    avatar: String::new(),
+                    kind: ThreadKind::Group,
+                    last_preview: "Xin chào".into(),
+                    last_ts: t_base + 700_000,
+                    unread_count: 0,
+                    is_pinned: false,
+                    is_muted: false,
+                    last_read_in_ts: 0,
+                    peer_read_ts: 0,
+                    muted_until_ts: 0,
+                    is_archived: false,
+                })
+                .unwrap();
+            for i in 0..620i64 {
+                let text = match i {
+                    10 => "Báo cáo mật khẩu dự án Alpha cũ".to_string(),
+                    20 => "Tin nhắn sẽ bị xóa trước khi FTS warm-up xong".to_string(),
+                    615 => "안녕하세요 팀장님 회의 일정".to_string(),
+                    _ => format!("Tin nhắn thường số {i}"),
+                };
+                store
+                    .upsert_message(&MessageDto {
+                        msg_id: format!("m-{i:04}"),
+                        cli_msg_id: None,
+                        thread_id: "t-wal".into(),
+                        sender_id: "u1".into(),
+                        sender_name: "An".into(),
+                        text,
+                        msg_type: "chat.text".into(),
+                        ts: t_base + i * 1_000,
+                        is_outgoing: false,
+                        is_recalled: false,
+                        is_pinned: i == 10,
+                        quote: None,
+                        reactions: Vec::new(),
+                        attachment_url: None,
+                        attachment_name: None,
+                    })
+                    .unwrap();
+            }
+        }
+
+        // 2. Reopen in deferred-FTS mode: instant open, status == Pending
+        let mut store = MessageStore::open_deferred_fts(&db_path).unwrap();
+        assert_eq!(store.fts_warmup_status(), FtsWarmupStatus::Pending);
+        let reader = store.create_reader().unwrap();
+        assert_eq!(reader.fts_warmup_status(), FtsWarmupStatus::Pending);
+
+        // 3. Fallback search works immediately BEFORE FTS warm-up starts (Vietnamese + Korean Choseong)
+        let fb_vi = reader.search_messages("du an alpha", 10).unwrap();
+        assert_eq!(fb_vi.len(), 1);
+        assert_eq!(fb_vi[0].msg_id, "m-0010");
+        let fb_ko = reader.search_messages("ㅎㅇ", 10).unwrap();
+        assert!(fb_ko.iter().any(|m| m.msg_id == "m-0615"));
+
+        // 4. Live write + live delete while Pending/Warming must survive background warm-up
+        store
+            .upsert_message(&MessageDto {
+                msg_id: "m-live-new".into(),
+                cli_msg_id: None,
+                thread_id: "t-wal".into(),
+                sender_id: "me".into(),
+                sender_name: "Bạn".into(),
+                text: "Ghi chú nóng trong lúc khởi động".into(),
+                msg_type: "chat.text".into(),
+                ts: t_base + 900_000,
+                is_outgoing: true,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            })
+            .unwrap();
+        assert!(store.delete_message("t-wal", "m-0020").unwrap());
+
+        // 5. Concurrent WAL read while writer holds an open write transaction
+        {
+            let tx = store.conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            // Reader must NOT block or fail while writer holds the WAL write lock!
+            let threads = reader.list_threads(FolderFilter::All).unwrap();
+            assert_eq!(threads.len(), 1);
+            let page = reader.load_messages_before("t-wal", None, None, 20).unwrap();
+            assert_eq!(page.len(), 20);
+            let pins = reader.list_pinned_messages("t-wal", 10).unwrap();
+            assert_eq!(pins.len(), 1);
+            assert_eq!(pins[0].msg_id, "m-0010");
+            tx.rollback().unwrap();
+        }
+
+        // 6. Launch background FTS5 warm-up and wait until Ready
+        assert!(store.spawn_background_fts_warmup());
+        assert!(!store.spawn_background_fts_warmup()); // idempotent
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while store.fts_warmup_status() != FtsWarmupStatus::Ready {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Background FTS5 warm-up did not finish within 10s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(reader.fts_warmup_status(), FtsWarmupStatus::Ready);
+
+        // 7. Full FTS5 finds old rows + live new row, and never resurrects deleted row
+        let hit_old = reader.search_messages("du an alpha", 10).unwrap();
+        assert_eq!(hit_old.len(), 1);
+        assert_eq!(hit_old[0].msg_id, "m-0010");
+
+        let hit_live = reader.search_messages("ghi chu nong", 10).unwrap();
+        assert_eq!(hit_live.len(), 1);
+        assert_eq!(hit_live[0].msg_id, "m-live-new");
+
+        let hit_deleted = reader.search_messages("se bi xoa truoc", 10).unwrap();
+        assert!(hit_deleted.is_empty());
+
+        drop(reader);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contact_card_upsert_preserves_rich_metadata_across_sparse_ws_echoes() {
+        let dir = std::env::temp_dir().join(format!(
+            "teza-store-card-merge-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("card_merge.db");
+        let mut store = MessageStore::open(&db_path).unwrap();
+        let thread = ThreadDto {
+            id: "u-phong".into(),
+            title: "Phong".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: String::new(),
+            last_ts: 1_700_000_000_000,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        };
+        store.upsert_thread(&thread).unwrap();
+
+        let rich_card = MessageDto {
+            msg_id: "8544827769418".into(),
+            cli_msg_id: Some("1700000001".into()),
+            thread_id: "u-phong".into(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: "Danh thiếp: Tinh Thần Thép".into(),
+            msg_type: "chat.card".into(),
+            ts: 1_700_000_001_000,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: Some(
+                r#"teza-card:{"userId":"842918273645123456","displayName":"Tinh Thần Thép","avatar":"https://s120.avatar.talk.zdn.vn/d/6/8/c/16/120/e211c8cd2dde36db9f6e2dca4388f448.jpg","phone":"0909888777","qrCodeUrl":"https://f48-zpg-r.zdn.vn/1/qr.jpg"}"#
+                    .into(),
+            ),
+        };
+        store.upsert_message(&rich_card).unwrap();
+
+        // 1. Sparser WS echo parsed as `chat.card` missing userId/phone/qrCodeUrl must NOT wipe them
+        let sparse_card_echo = MessageDto {
+            text: "Danh thiếp: Tinh Thần Thép".into(),
+            msg_type: "chat.card".into(),
+            attachment_url: None,
+            attachment_name: Some(
+                r#"teza-card:{"userId":"","displayName":"Tinh Thần Thép","avatar":"https://s120.avatar.talk.zdn.vn/d/6/8/c/16/120/e211c8cd2dde36db9f6e2dca4388f448.jpg","phone":"","qrCodeUrl":""}"#
+                    .into(),
+            ),
+            ..rich_card.clone()
+        };
+        store.upsert_message(&sparse_card_echo).unwrap();
+
+        // 2. Even a legacy non-card `chat.recommended` echo for the same msg_id must NOT downgrade it
+        let legacy_echo = MessageDto {
+            text: "Tinh Thần Thép\nhttps://zaloapp.com".into(),
+            msg_type: "chat.recommended".into(),
+            attachment_url: Some(
+                "https://s120.avatar.talk.zdn.vn/d/6/8/c/16/120/e211c8cd2dde36db9f6e2dca4388f448.jpg"
+                    .into(),
+            ),
+            attachment_name: Some("Tinh Thần Thép".into()),
+            ..rich_card.clone()
+        };
+        store.upsert_message(&legacy_echo).unwrap();
+
+        let saved = store
+            .get_message_by_ids("u-phong", "8544827769418", None)
+            .unwrap()
+            .expect("contact card row should exist");
+        assert_eq!(saved.msg_type, "chat.card");
+        assert_eq!(saved.attachment_url, None);
+        assert_eq!(saved.text, "Danh thiếp: Tinh Thần Thép");
+        let meta_raw = saved
+            .attachment_name
+            .as_deref()
+            .and_then(|s| s.strip_prefix("teza-card:"))
+            .expect("must keep teza-card JSON");
+        let meta: serde_json::Value = serde_json::from_str(meta_raw).unwrap();
+        assert_eq!(meta["userId"], "842918273645123456");
+        assert_eq!(meta["displayName"], "Tinh Thần Thép");
+        assert_eq!(meta["phone"], "0909888777");
+        assert_eq!(meta["qrCodeUrl"], "https://f48-zpg-r.zdn.vn/1/qr.jpg");
+        assert_eq!(
+            meta["avatar"],
+            "https://s120.avatar.talk.zdn.vn/d/6/8/c/16/120/e211c8cd2dde36db9f6e2dca4388f448.jpg"
+        );
+
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

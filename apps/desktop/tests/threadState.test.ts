@@ -1417,3 +1417,56 @@ test("filterThreadsByFolder and countFolderUnread stop treating expired temporar
   );
   assert.equal(countFolderUnread(threads, "group", folders, later), 5);
 });
+
+test("upsertMsg and reconcileUpdatedMessage preserve rich teza-card metadata across sparse echoes", () => {
+  const richCard = makeMsg({
+    msg_id: "8544827769418",
+    thread_id: "u-phong",
+    msg_type: "chat.card",
+    text: "Danh thiếp: Tinh Thần Thép",
+    attachment_url: null,
+    attachment_name:
+      'teza-card:{"userId":"842918273645123456","displayName":"Tinh Thần Thép","avatar":"https://s120.avatar.talk.zdn.vn/d/6/8/c/16/120/e211c8cd2dde36db9f6e2dca4388f448.jpg","phone":"0909888777","qrCodeUrl":"https://f48-zpg-r.zdn.vn/1/qr.jpg"}',
+    ts: 1_700_000_001_000,
+    is_outgoing: true,
+  });
+
+  const sparseEcho = makeMsg({
+    msg_id: "8544827769418",
+    thread_id: "u-phong",
+    msg_type: "chat.card",
+    text: "Danh thiếp: Tinh Thần Thép",
+    attachment_url: null,
+    attachment_name:
+      'teza-card:{"userId":"","displayName":"Tinh Thần Thép","avatar":"https://s120.avatar.talk.zdn.vn/d/6/8/c/16/120/e211c8cd2dde36db9f6e2dca4388f448.jpg","phone":"","qrCodeUrl":""}',
+    ts: 1_700_000_001_000,
+    is_outgoing: true,
+  });
+
+  const afterUpsert = upsertMsg([richCard], sparseEcho);
+  assert.equal(afterUpsert.length, 1);
+  assert.equal(afterUpsert[0].msg_type, "chat.card");
+  assert.equal(afterUpsert[0].attachment_url, null);
+  assert.ok(afterUpsert[0].attachment_name?.includes('"userId":"842918273645123456"'));
+  assert.ok(afterUpsert[0].attachment_name?.includes('"phone":"0909888777"'));
+  assert.ok(afterUpsert[0].attachment_name?.includes('"qrCodeUrl":"https://f48-zpg-r.zdn.vn/1/qr.jpg"'));
+
+  const legacyReconcileEcho = makeMsg({
+    msg_id: "8544827769418",
+    thread_id: "u-phong",
+    msg_type: "chat.recommended",
+    text: "Tinh Thần Thép\nhttps://zaloapp.com",
+    attachment_url:
+      "https://s120.avatar.talk.zdn.vn/d/6/8/c/16/120/e211c8cd2dde36db9f6e2dca4388f448.jpg",
+    attachment_name: "Tinh Thần Thép",
+    ts: 1_700_000_001_000,
+    is_outgoing: true,
+    reactions: [{ emoji: "❤️", count: 1, me: false }],
+  });
+
+  const afterReconcile = reconcileUpdatedMessage(afterUpsert, legacyReconcileEcho);
+  assert.equal(afterReconcile[0].msg_type, "chat.card");
+  assert.equal(afterReconcile[0].attachment_url, null);
+  assert.ok(afterReconcile[0].attachment_name?.includes('"userId":"842918273645123456"'));
+  assert.equal(afterReconcile[0].reactions.length, 1);
+});

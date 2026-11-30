@@ -164,32 +164,89 @@ export function parseCallPayload(
   };
 }
 
-function isZaloContactOrQrHost(urlStr: string): boolean {
+function isZaloAvatarUrl(urlStr: string): boolean {
   try {
     const parsed = new URL(urlStr.trim());
     const host = parsed.hostname.toLowerCase();
+    const isZaloCdn = host.endsWith(".zdn.vn") || host.endsWith(".zadn.vn");
     return (
-      host === "qr-talk.zdn.vn" ||
-      host === "qr.zdn.vn" ||
-      host === "qr.zaloapp.com" ||
-      host.endsWith(".qr-talk.zdn.vn") ||
-      host === "zalo.me" ||
-      host === "www.zalo.me"
+      isZaloCdn &&
+      (host.includes("ava-talk") || host.includes("ava-grp") || host.includes("avatar"))
     );
   } catch {
     return false;
   }
 }
 
-function isZaloQrImageHost(urlStr: string): boolean {
+function isStrictZaloProfileQrUrl(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr.trim());
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    return (
+      host === "qr-talk.zdn.vn" ||
+      host === "qr-talk.zadn.vn" ||
+      host === "qr.zdn.vn" ||
+      host === "qr.zadn.vn" ||
+      host === "qr.zaloapp.com" ||
+      host === "qr.zalo.me" ||
+      host.endsWith(".qr-talk.zdn.vn") ||
+      host.endsWith(".qr-talk.zadn.vn") ||
+      ((host === "zaloapp.com" || host === "www.zaloapp.com") &&
+        (path === "/qr" || path.startsWith("/qr/")))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isZaloContactOrQrUrl(urlStr: string): boolean {
+  if (isStrictZaloProfileQrUrl(urlStr) || isZaloAvatarUrl(urlStr)) {
+    return true;
+  }
   try {
     const parsed = new URL(urlStr.trim());
     const host = parsed.hostname.toLowerCase();
     return (
+      host === "zalo.me" ||
+      host === "www.zalo.me" ||
+      host === "me.zalo.me" ||
+      host === "chat.zalo.me" ||
+      host === "zaloapp.com" ||
+      host === "www.zaloapp.com" ||
+      host.endsWith(".zaloapp.com") ||
+      host.endsWith(".zdn.vn") ||
+      host.endsWith(".zadn.vn")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isZaloQrImageUrl(urlStr: string): boolean {
+  if (isZaloAvatarUrl(urlStr)) return false;
+  try {
+    const parsed = new URL(urlStr.trim());
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    if (
       host === "qr-talk.zdn.vn" ||
+      host === "qr-talk.zadn.vn" ||
       host === "qr.zdn.vn" ||
+      host === "qr.zadn.vn" ||
       host === "qr.zaloapp.com" ||
-      host.endsWith(".qr-talk.zdn.vn")
+      host.endsWith(".qr-talk.zdn.vn") ||
+      host.endsWith(".qr-talk.zadn.vn")
+    ) {
+      return true;
+    }
+    const isZaloCdn = host.endsWith(".zdn.vn") || host.endsWith(".zadn.vn");
+    if (!isZaloCdn) return false;
+    return (
+      host.includes("zpg") ||
+      host.includes("qr") ||
+      path.includes("/qr") ||
+      /\.(?:png|jpe?g|webp)$/i.test(path)
     );
   } catch {
     return false;
@@ -201,6 +258,20 @@ function extractFirstHttpUrl(text: string): string {
   return m ? m[0].replace(/[),.;]+$/, "") : "";
 }
 
+function extractUidFromZaloUrl(urlStr: string): string {
+  try {
+    const parsed = new URL(urlStr.trim());
+    for (const key of ["contactUid", "uid", "userId", "user_id"]) {
+      const raw = parsed.searchParams.get(key)?.trim() ?? "";
+      const base = raw.split("_")[0]?.trim() ?? "";
+      if (/^\d{5,24}$/.test(base)) return base;
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+
 export function isContactCardMessage(
   msg: Pick<MessageDto, "msg_type" | "attachment_name" | "attachment_url" | "text">,
 ): boolean {
@@ -208,10 +279,13 @@ export function isContactCardMessage(
   if (mt === "chat.card" || mt === "6") return true;
   if (msg.attachment_name?.startsWith(CONTACT_CARD_PREFIX)) return true;
 
+  const text = (msg.text || "").trim();
+  const attUrl = (msg.attachment_url || "").trim();
+  const textUrl = extractFirstHttpUrl(text);
+
   // Rescue legacy already-cached `chat.recommended` contact card rows without ever
   // hijacking forwarded third-party web links (vnexpress.net, github.com, youtube.com...).
   if (mt === "chat.recommended" || mt === "recommended") {
-    const text = (msg.text || "").trim();
     if (
       text === "[Danh thiếp]" ||
       text.startsWith("[Danh thiếp]") ||
@@ -219,11 +293,22 @@ export function isContactCardMessage(
     ) {
       return true;
     }
-    const attUrl = (msg.attachment_url || "").trim();
-    const textUrl = extractFirstHttpUrl(text);
-    const candidateUrl = textUrl || attUrl;
-    if (candidateUrl) {
-      return isZaloContactOrQrHost(candidateUrl);
+    if (textUrl) {
+      return isZaloContactOrQrUrl(textUrl);
+    }
+    if (attUrl) {
+      return isZaloContactOrQrUrl(attUrl);
+    }
+    return true;
+  }
+
+  // Also rescue Zalo QR profile shares delivered as `chat.link` / `38` / `share.link`.
+  if (mt === "chat.link" || mt === "link" || mt === "38" || mt === "share.link") {
+    if (textUrl && isStrictZaloProfileQrUrl(textUrl)) {
+      return true;
+    }
+    if (textUrl && isZaloContactOrQrUrl(textUrl) && attUrl && isZaloAvatarUrl(attUrl)) {
+      return true;
     }
   }
   return false;
@@ -249,7 +334,8 @@ export function parseContactCardPayload(
               .trim();
       const avatar = typeof raw.avatar === "string" ? raw.avatar.trim() : "";
       const phone = typeof raw.phone === "string" ? raw.phone.trim() : "";
-      const qrCodeUrl = typeof raw.qrCodeUrl === "string" ? raw.qrCodeUrl.trim() : "";
+      const rawQr = typeof raw.qrCodeUrl === "string" ? raw.qrCodeUrl.trim() : "";
+      const qrCodeUrl = rawQr && isZaloQrImageUrl(rawQr) ? rawQr : "";
       return {
         userId,
         displayName: displayName || (phone || "Danh thiếp"),
@@ -262,8 +348,8 @@ export function parseContactCardPayload(
     }
   }
 
-  // Legacy SQLite `chat.recommended` contact card rescue: strip Zalo QR/profile URLs
-  // so they render cleanly as a contact card instead of an external web link.
+  // Legacy SQLite `chat.recommended` / `chat.link` QR contact card rescue: strip Zalo QR/profile
+  // URLs and rescue displayName/avatar/phone/UID so they render cleanly as a contact card.
   const rawText = (msg.text || "").trim();
   const lines = rawText
     .split(/\r?\n/)
@@ -272,13 +358,19 @@ export function parseContactCardPayload(
   let qrCodeUrl = "";
   let userId = "";
   let phone = "";
+  let avatar = "";
   const nonUrlLines: string[] = [];
 
   for (const line of lines) {
     if (/^https?:\/\//i.test(line)) {
-      if (isZaloQrImageHost(line)) {
+      if (!userId) {
+        userId = extractUidFromZaloUrl(line);
+      }
+      if (!qrCodeUrl && isZaloQrImageUrl(line)) {
         qrCodeUrl = line;
-      } else if (isZaloContactOrQrHost(line)) {
+      } else if (!avatar && isZaloAvatarUrl(line)) {
+        avatar = line;
+      } else if (isZaloContactOrQrUrl(line)) {
         const phoneMatch = line.match(/zalo\.me\/(\+?\d{8,15})(?:[/?#]|$)/i);
         if (phoneMatch && !phone) {
           phone = phoneMatch[1];
@@ -291,11 +383,11 @@ export function parseContactCardPayload(
       .replace(/^Danh thiếp:\s*/i, "")
       .trim();
     if (!stripped) continue;
-    if (/^\d{10,24}$/.test(stripped) && !userId) {
-      // Distinguish 10-digit VN phone (`0...`) vs numeric Zalo UID
-      if (stripped.startsWith("0") && stripped.length <= 11 && !phone) {
+    if (/^\d{6,24}$/.test(stripped)) {
+      // Distinguish 9-11 digit VN phone (`0...`) vs numeric Zalo UID
+      if (stripped.startsWith("0") && stripped.length >= 9 && stripped.length <= 11 && !phone) {
         phone = stripped;
-      } else {
+      } else if (!userId) {
         userId = stripped;
       }
       continue;
@@ -304,17 +396,162 @@ export function parseContactCardPayload(
   }
 
   const attUrl = (msg.attachment_url || "").trim();
-  if (!qrCodeUrl && attUrl && isZaloQrImageHost(attUrl)) {
-    qrCodeUrl = attUrl;
+  if (attUrl) {
+    if (!avatar && isZaloAvatarUrl(attUrl)) {
+      avatar = attUrl;
+    } else if (!qrCodeUrl && isZaloQrImageUrl(attUrl)) {
+      qrCodeUrl = attUrl;
+    }
   }
+
+  const rawAttName = (msg.attachment_name || "").trim();
+  const rescuedAttName =
+    rawAttName &&
+    !rawAttName.startsWith("teza-") &&
+    !/^https?:\/\//i.test(rawAttName) &&
+    !/^\d{6,24}$/.test(rawAttName) &&
+    rawAttName !== "[Danh thiếp]"
+      ? rawAttName
+      : "";
 
   return {
     userId,
-    displayName: nonUrlLines[0] || phone || "Danh thiếp",
-    avatar: "",
+    displayName: nonUrlLines[0] || rescuedAttName || phone || "Danh thiếp",
+    avatar,
     phone,
     qrCodeUrl,
   };
+}
+
+export interface ContactCardCandidateLike {
+  userId: string;
+  displayName: string;
+  avatar?: string;
+}
+
+const GENERIC_AVATAR_BASENAMES = new Set([
+  "default",
+  "avatar",
+  "placeholder",
+  "noavatar",
+  "ic_default",
+]);
+
+const GENERIC_CONTACT_CARD_NAMES = new Set([
+  "danh thiếp",
+  "contact card",
+  "연락처",
+]);
+
+function extractAvatarFileHash(url?: string | null): string {
+  const trimmed = (url || "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    const last = (segments[segments.length - 1] || "").toLowerCase();
+    if (!last) return "";
+    const stem = last.replace(/\.[a-z0-9]{1,5}$/i, "");
+    if (stem.length < 12 || GENERIC_AVATAR_BASENAMES.has(stem)) {
+      return "";
+    }
+    return stem;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Enrich a parsed ContactCardPayload with known contact candidates (self, direct threads,
+ * cached group members). Rescues already-cached or sparse Zalo `recommened.user` cards whose
+ * `userId` was omitted or overwritten earlier, matching first by deterministic avatar filename
+ * hash (identical across `s120`/`s240` Zalo CDN hosts) and only falling back to an exact,
+ * unambiguous `displayName` match.
+ */
+export function enrichContactCardFromCandidates(
+  card: ContactCardPayload,
+  candidates?: ReadonlyArray<ContactCardCandidateLike>,
+): ContactCardPayload {
+  if (!candidates || candidates.length === 0) return card;
+
+  const existingUid = card.userId.trim();
+  const isGenericName =
+    !card.displayName.trim() ||
+    GENERIC_CONTACT_CARD_NAMES.has(card.displayName.trim().toLowerCase());
+
+  if (existingUid) {
+    if (card.avatar.trim() && !isGenericName) return card;
+    const matched = candidates.find((c) => c.userId.trim() === existingUid);
+    if (!matched) return card;
+    const nextAvatar = card.avatar.trim() || (matched.avatar || "").trim();
+    const nextName =
+      !isGenericName
+        ? card.displayName
+        : matched.displayName.trim() || card.displayName;
+    if (nextAvatar === card.avatar && nextName === card.displayName) return card;
+    return {
+      ...card,
+      displayName: nextName,
+      avatar: nextAvatar,
+    };
+  }
+
+  // 1. Exact avatar URL or deterministic Zalo avatar filename hash match
+  const cardAvatar = card.avatar.trim();
+  const cardHash = extractAvatarFileHash(cardAvatar);
+  if (cardAvatar || cardHash) {
+    const byAvatar = new Map<string, ContactCardCandidateLike>();
+    for (const c of candidates) {
+      const uid = c.userId.trim();
+      const candAvatar = (c.avatar || "").trim();
+      if (!uid || !candAvatar) continue;
+      if (
+        (cardAvatar && candAvatar === cardAvatar) ||
+        (cardHash && extractAvatarFileHash(candAvatar) === cardHash)
+      ) {
+        if (!byAvatar.has(uid)) {
+          byAvatar.set(uid, c);
+        }
+      }
+    }
+    if (byAvatar.size === 1) {
+      const [matched] = byAvatar.values();
+      return {
+        ...card,
+        userId: matched.userId.trim(),
+        displayName:
+          !isGenericName
+            ? card.displayName
+            : matched.displayName.trim() || card.displayName,
+        avatar: cardAvatar || (matched.avatar || "").trim(),
+      };
+    }
+  }
+
+  // 2. Fallback: exact unambiguous normalized displayName match
+  const normName = card.displayName.trim().toLowerCase();
+  if (normName && !GENERIC_CONTACT_CARD_NAMES.has(normName)) {
+    const byName = new Map<string, ContactCardCandidateLike>();
+    for (const c of candidates) {
+      const uid = c.userId.trim();
+      if (!uid) continue;
+      if (c.displayName.trim().toLowerCase() === normName) {
+        if (!byName.has(uid)) {
+          byName.set(uid, c);
+        }
+      }
+    }
+    if (byName.size === 1) {
+      const [matched] = byName.values();
+      return {
+        ...card,
+        userId: matched.userId.trim(),
+        avatar: cardAvatar || (matched.avatar || "").trim(),
+      };
+    }
+  }
+
+  return card;
 }
 
 export function parseReminderPayload(
