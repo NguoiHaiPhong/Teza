@@ -50,6 +50,7 @@ interface Props {
   hasBlockingOverlay?: boolean;
   getSenderAvatar?: (senderId: string) => string | undefined;
   onSaveFile?: (url: string, name: string, opts?: { threadId?: string; msgId?: string }) => void;
+  onOpenExternal?: (url: string) => void;
   onRetrySend?: (msg: MessageDto) => void;
   onDiscardFailed?: (msgId: string) => void;
   activeUploadIds?: ReadonlySet<string>;
@@ -64,6 +65,7 @@ interface Props {
   mentionMembers?: ThreadMemberDto[];
   displayMentionMembers?: MentionCandidate[];
   onSendSticker?: (sticker: StickerItem) => Promise<void>;
+  onSendThreadSticker?: (sticker: StickerItem, targetMsgId: string) => Promise<void>;
   onTogglePin?: (msg: MessageDto) => void;
   blockedStickerRules?: readonly BlockedStickerRule[];
   blockedStickerMode?: BlockedStickerDisplayMode;
@@ -105,6 +107,7 @@ export function ReplyThreadPanel({
   hasBlockingOverlay = false,
   getSenderAvatar,
   onSaveFile,
+  onOpenExternal,
   onRetrySend,
   onDiscardFailed,
   activeUploadIds,
@@ -119,6 +122,7 @@ export function ReplyThreadPanel({
   mentionMembers,
   displayMentionMembers,
   onSendSticker,
+  onSendThreadSticker,
   onTogglePin,
   blockedStickerRules,
   blockedStickerMode = "collapse",
@@ -267,7 +271,7 @@ export function ReplyThreadPanel({
           <button
             type="button"
             onClick={onClose}
-            title="Quay lại đoạn chat chính (Esc)"
+            title={`${t("back")} (Esc)`}
             className="hover-menu flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13.5px] font-medium transition"
             style={{ color: "var(--accent)" }}
           >
@@ -435,6 +439,7 @@ export function ReplyThreadPanel({
                   onHideTranslation={onHideTranslation}
                   onTogglePin={onTogglePin}
                   onSaveFile={onSaveFile}
+                  onOpenExternal={onOpenExternal}
                   onRetrySend={onRetrySend}
                   onDiscardFailed={onDiscardFailed}
                   discardDisabled={activeUploadIds?.has(m.msg_id) ?? false}
@@ -468,7 +473,14 @@ export function ReplyThreadPanel({
         onClearPendingAttachments={onClearPendingAttachments}
         onEditPendingImage={onEditPendingImage}
         mentionMembers={mentionMembers}
-        onSendSticker={onSendSticker}
+        onSendSticker={
+          onSendThreadSticker
+            ? async (sticker) => {
+                await onSendThreadSticker(sticker, effectiveReplyTarget.msg_id);
+                setReplyTarget(rootMessage);
+              }
+            : onSendSticker
+        }
         onCancelReply={() => setReplyTarget(rootMessage)}
         onSendText={async (text) => {
           const ok = await onSendThreadReply(text, effectiveReplyTarget);
@@ -478,7 +490,11 @@ export function ReplyThreadPanel({
           return ok;
         }}
         onSendAttachment={async (att, cap) => {
-          return await onSendThreadAttachment(att, cap, rootMessage.msg_id);
+          const ok = await onSendThreadAttachment(att, cap, effectiveReplyTarget.msg_id);
+          if (ok !== false) {
+            setReplyTarget(rootMessage);
+          }
+          return ok;
         }}
         onBuzz={onBuzz}
         buzzCooldownSec={buzzCooldownSec}

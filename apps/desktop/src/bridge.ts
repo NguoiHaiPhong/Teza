@@ -139,10 +139,69 @@ function inferDownloadExtension(targetUrl: string): string | null {
   return null;
 }
 
-function ensureDownloadFileName(suggestedName: string, targetUrl: string): string {
+function slugifyAsciiPreserveCase(raw: string, maxLen = 40): string {
+  const normalized = raw
+    .replace(/[Đđ]/g, (c) => (c === "Đ" ? "D" : "d"))
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+  const slug = normalized
+    .replace(/[^A-Za-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (slug.length <= maxLen) return slug;
+  const cut = slug.slice(0, maxLen);
+  const lastSep = cut.lastIndexOf("_");
+  return (lastSep >= maxLen / 2 ? cut.slice(0, lastSep) : cut).replace(/_+$/g, "");
+}
+
+function formatLocalFilenameTs(tsMs: number): string {
+  const ms = tsMs > 0 && tsMs < 1_000_000_000_000 ? tsMs * 1000 : tsMs;
+  const d = ms > 0 ? new Date(ms) : new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
+}
+
+const IMAGE_EXT_RE = /^(jpg|jpeg|jfif|png|gif|webp|bmp|tif|tiff|heic|heif|avif|jxl|ico)$/i;
+const GENERIC_IMAGE_STEM_RE =
+  /^(?:img|thumb|thumbnail|original|ori|hd|normal|preview|unnamed|noname|unknown|default|(?:image|photo|picture|pic|clipboard|clipboard[-_]image|pasted|pasted[-_]image|teza[-_]image|untitled|download|attachment|media|resolve|blob|hình ảnh|ảnh)(?:[ _-]\d{1,2}|\s*\(\d{1,3}\))?)$/i;
+
+function ensureDownloadFileName(
+  suggestedName: string,
+  targetUrl: string,
+  opts?: { threadId?: string; msgId?: string },
+): string {
   const clean = (suggestedName || "").trim() || "download";
-  if (/\.[A-Za-z0-9]{2,8}$/.test(clean)) return clean;
   const inferred = inferDownloadExtension(targetUrl);
+  const extMatch = clean.match(/\.([A-Za-z0-9]{2,8})$/);
+  const ext = (extMatch?.[1] || inferred || "").toLowerCase();
+  if (IMAGE_EXT_RE.test(ext)) {
+    const stem = extMatch ? clean.slice(0, -extMatch[0].length).trim() : "";
+    const isSticker = /^sticker_\d+(_\d+)*$/i.test(stem);
+    const isHash =
+      /^[0-9a-f]{16,}$/i.test(stem) ||
+      /^\d{13,}$/.test(stem) ||
+      /^z\d{10,}_[0-9a-f]{8,}$/i.test(stem) ||
+      /^[0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12}$/i.test(stem);
+    const isMeaningful = Boolean(
+      extMatch &&
+        stem &&
+        stem.length <= 80 &&
+        !isSticker &&
+        !isHash &&
+        !GENERIC_IMAGE_STEM_RE.test(stem),
+    );
+    if (!isMeaningful && !isSticker) {
+      const thread = opts?.threadId ? DEMO_THREADS.find((t) => t.id === opts.threadId) : undefined;
+      const msg =
+        opts?.threadId && opts?.msgId
+          ? (DEMO_MESSAGES[opts.threadId] ?? []).find((m) => m.msg_id === opts.msgId)
+          : undefined;
+      const prefix =
+        (thread?.title ? slugifyAsciiPreserveCase(thread.title, 40) : "") || "Teza";
+      const tsStr = formatLocalFilenameTs(msg?.ts ?? Date.now());
+      return `${prefix}_${tsStr}.${ext === "jpeg" || ext === "jfif" ? "jpg" : ext}`;
+    }
+  }
+  if (extMatch) return clean;
   return inferred ? `${clean}.${inferred}` : clean;
 }
 
@@ -783,6 +842,19 @@ export const bridge = {
     }
     return invoke("thread_toggle_archive", { threadId, archived });
   },
+  async deleteThreadHistory(threadId: string): Promise<void> {
+    if (!isTauri()) {
+      const idx = DEMO_THREADS.findIndex((t) => t.id === threadId);
+      if (idx >= 0) DEMO_THREADS.splice(idx, 1);
+      delete DEMO_MESSAGES[threadId];
+      for (const cf of DEMO_FOLDERS) {
+        cf.thread_ids = cf.thread_ids.filter((id) => id !== threadId);
+        cf.excluded_thread_ids = cf.excluded_thread_ids.filter((id) => id !== threadId);
+      }
+      return;
+    }
+    return invoke("thread_delete_history", { threadId });
+  },
   async showNotifyPopup(payload: NotifyToastPayload): Promise<void> {
     if (!isTauri()) return;
     return invoke("notify_show_popup", { payload });
@@ -1166,6 +1238,10 @@ export const bridge = {
     if (!isTauri()) return null;
     return invoke<AttachmentMeta | null>("pick_attachment_file");
   },
+  async pickAttachmentFiles(): Promise<AttachmentMeta[]> {
+    if (!isTauri()) return [];
+    return invoke<AttachmentMeta[]>("pick_attachment_files");
+  },
   async inspectAttachmentPath(filePath: string): Promise<AttachmentMeta> {
     if (!isTauri()) {
       const name = filePath.split(/[\\/]/).pop() || "attachment.bin";
@@ -1375,7 +1451,7 @@ export const bridge = {
     if (!isTauri()) {
       const a = document.createElement("a");
       a.href = targetUrl;
-      a.download = ensureDownloadFileName(suggestedName, targetUrl);
+      a.download = ensureDownloadFileName(suggestedName, targetUrl, opts);
       a.target = "_blank";
       a.rel = "noreferrer";
       document.body.appendChild(a);
@@ -2780,6 +2856,12 @@ export const bridge = {
         }
         next.zeroclaw_allowed_thread_ids = cleanedIds;
       }
+      if (typeof update.obsidian_vault_path === "string") {
+        next.obsidian_vault_path = update.obsidian_vault_path
+          .trim()
+          .replace(/^"(.*)"$/, "$1")
+          .trim();
+      }
       if (typeof update.system_prompt === "string") {
         next.system_prompt = update.system_prompt;
       }
@@ -3206,11 +3288,11 @@ export const bridge = {
     }
     return invoke<AiMcpStatusDto>("ai_mcp_status");
   },
-  async aiPickAllowedRootDir(): Promise<string | null> {
+  async aiPickAllowedRootDir(title?: string): Promise<string | null> {
     if (!isTauri()) {
       return null;
     }
-    return invoke<string | null>("ai_pick_allowed_root_dir");
+    return invoke<string | null>("ai_pick_allowed_root_dir", { title: title ?? null });
   },
   async onAiToolActivity(handler: (ev: AiToolActivityEvent) => void): Promise<() => void> {
     if (!isTauri()) {
@@ -3537,5 +3619,28 @@ export const bridge = {
     return listen<ApiAuditLogDto>("core://local-api-audit", (event) => {
       handler(event.payload);
     });
+  },
+  async getKeepRecalledMessages(): Promise<boolean> {
+    if (!isTauri()) {
+      try {
+        const raw = window.localStorage.getItem("teza.keep_recalled_messages");
+        if (raw === "0" || raw === "false") return false;
+      } catch {
+        // ignore storage errors
+      }
+      return true;
+    }
+    return invoke<boolean>("app_get_keep_recalled_messages");
+  },
+  async setKeepRecalledMessages(enabled: boolean): Promise<boolean> {
+    if (!isTauri()) {
+      try {
+        window.localStorage.setItem("teza.keep_recalled_messages", enabled ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+      return enabled;
+    }
+    return invoke<boolean>("app_set_keep_recalled_messages", { enabled });
   },
 };

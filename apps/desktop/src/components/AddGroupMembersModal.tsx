@@ -88,12 +88,12 @@ export function AddGroupMembersModal({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        if (!submitting) onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, isLocked, onClose]);
+  }, [open, isLocked, submitting, onClose]);
 
   const existingSet = useMemo(() => {
     const s = new Set<string>();
@@ -207,7 +207,7 @@ export function AddGroupMembersModal({
         setPickedIds((prev) => prev.filter((id) => !handledIds.has(id)));
       }
       onAdded(res);
-      if (res.failed.length === 0) {
+      if (res.failed.length === 0 && res.pending.length === 0) {
         setPickedIds([]);
         if (closeTimerRef.current !== null) {
           window.clearTimeout(closeTimerRef.current);
@@ -232,12 +232,14 @@ export function AddGroupMembersModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
-      onClick={onClose}
+      onClick={() => {
+        if (!submitting) onClose();
+      }}
     >
       <div
         className="flex max-h-[85vh] w-full max-w-md flex-col overflow-hidden rounded-2xl shadow-2xl"
         style={{
-          background: "var(--bg-sidebar)",
+          background: "var(--bg-panel-solid)",
           border: "1px solid var(--border-subtle)",
           color: "var(--text-primary)",
         }}
@@ -253,7 +255,14 @@ export function AddGroupMembersModal({
               {t("addMembersModalTitle", { title: groupTitle })}
             </span>
           </div>
-          <button type="button" onClick={onClose} className="hover-menu rounded-lg p-1.5">
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={() => {
+              if (!submitting) onClose();
+            }}
+            className="hover-menu rounded-lg p-1.5 disabled:opacity-45"
+          >
             <X className="h-4 w-4" style={{ color: "var(--text-secondary)" }} />
           </button>
         </div>
@@ -322,13 +331,19 @@ export function AddGroupMembersModal({
           </div>
 
           {error && (
-            <div className="rounded-xl bg-rose-500/15 px-3 py-2 text-xs text-rose-300">
+            <div
+              className="rounded-xl px-3 py-2 text-xs"
+              style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+            >
               {error}
             </div>
           )}
 
           {result && (
-            <div className="rounded-xl bg-emerald-500/15 px-3 py-2 text-xs text-emerald-300">
+            <div
+              className="rounded-xl bg-emerald-500/15 px-3 py-2 text-xs"
+              style={{ color: "var(--status-success-text)" }}
+            >
               {t("addMembersResultSummary", {
                 added: result.added.length,
                 pending: result.pending.length,
@@ -383,8 +398,11 @@ export function AddGroupMembersModal({
         >
           <button
             type="button"
-            onClick={onClose}
-            className="hover-menu rounded-xl px-4 py-2 text-xs font-medium"
+            disabled={submitting}
+            onClick={() => {
+              if (!submitting) onClose();
+            }}
+            className="hover-menu rounded-xl px-4 py-2 text-xs font-medium disabled:opacity-45"
             style={{ background: "var(--bg-surface)" }}
           >
             {t("close")}

@@ -233,6 +233,29 @@ test("getDisplayBodyText suppresses redundant file/media text and preserves capt
     ),
     "@All e gửi todolist nhé",
   );
+  // Forwarded links (chat.recommended / chat.link / 38) must NEVER be suppressed when attachment_name equals text
+  assert.equal(
+    getDisplayBodyText(
+      makeMsg({
+        msg_type: "chat.recommended",
+        text: "https://example.com/article",
+        attachment_url: "https://f10-zpc.zdn.vn/thumb.jpg",
+        attachment_name: "https://example.com/article",
+      }),
+    ),
+    "https://example.com/article",
+  );
+  assert.equal(
+    getDisplayBodyText(
+      makeMsg({
+        msg_type: "chat.link",
+        text: "Tiêu đề bài báo",
+        attachment_url: "https://f10-zpc.zdn.vn/thumb.jpg",
+        attachment_name: "Tiêu đề bài báo",
+      }),
+    ),
+    "Tiêu đề bài báo",
+  );
 });
 
 test("splitTextLinks parses http/https URLs and trims trailing punctuation cleanly", () => {

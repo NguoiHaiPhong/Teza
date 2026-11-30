@@ -157,12 +157,12 @@ export function FriendRequestsModal({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        if (!busyAction) onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, isLocked, onClose]);
+  }, [open, isLocked, busyAction, onClose]);
 
   if (!open) return null;
 
@@ -259,12 +259,14 @@ export function FriendRequestsModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
-      onClick={onClose}
+      onClick={() => {
+        if (!busyAction) onClose();
+      }}
     >
       <div
         className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl shadow-2xl"
         style={{
-          background: "var(--bg-sidebar)",
+          background: "var(--bg-panel-solid)",
           border: "1px solid var(--border-subtle)",
           color: "var(--text-primary)",
         }}
@@ -293,9 +295,12 @@ export function FriendRequestsModal({
             </button>
             <button
               type="button"
-              onClick={onClose}
+              disabled={Boolean(busyAction)}
+              onClick={() => {
+                if (!busyAction) onClose();
+              }}
               title={t("close")}
-              className="hover-menu rounded-lg p-1.5"
+              className="hover-menu rounded-lg p-1.5 disabled:opacity-45"
             >
               <X className="h-4 w-4" style={{ color: "var(--text-secondary)" }} />
             </button>
@@ -379,7 +384,10 @@ export function FriendRequestsModal({
               </div>
             )}
             {notice && (
-              <div className="flex items-center justify-between gap-2 rounded-xl bg-emerald-500/15 px-3 py-2 text-xs text-emerald-400">
+              <div
+                className="flex items-center justify-between gap-2 rounded-xl bg-emerald-500/15 px-3 py-2 text-xs"
+                style={{ color: "var(--status-success-text)" }}
+              >
                 <span className="wrap-anywhere">{notice}</span>
                 <div className="flex shrink-0 items-center gap-1.5">
                   {lastAccepted && (
@@ -461,7 +469,6 @@ export function FriendRequestsModal({
                         type="button"
                         onClick={() => {
                           onOpenProfile(item.user_id);
-                          onClose();
                         }}
                         title={t("viewProfileBtn")}
                         className="shrink-0 rounded-full transition hover:opacity-90"
@@ -475,7 +482,6 @@ export function FriendRequestsModal({
                             type="button"
                             onClick={() => {
                               onOpenProfile(item.user_id);
-                              onClose();
                             }}
                             title={t("viewProfileBtn")}
                             className="min-w-0 truncate text-left text-[14.5px] font-semibold hover:underline"
@@ -594,8 +600,11 @@ export function FriendRequestsModal({
         >
           <button
             type="button"
-            onClick={onClose}
-            className="hover-menu rounded-xl px-4 py-2 text-xs font-medium"
+            disabled={Boolean(busyAction)}
+            onClick={() => {
+              if (!busyAction) onClose();
+            }}
+            className="hover-menu rounded-xl px-4 py-2 text-xs font-medium disabled:opacity-45"
             style={{ background: "var(--bg-surface)" }}
           >
             {t("close")}

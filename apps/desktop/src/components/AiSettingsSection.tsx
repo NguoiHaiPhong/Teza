@@ -92,17 +92,18 @@ export interface AiSettingsSectionProps {
     handler: (ev: ZeroClawInstallProgressDto) => void,
   ) => Promise<() => void>;
   onOpenAiChat?: () => void;
-  onPickAllowedRootDir?: () => Promise<string | null>;
+  onPickAllowedRootDir?: (title?: string) => Promise<string | null>;
   onRefreshMcpAudit?: () => Promise<void> | void;
   onEmergencyStop?: () => Promise<void> | void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 function auditBadgeStyle(tone: BadgeTone): React.CSSProperties {
   switch (tone) {
     case "success":
-      return { background: "rgba(34, 197, 94, 0.14)", color: "#4ade80" };
+      return { background: "rgba(34, 197, 94, 0.14)", color: "var(--status-success-text)" };
     case "warn":
-      return { background: "rgba(245, 158, 11, 0.16)", color: "#fbbf24" };
+      return { background: "rgba(245, 158, 11, 0.16)", color: "var(--status-warn-text)" };
     case "danger":
       return { background: "var(--danger-bg)", color: "var(--danger-text)" };
     case "info":
@@ -155,6 +156,7 @@ export function AiSettingsSection({
   onPickAllowedRootDir,
   onRefreshMcpAudit,
   onEmergencyStop,
+  onDirtyChange,
 }: AiSettingsSectionProps) {
   const { t, lang } = useI18n();
   const tr = useCallback(
@@ -205,6 +207,8 @@ export function AiSettingsSection({
   const [allowedRoots, setAllowedRoots] = useState<string[]>([]);
   const [allowedRootInput, setAllowedRootInput] = useState("");
   const [pickingRootDir, setPickingRootDir] = useState(false);
+  const [obsidianVaultPath, setObsidianVaultPath] = useState("");
+  const [pickingObsidianDir, setPickingObsidianDir] = useState(false);
   const [allowedThreadIds, setAllowedThreadIds] = useState<string[]>([]);
   const [selectedThreadIdToAdd, setSelectedThreadIdToAdd] = useState("");
   const [manualThreadIdInput, setManualThreadIdInput] = useState("");
@@ -270,6 +274,7 @@ export function AiSettingsSection({
     setSystemAccessLevel(normalizeSystemAccessLevel(config.system_access_level));
     setAllowedRoots(normalizeAllowedRoots(config.zeroclaw_allowed_roots));
     setAllowedThreadIds(normalizeAllowedThreadIds(config.zeroclaw_allowed_thread_ids));
+    setObsidianVaultPath((config.obsidian_vault_path ?? "").trim());
 
     setSystemPrompt(config.system_prompt || DEFAULT_AI_SYSTEM_PROMPT);
     setSummaryLanguage(config.summary_language || "vi");
@@ -314,6 +319,65 @@ export function AiSettingsSection({
       });
     } finally {
       setPickingRootDir(false);
+    }
+  };
+
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
+  const isFormDirty = Boolean(
+    config &&
+      (enabled !== Boolean(config.enabled) ||
+        (backend !== (config.backend || "zeroclaw")) ||
+        cloudModel.trim() !== (config.model || "").trim() ||
+        apiBaseUrl.trim() !== (config.api_base_url || "").trim() ||
+        apiKeyInput.trim().length > 0 ||
+        clearApiKey ||
+        zeroclawPath.trim() !== (config.zeroclaw_path || DEFAULT_ZEROCLAW_PATH).trim() ||
+        zeroclawGatewayUrl.trim() !== (config.zeroclaw_gateway_url || "").trim() ||
+        zeroclawTokenInput.trim().length > 0 ||
+        clearZeroclawToken ||
+        zeroclawSafeTools !== Boolean(config.zeroclaw_safe_tools) ||
+        tezaAccessLevel !== normalizeTezaAccessLevel(config.teza_access_level) ||
+        systemAccessLevel !== normalizeSystemAccessLevel(config.system_access_level) ||
+        obsidianVaultPath.trim() !== (config.obsidian_vault_path ?? "").trim() ||
+        allowedRootInput.trim().length > 0 ||
+        selectedThreadIdToAdd.trim().length > 0 ||
+        manualThreadIdInput.trim().length > 0 ||
+        JSON.stringify(normalizeAllowedRoots(allowedRoots)) !==
+          JSON.stringify(normalizeAllowedRoots(config.zeroclaw_allowed_roots)) ||
+        JSON.stringify(normalizeAllowedThreadIds(allowedThreadIds)) !==
+          JSON.stringify(normalizeAllowedThreadIds(config.zeroclaw_allowed_thread_ids)) ||
+        systemPrompt.trim() !== (config.system_prompt || DEFAULT_AI_SYSTEM_PROMPT).trim() ||
+        summaryLanguage !== (config.summary_language || "vi") ||
+        clampSummaryMessageCount(maxSummaryMessages) !==
+          clampSummaryMessageCount(config.max_summary_messages)),
+  );
+  useEffect(() => {
+    onDirtyChangeRef.current?.(isFormDirty);
+  }, [isFormDirty]);
+  useEffect(() => {
+    return () => {
+      onDirtyChangeRef.current?.(false);
+    };
+  }, []);
+
+  const handlePickObsidianVault = async () => {
+    if (!onPickAllowedRootDir || pickingObsidianDir) return;
+    setPickingObsidianDir(true);
+    try {
+      const picked = await onPickAllowedRootDir(
+        tr("aiObsidianPickDialogTitle", "Chọn thư mục Obsidian Vault"),
+      );
+      if (picked && picked.trim()) {
+        setObsidianVaultPath(picked.trim());
+      }
+    } catch (err) {
+      setFeedback({
+        tone: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setPickingObsidianDir(false);
     }
   };
 
@@ -676,8 +740,15 @@ export function AiSettingsSection({
     setSaving(true);
     setFeedback(null);
     try {
-      const normalizedRoots = normalizeAllowedRoots(allowedRoots);
-      const normalizedThreadIds = normalizeAllowedThreadIds(allowedThreadIds);
+      const pendingRoot = allowedRootInput.trim();
+      const mergedRoots = pendingRoot ? [...allowedRoots, pendingRoot] : allowedRoots;
+      const pendingThreadIds = [selectedThreadIdToAdd.trim(), manualThreadIdInput.trim()].filter(
+        Boolean,
+      );
+      const mergedThreadIds =
+        pendingThreadIds.length > 0 ? [...allowedThreadIds, ...pendingThreadIds] : allowedThreadIds;
+      const normalizedRoots = normalizeAllowedRoots(mergedRoots);
+      const normalizedThreadIds = normalizeAllowedThreadIds(mergedThreadIds);
       const payload: AiConfigUpdateWithPermissions = {
         enabled,
         backend: "zeroclaw",
@@ -690,6 +761,7 @@ export function AiSettingsSection({
         system_access_level: systemAccessLevel,
         zeroclaw_allowed_roots: normalizedRoots,
         zeroclaw_allowed_thread_ids: normalizedThreadIds,
+        obsidian_vault_path: obsidianVaultPath.trim(),
         system_prompt: systemPrompt.trim() || DEFAULT_AI_SYSTEM_PROMPT,
         summary_language: summaryLanguage || "vi",
         max_summary_messages: clampSummaryMessageCount(maxSummaryMessages),
@@ -709,6 +781,9 @@ export function AiSettingsSection({
 
       shouldHydrateNextConfigRef.current = true;
       await onSave(payload);
+      setAllowedRootInput("");
+      setSelectedThreadIdToAdd("");
+      setManualThreadIdInput("");
       setApiKeyInput("");
       setClearApiKey(false);
       setZeroclawTokenInput("");
@@ -884,10 +959,10 @@ export function AiSettingsSection({
   };
 
   return (
-    <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+    <form onSubmit={(e) => void handleSubmit(e)} className="@container space-y-4">
       {/* 1. Bật / Tắt Trợ lý AI */}
       <section className="space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h4
             className="text-xs font-semibold uppercase tracking-wider"
             style={{ color: "var(--text-secondary)" }}
@@ -987,7 +1062,7 @@ export function AiSettingsSection({
         >
           Chọn cách kết nối Trợ lý AI
         </div>
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-2.5 @md:grid-cols-2">
           <button
             type="button"
             onClick={() => {
@@ -1197,9 +1272,15 @@ export function AiSettingsSection({
                     className="mt-0.5 text-xs leading-relaxed"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    Khi bật, ZeroClaw có thể tự tra cứu web (DuckDuckGo), đọc nội dung trang web,
-                    tính toán và tra cứu bộ nhớ trong lúc trò chuyện. Lệnh hệ thống và ghi tệp máy
-                    tính vẫn luôn bị khóa để an toàn.
+                    {systemAccessLevel === "safe"
+                      ? tr(
+                          "aiSafeToolsDescS0",
+                          "Khi bật, ZeroClaw có thể tự tra cứu web (DuckDuckGo), đọc nội dung trang web, tính toán và tra cứu bộ nhớ trong lúc trò chuyện. Ở chế độ S0 hiện tại, lệnh hệ thống và ghi tệp máy tính vẫn luôn bị khóa.",
+                        )
+                      : tr(
+                          "aiSafeToolsDescElevated",
+                          "Khi bật, ZeroClaw có thể tự tra cứu web (DuckDuckGo), đọc nội dung trang web, tính toán và tra cứu bộ nhớ. Quyền tệp và lệnh hệ thống tuân theo mức phân quyền Trục 2 bạn chọn bên dưới.",
+                        )}
                   </p>
                 </div>
               </div>
@@ -1243,7 +1324,7 @@ export function AiSettingsSection({
                 <MessageSquare className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
                 <span>{tr("aiPermTezaAxisLabel", "Trục 1 — Quyền với Teza")}</span>
               </div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-2 @md:grid-cols-2">
                 {tezaAccessOptions.map((opt) => {
                   const selected = tezaAccessLevel === opt.id;
                   const isWarnSelected = selected && opt.id === "autonomous";
@@ -1536,6 +1617,99 @@ export function AiSettingsSection({
               </div>
             )}
 
+            {/* Obsidian Vault Integration (ZeroClaw MCP) */}
+            <div
+              className="space-y-2 rounded-xl p-3"
+              style={{
+                background: "var(--bg-sidebar)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold">
+                  <FolderOpen className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                  <span>{tr("aiObsidianVaultTitle", "Kho ghi chú Obsidian (Obsidian Vault)")}</span>
+                </div>
+                {obsidianVaultPath.trim() && (() => {
+                  const isSavedVault =
+                    obsidianVaultPath.trim() === (config?.obsidian_vault_path ?? "").trim();
+                  return (
+                    <span
+                      className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                      style={
+                        isSavedVault
+                          ? { background: "rgba(16, 185, 129, 0.16)", color: "var(--status-success-text)" }
+                          : { background: "rgba(245, 158, 11, 0.16)", color: "var(--status-warn-text)" }
+                      }
+                    >
+                      {isSavedVault
+                        ? tr("aiObsidianVaultConnected", "Đã gắn 4 công cụ Obsidian")
+                        : tr("aiObsidianVaultUnsaved", "Chưa lưu — bấm Lưu cài đặt")}
+                    </span>
+                  );
+                })()}
+              </div>
+              <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                {tr(
+                  "aiObsidianVaultDesc",
+                  "Chọn thư mục Vault chứa các tệp Markdown (.md) của Obsidian để ZeroClaw tìm kiếm, đọc ghi chú, tạo ghi chú mới và ghi nối Daily Note trực tiếp (chặn truy cập ra ngoài Vault; lệnh ghi yêu cầu duyệt trừ khi ở S2/T3).",
+                )}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={obsidianVaultPath}
+                  onChange={(e) => setObsidianVaultPath(e.target.value)}
+                  placeholder={tr(
+                    "aiObsidianVaultPlaceholder",
+                    "Ví dụ: D:\\Obsidian\\MyVault (để trống nếu không dùng)",
+                  )}
+                  className="min-w-[180px] flex-1 rounded-xl px-3 py-1.5 font-mono text-xs outline-none"
+                  style={{
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                />
+                {onPickAllowedRootDir && (
+                  <button
+                    type="button"
+                    disabled={pickingObsidianDir}
+                    onClick={() => void handlePickObsidianVault()}
+                    className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    {pickingObsidianDir ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <FolderPlus className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                    )}
+                    <span>{tr("aiPermPickFolderBtn", "Chọn thư mục...")}</span>
+                  </button>
+                )}
+                {obsidianVaultPath.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setObsidianVaultPath("")}
+                    className="hover-menu inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-medium"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-secondary)",
+                    }}
+                    title={tr("aiObsidianVaultClearBtn", "Gỡ liên kết Obsidian Vault")}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    <span>{tr("aiObsidianVaultClearShort", "Gỡ")}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
             {/* Giới hạn hội thoại cho T3 Autonomous (zeroclaw_allowed_thread_ids) */}
             {tezaAccessLevel === "autonomous" && (
               <div
@@ -1704,13 +1878,13 @@ export function AiSettingsSection({
                         ? tr("aiMcpStatusIdle", "MCP Bridge đang chờ (chưa kích hoạt công cụ)")
                         : tr(
                             "aiMcpStatusReadyHint",
-                            "MCP Bridge sẽ tự khởi chạy khi bật quyền T1–T3 hoặc S1–S2.",
+                            "MCP Bridge sẽ tự khởi chạy khi bật quyền T1–T3, S1–S2 hoặc gắn Obsidian Vault.",
                           )}
                   </span>
                   {mcpStatus && mcpStatus.pending_approvals_count > 0 && (
                     <span
                       className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
-                      style={{ background: "rgba(245, 158, 11, 0.16)", color: "#fbbf24" }}
+                      style={{ background: "rgba(245, 158, 11, 0.16)", color: "var(--status-warn-text)" }}
                     >
                       {tr("aiMcpPendingApprovalsBadge", "{count} chờ duyệt", {
                         count: mcpStatus.pending_approvals_count,
@@ -2070,7 +2244,10 @@ export function AiSettingsSection({
             <p
               className="text-[11.5px] leading-relaxed"
               style={{
-                color: modelsFeedback.tone === "ok" ? "#22c55e" : "#f87171",
+                color:
+                  modelsFeedback.tone === "ok"
+                    ? "var(--status-success-text)"
+                    : "var(--danger-text)",
               }}
             >
               {modelsFeedback.text}
@@ -2119,7 +2296,7 @@ export function AiSettingsSection({
                             background: selected
                               ? "rgba(255,255,255,0.22)"
                               : "rgba(16,185,129,0.16)",
-                            color: selected ? "var(--text-on-accent)" : "#34d399",
+                            color: selected ? "var(--text-on-accent)" : "var(--status-success-text)",
                           }}
                         >
                           Miễn phí
@@ -2170,7 +2347,7 @@ export function AiSettingsSection({
                             background: selected
                               ? "rgba(255,255,255,0.22)"
                               : "rgba(16,185,129,0.16)",
-                            color: selected ? "var(--text-on-accent)" : "#34d399",
+                            color: selected ? "var(--text-on-accent)" : "var(--status-success-text)",
                           }}
                         >
                           Miễn phí
@@ -2193,7 +2370,7 @@ export function AiSettingsSection({
           border: "1px solid var(--border-subtle)",
         }}
       >
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 @md:grid-cols-2">
           <div className="space-y-1.5">
             <label className="text-xs font-semibold">Ngôn ngữ tóm tắt tin nhắn</label>
             <select

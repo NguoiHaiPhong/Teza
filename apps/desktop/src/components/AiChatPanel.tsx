@@ -89,14 +89,14 @@ function accessPillStyle(tone: AccessBadgeTone): React.CSSProperties {
   switch (tone) {
     case "danger":
       return {
-        background: "rgba(239, 68, 68, 0.14)",
-        color: "#f87171",
+        background: "var(--danger-bg)",
+        color: "var(--danger-text)",
         border: "1px solid rgba(239, 68, 68, 0.42)",
       };
     case "warn":
       return {
         background: "rgba(245, 158, 11, 0.14)",
-        color: "#fbbf24",
+        color: "var(--status-warn-text)",
         border: "1px solid rgba(245, 158, 11, 0.38)",
       };
     case "info":
@@ -161,6 +161,8 @@ export interface AiChatPanelProps {
   toolActivities?: AiToolActivityEvent[];
   pendingApprovals?: AiToolApprovalRequest[];
   emergencyStopping?: boolean;
+  draft?: string;
+  onDraftChange?: (val: string) => void;
   onSend: (prompt: string) => void;
   onCancelStream?: () => void;
   onClearHistory: () => void;
@@ -356,7 +358,7 @@ function SafeMarkdownView({
                   type="button"
                   onClick={() => onCopyCode(bKey, block.code)}
                   className="hover-menu inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition"
-                  style={{ color: isCopied ? "#22c55e" : "var(--text-secondary)" }}
+                  style={{ color: isCopied ? "var(--status-success-text)" : "var(--text-secondary)" }}
                 >
                   {isCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                   <span>{isCopied ? "Đã chép" : "Sao chép"}</span>
@@ -423,6 +425,8 @@ export function AiChatPanel({
   toolActivities = [],
   pendingApprovals = [],
   emergencyStopping = false,
+  draft: controlledDraft,
+  onDraftChange,
   onSend,
   onCancelStream,
   onClearHistory,
@@ -455,7 +459,19 @@ export function AiChatPanel({
     [t],
   );
 
-  const [draft, setDraft] = useState("");
+  const [localDraft, setLocalDraft] = useState("");
+  const draft = controlledDraft !== undefined ? controlledDraft : localDraft;
+  const setDraft = useCallback(
+    (next: string | ((prev: string) => string)) => {
+      const resolved = typeof next === "function" ? next(draft) : next;
+      if (onDraftChange) {
+        onDraftChange(resolved);
+      } else {
+        setLocalDraft(resolved);
+      }
+    },
+    [draft, onDraftChange],
+  );
   const [confirmClear, setConfirmClear] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedCodeKey, setCopiedCodeKey] = useState<string | null>(null);
@@ -1289,33 +1305,145 @@ export function AiChatPanel({
 
   return (
     <div
-      className="flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden"
+      className="@container flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden"
       style={{ background: "var(--bg-stage)", color: "var(--text-primary)" }}
     >
-      {/* Top Bar */}
+      {/* Top Bar — 2-tier container-responsive layout so controls never collide on narrow windows */}
       <header
-        className="flex shrink-0 items-center justify-between gap-3 px-5 py-3"
+        className="flex shrink-0 flex-col gap-2 px-3.5 py-2.5 @md:px-5 @md:py-3"
         style={{
           background: "var(--bg-sidebar)",
           borderBottom: "1px solid var(--border-subtle)",
         }}
       >
-        <div className="flex min-w-0 items-center gap-3">
-          <div
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl shadow-sm"
-            style={{
-              background: "var(--accent-soft)",
-              border: "1px solid var(--border-subtle)",
-              color: "var(--accent)",
-            }}
-          >
-            <Sparkles className="h-5 w-5" />
+        {/* Row 1: Brand Title + Compact Action Buttons */}
+        <div className="flex min-w-0 items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5 @md:gap-3">
+            <div
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl shadow-sm @md:h-9 @md:w-9"
+              style={{
+                background: "var(--accent-soft)",
+                border: "1px solid var(--border-subtle)",
+                color: "var(--accent)",
+              }}
+            >
+              <Sparkles className="h-4 w-4 @md:h-5 @md:w-5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <h2 className="truncate text-[14px] font-semibold @md:text-[15px]">
+                  Trợ lý AI Teza
+                </h2>
+                {isStreaming && (
+                  <span
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                    style={{
+                      background: "var(--accent-soft)",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    <span className="hidden @sm:inline">{tr("aiBackgroundRunningShort", "Đang chạy")}</span>
+                  </span>
+                )}
+              </div>
+              <p
+                className="hidden truncate text-[11.5px] @md:block"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                Trợ lý tùy chọn · Lịch sử mã hóa cục bộ trên thiết bị
+              </p>
+            </div>
           </div>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="truncate text-[15px] font-semibold">Trợ lý AI Teza</h2>
+
+          <div className="flex shrink-0 items-center gap-1 @md:gap-1.5">
+            {showEstopButton && (
+              <button
+                type="button"
+                disabled={estopBusy}
+                onClick={() => void handleEmergencyStopClick()}
+                className="inline-flex items-center gap-1 rounded-xl bg-rose-600 px-2 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-60 @sm:px-2.5"
+                title={tr(
+                  "aiEstopTooltip",
+                  "Dừng khẩn cấp: hủy ngay lượt AI đang chạy, từ chối thẻ chờ duyệt và diệt mọi tiến trình PowerShell con",
+                )}
+              >
+                {estopBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <OctagonX className="h-3.5 w-3.5" />
+                )}
+                <span className="hidden @sm:inline">
+                  {estopBusy
+                    ? tr("aiEstopStopping", "Đang dừng...")
+                    : tr("aiEstopBtn", "E-Stop")}
+                </span>
+              </button>
+            )}
+            {enabled && onCreateSession && (
+              <button
+                type="button"
+                disabled={isStreaming || sessionBusy}
+                onClick={() => void handleCreateNewSession()}
+                className="hover-menu inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 @md:px-2.5"
+                style={{
+                  background: "var(--accent-soft)",
+                  border: "1px solid var(--chip-border)",
+                  color: "var(--accent)",
+                }}
+                title="Tạo cuộc trò chuyện AI mới (/new)"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span className="hidden @md:inline">Mới</span>
+              </button>
+            )}
+            {enabled && messages.length > 0 && (
+              <button
+                type="button"
+                disabled={isStreaming}
+                onClick={() => setConfirmClear((v) => !v)}
+                className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-2 py-1.5 text-xs font-medium transition disabled:opacity-45 @xl:px-2.5"
+                style={{
+                  border: "1px solid var(--border-subtle)",
+                  color: "var(--text-secondary)",
+                }}
+                title="Xóa lịch sử trò chuyện AI"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span className="hidden @xl:inline">Xóa chat</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-2 py-1.5 text-xs font-medium transition @lg:px-2.5"
+              style={{
+                border: "1px solid var(--border-subtle)",
+                color: "var(--accent)",
+              }}
+              title="Mở Cài đặt AI"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <span className="hidden @lg:inline">Cài đặt AI</span>
+            </button>
+            {onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                className="hover-menu rounded-xl p-1.5 transition"
+                style={{ color: "var(--text-secondary)" }}
+                title="Đóng Trợ lý AI"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Row 2: Dedicated Wrapping Context Strip (Model Picker · Session Switcher · Permissions · Obsidian) */}
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               {onQuickSwitchConfig ? (
-                <div ref={pickerRef} className="relative">
+                <div ref={pickerRef} className="relative min-w-0 max-w-full">
                   <button
                     type="button"
                     disabled={isStreaming}
@@ -1323,7 +1451,7 @@ export function AiChatPanel({
                       setSessionPickerOpen(false);
                       setPickerOpen((v) => !v);
                     }}
-                    className="inline-flex max-w-[300px] items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition hover:opacity-90 disabled:opacity-60"
+                    className="inline-flex max-w-full items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition hover:opacity-90 disabled:opacity-60 @sm:max-w-[260px]"
                     style={{
                       background: enabled ? "var(--accent-soft)" : "var(--chip-bg)",
                       color: enabled ? "var(--accent)" : "var(--text-secondary)",
@@ -1358,7 +1486,7 @@ export function AiChatPanel({
                           top: `${pickerPos.top}px`,
                           width: `${pickerPos.width}px`,
                           maxHeight: `${pickerPos.maxHeight}px`,
-                          background: "var(--bg-sidebar)",
+                          background: "var(--bg-panel-solid)",
                           border: "1px solid var(--border-subtle)",
                           color: "var(--text-primary)",
                         }}
@@ -1637,7 +1765,7 @@ export function AiChatPanel({
 
               {/* Multi-Session Switcher Pill & Popover */}
               {enabled && hasSessionControls && (
-                <div ref={sessionPickerRef} className="relative">
+                <div ref={sessionPickerRef} className="relative min-w-0 max-w-full">
                   <button
                     type="button"
                     disabled={isStreaming || sessionBusy}
@@ -1648,7 +1776,7 @@ export function AiChatPanel({
                       setConfirmDeleteSessionId(null);
                       setSessionPickerOpen((v) => !v);
                     }}
-                    className="hover-menu inline-flex max-w-[240px] items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-55"
+                    className="hover-menu inline-flex max-w-full items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-55 @sm:max-w-[220px]"
                     style={{
                       background: "var(--bg-surface)",
                       color: "var(--text-primary)",
@@ -1690,7 +1818,7 @@ export function AiChatPanel({
                           top: `${sessionPickerPos.top}px`,
                           width: `${sessionPickerPos.width}px`,
                           maxHeight: `${sessionPickerPos.maxHeight}px`,
-                          background: "var(--bg-sidebar)",
+                          background: "var(--bg-panel-solid)",
                           border: "1px solid var(--border-subtle)",
                           color: "var(--text-primary)",
                         }}
@@ -1943,7 +2071,7 @@ export function AiChatPanel({
                 <button
                   type="button"
                   onClick={onOpenSettings}
-                  className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold transition hover:opacity-90"
+                  className="inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold transition hover:opacity-90"
                   style={accessPillStyle(accessBadge.tone)}
                   title={tr(
                     "aiPermPillTooltip",
@@ -1964,94 +2092,24 @@ export function AiChatPanel({
                   </span>
                 </button>
               )}
-            </div>
-            <p className="truncate text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
-              Trợ lý tùy chọn · Lịch sử mã hóa cục bộ trên thiết bị
-            </p>
-          </div>
-        </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          {showEstopButton && (
-            <button
-              type="button"
-              disabled={estopBusy}
-              onClick={() => void handleEmergencyStopClick()}
-              className="inline-flex items-center gap-1 rounded-xl bg-rose-600 px-2.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-60"
-              title={tr(
-                "aiEstopTooltip",
-                "Dừng khẩn cấp: hủy ngay lượt AI đang chạy, từ chối thẻ chờ duyệt và diệt mọi tiến trình PowerShell con",
+              {/* Connected Obsidian Vault pill */}
+              {enabled && isZeroClawMode && !relayBlocksChat && Boolean(config?.obsidian_vault_path?.trim()) && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold transition hover:opacity-90"
+                  style={{
+                    background: "rgba(139, 92, 246, 0.14)",
+                    border: "1px solid rgba(139, 92, 246, 0.35)",
+                    color: "#a78bfa",
+                  }}
+                  title={`Obsidian Vault: ${config?.obsidian_vault_path}`}
+                >
+                  <Sparkles className="h-2.5 w-2.5 shrink-0" />
+                  <span className="truncate">Obsidian</span>
+                </button>
               )}
-            >
-              {estopBusy ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <OctagonX className="h-3.5 w-3.5" />
-              )}
-              <span>
-                {estopBusy
-                  ? tr("aiEstopStopping", "Đang dừng khẩn cấp...")
-                  : tr("aiEstopBtn", "E-Stop")}
-              </span>
-            </button>
-          )}
-          {enabled && onCreateSession && (
-            <button
-              type="button"
-              disabled={isStreaming || sessionBusy}
-              onClick={() => void handleCreateNewSession()}
-              className="hover-menu inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-45"
-              style={{
-                background: "var(--accent-soft)",
-                border: "1px solid var(--chip-border)",
-                color: "var(--accent)",
-              }}
-              title="Tạo cuộc trò chuyện AI mới (/new)"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>Mới</span>
-            </button>
-          )}
-          {enabled && messages.length > 0 && (
-            <button
-              type="button"
-              disabled={isStreaming}
-              onClick={() => setConfirmClear((v) => !v)}
-              className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-45"
-              style={{
-                border: "1px solid var(--border-subtle)",
-                color: "var(--text-secondary)",
-              }}
-              title="Xóa lịch sử trò chuyện AI"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Xóa chat</span>
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium transition"
-            style={{
-              border: "1px solid var(--border-subtle)",
-              color: "var(--accent)",
-            }}
-            title="Mở Cài đặt AI"
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Cài đặt AI</span>
-          </button>
-          {onClose && (
-            <button
-              type="button"
-              onClick={onClose}
-              className="hover-menu rounded-xl p-1.5 transition"
-              style={{ color: "var(--text-secondary)" }}
-              title="Đóng Trợ lý AI"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          )}
         </div>
       </header>
 
@@ -2161,7 +2219,7 @@ export function AiChatPanel({
               </p>
             </div>
 
-            <div className="grid grid-cols-1 gap-2.5 text-left sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-2.5 text-left @md:grid-cols-2">
               <button
                 type="button"
                 disabled={quickInstalling}
@@ -2272,7 +2330,7 @@ export function AiChatPanel({
       ) : (
         <>
           {/* Conversation Scroll Area */}
-          <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+          <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3 @md:px-5 @md:py-4">
             <div className="flex w-full flex-col gap-3">
               {messages.length === 0 && !isStreaming && (
                 <div className="mx-auto my-8 flex w-full max-w-xl flex-col items-center text-center">
@@ -2324,7 +2382,7 @@ export function AiChatPanel({
                     className={`flex w-full ${isUser ? "justify-end" : "justify-start"}`}
                   >
                     <div
-                      className={`group max-w-[78%] rounded-2xl px-3.5 py-2.5 text-[14px] shadow-xs ${
+                      className={`group max-w-[92%] rounded-2xl px-3.5 py-2.5 text-[14px] shadow-xs @md:max-w-[78%] ${
                         isUser ? "rounded-br-md" : "rounded-bl-md"
                       }`}
                       style={{
@@ -2362,7 +2420,7 @@ export function AiChatPanel({
                             type="button"
                             onClick={() => handleCopyBubble(msg.id, msg.content)}
                             className="hover-menu inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition"
-                            style={{ color: isCopied ? "#22c55e" : "var(--text-secondary)" }}
+                            style={{ color: isCopied ? "var(--status-success-text)" : "var(--text-secondary)" }}
                             title="Sao chép câu trả lời"
                           >
                             {isCopied ? (
@@ -2790,12 +2848,12 @@ export function AiChatPanel({
                           style={
                             isHighRisk
                               ? {
-                                  background: "rgba(239, 68, 68, 0.16)",
-                                  color: "#f87171",
+                                  background: "var(--danger-bg)",
+                                  color: "var(--danger-text)",
                                 }
                               : {
                                   background: "rgba(245, 158, 11, 0.16)",
-                                  color: "#fbbf24",
+                                  color: "var(--status-warn-text)",
                                 }
                           }
                         >
@@ -2824,11 +2882,11 @@ export function AiChatPanel({
                         style={{
                           background:
                             remainingSecs <= 15
-                              ? "rgba(239, 68, 68, 0.14)"
+                              ? "var(--danger-bg)"
                               : "var(--chip-bg)",
                           color:
                             remainingSecs <= 15
-                              ? "#f87171"
+                              ? "var(--danger-text)"
                               : "var(--text-secondary)",
                         }}
                       >
@@ -3184,7 +3242,7 @@ export function AiChatPanel({
 
           {/* Composer */}
           <div
-            className="shrink-0 px-5 py-3"
+            className="shrink-0 px-3.5 py-2.5 @md:px-5 @md:py-3"
             style={{
               background: "var(--bg-sidebar)",
               borderTop: "1px solid var(--border-subtle)",
@@ -3196,7 +3254,7 @@ export function AiChatPanel({
                 <div
                   className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-2xl shadow-2xl"
                   style={{
-                    background: "var(--bg-sidebar)",
+                    background: "var(--bg-panel-solid)",
                     border: "1px solid var(--border-subtle)",
                     color: "var(--text-primary)",
                   }}
@@ -3291,7 +3349,10 @@ export function AiChatPanel({
                     setSlashSelectedIndex(0);
                   }}
                   onKeyDown={handleComposerKeyDown}
-                  placeholder="Nhập câu hỏi hoặc gõ / để xem lệnh nhanh... (Enter gửi, Shift+Enter xuống dòng)"
+                  placeholder={tr(
+                    "aiComposerPlaceholderShort",
+                    "Nhập câu hỏi hoặc gõ / để xem lệnh...",
+                  )}
                   className="max-h-40 min-h-[36px] flex-1 resize-none bg-transparent py-1 text-[14px] leading-relaxed outline-none"
                   style={{ color: "var(--text-primary)" }}
                 />
@@ -3334,14 +3395,18 @@ export function AiChatPanel({
               </div>
 
               <div
-                className="flex items-center justify-between px-1 text-[11px]"
+                className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 px-1 text-[11px]"
                 style={{ color: "var(--text-secondary)" }}
               >
-                <span className="inline-flex items-center gap-1">
-                  <CornerDownLeft className="h-3 w-3" />
-                  Enter gửi · Shift+Enter xuống dòng · Gõ / xem lệnh nhanh
+                <span className="inline-flex min-w-0 items-center gap-1">
+                  <CornerDownLeft className="h-3 w-3 shrink-0" />
+                  <span className="truncate">
+                    Enter gửi · Shift+Enter xuống dòng · Gõ / xem lệnh nhanh
+                  </span>
                 </span>
-                <span>Trợ lý AI có thể mắc sai sót — hãy kiểm chứng thông tin quan trọng.</span>
+                <span className="hidden @lg:inline">
+                  Trợ lý AI có thể mắc sai sót — hãy kiểm chứng thông tin quan trọng.
+                </span>
               </div>
             </div>
           </div>

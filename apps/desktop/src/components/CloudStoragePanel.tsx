@@ -966,9 +966,9 @@ export function CloudStoragePanel({
                   : "var(--danger-bg)",
             color:
               feedback.tone === "ok"
-                ? "#34d399"
+                ? "var(--status-success-text)"
                 : feedback.tone === "warn"
-                  ? "#fbbf24"
+                  ? "var(--status-warn-text)"
                   : "var(--danger-text)",
           }}
         >
@@ -1015,8 +1015,8 @@ export function CloudStoragePanel({
                       className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
                       style={
                         status.vault_unlocked
-                          ? { background: "rgba(16,185,129,0.14)", color: "#34d399" }
-                          : { background: "rgba(245,158,11,0.15)", color: "#fbbf24" }
+                          ? { background: "rgba(16,185,129,0.14)", color: "var(--status-success-text)" }
+                          : { background: "rgba(245,158,11,0.15)", color: "var(--status-warn-text)" }
                       }
                     >
                       {status.vault_unlocked ? (
@@ -1059,7 +1059,7 @@ export function CloudStoragePanel({
                         className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
                         style={{
                           background: "rgba(16,185,129,0.14)",
-                          color: "#34d399",
+                          color: "var(--status-success-text)",
                         }}
                       >
                         {t("gdriveOAuthBrokerBadge")}

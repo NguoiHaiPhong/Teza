@@ -681,6 +681,9 @@ async fn restart_ws_worker(
                         for act in actions {
                             match act {
                                 WsParsedAction::Message(mut msg) => {
+                                    if store.is_ts_cleared(&msg.thread_id, msg.ts) {
+                                        continue;
+                                    }
                                     let existing_msg = if !msg.msg_id.is_empty() {
                                         store
                                             .get_message(&msg.thread_id, &msg.msg_id)
@@ -876,15 +879,21 @@ async fn restart_ws_worker(
                                     }
                                 }
                                 WsParsedAction::Recalled { thread_id, msg_id } => {
-                                    if let Ok(orphans) =
-                                        store.cleanup_orphaned_media_for_msg(&thread_id, &msg_id)
-                                    {
-                                        orphaned_media_paths.extend(orphans);
+                                    let keep_rec = store.get_keep_recalled_messages();
+                                    if !keep_rec {
+                                        if let Ok(orphans) =
+                                            store.cleanup_orphaned_media_for_msg(&thread_id, &msg_id)
+                                        {
+                                            orphaned_media_paths.extend(orphans);
+                                        }
                                     }
                                     if let Ok(Some(updated)) =
                                         store.mark_recalled(&thread_id, &msg_id)
                                     {
                                         gdrive_mutation_touched = true;
+                                        if !keep_rec {
+                                            threads_touched = true;
+                                        }
                                         let _ = app.emit("core://message-updated", &updated);
                                     }
                                 }
@@ -949,6 +958,10 @@ async fn restart_ws_worker(
                         }) {
                             *active = None;
                         }
+                        if let Some(st) = app.try_state::<AppState>() {
+                            st.scheduler.notify_changed();
+                        }
+                        let _ = app.emit("core://schedule-updated", ());
                     }
                     if !orphaned_media_paths.is_empty() {
                         orphaned_media_paths.sort();
@@ -1727,6 +1740,43 @@ async fn thread_toggle_archive(
 }
 
 #[tauri::command]
+async fn thread_delete_history(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<(), String> {
+    let tid = thread_id.trim().to_string();
+    if tid.is_empty() {
+        return Err("Mã hội thoại không hợp lệ".to_string());
+    }
+    let cleared_before_ts = chrono_now_ms();
+    let orphaned_paths = {
+        let mut store = state.store.lock().await;
+        store
+            .clear_and_delete_thread(&tid, cleared_before_ts)
+            .map_err(|e| e.to_string())?
+    };
+    if !orphaned_paths.is_empty() {
+        let vault = state.media_vault.read().await.clone();
+        vault.unlink_rel_paths(&orphaned_paths).await;
+    }
+    {
+        let mut active = state.active_thread_id.lock().await;
+        if active.as_deref() == Some(tid.as_str()) {
+            *active = None;
+        }
+    }
+    let _ = app.emit(
+        "core://thread-deleted",
+        serde_json::json!({ "thread_id": tid }),
+    );
+    state.scheduler.notify_changed();
+    let _ = app.emit("core://schedule-updated", ());
+    state.gdrive.notify_sync();
+    Ok(())
+}
+
+#[tauri::command]
 async fn notify_show_popup(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2388,6 +2438,8 @@ async fn group_leave(
             let vault = state.media_vault.read().await.clone();
             vault.unlink_rel_paths(&orphans).await;
         }
+        state.scheduler.notify_changed();
+        let _ = app.emit("core://schedule-updated", ());
         let _ = app.emit(
             "core://social-event",
             &SocialWsEventDto {
@@ -3158,14 +3210,22 @@ async fn resolve_and_upsert_remote_messages(
         if kind == ThreadKind::Group || thread_id.starts_with('g') {
             let _ = store.dedupe_duplicate_poll_messages_in_thread(thread_id);
         }
-        if let Some(max_out_ts) = remote_msgs.iter().filter(|m| m.is_outgoing).map(|m| m.ts).max()
+        if let Some(max_out_ts) = remote_msgs
+            .iter()
+            .filter(|m| m.is_outgoing && !store.is_ts_cleared(thread_id, m.ts))
+            .map(|m| m.ts)
+            .max()
         {
             if max_out_ts > 0 {
                 let _ = store.advance_last_read_in_ts(thread_id, max_out_ts);
             }
         }
         if update_preview {
-            if let Some(newest) = remote_msgs.iter().max_by_key(|m| m.ts) {
+            if let Some(newest) = remote_msgs
+                .iter()
+                .filter(|m| !store.is_ts_cleared(thread_id, m.ts))
+                .max_by_key(|m| m.ts)
+            {
                 let raw_text = if newest.text.is_empty() {
                     newest
                         .attachment_name
@@ -3216,7 +3276,13 @@ async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Option<bool> {
         .await
     {
         Ok(mut page) => {
-            if !page.messages.is_empty() {
+            let hit_clear_watermark = if !page.messages.is_empty() {
+                let hit = {
+                    let store = ctx.store.lock().await;
+                    page.messages
+                        .iter()
+                        .any(|m| store.is_ts_cleared(&ctx.thread_id, m.ts))
+                };
                 resolve_and_upsert_remote_messages(
                     &ctx.app,
                     &ctx.store,
@@ -3227,8 +3293,11 @@ async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Option<bool> {
                     true,
                 )
                 .await;
-            }
-            Some(page.has_more)
+                hit
+            } else {
+                false
+            };
+            Some(page.has_more && !hit_clear_watermark)
         }
         Err(e) => {
             if let Some(code) = expired_code(&e) {
@@ -3402,7 +3471,13 @@ async fn messages_load(
                 .await
                 {
                     Ok(mut page) => {
-                        remote_has_more = Some(page.has_more);
+                        let hit_clear_watermark = {
+                            let store = state.store.lock().await;
+                            page.messages
+                                .iter()
+                                .any(|m| store.is_ts_cleared(&thread_id, m.ts))
+                        };
+                        remote_has_more = Some(page.has_more && !hit_clear_watermark);
                         if !page.messages.is_empty() {
                             resolve_and_upsert_remote_messages(
                                 &app,
@@ -4186,7 +4261,34 @@ async fn message_forward(
     }
 
     // Branch C — Text / Links / Cards (never append CDN thumbnail URLs)
-    let forward_text = src.text.trim();
+    let recovered_link_fallback = {
+        let trimmed = src.text.trim();
+        let is_placeholder = trimmed.is_empty()
+            || matches!(trimmed, "[Liên kết]" | "[Danh thiếp]" | "[Thiệp chúc]");
+        if is_placeholder {
+            let from_name = src
+                .attachment_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .map(str::to_string);
+            let from_non_cdn_url = src
+                .attachment_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| {
+                    (s.starts_with("http://") || s.starts_with("https://"))
+                        && zalo_core::session::normalize_allowed_media_url(s).is_err()
+                })
+                .map(str::to_string);
+            from_name.or(from_non_cdn_url)
+        } else {
+            None
+        }
+    };
+    let forward_text = recovered_link_fallback
+        .as_deref()
+        .unwrap_or_else(|| src.text.trim());
     if forward_text.is_empty() {
         return Err("Tin nhắn không có nội dung để chuyển tiếp".into());
     }
@@ -4342,24 +4444,50 @@ async fn message_recall(
             return Err(format!("Thu hồi tin nhắn thất bại: {e}"));
         }
     }
-    let (updated, orphaned_paths) = {
+    let (updated, orphaned_paths, refresh_threads) = {
         let mut store = state.store.lock().await;
-        let orphans = store
-            .cleanup_orphaned_media_for_msg(&thread_id, &msg_id)
-            .unwrap_or_default();
+        let keep_rec = store.get_keep_recalled_messages();
+        let orphans = if !keep_rec {
+            store
+                .cleanup_orphaned_media_for_msg(&thread_id, &msg_id)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let updated = store
             .mark_recalled(&thread_id, &msg_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Không cập nhật được trạng thái thu hồi".to_string())?;
-        (updated, orphans)
+        (updated, orphans, !keep_rec)
     };
     if !orphaned_paths.is_empty() {
         let vault = state.media_vault.read().await.clone();
         vault.unlink_rel_paths(&orphaned_paths).await;
     }
     let _ = app.emit("core://message-updated", &updated);
+    if refresh_threads {
+        let _ = app.emit("core://threads-updated", ());
+    }
     state.gdrive.notify_sync();
     Ok(updated)
+}
+
+#[tauri::command]
+async fn app_get_keep_recalled_messages(state: State<'_, AppState>) -> Result<bool, String> {
+    let store = state.store.lock().await;
+    Ok(store.get_keep_recalled_messages())
+}
+
+#[tauri::command]
+async fn app_set_keep_recalled_messages(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let store = state.store.lock().await;
+    store
+        .set_keep_recalled_messages(enabled)
+        .map_err(|e| e.to_string())?;
+    Ok(enabled)
 }
 
 #[tauri::command]
@@ -4673,6 +4801,33 @@ async fn pick_attachment_file(
     Ok(Some(meta))
 }
 
+#[tauri::command]
+async fn pick_attachment_files(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<AttachmentMetaDto>, String> {
+    let owner_hwnd = main_window_hwnd(&app);
+    let paths = tokio::task::spawn_blocking(move || file_dialog::pick_multiple_files(owner_hwnd))
+        .await
+        .map_err(|e| format!("Lỗi tác vụ chọn nhiều tệp: {e}"))??;
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let meta = attachment_meta_from_path(&path)?;
+        {
+            let mut approved = state
+                .approved_attachment_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            record_approved_attachment_path(&mut approved, &path);
+        }
+        out.push(meta);
+    }
+    Ok(out)
+}
+
 fn main_window_hwnd(app: &AppHandle) -> Option<usize> {
     #[cfg(target_os = "windows")]
     {
@@ -4881,13 +5036,28 @@ async fn save_remote_file(
                 error: None,
             },
         );
-        let (resolved_name, resolved_ext) = file_dialog::resolve_download_filename_and_ext(
+        let img_ctx_owned = if let Some((ref tid, ref mid)) = msg_ref_owned {
+            let store = state.store.lock().await;
+            store
+                .get_image_download_context(tid, mid)
+                .unwrap_or_default()
+        } else {
+            zalo_core::store::ImageDownloadContext::default()
+        };
+        let naming_ctx = file_dialog::ImageDownloadNamingContext {
+            thread_title: img_ctx_owned.thread_title.as_deref(),
+            msg_attachment_name: img_ctx_owned.msg_attachment_name.as_deref(),
+            ts_ms: img_ctx_owned.msg_ts_ms.or_else(|| Some(chrono_now_ms())),
+            same_second_index: img_ctx_owned.same_second_index,
+        };
+        let (resolved_name, resolved_ext) = file_dialog::resolve_image_download_filename_and_ext(
             &suggested_name,
             None,
             "",
             "",
             &mime,
             &data,
+            &naming_ctx,
         );
         (
             SaveSource::InlineData(data),
@@ -4996,7 +5166,7 @@ async fn save_remote_file(
             },
         );
 
-        let cd_name = {
+        let (cd_name, img_ctx_owned) = {
             let store = state.store.lock().await;
             let from_msg = msg_ref_owned.as_ref().and_then(|(tid, mid)| {
                 store
@@ -5006,7 +5176,7 @@ async fn save_remote_file(
                     .and_then(|rec| rec.original_name)
                     .filter(|s| !s.trim().is_empty())
             });
-            from_msg.or_else(|| {
+            let cd = from_msg.or_else(|| {
                 let url_hash = MediaVault::sha256_url(&effective_url);
                 store
                     .get_message_media_record("__url__", &url_hash, "primary")
@@ -5020,17 +5190,29 @@ async fn save_remote_file(
                             .ok()
                             .flatten()
                     })
-            })
+            });
+            let img_ctx = msg_ref_owned
+                .as_ref()
+                .and_then(|(tid, mid)| store.get_image_download_context(tid, mid).ok())
+                .unwrap_or_default();
+            (cd, img_ctx)
         };
 
         let probe_bytes = read_vault_probe_bytes(&vault, &obj).await;
-        let (resolved_name, resolved_ext) = file_dialog::resolve_download_filename_and_ext(
+        let naming_ctx = file_dialog::ImageDownloadNamingContext {
+            thread_title: img_ctx_owned.thread_title.as_deref(),
+            msg_attachment_name: img_ctx_owned.msg_attachment_name.as_deref(),
+            ts_ms: img_ctx_owned.msg_ts_ms.or_else(|| Some(chrono_now_ms())),
+            same_second_index: img_ctx_owned.same_second_index,
+        };
+        let (resolved_name, resolved_ext) = file_dialog::resolve_image_download_filename_and_ext(
             &suggested_name,
             cd_name.as_deref(),
             &effective_url,
             &effective_url,
             &obj.mime,
             &probe_bytes,
+            &naming_ctx,
         );
         (
             SaveSource::VaultObject {
@@ -7909,7 +8091,7 @@ fn handle_teza_media_protocol<R: tauri::Runtime>(
             return;
         }
 
-        let orig_name = {
+        let (orig_name, img_ctx_owned) = {
             let store = store_arc.lock().await;
             let from_msg = msg_ref.and_then(|(t, m)| {
                 store
@@ -7919,7 +8101,7 @@ fn handle_teza_media_protocol<R: tauri::Runtime>(
                     .and_then(|rec| rec.original_name)
                     .filter(|s| !s.trim().is_empty())
             });
-            from_msg.or_else(|| {
+            let orig = from_msg.or_else(|| {
                 let url_hash = MediaVault::sha256_url(&remote_url);
                 store
                     .get_message_media_record("__url__", &url_hash, "primary")
@@ -7933,7 +8115,9 @@ fn handle_teza_media_protocol<R: tauri::Runtime>(
                             .ok()
                             .flatten()
                     })
-            })
+            });
+            let img_ctx = msg_ref.and_then(|(t, m)| store.get_image_download_context(t, m).ok());
+            (orig, img_ctx)
         };
         let head_probe = if obj.size_bytes > 0
             && file_dialog::extension_from_mime(&effective_mime).is_none()
@@ -7942,14 +8126,32 @@ fn handle_teza_media_protocol<R: tauri::Runtime>(
         } else {
             Vec::new()
         };
-        let (resolved_name, _resolved_ext) = file_dialog::resolve_download_filename_and_ext(
-            orig_name.as_deref().unwrap_or(&kind),
-            orig_name.as_deref(),
-            &remote_url,
-            &remote_url,
-            &effective_mime,
-            &head_probe,
-        );
+        let (resolved_name, _resolved_ext) = if let Some(ref img_ctx) = img_ctx_owned {
+            let naming_ctx = file_dialog::ImageDownloadNamingContext {
+                thread_title: img_ctx.thread_title.as_deref(),
+                msg_attachment_name: img_ctx.msg_attachment_name.as_deref(),
+                ts_ms: img_ctx.msg_ts_ms.or_else(|| Some(chrono_now_ms())),
+                same_second_index: img_ctx.same_second_index,
+            };
+            file_dialog::resolve_image_download_filename_and_ext(
+                orig_name.as_deref().unwrap_or(&kind),
+                orig_name.as_deref(),
+                &remote_url,
+                &remote_url,
+                &effective_mime,
+                &head_probe,
+                &naming_ctx,
+            )
+        } else {
+            file_dialog::resolve_download_filename_and_ext(
+                orig_name.as_deref().unwrap_or(&kind),
+                orig_name.as_deref(),
+                &remote_url,
+                &remote_url,
+                &effective_mime,
+                &head_probe,
+            )
+        };
         let content_disposition = file_dialog::build_inline_content_disposition(&resolved_name);
 
         let total = obj.size_bytes;
@@ -9114,6 +9316,18 @@ async fn run_gdrive_sync_cycle(
             if !report.orphaned_local_paths.is_empty() {
                 let vault = media_vault.read().await.clone();
                 vault.unlink_rel_paths(&report.orphaned_local_paths).await;
+            }
+            if !report.deleted_thread_ids.is_empty() {
+                for tid in &report.deleted_thread_ids {
+                    let _ = app.emit(
+                        "core://thread-deleted",
+                        serde_json::json!({ "thread_id": tid }),
+                    );
+                }
+                if let Some(st) = app.try_state::<AppState>() {
+                    st.scheduler.notify_changed();
+                }
+                let _ = app.emit("core://schedule-updated", ());
             }
             if report.downloaded_deltas > 0
                 || report.applied_messages > 0
@@ -10575,6 +10789,24 @@ async fn ai_update_config(
     state: State<'_, AppState>,
     update: AiConfigUpdate,
 ) -> Result<AiConfigPublic, String> {
+    if let Some(ref raw_vault) = update.obsidian_vault_path {
+        let trimmed = raw_vault.trim().trim_matches('"').trim();
+        if !trimmed.is_empty() {
+            let sanitized = zalo_core::ai::sanitize_obsidian_vault_path(trimmed);
+            if sanitized.is_empty() {
+                return Err(
+                    "Đường dẫn Obsidian Vault không hợp lệ (cần đường dẫn tuyệt đối, không chứa \"..\")."
+                        .to_string(),
+                );
+            }
+            let vault_dir = std::path::Path::new(&sanitized);
+            if !vault_dir.is_dir() {
+                return Err(format!(
+                    "Không tìm thấy thư mục Obsidian Vault trên máy: {sanitized}"
+                ));
+            }
+        }
+    }
     let (prev, staged) = {
         let cfg = state.ai_config.lock().await;
         let next = cfg.with_update(update).map_err(|e| e.to_string())?;
@@ -10592,6 +10824,7 @@ async fn ai_update_config(
         || prev.system_access_level != staged.system_access_level
         || prev.zeroclaw_allowed_roots != staged.zeroclaw_allowed_roots
         || prev.zeroclaw_allowed_thread_ids != staged.zeroclaw_allowed_thread_ids
+        || prev.obsidian_vault_path != staged.obsidian_vault_path
         || prev.enabled != staged.enabled
         || prev.backend != staged.backend;
     if permissions_changed {
@@ -11139,13 +11372,19 @@ async fn ai_mcp_status(
 }
 
 #[tauri::command]
-async fn ai_pick_allowed_root_dir(app: AppHandle) -> Result<Option<String>, String> {
+async fn ai_pick_allowed_root_dir(
+    app: AppHandle,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
     let owner_hwnd = main_window_hwnd(&app);
+    let dialog_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Chọn thư mục Windows được phép cho AI (ZeroClaw)")
+        .to_string();
     let picked = tokio::task::spawn_blocking(move || {
-        file_dialog::pick_directory_with_title(
-            owner_hwnd,
-            "Chọn thư mục Windows được phép cho AI (ZeroClaw)",
-        )
+        file_dialog::pick_directory_with_title(owner_hwnd, &dialog_title)
     })
     .await
     .map_err(|e| format!("Lỗi tác vụ chọn thư mục: {e}"))??;
@@ -11639,6 +11878,7 @@ pub fn run() {
             thread_toggle_pin,
             thread_toggle_mute,
             thread_toggle_archive,
+            thread_delete_history,
             thread_get_details,
             folders_list,
             folder_save,
@@ -11680,6 +11920,7 @@ pub fn run() {
             stickers_suggest,
             message_send_sticker,
             pick_attachment_file,
+            pick_attachment_files,
             save_remote_file,
             open_saved_file,
             reveal_saved_file,
@@ -11723,6 +11964,8 @@ pub fn run() {
             app_install_update,
             app_set_close_to_tray,
             app_set_passcode_locked,
+            app_get_keep_recalled_messages,
+            app_set_keep_recalled_messages,
             clipboard_copy_text,
             clipboard_copy_rgba_image,
             clipboard_copy_rgba_image_b64,

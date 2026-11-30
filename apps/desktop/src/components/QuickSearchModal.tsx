@@ -133,7 +133,6 @@ export function QuickSearchModal({
           setResults(hits);
           setResultsQuery(trimmedQuery);
           setSearching(false);
-          setActiveIndex(0);
         })
         .catch(() => {
           if (cancelled) return;
@@ -182,7 +181,7 @@ export function QuickSearchModal({
         aria-modal="true"
         aria-label={t("globalSearchTitle")}
         className="w-full max-w-xl overflow-hidden rounded-2xl shadow-2xl"
-        style={{ background: "var(--bg-sidebar)", border: "1px solid var(--border-subtle)" }}
+        style={{ background: "var(--bg-panel-solid)", border: "1px solid var(--border-subtle)" }}
         onClick={(e) => e.stopPropagation()}
       >
         <div
@@ -283,7 +282,17 @@ export function QuickSearchModal({
                   >
                     <ThreadAvatar avatar={th.avatar} title={th.title} kind={th.kind} size="sm" />
                     <div className="min-w-0 flex-1">
-                      <div className="truncate text-[14px] font-semibold">{th.title}</div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[14px] font-semibold">{th.title}</span>
+                        {th.is_archived && (
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                            style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                          >
+                            {t("archivedBadge")}
+                          </span>
+                        )}
+                      </div>
                       {th.last_preview && (
                         <div
                           className="truncate text-[12px]"
@@ -345,12 +354,25 @@ export function QuickSearchModal({
                     }}
                   >
                     <div className="flex items-center justify-between gap-2 text-[13px]">
-                      <span className="truncate font-semibold" style={{ color: "var(--accent)" }}>
-                        {threadTitle}
-                        <span className="font-normal" style={{ color: "var(--text-secondary)" }}>
-                          {" · "}
-                          {m.sender_name}
+                      <span className="flex min-w-0 items-center gap-1.5 truncate font-semibold" style={{ color: "var(--accent)" }}>
+                        <span className="truncate">
+                          {threadTitle}
+                          <span className="font-normal" style={{ color: "var(--text-secondary)" }}>
+                            {" · "}
+                            {m.sender_name}
+                          </span>
                         </span>
+                        {m.is_recalled && (
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                            style={{
+                              background: "rgba(245, 158, 11, 0.16)",
+                              color: "var(--status-warn-text)",
+                            }}
+                          >
+                            {t("recalledArchivedBadge")}
+                          </span>
+                        )}
                       </span>
                       <span className="shrink-0 text-xs" style={{ color: "var(--text-secondary)" }}>
                         {formatResultTime(m.ts, locale)}

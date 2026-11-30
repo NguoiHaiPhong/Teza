@@ -35,7 +35,7 @@ export interface UserProfileModalProps {
   initialProfile?: UserProfileDto | null;
   onClose: () => void;
   onStartChat: (profile: UserProfileDto) => void;
-  onOpenGroup?: (groupId: string) => void;
+  onOpenGroup?: (group: { id: string; title: string; avatar: string }) => void;
   onOpenImage: (url: string, title: string) => void;
   onRelationshipChanged?: () => void;
 }
@@ -453,12 +453,12 @@ export function UserProfileModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
       onClick={handleRequestClose}
     >
       <div
         className="relative flex max-h-[86vh] w-full max-w-md flex-col overflow-hidden rounded-2xl shadow-2xl"
-        style={{ background: "var(--bg-sidebar)", border: "1px solid var(--border-subtle)" }}
+        style={{ background: "var(--bg-panel-solid)", border: "1px solid var(--border-subtle)" }}
         onClick={(e) => e.stopPropagation()}
       >
         <button
@@ -478,7 +478,7 @@ export function UserProfileModal({
               background: "linear-gradient(135deg, rgba(56,189,248,0.35), rgba(99,102,241,0.35))",
             }}
           >
-            {profile?.cover && /^https:\/\//i.test(profile.cover) && (
+            {profile?.cover && /^https?:\/\//i.test(profile.cover) && (
               <button
                 type="button"
                 onClick={() => onOpenImage(profile.cover, profile.display_name)}
@@ -499,16 +499,16 @@ export function UserProfileModal({
             <div className="relative z-10 -mt-10 flex items-end justify-between">
             <button
               type="button"
-              disabled={!profile?.avatar || !/^https:\/\//i.test(profile.avatar)}
+              disabled={!profile?.avatar || !/^https?:\/\//i.test(profile.avatar)}
               onClick={() => {
-                if (profile?.avatar && /^https:\/\//i.test(profile.avatar)) {
+                if (profile?.avatar && /^https?:\/\//i.test(profile.avatar)) {
                   onOpenImage(profile.avatar, profile.display_name);
                 }
               }}
               className="relative z-10 rounded-full p-0.5 ring-4 shadow-md"
               style={{
-                background: "var(--bg-sidebar)",
-                ["--tw-ring-color" as string]: "var(--bg-sidebar)",
+                background: "var(--bg-panel-solid)",
+                ["--tw-ring-color" as string]: "var(--bg-panel-solid)",
               }}
               title={profile?.avatar ? t("viewAvatarTitle") : undefined}
             >
@@ -546,7 +546,10 @@ export function UserProfileModal({
                   </span>
                 )}
                 {!profile.is_self && !profile.is_friend && pendingRequest?.kind === "sent" && (
-                  <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-400">
+                  <span
+                    className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium"
+                    style={{ color: "var(--status-success-text)" }}
+                  >
                     {t("friendRequestSentBadge")}
                   </span>
                 )}
@@ -557,7 +560,7 @@ export function UserProfileModal({
                     color: profile.is_self
                       ? "var(--accent)"
                       : profile.is_friend
-                        ? "#34d399"
+                        ? "var(--status-success-text)"
                         : "var(--text-secondary)",
                   }}
                 >
@@ -722,7 +725,7 @@ export function UserProfileModal({
                             type="button"
                             onClick={() => {
                               if (onOpenGroup) {
-                                onOpenGroup(g.id);
+                                onOpenGroup({ id: g.id, title: g.title, avatar: g.avatar });
                                 onClose();
                               }
                             }}
@@ -757,7 +760,10 @@ export function UserProfileModal({
                     )}
 
                     {actionNotice && (
-                      <div className="rounded-xl bg-emerald-500/15 px-3 py-2 text-xs text-emerald-400">
+                      <div
+                        className="rounded-xl bg-emerald-500/15 px-3 py-2 text-xs"
+                        style={{ color: "var(--status-success-text)" }}
+                      >
                         {actionNotice}
                       </div>
                     )}
@@ -915,7 +921,7 @@ export function UserProfileModal({
                           style={{
                             background: "var(--bg-surface)",
                             border: "1px solid var(--border-subtle)",
-                            color: "#34d399",
+                            color: "var(--status-success-text)",
                           }}
                         >
                           {actionBusyKind === "unblock" ? (

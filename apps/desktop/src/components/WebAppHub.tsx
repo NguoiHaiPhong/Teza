@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import {
   ExternalLink,
   Globe,
@@ -24,6 +24,7 @@ import { WEBAPP_ICON_OPTIONS, renderWebAppIcon } from "./WebAppWorkspace";
 interface Props {
   config: WebAppsConfig;
   lastActiveId?: string | null;
+  topSlot?: ReactNode;
   onChangeConfig: (next: WebAppsConfig) => void;
   onLaunch: (item: WebAppItem) => void;
   onOpenExternal: (url: string) => void;
@@ -33,6 +34,7 @@ interface Props {
 export function WebAppHub({
   config,
   lastActiveId = null,
+  topSlot,
   onChangeConfig,
   onLaunch,
   onOpenExternal,
@@ -134,6 +136,7 @@ export function WebAppHub({
       className="relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden"
       style={{ background: "var(--bg-stage)" }}
     >
+      {topSlot}
       <header
         className="flex shrink-0 flex-wrap items-center justify-between gap-3 px-5 py-3.5"
         style={{
@@ -372,23 +375,14 @@ export function WebAppHub({
               {t("webappNoMatch")}
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
               {filteredItems.map((item) => {
                 const domain = extractWebAppDomain(item.url);
                 const isLastActive = lastActiveId === item.id;
                 return (
                   <div
                     key={item.id}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => onLaunch(item)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        onLaunch(item);
-                      }
-                    }}
-                    className="group relative flex cursor-pointer flex-col justify-between gap-3 rounded-2xl p-4 text-left transition hover:-translate-y-0.5"
+                    className="group relative flex flex-col justify-between gap-3 rounded-2xl p-4 text-left transition hover:-translate-y-0.5"
                     style={{
                       background: "var(--bg-sidebar)",
                       border: isLastActive
@@ -397,7 +391,11 @@ export function WebAppHub({
                     }}
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => onLaunch(item)}
+                        className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                      >
                         <div
                           className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl"
                           style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
@@ -423,13 +421,9 @@ export function WebAppHub({
                             {domain}
                           </div>
                         </div>
-                      </div>
+                      </button>
 
-                      <div
-                        className="flex shrink-0 items-center gap-0.5 opacity-75 transition group-hover:opacity-100"
-                        onClick={(e) => e.stopPropagation()}
-                        onKeyDown={(e) => e.stopPropagation()}
-                      >
+                      <div className="flex shrink-0 items-center gap-0.5 opacity-75 transition group-hover:opacity-100">
                         <button
                           type="button"
                           onClick={() => onOpenExternal(item.url)}
@@ -452,14 +446,20 @@ export function WebAppHub({
                           type="button"
                           onClick={() => handleDelete(item)}
                           title={t("delete")}
-                          className="hover-menu rounded-lg p-1.5 text-rose-400"
+                          className="hover-menu rounded-lg p-1.5"
+                          style={{ color: "var(--danger-text)" }}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 border-t pt-2.5 text-xs" style={{ borderColor: "var(--border-subtle)" }}>
+                    <button
+                      type="button"
+                      onClick={() => onLaunch(item)}
+                      className="flex w-full items-center justify-between gap-2 border-t pt-2.5 text-left text-xs"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                    >
                       <span
                         className="inline-flex items-center gap-1 font-medium"
                         style={{ color: "var(--text-secondary)" }}
@@ -478,7 +478,7 @@ export function WebAppHub({
                       <span className="font-semibold" style={{ color: "var(--accent)" }}>
                         {item.openMode === "external" ? t("openExternalBrowser") : t("webappOpenEmbedded")} →
                       </span>
-                    </div>
+                    </button>
                   </div>
                 );
               })}

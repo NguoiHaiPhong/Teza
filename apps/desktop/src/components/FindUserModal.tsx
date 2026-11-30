@@ -46,6 +46,7 @@ export function FindUserModal({
   const [result, setResult] = useState<UserProfileDto | null>(null);
   const [sendingRequest, setSendingRequest] = useState(false);
   const [requestSent, setRequestSent] = useState(false);
+  const [greeting, setGreeting] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -70,6 +71,7 @@ export function FindUserModal({
     setSearching(false);
     setSendingRequest(false);
     setRequestSent(false);
+    setGreeting("");
     setActionError(null);
     setActionNotice(null);
   }, [defaultCountryCode]);
@@ -93,6 +95,7 @@ export function FindUserModal({
     setResult(null);
     setSendingRequest(false);
     setRequestSent(false);
+    setGreeting("");
     setActionError(null);
     setActionNotice(null);
     try {
@@ -125,6 +128,7 @@ export function FindUserModal({
     setSearching(false);
     setSendingRequest(false);
     setRequestSent(false);
+    setGreeting("");
     setActionError(null);
     setActionNotice(null);
     const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 20);
@@ -161,7 +165,8 @@ export function FindUserModal({
     setActionError(null);
     setActionNotice(null);
     try {
-      const res = await bridge.friendSendRequest(targetUid, t("friendRequestDefaultGreeting"));
+      const msg = greeting.trim() || t("friendRequestDefaultGreeting");
+      const res = await bridge.friendSendRequest(targetUid, msg);
       if (!mountedRef.current || searchSeqRef.current !== seq) return;
       if (!res.ok) {
         setActionError(res.message || t("friendAddBtn"));
@@ -196,7 +201,7 @@ export function FindUserModal({
       <div
         className="w-full max-w-md overflow-hidden rounded-2xl shadow-2xl"
         style={{
-          background: "var(--bg-sidebar)",
+          background: "var(--bg-panel-solid)",
           border: "1px solid var(--border-subtle)",
           color: "var(--text-primary)",
         }}
@@ -277,7 +282,10 @@ export function FindUserModal({
           </div>
 
           {error && (
-            <div className="rounded-xl bg-rose-500/15 px-3 py-2 text-[13px] text-rose-300">
+            <div
+              className="rounded-xl px-3 py-2 text-[13px]"
+              style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+            >
               {error}
             </div>
           )}
@@ -322,7 +330,10 @@ export function FindUserModal({
                       </span>
                     )}
                     {!result.is_self && !result.is_friend && requestSent && (
-                      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
+                      <span
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium"
+                        style={{ color: "var(--status-success-text)" }}
+                      >
                         <Check className="h-3 w-3" />
                         <span>{t("friendRequestSentBadge")}</span>
                       </span>
@@ -347,9 +358,28 @@ export function FindUserModal({
               )}
 
               {actionNotice && (
-                <div className="mt-2.5 rounded-xl bg-emerald-500/15 px-3 py-2 text-xs text-emerald-400">
+                <div
+                  className="mt-2.5 rounded-xl bg-emerald-500/15 px-3 py-2 text-xs"
+                  style={{ color: "var(--status-success-text)" }}
+                >
                   {actionNotice}
                 </div>
+              )}
+
+              {!result.is_self && !result.is_friend && !requestSent && (
+                <input
+                  type="text"
+                  maxLength={150}
+                  value={greeting}
+                  onChange={(e) => setGreeting(e.target.value)}
+                  placeholder={t("friendRequestMessagePlaceholder")}
+                  className="mt-2.5 w-full rounded-xl px-3 py-1.5 text-xs outline-none"
+                  style={{
+                    background: "var(--bg-panel-solid)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                />
               )}
 
               <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -379,7 +409,7 @@ export function FindUserModal({
                     style={{
                       background: requestSent ? "rgba(16, 185, 129, 0.15)" : "var(--accent-soft)",
                       border: "1px solid var(--border-subtle)",
-                      color: requestSent ? "#34d399" : "var(--accent)",
+                      color: requestSent ? "var(--status-success-text)" : "var(--accent)",
                     }}
                   >
                     {sendingRequest ? (

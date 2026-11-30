@@ -1,9 +1,9 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { BarChart3, CalendarClock, Clock, CornerUpLeft, FileText, Image as ImageIcon, Loader2, Paperclip, Pencil, Scissors, Search, Send, Smile, Sparkles, Users, X, Zap } from "lucide-react";
+import { BarChart3, CalendarClock, Clock, CornerUpLeft, FileText, Image as ImageIcon, Loader2, Paperclip, Pencil, Plus, Scissors, Search, Send, Smile, Sparkles, Users, X, Zap } from "lucide-react";
 import { bridge, isTauri, MAX_ATTACHMENT_BYTES } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
 import type { MessageDto, PendingAttachment, StickerItem, ThreadMemberDto } from "../types";
-import { extFromMime, extractAttachmentFromClipboard } from "../utils/clipboardParse";
+import { extFromMime, extractAttachmentsFromClipboard } from "../utils/clipboardParse";
 import { shouldFocusComposerOnReply } from "../utils/downloadState";
 import { EMOJI_CATEGORIES, searchEmojis } from "../utils/emojiCatalog";
 import { useEmojiStyle } from "../utils/emojiStyleContext";
@@ -178,6 +178,8 @@ export function Composer({
       setLocalDraft(nextDraft);
       setCursorPos(0);
       setEmojiOpen(false);
+      emojiPinnedRef.current = false;
+      setActionsMenuOpen(false);
       setMentionDismissedAt(null);
       setCompletedMentions(
         extractCompletedMentionSpans(nextDraft, mentionMembersRef.current),
@@ -248,7 +250,84 @@ export function Composer({
   const { emojiStyle } = useEmojiStyle();
   const [sending, setSending] = useState(false);
   const [emojiOpen, setEmojiOpen] = useState(false);
-  const [pickerMode, setPickerMode] = useState<"emoji" | "sticker">("emoji");
+  const [pickerMode, setPickerMode] = useState<"emoji" | "sticker">(() =>
+    onSendSticker ? "sticker" : "emoji",
+  );
+  const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
+  const emojiPinnedRef = useRef(false);
+  const emojiHoverOpenTimerRef = useRef<number | null>(null);
+  const emojiHoverCloseTimerRef = useRef<number | null>(null);
+  const emojiHoverSuppressedUntilRef = useRef<number>(0);
+  const buzzGuardUntilRef = useRef<number>(0);
+  const actionsMenuRef = useRef<HTMLDivElement | null>(null);
+  const actionsButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  const clearEmojiHoverTimers = () => {
+    if (emojiHoverOpenTimerRef.current !== null) {
+      window.clearTimeout(emojiHoverOpenTimerRef.current);
+      emojiHoverOpenTimerRef.current = null;
+    }
+    if (emojiHoverCloseTimerRef.current !== null) {
+      window.clearTimeout(emojiHoverCloseTimerRef.current);
+      emojiHoverCloseTimerRef.current = null;
+    }
+  };
+
+  const closeEmojiPicker = () => {
+    clearEmojiHoverTimers();
+    emojiPinnedRef.current = false;
+    setEmojiOpen(false);
+  };
+
+  const scheduleEmojiHoverOpen = () => {
+    if (isLocked) return;
+    if (Date.now() < emojiHoverSuppressedUntilRef.current) return;
+    if (emojiHoverCloseTimerRef.current !== null) {
+      window.clearTimeout(emojiHoverCloseTimerRef.current);
+      emojiHoverCloseTimerRef.current = null;
+    }
+    if (emojiOpen) return;
+    if (emojiHoverOpenTimerRef.current !== null) return;
+    emojiHoverOpenTimerRef.current = window.setTimeout(() => {
+      emojiHoverOpenTimerRef.current = null;
+      if (Date.now() < emojiHoverSuppressedUntilRef.current) return;
+      setActionsMenuOpen(false);
+      if (onSendSticker) {
+        setPickerMode((prev) => prev || "sticker");
+      }
+      setEmojiOpen(true);
+    }, 180);
+  };
+
+  const scheduleEmojiHoverClose = () => {
+    if (emojiHoverOpenTimerRef.current !== null) {
+      window.clearTimeout(emojiHoverOpenTimerRef.current);
+      emojiHoverOpenTimerRef.current = null;
+    }
+    if (emojiPinnedRef.current) return;
+    if (emojiHoverCloseTimerRef.current !== null) {
+      window.clearTimeout(emojiHoverCloseTimerRef.current);
+    }
+    emojiHoverCloseTimerRef.current = window.setTimeout(() => {
+      emojiHoverCloseTimerRef.current = null;
+      if (!emojiPinnedRef.current) {
+        setEmojiOpen(false);
+      }
+    }, 260);
+  };
+
+  const cancelEmojiHoverClose = () => {
+    if (emojiHoverCloseTimerRef.current !== null) {
+      window.clearTimeout(emojiHoverCloseTimerRef.current);
+      emojiHoverCloseTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      clearEmojiHoverTimers();
+    };
+  }, []);
   const [recentEmojis, setRecentEmojis] = useState<string[]>(() => readRecentEmojis());
   const [emojiTab, setEmojiTab] = useState<string>(() => {
     if (emojiStyle === "retro") return "retro";
@@ -344,7 +423,7 @@ export function Composer({
       if (!target) return;
       if (emojiPickerRef.current?.contains(target)) return;
       if (emojiButtonRef.current?.contains(target)) return;
-      setEmojiOpen(false);
+      closeEmojiPicker();
     };
     const onWindowKeyDown = (event: KeyboardEvent) => {
       if (
@@ -354,7 +433,7 @@ export function Composer({
       ) {
         event.preventDefault();
         event.stopPropagation();
-        setEmojiOpen(false);
+        closeEmojiPicker();
       }
     };
     window.addEventListener("pointerdown", onOutsidePointer, true);
@@ -366,6 +445,36 @@ export function Composer({
       window.removeEventListener("keydown", onWindowKeyDown, true);
     };
   }, [emojiOpen, isLocked]);
+
+  useEffect(() => {
+    if (!actionsMenuOpen || isLocked) return;
+    const onOutsidePointer = (event: MouseEvent | PointerEvent) => {
+      const target = event.target instanceof Node ? event.target : null;
+      if (!target) return;
+      if (actionsMenuRef.current?.contains(target)) return;
+      if (actionsButtonRef.current?.contains(target)) return;
+      setActionsMenuOpen(false);
+    };
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        !isImeComposingEvent(event)
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        setActionsMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onOutsidePointer, true);
+    window.addEventListener("mousedown", onOutsidePointer, true);
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onOutsidePointer, true);
+      window.removeEventListener("mousedown", onOutsidePointer, true);
+      window.removeEventListener("keydown", onWindowKeyDown, true);
+    };
+  }, [actionsMenuOpen, isLocked]);
 
   useEffect(() => {
     if (!emojiOpen || pickerMode !== "sticker" || stickers !== null || !onSendSticker) return;
@@ -600,7 +709,7 @@ export function Composer({
 
   useEffect(() => {
     if (mentionMatch && mentionMatches.length > 0) {
-      setEmojiOpen(false);
+      closeEmojiPicker();
     }
   }, [mentionMatch, mentionMatches.length]);
 
@@ -805,10 +914,10 @@ export function Composer({
       const target = e.target instanceof Element ? e.target : null;
       if (target?.closest("input, textarea, select, [contenteditable]")) return;
 
-      const file = extractAttachmentFromClipboard(e.clipboardData);
-      if (file) {
+      const files = extractAttachmentsFromClipboard(e.clipboardData);
+      if (files.length > 0) {
         e.preventDefault();
-        attachRawFilesRef.current([file]);
+        attachRawFilesRef.current(files);
       }
     };
     window.addEventListener("paste", onWindowPaste);
@@ -819,18 +928,19 @@ export function Composer({
     if (!onAddPendingAttachments || !onSendAttachment) return;
     if (isTauri()) {
       try {
-        const meta = await bridge.pickAttachmentFile();
-        if (!meta) return;
-        onAddPendingAttachments([
-          {
-            id: `path-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            kind: "path",
+        const metas = await bridge.pickAttachmentFiles();
+        if (!metas || metas.length === 0) return;
+        const now = Date.now();
+        onAddPendingAttachments(
+          metas.map((meta, idx) => ({
+            id: `path-${now}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+            kind: "path" as const,
             path: meta.path,
             fileName: meta.file_name,
             sizeBytes: meta.size_bytes,
             isImage: meta.is_image,
-          },
-        ]);
+          })),
+        );
       } catch (err) {
         onError(err);
       }
@@ -844,6 +954,8 @@ export function Composer({
     if (hasPendingAttachments && onSendAttachment) {
       if (submittingAttachmentsRef.current) return;
       submittingAttachmentsRef.current = true;
+      buzzGuardUntilRef.current = Date.now() + 700;
+      emojiHoverSuppressedUntilRef.current = Date.now() + 450;
       const rawCap = draft;
       const cap = emojiStyle === "retro" ? convertRetroShortcutsToEmoji(rawCap) : rawCap;
       const batch = buildAttachmentSendBatch(pendingAttachments, cap);
@@ -887,6 +999,8 @@ export function Composer({
 
     if (sending) return;
     if (!draft.trim()) return;
+    buzzGuardUntilRef.current = Date.now() + 700;
+    emojiHoverSuppressedUntilRef.current = Date.now() + 450;
     setSending(true);
     const rawText = draft;
     const text = emojiStyle === "retro" ? convertRetroShortcutsToEmoji(rawText) : rawText;
@@ -908,9 +1022,45 @@ export function Composer({
     }
   };
 
+  const utilityItems: Array<{
+    key: "reminder" | "poll" | "schedule";
+    label: string;
+    onClick: () => void;
+    icon: "reminder" | "poll" | "schedule";
+  }> = [];
+  if (onOpenReminder) {
+    utilityItems.push({
+      key: "reminder",
+      label: t("composerReminderTitle"),
+      onClick: onOpenReminder,
+      icon: "reminder",
+    });
+  }
+  if (onOpenPoll) {
+    utilityItems.push({
+      key: "poll",
+      label: t("composerPollTitle"),
+      onClick: onOpenPoll,
+      icon: "poll",
+    });
+  }
+  if (onOpenSchedule) {
+    utilityItems.push({
+      key: "schedule",
+      label: t("composerScheduleTitle"),
+      onClick: onOpenSchedule,
+      icon: "schedule",
+    });
+  }
+  const utilitiesTooltip =
+    utilityItems.length > 0
+      ? utilityItems.map((item) => item.label).join(" · ")
+      : t("composerUtilitiesMenuTitle");
+  const showSendAction = Boolean(draft.trim()) || hasPendingAttachments || sending;
+
   return (
     <footer
-      className="shrink-0"
+      className="@container shrink-0"
       style={{ background: "var(--bg-sidebar)", borderTop: "1px solid var(--border-subtle)" }}
     >
       {replyTo && (
@@ -929,7 +1079,13 @@ export function Composer({
               </div>
             </div>
           </div>
-          <button onClick={onCancelReply} className="rounded-lg p-1 hover:opacity-80">
+          <button
+            type="button"
+            onClick={onCancelReply}
+            title={t("cancel")}
+            aria-label={t("cancel")}
+            className="rounded-lg p-1 hover:opacity-80"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -972,7 +1128,9 @@ export function Composer({
                 </span>
               </div>
               <div style={{ color: "var(--text-secondary)" }}>
-                {t("enterToNewlineHint")}
+                {sendOnEnter
+                  ? t("enterToNewlineHint")
+                  : t("enterToNewlineHint").replace("Enter", "Ctrl+Enter")}
               </div>
             </div>
           </div>
@@ -1109,14 +1267,14 @@ export function Composer({
         </div>
       ) : null}
 
-      <div className="relative flex items-end gap-2 px-4 py-3">
+      <div className="relative flex flex-col gap-1.5 px-3 py-2.5 @[540px]:flex-row @[540px]:items-end @[540px]:gap-2 @[540px]:px-4 @[540px]:py-3">
         {visibleSuggestedStickers.length > 0 && (
           <div
             data-teza-floating-popup="true"
             role="region"
             aria-label={t("stickerSuggestHeader")}
             className="absolute bottom-full left-4 right-4 z-20 mb-2 flex items-center gap-2 rounded-2xl px-2.5 py-1.5 shadow-2xl"
-            style={{ background: "var(--bg-sidebar)", border: "1px solid var(--border-subtle)" }}
+            style={{ background: "var(--bg-panel-solid)", border: "1px solid var(--border-subtle)" }}
           >
             <div
               className="flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold"
@@ -1182,7 +1340,7 @@ export function Composer({
             role="listbox"
             aria-label={t("mentionMembersHeader")}
             className="absolute bottom-full left-4 z-30 mb-2 max-h-60 w-72 max-w-[calc(100%-2rem)] overflow-y-auto rounded-2xl p-1.5 shadow-2xl"
-            style={{ background: "var(--bg-sidebar)", border: "1px solid var(--border-subtle)" }}
+            style={{ background: "var(--bg-panel-solid)", border: "1px solid var(--border-subtle)" }}
           >
             <div
               className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider"
@@ -1249,9 +1407,18 @@ export function Composer({
           <div
             ref={emojiPickerRef}
             data-teza-floating-popup="true"
-            className="absolute bottom-full left-4 z-30 mb-2 w-[360px] max-w-[calc(100vw-2rem)] rounded-2xl p-3 shadow-2xl"
-            style={{ background: "var(--bg-sidebar)", border: "1px solid var(--border-subtle)" }}
+            onFocusCapture={() => {
+              emojiPinnedRef.current = true;
+              cancelEmojiHoverClose();
+            }}
+            className="pointer-events-none absolute bottom-[calc(100%-12px)] right-3 z-30 flex flex-col items-end @[540px]:right-4"
           >
+            <div
+              onMouseEnter={cancelEmojiHoverClose}
+              onMouseLeave={scheduleEmojiHoverClose}
+              className="pointer-events-auto w-[360px] max-w-[calc(100vw-1.5rem)] rounded-2xl p-3 shadow-2xl"
+              style={{ background: "var(--bg-panel-solid)", border: "1px solid var(--border-subtle)" }}
+            >
             <div
               className="mb-2 flex items-center justify-between gap-2 pb-2"
               style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -1284,7 +1451,7 @@ export function Composer({
               </div>
               <button
                 type="button"
-                onClick={() => setEmojiOpen(false)}
+                onClick={closeEmojiPicker}
                 className="hover-menu rounded p-1"
                 style={{ color: "var(--text-secondary)" }}
                 aria-label={t("closeEmojiPanelLabel")}
@@ -1562,7 +1729,7 @@ export function Composer({
                                 ]
                               : prev,
                           );
-                          setEmojiOpen(false);
+                          closeEmojiPicker();
                           void onSendSticker?.(s);
                         }}
                         className="hover-surface flex items-center justify-center rounded-xl p-1.5 transition hover:scale-105"
@@ -1581,6 +1748,50 @@ export function Composer({
                 )}
               </>
             )}
+            </div>
+            {/* Transparent right-aligned hover bridge covering gap down to Smile button column */}
+            <div
+              aria-hidden="true"
+              onMouseEnter={cancelEmojiHoverClose}
+              onMouseLeave={scheduleEmojiHoverClose}
+              className="pointer-events-auto h-5 w-24"
+            />
+          </div>
+        )}
+
+        {actionsMenuOpen && utilityItems.length > 1 && (
+          <div
+            ref={actionsMenuRef}
+            role="menu"
+            data-teza-floating-popup="true"
+            className="absolute bottom-full left-3 z-30 mb-2 w-60 max-w-[calc(100vw-2rem)] rounded-2xl p-1.5 shadow-2xl @[540px]:left-4"
+            style={{
+              background: "var(--bg-panel-solid)",
+              border: "1px solid var(--border-subtle)",
+              color: "var(--text-primary)",
+            }}
+          >
+            {utilityItems.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setActionsMenuOpen(false);
+                  item.onClick();
+                }}
+                className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition"
+              >
+                {item.icon === "reminder" ? (
+                  <CalendarClock className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                ) : item.icon === "poll" ? (
+                  <BarChart3 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                ) : (
+                  <Clock className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                )}
+                <span className="truncate">{item.label}</span>
+              </button>
+            ))}
           </div>
         )}
 
@@ -1597,250 +1808,278 @@ export function Composer({
             }
           }}
         />
-        {onSendAttachment && onAddPendingAttachments && (
-          <button
-            type="button"
-            onClick={() => void handleAttachClick()}
-            title={t("composerAttachTitle")}
-            className="hover-surface rounded-lg p-2 transition"
-            style={{ color: "var(--text-secondary)" }}
-          >
-            <Paperclip className="h-5 w-5" />
-          </button>
-        )}
+        {/* Toolbar Group: wraps cleanly onto Row 2 when composer < 540px, sits left on Row 1 when >= 540px */}
+        <div className="order-2 flex flex-wrap items-center gap-1 @[540px]:order-1 @[540px]:shrink-0">
+          {onSendAttachment && onAddPendingAttachments && (
+            <button
+              type="button"
+              onClick={() => {
+                setActionsMenuOpen(false);
+                closeEmojiPicker();
+                void handleAttachClick();
+              }}
+              title={t("composerAttachTitle")}
+              className="hover-surface rounded-lg p-2 transition"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <Paperclip className="h-5 w-5" />
+            </button>
+          )}
 
-        {onCaptureScreen && (
-          <button
-            type="button"
-            disabled={capturingScreen || sending}
-            onClick={() => {
-              setEmojiOpen(false);
-              onCaptureScreen();
-            }}
-            title={t("composerScreenshotTitle")}
-            className="hover-surface rounded-lg p-2 transition disabled:opacity-50"
-            style={{ color: "var(--text-secondary)" }}
-          >
-            {capturingScreen ? (
-              <Loader2 className="h-5 w-5 animate-spin" />
-            ) : (
-              <Scissors className="h-5 w-5" />
-            )}
-          </button>
-        )}
+          {onCaptureScreen && (
+            <button
+              type="button"
+              disabled={capturingScreen || sending}
+              onClick={() => {
+                setActionsMenuOpen(false);
+                closeEmojiPicker();
+                onCaptureScreen();
+              }}
+              title={t("composerScreenshotTitle")}
+              className="hover-surface rounded-lg p-2 transition disabled:opacity-50"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              {capturingScreen ? (
+                <Loader2 className="h-5 w-5 animate-spin" />
+              ) : (
+                <Scissors className="h-5 w-5" />
+              )}
+            </button>
+          )}
 
-        <button
-          ref={emojiButtonRef}
-          type="button"
-          onClick={() =>
-            setEmojiOpen((v) => {
-              const next = !v;
-              if (next && mentionMatch) {
-                setMentionDismissedAt(mentionMatch.start);
-              }
-              return next;
-            })
-          }
-          title={t("composerEmojiTitle")}
-          className="hover-surface rounded-lg p-2 transition"
-          style={{ color: emojiOpen ? "var(--accent)" : "var(--text-secondary)" }}
-        >
-          <Smile className="h-5 w-5" />
-        </button>
+          {utilityItems.length === 1 && (
+            <button
+              type="button"
+              onClick={() => {
+                setActionsMenuOpen(false);
+                closeEmojiPicker();
+                utilityItems[0].onClick();
+              }}
+              title={utilityItems[0].label}
+              className="hover-surface rounded-lg p-2 transition"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              {utilityItems[0].icon === "reminder" ? (
+                <CalendarClock className="h-5 w-5" />
+              ) : utilityItems[0].icon === "poll" ? (
+                <BarChart3 className="h-5 w-5" />
+              ) : (
+                <Clock className="h-5 w-5" />
+              )}
+            </button>
+          )}
 
-        {onBuzz && (
-          <button
-            type="button"
-            disabled={sending || buzzCooldownSec > 0}
-            onClick={() => {
-              setEmojiOpen(false);
-              void onBuzz();
-            }}
-            title={
-              buzzCooldownSec > 0
-                ? t("composerBuzzCooldown", { secs: buzzCooldownSec })
-                : t("composerBuzzTitle")
-            }
-            className="hover-surface relative rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
-            style={{ color: buzzCooldownSec > 0 ? "var(--text-secondary)" : "#f59e0b" }}
-          >
-            <Zap className="h-5 w-5" />
-            {buzzCooldownSec > 0 && (
-              <span className="absolute -right-1 -top-1 rounded-full bg-amber-500/90 px-1 text-[10px] font-bold text-slate-950">
-                {buzzCooldownSec}
-              </span>
-            )}
-          </button>
-        )}
+          {utilityItems.length > 1 && (
+            <button
+              ref={actionsButtonRef}
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={actionsMenuOpen}
+              onClick={() => {
+                closeEmojiPicker();
+                setActionsMenuOpen((v) => !v);
+              }}
+              title={utilitiesTooltip}
+              className="hover-surface rounded-lg p-2 transition"
+              style={{
+                color: actionsMenuOpen ? "var(--accent)" : "var(--text-secondary)",
+                background: actionsMenuOpen ? "var(--accent-soft)" : undefined,
+              }}
+            >
+              <Plus
+                className={`h-5 w-5 transition-transform duration-150 ${
+                  actionsMenuOpen ? "rotate-45" : ""
+                }`}
+              />
+            </button>
+          )}
+        </div>
 
-        {onOpenReminder && (
-          <button
-            type="button"
-            onClick={() => {
-              setEmojiOpen(false);
-              onOpenReminder();
-            }}
-            title={t("composerReminderTitle")}
-            className="hover-surface rounded-lg p-2 transition"
-            style={{ color: "var(--text-secondary)" }}
-          >
-            <CalendarClock className="h-5 w-5" />
-          </button>
-        )}
-
-        {onOpenPoll && (
-          <button
-            type="button"
-            onClick={() => {
-              setEmojiOpen(false);
-              onOpenPoll();
-            }}
-            title={t("composerPollTitle")}
-            className="hover-surface rounded-lg p-2 transition"
-            style={{ color: "var(--text-secondary)" }}
-          >
-            <BarChart3 className="h-5 w-5" />
-          </button>
-        )}
-
-        <textarea
-          ref={textareaRef}
-          rows={1}
-          value={draft}
-          role="combobox"
-          aria-multiline="true"
-          aria-autocomplete="list"
-          aria-haspopup="listbox"
-          aria-expanded={mentionOpen}
-          aria-controls={mentionOpen ? mentionListboxId : undefined}
-          aria-activedescendant={activeMentionOptionId}
-          onChange={(e) => {
-            const val = e.target.value;
-            setDraft(val);
-            syncCursorFromEl(e.currentTarget);
-          }}
-          onFocus={(e) => {
-            syncCursorFromEl(e.currentTarget);
-          }}
-          onClick={(e) => {
-            syncCursorFromEl(e.currentTarget);
-          }}
-          onKeyUp={(e) => {
-            syncCursorFromEl(e.currentTarget);
-          }}
-          onSelect={(e) => {
-            syncCursorFromEl(e.currentTarget);
-          }}
-          onPaste={(e) => {
-            const pastedFile = extractAttachmentFromClipboard(e.clipboardData);
-            if (pastedFile) {
-              e.preventDefault();
-              attachRawFiles([pastedFile]);
-            }
-          }}
-          onCompositionStart={() => {
-            isComposingRef.current = true;
-          }}
-          onCompositionUpdate={(e) => {
-            isComposingRef.current = true;
-            syncCursorFromEl(e.currentTarget);
-          }}
-          onCompositionEnd={(e) => {
-            isComposingRef.current = false;
-            const val = e.currentTarget.value;
-            if (val !== draftRef.current) {
+        {/* Input Row: Textarea + Right-side Hover Sticker/Emoji button + Fixed Buzz/Send Slot */}
+        <div className="order-1 flex min-w-0 flex-1 items-end gap-1.5 @[540px]:order-2">
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            value={draft}
+            role="combobox"
+            aria-multiline="true"
+            aria-autocomplete="list"
+            aria-haspopup="listbox"
+            aria-expanded={mentionOpen}
+            aria-controls={mentionOpen ? mentionListboxId : undefined}
+            aria-activedescendant={activeMentionOptionId}
+            onChange={(e) => {
+              const val = e.target.value;
               setDraft(val);
-            }
-            syncCursorFromEl(e.currentTarget);
-          }}
-          onKeyDown={(e) => {
-            const isComposing =
-              isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
-            if (isComposing) {
-              return;
-            }
-            if (mentionMatches.length > 0 && mentionMatch) {
-              if (e.key === "ArrowDown") {
+              syncCursorFromEl(e.currentTarget);
+            }}
+            onFocus={(e) => {
+              syncCursorFromEl(e.currentTarget);
+            }}
+            onClick={(e) => {
+              syncCursorFromEl(e.currentTarget);
+            }}
+            onKeyUp={(e) => {
+              syncCursorFromEl(e.currentTarget);
+            }}
+            onSelect={(e) => {
+              syncCursorFromEl(e.currentTarget);
+            }}
+            onPaste={(e) => {
+              const pastedFiles = extractAttachmentsFromClipboard(e.clipboardData);
+              if (pastedFiles.length > 0) {
                 e.preventDefault();
-                setMentionIndex(
-                  ((safeMentionIndex >= 0 ? safeMentionIndex : 0) + 1) % mentionMatches.length,
-                );
+                attachRawFiles(pastedFiles);
+              }
+            }}
+            onCompositionStart={() => {
+              isComposingRef.current = true;
+            }}
+            onCompositionUpdate={(e) => {
+              isComposingRef.current = true;
+              syncCursorFromEl(e.currentTarget);
+            }}
+            onCompositionEnd={(e) => {
+              isComposingRef.current = false;
+              const val = e.currentTarget.value;
+              if (val !== draftRef.current) {
+                setDraft(val);
+              }
+              syncCursorFromEl(e.currentTarget);
+            }}
+            onKeyDown={(e) => {
+              const isComposing =
+                isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
+              if (isComposing) {
                 return;
               }
-              if (e.key === "ArrowUp") {
-                e.preventDefault();
-                setMentionIndex(
-                  ((safeMentionIndex >= 0 ? safeMentionIndex : 0) - 1 + mentionMatches.length) %
-                    mentionMatches.length,
-                );
-                return;
+              if (mentionMatches.length > 0 && mentionMatch) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setMentionIndex(
+                    ((safeMentionIndex >= 0 ? safeMentionIndex : 0) + 1) % mentionMatches.length,
+                  );
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setMentionIndex(
+                    ((safeMentionIndex >= 0 ? safeMentionIndex : 0) - 1 + mentionMatches.length) %
+                      mentionMatches.length,
+                  );
+                  return;
+                }
+                if (
+                  e.key === "Tab" ||
+                  (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey)
+                ) {
+                  e.preventDefault();
+                  insertMention(mentionMatches[safeMentionIndex] ?? mentionMatches[0]);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setMentionDismissedAt(mentionMatch.start);
+                  return;
+                }
               }
-              if (
-                e.key === "Tab" ||
-                (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey)
-              ) {
-                e.preventDefault();
-                insertMention(mentionMatches[safeMentionIndex] ?? mentionMatches[0]);
-                return;
-              }
-              if (e.key === "Escape") {
+              if (visibleSuggestedStickers.length > 0 && e.key === "Escape") {
                 e.preventDefault();
                 e.stopPropagation();
-                setMentionDismissedAt(mentionMatch.start);
+                setSuggestDismissedFor(activeSuggestQuery);
                 return;
               }
-            }
-            if (visibleSuggestedStickers.length > 0 && e.key === "Escape") {
-              e.preventDefault();
-              e.stopPropagation();
-              setSuggestDismissedFor(activeSuggestQuery);
-              return;
-            }
-            const shouldSubmit = sendOnEnter
-              ? e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey
-              : e.key === "Enter" && (e.ctrlKey || e.metaKey);
-            if (shouldSubmit) {
-              e.preventDefault();
-              setEmojiOpen(false);
-              void handleSubmit();
-            }
-          }}
-          placeholder={
-            hasPendingAttachments
-              ? t("composerCaptionPlaceholder")
-              : placeholder || t("composerPlaceholder")
-          }
-          className="min-h-[40px] max-h-[140px] flex-1 resize-none overflow-y-auto rounded-xl px-3.5 py-2 text-[15px] leading-6 outline-none"
-          style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}
-        />
-
-        {onOpenSchedule && (
-          <button
-            type="button"
-            onClick={() => {
-              setEmojiOpen(false);
-              onOpenSchedule();
+              const shouldSubmit = sendOnEnter
+                ? e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey
+                : e.key === "Enter" && (e.ctrlKey || e.metaKey);
+              if (shouldSubmit) {
+                e.preventDefault();
+                closeEmojiPicker();
+                void handleSubmit();
+              }
             }}
-            title={t("composerScheduleTitle")}
-            className="hover-surface rounded-xl p-2.5 transition"
-            style={{ color: "var(--text-secondary)" }}
-          >
-            <Clock className="h-4 w-4" />
-          </button>
-        )}
+            placeholder={
+              hasPendingAttachments
+                ? t("composerCaptionPlaceholder")
+                : placeholder || t("composerPlaceholder")
+            }
+            className="min-h-[40px] max-h-[140px] min-w-0 flex-1 resize-none overflow-y-auto rounded-xl px-3.5 py-2 text-[15px] leading-6 outline-none"
+            style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}
+          />
 
-        <button
-          type="button"
-          onClick={() => {
-            setEmojiOpen(false);
-            void handleSubmit();
-          }}
-          disabled={sending || (!draft.trim() && !hasPendingAttachments)}
-          title={t("composerSendTitle")}
-          className="tf-btn rounded-xl p-2.5 disabled:cursor-not-allowed disabled:opacity-40"
-        >
-          <Send className="h-4 w-4" />
-        </button>
+          <div
+            className="flex shrink-0 flex-col justify-end self-stretch"
+            onMouseEnter={() => {
+              if (emojiOpen) cancelEmojiHoverClose();
+            }}
+            onMouseLeave={scheduleEmojiHoverClose}
+          >
+            <button
+              ref={emojiButtonRef}
+              type="button"
+              onMouseEnter={scheduleEmojiHoverOpen}
+              onClick={() => {
+                clearEmojiHoverTimers();
+                setActionsMenuOpen(false);
+                if (emojiOpen) {
+                  closeEmojiPicker();
+                } else {
+                  emojiPinnedRef.current = true;
+                  if (mentionMatch) {
+                    setMentionDismissedAt(mentionMatch.start);
+                  }
+                  setEmojiOpen(true);
+                }
+              }}
+              title={t("composerEmojiTitle")}
+              className="hover-surface flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition"
+              style={{ color: emojiOpen ? "var(--accent)" : "var(--text-secondary)" }}
+            >
+              <Smile className="h-5 w-5" />
+            </button>
+          </div>
+
+          {showSendAction ? (
+            <button
+              type="button"
+              onClick={() => {
+                closeEmojiPicker();
+                void handleSubmit();
+              }}
+              disabled={sending || (!draft.trim() && !hasPendingAttachments)}
+              title={t("composerSendTitle")}
+              className="tf-btn flex h-9 w-9 shrink-0 items-center justify-center rounded-xl disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Send className="h-4 w-4" />
+            </button>
+          ) : onBuzz ? (
+            <button
+              type="button"
+              disabled={sending || buzzCooldownSec > 0}
+              onClick={() => {
+                if (Date.now() < buzzGuardUntilRef.current) return;
+                setActionsMenuOpen(false);
+                closeEmojiPicker();
+                void onBuzz();
+              }}
+              title={
+                buzzCooldownSec > 0
+                  ? t("composerBuzzCooldown", { secs: buzzCooldownSec })
+                  : t("composerBuzzTitle")
+              }
+              className="hover-surface relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition disabled:cursor-not-allowed disabled:opacity-45"
+              style={{ color: buzzCooldownSec > 0 ? "var(--text-secondary)" : "#f59e0b" }}
+            >
+              <Zap className="h-5 w-5" />
+              {buzzCooldownSec > 0 && (
+                <span className="absolute -right-1 -top-1 rounded-full bg-amber-500/90 px-1 text-[10px] font-bold text-slate-950">
+                  {buzzCooldownSec}
+                </span>
+              )}
+            </button>
+          ) : null}
+        </div>
       </div>
     </footer>
   );

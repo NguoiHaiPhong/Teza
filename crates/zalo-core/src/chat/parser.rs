@@ -1249,6 +1249,7 @@ pub fn extract_content_text(v: &Value) -> Option<String> {
                     "topic",
                     "address",
                     "contactName",
+                    "mediaTitle",
                 ],
             ) {
                 if s.starts_with('{') && s.ends_with('}') {
@@ -1327,29 +1328,133 @@ pub fn sticker_image_url(sid: u64, cate_id: u64) -> Option<String> {
 }
 
 fn is_link_or_card_msg_type(msg_type: &str) -> bool {
+    let mt = msg_type.trim().to_ascii_lowercase();
     matches!(
-        msg_type.to_ascii_lowercase().as_str(),
+        mt.as_str(),
         "chat.link"
             | "link"
+            | "38"
+            | "share.link"
             | "chat.location"
             | "chat.location.new"
+            | "43"
             | "chat.recommended"
+            | "recommended"
             | "chat.ecard"
-    )
+    ) || mt.ends_with(".link")
 }
 
-fn extract_link_href(raw: Option<&Value>) -> Option<String> {
-    let obj = raw.and_then(unwrap_json_object)?;
-    let params_val = obj.get("params").and_then(unwrap_json_object);
-    let candidate = pick_str(&obj, &["href", "url"])
-        .or_else(|| params_val.as_ref().and_then(|p| pick_str(p, &["href", "url"])))?;
+fn normalize_external_link_url(candidate: &str) -> Option<String> {
     let cleaned = candidate.trim().replace(r"\/", "/");
-    let parsed = reqwest::Url::parse(&cleaned).ok()?;
-    if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
-        Some(cleaned)
+    if cleaned.is_empty() || cleaned.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let with_scheme = if cleaned.starts_with("//") {
+        format!("https:{cleaned}")
+    } else if cleaned.contains("://") {
+        cleaned.clone()
+    } else {
+        let lower = cleaned.to_ascii_lowercase();
+        // Reject explicit non-http schemes like javascript:, data:, file:, mailto:, tel:
+        if let Some(colon_idx) = lower.find(':') {
+            let prefix = &lower[..colon_idx];
+            if !prefix.contains('/') && !prefix.contains('.') {
+                return None;
+            }
+        }
+        let host_part = cleaned.split('/').next().unwrap_or("");
+        let host_only = host_part.split(':').next().unwrap_or("");
+        let mut labels = host_only.split('.');
+        let first = labels.next().unwrap_or("");
+        let last = host_only.rsplit('.').next().unwrap_or("");
+        if first.is_empty()
+            || !host_only.contains('.')
+            || last.len() < 2
+            || !last.chars().all(|c| c.is_ascii_alphabetic())
+            || !host_only
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        {
+            return None;
+        }
+        format!("https://{cleaned}")
+    };
+    let parsed = reqwest::Url::parse(&with_scheme).ok()?;
+    let host = parsed.host_str()?;
+    if matches!(parsed.scheme(), "http" | "https") && host.contains('.') {
+        Some(with_scheme)
     } else {
         None
     }
+}
+
+fn pick_link_url_from_obj(obj: &Value) -> Option<String> {
+    const LINK_KEYS: &[&str] = &[
+        "href",
+        "url",
+        "link",
+        "originUrl",
+        "originalUrl",
+        "redirectUrl",
+        "webUrl",
+        "targetUrl",
+        "src",
+    ];
+    for key in LINK_KEYS {
+        if let Some(raw_val) = obj.get(*key).and_then(|v| v.as_str()) {
+            if let Some(normalized) = normalize_external_link_url(raw_val) {
+                return Some(normalized);
+            }
+        }
+    }
+    None
+}
+
+fn extract_link_href(raw: Option<&Value>, outer_item: Option<&Value>) -> Option<String> {
+    if let Some(obj) = raw.and_then(unwrap_json_object) {
+        if let Some(u) = pick_link_url_from_obj(&obj) {
+            return Some(u);
+        }
+        if let Some(params_val) = obj.get("params").and_then(unwrap_json_object) {
+            if let Some(u) = pick_link_url_from_obj(&params_val) {
+                return Some(u);
+            }
+            if let Some(data_val) = params_val.get("data").and_then(unwrap_json_object) {
+                if let Some(u) = pick_link_url_from_obj(&data_val) {
+                    return Some(u);
+                }
+            }
+        }
+        if let Some(data_val) = obj.get("data").and_then(unwrap_json_object) {
+            if let Some(u) = pick_link_url_from_obj(&data_val) {
+                return Some(u);
+            }
+        }
+        for list_key in ["child", "children", "items"] {
+            if let Some(arr) = obj.get(list_key).map(unwrap_json_value) {
+                if let Some(items) = arr.as_array() {
+                    for child in items.iter().take(3) {
+                        if let Some(child_obj) = unwrap_json_object(child) {
+                            if let Some(u) = pick_link_url_from_obj(&child_obj) {
+                                return Some(u);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(outer) = outer_item {
+        if let Some(u) = pick_link_url_from_obj(outer) {
+            return Some(u);
+        }
+        if let Some(outer_params) = outer.get("params").and_then(unwrap_json_object) {
+            if let Some(u) = pick_link_url_from_obj(&outer_params) {
+                return Some(u);
+            }
+        }
+    }
+    None
 }
 
 fn extract_attachment(v: &Value, msg_type: &str) -> (Option<String>, Option<String>) {
@@ -1857,21 +1962,37 @@ pub fn parse_chat_message(
         raw_content.and_then(extract_content_text).unwrap_or_default()
     };
 
-    if matches!(
-        msg_type.to_ascii_lowercase().as_str(),
-        "chat.link" | "link" | "chat.location" | "chat.location.new"
-    ) {
-        if let Some(link_url) = extract_link_href(raw_content) {
-            if text.is_empty() {
-                text = link_url;
-            } else if !text.contains(&link_url) {
-                text = format!("{text}\n{link_url}");
+    let mt_lower = msg_type.trim().to_ascii_lowercase();
+    let content_action = raw_content
+        .and_then(unwrap_json_object)
+        .and_then(|o| pick_str(&o, &["action", "subType"]));
+    let action_looks_like_link = outer_action
+        .as_deref()
+        .is_some_and(|a| a.to_ascii_lowercase().contains("link"))
+        || content_action
+            .as_deref()
+            .is_some_and(|a| a.to_ascii_lowercase().contains("link"));
+    let is_link_capable = is_link_or_card_msg_type(&mt_lower) || action_looks_like_link;
+
+    if !is_undo && is_link_capable {
+        if let Some(link_url) = extract_link_href(raw_content, Some(it)) {
+            let is_ecard_placeholder = mt_lower == "chat.ecard"
+                && matches!(
+                    link_url.trim_end_matches('/').to_ascii_lowercase().as_str(),
+                    "https://chat.zalo.me" | "http://chat.zalo.me"
+                );
+            if !is_ecard_placeholder {
+                if text.is_empty() {
+                    text = link_url;
+                } else if !text.contains(&link_url) {
+                    text = format!("{text}\n{link_url}");
+                }
             }
         }
     }
 
     if text.is_empty() {
-        text = match msg_type.as_str() {
+        text = match mt_lower.as_str() {
             "chat.photo" | "photo" | "2" => "[Hình ảnh]".into(),
             "chat.gif" | "gif" => "[Ảnh GIF]".into(),
             "chat.sticker" | "sticker" | "5" => "[Nhãn dán]".into(),
@@ -1884,12 +2005,19 @@ pub fn parse_chat_message(
                     "[Tập tin]".into()
                 }
             }
-            "chat.recommended" => "[Danh thiếp]".into(),
-            "chat.location" => "[Vị trí]".into(),
+            "chat.recommended" | "recommended" => {
+                if action_looks_like_link {
+                    "[Liên kết]".into()
+                } else {
+                    "[Danh thiếp]".into()
+                }
+            }
+            "chat.location" | "chat.location.new" | "43" => "[Vị trí]".into(),
             "chat.poll" => "[Bình chọn]".into(),
             "chat.reminder" => "[Nhắc hẹn]".into(),
             "chat.ecard" => "[Thiệp chúc]".into(),
-            "chat.link" | "link" => "[Liên kết]".into(),
+            "chat.link" | "link" | "38" | "share.link" => "[Liên kết]".into(),
+            t if t.ends_with(".link") => "[Liên kết]".into(),
             t if t.starts_with("group.") || t.contains("group.action") => "[Thông báo nhóm]".into(),
             _ if attachment_url.is_some() => "[Hình ảnh / Tệp đính kèm]".into(),
             _ => String::new(),
@@ -1936,11 +2064,13 @@ pub fn parse_chat_message(
         .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
 
     let quote = it.get("quote").filter(|q| q.is_object()).map(|q| {
-        let snippet = q
+        let q_raw = q
             .get("msg")
             .or_else(|| q.get("message"))
-            .or_else(|| q.get("content"))
+            .or_else(|| q.get("content"));
+        let snippet = q_raw
             .and_then(extract_content_text)
+            .or_else(|| extract_link_href(q_raw, Some(q)))
             .or_else(|| pick_str(q, &["msg", "message", "content"]))
             .filter(|s| !(s.trim_start().starts_with('{') && s.trim_end().ends_with('}')))
             .unwrap_or_else(|| "[Tin nhắn đính kèm]".to_string());
@@ -4114,6 +4244,86 @@ mod tests {
         let parsed_loc = parse_chat_message(&loc, None, "999", "", false).unwrap();
         assert!(parsed_loc.attachment_url.is_none());
         assert!(parsed_loc.text.contains("https://maps.google.com/?q=21.0285,105.8542"));
+    }
+
+    #[test]
+    fn forwarded_link_variants_extract_url_and_never_drop() {
+        // 1. Zalo forwarded link as `chat.recommended` with `action: "recommender.link"` and no title/desc
+        let fwd_rec_bare = json!({
+            "msgId": "fwd-link-1",
+            "uidFrom": "100",
+            "idTo": "200",
+            "msgType": "chat.recommended",
+            "ts": 1_700_000_020_000_i64,
+            "content": {
+                "action": "recommender.link",
+                "href": "https://vnexpress.net/tin-tuc-moi-456.html",
+                "thumb": "https://i1-vnexpress.vnecdn.net/og.jpg"
+            }
+        });
+        let p1 = parse_chat_message(&fwd_rec_bare, None, "999", "", false).unwrap();
+        assert_eq!(p1.text, "https://vnexpress.net/tin-tuc-moi-456.html");
+        assert!(p1.attachment_url.is_none());
+
+        // 2. Zalo forwarded link as `chat.recommended` with JSON-stringified `params.link` + `mediaTitle`
+        let fwd_rec_params = json!({
+            "msgId": "fwd-link-2",
+            "uidFrom": "100",
+            "idTo": "200",
+            "msgType": "chat.recommended",
+            "ts": 1_700_000_021_000_i64,
+            "content": {
+                "action": "recommender.link",
+                "params": "{\"link\":\"https://github.com/NguoiHaiPhong/Teza\",\"mediaTitle\":\"Teza Desktop\"}"
+            }
+        });
+        let p2 = parse_chat_message(&fwd_rec_params, None, "999", "", false).unwrap();
+        assert!(p2.text.contains("Teza Desktop"));
+        assert!(p2.text.contains("https://github.com/NguoiHaiPhong/Teza"));
+
+        // 3. Numeric msgType "38" or "share.link" with protocol-less URL must NOT be dropped
+        let fwd_num = json!({
+            "msgId": "fwd-link-3",
+            "uidFrom": "100",
+            "idTo": "200",
+            "msgType": "38",
+            "ts": 1_700_000_022_000_i64,
+            "content": {
+                "url": "www.youtube.com/watch?v=dQw4w9WgXcQ"
+            }
+        });
+        let p3 = parse_chat_message(&fwd_num, None, "999", "", false).unwrap();
+        assert_eq!(p3.text, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+        // 4. Plain contact card `chat.recommended` without URL still falls back to [Danh thiếp]
+        let card = json!({
+            "msgId": "fwd-card-1",
+            "uidFrom": "100",
+            "idTo": "200",
+            "msgType": "chat.recommended",
+            "ts": 1_700_000_023_000_i64,
+            "content": {
+                "action": "recommender.userinfo",
+                "params": "{\"phone\":\"0901234567\"}"
+            }
+        });
+        let p4 = parse_chat_message(&card, None, "999", "", false).unwrap();
+        assert_eq!(p4.text, "[Danh thiếp]");
+
+        // 5. `chat.ecard` with bare https://chat.zalo.me does NOT append placeholder URL
+        let ecard = json!({
+            "msgId": "ecard-1",
+            "uidFrom": "100",
+            "idTo": "200",
+            "msgType": "chat.ecard",
+            "ts": 1_700_000_024_000_i64,
+            "content": {
+                "title": "Chúc mừng sinh nhật",
+                "href": "https://chat.zalo.me"
+            }
+        });
+        let p5 = parse_chat_message(&ecard, None, "999", "", false).unwrap();
+        assert_eq!(p5.text, "Chúc mừng sinh nhật");
     }
 
     #[test]

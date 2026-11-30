@@ -30,10 +30,10 @@ export function extFromMime(mime: string): string {
   }
 }
 
-export function extractAttachmentFromClipboard<T extends ClipboardFileEntryLike>(
+export function extractAttachmentsFromClipboard<T extends ClipboardFileEntryLike>(
   cd: ClipboardDataLike<T> | null | undefined,
-): T | null {
-  if (!cd) return null;
+): T[] {
+  if (!cd) return [];
   const fromItems: T[] = [];
   if (cd.items) {
     for (const item of Array.from(cd.items)) {
@@ -44,7 +44,7 @@ export function extractAttachmentFromClipboard<T extends ClipboardFileEntryLike>
     }
   }
   const candidates = fromItems.length > 0 ? fromItems : Array.from(cd.files ?? []);
-  if (candidates.length === 0) return null;
+  if (candidates.length === 0) return [];
 
   const plainText = cd.getData("text/plain");
   const uriList = cd.getData("text/uri-list");
@@ -59,7 +59,13 @@ export function extractAttachmentFromClipboard<T extends ClipboardFileEntryLike>
         (!f.name || /^image\.(png|jpe?g|bmp|webp|gif)$/i.test(f.name)),
     )
   ) {
-    return null;
+    return [];
   }
-  return candidates[0];
+  return candidates;
+}
+
+export function extractAttachmentFromClipboard<T extends ClipboardFileEntryLike>(
+  cd: ClipboardDataLike<T> | null | undefined,
+): T | null {
+  return extractAttachmentsFromClipboard(cd)[0] ?? null;
 }

@@ -74,6 +74,7 @@ export interface LocalApiPanelProps {
   onClearAudit: () => Promise<void>;
   onAuditLimitChange?: (limit: number) => Promise<void> | void;
   onHasUnsavedSecretChange?: (hasSecret: boolean) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 type SnippetTab = "curl" | "powershell" | "python";
@@ -87,9 +88,9 @@ const SCOPE_OPTIONS: { id: ApiClientScope; label: string; desc: string }[] = [
 function toneStyle(tone: BadgeTone): React.CSSProperties {
   switch (tone) {
     case "success":
-      return { background: "rgba(34, 197, 94, 0.14)", color: "#4ade80" };
+      return { background: "rgba(34, 197, 94, 0.14)", color: "var(--status-success-text)" };
     case "warn":
-      return { background: "rgba(245, 158, 11, 0.16)", color: "#fbbf24" };
+      return { background: "rgba(245, 158, 11, 0.16)", color: "var(--status-warn-text)" };
     case "danger":
       return { background: "var(--danger-bg)", color: "var(--danger-text)" };
     case "info":
@@ -119,8 +120,9 @@ export function LocalApiPanel({
   onClearAudit,
   onAuditLimitChange,
   onHasUnsavedSecretChange,
+  onDirtyChange,
 }: LocalApiPanelProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const isClientsLocked = Boolean(disabled || unauthenticated);
 
   // Server config form state
@@ -176,12 +178,15 @@ export function LocalApiPanel({
   const changingAuditLimitRef = useRef(false);
   const onHasUnsavedSecretChangeRef = useRef(onHasUnsavedSecretChange);
   onHasUnsavedSecretChangeRef.current = onHasUnsavedSecretChange;
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
 
   useEffect(() => {
     return () => {
       if (tokenTimerRef.current !== null) window.clearTimeout(tokenTimerRef.current);
       if (snippetTimerRef.current !== null) window.clearTimeout(snippetTimerRef.current);
       onHasUnsavedSecretChangeRef.current?.(false);
+      onDirtyChangeRef.current?.(false);
     };
   }, []);
 
@@ -189,6 +194,17 @@ export function LocalApiPanel({
   useEffect(() => {
     onHasUnsavedSecretChangeRef.current?.(hasUnsavedSecret);
   }, [hasUnsavedSecret]);
+
+  const isConfigDirty = Boolean(
+    config &&
+      (enabled !== config.enabled ||
+        portInput.trim() !== String(config.port || DEFAULT_LOCAL_API_PORT) ||
+        minIntervalInput.trim() !==
+          String(config.min_send_interval_ms ?? DEFAULT_LOCAL_API_MIN_INTERVAL_MS)),
+  );
+  useEffect(() => {
+    onDirtyChangeRef.current?.(isConfigDirty);
+  }, [isConfigDirty]);
 
   useEffect(() => {
     if (unauthenticated) {
@@ -698,7 +714,7 @@ export function LocalApiPanel({
                 className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl"
                 style={{
                   background: enabled ? "rgba(34, 197, 94, 0.14)" : "var(--card-bg)",
-                  color: enabled ? "#4ade80" : "var(--text-secondary)",
+                  color: enabled ? "var(--status-success-text)" : "var(--text-secondary)",
                 }}
               >
                 <Power className="h-4 w-4" />
@@ -798,9 +814,12 @@ export function LocalApiPanel({
               border: "1px solid rgba(245, 158, 11, 0.30)",
             }}
           >
-            <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+            <Lock
+              className="mt-0.5 h-4 w-4 shrink-0"
+              style={{ color: "var(--status-warn-text)" }}
+            />
             <div className="min-w-0 space-y-0.5">
-              <div className="font-semibold text-amber-300">
+              <div className="font-semibold" style={{ color: "var(--status-warn-text)" }}>
                 {t("localApiPasscodeDisclosureTitle")}
               </div>
               <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
@@ -844,7 +863,7 @@ export function LocalApiPanel({
           style={{
             background:
               feedback.tone === "ok" ? "rgba(34, 197, 94, 0.12)" : "var(--danger-bg)",
-            color: feedback.tone === "ok" ? "#4ade80" : "var(--danger-text)",
+            color: feedback.tone === "ok" ? "var(--status-success-text)" : "var(--danger-text)",
           }}
         >
           {feedback.tone === "ok" ? (
@@ -892,9 +911,12 @@ export function LocalApiPanel({
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-start gap-2">
-                    <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                    <KeyRound
+                      className="mt-0.5 h-4 w-4 shrink-0"
+                      style={{ color: "var(--status-warn-text)" }}
+                    />
                     <div>
-                      <div className="text-xs font-bold text-amber-300">
+                      <div className="text-xs font-bold" style={{ color: "var(--status-warn-text)" }}>
                         Token cho &quot;{justCreated.client.name}&quot; — CHỈ HIỂN THỊ MỘT LẦN DUY
                         NHẤT
                       </div>
@@ -1314,7 +1336,7 @@ export function LocalApiPanel({
                         >
                           Dùng gần nhất:{" "}
                           {client.last_used_at > 0
-                            ? formatLocalDateTime(client.last_used_at)
+                            ? formatLocalDateTime(client.last_used_at, false, locale)
                             : "Chưa sử dụng"}
                         </span>
                       </div>
@@ -1579,7 +1601,7 @@ export function LocalApiPanel({
               className="hover-menu inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition"
               style={{
                 border: "1px solid var(--border-subtle)",
-                color: copiedSnippet ? "#4ade80" : "var(--accent)",
+                color: copiedSnippet ? "var(--status-success-text)" : "var(--accent)",
               }}
             >
               {copiedSnippet ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
@@ -1738,7 +1760,7 @@ export function LocalApiPanel({
                           className="whitespace-nowrap px-3 py-2 font-mono text-[11px]"
                           style={{ color: "var(--text-secondary)" }}
                         >
-                          {formatLocalDateTime(log.created_at, true)}
+                          {formatLocalDateTime(log.created_at, true, locale)}
                         </td>
                         <td
                           className="max-w-[140px] truncate px-3 py-2 font-medium"

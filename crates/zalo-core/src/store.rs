@@ -34,6 +34,18 @@ const KEY_CHECK_VALUE: &str = "litechat-db-v1";
 /// `(msg_id, cli_msg_id, sender_id, msg_type, ts)` for `seenv2` read receipts.
 pub type IncomingSeenMeta = (String, Option<String>, String, String, i64);
 
+/// Metadata retrieved from local history to build clean contextual image download filenames.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageDownloadContext {
+    pub thread_title: Option<String>,
+    pub msg_ts_ms: Option<i64>,
+    pub same_second_index: Option<usize>,
+    pub msg_attachment_name: Option<String>,
+}
+
+/// `(ts, sender_norm, text_norm, orphaned_media_paths)` emitted when a message row is persisted.
+type UpsertMessageRowOutput = (i64, String, String, Vec<String>);
+
 struct DbCipher {
     cipher: Aes256Gcm,
     mac_key: [u8; 32],
@@ -359,6 +371,7 @@ pub struct HistoryDeltaImportReport {
     pub applied_messages: usize,
     pub deleted_messages: usize,
     pub deleted_threads: usize,
+    pub deleted_thread_ids: Vec<String>,
     pub orphaned_local_paths: Vec<String>,
 }
 
@@ -1145,6 +1158,11 @@ impl MessageStore {
             CREATE INDEX IF NOT EXISTS idx_gdrive_deleted_threads_mut
                 ON gdrive_deleted_threads(local_mutation_ts);
 
+            CREATE TABLE IF NOT EXISTS thread_clear_watermarks (
+                thread_id TEXT PRIMARY KEY,
+                cleared_before_ts INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE TABLE IF NOT EXISTS gdrive_pending_cloud_deletes (
                 sha256 TEXT PRIMARY KEY,
                 cloud_file_id TEXT NOT NULL,
@@ -1613,11 +1631,11 @@ impl MessageStore {
     }
 
     pub fn upsert_thread(&self, t: &ThreadDto) -> Result<()> {
-        self.upsert_thread_inner(t, false, false)
+        self.upsert_thread_inner(t, false, false, false)
     }
 
     pub fn upsert_thread_synced(&self, t: &ThreadDto) -> Result<()> {
-        self.upsert_thread_inner(t, true, false)
+        self.upsert_thread_inner(t, true, false, false)
     }
 
     pub fn upsert_thread_synced_with_read_state(
@@ -1626,7 +1644,7 @@ impl MessageStore {
         overwrite_pinned: bool,
         remote_read_authoritative: bool,
     ) -> Result<()> {
-        self.upsert_thread_inner(t, overwrite_pinned, remote_read_authoritative)
+        self.upsert_thread_inner(t, overwrite_pinned, remote_read_authoritative, false)
     }
 
     fn upsert_thread_inner(
@@ -1634,6 +1652,7 @@ impl MessageStore {
         t: &ThreadDto,
         overwrite_pinned: bool,
         remote_read_authoritative: bool,
+        ignore_clear_watermark: bool,
     ) -> Result<()> {
         let kind_str = match t.kind {
             ThreadKind::Direct => "direct",
@@ -1651,6 +1670,9 @@ impl MessageStore {
             && (t.last_preview.starts_with("Bạn:") || remote_read_authoritative))
             as i64;
         let last_ts = normalize_ts_ms(t.last_ts);
+        if !ignore_clear_watermark && self.is_ts_cleared(&t.id, last_ts) {
+            return Ok(());
+        }
         let explicit_read_in_ts = normalize_ts_ms(t.last_read_in_ts);
         let read_in_ts = if clear_unread == 1 {
             last_ts.max(explicit_read_in_ts)
@@ -2053,12 +2075,55 @@ impl MessageStore {
         Self::cleanup_orphaned_media_for_shas_in_tx(tx, shas, queue_cloud_delete_reason)
     }
 
+    fn get_thread_cleared_before_ts_in_tx(tx: &Transaction<'_>, thread_id: &str) -> i64 {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return 0;
+        }
+        tx.query_row(
+            "SELECT cleared_before_ts FROM thread_clear_watermarks WHERE thread_id = ?1 LIMIT 1",
+            params![tid],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+    }
+
+    pub fn get_thread_cleared_before_ts(&self, thread_id: &str) -> i64 {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return 0;
+        }
+        self.conn
+            .query_row(
+                "SELECT cleared_before_ts FROM thread_clear_watermarks WHERE thread_id = ?1 LIMIT 1",
+                params![tid],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+    }
+
+    pub fn is_ts_cleared(&self, thread_id: &str, ts: i64) -> bool {
+        let cleared_before_ts = self.get_thread_cleared_before_ts(thread_id);
+        cleared_before_ts > 0 && normalize_ts_ms(ts) <= cleared_before_ts
+    }
+
     fn upsert_message_row_in_tx(
         cipher: &DbCipher,
         tx: &rusqlite::Transaction<'_>,
         m: &MessageDto,
         force_updated_ts: bool,
-    ) -> Result<(i64, String, String, Vec<String>)> {
+    ) -> Result<Option<UpsertMessageRowOutput>> {
+        let ts = normalize_ts_ms(m.ts);
+        let cleared_before_ts = Self::get_thread_cleared_before_ts_in_tx(tx, &m.thread_id);
+        if cleared_before_ts > 0 && ts <= cleared_before_ts {
+            return Ok(None);
+        }
         let sender_norm = strip_vi_accents(&m.sender_name);
         let text_norm = strip_vi_accents(&m.text);
         let quote_json = m
@@ -2070,7 +2135,6 @@ impl MessageStore {
         let reactions_empty = m.reactions.is_empty() as i64;
 
         let aad = msg_aad(&m.thread_id, &m.msg_id);
-        let ts = normalize_ts_ms(m.ts);
         struct ExistingUpsertMsg {
             is_recalled: i64,
             is_pinned: i64,
@@ -2121,10 +2185,31 @@ impl MessageStore {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
 
+        let keep_recalled = Self::get_keep_recalled_in_tx(tx);
+        let incoming_is_recall_tombstone = m.is_recalled
+            && (m.text.trim().is_empty() || m.text.trim() == "[Tin nhắn đã thu hồi]")
+            && m.attachment_url.is_none()
+            && m.attachment_name.is_none();
+
         let preserve_existing_recall = existing_row
             .as_ref()
             .is_some_and(|row| row.is_recalled != 0 && !m.is_recalled);
-        let fts_text_norm = if preserve_existing_recall {
+        let preserve_existing_content_on_recall = keep_recalled
+            && incoming_is_recall_tombstone
+            && existing_row.as_ref().is_some_and(|row| {
+                cipher
+                    .decrypt_or_legacy(&aad, &row.enc_text)
+                    .ok()
+                    .is_some_and(|plain| {
+                        let p = plain.trim();
+                        !p.is_empty() && p != "[Tin nhắn đã thu hồi]"
+                    })
+                    || row.enc_att_name.is_some()
+            });
+        let strip_recall_attachments = m.is_recalled && !keep_recalled;
+        let fts_text_norm = if strip_recall_attachments {
+            String::new()
+        } else if preserve_existing_recall || preserve_existing_content_on_recall {
             existing_row
                 .as_ref()
                 .and_then(|row| cipher.decrypt_or_legacy(&aad, &row.enc_text).ok())
@@ -2155,15 +2240,24 @@ impl MessageStore {
 
         let enc_sender_id = cipher.encrypt_str(&aad, &m.sender_id)?;
         let enc_sender_name = cipher.encrypt_str(&aad, &m.sender_name)?;
-        let enc_text = cipher.encrypt_str(&aad, &m.text)?;
-        let enc_quote = cipher.encrypt_opt(&aad, quote_json.as_deref())?;
+        let effective_text = if strip_recall_attachments {
+            "[Tin nhắn đã thu hồi]"
+        } else {
+            m.text.as_str()
+        };
+        let enc_text = cipher.encrypt_str(&aad, effective_text)?;
+        let enc_quote = if strip_recall_attachments {
+            None
+        } else {
+            cipher.encrypt_opt(&aad, quote_json.as_deref())?
+        };
         let enc_reactions = cipher.encrypt_str(&aad, &reactions_json)?;
-        let enc_att_url = if m.is_recalled {
+        let enc_att_url = if strip_recall_attachments {
             None
         } else {
             cipher.encrypt_opt(&aad, m.attachment_url.as_deref())?
         };
-        let enc_att_name = if m.is_recalled {
+        let enc_att_name = if strip_recall_attachments {
             None
         } else {
             cipher.encrypt_opt(&aad, m.attachment_name.as_deref())?
@@ -2174,6 +2268,8 @@ impl MessageStore {
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "0")
             .unwrap_or("");
+        let keep_existing_on_recall_flag = preserve_existing_content_on_recall as i64;
+        let keep_recalled_flag = keep_recalled as i64;
 
         tx.execute(
             r#"
@@ -2181,18 +2277,19 @@ impl MessageStore {
             VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19)
             ON CONFLICT(thread_id, msg_id) DO UPDATE SET
                 text = CASE
-                    WHEN messages.is_recalled = 1 AND excluded.is_recalled = 0 THEN messages.text
+                    WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?20 = 1 THEN messages.text
                     ELSE excluded.text
                 END,
                 text_norm = '',
                 msg_type = CASE
-                    WHEN messages.is_recalled = 1 AND excluded.is_recalled = 0 THEN messages.msg_type
+                    WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?20 = 1 THEN messages.msg_type
                     ELSE excluded.msg_type
                 END,
                 is_recalled = MAX(messages.is_recalled, excluded.is_recalled),
                 is_pinned = MAX(messages.is_pinned, excluded.is_pinned),
                 quote_json = CASE
-                    WHEN messages.is_recalled = 1 AND excluded.is_recalled = 0 THEN messages.quote_json
+                    WHEN ?21 = 0 AND (messages.is_recalled = 1 OR excluded.is_recalled = 1) THEN NULL
+                    WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?20 = 1 THEN messages.quote_json
                     ELSE COALESCE(excluded.quote_json, messages.quote_json)
                 END,
                 reactions_json = CASE
@@ -2201,12 +2298,14 @@ impl MessageStore {
                 END,
                 cli_msg_id = CASE WHEN excluded.cli_msg_id != '' THEN excluded.cli_msg_id ELSE messages.cli_msg_id END,
                 attachment_url = CASE
-                    WHEN messages.is_recalled = 1 OR excluded.is_recalled = 1 OR LOWER(excluded.msg_type) IN ('chat.reminder', 'chat.poll') THEN NULL
+                    WHEN (?21 = 0 AND (messages.is_recalled = 1 OR excluded.is_recalled = 1)) OR LOWER(excluded.msg_type) IN ('chat.reminder', 'chat.poll') THEN NULL
+                    WHEN ?20 = 1 OR (messages.is_recalled = 1 AND excluded.is_recalled = 0) THEN messages.attachment_url
                     WHEN LOWER(excluded.msg_type) IN ('chat.link', 'link', 'chat.location', 'chat.location.new', 'chat.recommended', 'chat.ecard') THEN excluded.attachment_url
                     ELSE COALESCE(excluded.attachment_url, messages.attachment_url)
                 END,
                 attachment_name = CASE
-                    WHEN messages.is_recalled = 1 OR excluded.is_recalled = 1 THEN NULL
+                    WHEN ?21 = 0 AND (messages.is_recalled = 1 OR excluded.is_recalled = 1) THEN NULL
+                    WHEN ?20 = 1 OR (messages.is_recalled = 1 AND excluded.is_recalled = 0) THEN messages.attachment_name
                     WHEN LOWER(excluded.msg_type) IN ('chat.link', 'link', 'chat.location', 'chat.location.new', 'chat.recommended', 'chat.ecard') AND excluded.attachment_url IS NULL THEN NULL
                     ELSE COALESCE(excluded.attachment_name, messages.attachment_name)
                 END,
@@ -2239,6 +2338,8 @@ impl MessageStore {
                 mut_ts,
                 effective_force_updated as i64,
                 insert_updated_ts,
+                keep_existing_on_recall_flag,
+                keep_recalled_flag,
             ],
         )?;
         if !m.is_outgoing {
@@ -2248,7 +2349,7 @@ impl MessageStore {
             )?;
         }
         let mut orphaned_paths = Vec::new();
-        if m.is_recalled {
+        if m.is_recalled && !keep_recalled {
             tx.execute(
                 "DELETE FROM message_translations WHERE msg_id = ?1",
                 params![m.msg_id],
@@ -2260,13 +2361,17 @@ impl MessageStore {
                 Some("msg_recalled"),
             )?;
         }
-        Ok((ts, sender_norm, fts_text_norm, orphaned_paths))
+        Ok(Some((ts, sender_norm, fts_text_norm, orphaned_paths)))
     }
 
     fn upsert_message_inner(&mut self, m: &MessageDto, force_updated_ts: bool) -> Result<Vec<String>> {
         let tx = self.conn.transaction()?;
-        let (ts, sender_norm, text_norm, orphaned_paths) =
-            Self::upsert_message_row_in_tx(&self.cipher, &tx, m, force_updated_ts)?;
+        let Some((ts, sender_norm, text_norm, orphaned_paths)) =
+            Self::upsert_message_row_in_tx(&self.cipher, &tx, m, force_updated_ts)?
+        else {
+            tx.commit()?;
+            return Ok(Vec::new());
+        };
         tx.commit()?;
 
         let fts_tx = self.fts_conn.transaction()?;
@@ -2371,8 +2476,12 @@ impl MessageStore {
                 params![&incoming.thread_id, &incoming.msg_id],
                 |r| r.get::<_, i64>(0),
             )? != 0;
-            let (ts, sender_norm, text_norm, _) =
-                Self::upsert_message_row_in_tx(&self.cipher, &tx, incoming, false)?;
+            let Some((ts, sender_norm, text_norm, _)) =
+                Self::upsert_message_row_in_tx(&self.cipher, &tx, incoming, false)?
+            else {
+                tx.commit()?;
+                return Ok((incoming.clone(), true));
+            };
             tx.commit()?;
 
             let fts_tx = self.fts_conn.unchecked_transaction()?;
@@ -2496,8 +2605,12 @@ impl MessageStore {
             Self::delete_message_row_in_tx(&tx, del_tid, del_mid)?;
         }
 
-        let (ts, sender_norm, text_norm, _) =
-            Self::upsert_message_row_in_tx(&self.cipher, &tx, &saved, was_updated_existing)?;
+        let Some((ts, sender_norm, text_norm, _)) =
+            Self::upsert_message_row_in_tx(&self.cipher, &tx, &saved, was_updated_existing)?
+        else {
+            tx.commit()?;
+            return Ok((saved, true));
+        };
         saved.ts = ts;
         tx.commit()?;
 
@@ -2604,15 +2717,17 @@ impl MessageStore {
                 }
             }
 
-            let (ts, sender_norm, text_norm, _) =
-                Self::upsert_message_row_in_tx(&self.cipher, &tx, &canonical, true)?;
-            fts_updates.push((
-                canonical.thread_id,
-                canonical.msg_id,
-                ts,
-                sender_norm,
-                text_norm,
-            ));
+            if let Some((ts, sender_norm, text_norm, _)) =
+                Self::upsert_message_row_in_tx(&self.cipher, &tx, &canonical, true)?
+            {
+                fts_updates.push((
+                    canonical.thread_id,
+                    canonical.msg_id,
+                    ts,
+                    sender_norm,
+                    text_norm,
+                ));
+            }
         }
 
         if to_delete.is_empty() {
@@ -2730,6 +2845,91 @@ impl MessageStore {
         Ok(msgs.pop())
     }
 
+    /// Resolves thread title, message timestamp, same-second album index, and stored
+    /// `attachment_name` for building collision-free contextual image download filenames.
+    pub fn get_image_download_context(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+    ) -> Result<ImageDownloadContext> {
+        let tid = thread_id.trim();
+        let mid = msg_id.trim();
+        if tid.is_empty() {
+            return Ok(ImageDownloadContext::default());
+        }
+
+        let mut thread_title = self
+            .get_thread_row(tid)?
+            .map(|r| r.title)
+            .filter(|t| !is_placeholder_thread_title(t, tid));
+
+        let msg = if mid.is_empty() {
+            None
+        } else {
+            self.get_message_by_ids(tid, mid, None)?
+        };
+
+        if thread_title.is_none() {
+            if let Some(ref m) = msg {
+                if m.thread_id != tid {
+                    thread_title = self
+                        .get_thread_row(&m.thread_id)?
+                        .map(|r| r.title)
+                        .filter(|t| !is_placeholder_thread_title(t, &m.thread_id));
+                }
+            }
+        }
+
+        let Some(m) = msg else {
+            return Ok(ImageDownloadContext {
+                thread_title,
+                ..Default::default()
+            });
+        };
+
+        let msg_ts_ms = Some(normalize_ts_ms(m.ts)).filter(|&t| t > 0);
+        let msg_attachment_name = m
+            .attachment_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let same_second_index = if let Some(ts_ms) = msg_ts_ms {
+            let sec_start = (ts_ms / 1000) * 1000;
+            let sec_end = sec_start.saturating_add(999);
+            let mut stmt = self.conn.prepare(
+                "SELECT msg_id FROM messages
+                 WHERE thread_id = ?1
+                   AND ts BETWEEN ?2 AND ?3
+                   AND attachment_url IS NOT NULL
+                   AND is_recalled = 0
+                 ORDER BY ts ASC, msg_id ASC",
+            )?;
+            let siblings: Vec<String> = stmt
+                .query_map(params![&m.thread_id, sec_start, sec_end], |row| row.get(0))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            if siblings.len() > 1 {
+                siblings
+                    .iter()
+                    .position(|id| id == &m.msg_id)
+                    .map(|idx| idx + 1)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(ImageDownloadContext {
+            thread_title,
+            msg_ts_ms,
+            same_second_index,
+            msg_attachment_name,
+        })
+    }
+
     /// Look up a message in `thread_id` by server `msg_id` (`gMsgID`) and/or client `cli_msg_id` (`cMsgID`).
     /// Also normalizes `group_`/`g`-prefixed group thread IDs and falls back to matching `ts == cMsgID`
     /// for pre-migration rows that did not store `cli_msg_id`.
@@ -2806,15 +3006,96 @@ impl MessageStore {
         Ok(None)
     }
 
+    fn get_keep_recalled_in_tx(tx: &Transaction<'_>) -> bool {
+        tx.query_row(
+            "SELECT v FROM store_meta WHERE k = 'keep_recalled_messages' LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .unwrap_or(true)
+    }
+
+    /// Returns whether Teza preserves original message text & attachments locally
+    /// when a message is recalled (default: `true`).
+    pub fn get_keep_recalled_messages(&self) -> bool {
+        self.conn
+            .query_row(
+                "SELECT v FROM store_meta WHERE k = 'keep_recalled_messages' LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .unwrap_or(true)
+    }
+
+    pub fn set_keep_recalled_messages(&self, keep: bool) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO store_meta (k, v) VALUES ('keep_recalled_messages', ?1)",
+            params![if keep { "1" } else { "0" }],
+        )?;
+        Ok(())
+    }
+
     pub fn mark_recalled(&mut self, thread_id: &str, msg_id: &str) -> Result<Option<MessageDto>> {
         let Some(mut msg) = self.get_message(thread_id, msg_id)? else {
             return Ok(None);
         };
+        let keep_recalled = self.get_keep_recalled_messages();
         msg.is_recalled = true;
-        msg.text = "[Tin nhắn đã thu hồi]".to_string();
-        msg.attachment_url = None;
-        msg.attachment_name = None;
+        if keep_recalled {
+            if msg.text.trim().is_empty()
+                && msg.attachment_url.is_none()
+                && msg.attachment_name.is_none()
+            {
+                msg.text = "[Tin nhắn đã thu hồi]".to_string();
+            }
+        } else {
+            msg.text = "[Tin nhắn đã thu hồi]".to_string();
+            msg.attachment_url = None;
+            msg.attachment_name = None;
+            msg.quote = None;
+        }
         let _ = self.upsert_message_inner(&msg, true)?;
+        if !keep_recalled {
+            let max_msg_ts: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COALESCE(MAX(ts), 0) FROM messages WHERE thread_id = ?1",
+                    params![thread_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let thread_last_ts: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
+                    params![thread_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let msg_ts = normalize_ts_ms(msg.ts);
+            if msg_ts >= max_msg_ts.max(thread_last_ts) && msg_ts > 0 {
+                let preview = if msg.is_outgoing {
+                    "Bạn: [Tin nhắn đã thu hồi]"
+                } else {
+                    "[Tin nhắn đã thu hồi]"
+                };
+                let aad = thread_aad(thread_id);
+                let enc_preview = self.cipher.encrypt_str(&aad, preview)?;
+                self.conn.execute(
+                    "UPDATE threads SET last_preview = ?2 WHERE id = ?1",
+                    params![thread_id, enc_preview],
+                )?;
+            }
+        }
         Ok(Some(msg))
     }
 
@@ -2944,6 +3225,36 @@ impl MessageStore {
             }
         }
 
+        // Cancel any pending/missed scheduled messages targeting this deleted thread so the
+        // background scheduler cannot later resurrect the conversation.
+        let sched_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM scheduled_messages
+                 WHERE thread_id = ?1 AND status IN ('pending', 'missed')",
+            )?;
+            let out = stmt
+                .query_map(params![tid], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
+        if !sched_ids.is_empty() {
+            let now_ms = Utc::now().timestamp_millis();
+            for sid in sched_ids {
+                let aad = sched_aad(&sid);
+                let enc_err = self.cipher.encrypt_str(&aad, "Hội thoại đã bị xóa")?;
+                tx.execute(
+                    "UPDATE scheduled_messages
+                     SET status = 'cancelled',
+                         next_attempt_ts = NULL,
+                         bypass_misfire = 0,
+                         last_error = ?2,
+                         updated_at = ?3
+                     WHERE id = ?1",
+                    params![sid, enc_err, now_ms],
+                )?;
+            }
+        }
+
         let del_msgs = tx.execute("DELETE FROM messages WHERE thread_id = ?1", params![tid])?;
         let del_threads = tx.execute("DELETE FROM threads WHERE id = ?1", params![tid])?;
         if del_msgs > 0 || del_threads > 0 {
@@ -2971,6 +3282,50 @@ impl MessageStore {
         )?;
 
         Ok(orphaned_paths)
+    }
+
+    /// Permanently delete a conversation and all of its local history/media, and record
+    /// a `cleared_before_ts` watermark so older messages & stale thread snapshots from remote
+    /// sync will not reappear until genuinely newer activity occurs.
+    pub fn clear_and_delete_thread(
+        &mut self,
+        thread_id: &str,
+        cleared_before_ts: i64,
+    ) -> Result<Vec<String>> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_msg_ts: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(ts), 0) FROM messages WHERE thread_id = ?1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let thread_last_ts: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let watermark = normalize_ts_ms(cleared_before_ts)
+            .max(max_msg_ts)
+            .max(thread_last_ts);
+        if watermark > 0 {
+            self.conn.execute(
+                "INSERT INTO thread_clear_watermarks (thread_id, cleared_before_ts)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(thread_id) DO UPDATE SET
+                     cleared_before_ts = MAX(thread_clear_watermarks.cleared_before_ts, excluded.cleared_before_ts)",
+                params![tid, watermark],
+            )?;
+        }
+        self.delete_thread(tid)
     }
 
     pub fn get_cached_translations(
@@ -3508,6 +3863,9 @@ impl MessageStore {
         fallback_avatar: Option<&str>,
     ) -> Result<bool> {
         let ts = normalize_ts_ms(ts);
+        if self.is_ts_cleared(thread_id, ts) {
+            return Ok(false);
+        }
         let aad = thread_aad(thread_id);
         let enc_preview = self.cipher.encrypt_str(&aad, preview)?;
         let clean_fallback_title = fallback_title
@@ -3745,7 +4103,7 @@ impl MessageStore {
             muted_until_ts: 0,
             is_archived: false,
         };
-        self.upsert_thread(&dto)?;
+        self.upsert_thread_inner(&dto, false, false, true)?;
         Ok(dto)
     }
 
@@ -4022,18 +4380,20 @@ impl MessageStore {
             if mt_lower.contains("sticker")
                 || mt_lower.contains("reminder")
                 || mt_lower.contains("poll")
+                || mt_lower.contains("recommended")
+                || mt_lower.contains("ecard")
+                || mt_lower.ends_with(".link")
                 || matches!(
                     mt_lower.as_str(),
                     "chat.link"
+                        | "share.link"
                         | "link"
                         | "chat.location"
                         | "chat.location.new"
                         | "chat.recommended"
                         | "chat.ecard"
                 )
-                || m.msg_type == "5"
-                || m.msg_type == "35"
-                || m.msg_type == "36"
+                || matches!(m.msg_type.as_str(), "5" | "35" | "36" | "38" | "43")
             {
                 continue;
             }
@@ -6409,6 +6769,15 @@ impl MessageStore {
                      deleted_ts = MAX(gdrive_deleted_threads.deleted_ts, excluded.deleted_ts)",
                 params![tid, del_ts],
             )?;
+            if del_ts > 0 {
+                tx.execute(
+                    "INSERT INTO thread_clear_watermarks (thread_id, cleared_before_ts)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(thread_id) DO UPDATE SET
+                         cleared_before_ts = MAX(thread_clear_watermarks.cleared_before_ts, excluded.cleared_before_ts)",
+                    params![tid, del_ts],
+                )?;
+            }
 
             // Collect & remove messages belonging to this thread up to `del_ts`.
             let doomed_msg_ids: Vec<String> = {
@@ -6491,8 +6860,39 @@ impl MessageStore {
                     report.orphaned_local_paths.extend(orphans);
                 }
                 let deleted_t = tx.execute("DELETE FROM threads WHERE id = ?1", params![tid])?;
+                let remote_sched_ids: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT id FROM scheduled_messages
+                         WHERE thread_id = ?1 AND status IN ('pending', 'missed')",
+                    )?;
+                    let out = stmt
+                        .query_map(params![tid], |r| r.get::<_, String>(0))?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    out
+                };
+                if !remote_sched_ids.is_empty() {
+                    let now_ms = Utc::now().timestamp_millis();
+                    for sid in remote_sched_ids {
+                        let aad = sched_aad(&sid);
+                        let enc_err =
+                            self.cipher.encrypt_str(&aad, "Hội thoại đã bị xóa từ thiết bị khác")?;
+                        tx.execute(
+                            "UPDATE scheduled_messages
+                             SET status = 'cancelled',
+                                 next_attempt_ts = NULL,
+                                 bypass_misfire = 0,
+                                 last_error = ?2,
+                                 updated_at = ?3
+                             WHERE id = ?1",
+                            params![sid, enc_err, now_ms],
+                        )?;
+                    }
+                }
                 if deleted_t > 0 || !doomed_msg_ids.is_empty() {
                     report.deleted_threads += 1;
+                    if !report.deleted_thread_ids.iter().any(|id| id == tid) {
+                        report.deleted_thread_ids.push(tid.to_string());
+                    }
                 }
                 fts_deletes.push((tid.to_string(), None));
 
@@ -6767,6 +7167,7 @@ impl MessageStore {
             attachment_name: Option<String>,
             cli_msg_id: String,
         }
+        let keep_recalled = Self::get_keep_recalled_in_tx(&tx);
         let mut applied_count = 0usize;
         let mut fts_updates: Vec<(String, String, i64, String, String)> = Vec::new();
         let mut msg_text_map: HashMap<&str, &str> = HashMap::new();
@@ -6827,23 +7228,32 @@ impl MessageStore {
 
             match existing {
                 None => {
-                    let quote_json = m
-                        .quote
-                        .as_ref()
-                        .and_then(|q| serde_json::to_string(q).ok());
+                    let wipe_recalled = m.is_recalled && !keep_recalled;
+                    let quote_json = if wipe_recalled {
+                        None
+                    } else {
+                        m.quote
+                            .as_ref()
+                            .and_then(|q| serde_json::to_string(q).ok())
+                    };
                     let reactions_json =
                         serde_json::to_string(&m.reactions).unwrap_or_else(|_| "[]".to_string());
+                    let effective_text = if wipe_recalled {
+                        "[Tin nhắn đã thu hồi]"
+                    } else {
+                        m.text.as_str()
+                    };
                     let enc_sender_id = self.cipher.encrypt_str(&aad, &m.sender_id)?;
                     let enc_sender_name = self.cipher.encrypt_str(&aad, &m.sender_name)?;
-                    let enc_text = self.cipher.encrypt_str(&aad, &m.text)?;
+                    let enc_text = self.cipher.encrypt_str(&aad, effective_text)?;
                     let enc_quote = self.cipher.encrypt_opt(&aad, quote_json.as_deref())?;
                     let enc_reactions = self.cipher.encrypt_str(&aad, &reactions_json)?;
-                    let enc_att_url = if m.is_recalled {
+                    let enc_att_url = if wipe_recalled {
                         None
                     } else {
                         self.cipher.encrypt_opt(&aad, m.attachment_url.as_deref())?
                     };
-                    let enc_att_name = if m.is_recalled {
+                    let enc_att_name = if wipe_recalled {
                         None
                     } else {
                         self.cipher.encrypt_opt(&aad, m.attachment_name.as_deref())?
@@ -6880,7 +7290,11 @@ impl MessageStore {
                         m.thread_id.clone(),
                         ts,
                         strip_vi_accents(&m.sender_name),
-                        strip_vi_accents(&m.text),
+                        if wipe_recalled {
+                            String::new()
+                        } else {
+                            strip_vi_accents(&m.text)
+                        },
                     ));
                     applied_count += 1;
                 }
@@ -6890,31 +7304,41 @@ impl MessageStore {
                         continue;
                     }
                     if m.is_recalled {
-                        let enc_text = self.cipher.encrypt_str(&aad, &m.text)?;
-                        tx.execute(
-                            "UPDATE messages
-                             SET is_recalled = 1, text = ?3, attachment_url = NULL, attachment_name = NULL
-                             WHERE thread_id = ?1 AND msg_id = ?2",
-                            params![m.thread_id, m.msg_id, enc_text],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM message_translations WHERE msg_id = ?1",
-                            params![m.msg_id],
-                        )?;
-                        let orphans = Self::cleanup_orphaned_media_for_msg_in_tx(
-                            &tx,
-                            &m.thread_id,
-                            &m.msg_id,
-                            Some("remote_msg_recalled"),
-                        )?;
-                        report.orphaned_local_paths.extend(orphans);
-                        fts_updates.push((
-                            m.msg_id.clone(),
-                            m.thread_id.clone(),
-                            ts,
-                            strip_vi_accents(&m.sender_name),
-                            strip_vi_accents(&m.text),
-                        ));
+                        if keep_recalled {
+                            tx.execute(
+                                "UPDATE messages
+                                 SET is_recalled = 1
+                                 WHERE thread_id = ?1 AND msg_id = ?2",
+                                params![m.thread_id, m.msg_id],
+                            )?;
+                        } else {
+                            let enc_text =
+                                self.cipher.encrypt_str(&aad, "[Tin nhắn đã thu hồi]")?;
+                            tx.execute(
+                                "UPDATE messages
+                                 SET is_recalled = 1, text = ?3, quote_json = NULL, attachment_url = NULL, attachment_name = NULL
+                                 WHERE thread_id = ?1 AND msg_id = ?2",
+                                params![m.thread_id, m.msg_id, enc_text],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM message_translations WHERE msg_id = ?1",
+                                params![m.msg_id],
+                            )?;
+                            let orphans = Self::cleanup_orphaned_media_for_msg_in_tx(
+                                &tx,
+                                &m.thread_id,
+                                &m.msg_id,
+                                Some("remote_msg_recalled"),
+                            )?;
+                            report.orphaned_local_paths.extend(orphans);
+                            fts_updates.push((
+                                m.msg_id.clone(),
+                                m.thread_id.clone(),
+                                ts,
+                                strip_vi_accents(&m.sender_name),
+                                String::new(),
+                            ));
+                        }
                         applied_count += 1;
                         continue;
                     }
@@ -7086,7 +7510,7 @@ impl MessageStore {
                     )
                     .optional()?;
                 if let Some((is_recalled, _)) = msg_state {
-                    if is_recalled != 0 {
+                    if is_recalled != 0 && !keep_recalled {
                         continue;
                     }
                 } else {
@@ -9566,7 +9990,8 @@ mod tests {
         store.set_message_pinned("t1", "rm1", false).unwrap();
         assert!(!store.get_message("t1", "rm1").unwrap().unwrap().is_pinned);
 
-        // Recall must strip old attachment_url & attachment_name in SQLite
+        // Explicit wipe mode (keep_recalled_messages = false) strips old attachment_url & attachment_name in SQLite
+        store.set_keep_recalled_messages(false).unwrap();
         let recalled = store.mark_recalled("t1", "rm1").unwrap().unwrap();
         assert!(recalled.is_recalled);
         assert!(recalled.attachment_url.is_none());
@@ -9575,6 +10000,119 @@ mod tests {
         assert!(reloaded.is_recalled);
         assert!(reloaded.attachment_url.is_none());
         assert!(reloaded.attachment_name.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_recalled_messages_default_preserves_original_content_media_and_fts() {
+        let dir = std::env::temp_dir().join(format!(
+            "teza-store-keep-recalled-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("keep_recalled.db");
+        let mut store = MessageStore::open(&db_path).unwrap();
+        assert!(store.get_keep_recalled_messages());
+
+        let orig = MessageDto {
+            msg_id: "kr1".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u2".into(),
+            sender_name: "Bob".into(),
+            text: "Số tài khoản 123456789".into(),
+            msg_type: "chat.photo".into(),
+            ts: 1_700_000_050_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some("https://f10-zpc.zdn.vn/receipt.jpg".into()),
+            attachment_name: Some("receipt.jpg".into()),
+        };
+        store.upsert_message(&orig).unwrap();
+        let sha = "e".repeat(64);
+        store
+            .upsert_media_object(&MediaObjectRecord {
+                sha256: sha.clone(),
+                size_bytes: 1024,
+                mime: "image/jpeg".into(),
+                kind: "image".into(),
+                thumb_sha256: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                local_state: MEDIA_LOCAL_STATE_LOCAL,
+                local_rel_path: Some("blobs/ee/ee/receipt.enc".into()),
+                is_encrypted: true,
+                pin_count: 0,
+                created_ts: 1_700_000_050_000,
+                last_accessed_ts: 1_700_000_050_000,
+                cloud_provider: None,
+                cloud_file_id: None,
+                cloud_encrypted: false,
+                cloud_key_ver: 0,
+                cloud_synced_ts: None,
+            })
+            .unwrap();
+        store
+            .link_message_media(&MessageMediaRecord {
+                thread_id: "t1".into(),
+                msg_id: "kr1".into(),
+                variant: "primary".into(),
+                url_hash: "uh_kr1".into(),
+                sha256: Some(sha),
+                original_name: Some("receipt.jpg".into()),
+                saved_user_path: None,
+                cdn_status: MEDIA_CDN_STATUS_OK,
+                updated_ts: 1_700_000_050_000,
+            })
+            .unwrap();
+
+        // 1. mark_recalled preserves original text, attachment, media link, and FTS
+        let recalled = store.mark_recalled("t1", "kr1").unwrap().unwrap();
+        assert!(recalled.is_recalled);
+        assert_eq!(recalled.text, "Số tài khoản 123456789");
+        assert_eq!(
+            recalled.attachment_url.as_deref(),
+            Some("https://f10-zpc.zdn.vn/receipt.jpg")
+        );
+        assert_eq!(recalled.attachment_name.as_deref(), Some("receipt.jpg"));
+        assert!(store
+            .get_message_media_record("t1", "kr1", "primary")
+            .unwrap()
+            .is_some());
+        assert!(!store.search_messages("123456789", 10).unwrap().is_empty());
+
+        // 2. Subsequent server history tombstone (`chat.undo` with "[Tin nhắn đã thu hồi]") MUST NOT wipe archived original content
+        let server_tombstone = MessageDto {
+            msg_id: "kr1".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u2".into(),
+            sender_name: "Bob".into(),
+            text: "[Tin nhắn đã thu hồi]".into(),
+            msg_type: "chat.undo".into(),
+            ts: 1_700_000_050_000,
+            is_outgoing: false,
+            is_recalled: true,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        };
+        store.upsert_message(&server_tombstone).unwrap();
+        let after_tombstone = store.get_message("t1", "kr1").unwrap().unwrap();
+        assert!(after_tombstone.is_recalled);
+        assert_eq!(after_tombstone.text, "Số tài khoản 123456789");
+        assert_eq!(
+            after_tombstone.attachment_url.as_deref(),
+            Some("https://f10-zpc.zdn.vn/receipt.jpg")
+        );
+        assert!(!store.search_messages("123456789", 10).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10718,6 +11256,7 @@ mod tests {
                 attachment_name: None,
             })
             .unwrap();
+        store.set_keep_recalled_messages(false).unwrap();
         assert!(store.mark_recalled("t-cache", "tr-2").unwrap().is_some());
         let after_recall = store
             .get_cached_translations(&[("tr-2".into(), "Xin chào mọi người".into())], "VI")
@@ -11299,6 +11838,7 @@ mod tests {
                 })
                 .unwrap();
         }
+        store.set_keep_recalled_messages(false).unwrap();
         store.mark_recalled("t2", "m_rec").unwrap();
         assert!(store.get_message_media_record("t2", "m_rec", "primary").unwrap().is_none());
         assert!(store.delete_message("t2", "m_del").unwrap());
@@ -14730,7 +15270,9 @@ mod tests {
         })
         .unwrap();
 
-        // Recall OLD m1 (ts < cursor_ts = 1_600_000_002_001) on src
+        // Recall OLD m1 (ts < cursor_ts = 1_600_000_002_001) on src in explicit wipe mode
+        src.set_keep_recalled_messages(false).unwrap();
+        dst.set_keep_recalled_messages(false).unwrap();
         let recalled = src.mark_recalled("t1", "m1").unwrap().unwrap();
         assert!(recalled.is_recalled);
 
@@ -15067,6 +15609,7 @@ mod tests {
             attachment_name: Some("r.png".into()),
         };
         store.upsert_message(&msg_rem).unwrap();
+        store.set_keep_recalled_messages(false).unwrap();
         msg_rem.is_recalled = true;
         msg_rem.text = "[Tin nhắn đã thu hồi]".into();
         let orphans = store.upsert_message_returning_orphans(&msg_rem).unwrap();
@@ -15231,6 +15774,7 @@ mod tests {
             attachment_name: Some("secret.jpg".into()),
         };
         store.upsert_message(&orig).unwrap();
+        store.set_keep_recalled_messages(false).unwrap();
         store.mark_recalled("t1", "m1").unwrap();
 
         let recalled_before = store.get_message("t1", "m1").unwrap().unwrap();
@@ -16381,6 +16925,499 @@ mod tests {
         assert!(created_direct);
         let direct_row = store.get_thread_row("u-direct-new").unwrap().unwrap();
         assert_eq!(direct_row.kind, ThreadKind::Direct);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_messages() {
+        let dir = std::env::temp_dir().join(format!(
+            "teza-store-clear-delete-thread-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = MessageStore::open(&dir.join("clear_del.db")).unwrap();
+
+        let tid = "u-clear-test";
+        let t_old = 1_700_000_001_000_i64;
+        let t_clear = 1_700_000_005_000_i64;
+        let t_new = 1_700_000_010_000_i64;
+
+        store
+            .upsert_thread(&ThreadDto {
+                id: tid.into(),
+                title: "Minh Anh".into(),
+                avatar: "https://example.com/a.jpg".into(),
+                kind: ThreadKind::Direct,
+                last_preview: "Tin nhắn cũ".into(),
+                last_ts: t_old,
+                unread_count: 2,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+            })
+            .unwrap();
+
+        let old_msg = MessageDto {
+            msg_id: "m-old-1".into(),
+            cli_msg_id: None,
+            thread_id: tid.into(),
+            sender_id: tid.into(),
+            sender_name: "Minh Anh".into(),
+            text: "Bí mật lịch sử cần xóa sạch".into(),
+            msg_type: "chat.photo".into(),
+            ts: t_old,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some("https://cdn.example.com/old.jpg".into()),
+            attachment_name: Some("old.jpg".into()),
+        };
+        store.upsert_message(&old_msg).unwrap();
+
+        let sha = "c".repeat(64);
+        store
+            .upsert_media_object(&MediaObjectRecord {
+                sha256: sha.clone(),
+                kind: "image".into(),
+                mime: "image/jpeg".into(),
+                size_bytes: 512,
+                thumb_sha256: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                local_state: MEDIA_LOCAL_STATE_LOCAL,
+                local_rel_path: Some("blobs/cc/cc/old.enc".into()),
+                is_encrypted: true,
+                pin_count: 0,
+                created_ts: t_old,
+                last_accessed_ts: t_old,
+                cloud_provider: None,
+                cloud_file_id: None,
+                cloud_encrypted: false,
+                cloud_key_ver: 0,
+                cloud_synced_ts: None,
+            })
+            .unwrap();
+        store
+            .link_message_media(&MessageMediaRecord {
+                thread_id: tid.into(),
+                msg_id: "m-old-1".into(),
+                variant: "primary".into(),
+                url_hash: "uh-old".into(),
+                sha256: Some(sha.clone()),
+                original_name: Some("old.jpg".into()),
+                saved_user_path: None,
+                cdn_status: MEDIA_CDN_STATUS_OK,
+                updated_ts: t_old,
+            })
+            .unwrap();
+
+        assert_eq!(store.list_threads(FolderFilter::All).unwrap().len(), 1);
+        assert_eq!(store.load_messages_before(tid, None, None, 20).unwrap().len(), 1);
+        assert!(!store.search_messages("bi mat lich su", 10).unwrap().is_empty());
+
+        // Permanently delete thread & full history with watermark
+        let orphans = store.clear_and_delete_thread(tid, t_clear).unwrap();
+        assert_eq!(orphans, vec!["blobs/cc/cc/old.enc".to_string()]);
+        assert_eq!(store.get_thread_cleared_before_ts(tid), t_clear);
+        assert!(store.is_ts_cleared(tid, t_old));
+        assert!(store.is_ts_cleared(tid, t_clear));
+        assert!(!store.is_ts_cleared(tid, t_new));
+        assert!(store.list_threads(FolderFilter::All).unwrap().is_empty());
+        assert!(store.load_messages_before(tid, None, None, 20).unwrap().is_empty());
+        assert!(store.search_messages("bi mat lich su", 10).unwrap().is_empty());
+
+        // Stale remote resyncs (<= watermark) MUST NOT resurrect thread or old messages
+        store.upsert_message(&old_msg).unwrap();
+        assert!(store.load_messages_before(tid, None, None, 20).unwrap().is_empty());
+
+        store
+            .upsert_thread_synced(&ThreadDto {
+                id: tid.into(),
+                title: "Minh Anh".into(),
+                avatar: "".into(),
+                kind: ThreadKind::Direct,
+                last_preview: "Tin nhắn cũ".into(),
+                last_ts: t_old,
+                unread_count: 1,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+            })
+            .unwrap();
+        assert!(store.list_threads(FolderFilter::All).unwrap().is_empty());
+
+        let stale_created = store
+            .update_thread_preview_returning_created(tid, "Tin nhắn cũ", t_clear, true, false)
+            .unwrap();
+        assert!(!stale_created);
+        assert!(store.list_threads(FolderFilter::All).unwrap().is_empty());
+
+        // Explicitly re-opening a direct chat creates a clean empty row without leaking stale sync preview
+        let ensured = store.ensure_direct_thread(tid, "Minh Anh", "").unwrap();
+        assert_eq!(ensured.id, tid);
+        assert!(store.get_thread_row(tid).unwrap().is_some());
+        assert_eq!(store.get_thread_row(tid).unwrap().unwrap().last_preview, "");
+        store
+            .upsert_thread_synced(&ThreadDto {
+                id: tid.into(),
+                title: "Minh Anh".into(),
+                avatar: "".into(),
+                kind: ThreadKind::Direct,
+                last_preview: "Tin nhắn cũ không được hiện lại".into(),
+                last_ts: t_old,
+                unread_count: 5,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+            })
+            .unwrap();
+        assert_eq!(store.get_thread_row(tid).unwrap().unwrap().last_preview, "");
+
+        // Genuinely newer message (> watermark) is stored and updates preview normally
+        let new_msg = MessageDto {
+            msg_id: "m-new-1".into(),
+            cli_msg_id: None,
+            thread_id: tid.into(),
+            sender_id: tid.into(),
+            sender_name: "Minh Anh".into(),
+            text: "Chào bạn ngày mới".into(),
+            msg_type: "chat.text".into(),
+            ts: t_new,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        };
+        store.upsert_message(&new_msg).unwrap();
+        let _ = store
+            .update_thread_preview_returning_created(tid, "Chào bạn ngày mới", t_new, true, false)
+            .unwrap();
+        let loaded = store.load_messages_before(tid, None, None, 20).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].msg_id, "m-new-1");
+        assert_eq!(
+            store.get_thread_row(tid).unwrap().unwrap().last_preview,
+            "Chào bạn ngày mới"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_image_download_context_resolves_thread_title_ts_and_album_same_second_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "teza-store-img-dl-ctx-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = MessageStore::open(&dir.join("img_ctx.db")).unwrap();
+
+        let tid = "g-ke-toan";
+        let base_sec_ms = 1_764_430_205_000_i64;
+        store
+            .upsert_thread(&ThreadDto {
+                id: tid.into(),
+                title: "Nhóm Kế Toán".into(),
+                avatar: String::new(),
+                kind: ThreadKind::Group,
+                last_preview: String::new(),
+                last_ts: base_sec_ms,
+                unread_count: 0,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+            })
+            .unwrap();
+
+        let make_photo = |mid: &str, ts: i64, name: Option<&str>| MessageDto {
+            msg_id: mid.into(),
+            cli_msg_id: None,
+            thread_id: tid.into(),
+            sender_id: "u1".into(),
+            sender_name: "Lan".into(),
+            text: String::new(),
+            msg_type: "chat.photo".into(),
+            ts,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some(format!("https://photo.zdn.vn/{mid}.jpg")),
+            attachment_name: name.map(str::to_string),
+        };
+
+        // Single photo in its own second -> same_second_index == None
+        store
+            .upsert_message(&make_photo("m-single", base_sec_ms - 5_000, Some("image.jpg")))
+            .unwrap();
+        let single_ctx = store.get_image_download_context(tid, "m-single").unwrap();
+        assert_eq!(single_ctx.thread_title.as_deref(), Some("Nhóm Kế Toán"));
+        assert_eq!(single_ctx.msg_ts_ms, Some(base_sec_ms - 5_000));
+        assert_eq!(single_ctx.same_second_index, None);
+        assert_eq!(single_ctx.msg_attachment_name.as_deref(), Some("image.jpg"));
+
+        // Album of 3 photos sent in the same second -> indices 1, 2, 3
+        store
+            .upsert_message(&make_photo("m-alb-1", base_sec_ms + 100, Some("image.jpg")))
+            .unwrap();
+        store
+            .upsert_message(&make_photo("m-alb-2", base_sec_ms + 250, Some("bao_cao.png")))
+            .unwrap();
+        store
+            .upsert_message(&make_photo("m-alb-3", base_sec_ms + 400, None))
+            .unwrap();
+
+        let c1 = store.get_image_download_context(tid, "m-alb-1").unwrap();
+        let c2 = store.get_image_download_context(tid, "m-alb-2").unwrap();
+        let c3 = store.get_image_download_context(tid, "m-alb-3").unwrap();
+        assert_eq!(c1.same_second_index, Some(1));
+        assert_eq!(c2.same_second_index, Some(2));
+        assert_eq!(c2.msg_attachment_name.as_deref(), Some("bao_cao.png"));
+        assert_eq!(c3.same_second_index, Some(3));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quote_preview_fts()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "teza-store-audit-p0-fixes-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = MessageStore::open(&dir.join("audit_p0.db")).unwrap();
+        let t_base = 1_764_430_000_000_i64;
+
+        // 1. P0 #2: delete_thread cancels pending scheduled_messages targeting that thread
+        store
+            .upsert_thread(&ThreadDto {
+                id: "t-sched".into(),
+                title: "Khách A".into(),
+                avatar: String::new(),
+                kind: ThreadKind::Direct,
+                last_preview: "Hi".into(),
+                last_ts: t_base,
+                unread_count: 0,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+            })
+            .unwrap();
+        let sched = store
+            .create_scheduled_message(&NewScheduledMessageInput {
+                thread_id: "t-sched".into(),
+                thread_title: "Khách A".into(),
+                thread_kind: "direct".into(),
+                text: "Chúc mừng sinh nhật".into(),
+                attachment_path: String::new(),
+                send_at_ts: Utc::now().timestamp_millis() + 3_600_000,
+                recurrence: "once".into(),
+                misfire_policy: "send_on_resume".into(),
+                misfire_grace_secs: 600,
+            })
+            .unwrap();
+        assert_eq!(sched.status, "pending");
+        store.clear_and_delete_thread("t-sched", t_base + 5_000).unwrap();
+        let after = store.list_scheduled_messages(None, 20).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].status, "cancelled");
+
+        // 2. P0 #4: keep_recalled = false wipes quote_json, updates sidebar last_preview, and blocks GDrive text/FTS leak
+        store.set_keep_recalled_messages(false).unwrap();
+        store
+            .upsert_thread(&ThreadDto {
+                id: "t-rec".into(),
+                title: "Đối tác B".into(),
+                avatar: String::new(),
+                kind: ThreadKind::Direct,
+                last_preview: "Mật khẩu mật tuyệt đối".into(),
+                last_ts: t_base,
+                unread_count: 0,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+            })
+            .unwrap();
+        store
+            .upsert_message(&MessageDto {
+                msg_id: "m-rec-1".into(),
+                cli_msg_id: None,
+                thread_id: "t-rec".into(),
+                sender_id: "u2".into(),
+                sender_name: "Đối tác B".into(),
+                text: "Mật khẩu mật tuyệt đối".into(),
+                msg_type: "chat.text".into(),
+                ts: t_base,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: Some(QuoteRef {
+                    msg_id: "m-orig".into(),
+                    sender_name: "Bạn".into(),
+                    snippet: "Gửi mật khẩu giúp mình".into(),
+                }),
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            })
+            .unwrap();
+        let recalled = store.mark_recalled("t-rec", "m-rec-1").unwrap().unwrap();
+        assert!(recalled.is_recalled);
+        assert_eq!(recalled.text, "[Tin nhắn đã thu hồi]");
+        assert!(recalled.quote.is_none());
+        assert_eq!(
+            store.get_thread_row("t-rec").unwrap().unwrap().last_preview,
+            "[Tin nhắn đã thu hồi]"
+        );
+        assert!(store.search_messages("mat khau mat", 10).unwrap().is_empty());
+
+        // 3. P0 #3 & P0 #4 (GDrive delta import): remote deleted_threads sets watermark & returns deleted_thread_ids;
+        //    remote recalled message with keep_recalled = false never leaks text/quote/FTS.
+        store
+            .upsert_thread(&ThreadDto {
+                id: "t-remote-del".into(),
+                title: "Nhóm Xóa Xa".into(),
+                avatar: String::new(),
+                kind: ThreadKind::Group,
+                last_preview: "Cũ".into(),
+                last_ts: t_base,
+                unread_count: 0,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+            })
+            .unwrap();
+        let batch = HistoryDeltaBatch {
+            version: 1,
+            uid: "u-self".into(),
+            device_id: "dev-A".into(),
+            exported_ts: t_base + 10_000,
+            threads: Vec::new(),
+            messages: vec![MessageDto {
+                msg_id: "m-remote-rec".into(),
+                cli_msg_id: None,
+                thread_id: "t-rec".into(),
+                sender_id: "u2".into(),
+                sender_name: "Đối tác B".into(),
+                text: "Bí mật tài chính từ máy A".into(),
+                msg_type: "chat.text".into(),
+                ts: t_base + 2_000,
+                is_outgoing: false,
+                is_recalled: true,
+                is_pinned: false,
+                quote: Some(QuoteRef {
+                    msg_id: "m-q".into(),
+                    sender_name: "Bạn".into(),
+                    snippet: "Hỏi bí mật".into(),
+                }),
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            }],
+            folders: Vec::new(),
+            thread_folders: Vec::new(),
+            translations: Vec::new(),
+            cloud_media: Vec::new(),
+            deleted_messages: Vec::new(),
+            deleted_threads: vec![HistoryDeletedThreadTombstone {
+                thread_id: "t-remote-del".into(),
+                deleted_ts: t_base + 5_000,
+            }],
+            messages_truncated: false,
+            cloud_media_truncated: false,
+            mutations_truncated: false,
+            max_message_ts_cursor: None,
+            max_cloud_media_cursor_ts: None,
+            max_mutation_ts_cursor: None,
+        };
+        let rep = store
+            .import_history_delta_idempotent_detailed(&batch)
+            .unwrap();
+        assert_eq!(rep.deleted_threads, 1);
+        assert_eq!(rep.deleted_thread_ids, vec!["t-remote-del".to_string()]);
+        assert_eq!(
+            store.get_thread_cleared_before_ts("t-remote-del"),
+            t_base + 5_000
+        );
+        // Stale sync must NOT resurrect `t-remote-del` on Machine B
+        store
+            .upsert_thread_synced(&ThreadDto {
+                id: "t-remote-del".into(),
+                title: "Nhóm Xóa Xa".into(),
+                avatar: String::new(),
+                kind: ThreadKind::Group,
+                last_preview: "Cũ".into(),
+                last_ts: t_base,
+                unread_count: 1,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+            })
+            .unwrap();
+        assert!(store.get_thread_row("t-remote-del").unwrap().is_none());
+
+        // Remote recalled message under keep_recalled = false was wiped clean
+        let remote_rec = store.get_message("t-rec", "m-remote-rec").unwrap().unwrap();
+        assert_eq!(remote_rec.text, "[Tin nhắn đã thu hồi]");
+        assert!(remote_rec.quote.is_none());
+        assert!(store.search_messages("bi mat tai chinh", 10).unwrap().is_empty());
+
+        // 4. P1 #14: list_thread_media excludes `share.link` / `38` / `43` external link thumbnails
+        store
+            .upsert_message(&MessageDto {
+                msg_id: "m-link-38".into(),
+                cli_msg_id: None,
+                thread_id: "t-rec".into(),
+                sender_id: "u2".into(),
+                sender_name: "Đối tác B".into(),
+                text: "https://example.com/news".into(),
+                msg_type: "38".into(),
+                ts: t_base + 3_000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: Some("https://photo-stal-6.zdn.vn/thumb.jpg".into()),
+                attachment_name: Some("News".into()),
+            })
+            .unwrap();
+        let (media_items, file_items) = store.list_thread_media("t-rec", 20).unwrap();
+        assert!(media_items.is_empty());
+        assert!(file_items.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -47,8 +47,6 @@ import {
   Menu,
   MessageSquare,
   MessagesSquare,
-  PanelLeftClose,
-  PanelLeftOpen,
   Phone,
   Pin,
   PinOff,
@@ -472,9 +470,13 @@ export default function App() {
   const detailsInFlightRef = useRef<string | null>(null);
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [detailsTab, setDetailsTab] = useState<"media" | "files" | "links">("media");
+  const [drawerLimits, setDrawerLimits] = useState({ media: 18, files: 20, links: 25 });
+  const [drawerMemberQuery, setDrawerMemberQuery] = useState("");
   const [threadMenu, setThreadMenu] = useState<{ thread: ThreadDto; x: number; y: number } | null>(
     null,
   );
+  const [threadMenuTop, setThreadMenuTop] = useState<number | null>(null);
+  const [folderMenuConfirmDelete, setFolderMenuConfirmDelete] = useState(false);
   const [myProfile, setMyProfile] = useState<AccountProfile | null>(null);
   const [profileUid, setProfileUid] = useState<string | null>(null);
   const [profileInitial, setProfileInitial] = useState<UserProfileDto | null>(null);
@@ -485,11 +487,15 @@ export default function App() {
   const [socialNotice, setSocialNotice] = useState<{
     text: string;
     tone: "info" | "success" | "warn" | "error";
+    action?: { label: string; onClick: () => void };
   } | null>(null);
   const [leaveGroupTarget, setLeaveGroupTarget] = useState<ThreadDto | null>(null);
   const [leaveGroupSilent, setLeaveGroupSilent] = useState(false);
   const [leaveGroupBusy, setLeaveGroupBusy] = useState(false);
   const [leaveGroupError, setLeaveGroupError] = useState<string | null>(null);
+  const [deleteThreadTarget, setDeleteThreadTarget] = useState<ThreadDto | null>(null);
+  const [deleteThreadBusy, setDeleteThreadBusy] = useState(false);
+  const [deleteThreadError, setDeleteThreadError] = useState<string | null>(null);
   const [kickTarget, setKickTarget] = useState<{
     groupId: string;
     member: ThreadMemberDto;
@@ -521,9 +527,6 @@ export default function App() {
   const [detailsRefreshTick, setDetailsRefreshTick] = useState(0);
   const [windowWidth, setWindowWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
-  );
-  const [manualSidebarCompact, setManualSidebarCompact] = useState<boolean>(
-    () => localStorage.getItem("litechat.sidebarCompact") === "1",
   );
   const [mobilePane, setMobilePane] = useState<"list" | "chat">("list");
   const [threadRenderLimit, setThreadRenderLimit] = useState(100);
@@ -571,6 +574,15 @@ export default function App() {
   >({});
   const [pendingAiApprovals, setPendingAiApprovals] = useState<AiToolApprovalRequest[]>([]);
   const [aiEmergencyStopping, setAiEmergencyStopping] = useState(false);
+  const [aiDraftBySession, setAiDraftBySession] = useState<Record<string, string>>({});
+  const [aiUnreadCompletedCount, setAiUnreadCompletedCount] = useState(0);
+  const [aiBackgroundNotice, setAiBackgroundNotice] = useState<{
+    tone: "done" | "error";
+    preview: string;
+    sessionId?: string;
+  } | null>(null);
+  const [quickApprovalBusyId, setQuickApprovalBusyId] = useState<string | null>(null);
+  const [quickApprovalNow, setQuickApprovalNow] = useState<number>(() => Date.now());
   const [activeAttachmentUploadIds, setActiveAttachmentUploadIds] = useState<Set<string>>(
     () => new Set(),
   );
@@ -839,6 +851,7 @@ export default function App() {
   const progressiveEscStateRef = useRef({
     hasOverlay: false,
     hasMenu: false,
+    hasCompactDrawer: false,
     inChatSearch: false,
     hasThreadPanel: false,
     hasReply: false,
@@ -900,6 +913,7 @@ export default function App() {
       findUserOpen ||
       friendRequestsOpen ||
       Boolean(leaveGroupTarget) ||
+      Boolean(deleteThreadTarget) ||
       addMembersOpen ||
       createReminderOpen ||
       createPollOpen ||
@@ -919,10 +933,62 @@ export default function App() {
   progressiveEscStateRef.current = {
     hasOverlay: Boolean(hasBlockingOverlay || selectMode),
     hasMenu: Boolean(threadMenu || folderMenu || drawerMuteOpen || pinnedListOpen),
+    hasCompactDrawer: false,
     inChatSearch: inChatSearchOpen,
     hasThreadPanel: Boolean(activeThreadRootId),
     hasReply: Boolean(replyTo),
   };
+
+  useEffect(() => {
+    setDrawerLimits({ media: 18, files: 20, links: 25 });
+    setDrawerMemberQuery("");
+  }, [selectedId]);
+
+  useEffect(() => {
+    setFolderMenuConfirmDelete(false);
+  }, [folderMenu]);
+
+  useLayoutEffect(() => {
+    if (!threadMenu) {
+      setThreadMenuTop(null);
+      return;
+    }
+    const el = threadMenuRef.current;
+    const vh = window.innerHeight;
+    if (!el) {
+      setThreadMenuTop(Math.max(8, Math.min(threadMenu.y, vh - 220)));
+      return;
+    }
+    const menuH = Math.min(el.scrollHeight || el.getBoundingClientRect().height || 260, vh - 16);
+    const fitsBelow = threadMenu.y + menuH <= vh - 8;
+    const top = fitsBelow
+      ? Math.max(8, threadMenu.y)
+      : Math.max(8, Math.min(threadMenu.y - menuH, vh - menuH - 8));
+    setThreadMenuTop(top);
+  }, [threadMenu, threadMenuFoldersExpanded]);
+
+  useEffect(() => {
+    if (aiChatOpen || pendingAiApprovals.length === 0) return;
+    setQuickApprovalNow(Date.now());
+    const id = window.setInterval(() => setQuickApprovalNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [aiChatOpen, pendingAiApprovals.length]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (e.defaultPrevented || e.button !== 0) return;
+      const target = e.target instanceof Element ? e.target.closest("a[href]") : null;
+      if (!(target instanceof HTMLAnchorElement)) return;
+      const href = target.getAttribute("href")?.trim() || "";
+      if (!/^https?:\/\//i.test(href)) return;
+      if (target.hasAttribute("download")) return;
+      e.preventDefault();
+      void bridge.openExternalUrl(href).catch(() => undefined);
+    };
+    document.addEventListener("click", onDocClick);
+    return () => document.removeEventListener("click", onDocClick);
+  }, []);
 
   const nextOptimisticTs = useCallback(() => {
     const now = Date.now();
@@ -970,9 +1036,10 @@ export default function App() {
   }, []);
 
   const layout = useMemo(
-    () => computeLayoutMode(windowWidth, manualSidebarCompact),
-    [windowWidth, manualSidebarCompact],
+    () => computeLayoutMode(windowWidth, false),
+    [windowWidth],
   );
+  progressiveEscStateRef.current.hasCompactDrawer = Boolean(drawerOpen && layout.autoCompactDrawer);
   const chatPaneVisible = !(layout.mode === "single" && mobilePane === "list");
   chatPaneVisibleRef.current = chatPaneVisible;
   const prevAutoCompactDrawerRef = useRef(layout.autoCompactDrawer);
@@ -1367,6 +1434,9 @@ export default function App() {
           e.preventDefault();
           setInChatSearchOpen(false);
           setInChatSearchQuery("");
+        } else if (esc.hasCompactDrawer) {
+          e.preventDefault();
+          setDrawerOpen(false);
         } else if (esc.hasThreadPanel) {
           e.preventDefault();
           setActiveThreadRootId(null);
@@ -1558,15 +1628,19 @@ export default function App() {
   }, []);
 
   const showSocialNotice = useCallback(
-    (text: string, tone: "info" | "success" | "warn" | "error" = "info") => {
-      setSocialNotice({ text, tone });
+    (
+      text: string,
+      tone: "info" | "success" | "warn" | "error" = "info",
+      action?: { label: string; onClick: () => void },
+    ) => {
+      setSocialNotice({ text, tone, action });
       if (socialNoticeTimerRef.current !== null) {
         window.clearTimeout(socialNoticeTimerRef.current);
       }
       socialNoticeTimerRef.current = window.setTimeout(() => {
         socialNoticeTimerRef.current = null;
         setSocialNotice(null);
-      }, 4500);
+      }, action ? 6000 : 4500);
     },
     [],
   );
@@ -2101,6 +2175,9 @@ export default function App() {
     setLeaveGroupSilent(false);
     setLeaveGroupBusy(false);
     setLeaveGroupError(null);
+    setDeleteThreadTarget(null);
+    setDeleteThreadBusy(false);
+    setDeleteThreadError(null);
     setKickTarget(null);
     setKickBusy(false);
     setKickError(null);
@@ -2186,6 +2263,10 @@ export default function App() {
     setPendingAiApprovals([]);
     aiEmergencyStoppingRef.current = false;
     setAiEmergencyStopping(false);
+    setAiDraftBySession({});
+    setAiUnreadCompletedCount(0);
+    setAiBackgroundNotice(null);
+    setQuickApprovalBusyId(null);
     setAiSummaryByThread({});
     setSchedules([]);
     setScheduledModalOpen(false);
@@ -2232,13 +2313,41 @@ export default function App() {
     }
   }, []);
 
-  const handleOpenAiChat = useCallback(() => {
-    leaveWebApps();
-    setActiveThreadRootId(null);
-    setDrawerOpen(false);
-    setAiChatOpen(true);
-    setMobilePane("chat");
-  }, [leaveWebApps]);
+  const selectActiveAiSessionId = useCallback((sessionId: string) => {
+    const nextId = (sessionId || "").trim() || "default";
+    activeAiSessionIdRef.current = nextId;
+    setActiveAiSessionId(nextId);
+    try {
+      localStorage.setItem("teza.aiActiveSessionId", nextId);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  const handleOpenAiChat = useCallback(
+    (targetSessionId?: string | unknown) => {
+      const sid = typeof targetSessionId === "string" ? targetSessionId.trim() : "";
+      if (sid && sid !== activeAiSessionIdRef.current) {
+        selectActiveAiSessionId(sid);
+      }
+      leaveWebApps();
+      setActiveThreadRootId(null);
+      setDrawerOpen(false);
+      setAiChatOpen(true);
+      setAiUnreadCompletedCount(0);
+      setAiBackgroundNotice(null);
+      setMobilePane("chat");
+    },
+    [leaveWebApps, selectActiveAiSessionId],
+  );
+
+  useEffect(() => {
+    if (!aiBackgroundNotice) return;
+    const timer = window.setTimeout(() => {
+      setAiBackgroundNotice(null);
+    }, 10_000);
+    return () => window.clearTimeout(timer);
+  }, [aiBackgroundNotice]);
 
   const handleAiQuickSwitchConfig = useCallback(async (update: AiConfigUpdateDto) => {
     const saved = await bridge.aiUpdateConfig(update);
@@ -2266,17 +2375,6 @@ export default function App() {
     },
     [],
   );
-
-  const selectActiveAiSessionId = useCallback((sessionId: string) => {
-    const nextId = (sessionId || "").trim() || "default";
-    activeAiSessionIdRef.current = nextId;
-    setActiveAiSessionId(nextId);
-    try {
-      localStorage.setItem("teza.aiActiveSessionId", nextId);
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, []);
 
   const refreshAiSessions = useCallback(async (): Promise<AiSessionDto[]> => {
     const seq = ++aiSessionsReqSeqRef.current;
@@ -2342,9 +2440,33 @@ export default function App() {
         }
         void refreshAiSessions().catch(() => undefined);
         setAiStreamingText("");
+        const isAiHidden =
+          !aiChatOpenRef.current || hasActiveWebAppRef.current || webAppHubOpenRef.current;
+        if (isAiHidden) {
+          const singleLine = (reply.content || "").replace(/\s+/g, " ").trim();
+          const preview =
+            singleLine.length > 96 ? `${singleLine.slice(0, 93)}...` : singleLine;
+          setAiUnreadCompletedCount((c) => c + 1);
+          setAiBackgroundNotice({
+            tone: "done",
+            preview,
+            sessionId: targetSid,
+          });
+        }
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
         if (activeAiSessionIdRef.current === targetSid && !aiCancelRequestedRef.current) {
-          setAiError(err instanceof Error ? err.message : String(err));
+          setAiError(errMsg);
+        }
+        const isAiHidden =
+          !aiChatOpenRef.current || hasActiveWebAppRef.current || webAppHubOpenRef.current;
+        if (isAiHidden && !aiCancelRequestedRef.current) {
+          setAiUnreadCompletedCount((c) => c + 1);
+          setAiBackgroundNotice({
+            tone: "error",
+            preview: errMsg.length > 100 ? `${errMsg.slice(0, 97)}...` : errMsg,
+            sessionId: targetSid,
+          });
         }
         setAiStreamingText("");
         const msgReqSeq = ++aiMsgFetchSeqRef.current;
@@ -2447,6 +2569,12 @@ export default function App() {
       if (aiIsStreamingRef.current && sessionId === activeAiSessionIdRef.current) return;
       await bridge.aiDeleteSession(sessionId);
       clearAiToolActivitiesForSession(sessionId);
+      setAiDraftBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
       let remaining: AiSessionDto[];
       try {
         remaining = await refreshAiSessions();
@@ -2703,7 +2831,18 @@ export default function App() {
           msgReqSeq === aiMsgFetchSeqRef.current &&
           activeAiSessionIdRef.current === targetSid
         ) {
-          setAiMessages(list);
+          setAiMessages((prev) => {
+            if (!aiIsStreamingRef.current) return list;
+            const optimistic = prev.filter(
+              (m) =>
+                m.id.startsWith("tmp-ai-user-") &&
+                m.session_id === targetSid &&
+                !list.some(
+                  (saved) => saved.role === "user" && saved.content.trim() === m.content.trim(),
+                ),
+            );
+            return optimistic.length > 0 ? [...list, ...optimistic] : list;
+          });
         }
       } catch {
         // Ignore transient message fetch failure
@@ -3120,8 +3259,11 @@ export default function App() {
     }
   }, [selectedId, threadAutoTranslate, translateCode, messages]);
 
-  const syncRemoteThreads = useCallback(async () => {
+  const syncRemoteThreads = useCallback(async (notify = false) => {
     setSyncing(true);
+    if (notify) {
+      showSocialNotice(tRef.current("syncThreadsStartedToast"), "info");
+    }
     try {
       const list = await bridge.syncThreads("all");
       setThreads(list);
@@ -3137,12 +3279,15 @@ export default function App() {
       if (!selectedIdRef.current && list.length > 0) {
         setSelectedId(list[0].id);
       }
+      if (notify) {
+        showSocialNotice(tRef.current("syncThreadsDoneToast", { count: list.length }), "success");
+      }
     } catch (err) {
       showError(err);
     } finally {
       setSyncing(false);
     }
-  }, [showError]);
+  }, [showError, showSocialNotice]);
 
   const refreshThreadsSilently = useCallback(async () => {
     if (silentSyncInFlightRef.current) return;
@@ -3190,14 +3335,52 @@ export default function App() {
       return next;
     });
     setCustomFolders((prev) =>
-      prev.map((cf) =>
-        cf.thread_ids.includes(groupId)
-          ? { ...cf, thread_ids: cf.thread_ids.filter((id) => id !== groupId) }
-          : cf,
-      ),
+      prev.map((cf) => {
+        const inInc = cf.thread_ids.includes(groupId);
+        const inExc = (cf.excluded_thread_ids ?? []).includes(groupId);
+        if (!inInc && !inExc) return cf;
+        return {
+          ...cf,
+          thread_ids: inInc ? cf.thread_ids.filter((id) => id !== groupId) : cf.thread_ids,
+          excluded_thread_ids: inExc
+            ? (cf.excluded_thread_ids ?? []).filter((id) => id !== groupId)
+            : cf.excluded_thread_ids,
+        };
+      }),
     );
     setKickTarget((prev) => (prev?.groupId === groupId ? null : prev));
     setLeaveGroupTarget((prev) => (prev?.id === groupId ? null : prev));
+    setDeleteThreadTarget((prev) => (prev?.id === groupId ? null : prev));
+    setAiSummaryByThread((prev) => {
+      if (!(groupId in prev)) return prev;
+      const next = { ...prev };
+      delete next[groupId];
+      return next;
+    });
+    setThreadAutoTranslate((prev) => {
+      if (!(groupId in prev)) return prev;
+      const next = { ...prev };
+      delete next[groupId];
+      return next;
+    });
+    setBuzzToast((prev) => (prev?.threadId === groupId ? null : prev));
+    setDraftsByThread((prev) => {
+      const threadPrefix = `${groupId}:thread:`;
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (k === groupId || k.startsWith(threadPrefix)) {
+          changed = true;
+        } else {
+          next[k] = v;
+        }
+      }
+      if (changed) {
+        draftsSnapshotRef.current = next;
+        flushDraftsToStorage();
+      }
+      return changed ? next : prev;
+    });
     const clearedOutbox = removeOutboxEntriesForThread(outboxByThreadRef.current, groupId);
     if (clearedOutbox.removed.length > 0) {
       for (const entry of clearedOutbox.removed) {
@@ -3226,12 +3409,24 @@ export default function App() {
       setReplyTo(null);
       setPinnedMessages([]);
       setPinnedListOpen(false);
+      setLightboxState(null);
+      setSelectMode(false);
+      setSelectedMsgIds(new Set());
+      setForwardMessages([]);
+      setInChatSearchOpen(false);
+      setInChatSearchQuery("");
+      setUnreadDividerCount(0);
+      setUnreadWatermarkTs(0);
+      setUnreadBelow(0);
       setHasMoreHistory(false);
       setHasNewerHistory(false);
       setMobilePane("list");
       void bridge.setActiveThread(null);
     }
-  }, [commitOutbox, replacePendingAttachments]);
+  }, [commitOutbox, replacePendingAttachments, flushDraftsToStorage]);
+
+  const removeThreadLocallyRef = useRef(removeGroupThreadLocally);
+  removeThreadLocallyRef.current = removeGroupThreadLocally;
 
   const markRecentlyLeftGroup = useCallback((groupId: string) => {
     recentlyLeftGroupIdsRef.current.add(groupId);
@@ -3297,6 +3492,31 @@ export default function App() {
     removeGroupThreadLocally,
     showSocialNotice,
   ]);
+
+  const handleOpenDeleteThreadDialog = useCallback((target: ThreadDto) => {
+    setDeleteThreadError(null);
+    setDeleteThreadBusy(false);
+    setDeleteThreadTarget(target);
+  }, []);
+
+  const handleConfirmDeleteThreadHistory = useCallback(async () => {
+    if (!deleteThreadTarget || deleteThreadBusy) return;
+    const target = deleteThreadTarget;
+    setDeleteThreadBusy(true);
+    setDeleteThreadError(null);
+    try {
+      await bridge.deleteThreadHistory(target.id);
+      removeGroupThreadLocally(target.id);
+      setDeleteThreadTarget(null);
+      setDeleteThreadError(null);
+      showSocialNotice(tRef.current("deleteThreadSuccessToast", { name: target.title }), "success");
+    } catch (err) {
+      const clean = String(err).replace(/^Error:\s*/i, "").trim();
+      setDeleteThreadError(clean || String(err));
+    } finally {
+      setDeleteThreadBusy(false);
+    }
+  }, [deleteThreadTarget, deleteThreadBusy, removeGroupThreadLocally, showSocialNotice]);
 
   const handleConfirmKickMember = useCallback(async () => {
     if (!kickTarget || kickBusy) return;
@@ -3914,6 +4134,11 @@ export default function App() {
         listen("core://threads-updated", () => {
           void bridge.listThreads("all").then(setThreads);
         }),
+        listen<{ thread_id: string }>("core://thread-deleted", (ev) => {
+          if (ev.payload?.thread_id) {
+            removeThreadLocallyRef.current(ev.payload.thread_id);
+          }
+        }),
         listen<{ thread_id: string; is_unread: boolean }>("core://thread-read-synced", (ev) => {
           const { thread_id, is_unread } = ev.payload;
           threadsRef.current = applyThreadReadSync(threadsRef.current, thread_id, is_unread);
@@ -4276,6 +4501,21 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [leaveGroupTarget, leaveGroupBusy, effectiveLocked]);
+
+  useEffect(() => {
+    if (!deleteThreadTarget || effectiveLocked) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e) || e.defaultPrevented) return;
+      if (e.key === "Escape" && !deleteThreadBusy) {
+        e.preventDefault();
+        e.stopPropagation();
+        setDeleteThreadTarget(null);
+        setDeleteThreadError(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [deleteThreadTarget, deleteThreadBusy, effectiveLocked]);
 
   useEffect(() => {
     setKickTarget(null);
@@ -4886,8 +5126,11 @@ export default function App() {
   );
 
   const visibleThreads = useMemo(() => {
-    const byFolder = filterThreadsByFolder(threads, folder, customFolders, muteTickNow);
     const q = filterText.trim();
+    const byFolder =
+      q && folder === "all"
+        ? threads
+        : filterThreadsByFolder(threads, folder, customFolders, muteTickNow);
     const base = q
       ? byFolder.filter((t) =>
           matchesSearchQuery(`${t.title}\n${t.last_preview}\n${t.id}`, q),
@@ -4995,7 +5238,15 @@ export default function App() {
     if (!inChatSearchOpen || !q) return [];
     return messages
       .filter((m) => {
-        if (m.is_recalled) return false;
+        if (m.is_recalled) {
+          const txt = (m.text || "").trim();
+          const isTombstone =
+            (!txt || txt === "[Tin nhắn đã thu hồi]") &&
+            !m.attachment_url &&
+            !m.attachment_name &&
+            !m.quote;
+          if (isTombstone) return false;
+        }
         let extra = "";
         if (m.attachment_name) {
           if (m.attachment_name.startsWith("teza-poll:")) {
@@ -5122,6 +5373,7 @@ export default function App() {
       findUserOpen ||
       friendRequestsOpen ||
       Boolean(leaveGroupTarget) ||
+      Boolean(deleteThreadTarget) ||
       translateModalOpen ||
       updateModalOpen ||
       profileUid ||
@@ -5291,6 +5543,7 @@ export default function App() {
         void bridge.openExternalUrl(item.url).catch(showError);
         return;
       }
+      setAiChatOpen(false);
       setWebAppHubOpen(false);
       setActiveWebAppId(item.id);
       setLastOpenedWebAppId(item.id);
@@ -5299,7 +5552,7 @@ export default function App() {
     [layout.mode, showError],
   );
 
-  const handleToggleArchive = async (target: ThreadDto, archived: boolean) => {
+  const handleToggleArchive = async (target: ThreadDto, archived: boolean, silent = false) => {
     try {
       await bridge.toggleArchive(target.id, archived);
       setThreads((prev) =>
@@ -5312,6 +5565,18 @@ export default function App() {
         if (remaining === 0) {
           setFolder("all");
         }
+      }
+      if (!silent) {
+        showSocialNotice(
+          tRef.current(archived ? "archiveSuccessToast" : "unarchiveSuccessToast", {
+            name: target.title,
+          }),
+          "info",
+          {
+            label: tRef.current("undoBtn"),
+            onClick: () => void handleToggleArchive(target, !archived, true),
+          },
+        );
       }
     } catch (err) {
       showError(err);
@@ -5574,6 +5839,9 @@ export default function App() {
                 outboxByThreadRef.current,
               ),
             );
+            if (extractFirstUrl(msg.text)) {
+              setDetailsRefreshTick((n) => n + 1);
+            }
             setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
           }
           setThreads((prev) => bumpThreadList(prev, msg, false));
@@ -5762,7 +6030,6 @@ export default function App() {
           const norm = normalizeMediaRequestUrl(m.attachment_url);
           const msgTypeLower = m.msg_type.toLowerCase();
           return (
-            !m.is_recalled &&
             !!norm &&
             !isStickerMsgType(m.msg_type) &&
             matchBlockedStickerRule(m, blockedRules) === null &&
@@ -5784,9 +6051,13 @@ export default function App() {
           threadId: m.thread_id,
           msgId: m.msg_id,
         }));
-      const foundIdx = gallery.findIndex((item) => item.url === targetUrl);
-      if (foundIdx >= 0) {
-        setLightboxState({ items: gallery, index: foundIdx });
+      const foundIdx = opts?.msgId
+        ? gallery.findIndex((item) => item.msgId === opts.msgId)
+        : gallery.findIndex((item) => item.url === targetUrl);
+      const resolvedIdx =
+        foundIdx >= 0 ? foundIdx : gallery.findIndex((item) => item.url === targetUrl);
+      if (resolvedIdx >= 0) {
+        setLightboxState({ items: gallery, index: resolvedIdx });
       } else {
         setLightboxState({
           items: [
@@ -5875,6 +6146,7 @@ export default function App() {
         .deleteMessageLocal(selectedId, target.msg_id)
         .then(() => {
           setMessages((list) => list.filter((x) => x.msg_id !== target.msg_id));
+          setDetailsRefreshTick((n) => n + 1);
           if (pinnedMsgIdsRef.current.has(target.msg_id)) {
             void refreshPinnedMessages(selectedId);
           }
@@ -6039,11 +6311,42 @@ export default function App() {
     async (sticker: StickerItem) => {
       const tid = selectedIdRef.current;
       if (!tid) return;
+      setReplyTo(null);
       setUnreadDividerCount(0);
       setUnreadWatermarkTs(0);
       completeMarkReadForThread(tid);
       try {
         const sent = await bridge.sendSticker(tid, sticker);
+        setMessages((prev) => upsertMsg(prev, sent));
+        setThreads((prev) => bumpThreadList(prev, sent, false));
+        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
+      } catch (err) {
+        showError(err);
+      }
+    },
+    [showError, completeMarkReadForThread],
+  );
+
+  const handleSendThreadSticker = useCallback(
+    async (sticker: StickerItem, targetMsgId: string) => {
+      const tid = selectedIdRef.current;
+      if (!tid) return;
+      setUnreadDividerCount(0);
+      setUnreadWatermarkTs(0);
+      completeMarkReadForThread(tid);
+      try {
+        const sent = await bridge.sendSticker(tid, sticker);
+        if (targetMsgId && sent.msg_id) {
+          setLocalThreadLinks((prev) => {
+            const next = { ...prev, [sent.msg_id]: targetMsgId };
+            try {
+              localStorage.setItem("litechat.threadLinks", JSON.stringify(next));
+            } catch {
+              // ignore storage quota errors
+            }
+            return next;
+          });
+        }
         setMessages((prev) => upsertMsg(prev, sent));
         setThreads((prev) => bumpThreadList(prev, sent, false));
         setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
@@ -6078,6 +6381,7 @@ export default function App() {
       }
       const deletedSet = new Set(ids);
       setMessages((prev) => prev.filter((m) => !deletedSet.has(m.msg_id)));
+      setDetailsRefreshTick((n) => n + 1);
       setSelectMode(false);
       setSelectedMsgIds(new Set());
       if (ids.some((id) => pinnedMsgIdsRef.current.has(id))) {
@@ -6626,8 +6930,8 @@ export default function App() {
   );
 
   const handleOpenMutualGroup = useCallback(
-    (gid: string) => {
-      const cleanId = gid.trim();
+    (group: { id: string; title: string; avatar: string }) => {
+      const cleanId = group.id.trim();
       if (!cleanId) return;
       leaveWebApps();
       const existing = threadsRef.current.find((th) => th.id === cleanId);
@@ -6639,8 +6943,8 @@ export default function App() {
       const mutualMeta = profileInitial?.mutual_groups?.find((g) => g.id === cleanId);
       const stub: ThreadDto = {
         id: cleanId,
-        title: mutualMeta?.title?.trim() || cleanId,
-        avatar: mutualMeta?.avatar?.trim() || "",
+        title: group.title.trim() || mutualMeta?.title?.trim() || cleanId,
+        avatar: group.avatar.trim() || mutualMeta?.avatar?.trim() || "",
         kind: "group",
         last_preview: "",
         last_ts: 0,
@@ -6758,6 +7062,180 @@ export default function App() {
     };
   }, [effectiveLocked, callState.active, callState.phase, handleToggleCallMute, handleHangupCall]);
 
+  const aiBackgroundBanner = useMemo(() => {
+    if (aiChatOpen || isLocked) return null;
+    if (pendingAiApprovals.length > 0) {
+      const req = pendingAiApprovals[0];
+      const busy = quickApprovalBusyId === req.approval_id;
+      const isHighRisk =
+        req.risk === "high" ||
+        req.tool_name === "win_run_powershell" ||
+        req.tool_name === "win_write_file";
+      const createdMs = req.created_ts > 1e12 ? req.created_ts : req.created_ts * 1000;
+      const remSec =
+        req.created_ts > 0 && req.timeout_secs > 0
+          ? Math.max(0, Math.ceil((createdMs + req.timeout_secs * 1000 - quickApprovalNow) / 1000))
+          : null;
+      return (
+        <div
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs"
+          style={{
+            background: isHighRisk ? "var(--danger-bg)" : "rgba(245, 158, 11, 0.14)",
+            borderBottom: isHighRisk
+              ? "1px solid rgba(239, 68, 68, 0.42)"
+              : "1px solid rgba(245, 158, 11, 0.35)",
+            color: "var(--text-primary)",
+          }}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <Shield
+              className="h-4 w-4 shrink-0"
+              style={{ color: isHighRisk ? "var(--danger-text)" : "var(--status-warn-text)" }}
+            />
+            <div className="min-w-0 flex-1">
+              <span
+                className="font-semibold"
+                style={{ color: isHighRisk ? "var(--danger-text)" : undefined }}
+              >
+                {isHighRisk ? t("aiBgHighRiskNotice") : t("aiBgApprovalBannerPrefix")}
+                {pendingAiApprovals.length > 1 ? ` (+${pendingAiApprovals.length - 1})` : ""}:{" "}
+              </span>
+              <span className="truncate font-medium">{req.title || req.tool_name}</span>
+              {req.summary && <span className="ml-1.5 opacity-80">— {req.summary}</span>}
+              {remSec !== null && (
+                <span className="ml-1.5 font-mono text-[11px] opacity-75">({remSec}s)</span>
+              )}
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {!isHighRisk && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  if (busy) return;
+                  setQuickApprovalBusyId(req.approval_id);
+                  void handleResolveAiApproval(req.approval_id, "allow_once").finally(() => {
+                    setQuickApprovalBusyId((cur) => (cur === req.approval_id ? null : cur));
+                  });
+                }}
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11.5px] font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-55"
+              >
+                {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
+                <span>{t("aiApprovalAllowOnce")}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                if (busy) return;
+                setQuickApprovalBusyId(req.approval_id);
+                void handleResolveAiApproval(req.approval_id, "deny").finally(() => {
+                  setQuickApprovalBusyId((cur) => (cur === req.approval_id ? null : cur));
+                });
+              }}
+              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-90 disabled:opacity-55"
+              style={{
+                background: "var(--danger-bg)",
+                color: "var(--danger-text)",
+                border: "1px solid rgba(239, 68, 68, 0.35)",
+              }}
+            >
+              <X className="h-3 w-3" />
+              <span>{t("aiApprovalDeny")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleOpenAiChat(req.session_id)}
+              className={
+                isHighRisk
+                  ? "tf-btn rounded-lg px-2.5 py-1 text-[11.5px] font-semibold"
+                  : "hover-menu rounded-lg px-2 py-1 text-[11.5px] font-medium"
+              }
+              style={
+                isHighRisk
+                  ? undefined
+                  : {
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--accent)",
+                    }
+              }
+            >
+              {isHighRisk ? t("aiBgInspectAndApproveBtn") : t("aiBgOpenAiBtn")}
+            </button>
+          </div>
+        </div>
+      );
+    }
+    if (aiBackgroundNotice) {
+      return (
+        <div
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs"
+          style={{
+            background:
+              aiBackgroundNotice.tone === "done"
+                ? "rgba(16, 185, 129, 0.12)"
+                : "var(--danger-bg)",
+            borderBottom:
+              aiBackgroundNotice.tone === "done"
+                ? "1px solid rgba(16, 185, 129, 0.32)"
+                : "1px solid rgba(239, 68, 68, 0.32)",
+            color: "var(--text-primary)",
+          }}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            {aiBackgroundNotice.tone === "done" ? (
+              <Sparkles className="h-4 w-4 shrink-0" style={{ color: "var(--status-success-text)" }} />
+            ) : (
+              <AlertCircle className="h-4 w-4 shrink-0" style={{ color: "var(--danger-text)" }} />
+            )}
+            <div className="min-w-0 flex-1 truncate">
+              <span className="font-semibold">
+                {aiBackgroundNotice.tone === "done"
+                  ? t("aiBgCompletedTitle")
+                  : t("aiBgErrorTitle")}
+              </span>
+              {aiBackgroundNotice.preview && (
+                <span className="ml-1.5 opacity-80">· {aiBackgroundNotice.preview}</span>
+              )}
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => handleOpenAiChat(aiBackgroundNotice.sessionId)}
+              className="tf-btn rounded-lg px-2.5 py-1 text-[11.5px] font-semibold"
+            >
+              {t("aiBgViewNowBtn")}
+            </button>
+            <button
+              type="button"
+              onClick={() => setAiBackgroundNotice(null)}
+              className="hover-menu rounded-lg p-1"
+              style={{ color: "var(--text-secondary)" }}
+              title={t("close")}
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return null;
+  }, [
+    aiChatOpen,
+    isLocked,
+    pendingAiApprovals,
+    quickApprovalBusyId,
+    quickApprovalNow,
+    handleResolveAiApproval,
+    handleOpenAiChat,
+    aiBackgroundNotice,
+    t,
+  ]);
+
   const webAppInlineTopActive = Boolean(activeWebApp && !webappSuspended);
 
   const webAppTopSlot = useMemo(() => {
@@ -6771,7 +7249,8 @@ export default function App() {
         !(showVideoOverlay && videoOverlayMode !== "minimized"),
     );
     const hasInlineToast = Boolean(
-      toastError ||
+      aiBackgroundBanner ||
+        toastError ||
         (callNotice && !isLocked) ||
         (socialNotice && !isLocked) ||
         (scheduleAlertNotice && !isLocked),
@@ -6785,6 +7264,7 @@ export default function App() {
           borderBottom: "1px solid var(--border-subtle)",
         }}
       >
+        {aiBackgroundBanner && <div className="-mx-3 -mt-1.5">{aiBackgroundBanner}</div>}
         {showInlineCallBar && callState.active && (
           <Suspense fallback={null}>
             <ActiveCallBar
@@ -6951,6 +7431,7 @@ export default function App() {
     dismissSocialNotice,
     scheduleAlertNotice,
     dismissScheduleAlert,
+    aiBackgroundBanner,
     t,
   ]);
 
@@ -7081,7 +7562,7 @@ export default function App() {
                 thread_id: sampleThread?.id || "cloud-me",
                 sender_id: sampleThread?.id || "u-demo",
                 sender_name: sampleThread?.title || "Teza",
-                text: "Đây là thông báo thử — bấm vào đây để mở hội thoại này.",
+                text: t("notifySampleText"),
                 msg_type: "chat.text",
                 ts: Date.now(),
                 is_outgoing: false,
@@ -7372,6 +7853,8 @@ export default function App() {
             setEditingFolder(null);
             setFolderModalOpen(true);
           }}
+          syncing={syncing}
+          onSyncThreads={() => void syncRemoteThreads(true)}
           onLockApp={() => {
             if (passcodeCfg.enabled) setIsLocked(true);
           }}
@@ -7582,20 +8065,29 @@ export default function App() {
             )}
           </button>
 
-          {(showTezaAiCard || pendingAiApprovals.length > 0) && (
+          {(showTezaAiCard ||
+            pendingAiApprovals.length > 0 ||
+            aiIsStreaming ||
+            aiUnreadCompletedCount > 0) && (
             <>
               <div className="my-1 h-px w-8 shrink-0" style={{ background: "var(--border-subtle)" }} />
               {(() => {
                 const active = aiChatOpen && !activeWebApp && !webAppHubOpen;
                 const isTextOnly = railDisplayMode === "text-only";
                 const pendingCount = pendingAiApprovals.length;
+                const bgStreaming = aiIsStreaming && !active;
+                const bgUnread = !active ? aiUnreadCompletedCount : 0;
                 return (
                   <button
                     type="button"
                     title={
                       pendingCount > 0
                         ? t("aiRailPendingApprovalTooltip", { count: pendingCount })
-                        : "Teza AI"
+                        : bgStreaming
+                          ? t("aiRailBackgroundRunningTooltip")
+                          : bgUnread > 0
+                            ? t("aiRailBackgroundDoneTooltip", { count: bgUnread })
+                            : "Teza AI"
                     }
                     onClick={handleOpenAiChat}
                     className={`tf-rail-btn ${active ? "tf-rail-btn-active" : ""} relative flex w-full shrink-0 rounded-xl ${
@@ -7610,12 +8102,18 @@ export default function App() {
                       color: active ? "var(--rail-text-active)" : "var(--rail-text)",
                     }}
                   >
-                    {!isTextOnly && (
-                      <Sparkles
-                        className="h-5 w-5 shrink-0"
-                        style={{ color: active ? "var(--rail-text-active)" : "var(--accent)" }}
-                      />
-                    )}
+                    {!isTextOnly &&
+                      (bgStreaming && pendingCount === 0 ? (
+                        <Loader2
+                          className="h-5 w-5 shrink-0 animate-spin"
+                          style={{ color: "var(--accent)" }}
+                        />
+                      ) : (
+                        <Sparkles
+                          className="h-5 w-5 shrink-0"
+                          style={{ color: active ? "var(--rail-text-active)" : "var(--accent)" }}
+                        />
+                      ))}
                     {railDisplayMode !== "icon-only" && (
                       <span
                         className={
@@ -7627,7 +8125,7 @@ export default function App() {
                         Teza AI
                       </span>
                     )}
-                    {pendingCount > 0 && (
+                    {pendingCount > 0 ? (
                       <span
                         aria-label={t("aiRailPendingApprovalTooltip", { count: pendingCount })}
                         className={
@@ -7643,7 +8141,33 @@ export default function App() {
                       >
                         {pendingCount > 9 ? "9+" : pendingCount}
                       </span>
-                    )}
+                    ) : bgStreaming ? (
+                      <span
+                        aria-label={t("aiRailBackgroundRunningTooltip")}
+                        className={
+                          isTextOnly
+                            ? "inline-flex shrink-0 items-center justify-center rounded-full p-0.5"
+                            : "absolute right-1.5 top-1.5 h-2.5 w-2.5 animate-pulse rounded-full shadow-sm"
+                        }
+                        style={{
+                          background: "var(--accent)",
+                          boxShadow: "0 0 0 2px var(--bg-rail, rgba(56,189,248,0.35))",
+                        }}
+                      >
+                        {isTextOnly && <Loader2 className="h-3 w-3 animate-spin text-white" />}
+                      </span>
+                    ) : bgUnread > 0 ? (
+                      <span
+                        aria-label={t("aiRailBackgroundDoneTooltip", { count: bgUnread })}
+                        className={
+                          isTextOnly
+                            ? "shrink-0 min-w-[18px] rounded-full bg-emerald-500 px-1.5 py-0.5 text-center text-[10px] font-bold leading-none text-white"
+                            : "absolute right-1 top-1 min-w-[16px] rounded-full bg-emerald-500 px-1 py-0.5 text-center text-[10px] font-bold leading-none text-white shadow-sm"
+                        }
+                      >
+                        {bgUnread > 9 ? "9+" : bgUnread}
+                      </span>
+                    ) : null}
                   </button>
                 );
               })()}
@@ -7665,6 +8189,7 @@ export default function App() {
                       if (activeWebApp) {
                         void bridge.webappHideAll();
                       }
+                      setAiChatOpen(false);
                       setActiveWebAppId(null);
                       setWebAppHubOpen(true);
                       if (layout.mode === "single") setMobilePane("chat");
@@ -7701,8 +8226,8 @@ export default function App() {
                             : "absolute right-1 top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
                         }
                         style={{
-                          background: active ? "var(--accent)" : "var(--bg-surface)",
-                          color: active ? "var(--text-on-accent)" : "var(--text-secondary)",
+                          background: active ? "var(--accent)" : "var(--rail-badge-bg)",
+                          color: active ? "var(--text-on-accent)" : "var(--rail-badge-text)",
                         }}
                       >
                         {totalApps}
@@ -7817,6 +8342,7 @@ export default function App() {
           <WebAppHub
             config={webAppsCfg}
             lastActiveId={lastOpenedWebAppId}
+            topSlot={aiBackgroundBanner}
             onChangeConfig={handleWebAppsCfgChange}
             onLaunch={handleActivateWebApp}
             onOpenExternal={(url) => void bridge.openExternalUrl(url).catch(showError)}
@@ -7850,22 +8376,9 @@ export default function App() {
           borderRight: layout.mode === "single" ? undefined : "1px solid var(--border-subtle)",
         }}
       >
+        {layout.mode === "single" && mobilePane === "list" && aiBackgroundBanner}
         {layout.mode === "compact" ? (
           <div className="flex flex-col items-center gap-1.5 px-2 py-2.5">
-            {windowWidth >= 900 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setManualSidebarCompact(false);
-                  localStorage.setItem("litechat.sidebarCompact", "0");
-                }}
-                title={t("expandListTitle")}
-                className="hover-menu flex h-9 w-9 items-center justify-center rounded-xl transition"
-                style={{ background: "var(--bg-surface)", color: "var(--accent)" }}
-              >
-                <PanelLeftOpen className="h-4 w-4" />
-              </button>
-            )}
             <button
               type="button"
               onClick={() => setQuickSearchOpen(true)}
@@ -7925,14 +8438,16 @@ export default function App() {
                       e.preventDefault();
                       e.stopPropagation();
                       setFilterText("");
-                    } else if (
-                      e.key === "Enter" &&
-                      visibleThreads.length === 0 &&
-                      looksLikePhoneQuery(filterText)
-                    ) {
-                      e.preventDefault();
-                      setFindUserInitialPhone(filterText.trim());
-                      setFindUserOpen(true);
+                    } else if (e.key === "Enter" && filterText.trim()) {
+                      if (visibleThreads.length > 0) {
+                        e.preventDefault();
+                        selectAndRevealThread(visibleThreads[0].id);
+                        if (layout.mode === "single") setMobilePane("chat");
+                      } else if (looksLikePhoneQuery(filterText)) {
+                        e.preventDefault();
+                        setFindUserInitialPhone(filterText.trim());
+                        setFindUserOpen(true);
+                      }
                     }
                   }}
                   placeholder={t("searchThreadPlaceholder")}
@@ -7942,8 +8457,8 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setFilterText("")}
-                    title={t("close")}
-                    aria-label={t("close")}
+                    title={t("clearSearchTitle")}
+                    aria-label={t("clearSearchTitle")}
                     className="hover-menu shrink-0 rounded-full p-0.5 transition"
                     style={{ color: "var(--text-secondary)" }}
                   >
@@ -7983,38 +8498,6 @@ export default function App() {
                   </span>
                 )}
               </button>
-              <button
-                type="button"
-                onClick={() => void syncRemoteThreads()}
-                title={t("syncThreadsTitle")}
-                className="hover-menu shrink-0 rounded-lg p-2 transition"
-                style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-              >
-                <RefreshCw className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`} />
-              </button>
-              <button
-                type="button"
-                onClick={() => setQuickSearchOpen(true)}
-                title={t("globalSearchTitle")}
-                className="hover-menu shrink-0 rounded-lg px-2 py-1.5 text-xs font-medium transition"
-                style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-              >
-                Ctrl+K
-              </button>
-              {windowWidth >= 900 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setManualSidebarCompact(true);
-                    localStorage.setItem("litechat.sidebarCompact", "1");
-                  }}
-                  title={t("collapseListTitle")}
-                  className="hover-menu shrink-0 rounded-lg p-2 transition"
-                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-                >
-                  <PanelLeftClose className="h-4 w-4" />
-                </button>
-              )}
             </div>
             {looksLikePhoneQuery(filterText) && (
               <button
@@ -8087,7 +8570,10 @@ export default function App() {
             </div>
           )}
 
-          {(showTezaAiCard || pendingAiApprovals.length > 0) && folder === "all" && !filterText.trim() && (
+          {(showTezaAiCard ||
+            pendingAiApprovals.length > 0 ||
+            aiIsStreaming ||
+            aiUnreadCompletedCount > 0) && folder === "all" && !filterText.trim() && (
             layout.mode === "compact" ? (
               <button
                 type="button"
@@ -8095,7 +8581,11 @@ export default function App() {
                 title={
                   pendingAiApprovals.length > 0
                     ? t("aiRailPendingApprovalTooltip", { count: pendingAiApprovals.length })
-                    : `Teza AI${aiConfig?.enabled ? ` · ${getAiBackendBadgeLabel(aiConfig)}` : ""}`
+                    : aiIsStreaming && !aiChatOpen
+                      ? t("aiRailBackgroundRunningTooltip")
+                      : aiUnreadCompletedCount > 0 && !aiChatOpen
+                        ? t("aiRailBackgroundDoneTooltip", { count: aiUnreadCompletedCount })
+                        : `Teza AI${aiConfig?.enabled ? ` · ${getAiBackendBadgeLabel(aiConfig)}` : ""}`
                 }
                 className={`relative mb-1.5 flex w-full items-center justify-center rounded-xl py-2 transition ${
                   aiChatOpen ? "" : "hover-surface"
@@ -8112,15 +8602,23 @@ export default function App() {
                     color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
                   }}
                 >
-                  <Sparkles className="h-5 w-5" />
-                  {pendingAiApprovals.length > 0 && (
+                  {aiIsStreaming && !aiChatOpen && pendingAiApprovals.length === 0 ? (
+                    <Loader2 className="h-5 w-5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-5 w-5" />
+                  )}
+                  {pendingAiApprovals.length > 0 ? (
                     <span
                       className="animate-pulse absolute -right-1 -top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
                       style={{ background: "#f59e0b", color: "#1c1917" }}
                     >
                       {pendingAiApprovals.length > 9 ? "9+" : pendingAiApprovals.length}
                     </span>
-                  )}
+                  ) : aiUnreadCompletedCount > 0 && !aiChatOpen ? (
+                    <span className="absolute -right-1 -top-1 min-w-[16px] rounded-full bg-emerald-500 px-1 py-0.5 text-center text-[10px] font-bold leading-none text-white">
+                      {aiUnreadCompletedCount > 9 ? "9+" : aiUnreadCompletedCount}
+                    </span>
+                  ) : null}
                 </div>
               </button>
             ) : (
@@ -8143,15 +8641,23 @@ export default function App() {
                     color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
                   }}
                 >
-                  <Sparkles className="h-5 w-5" />
-                  {pendingAiApprovals.length > 0 && (
+                  {aiIsStreaming && !aiChatOpen && pendingAiApprovals.length === 0 ? (
+                    <Loader2 className="h-5 w-5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-5 w-5" />
+                  )}
+                  {pendingAiApprovals.length > 0 ? (
                     <span
                       className="animate-pulse absolute -right-1 -top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
                       style={{ background: "#f59e0b", color: "#1c1917" }}
                     >
                       {pendingAiApprovals.length > 9 ? "9+" : pendingAiApprovals.length}
                     </span>
-                  )}
+                  ) : aiUnreadCompletedCount > 0 && !aiChatOpen ? (
+                    <span className="absolute -right-1 -top-1 min-w-[16px] rounded-full bg-emerald-500 px-1 py-0.5 text-center text-[10px] font-bold leading-none text-white">
+                      {aiUnreadCompletedCount > 9 ? "9+" : aiUnreadCompletedCount}
+                    </span>
+                  ) : null}
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2">
@@ -8165,22 +8671,32 @@ export default function App() {
                     </span>
                     <span
                       className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
-                        pendingAiApprovals.length > 0 ? "animate-pulse" : ""
+                        pendingAiApprovals.length > 0 || (aiIsStreaming && !aiChatOpen)
+                          ? "animate-pulse"
+                          : ""
                       }`}
                       style={
                         pendingAiApprovals.length > 0
                           ? { background: "#f59e0b", color: "#1c1917" }
-                          : {
-                              background: aiChatOpen ? "rgba(255,255,255,0.2)" : "var(--accent-soft)",
-                              color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
-                            }
+                          : aiIsStreaming && !aiChatOpen
+                            ? { background: "var(--accent)", color: "var(--text-on-accent)" }
+                            : aiUnreadCompletedCount > 0 && !aiChatOpen
+                              ? { background: "#10b981", color: "#ffffff" }
+                              : {
+                                  background: aiChatOpen ? "rgba(255,255,255,0.2)" : "var(--accent-soft)",
+                                  color: aiChatOpen ? "var(--text-on-active)" : "var(--accent)",
+                                }
                       }
                     >
                       {pendingAiApprovals.length > 0
                         ? t("aiMcpPendingApprovalsBadge", { count: pendingAiApprovals.length })
-                        : aiConfig?.enabled
-                          ? getAiBackendBadgeLabel(aiConfig)
-                          : "AI"}
+                        : aiIsStreaming && !aiChatOpen
+                          ? t("aiBackgroundRunningShort")
+                          : aiUnreadCompletedCount > 0 && !aiChatOpen
+                            ? t("aiBackgroundDoneShort")
+                            : aiConfig?.enabled
+                              ? getAiBackendBadgeLabel(aiConfig)
+                              : "AI"}
                     </span>
                   </div>
                   <div
@@ -8191,13 +8707,17 @@ export default function App() {
                         : "var(--text-secondary)",
                     }}
                   >
-                    {aiConfig?.enabled
-                      ? aiConfig.model && aiConfig.model !== "default"
-                        ? aiConfig.model.includes("/")
-                          ? aiConfig.model.slice(aiConfig.model.lastIndexOf("/") + 1)
-                          : aiConfig.model
-                        : t("navAiAssistantMenu")
-                      : "ZeroClaw · Groq · OpenRouter · Grok"}
+                    {aiIsStreaming && !aiChatOpen
+                      ? t("aiRailBackgroundRunningTooltip")
+                      : aiUnreadCompletedCount > 0 && !aiChatOpen
+                        ? t("aiRailBackgroundDoneTooltip", { count: aiUnreadCompletedCount })
+                        : aiConfig?.enabled
+                          ? aiConfig.model && aiConfig.model !== "default"
+                            ? aiConfig.model.includes("/")
+                              ? aiConfig.model.slice(aiConfig.model.lastIndexOf("/") + 1)
+                              : aiConfig.model
+                            : t("navAiAssistantMenu")
+                          : "ZeroClaw · Groq · OpenRouter · Grok"}
                   </div>
                 </div>
               </button>
@@ -8374,18 +8894,9 @@ export default function App() {
                 <div
                   key={thread.id}
                   data-thread-row={thread.id}
-                  role="button"
-                  tabIndex={0}
                   onClick={() => {
                     selectAndRevealThread(thread.id);
                     if (layout.mode === "single") setMobilePane("chat");
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      selectAndRevealThread(thread.id);
-                      if (layout.mode === "single") setMobilePane("chat");
-                    }
                   }}
                   onContextMenu={(e) => {
                     e.preventDefault();
@@ -8409,7 +8920,6 @@ export default function App() {
                         e.stopPropagation();
                         setProfileUid(thread.id);
                       }}
-                      onKeyDown={(e) => e.stopPropagation()}
                       title={t("lookupProfile")}
                       className="shrink-0 rounded-full transition hover:opacity-85"
                     >
@@ -8418,19 +8928,40 @@ export default function App() {
                   ) : (
                     <ThreadAvatar avatar={thread.avatar} title={thread.title} kind={thread.kind} size="md" />
                   )}
-                  <div className="min-w-0 flex-1">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      selectAndRevealThread(thread.id);
+                      if (layout.mode === "single") setMobilePane("chat");
+                    }}
+                    className="min-w-0 flex-1 text-left focus:outline-none"
+                  >
                     <div className="flex items-center justify-between gap-2">
-                      <span
-                        className={`list-title-text truncate ${unread ? "font-bold" : "font-semibold"}`}
-                        style={{
-                          color: active
-                            ? "var(--text-on-active)"
-                            : unread
-                              ? "var(--text-primary)"
-                              : "var(--list-title)",
-                        }}
-                      >
-                        {thread.title}
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className={`list-title-text truncate ${unread ? "font-bold" : "font-semibold"}`}
+                          style={{
+                            color: active
+                              ? "var(--text-on-active)"
+                              : unread
+                                ? "var(--text-primary)"
+                                : "var(--list-title)",
+                          }}
+                        >
+                          {thread.title}
+                        </span>
+                        {thread.is_archived && folder !== "archived" && (
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
+                            style={{
+                              background: active ? "rgba(255,255,255,0.2)" : "var(--bg-surface)",
+                              color: active ? "var(--text-on-active)" : "var(--text-secondary)",
+                            }}
+                          >
+                            {t("archivedBadge")}
+                          </span>
+                        )}
                       </span>
                       <div
                         className="flex shrink-0 items-center gap-1 text-xs"
@@ -8531,7 +9062,7 @@ export default function App() {
                         )}
                       </div>
                     </div>
-                  </div>
+                  </button>
                 </div>
               );
             })
@@ -8561,7 +9092,6 @@ export default function App() {
             const startW = sidebarWidth;
             const onMove = (ev: PointerEvent) => {
               const rawW = startW + (ev.clientX - startX);
-              if (rawW < 160) return;
               const next = Math.min(440, Math.max(240, rawW));
               setSidebarWidth(next);
             };
@@ -8575,15 +9105,9 @@ export default function App() {
             };
             const onUp = (ev: PointerEvent) => {
               const rawW = startW + (ev.clientX - startX);
-              if (rawW < 160 && windowWidth >= 900) {
-                setManualSidebarCompact(true);
-                localStorage.setItem("litechat.sidebarCompact", "1");
-              } else {
-                const finalW = Math.min(440, Math.max(240, rawW));
-                setSidebarWidth(finalW);
-                localStorage.setItem("litechat.sidebarCompact", "0");
-                localStorage.setItem("litechat.sidebarWidth", String(finalW));
-              }
+              const finalW = Math.min(440, Math.max(240, rawW));
+              setSidebarWidth(finalW);
+              localStorage.setItem("litechat.sidebarWidth", String(finalW));
               cleanup();
             };
             const onCancel = () => {
@@ -8672,9 +9196,12 @@ export default function App() {
         )}
 
         {isTauri() && connStatus === "reconnecting" && (
-          <div className="flex shrink-0 items-center justify-center gap-2 bg-amber-500/20 px-3 py-1 text-xs font-medium text-amber-500">
+          <div
+            className="flex shrink-0 items-center justify-center gap-2 bg-amber-500/20 px-3 py-1 text-xs font-medium"
+            style={{ color: "var(--status-warn-text)" }}
+          >
             <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-            <span>Mất kết nối máy chủ — đang tự động kết nối lại...</span>
+            <span>{t("reconnectingServerBanner")}</span>
           </div>
         )}
 
@@ -8685,6 +9212,8 @@ export default function App() {
             onDismiss={handleDismissUpdateBanner}
           />
         )}
+
+        {aiBackgroundBanner}
 
         {aiChatOpen ? (
           <Suspense
@@ -8712,6 +9241,13 @@ export default function App() {
               toolActivities={aiToolActivitiesBySession[activeAiSessionId] ?? EMPTY_AI_TOOL_ACTIVITIES}
               pendingApprovals={pendingAiApprovals}
               emergencyStopping={aiEmergencyStopping}
+              draft={aiDraftBySession[activeAiSessionId] ?? ""}
+              onDraftChange={(val) =>
+                setAiDraftBySession((prev) => ({
+                  ...prev,
+                  [activeAiSessionId]: val,
+                }))
+              }
               onSend={(prompt) => void handleAiSend(prompt)}
               onCancelStream={handleAiCancelStream}
               onClearHistory={() => void handleAiClearHistory()}
@@ -8777,6 +9313,7 @@ export default function App() {
               hasBlockingOverlay={hasBlockingOverlay}
               getSenderAvatar={(uid) => avatarByUserId.get(uid)}
               onSaveFile={handleSaveRemoteFile}
+              onOpenExternal={handleOpenExternalUrl}
               onRetrySend={handleRetryFailedMessage}
               onDiscardFailed={handleDiscardFailedMessage}
               activeUploadIds={activeAttachmentUploadIds}
@@ -8797,6 +9334,7 @@ export default function App() {
               mentionMembers={composerMentionMembers}
               displayMentionMembers={messageMentionCandidates}
               onSendSticker={handleSendSticker}
+              onSendThreadSticker={handleSendThreadSticker}
               onTogglePin={handleTogglePinMessage}
               blockedStickerRules={blockedStickersCfg.rules}
               blockedStickerMode={blockedStickersCfg.mode}
@@ -8852,7 +9390,15 @@ export default function App() {
                   <h2 className="truncate text-[16px] font-semibold">{activeThread.title}</h2>
                   <p className="text-[13px]" style={{ color: "var(--text-secondary)" }}>
                     {activeThread.kind === "group"
-                      ? t("groupChatLabel")
+                      ? (() => {
+                          const cnt =
+                            activeThreadDetails?.total_members ||
+                            groupMembersCache[activeThread.id]?.length ||
+                            0;
+                          return cnt > 0
+                            ? t("groupMembersLine", { count: cnt })
+                            : t("groupChatLabel");
+                        })()
                       : activeThread.kind === "cloud"
                         ? t("myCloudShort")
                         : t("directChatLabel")}
@@ -9685,23 +10231,27 @@ export default function App() {
                   {t("selectedMessagesCount", { count: selectedMsgIds.size })}
                 </div>
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={selectedMsgIds.size === 0}
-                    onClick={() => {
-                      const list = messages.filter(
-                        (x) =>
-                          selectedMsgIds.has(x.msg_id) &&
-                          !x.is_recalled &&
-                          !x.send_status,
-                      );
-                      if (list.length > 0) setForwardMessages(list);
-                    }}
-                    className="tf-btn flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13.5px] font-semibold disabled:cursor-not-allowed disabled:opacity-45"
-                  >
-                    <Forward className="h-4 w-4" />
-                    <span>{t("forwardSelected")}</span>
-                  </button>
+                  {(() => {
+                    const forwardableList = messages.filter(
+                      (x) =>
+                        selectedMsgIds.has(x.msg_id) &&
+                        !x.is_recalled &&
+                        !x.send_status,
+                    );
+                    return (
+                      <button
+                        type="button"
+                        disabled={forwardableList.length === 0}
+                        onClick={() => {
+                          if (forwardableList.length > 0) setForwardMessages(forwardableList);
+                        }}
+                        className="tf-btn flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13.5px] font-semibold disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <Forward className="h-4 w-4" />
+                        <span>{t("forwardSelected")}</span>
+                      </button>
+                    );
+                  })()}
                   <button
                     type="button"
                     disabled={selectedMsgIds.size === 0}
@@ -9748,7 +10298,9 @@ export default function App() {
                   activeThread.kind !== "cloud" ? () => setCreateReminderOpen(true) : undefined
                 }
                 onOpenPoll={
-                  activeThread.kind === "group" ? () => setCreatePollOpen(true) : undefined
+                  activeThread.kind === "group" || /^g\d+/i.test(activeThread.id)
+                    ? () => setCreatePollOpen(true)
+                    : undefined
                 }
                 onOpenSchedule={() => {
                   setScheduledInitialThreadId(activeThread.id);
@@ -9803,7 +10355,7 @@ export default function App() {
                 : "static z-10 flex w-80 shrink-0 flex-col overflow-hidden p-4"
             }
             style={{
-              background: "var(--bg-sidebar)",
+              background: "var(--bg-panel-solid)",
               borderLeft: "1px solid var(--border-subtle)",
             }}
           >
@@ -9868,7 +10420,7 @@ export default function App() {
                 {t("lookupProfile")}
               </button>
             )}
-            <div className="mt-0.5 text-xs opacity-60">ID: {activeThread.id}</div>
+            <div className="selectable-text mt-0.5 text-xs opacity-60">ID: {activeThread.id}</div>
           </div>
 
           <div className="mt-4 grid grid-cols-4 gap-1.5 text-xs">
@@ -9896,7 +10448,7 @@ export default function App() {
               className="flex flex-col items-center gap-1 rounded-xl py-2 transition hover:opacity-85"
               style={{
                 background: "var(--bg-surface)",
-                color: isThreadCurrentlyMuted(activeThread) ? "#fbbf24" : "var(--text-secondary)",
+                color: isThreadCurrentlyMuted(activeThread) ? "var(--status-warn-text)" : "var(--text-secondary)",
               }}
             >
               {isThreadCurrentlyMuted(activeThread) ? (
@@ -10068,9 +10620,40 @@ export default function App() {
                     const groupAdminIds = activeThreadDetails.admin_ids ?? [];
                     const isSelfCreator = Boolean(myUid && groupCreatorId && myUid === groupCreatorId);
                     const isSelfAdmin = Boolean(myUid && groupAdminIds.includes(myUid));
+                    const mq = drawerMemberQuery.trim();
+                    const shownMembers = mq
+                      ? activeThreadDetails.members.filter((mem) =>
+                          matchesSearchQuery(`${mem.name}\n${mem.id}`, mq),
+                        )
+                      : activeThreadDetails.members;
                     return (
+                      <div>
+                        {activeThreadDetails.members.length > 8 && (
+                          <div
+                            className="mb-2 flex items-center gap-1.5 rounded-lg px-2 py-1"
+                            style={{ background: "var(--bg-surface)" }}
+                          >
+                            <Search className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-secondary)" }} />
+                            <input
+                              value={drawerMemberQuery}
+                              onChange={(e) => setDrawerMemberQuery(e.target.value)}
+                              placeholder={t("drawerSearchMembersPlaceholder")}
+                              className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+                            />
+                            {drawerMemberQuery && (
+                              <button
+                                type="button"
+                                onClick={() => setDrawerMemberQuery("")}
+                                title={t("clearSearchTitle")}
+                                className="rounded p-0.5 opacity-70 hover:opacity-100"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            )}
+                          </div>
+                        )}
                       <div className="max-h-48 space-y-1.5 overflow-y-auto">
-                        {activeThreadDetails.members.map((mem) => {
+                        {shownMembers.map((mem) => {
                           const memberIsCreator = Boolean(groupCreatorId && mem.id === groupCreatorId);
                           const memberIsAdmin = groupAdminIds.includes(mem.id);
                           const canKick = Boolean(
@@ -10122,6 +10705,7 @@ export default function App() {
                           );
                         })}
                       </div>
+                      </div>
                     );
                   })()
                 ) : (
@@ -10172,8 +10756,9 @@ export default function App() {
 
               {detailsTab === "media" ? (
                 activeThreadDetails && activeThreadDetails.media_items.length > 0 ? (
+                  <div>
                   <div className="grid grid-cols-3 gap-1.5">
-                    {activeThreadDetails.media_items.slice(0, 18).map((item) => {
+                    {activeThreadDetails.media_items.slice(0, drawerLimits.media).map((item) => {
                       const tLower = item.msg_type.toLowerCase();
                       const isVid =
                         tLower.includes("video") ||
@@ -10224,13 +10809,28 @@ export default function App() {
                       );
                     })}
                   </div>
+                  {activeThreadDetails.media_items.length > drawerLimits.media && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDrawerLimits((p) => ({ ...p, media: p.media + 24 }))
+                      }
+                      className="hover-surface mt-2 w-full rounded-lg py-1.5 text-center text-xs font-medium transition"
+                      style={{ color: "var(--accent)", background: "var(--bg-surface)" }}
+                    >
+                      {t("drawerShowMoreBtn", {
+                        count: activeThreadDetails.media_items.length - drawerLimits.media,
+                      })}
+                    </button>
+                  )}
+                  </div>
                 ) : (
                   <div className="py-4 text-center text-xs opacity-60">{t("noMediaYet")}</div>
                 )
               ) : detailsTab === "files" ? (
                 activeThreadDetails && activeThreadDetails.file_items.length > 0 ? (
                 <div className="space-y-1.5">
-                  {activeThreadDetails.file_items.slice(0, 20).map((item) => {
+                  {activeThreadDetails.file_items.slice(0, drawerLimits.files).map((item) => {
                     const drawerAction = classifyDrawerFileAction(item);
                     const normalizedUrl = normalizeMediaRequestUrl(item.attachment_url);
                     return (
@@ -10274,13 +10874,27 @@ export default function App() {
                       </button>
                     );
                   })}
+                  {activeThreadDetails.file_items.length > drawerLimits.files && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDrawerLimits((p) => ({ ...p, files: p.files + 20 }))
+                      }
+                      className="hover-surface mt-1 w-full rounded-lg py-1.5 text-center text-xs font-medium transition"
+                      style={{ color: "var(--accent)", background: "var(--bg-surface)" }}
+                    >
+                      {t("drawerShowMoreBtn", {
+                        count: activeThreadDetails.file_items.length - drawerLimits.files,
+                      })}
+                    </button>
+                  )}
                 </div>
                 ) : (
                   <div className="py-4 text-center text-xs opacity-60">{t("noFilesYet")}</div>
                 )
               ) : activeThreadDetails && (activeThreadDetails.link_items?.length ?? 0) > 0 ? (
                 <div className="space-y-1.5">
-                  {activeThreadDetails.link_items.slice(0, 25).map((item) => {
+                  {activeThreadDetails.link_items.slice(0, drawerLimits.links).map((item) => {
                     const url = extractFirstUrl(item.text);
                     return (
                       <div
@@ -10306,6 +10920,10 @@ export default function App() {
                             href={url}
                             target="_blank"
                             rel="noreferrer"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              handleOpenExternalUrl(url);
+                            }}
                             title={url}
                             className="hover-menu shrink-0 rounded p-1"
                             style={{ color: "var(--accent)" }}
@@ -10316,6 +10934,20 @@ export default function App() {
                       </div>
                     );
                   })}
+                  {activeThreadDetails.link_items.length > drawerLimits.links && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDrawerLimits((p) => ({ ...p, links: p.links + 25 }))
+                      }
+                      className="hover-surface mt-1 w-full rounded-lg py-1.5 text-center text-xs font-medium transition"
+                      style={{ color: "var(--accent)", background: "var(--bg-surface)" }}
+                    >
+                      {t("drawerShowMoreBtn", {
+                        count: activeThreadDetails.link_items.length - drawerLimits.links,
+                      })}
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="py-4 text-center text-xs opacity-60">{t("noLinksYet")}</div>
@@ -10323,53 +10955,57 @@ export default function App() {
             </div>
           </div>
 
-          {activeThread.kind === "direct" && (
+          {activeThread.kind !== "cloud" && (
             <div
-              className="mt-3 shrink-0 pt-3"
+              className="mt-3 shrink-0 space-y-2 pt-3"
               style={{ borderTop: "1px solid var(--border-subtle)" }}
             >
+              {activeThread.kind === "direct" && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProfileInitial(null);
+                    setProfileUid(activeThread.id);
+                  }}
+                  className="hover-menu flex w-full items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition"
+                  style={{
+                    background: "var(--bg-surface)",
+                    color: "var(--text-primary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <Shield className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                  <span className="truncate">{t("dmManageRelationshipBtn")}</span>
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => {
-                  setProfileInitial(null);
-                  setProfileUid(activeThread.id);
-                }}
-                className="hover-menu flex w-full items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition"
-                style={{
-                  background: "var(--bg-surface)",
-                  color: "var(--text-primary)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-              >
-                <Shield className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
-                <span className="truncate">{t("dmManageRelationshipBtn")}</span>
-              </button>
-            </div>
-          )}
-
-          {activeThread.kind === "group" && (
-            <div
-              className="mt-3 shrink-0 pt-3"
-              style={{ borderTop: "1px solid var(--border-subtle)" }}
-            >
-              <div
-                className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                {t("groupDangerZoneTitle")}
-              </div>
-              <button
-                type="button"
-                onClick={() => handleOpenLeaveGroupDialog(activeThread)}
-                className="flex w-full items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold text-rose-500 transition hover:bg-rose-500/15"
+                onClick={() => handleOpenDeleteThreadDialog(activeThread)}
+                className="flex w-full items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition hover:opacity-90"
                 style={{
                   background: "var(--danger-bg)",
+                  color: "var(--danger-text)",
                   border: "1px solid rgba(244, 63, 94, 0.3)",
                 }}
               >
-                <LogOut className="h-3.5 w-3.5 shrink-0" />
-                <span>{t("groupLeaveBtn")}</span>
+                <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                <span>{t("deleteThreadHistoryMenu")}</span>
               </button>
+              {activeThread.kind === "group" && (
+                <button
+                  type="button"
+                  onClick={() => handleOpenLeaveGroupDialog(activeThread)}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition hover:opacity-90"
+                  style={{
+                    background: "var(--danger-bg)",
+                    color: "var(--danger-text)",
+                    border: "1px solid rgba(244, 63, 94, 0.3)",
+                  }}
+                >
+                  <LogOut className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t("groupLeaveBtn")}</span>
+                </button>
+              )}
             </div>
           )}
         </aside>
@@ -10379,7 +11015,10 @@ export default function App() {
       )}
 
       {threadMenu && (() => {
-        const clampedTop = Math.max(8, Math.min(threadMenu.y, window.innerHeight - 220));
+        const clampedTop =
+          threadMenuTop !== null
+            ? threadMenuTop
+            : Math.max(8, Math.min(threadMenu.y, window.innerHeight - 260));
         const clampedMaxHeight = Math.max(160, window.innerHeight - clampedTop - 8);
         return (
         <div
@@ -10389,7 +11028,7 @@ export default function App() {
             left: Math.max(8, Math.min(threadMenu.x, window.innerWidth - 232)),
             top: clampedTop,
             maxHeight: clampedMaxHeight,
-            background: "var(--bg-sidebar)",
+            background: "var(--bg-panel-solid)",
             border: "1px solid var(--border-subtle)",
           }}
           onClick={(e) => e.stopPropagation()}
@@ -10555,7 +11194,7 @@ export default function App() {
           >
             <FolderPlus className="h-3.5 w-3.5" /> {t("manageFoldersEllipsis")}
           </button>
-          {threadMenu.thread.kind === "group" && (
+          {threadMenu.thread.kind !== "cloud" && (
             <>
               <div className="my-1 h-px" style={{ background: "var(--border-subtle)" }} />
               <button
@@ -10563,12 +11202,27 @@ export default function App() {
                 onClick={() => {
                   const target = threadMenu.thread;
                   setThreadMenu(null);
-                  handleOpenLeaveGroupDialog(target);
+                  handleOpenDeleteThreadDialog(target);
                 }}
-                className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px] text-rose-500"
+                className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
+                style={{ color: "var(--danger-text)" }}
               >
-                <LogOut className="h-3.5 w-3.5" /> {t("groupLeaveBtn")}
+                <Trash2 className="h-3.5 w-3.5 shrink-0" /> {t("deleteThreadHistoryMenu")}
               </button>
+              {threadMenu.thread.kind === "group" && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = threadMenu.thread;
+                    setThreadMenu(null);
+                    handleOpenLeaveGroupDialog(target);
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
+                  style={{ color: "var(--danger-text)" }}
+                >
+                  <LogOut className="h-3.5 w-3.5 shrink-0" /> {t("groupLeaveBtn")}
+                </button>
+              )}
             </>
           )}
         </div>
@@ -10583,7 +11237,7 @@ export default function App() {
             left: Math.max(8, Math.min(folderMenu.x, window.innerWidth - 220)),
             top: Math.max(8, Math.min(folderMenu.y, window.innerHeight - 150)),
             maxHeight: Math.max(120, window.innerHeight - 16),
-            background: "var(--bg-sidebar)",
+            background: "var(--bg-panel-solid)",
             border: "1px solid var(--border-subtle)",
           }}
           onClick={(e) => e.stopPropagation()}
@@ -10609,20 +11263,42 @@ export default function App() {
           >
             <FolderPlus className="h-3.5 w-3.5" /> {t("editFolder")}
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              const fid = folderMenu.folder.id;
-              setFolderMenu(null);
-              void bridge.deleteChatFolder(fid).then((list) => {
-                setCustomFolders(list);
-                if (folder === `custom:${fid}`) setFolder("all");
-              });
-            }}
-            className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px] text-rose-500"
-          >
-            <Trash2 className="h-3.5 w-3.5" /> {t("deleteFolder")}
-          </button>
+          {folderMenuConfirmDelete ? (
+            <div className="flex items-center justify-between gap-1.5 px-3 py-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const fid = folderMenu.folder.id;
+                  setFolderMenu(null);
+                  setFolderMenuConfirmDelete(false);
+                  void bridge.deleteChatFolder(fid).then((list) => {
+                    setCustomFolders(list);
+                    if (folder === `custom:${fid}`) setFolder("all");
+                  });
+                }}
+                className="flex-1 rounded-lg bg-rose-600 px-2.5 py-1 text-center text-xs font-semibold text-white transition hover:bg-rose-500"
+              >
+                {t("deleteFolder")}?
+              </button>
+              <button
+                type="button"
+                onClick={() => setFolderMenuConfirmDelete(false)}
+                className="hover-menu rounded-lg px-2 py-1 text-xs"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {t("cancel")}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setFolderMenuConfirmDelete(true)}
+              className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
+              style={{ color: "var(--danger-text)" }}
+            >
+              <Trash2 className="h-3.5 w-3.5" /> {t("deleteFolder")}
+            </button>
+          )}
         </div>
       )}
 
@@ -10718,36 +11394,52 @@ export default function App() {
             threads={threads}
             isLocked={effectiveLocked}
             onClose={() => setForwardMessages([])}
-            onForwardTo={async (targetThreadId, msgs) => {
+            onForwardTo={async (targetThreadIds, msgs) => {
               try {
-                let forwardedAny = false;
-                for (const msg of msgs) {
-                  if (msg.is_recalled) continue;
-                  const sent = await bridge.forwardMessage(
-                    msg.thread_id || selectedIdRef.current || selectedId || "",
-                    msg.msg_id,
-                    targetThreadId,
-                    {
-                      text: msg.text,
-                      msgType: msg.msg_type,
-                      attachmentUrl: msg.attachment_url,
-                      attachmentName: msg.attachment_name,
-                    },
-                  );
-                  forwardedAny = true;
-                  setThreads((prev) => bumpThreadList(prev, sent, false));
-                  if (targetThreadId === selectedIdRef.current) {
-                    setMessages((prev) => upsertMsg(prev, sent));
+                let forwardedCount = 0;
+                let refreshedActive = false;
+                for (const targetThreadId of targetThreadIds) {
+                  let forwardedAnyForTarget = false;
+                  for (const msg of msgs) {
+                    if (msg.is_recalled) continue;
+                    const sent = await bridge.forwardMessage(
+                      msg.thread_id || selectedIdRef.current || selectedId || "",
+                      msg.msg_id,
+                      targetThreadId,
+                      {
+                        text: msg.text,
+                        msgType: msg.msg_type,
+                        attachmentUrl: msg.attachment_url,
+                        attachmentName: msg.attachment_name,
+                      },
+                    );
+                    forwardedAnyForTarget = true;
+                    forwardedCount += 1;
+                    setThreads((prev) => bumpThreadList(prev, sent, false));
+                    if (targetThreadId === selectedIdRef.current) {
+                      setMessages((prev) => upsertMsg(prev, sent));
+                    }
+                  }
+                  if (forwardedAnyForTarget && targetThreadId === selectedIdRef.current) {
+                    refreshedActive = true;
                   }
                 }
-                if (forwardedAny && targetThreadId === selectedIdRef.current) {
+                if (refreshedActive) {
                   setDetailsRefreshTick((n) => n + 1);
                   setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
                 }
                 setSelectMode(false);
                 setSelectedMsgIds(new Set());
+                if (forwardedCount > 0) {
+                  showSocialNotice(
+                    tRef.current("forwardSuccessToast", { count: targetThreadIds.length }),
+                    "success",
+                  );
+                }
+                return true;
               } catch (err) {
                 showError(err);
+                return false;
               }
             }}
           />
@@ -10802,7 +11494,7 @@ export default function App() {
           <div
             className="w-full max-w-md overflow-hidden rounded-2xl p-5 shadow-2xl"
             style={{
-              background: "var(--bg-sidebar)",
+              background: "var(--bg-panel-solid)",
               border: "1px solid var(--border-subtle)",
               color: "var(--text-primary)",
             }}
@@ -10893,6 +11585,98 @@ export default function App() {
                   <LogOut className="h-3.5 w-3.5" />
                 )}
                 <span>{t("groupLeaveBtn")}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteThreadTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+          onClick={() => {
+            if (!deleteThreadBusy) {
+              setDeleteThreadTarget(null);
+              setDeleteThreadError(null);
+            }
+          }}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-2xl p-5 shadow-2xl"
+            style={{
+              background: "var(--bg-panel-solid)",
+              border: "1px solid var(--border-subtle)",
+              color: "var(--text-primary)",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2 font-semibold">
+                <Trash2 className="h-4 w-4 shrink-0 text-rose-500" />
+                <span className="truncate text-[15px]">{t("deleteThreadConfirmTitle")}</span>
+              </div>
+              <button
+                type="button"
+                disabled={deleteThreadBusy}
+                onClick={() => {
+                  setDeleteThreadTarget(null);
+                  setDeleteThreadError(null);
+                }}
+                className="hover-menu rounded-lg p-1 transition disabled:opacity-50"
+                style={{ color: "var(--text-secondary)" }}
+                title={t("close")}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="mt-3 text-[13px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              {t("deleteThreadConfirmDesc", { title: deleteThreadTarget.title })}
+            </p>
+
+            {deleteThreadError && (
+              <div
+                role="alert"
+                className="mt-3 rounded-xl px-3 py-2 text-xs leading-snug"
+                style={{
+                  background: "var(--danger-bg)",
+                  color: "var(--danger-text)",
+                  border: "1px solid rgba(244, 63, 94, 0.35)",
+                }}
+              >
+                {deleteThreadError}
+              </div>
+            )}
+
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleteThreadBusy}
+                onClick={() => {
+                  setDeleteThreadTarget(null);
+                  setDeleteThreadError(null);
+                }}
+                className="hover-menu rounded-xl px-4 py-2 text-xs font-medium transition disabled:opacity-50"
+                style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}
+              >
+                {t("socialCancelBtn")}
+              </button>
+              <button
+                type="button"
+                disabled={deleteThreadBusy}
+                onClick={() => void handleConfirmDeleteThreadHistory()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-rose-500 disabled:opacity-50"
+              >
+                {deleteThreadBusy ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {deleteThreadBusy ? t("deleteThreadDeletingBtn") : t("deleteThreadConfirmBtn")}
+                </span>
               </button>
             </div>
           </div>
@@ -11213,16 +11997,13 @@ export default function App() {
         <div
           className={`fixed right-4 z-[85] max-w-sm ${callNotice ? "top-32" : "top-20"}`}
         >
-          <button
-            type="button"
-            onClick={dismissSocialNotice}
-            title={t("notifyCloseTitle")}
-            className="flex items-center gap-2 rounded-xl px-3.5 py-2 text-left text-xs font-medium shadow-2xl transition hover:opacity-90"
+          <div
+            className="flex items-center gap-2 rounded-xl px-3.5 py-2 text-left text-xs font-medium shadow-2xl"
             style={{
               background:
                 socialNotice.tone === "error"
                   ? "var(--danger-bg)"
-                  : "var(--bg-sidebar)",
+                  : "var(--bg-panel-solid)",
               border:
                 socialNotice.tone === "error"
                   ? "1px solid rgba(244, 63, 94, 0.45)"
@@ -11244,15 +12025,37 @@ export default function App() {
                   socialNotice.tone === "error"
                     ? "var(--danger-text)"
                     : socialNotice.tone === "warn"
-                      ? "#f59e0b"
+                      ? "var(--status-warn-text)"
                       : socialNotice.tone === "success"
-                        ? "#10b981"
+                        ? "var(--status-success-text)"
                         : "var(--accent)",
               }}
             />
             <span className="min-w-0 flex-1">{socialNotice.text}</span>
-            <X className="h-3.5 w-3.5 shrink-0 opacity-70" />
-          </button>
+            {socialNotice.action && (
+              <button
+                type="button"
+                onClick={() => {
+                  const act = socialNotice.action;
+                  dismissSocialNotice();
+                  act?.onClick();
+                }}
+                className="shrink-0 rounded-lg px-2 py-0.5 text-[11px] font-semibold transition hover:opacity-85"
+                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+              >
+                {socialNotice.action.label}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={dismissSocialNotice}
+              title={t("notifyCloseTitle")}
+              aria-label={t("notifyCloseTitle")}
+              className="hover-menu shrink-0 rounded p-0.5 opacity-70 hover:opacity-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -11264,7 +12067,7 @@ export default function App() {
             background:
               scheduleAlertNotice.tone === "error"
                 ? "var(--danger-bg)"
-                : "var(--bg-sidebar)",
+                : "var(--bg-panel-solid)",
             border:
               scheduleAlertNotice.tone === "error"
                 ? "1px solid rgba(244, 63, 94, 0.5)"

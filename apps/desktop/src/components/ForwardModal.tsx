@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Check,
   FileText,
   Forward,
   Image as ImageIcon,
@@ -23,7 +24,7 @@ interface Props {
   threads: ThreadDto[];
   isLocked?: boolean;
   onClose: () => void;
-  onForwardTo: (targetThreadId: string, messages: MessageDto[]) => Promise<void>;
+  onForwardTo: (targetThreadIds: string[], messages: MessageDto[]) => Promise<boolean>;
 }
 
 type ForwardMediaKind = "image" | "gif" | "video" | "voice" | "file" | "sticker" | "text";
@@ -107,7 +108,7 @@ function describeForwardMessagePreview(
   }
 
   const isVoice =
-    mt.includes("voice") || mt === "3" || mt === "31" || /^data:audio\//i.test(url);
+    mt.includes("voice") || mt === "3" || /^data:audio\//i.test(url);
   if (isVoice) {
     return {
       kind: "voice",
@@ -167,40 +168,108 @@ export function ForwardModal({ messages, threads, isLocked = false, onClose, onF
   const { t, lang } = useI18n();
   const [query, setQuery] = useState("");
   const [sendingId, setSendingId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [activeIndex, setActiveIndex] = useState(0);
   const sendingRef = useRef(false);
+  const itemRefs = useRef<(HTMLDivElement | null)[]>([]);
 
   const active = messages.length > 0;
   const busy = sendingId !== null;
-
-  useEffect(() => {
-    if (!active) {
-      setQuery("");
-      setSendingId(null);
-      sendingRef.current = false;
-      return;
-    }
-    if (isLocked) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isImeComposingEvent(e) || e.defaultPrevented) return;
-      if (e.key === "Escape" && !sendingRef.current) {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [active, isLocked, onClose]);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
   const filtered = useMemo(
     () => filterThreadsBySearchQuery(threads, query, 40),
     [threads, query],
   );
 
+  useEffect(() => {
+    setActiveIndex((prev) =>
+      filtered.length === 0 ? 0 : Math.min(prev, filtered.length - 1),
+    );
+  }, [filtered.length]);
+
+  useEffect(() => {
+    if (!active) {
+      setQuery("");
+      setSendingId(null);
+      setSelectedIds([]);
+      setActiveIndex(0);
+      sendingRef.current = false;
+      return;
+    }
+  }, [active]);
+
+  const toggleTarget = (id: string) => {
+    if (busy) return;
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  };
+
+  const triggerForward = (targetIds: string[], labelKey: string) => {
+    if (sendingRef.current || busy || targetIds.length === 0) return;
+    sendingRef.current = true;
+    setSendingId(labelKey);
+    void onForwardTo(targetIds, messages)
+      .then((ok) => {
+        if (ok) {
+          onClose();
+        }
+      })
+      .finally(() => {
+        sendingRef.current = false;
+        setSendingId(null);
+      });
+  };
+
+  useEffect(() => {
+    if (!active || isLocked) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e) || e.defaultPrevented) return;
+      if (e.key === "Escape" && !sendingRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+        return;
+      }
+      if (busy || filtered.length === 0) return;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setActiveIndex((prev) => {
+          const next = (prev + 1) % filtered.length;
+          itemRefs.current[next]?.scrollIntoView({ block: "nearest" });
+          return next;
+        });
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setActiveIndex((prev) => {
+          const next = (prev - 1 + filtered.length) % filtered.length;
+          itemRefs.current[next]?.scrollIntoView({ block: "nearest" });
+          return next;
+        });
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        if (selectedIds.length > 0) {
+          triggerForward(selectedIds, "__multi__");
+        } else {
+          const target = filtered[activeIndex];
+          if (target) {
+            triggerForward([target.id], target.id);
+          }
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [active, isLocked, busy, filtered, activeIndex, selectedIds, onClose]);
+
   if (!active) return null;
 
-  const first = messages[0];
-  const preview = describeForwardMessagePreview(first, lang, t);
+  const previewItems = messages.slice(0, 3).map((m) => ({
+    id: m.msg_id,
+    preview: describeForwardMessagePreview(m, lang, t),
+  }));
+  const remainingPreviewCount = Math.max(0, messages.length - previewItems.length);
 
   return (
     <div
@@ -211,7 +280,7 @@ export function ForwardModal({ messages, threads, isLocked = false, onClose, onF
     >
       <div
         className="flex max-h-[80vh] w-full max-w-md flex-col overflow-hidden rounded-2xl shadow-2xl"
-        style={{ background: "var(--bg-sidebar)", border: "1px solid var(--border-subtle)" }}
+        style={{ background: "var(--bg-panel-solid)", border: "1px solid var(--border-subtle)" }}
         onClick={(e) => e.stopPropagation()}
       >
         <div
@@ -232,6 +301,8 @@ export function ForwardModal({ messages, threads, isLocked = false, onClose, onF
             onClick={() => {
               if (!busy) onClose();
             }}
+            title={t("close")}
+            aria-label={t("close")}
             className="hover-menu rounded-lg p-1 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <X className="h-4 w-4" style={{ color: "var(--text-secondary)" }} />
@@ -240,30 +311,37 @@ export function ForwardModal({ messages, threads, isLocked = false, onClose, onF
 
         <div className="px-4 pt-3">
           <div
-            className="mb-3 rounded-xl px-3 py-2 text-[13px]"
+            className="mb-3 space-y-1 rounded-xl px-3 py-2 text-[13px]"
             style={{ background: "var(--quote-bg)", color: "var(--text-secondary)" }}
           >
-            <div className="mb-0.5 font-semibold" style={{ color: "var(--text-primary)" }}>
+            <div className="font-semibold" style={{ color: "var(--text-primary)" }}>
               {messages.length > 1
                 ? t("forwardSelectedPrefix", { count: messages.length })
                 : t("forwardContentPrefix")}
             </div>
-            <div className="flex items-start gap-1.5">
-              {preview.kind !== "text" && (
-                <span className="mt-0.5 inline-flex shrink-0 items-center">
-                  {renderForwardKindIcon(preview.kind)}
-                </span>
-              )}
-              <span className="line-clamp-2 min-w-0 break-words">
-                {preview.label && (
-                  <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-                    {preview.label}
+            {previewItems.map(({ id, preview }) => (
+              <div key={id} className="flex items-start gap-1.5">
+                {preview.kind !== "text" && (
+                  <span className="mt-0.5 inline-flex shrink-0 items-center">
+                    {renderForwardKindIcon(preview.kind)}
                   </span>
                 )}
-                {preview.label && preview.detail ? " · " : ""}
-                {preview.detail}
-              </span>
-            </div>
+                <span className="line-clamp-1 min-w-0 break-words">
+                  {preview.label && (
+                    <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+                      {preview.label}
+                    </span>
+                  )}
+                  {preview.label && preview.detail ? " · " : ""}
+                  {preview.detail}
+                </span>
+              </div>
+            ))}
+            {remainingPreviewCount > 0 && (
+              <div className="text-[11.5px] font-medium" style={{ color: "var(--accent)" }}>
+                +{remainingPreviewCount}
+              </div>
+            )}
           </div>
 
           <div
@@ -275,7 +353,10 @@ export function ForwardModal({ messages, threads, isLocked = false, onClose, onF
               autoFocus
               disabled={busy}
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setActiveIndex(0);
+              }}
               placeholder={t("forwardDestPlaceholder")}
               className="w-full bg-transparent text-[15px] outline-none disabled:cursor-not-allowed disabled:opacity-60"
             />
@@ -288,28 +369,42 @@ export function ForwardModal({ messages, threads, isLocked = false, onClose, onF
               {t("emptySearch")}
             </div>
           ) : (
-            filtered.map((tItem) => {
-              const isSendingThis = sendingId === tItem.id;
+            filtered.map((tItem, idx) => {
+              const isSendingThis = sendingId === tItem.id || (sendingId === "__multi__" && selectedSet.has(tItem.id));
+              const isChecked = selectedSet.has(tItem.id);
+              const isFocused = idx === activeIndex;
               return (
-                <button
+                <div
                   key={tItem.id}
-                  type="button"
-                  disabled={busy}
-                  onClick={() => {
-                    if (sendingRef.current || busy) return;
-                    sendingRef.current = true;
-                    setSendingId(tItem.id);
-                    void onForwardTo(tItem.id, messages).finally(() => {
-                      sendingRef.current = false;
-                      setSendingId(null);
-                      onClose();
-                    });
+                  ref={(el) => {
+                    itemRefs.current[idx] = el;
                   }}
-                  className={`hover-surface flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left transition disabled:cursor-not-allowed ${
-                    isSendingThis ? "opacity-100" : "disabled:opacity-45"
+                  onMouseEnter={() => setActiveIndex(idx)}
+                  onClick={() => toggleTarget(tItem.id)}
+                  className={`flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-xl px-3 py-2 text-left transition ${
+                    busy && !isSendingThis ? "pointer-events-none opacity-45" : ""
                   }`}
+                  style={{
+                    background: isChecked
+                      ? "var(--accent-soft)"
+                      : isFocused
+                        ? "var(--bg-hover)"
+                        : "transparent",
+                  }}
                 >
-                  <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                    <span
+                      role="checkbox"
+                      aria-checked={isChecked}
+                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded border transition"
+                      style={{
+                        borderColor: isChecked ? "var(--accent)" : "var(--border-strong)",
+                        background: isChecked ? "var(--accent)" : "transparent",
+                        color: "var(--text-on-accent)",
+                      }}
+                    >
+                      {isChecked && <Check className="h-3 w-3" />}
+                    </span>
                     <ThreadAvatar avatar={tItem.avatar} title={tItem.title} kind={tItem.kind} size="sm" />
                     <div className="min-w-0">
                       <div className="truncate text-[15px] font-medium">{tItem.title}</div>
@@ -322,15 +417,55 @@ export function ForwardModal({ messages, threads, isLocked = false, onClose, onF
                       </div>
                     </div>
                   </div>
-                  <span className="tf-btn inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[13px] font-semibold">
-                    {isSendingThis && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    <span>{isSendingThis ? t("sendingStatus") : t("sendBtn")}</span>
-                  </span>
-                </button>
+                  {selectedIds.length === 0 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        triggerForward([tItem.id], tItem.id);
+                      }}
+                      className="tf-btn inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[13px] font-semibold disabled:cursor-not-allowed"
+                    >
+                      {isSendingThis && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      <span>{isSendingThis ? t("sendingStatus") : t("sendBtn")}</span>
+                    </button>
+                  )}
+                </div>
               );
             })
           )}
         </div>
+
+        {selectedIds.length > 0 && (
+          <div
+            className="flex items-center justify-between gap-2 border-t px-4 py-2.5"
+            style={{ borderColor: "var(--border-subtle)" }}
+          >
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setSelectedIds([])}
+              className="hover-menu rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-45"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              {t("clearAllStagedAttachments")} ({selectedIds.length})
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => triggerForward(selectedIds, "__multi__")}
+              className="tf-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-1.5 text-[13.5px] font-semibold disabled:opacity-50"
+            >
+              {sendingId === "__multi__" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>
+                {sendingId === "__multi__"
+                  ? t("sendingStatus")
+                  : `${t("sendBtn")} (${selectedIds.length})`}
+              </span>
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

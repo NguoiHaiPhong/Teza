@@ -114,12 +114,12 @@ function badgeStyle(tone: BadgeTone): React.CSSProperties {
     case "success":
       return {
         background: "rgba(34, 197, 94, 0.14)",
-        color: "#4ade80",
+        color: "var(--status-success-text)",
       };
     case "warn":
       return {
         background: "rgba(245, 158, 11, 0.16)",
-        color: "#fbbf24",
+        color: "var(--status-warn-text)",
       };
     case "danger":
       return {
@@ -134,6 +134,14 @@ function badgeStyle(tone: BadgeTone): React.CSSProperties {
       };
   }
 }
+
+const MISFIRE_GRACE_OPTIONS: { secs: number; labelKey: "schedGrace5m" | "schedGrace10m" | "schedGrace30m" | "schedGrace1h" | "schedGrace24h" }[] = [
+  { secs: 300, labelKey: "schedGrace5m" },
+  { secs: 600, labelKey: "schedGrace10m" },
+  { secs: 1800, labelKey: "schedGrace30m" },
+  { secs: 3600, labelKey: "schedGrace1h" },
+  { secs: 86400, labelKey: "schedGrace24h" },
+];
 
 export function ScheduledMessagesModal({
   open,
@@ -151,7 +159,7 @@ export function ScheduledMessagesModal({
   onDelete,
   onSendNow,
 }: ScheduledMessagesModalProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [recipientMode, setRecipientMode] = useState<RecipientMode>("thread");
   const [threadSearch, setThreadSearch] = useState("");
   const [selectedThreadId, setSelectedThreadId] = useState("");
@@ -168,9 +176,15 @@ export function ScheduledMessagesModal({
   );
   const [recurrence, setRecurrence] = useState<ScheduleRecurrence>("once");
   const [misfirePolicy, setMisfirePolicy] = useState<ScheduleMisfirePolicy>("send_on_resume");
+  const [misfireGraceSecs, setMisfireGraceSecs] = useState<number>(600);
 
   const [editingItem, setEditingItem] = useState<ScheduledMessageDto | null>(null);
   const [filterTab, setFilterTab] = useState<ScheduleFilterTab>("pending");
+  const [confirmRowAction, setConfirmRowAction] = useState<{
+    id: string;
+    kind: "delete" | "send_now";
+  } | null>(null);
+  const [confirmCloseDraft, setConfirmCloseDraft] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [busyRowId, setBusyRowId] = useState<string | null>(null);
@@ -186,6 +200,18 @@ export function ScheduledMessagesModal({
   const fallbackFileInputRef = useRef<HTMLInputElement | null>(null);
   const threadsRef = useRef(threads);
   threadsRef.current = threads;
+  const hasDraftRef = useRef(false);
+  hasDraftRef.current = Boolean(text.trim() || attachmentPath.trim());
+
+  const requestCloseModal = () => {
+    if (isLocked || submittingRef.current) return;
+    if (hasDraftRef.current && !confirmCloseDraft) {
+      setConfirmCloseDraft(true);
+      return;
+    }
+    setConfirmCloseDraft(false);
+    onClose();
+  };
 
   // Initialize form whenever modal opens (read threads via ref so incoming messages never wipe form state)
   useEffect(() => {
@@ -197,6 +223,9 @@ export function ScheduledMessagesModal({
     setDateTimeStr(toLocalDatetimeInputValue(Date.now() + 10 * 60_000));
     setRecurrence("once");
     setMisfirePolicy("send_on_resume");
+    setMisfireGraceSecs(600);
+    setConfirmRowAction(null);
+    setConfirmCloseDraft(false);
     setThreadSearch("");
     setFeedback(null);
 
@@ -229,11 +258,20 @@ export function ScheduledMessagesModal({
       if (e.defaultPrevented || e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
+      if (submittingRef.current) return;
+      if (confirmCloseDraft) {
+        setConfirmCloseDraft(false);
+        return;
+      }
+      if (hasDraftRef.current) {
+        setConfirmCloseDraft(true);
+        return;
+      }
       onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, isLocked, onClose]);
+  }, [open, isLocked, confirmCloseDraft, onClose]);
 
   const filteredThreads = useMemo(
     () => filterThreadsBySearchQuery(threads, threadSearch, 60),
@@ -309,6 +347,8 @@ export function ScheduledMessagesModal({
     setDateTimeStr(toLocalDatetimeInputValue(Date.now() + 10 * 60_000));
     setRecurrence("once");
     setMisfirePolicy("send_on_resume");
+    setMisfireGraceSecs(600);
+    setConfirmCloseDraft(false);
   };
 
   const resetFormToCreate = () => {
@@ -326,6 +366,7 @@ export function ScheduledMessagesModal({
     setDateTimeStr(toLocalDatetimeInputValue(futureFallback, now));
     setRecurrence(item.recurrence);
     setMisfirePolicy(item.misfire_policy);
+    setMisfireGraceSecs(item.misfire_grace_secs > 0 ? item.misfire_grace_secs : 600);
     setFeedback(null);
   };
 
@@ -436,6 +477,7 @@ export function ScheduledMessagesModal({
           send_at_ts: parsedMs,
           recurrence,
           misfire_policy: misfirePolicy,
+          misfire_grace_secs: misfireGraceSecs,
         });
         if (!updated) {
           setEditingItem(null);
@@ -443,7 +485,7 @@ export function ScheduledMessagesModal({
           void onRefresh?.();
           return;
         }
-        setFeedback({ tone: "ok", text: "Đã cập nhật lịch gửi tin nhắn." });
+        setFeedback({ tone: "ok", text: t("schedUpdatedToast") });
         resetFormFields();
         if (previousStatus !== "pending") {
           setFilterTab("pending");
@@ -472,8 +514,9 @@ export function ScheduledMessagesModal({
           send_at_ts: parsedMs,
           recurrence,
           misfire_policy: misfirePolicy,
+          misfire_grace_secs: misfireGraceSecs,
         });
-        setFeedback({ tone: "ok", text: "Đã tạo lịch hẹn gửi tin nhắn thành công." });
+        setFeedback({ tone: "ok", text: t("schedCreatedToast") });
         resetFormFields();
         setFilterTab("pending");
       }
@@ -544,14 +587,12 @@ export function ScheduledMessagesModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
-      onClick={() => {
-        if (!isLocked) onClose();
-      }}
+      onClick={requestCloseModal}
     >
       <div
         className="flex h-[86vh] max-h-[760px] w-full max-w-5xl flex-col overflow-hidden rounded-2xl shadow-2xl"
         style={{
-          background: "var(--bg-sidebar)",
+          background: "var(--bg-panel-solid)",
           border: "1px solid var(--border-subtle)",
           color: "var(--text-primary)",
         }}
@@ -564,12 +605,12 @@ export function ScheduledMessagesModal({
         >
           <div className="flex min-w-0 items-center gap-2.5">
             <CalendarClock className="h-5 w-5 shrink-0" style={{ color: "var(--accent)" }} />
-            <h3 className="truncate text-[16px] font-semibold">Tin nhắn hẹn giờ</h3>
+            <h3 className="truncate text-[16px] font-semibold">{t("navScheduledMessagesMenu")}</h3>
             <span
               className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
               style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
             >
-              {tabCounts.pending} chờ gửi
+              {t("schedPendingCountBadge", { count: tabCounts.pending })}
             </span>
           </div>
 
@@ -581,25 +622,60 @@ export function ScheduledMessagesModal({
                 onClick={() => void handleRefresh()}
                 className="hover-menu inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-50"
                 style={{ color: "var(--text-secondary)" }}
-                title="Làm mới danh sách"
+                title={t("friendRequestsRefresh")}
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
-                <span className="hidden sm:inline">Làm mới</span>
+                <span className="hidden sm:inline">{t("friendRequestsRefresh")}</span>
               </button>
             )}
             <button
               type="button"
-              onClick={onClose}
+              onClick={requestCloseModal}
               className="hover-menu rounded-lg p-1.5"
-              title="Đóng (Esc)"
+              title={`${t("close")} (Esc)`}
             >
               <X className="h-4 w-4" style={{ color: "var(--text-secondary)" }} />
             </button>
           </div>
         </div>
 
+        {confirmCloseDraft && (
+          <div
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-5 py-2 text-xs"
+            style={{
+              background: "rgba(245, 158, 11, 0.14)",
+              borderBottom: "1px solid rgba(245, 158, 11, 0.35)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <span className="font-medium" style={{ color: "var(--status-warn-text)" }}>
+              {t("schedUnsavedClosePrompt")}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setConfirmCloseDraft(false)}
+                className="hover-menu rounded-lg px-2.5 py-1 text-xs font-medium"
+                style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}
+              >
+                {t("settingsStayBtn")}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmCloseDraft(false);
+                  onClose();
+                }}
+                className="rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white transition hover:bg-rose-500"
+              >
+                {t("settingsDiscardLeaveBtn")}
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* 2-Column Body */}
-        <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:flex-row md:overflow-hidden">
           {/* Left Column: Create / Edit Form */}
           <form
             onSubmit={(e) => void handleSubmit(e)}
@@ -608,7 +684,7 @@ export function ScheduledMessagesModal({
                 e.preventDefault();
               }
             }}
-            className="flex shrink-0 flex-col gap-3.5 overflow-y-auto p-4 md:w-[390px]"
+            className="flex flex-col gap-3.5 p-4 md:w-[390px] md:shrink-0 md:overflow-y-auto"
             style={{
               background: "var(--bg-stage)",
               borderRight: "1px solid var(--border-subtle)",
@@ -1019,33 +1095,59 @@ export function ScheduledMessagesModal({
               </div>
             </div>
 
-            {/* Misfire Policy */}
-            <div>
-              <label
-                className="mb-1 block text-xs font-medium"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                Nếu quá giờ (máy tắt / mất kết nối)
-              </label>
-              <select
-                value={misfirePolicy}
-                onChange={(e) => setMisfirePolicy(e.target.value as ScheduleMisfirePolicy)}
-                className="w-full rounded-xl px-3 py-2 text-xs outline-none"
-                style={{
-                  background: "var(--bg-surface)",
-                  border: "1px solid var(--border-subtle)",
-                  color: "var(--text-primary)",
-                }}
-              >
-                {MISFIRE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-              <p className="mt-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                {MISFIRE_OPTIONS.find((o) => o.value === misfirePolicy)?.desc}
-              </p>
+            {/* Misfire Policy & Grace Window */}
+            <div className="space-y-2">
+              <div>
+                <label
+                  className="mb-1 block text-xs font-medium"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {t("schedMisfirePolicyLabel")}
+                </label>
+                <select
+                  value={misfirePolicy}
+                  onChange={(e) => setMisfirePolicy(e.target.value as ScheduleMisfirePolicy)}
+                  className="w-full rounded-xl px-3 py-2 text-xs outline-none"
+                  style={{
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {MISFIRE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  {MISFIRE_OPTIONS.find((o) => o.value === misfirePolicy)?.desc}
+                </p>
+              </div>
+              <div>
+                <label
+                  className="mb-1 block text-xs font-medium"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {t("schedGraceWindowLabel")}
+                </label>
+                <select
+                  value={misfireGraceSecs}
+                  onChange={(e) => setMisfireGraceSecs(Number(e.target.value) || 600)}
+                  className="w-full rounded-xl px-3 py-2 text-xs outline-none"
+                  style={{
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {MISFIRE_GRACE_OPTIONS.map((opt) => (
+                    <option key={opt.secs} value={opt.secs}>
+                      {t(opt.labelKey)}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             {/* Feedback */}
@@ -1061,9 +1163,9 @@ export function ScheduledMessagesModal({
                         : "var(--danger-bg)",
                   color:
                     feedback.tone === "ok"
-                      ? "#4ade80"
+                      ? "var(--status-success-text)"
                       : feedback.tone === "warn"
-                        ? "#fbbf24"
+                        ? "var(--status-warn-text)"
                         : "var(--danger-text)",
                 }}
               >
@@ -1091,7 +1193,7 @@ export function ScheduledMessagesModal({
           </form>
 
           {/* Right Column: Scheduled Messages List */}
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div className="flex min-h-[300px] flex-1 flex-col md:min-h-0 md:overflow-hidden">
             {/* Filter Tabs */}
             <div
               className="flex shrink-0 items-center gap-1.5 overflow-x-auto px-4 py-3"
@@ -1257,7 +1359,9 @@ export function ScheduledMessagesModal({
                       >
                         <span className="inline-flex items-center gap-1">
                           <Clock className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
-                          <span>Gửi lúc: {formatLocalDateTime(item.send_at_ts)}</span>
+                          <span>
+                            {t("schedSendAtPrefix")}: {formatLocalDateTime(item.send_at_ts, false, locale)}
+                          </span>
                         </span>
                         <span className="inline-flex items-center gap-1">
                           <Repeat className="h-3.5 w-3.5" />
@@ -1265,8 +1369,8 @@ export function ScheduledMessagesModal({
                         </span>
                         <span>· {formatScheduleMisfirePolicy(item.misfire_policy)}</span>
                         {item.sent_at_ts > 0 && (
-                          <span className="text-emerald-400">
-                            · Đã gửi: {formatLocalDateTime(item.sent_at_ts)}
+                          <span style={{ color: "var(--status-success-text)" }}>
+                            · {t("schedSentAtPrefix")}: {formatLocalDateTime(item.sent_at_ts, false, locale)}
                           </span>
                         )}
                       </div>
@@ -1290,41 +1394,73 @@ export function ScheduledMessagesModal({
 
                       {/* Actions */}
                       <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
-                        {canSendNow && (
-                          <button
-                            type="button"
-                            disabled={Boolean(busyRowId)}
-                            onClick={() =>
-                              void runRowAction(
-                                item.id,
-                                () => onSendNow(item.id),
-                                "Đã đưa tin nhắn vào hàng đợi gửi ngay.",
-                                {
-                                  expectTruthy: true,
-                                  onSuccess: () => {
-                                    if (item.status !== "pending") {
-                                      setFilterTab("pending");
-                                    }
-                                  },
-                                },
-                              )
-                            }
-                            className="tf-btn inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold disabled:opacity-50"
-                          >
-                            {isBusy ? (
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                            ) : (
-                              <Send className="h-3 w-3" />
-                            )}
-                            <span>Gửi ngay</span>
-                          </button>
-                        )}
+                        {canSendNow &&
+                          (confirmRowAction?.id === item.id &&
+                          confirmRowAction.kind === "send_now" ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={Boolean(busyRowId)}
+                                onClick={() => {
+                                  setConfirmRowAction(null);
+                                  void runRowAction(
+                                    item.id,
+                                    () => onSendNow(item.id),
+                                    t("schedQueuedSendNowToast"),
+                                    {
+                                      expectTruthy: true,
+                                      onSuccess: () => {
+                                        if (item.status !== "pending") {
+                                          setFilterTab("pending");
+                                        }
+                                      },
+                                    },
+                                  );
+                                }}
+                                className="tf-btn inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold disabled:opacity-50"
+                              >
+                                {isBusy ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Send className="h-3 w-3" />
+                                )}
+                                <span>{t("schedConfirmSendNowBtn")}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRowAction(null)}
+                                className="hover-menu rounded-lg px-2 py-1 text-[11px]"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {t("cancel")}
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={Boolean(busyRowId)}
+                              onClick={() =>
+                                setConfirmRowAction({ id: item.id, kind: "send_now" })
+                              }
+                              className="tf-btn inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold disabled:opacity-50"
+                            >
+                              {isBusy ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Send className="h-3 w-3" />
+                              )}
+                              <span>{t("schedSendNowBtn")}</span>
+                            </button>
+                          ))}
 
                         {canEdit && (
                           <button
                             type="button"
                             disabled={Boolean(busyRowId)}
-                            onClick={() => startEditing(item)}
+                            onClick={() => {
+                              setConfirmRowAction(null);
+                              startEditing(item);
+                            }}
                             className="hover-menu inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium disabled:opacity-50"
                             style={{
                               border: "1px solid var(--border-subtle)",
@@ -1332,7 +1468,7 @@ export function ScheduledMessagesModal({
                             }}
                           >
                             <Pencil className="h-3 w-3" />
-                            <span>Sửa</span>
+                            <span>{t("edit")}</span>
                           </button>
                         )}
 
@@ -1340,45 +1476,69 @@ export function ScheduledMessagesModal({
                           <button
                             type="button"
                             disabled={Boolean(busyRowId)}
-                            onClick={() =>
+                            onClick={() => {
+                              setConfirmRowAction(null);
                               void runRowAction(
                                 item.id,
                                 () => onCancel(item.id),
-                                "Đã hủy lịch gửi tin nhắn.",
-                              )
-                            }
+                                t("schedCancelledToast"),
+                              );
+                            }}
                             className="hover-menu inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium disabled:opacity-50"
                             style={{
                               border: "1px solid var(--border-subtle)",
-                              color: "#fbbf24",
+                              color: "var(--status-warn-text)",
                             }}
                           >
                             <Ban className="h-3 w-3" />
-                            <span>Hủy lịch</span>
+                            <span>{t("schedCancelBtn")}</span>
                           </button>
                         )}
 
-                        {canDelete && (
-                          <button
-                            type="button"
-                            disabled={Boolean(busyRowId)}
-                            onClick={() =>
-                              void runRowAction(
-                                item.id,
-                                () => onDelete(item.id),
-                                "Đã xóa lịch gửi tin nhắn.",
-                              )
-                            }
-                            className="hover-menu inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium disabled:opacity-50"
-                            style={{
-                              background: "var(--danger-bg)",
-                              color: "var(--danger-text)",
-                            }}
-                          >
-                            <Trash2 className="h-3 w-3" />
-                            <span>Xóa</span>
-                          </button>
-                        )}
+                        {canDelete &&
+                          (confirmRowAction?.id === item.id &&
+                          confirmRowAction.kind === "delete" ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={Boolean(busyRowId)}
+                                onClick={() => {
+                                  setConfirmRowAction(null);
+                                  void runRowAction(
+                                    item.id,
+                                    () => onDelete(item.id),
+                                    t("schedDeletedToast"),
+                                  );
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11.5px] font-semibold text-white transition hover:bg-rose-500 disabled:opacity-50"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                <span>{t("webappAccountsConfirmDelete")}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRowAction(null)}
+                                className="hover-menu rounded-lg px-2 py-1 text-[11px]"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {t("cancel")}
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={Boolean(busyRowId)}
+                              onClick={() => setConfirmRowAction({ id: item.id, kind: "delete" })}
+                              className="hover-menu inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium disabled:opacity-50"
+                              style={{
+                                background: "var(--danger-bg)",
+                                color: "var(--danger-text)",
+                              }}
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              <span>{t("delete")}</span>
+                            </button>
+                          ))}
                       </div>
                     </div>
                   );

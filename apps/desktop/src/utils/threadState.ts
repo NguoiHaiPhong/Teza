@@ -442,12 +442,29 @@ export function getDisplayBodyText(
 
   const isPhoto = t.includes("photo") || t === "2" || t.includes("gif");
   const isVideo = t.includes("video") || t === "4" || t === "44";
-  const isVoice = t.includes("voice") || t === "31";
+  const isVoice = t.includes("voice") || t === "3";
   const isFile = t.includes("file") || t === "19" || t === "share.file";
+  const isExternalLinkOrCard =
+    t === "chat.link" ||
+    t === "link" ||
+    t === "38" ||
+    t.endsWith(".link") ||
+    t === "chat.location" ||
+    t === "chat.location.new" ||
+    t === "location" ||
+    t === "43" ||
+    t === "chat.recommended" ||
+    t === "recommended" ||
+    t === "chat.ecard" ||
+    t === "ecard";
 
   if (hasAtt && isPhoto && raw === "[Hình ảnh]") return "";
   if (hasAtt && isVideo && raw === "[Video]") return "";
   if (hasAtt && isVoice && raw === "[Tin nhắn thoại]") return "";
+
+  if (isExternalLinkOrCard) {
+    return raw;
+  }
 
   if (!isPhoto && !isVideo && !isVoice && !isSticker && (isFile || hasAtt)) {
     if (raw === "[Tập tin]") return "";

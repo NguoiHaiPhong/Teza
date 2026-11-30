@@ -110,6 +110,7 @@ export interface AiConfigDto {
   system_access_level?: SystemAccessLevel;
   zeroclaw_allowed_roots?: string[];
   zeroclaw_allowed_thread_ids?: string[];
+  obsidian_vault_path?: string;
   system_prompt: string;
   summary_language: string;
   max_summary_messages: number;
@@ -131,6 +132,7 @@ export interface AiConfigUpdateDto {
   system_access_level?: SystemAccessLevel;
   zeroclaw_allowed_roots?: string[];
   zeroclaw_allowed_thread_ids?: string[];
+  obsidian_vault_path?: string;
   system_prompt?: string;
   summary_language?: string;
   max_summary_messages?: number;
@@ -647,11 +649,15 @@ export function toLocalDatetimeInputValue(ms: number, nowMsForFutureFloor?: numb
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function formatLocalDateTime(ts: number, includeSeconds = false): string {
+export function formatLocalDateTime(
+  ts: number,
+  includeSeconds = false,
+  locale = "vi-VN",
+): string {
   const safe = normalizeEpochMs(ts);
   if (safe <= 0) return "—";
   try {
-    return new Date(safe).toLocaleString("vi-VN", {
+    return new Date(safe).toLocaleString(locale || "vi-VN", {
       year: "numeric",
       month: "2-digit",
       day: "2-digit",

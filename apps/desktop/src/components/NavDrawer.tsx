@@ -11,6 +11,7 @@ import {
   Lock,
   LogOut,
   Moon,
+  RefreshCw,
   Settings,
   Sun,
   UserCheck,
@@ -56,6 +57,8 @@ export interface NavDrawerProps {
   onOpenFindUser: () => void;
   onOpenFriendRequests?: () => void;
   onOpenFolders: () => void;
+  syncing?: boolean;
+  onSyncThreads?: () => void;
   onLockApp: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
   onCycleTheme: () => void;
@@ -86,6 +89,8 @@ export function NavDrawer({
   onOpenFindUser,
   onOpenFriendRequests,
   onOpenFolders,
+  syncing = false,
+  onSyncThreads,
   onLockApp,
   onOpenSettings,
   onCycleTheme,
@@ -208,7 +213,7 @@ export function NavDrawer({
         tabIndex={-1}
         className="flex h-full w-72 max-w-[85vw] flex-col shadow-2xl outline-none"
         style={{
-          background: "var(--bg-sidebar)",
+          background: "var(--bg-panel-solid)",
           borderRight: "1px solid var(--border-subtle)",
           color: "var(--text-primary)",
         }}
@@ -328,8 +333,11 @@ export function NavDrawer({
                   {attentionScheduleCount > 0 && (
                     <span
                       title={t("navSchedulesAttentionTitle", { count: attentionScheduleCount })}
-                      className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-[11px] font-bold text-amber-400"
-                      style={{ border: "1px solid rgba(245, 158, 11, 0.45)" }}
+                      className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-[11px] font-bold"
+                      style={{
+                        border: "1px solid rgba(245, 158, 11, 0.45)",
+                        color: "var(--status-warn-text)",
+                      }}
                     >
                       <AlertTriangle className="h-3 w-3 shrink-0" />
                       <span>{attentionScheduleCount > 99 ? "99+" : attentionScheduleCount}</span>
@@ -416,6 +424,24 @@ export function NavDrawer({
             )}
           </button>
 
+          {onSyncThreads && (
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => {
+                onSyncThreads();
+                onClose();
+              }}
+              className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left font-medium transition disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`h-4 w-4 shrink-0 ${syncing ? "animate-spin" : ""}`}
+                style={{ color: "var(--accent)" }}
+              />
+              <span>{t("syncThreadsTitle")}</span>
+            </button>
+          )}
+
           {hasPasscode && (
             <button
               type="button"
@@ -462,16 +488,16 @@ export function NavDrawer({
             onClick={onCycleTheme}
             className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
           >
-            <span className="flex items-center gap-3">
+            <span className="flex min-w-0 items-center gap-3">
               {theme === "light" ? (
                 <Sun className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               ) : (
                 <Moon className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               )}
-              <span>{t("themeModeMenu")}</span>
+              <span className="truncate whitespace-nowrap">{t("themeModeMenu")}</span>
             </span>
             <span
-              className="rounded-lg px-2 py-0.5 text-[11px]"
+              className="shrink-0 whitespace-nowrap rounded-lg px-2 py-0.5 text-[11px]"
               style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
             >
               {themeLabels[theme]}
@@ -491,7 +517,10 @@ export function NavDrawer({
               <span>{t("checkUpdatesMenu")}</span>
             </span>
             {availableUpdate && (
-              <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10.5px] font-bold text-emerald-400">
+              <span
+                className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10.5px] font-bold"
+                style={{ color: "var(--status-success-text)" }}
+              >
                 v{availableUpdate.version}
               </span>
             )}

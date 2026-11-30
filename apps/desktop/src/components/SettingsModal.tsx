@@ -383,6 +383,8 @@ export function SettingsModal({
   const [storageSaving, setStorageSaving] = useState(false);
   const [storageClearing, setStorageClearing] = useState(false);
   const [storagePickingDir, setStoragePickingDir] = useState(false);
+  const [keepRecalledMessages, setKeepRecalledMessages] = useState<boolean>(true);
+  const [keepRecalledSaving, setKeepRecalledSaving] = useState(false);
   const [storageFeedback, setStorageFeedback] = useState<{ ok: boolean; text: string } | null>(
     null,
   );
@@ -400,10 +402,21 @@ export function SettingsModal({
   const localApiAuditLimitRef = useRef<number>(DEFAULT_LOCAL_API_AUDIT_LIMIT);
   localApiAuditLimitRef.current = localApiAuditLimit;
   const localApiHasUnsavedSecretRef = useRef(false);
+  const aiDirtyRef = useRef(false);
+  const localApiDirtyRef = useRef(false);
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<
+    { kind: "close" } | { kind: "tab"; tab: SettingsTab } | null
+  >(null);
+  const tabBtnRefs = useRef<Partial<Record<SettingsTab, HTMLButtonElement | null>>>({});
   const mountedRef = useRef(true);
   const onAiConfigChangeRef = useRef(onAiConfigChange);
   onAiConfigChangeRef.current = onAiConfigChange;
   const storageReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (!open) return;
+    tabBtnRefs.current[activeTab]?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }, [open, activeTab]);
   const storageConfigRef = useRef<MediaVaultConfigDto | null>(null);
   storageConfigRef.current = storageConfig;
 
@@ -419,6 +432,9 @@ export function SettingsModal({
       storageReqSeqRef.current += 1;
       aiMcpReqSeqRef.current += 1;
       localApiHasUnsavedSecretRef.current = false;
+      aiDirtyRef.current = false;
+      localApiDirtyRef.current = false;
+      setPendingLeaveAction(null);
       setStorageLoading(false);
       return;
     }
@@ -469,11 +485,16 @@ export function SettingsModal({
     let cancelled = false;
     const seq = ++storageReqSeqRef.current;
     setStorageLoading(true);
-    void Promise.all([bridge.mediaGetConfig(), bridge.mediaGetStats()])
-      .then(([cfg, stats]) => {
+    void Promise.all([
+      bridge.mediaGetConfig(),
+      bridge.mediaGetStats(),
+      bridge.getKeepRecalledMessages().catch(() => true),
+    ])
+      .then(([cfg, stats, keepRecalled]) => {
         if (cancelled || !mountedRef.current || seq !== storageReqSeqRef.current) return;
         setStorageConfig(cfg);
         setStorageStats(stats);
+        setKeepRecalledMessages(Boolean(keepRecalled));
       })
       .catch((err) => {
         if (cancelled || !mountedRef.current || seq !== storageReqSeqRef.current) return;
@@ -611,14 +632,42 @@ export function SettingsModal({
     return confirmed;
   };
 
+  const isRelayDirty = Boolean(
+    relayEnabled !== (relayCfg?.enabled ?? false) ||
+      relayMode !== (relayCfg?.mode ?? "socks5") ||
+      relayHost.trim() !== (relayCfg?.host ?? "").trim() ||
+      relayPort.trim() !== String(relayCfg?.port || 1088) ||
+      relayUser.trim() !== (relayCfg?.username ?? "").trim() ||
+      relayPassword.length > 0 ||
+      clearRelayPw ||
+      routeMedia !== (relayCfg?.route_webview_media ?? true),
+  );
+
+  const isActiveTabDirty = (): boolean => {
+    if (activeTab === "ai") return aiDirtyRef.current;
+    if (activeTab === "local-api") return localApiDirtyRef.current;
+    if (activeTab === "network") return isRelayDirty;
+    return false;
+  };
+
   const requestClose = () => {
     if (!confirmLeaveUnsavedLocalApiToken()) return;
+    if (isActiveTabDirty()) {
+      setPendingLeaveAction({ kind: "close" });
+      return;
+    }
+    setPendingLeaveAction(null);
     onClose();
   };
 
   const requestTabChange = (nextTab: SettingsTab) => {
     if (nextTab === activeTab) return;
     if (activeTab === "local-api" && !confirmLeaveUnsavedLocalApiToken()) return;
+    if (isActiveTabDirty()) {
+      setPendingLeaveAction({ kind: "tab", tab: nextTab });
+      return;
+    }
+    setPendingLeaveAction(null);
     setActiveTab(nextTab);
   };
 
@@ -628,12 +677,24 @@ export function SettingsModal({
       if (e.defaultPrevented || isImeComposingEvent(e) || e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
+      if (pendingLeaveAction) {
+        setPendingLeaveAction(null);
+        return;
+      }
       if (!confirmLeaveUnsavedLocalApiToken()) return;
+      if (
+        (activeTab === "ai" && aiDirtyRef.current) ||
+        (activeTab === "local-api" && localApiDirtyRef.current) ||
+        (activeTab === "network" && isRelayDirty)
+      ) {
+        setPendingLeaveAction({ kind: "close" });
+        return;
+      }
       onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, isLocked, onClose, t]);
+  }, [open, isLocked, activeTab, isRelayDirty, pendingLeaveAction, onClose, t]);
 
   if (!open) return null;
 
@@ -816,7 +877,7 @@ export function SettingsModal({
       <div
         className="flex h-[82vh] max-h-[680px] w-full max-w-3xl flex-col overflow-hidden rounded-2xl shadow-2xl"
         style={{
-          background: "var(--bg-sidebar)",
+          background: "var(--bg-panel-solid)",
           border: "1px solid var(--border-subtle)",
           color: "var(--text-primary)",
         }}
@@ -844,11 +905,53 @@ export function SettingsModal({
           </button>
         </div>
 
+        {pendingLeaveAction && (
+          <div
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-5 py-2 text-xs"
+            style={{
+              background: "rgba(245, 158, 11, 0.14)",
+              borderBottom: "1px solid rgba(245, 158, 11, 0.35)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <span className="font-medium" style={{ color: "var(--status-warn-text)" }}>
+              {t("settingsUnsavedChangesPrompt")}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPendingLeaveAction(null)}
+                className="hover-menu rounded-lg px-2.5 py-1 text-xs font-medium"
+                style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}
+              >
+                {t("settingsStayBtn")}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const action = pendingLeaveAction;
+                  setPendingLeaveAction(null);
+                  aiDirtyRef.current = false;
+                  localApiDirtyRef.current = false;
+                  if (action.kind === "close") {
+                    onClose();
+                  } else {
+                    setActiveTab(action.tab);
+                  }
+                }}
+                className="rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white transition hover:bg-rose-500"
+              >
+                {t("settingsDiscardLeaveBtn")}
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* 2-Column Body */}
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
           {/* Left Category Sidebar */}
           <nav
-            className="flex shrink-0 gap-1 overflow-x-auto p-2.5 md:w-52 md:flex-col md:overflow-y-auto"
+            className="scrollbar-none flex shrink-0 gap-1 overflow-x-auto p-2.5 md:w-52 md:flex-col md:overflow-y-auto"
             style={{
               borderBottom: "1px solid var(--border-subtle)",
               borderRight: "1px solid var(--border-subtle)",
@@ -861,6 +964,9 @@ export function SettingsModal({
               return (
                 <button
                   key={tab.id}
+                  ref={(el) => {
+                    tabBtnRefs.current[tab.id] = el;
+                  }}
                   type="button"
                   onClick={() => requestTabChange(tab.id)}
                   className="flex shrink-0 items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition"
@@ -2350,7 +2456,10 @@ export function SettingsModal({
                           }
                         : undefined
                     }
-                    onPickAllowedRootDir={() => bridge.aiPickAllowedRootDir()}
+                    onPickAllowedRootDir={(title) => bridge.aiPickAllowedRootDir(title)}
+                    onDirtyChange={(dirty) => {
+                      aiDirtyRef.current = dirty;
+                    }}
                     onRefreshMcpAudit={refreshAiMcpAndAudit}
                     onEmergencyStop={async () => {
                       try {
@@ -2397,6 +2506,9 @@ export function SettingsModal({
                   }}
                   onHasUnsavedSecretChange={(hasSecret) => {
                     localApiHasUnsavedSecretRef.current = hasSecret;
+                  }}
+                  onDirtyChange={(dirty) => {
+                    localApiDirtyRef.current = dirty;
                   }}
                   onKillSwitch={async () => {
                     const st = await bridge.localApiKillSwitch();
@@ -2522,6 +2634,86 @@ export function SettingsModal({
                   </div>
                 ) : (
                   <>
+                    {/* Keep Recalled Messages Archive */}
+                    <section className="space-y-2">
+                      <h5
+                        className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        {t("storageKeepRecalledHeading")}
+                      </h5>
+                      <div
+                        className="flex items-start justify-between gap-3 rounded-xl p-3.5"
+                        style={{ background: "var(--bg-surface)" }}
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="text-[13px] font-medium">
+                            {t("storageKeepRecalledTitle")}
+                          </div>
+                          <p
+                            className="text-xs leading-relaxed"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {t("storageKeepRecalledDesc")}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={keepRecalledMessages}
+                          disabled={keepRecalledSaving}
+                          onClick={() => {
+                            if (keepRecalledSaving) return;
+                            const next = !keepRecalledMessages;
+                            setKeepRecalledMessages(next);
+                            setKeepRecalledSaving(true);
+                            setStorageFeedback(null);
+                            void bridge
+                              .setKeepRecalledMessages(next)
+                              .then((saved) => {
+                                if (!mountedRef.current) return;
+                                setKeepRecalledMessages(saved);
+                                setStorageFeedback({
+                                  ok: true,
+                                  text: saved
+                                    ? t("storageKeepRecalledSavedOn")
+                                    : t("storageKeepRecalledSavedOff"),
+                                });
+                              })
+                              .catch((err) => {
+                                if (!mountedRef.current) return;
+                                setKeepRecalledMessages(!next);
+                                setStorageFeedback({
+                                  ok: false,
+                                  text: err instanceof Error ? err.message : String(err),
+                                });
+                              })
+                              .finally(() => {
+                                if (mountedRef.current) setKeepRecalledSaving(false);
+                              });
+                          }}
+                          className="relative mt-0.5 inline-flex h-6 w-11 shrink-0 items-center rounded-full transition disabled:opacity-50"
+                          style={{
+                            background: keepRecalledMessages
+                              ? "var(--accent)"
+                              : "var(--border-subtle)",
+                          }}
+                          title={
+                            keepRecalledMessages
+                              ? t("storageKeepRecalledTitle")
+                              : t("storageKeepRecalledTitle")
+                          }
+                        >
+                          <span
+                            className={`inline-block h-4.5 w-4.5 transform rounded-full bg-white shadow transition ${
+                              keepRecalledMessages ? "translate-x-5.5" : "translate-x-0.5"
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    </section>
+
                     {/* Local Vault Usage */}
                     <section className="space-y-2">
                       <h5
@@ -3503,7 +3695,8 @@ export function SettingsModal({
                                   .catch((err2) => setPinFeedback({ ok: false, text: String(err2) }))
                                   .finally(() => setPinBusy(false));
                               }}
-                              className="rounded-lg bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/25 disabled:opacity-50"
+                              className="rounded-lg px-3 py-1.5 text-xs font-medium hover:opacity-90 disabled:opacity-50"
+                              style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
                             >
                               {t("passcodeDisableBtn")}
                             </button>
@@ -3514,11 +3707,12 @@ export function SettingsModal({
 
                     {pinFeedback && (
                       <div
-                        className={`rounded-lg px-3 py-1.5 text-xs ${
+                        className="rounded-lg px-3 py-1.5 text-xs"
+                        style={
                           pinFeedback.ok
-                            ? "bg-emerald-500/15 text-emerald-300"
-                            : "bg-rose-500/15 text-rose-300"
-                        }`}
+                            ? { background: "rgba(16, 185, 129, 0.15)", color: "var(--status-success-text)" }
+                            : { background: "var(--danger-bg)", color: "var(--danger-text)" }
+                        }
                       >
                         {pinFeedback.text}
                       </div>

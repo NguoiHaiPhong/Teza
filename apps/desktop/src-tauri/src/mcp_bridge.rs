@@ -41,8 +41,9 @@ use tokio::task::JoinHandle;
 use crate::file_dialog;
 use crate::scheduler::SchedulerHandle;
 use zalo_core::ai::{
-    managed_ai_workspace_dir, sanitize_zeroclaw_allowed_roots, AiConfig, SystemAccessLevel,
-    TezaAccessLevel, ZeroClawMcpBridgeConfig,
+    local_iso_date_and_hhmm, managed_ai_workspace_dir, sanitize_obsidian_vault_path,
+    sanitize_zeroclaw_allowed_roots, AiConfig, SystemAccessLevel, TezaAccessLevel,
+    ZeroClawMcpBridgeConfig,
 };
 use zalo_core::chat::messaging;
 use zalo_core::chat::parser::{
@@ -123,6 +124,13 @@ const SYSTEM_TOOLS: [&str; 5] = [
     "win_write_file",
     "win_run_powershell",
     "win_open_path",
+];
+
+const OBSIDIAN_TOOLS: [&str; 4] = [
+    "obsidian_search_notes",
+    "obsidian_read_note",
+    "obsidian_write_note",
+    "obsidian_append_daily_note",
 ];
 
 // ============================================================================
@@ -822,7 +830,7 @@ impl TezaMcpBridge {
     }
 
     pub async fn endpoint_config_for(&self, cfg: &AiConfig) -> Option<ZeroClawMcpBridgeConfig> {
-        let exposed = exposed_tool_names_for(cfg.teza_access_level, cfg.system_access_level);
+        let exposed = exposed_tool_names_for_config(cfg);
         if exposed.is_empty() {
             return None;
         }
@@ -911,7 +919,7 @@ impl TezaMcpBridge {
                 None => false,
             }
         };
-        let exposed = exposed_tool_names_for(cfg.teza_access_level, cfg.system_access_level);
+        let exposed = exposed_tool_names_for_config(cfg);
         let active = server_running && !exposed.is_empty();
         let workspace_dir = file_dialog::normalize_os_display_path(&managed_ai_workspace_dir(
             &self.paths.root,
@@ -995,7 +1003,7 @@ pub fn exposed_tool_names_for(
     teza: TezaAccessLevel,
     system: SystemAccessLevel,
 ) -> Vec<String> {
-    let mut out = Vec::with_capacity(26);
+    let mut out = Vec::with_capacity(30);
     match teza {
         TezaAccessLevel::Isolated => {}
         TezaAccessLevel::ReadOnly => {
@@ -1015,12 +1023,27 @@ pub fn exposed_tool_names_for(
     out
 }
 
+pub fn exposed_tool_names_for_config(cfg: &AiConfig) -> Vec<String> {
+    let mut out = exposed_tool_names_for(cfg.teza_access_level, cfg.system_access_level);
+    if !sanitize_obsidian_vault_path(&cfg.obsidian_vault_path).is_empty() {
+        out.extend(OBSIDIAN_TOOLS.iter().map(|s| (*s).to_string()));
+    }
+    out
+}
+
 fn tool_category(tool_name: &str) -> &'static str {
-    if SYSTEM_TOOLS.contains(&tool_name) {
+    if SYSTEM_TOOLS.contains(&tool_name) || OBSIDIAN_TOOLS.contains(&tool_name) {
         "system"
     } else {
         "teza"
     }
+}
+
+fn is_tool_exposed_for_config(tool_name: &str, cfg: &AiConfig) -> bool {
+    if OBSIDIAN_TOOLS.contains(&tool_name) {
+        return !sanitize_obsidian_vault_path(&cfg.obsidian_vault_path).is_empty();
+    }
+    is_tool_exposed(tool_name, cfg.teza_access_level, cfg.system_access_level)
 }
 
 fn is_tool_exposed(tool_name: &str, teza: TezaAccessLevel, system: SystemAccessLevel) -> bool {
@@ -1072,7 +1095,8 @@ fn build_tool_schema(name: &str) -> Value {
                 "properties": {
                     "thread_id": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 150 },
-                    "before_ts": { "type": "integer", "description": "Optional epoch timestamp (ms) cursor to load older messages" }
+                    "before_ts": { "type": "integer", "description": "Optional epoch timestamp (ms) cursor to load older messages" },
+                    "include_recalled": { "type": "boolean", "description": "Include locally archived recalled messages (default: false)" }
                 },
                 "required": ["thread_id"]
             }),
@@ -1084,7 +1108,8 @@ fn build_tool_schema(name: &str) -> Value {
                 "properties": {
                     "query": { "type": "string" },
                     "thread_id": { "type": "string", "description": "Optional thread ID to restrict message search" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "include_recalled": { "type": "boolean", "description": "Include locally archived recalled messages (default: false)" }
                 },
                 "required": ["query"]
             }),
@@ -1351,6 +1376,53 @@ fn build_tool_schema(name: &str) -> Value {
                     "path": { "type": "string" }
                 },
                 "required": ["path"]
+            }),
+        ),
+        // ---- Group D: Obsidian Vault Tools (when obsidian_vault_path is configured) ----
+        "obsidian_search_notes" => (
+            "Search Markdown (.md) notes in the configured Obsidian Vault by text query, #tag, [[wikilink]], or note title. Pass an empty query to list the most recently modified notes.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional search keyword, #tag, or filename fragment. Leave empty to list recent notes." },
+                    "folder": { "type": "string", "description": "Optional subfolder inside the vault (e.g. 'Projects' or 'Daily Notes')." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                }
+            }),
+        ),
+        "obsidian_read_note" => (
+            "Read a Markdown (.md) note from the configured Obsidian Vault by relative path (e.g. 'Projects/Teza.md') or note title (e.g. 'Teza'), returning content, tags, and outgoing [[wikilinks]].",
+            json!({
+                "type": "object",
+                "properties": {
+                    "note": { "type": "string", "description": "Relative path or note title inside the Obsidian Vault." },
+                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 524288 }
+                },
+                "required": ["note"]
+            }),
+        ),
+        "obsidian_write_note" => (
+            "Create, overwrite, or append Markdown (.md) content to a note inside the configured Obsidian Vault.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "note": { "type": "string", "description": "Relative path inside the Obsidian Vault (e.g. 'Projects/Meeting.md'). '.md' is added automatically if omitted." },
+                    "content": { "type": "string", "description": "UTF-8 Markdown content to write." },
+                    "mode": { "type": "string", "enum": ["create", "append", "overwrite"], "description": "Write mode: 'create' (fail if exists), 'append' (add to end), or 'overwrite' (replace file). Defaults to 'create'." }
+                },
+                "required": ["note", "content"]
+            }),
+        ),
+        "obsidian_append_daily_note" => (
+            "Append a Markdown entry (with optional heading and timestamp) to today's Obsidian Daily Note (YYYY-MM-DD.md, automatically detecting 'Daily Notes/' or 'Daily/' or 'Journal/' folders).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string", "description": "Markdown text or bullet list to append to the daily note." },
+                    "heading": { "type": "string", "description": "Optional section heading (e.g. 'Tóm tắt Teza')." },
+                    "date": { "type": "string", "description": "Optional date in YYYY-MM-DD format; defaults to local today." }
+                },
+                "required": ["content"]
             }),
         ),
         _ => (
@@ -2382,7 +2454,7 @@ async fn handle_jsonrpc_message(msg: Value, ctx: &McpServerContext) -> HttpRespo
         "ping" => HttpResponse::json(200, &jsonrpc_result(id, json!({}))),
         "tools/list" => {
             let cfg = ctx.deps.ai_config.lock().await.clone();
-            let names = exposed_tool_names_for(cfg.teza_access_level, cfg.system_access_level);
+            let names = exposed_tool_names_for_config(&cfg);
             let tools: Vec<Value> = names.iter().map(|n| build_tool_schema(n)).collect();
             HttpResponse::json(200, &jsonrpc_result(id, json!({ "tools": tools })))
         }
@@ -2422,7 +2494,7 @@ async fn execute_mcp_tool_call(tool_name: &str, args: Value, ctx: &McpServerCont
     let session_id = ctx.current_session_id();
     let category = tool_category(tool_name);
 
-    if !is_tool_exposed(tool_name, cfg.teza_access_level, cfg.system_access_level) {
+    if !is_tool_exposed_for_config(tool_name, &cfg) {
         let msg = format!(
             "Công cụ '{tool_name}' chưa được cấp quyền (Teza={}, System={}).",
             cfg.teza_access_level.as_str(),
@@ -2483,6 +2555,20 @@ async fn execute_mcp_tool_call(tool_name: &str, args: Value, ctx: &McpServerCont
         "win_write_file" => tool_win_write_file(&args, &cfg, &session_id, ctx).await,
         "win_run_powershell" => tool_win_run_powershell(&args, &cfg, &session_id, ctx).await,
         "win_open_path" => tool_win_open_path(&args, &cfg, &session_id, ctx).await,
+
+        // ---- Obsidian Vault Tools ----
+        "obsidian_search_notes" => wrap_auto(
+            tool_obsidian_search_notes(&args, &cfg, ctx).await,
+            "Tìm ghi chú Obsidian",
+        ),
+        "obsidian_read_note" => wrap_auto(
+            tool_obsidian_read_note(&args, &cfg, ctx).await,
+            "Đọc ghi chú Obsidian",
+        ),
+        "obsidian_write_note" => tool_obsidian_write_note(&args, &cfg, &session_id, ctx).await,
+        "obsidian_append_daily_note" => {
+            tool_obsidian_append_daily_note(&args, &cfg, &session_id, ctx).await
+        }
 
         _ => Err((
             "blocked".to_string(),
@@ -2594,11 +2680,7 @@ async fn maybe_require_approval(
         } else {
             tool_name
         };
-        if !is_tool_exposed(
-            canonical_tool,
-            live_cfg.teza_access_level,
-            live_cfg.system_access_level,
-        ) {
+        if !is_tool_exposed_for_config(canonical_tool, &live_cfg) {
             return Err((
                 "blocked".to_string(),
                 summary,
@@ -2883,12 +2965,26 @@ async fn tool_get_messages(args: &Value, ctx: &McpServerContext) -> Result<(Stri
     let thread_id = req_str(args, "thread_id")?;
     let limit = opt_usize(args, "limit").unwrap_or(40).clamp(1, 150);
     let before_ts = opt_i64(args, "before_ts").map(normalize_ts_ms);
+    let include_recalled = opt_bool(args, "include_recalled").unwrap_or(false);
 
     let msgs = {
         let store = ctx.deps.store.lock().await;
-        store
-            .load_messages(&thread_id, before_ts, limit)
-            .map_err(|e| e.to_string())?
+        let fetch_limit = if include_recalled {
+            limit
+        } else {
+            (limit.saturating_mul(2)).min(250)
+        };
+        let mut loaded = store
+            .load_messages(&thread_id, before_ts, fetch_limit)
+            .map_err(|e| e.to_string())?;
+        if !include_recalled {
+            loaded.retain(|m| !m.is_recalled);
+            if loaded.len() > limit {
+                let excess = loaded.len() - limit;
+                loaded.drain(0..excess);
+            }
+        }
+        loaded
     };
     let items: Vec<Value> = msgs.iter().map(message_compact_json).collect();
     Ok((
@@ -2911,17 +3007,25 @@ async fn tool_search_messages(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let limit = opt_usize(args, "limit").unwrap_or(30).clamp(1, 100);
+    let include_recalled = opt_bool(args, "include_recalled").unwrap_or(false);
 
     let (messages, matching_threads) = {
         let store = ctx.deps.store.lock().await;
-        let fetch_limit = if thread_filter.is_some() { 200 } else { limit };
+        let fetch_limit = if thread_filter.is_some() || !include_recalled {
+            200
+        } else {
+            limit
+        };
         let mut hits = store
             .search_messages(&query, fetch_limit)
             .map_err(|e| e.to_string())?;
+        if !include_recalled {
+            hits.retain(|m| !m.is_recalled);
+        }
         if let Some(ref tid) = thread_filter {
             hits.retain(|m| m.thread_id == *tid);
-            hits.truncate(limit);
         }
+        hits.truncate(limit);
         let q_norm = strip_vi_accents(&query);
         let threads: Vec<ThreadDto> = store
             .list_threads(FolderFilter::All)
@@ -3709,9 +3813,13 @@ async fn tool_recall_or_delete_message(
         }
         let (updated, orphans) = {
             let mut store = ctx.deps.store.lock().await;
-            let orphans = store
-                .cleanup_orphaned_media_for_msg(&msg.thread_id, &msg.msg_id)
-                .unwrap_or_default();
+            let orphans = if !store.get_keep_recalled_messages() {
+                store
+                    .cleanup_orphaned_media_for_msg(&msg.thread_id, &msg.msg_id)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let updated = store
                 .mark_recalled(&msg.thread_id, &msg.msg_id)
                 .map_err(|e| (decision.audit_str().into(), summary.clone(), e.to_string()))?
@@ -5245,6 +5353,682 @@ async fn tool_win_open_path(
 }
 
 // ============================================================================
+// Group D: Obsidian Vault Tools (27–30)
+// ============================================================================
+
+const MAX_OBSIDIAN_SCAN_FILES: usize = 4_000;
+const MAX_OBSIDIAN_WRITE_BYTES: usize = 1024 * 1024; // 1 MiB
+
+fn validate_obsidian_vault_root(
+    cfg: &AiConfig,
+    workspace_dir: &Path,
+    teza_data_root: &Path,
+) -> Result<PathBuf, String> {
+    let raw = sanitize_obsidian_vault_path(&cfg.obsidian_vault_path);
+    if raw.is_empty() {
+        return Err(
+            "Chưa cấu hình thư mục Obsidian Vault. Hãy vào Cài đặt AI để chọn thư mục kho ghi chú Obsidian."
+                .into(),
+        );
+    }
+    let resolved = resolve_path_safely(Path::new(&raw))?;
+    if is_path_forbidden(&resolved, workspace_dir, teza_data_root) {
+        return Err(format!(
+            "Thư mục Obsidian Vault bị chặn bởi chính sách bảo vệ hệ thống/Teza: {}",
+            resolved.display()
+        ));
+    }
+    if !resolved.is_dir() {
+        return Err(format!(
+            "Thư mục Obsidian Vault không tồn tại hoặc không phải thư mục: {}",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+fn normalize_vault_rel_display(vault_root: &Path, full_path: &Path) -> String {
+    let rel = full_path.strip_prefix(vault_root).unwrap_or(full_path);
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+fn resolve_obsidian_subpath(
+    vault_root: &Path,
+    raw_rel: &str,
+    ensure_markdown: bool,
+    workspace_dir: &Path,
+    teza_data_root: &Path,
+) -> Result<(PathBuf, String), String> {
+    let clean = validate_raw_path_chars(raw_rel)?;
+    let trimmed = clean.trim_start_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return Err("Đường dẫn ghi chú Obsidian không được để trống".into());
+    }
+    let mut rel_str = trimmed.replace('\\', "/");
+    if ensure_markdown {
+        let lower = rel_str.to_ascii_lowercase();
+        if !lower.ends_with(".md") {
+            if let Some(ext) = Path::new(&rel_str).extension().and_then(|e| e.to_str()) {
+                if !ext.is_empty() && !ext.eq_ignore_ascii_case("md") && !ext.contains(' ') {
+                    return Err("Công cụ Obsidian chỉ hỗ trợ tệp Markdown (.md)".into());
+                }
+            }
+            rel_str.push_str(".md");
+        }
+    }
+    let rel_path = Path::new(&rel_str);
+    if rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err("Đường dẫn ghi chú Obsidian phải nằm bên trong thư mục Vault (không dùng '..' hay đường dẫn tuyệt đối)".into());
+    }
+    if let Some(first_seg) = rel_path.components().next() {
+        let seg_lower = first_seg.as_os_str().to_string_lossy().to_ascii_lowercase();
+        if matches!(seg_lower.as_str(), ".obsidian" | ".git" | ".trash") {
+            return Err("Không được phép thao tác trực tiếp lên thư mục ẩn hệ thống của Obsidian (.obsidian/.git/.trash)".into());
+        }
+    }
+
+    let joined = vault_root.join(rel_path);
+    let resolved = resolve_path_safely(&joined)?;
+    if !path_starts_with_ci(&resolved, vault_root) {
+        return Err("Đường dẫn ghi chú vượt ra ngoài thư mục Obsidian Vault (bị chặn)".into());
+    }
+    if is_path_forbidden(&resolved, workspace_dir, teza_data_root) {
+        return Err("Đường dẫn bị chặn bởi chính sách bảo vệ hệ thống/Teza".into());
+    }
+    let rel_display = normalize_vault_rel_display(vault_root, &resolved);
+    Ok((resolved, rel_display))
+}
+
+fn collect_vault_markdown_files(scan_root: &Path, vault_root: &Path) -> Vec<(PathBuf, String, u64, i64)> {
+    let mut stack = vec![scan_root.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry_res in rd {
+            if files.len() >= MAX_OBSIDIAN_SCAN_FILES {
+                return files;
+            }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            let path = entry.path();
+            if ft.is_dir() {
+                if name.starts_with('.')
+                    || matches!(lower.as_str(), "node_modules" | ".obsidian" | ".trash" | ".git")
+                {
+                    continue;
+                }
+                stack.push(path);
+            } else if ft.is_file() && lower.ends_with(".md") {
+                let meta = entry.metadata().ok();
+                let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let modified_ts = meta
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let rel = normalize_vault_rel_display(vault_root, &path);
+                files.push((path, rel, size_bytes, modified_ts));
+            }
+        }
+    }
+    files
+}
+
+fn extract_markdown_tags_and_wikilinks(content: &str) -> (Vec<String>, Vec<String>) {
+    let mut tags: Vec<String> = Vec::new();
+    let mut wikilinks: Vec<String> = Vec::new();
+    let mut in_fence = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        // Extract [[wikilinks]]
+        let mut rest = line;
+        while let Some(start) = rest.find("[[") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find("]]") else {
+                break;
+            };
+            let raw_link = after[..end].trim();
+            let target = raw_link
+                .split('|')
+                .next()
+                .unwrap_or(raw_link)
+                .split('#')
+                .next()
+                .unwrap_or(raw_link)
+                .trim();
+            if !target.is_empty() && !wikilinks.iter().any(|x| x.eq_ignore_ascii_case(target)) {
+                wikilinks.push(target.to_string());
+                if wikilinks.len() >= 100 {
+                    break;
+                }
+            }
+            rest = &after[end + 2..];
+        }
+
+        // Extract inline #tags (not markdown headings like `# Heading`)
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'#' {
+                let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'(';
+                if prev_ok && i + 1 < bytes.len() && bytes[i + 1] != b'#' && !bytes[i + 1].is_ascii_whitespace() {
+                    let tail = &line[i + 1..];
+                    let tag_len = tail
+                        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '/')))
+                        .unwrap_or(tail.len());
+                    if tag_len > 0 {
+                        let tag = format!("#{}", &tail[..tag_len]);
+                        if !tags.iter().any(|x| x.eq_ignore_ascii_case(&tag)) && tags.len() < 100 {
+                            tags.push(tag);
+                        }
+                        i += 1 + tag_len;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    (tags, wikilinks)
+}
+
+async fn tool_obsidian_search_notes(
+    args: &Value,
+    cfg: &AiConfig,
+    ctx: &McpServerContext,
+) -> Result<(String, Value), String> {
+    let vault_root = validate_obsidian_vault_root(cfg, &ctx.workspace_dir, &ctx.paths.root)?;
+    let query = opt_str(args, "query").map(str::trim).unwrap_or("").to_string();
+    let folder_opt = opt_str(args, "folder")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let limit = opt_usize(args, "limit").unwrap_or(20).clamp(1, 100);
+
+    let scan_root = if let Some(ref folder) = folder_opt {
+        let (sub_dir, _) = resolve_obsidian_subpath(
+            &vault_root,
+            folder,
+            false,
+            &ctx.workspace_dir,
+            &ctx.paths.root,
+        )?;
+        if !sub_dir.is_dir() {
+            return Err(format!("Không tìm thấy thư mục con trong Vault: {folder}"));
+        }
+        sub_dir
+    } else {
+        vault_root.clone()
+    };
+
+    let vault_clone = vault_root.clone();
+    let q_clone = query.clone();
+    let (results, total_scanned) = tokio::task::spawn_blocking(move || {
+        let mut files = collect_vault_markdown_files(&scan_root, &vault_clone);
+        let total = files.len();
+        files.sort_by_key(|a| std::cmp::Reverse(a.3));
+
+        let q_norm = strip_vi_accents(&q_clone);
+        let mut matched: Vec<Value> = Vec::new();
+        for (path, rel, size_bytes, modified_ts) in files {
+            if matched.len() >= limit {
+                break;
+            }
+            let title = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| rel.clone());
+
+            if q_norm.is_empty() {
+                matched.push(json!({
+                    "relative_path": rel,
+                    "title": title,
+                    "size_bytes": size_bytes,
+                    "modified_ts": modified_ts,
+                }));
+                continue;
+            }
+
+            let title_match = strip_vi_accents(&rel).contains(&q_norm);
+            let mut snippet: Option<String> = None;
+            let mut matched_line: Option<usize> = None;
+
+            if size_bytes <= MAX_WIN_READ_BYTES_CAP as u64 {
+                if let Ok(raw_text) = std::fs::read_to_string(&path) {
+                    for (idx, line) in raw_text.lines().enumerate() {
+                        if strip_vi_accents(line).contains(&q_norm) {
+                            matched_line = Some(idx + 1);
+                            snippet = Some(truncate_chars(line.trim(), 220));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if title_match || snippet.is_some() {
+                matched.push(json!({
+                    "relative_path": rel,
+                    "title": title,
+                    "matched_line": matched_line,
+                    "snippet": snippet,
+                    "size_bytes": size_bytes,
+                    "modified_ts": modified_ts,
+                }));
+            }
+        }
+        (matched, total)
+    })
+    .await
+    .map_err(|e| format!("Lỗi quét Obsidian Vault: {e}"))?;
+
+    let summary = if query.is_empty() {
+        format!("Liệt kê {} ghi chú gần nhất trong Obsidian Vault", results.len())
+    } else {
+        format!(
+            "Tìm Obsidian '{}': {} kết quả",
+            truncate_chars(&query, 60),
+            results.len()
+        )
+    };
+    Ok((
+        summary,
+        json!({
+            "vault_path": file_dialog::normalize_os_display_path(&vault_root).to_string_lossy(),
+            "query": query,
+            "total_notes_scanned": total_scanned,
+            "count": results.len(),
+            "notes": results,
+        }),
+    ))
+}
+
+async fn tool_obsidian_read_note(
+    args: &Value,
+    cfg: &AiConfig,
+    ctx: &McpServerContext,
+) -> Result<(String, Value), String> {
+    let vault_root = validate_obsidian_vault_root(cfg, &ctx.workspace_dir, &ctx.paths.root)?;
+    let raw_note = req_str(args, "note")?;
+    let max_bytes = opt_usize(args, "max_bytes")
+        .unwrap_or(MAX_WIN_READ_BYTES_DEFAULT)
+        .clamp(1, MAX_WIN_READ_BYTES_CAP);
+
+    let (direct_path, direct_rel) = resolve_obsidian_subpath(
+        &vault_root,
+        &raw_note,
+        true,
+        &ctx.workspace_dir,
+        &ctx.paths.root,
+    )?;
+
+    let vault_clone = vault_root.clone();
+    let raw_note_clone = raw_note.clone();
+    let (target_path, rel_path) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, String), String> {
+        if direct_path.is_file() {
+            return Ok((direct_path, direct_rel));
+        }
+        // Fallback: look up by note title (file stem) across vault when user gave a bare note name
+        if !raw_note_clone.contains('/') && !raw_note_clone.contains('\\') {
+            let wanted_stem = raw_note_clone
+                .strip_suffix(".md")
+                .or_else(|| raw_note_clone.strip_suffix(".MD"))
+                .unwrap_or(&raw_note_clone)
+                .trim()
+                .to_ascii_lowercase();
+            let mut files = collect_vault_markdown_files(&vault_clone, &vault_clone);
+            files.sort_by_key(|a| std::cmp::Reverse(a.3));
+            for (p, rel, _, _) in files {
+                let stem = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if stem == wanted_stem {
+                    return Ok((p, rel));
+                }
+            }
+        }
+        Err(format!("Không tìm thấy ghi chú Obsidian: {raw_note_clone}"))
+    })
+    .await
+    .map_err(|e| format!("Lỗi tìm ghi chú Obsidian: {e}"))??;
+
+    let path_for_read = target_path.clone();
+    let (content, truncated, size_bytes, modified_ts) = tokio::task::spawn_blocking(move || -> Result<(String, bool, u64, i64), String> {
+        let meta = std::fs::metadata(&path_for_read)
+            .map_err(|e| format!("Không đọc được thông tin ghi chú: {e}"))?;
+        let size_bytes = meta.len();
+        let modified_ts = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let bytes = std::fs::read(&path_for_read)
+            .map_err(|e| format!("Không đọc được ghi chú Obsidian: {e}"))?;
+        let truncated = bytes.len() > max_bytes;
+        let slice = if truncated { &bytes[..max_bytes] } else { &bytes[..] };
+        let content = String::from_utf8_lossy(slice).into_owned();
+        Ok((content, truncated, size_bytes, modified_ts))
+    })
+    .await
+    .map_err(|e| format!("Lỗi đọc ghi chú Obsidian: {e}"))??;
+
+    let title = target_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| rel_path.clone());
+    let (tags, wikilinks) = extract_markdown_tags_and_wikilinks(&content);
+
+    Ok((
+        format!("Đọc ghi chú Obsidian: {rel_path}"),
+        json!({
+            "relative_path": rel_path,
+            "title": title,
+            "content": content,
+            "truncated": truncated,
+            "tags": tags,
+            "wikilinks": wikilinks,
+            "size_bytes": size_bytes,
+            "modified_ts": modified_ts,
+        }),
+    ))
+}
+
+async fn tool_obsidian_write_note(
+    args: &Value,
+    cfg: &AiConfig,
+    session_id: &str,
+    ctx: &McpServerContext,
+) -> Result<(ApprovalOutcome, String, Value), (String, String, String)> {
+    let vault_root = validate_obsidian_vault_root(cfg, &ctx.workspace_dir, &ctx.paths.root)
+        .map_err(|e| ("blocked".into(), "Ghi ghi chú Obsidian".into(), e))?;
+    let raw_note = req_str(args, "note")
+        .map_err(|e| ("auto".into(), "Ghi ghi chú Obsidian".into(), e))?;
+    let content = args
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ("auto".into(), "Ghi ghi chú Obsidian".into(), "Thiếu tham số 'content'".into()))?;
+    if content.len() > MAX_OBSIDIAN_WRITE_BYTES {
+        return Err((
+            "blocked".into(),
+            format!("Ghi chú quá lớn: {raw_note}"),
+            "Nội dung ghi chú vượt quá giới hạn 1 MiB.".into(),
+        ));
+    }
+    let mode = opt_str(args, "mode")
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "create".to_string());
+    if !matches!(mode.as_str(), "create" | "append" | "overwrite") {
+        return Err((
+            "auto".into(),
+            "Ghi ghi chú Obsidian".into(),
+            format!("Chế độ ghi không hợp lệ (chỉ hỗ trợ create/append/overwrite): {mode}"),
+        ));
+    }
+
+    let (resolved, rel_path) = resolve_obsidian_subpath(
+        &vault_root,
+        &raw_note,
+        true,
+        &ctx.workspace_dir,
+        &ctx.paths.root,
+    )
+    .map_err(|e| ("blocked".into(), format!("Chặn ghi chú Obsidian: {raw_note}"), e))?;
+
+    if mode == "create" && resolved.exists() {
+        return Err((
+            "auto".into(),
+            format!("Ghi chú đã tồn tại: {rel_path}"),
+            format!("Ghi chú '{rel_path}' đã tồn tại. Dùng mode='append' hoặc mode='overwrite' nếu muốn cập nhật."),
+        ));
+    }
+
+    let display_path = file_dialog::normalize_os_display_path(&resolved)
+        .to_string_lossy()
+        .into_owned();
+    let summary = format!("Ghi Obsidian ({mode}): {rel_path}");
+    let need_approval = cfg.system_access_level != SystemAccessLevel::Full
+        && cfg.teza_access_level != TezaAccessLevel::Autonomous;
+
+    let decision = maybe_require_approval(
+        ctx,
+        need_approval,
+        session_id,
+        "obsidian_write_note",
+        "obsidian_write_note",
+        "system",
+        "medium",
+        "Ghi ghi chú Obsidian".into(),
+        summary.clone(),
+        json!({
+            "path": display_path,
+            "relative_path": rel_path,
+            "mode": mode,
+            "content_preview": truncate_chars(content, 1200),
+            "bytes": content.len(),
+        }),
+    )
+    .await?;
+
+    let target = resolved.clone();
+    let body = content.to_string();
+    let mode_clone = mode.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Không tạo được thư mục trong Obsidian Vault: {e}"))?;
+        }
+        if mode_clone == "append" && target.exists() {
+            use std::io::Write;
+            let needs_newline = std::fs::read(&target)
+                .ok()
+                .is_some_and(|b| !b.is_empty() && !b.ends_with(b"\n"));
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&target)
+                .map_err(|e| format!("Không mở được ghi chú để ghi nối: {e}"))?;
+            if needs_newline {
+                f.write_all(b"\n")
+                    .map_err(|e| format!("Lỗi ghi nối ghi chú: {e}"))?;
+            }
+            f.write_all(body.as_bytes())
+                .map_err(|e| format!("Lỗi ghi nối ghi chú: {e}"))?;
+        } else {
+            std::fs::write(&target, body.as_bytes())
+                .map_err(|e| format!("Không ghi được ghi chú Obsidian: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| (decision.audit_str().into(), summary.clone(), format!("Lỗi tác vụ ghi Obsidian: {e}")))?
+    .map_err(|e| (decision.audit_str().into(), summary.clone(), e))?;
+
+    Ok((
+        decision,
+        summary,
+        json!({
+            "ok": true,
+            "relative_path": rel_path,
+            "path": display_path,
+            "mode": mode,
+            "bytes_written": content.len(),
+        }),
+    ))
+}
+
+fn is_valid_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+async fn tool_obsidian_append_daily_note(
+    args: &Value,
+    cfg: &AiConfig,
+    session_id: &str,
+    ctx: &McpServerContext,
+) -> Result<(ApprovalOutcome, String, Value), (String, String, String)> {
+    let vault_root = validate_obsidian_vault_root(cfg, &ctx.workspace_dir, &ctx.paths.root)
+        .map_err(|e| ("blocked".into(), "Ghi Daily Note Obsidian".into(), e))?;
+    let content = req_str(args, "content")
+        .map_err(|e| ("auto".into(), "Ghi Daily Note Obsidian".into(), e))?;
+    if content.len() > MAX_OBSIDIAN_WRITE_BYTES {
+        return Err((
+            "blocked".into(),
+            "Daily Note quá lớn".into(),
+            "Nội dung ghi vào Daily Note vượt quá giới hạn 1 MiB.".into(),
+        ));
+    }
+    let heading = opt_str(args, "heading")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let (today_date, time_stamp) = local_iso_date_and_hhmm();
+    let date_str = match opt_str(args, "date").map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => {
+            if !is_valid_iso_date(d) {
+                return Err((
+                    "auto".into(),
+                    "Ghi Daily Note Obsidian".into(),
+                    "Tham số 'date' phải đúng định dạng YYYY-MM-DD.".into(),
+                ));
+            }
+            d.to_string()
+        }
+        None => today_date,
+    };
+
+    // Detect existing Daily Notes folder in vault (prefer existing root file, then common daily folders)
+    let rel_candidate = {
+        let root_file = vault_root.join(format!("{date_str}.md"));
+        if root_file.is_file() {
+            format!("{date_str}.md")
+        } else {
+            let detected_folder = ["Daily Notes", "Daily", "Journal", "Nhật ký"]
+                .iter()
+                .find(|dir| vault_root.join(dir).is_dir())
+                .copied();
+            match detected_folder {
+                Some(dir) => format!("{dir}/{date_str}.md"),
+                None => format!("{date_str}.md"),
+            }
+        }
+    };
+
+    let (resolved, rel_path) = resolve_obsidian_subpath(
+        &vault_root,
+        &rel_candidate,
+        true,
+        &ctx.workspace_dir,
+        &ctx.paths.root,
+    )
+    .map_err(|e| ("blocked".into(), "Chặn ghi Daily Note Obsidian".into(), e))?;
+
+    let entry_block = match heading {
+        Some(ref h) => format!("\n## {h} ({time_stamp})\n{content}\n"),
+        None => format!("\n- [{time_stamp}] {content}\n"),
+    };
+
+    let display_path = file_dialog::normalize_os_display_path(&resolved)
+        .to_string_lossy()
+        .into_owned();
+    let summary = format!("Ghi nối Daily Note Obsidian: {rel_path}");
+    let need_approval = cfg.system_access_level != SystemAccessLevel::Full
+        && cfg.teza_access_level != TezaAccessLevel::Autonomous;
+
+    let decision = maybe_require_approval(
+        ctx,
+        need_approval,
+        session_id,
+        "obsidian_append_daily_note",
+        "obsidian_append_daily_note",
+        "system",
+        "medium",
+        "Ghi vào Daily Note Obsidian".into(),
+        summary.clone(),
+        json!({
+            "path": display_path,
+            "relative_path": rel_path,
+            "mode": "append",
+            "date": date_str,
+            "content_preview": truncate_chars(entry_block.trim(), 1200),
+        }),
+    )
+    .await?;
+
+    let target = resolved.clone();
+    let date_header = format!("# {date_str}\n");
+    let block_clone = entry_block.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        use std::io::Write;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Không tạo được thư mục Daily Notes: {e}"))?;
+        }
+        let existed = target.exists();
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&target)
+            .map_err(|e| format!("Không mở được Daily Note: {e}"))?;
+        if !existed {
+            f.write_all(date_header.as_bytes())
+                .map_err(|e| format!("Lỗi tạo Daily Note: {e}"))?;
+        }
+        f.write_all(block_clone.as_bytes())
+            .map_err(|e| format!("Lỗi ghi nối Daily Note: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| (decision.audit_str().into(), summary.clone(), format!("Lỗi tác vụ ghi Daily Note: {e}")))?
+    .map_err(|e| (decision.audit_str().into(), summary.clone(), e))?;
+
+    Ok((
+        decision,
+        summary,
+        json!({
+            "ok": true,
+            "relative_path": rel_path,
+            "path": display_path,
+            "date": date_str,
+            "bytes_appended": entry_block.len(),
+        }),
+    ))
+}
+
+// ============================================================================
 // Argument & Time Helpers
 // ============================================================================
 
@@ -5953,6 +6737,7 @@ mod tests {
         let cfg = AiConfig {
             teza_access_level: TezaAccessLevel::Autonomous,
             zeroclaw_allowed_thread_ids: vec!["t-allowed".to_string()],
+            obsidian_vault_path: String::new(),
             ..AiConfig::default()
         };
         let (root, bridge, addr, store_arc, _, events) = spawn_test_bridge("t3_scope", cfg).await;
@@ -6325,5 +7110,168 @@ mod tests {
 
         bridge.stop().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn obsidian_vault_tools_search_read_write_daily_and_jail_security() {
+        let vault_parent = make_temp_dir("obsidian-vault");
+        let vault_dir = vault_parent.join("MyVault");
+        std::fs::create_dir_all(vault_dir.join("Daily Notes")).unwrap();
+        std::fs::create_dir_all(vault_dir.join("Projects")).unwrap();
+        std::fs::create_dir_all(vault_dir.join(".obsidian")).unwrap();
+        std::fs::write(
+            vault_dir.join("Projects").join("Teza.md"),
+            "# Teza\nGhi chú #teza và liên kết [[Roadmap|Kế hoạch]]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vault_dir.join(".obsidian").join("workspace.json"),
+            "{}",
+        )
+        .unwrap();
+
+        let cfg = AiConfig {
+            enabled: true,
+            teza_access_level: TezaAccessLevel::Autonomous,
+            system_access_level: SystemAccessLevel::Safe,
+            obsidian_vault_path: vault_dir.to_string_lossy().into_owned(),
+            ..AiConfig::default()
+        };
+        let (root, bridge, addr, _store, _ai_cfg, _events) =
+            spawn_test_bridge("obsidian-mcp", cfg).await;
+        let token = bridge.bearer_token.clone();
+
+        // 1. tools/list exposes all 4 obsidian_* tools
+        let (st_list, list_resp) = post_mcp(
+            addr,
+            &token,
+            &json!({ "jsonrpc": "2.0", "id": 100, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert_eq!(st_list, 200);
+        let names: Vec<String> = list_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect();
+        for tool in OBSIDIAN_TOOLS {
+            assert!(names.contains(&tool.to_string()), "missing {tool}");
+        }
+
+        // 2. obsidian_search_notes finds Teza.md (accent-insensitive) & skips .obsidian
+        let (st_s, resp_s) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "obsidian_search_notes",
+                    "arguments": { "query": "Ke hoach" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_s, 200);
+        assert!(resp_s["result"].get("isError").is_none());
+        let search_json: Value =
+            serde_json::from_str(resp_s["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(search_json["count"], 1);
+        assert_eq!(search_json["notes"][0]["relative_path"], "Projects/Teza.md");
+
+        // 3. obsidian_read_note resolves by bare title & extracts tags + wikilinks
+        let (st_r, resp_r) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "obsidian_read_note",
+                    "arguments": { "note": "Teza" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_r, 200);
+        let read_json: Value =
+            serde_json::from_str(resp_r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(read_json["relative_path"], "Projects/Teza.md");
+        assert_eq!(read_json["tags"][0], "#teza");
+        assert_eq!(read_json["wikilinks"][0], "Roadmap");
+
+        // 4. obsidian_write_note blocks path traversal & .obsidian writes
+        for bad in ["../escape.md", ".obsidian/hack.md", "script.ps1"] {
+            let (_, resp_bad) = post_mcp(
+                addr,
+                &token,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 103,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "obsidian_write_note",
+                        "arguments": { "note": bad, "content": "nope", "mode": "create" }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(resp_bad["result"]["isError"], true, "expected reject for {bad}");
+        }
+
+        // 5. obsidian_write_note create + append works inside vault
+        let (_, resp_w) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "tools/call",
+                "params": {
+                    "name": "obsidian_write_note",
+                    "arguments": {
+                        "note": "Projects/NewNote",
+                        "content": "# New Note\nHello",
+                        "mode": "create"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(resp_w["result"].get("isError").is_none());
+        assert!(vault_dir.join("Projects").join("NewNote.md").is_file());
+
+        // 6. obsidian_append_daily_note detects existing `Daily Notes/` folder & writes YYYY-MM-DD.md
+        let (_, resp_d) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 105,
+                "method": "tools/call",
+                "params": {
+                    "name": "obsidian_append_daily_note",
+                    "arguments": {
+                        "date": "2026-11-29",
+                        "heading": "Tóm tắt nhóm",
+                        "content": "- Hoàn thành kiểm thử Obsidian"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(resp_d["result"].get("isError").is_none());
+        let daily_text =
+            std::fs::read_to_string(vault_dir.join("Daily Notes").join("2026-11-29.md")).unwrap();
+        assert!(daily_text.contains("# 2026-11-29"));
+        assert!(daily_text.contains("Tóm tắt nhóm"));
+        assert!(daily_text.contains("Hoàn thành kiểm thử Obsidian"));
+
+        bridge.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&vault_parent);
     }
 }

@@ -420,6 +420,21 @@ pub fn strip_vi_accents(input: &str) -> String {
     out
 }
 
+/// Formats an epoch timestamp (seconds or milliseconds) into a local-time,
+/// filename-safe `YYYY-MM-DD_HH-MM-SS` string. Falls back to the current local
+/// clock when `ts_ms <= 0` or out of representable range.
+pub fn format_local_filename_timestamp(ts_ms: i64) -> String {
+    let norm_ms = parser::normalize_ts_ms(ts_ms);
+    let dt = if norm_ms > 0 {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(norm_ms)
+            .map(|utc| utc.with_timezone(&chrono::Local))
+            .unwrap_or_else(chrono::Local::now)
+    } else {
+        chrono::Local::now()
+    };
+    dt.format("%Y-%m-%d_%H-%M-%S").to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,5 +580,19 @@ mod tests {
         assert!(!is_korean_choseong_query("ㅏㅓㅗㅜ")); // vowels, not choseong
         assert!(!is_korean_choseong_query("ㄳ")); // compound jongseong, not choseong
         assert!(!is_korean_choseong_query("hello"));
+    }
+
+    #[test]
+    fn format_local_filename_timestamp_formats_seconds_ms_and_fallback() {
+        let from_ms = format_local_filename_timestamp(1_764_430_205_000);
+        let from_secs = format_local_filename_timestamp(1_764_430_205);
+        assert_eq!(from_ms, from_secs);
+        assert_eq!(from_ms.len(), 19);
+        assert_eq!(&from_ms[4..5], "-");
+        assert_eq!(&from_ms[7..8], "-");
+        assert_eq!(&from_ms[10..11], "_");
+        assert_eq!(&from_ms[13..14], "-");
+        assert_eq!(&from_ms[16..17], "-");
+        assert_eq!(format_local_filename_timestamp(0).len(), 19);
     }
 }

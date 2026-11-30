@@ -15,6 +15,18 @@ pub fn pick_single_file(owner_hwnd: Option<usize>) -> Result<Option<PathBuf>, St
     }
 }
 
+pub fn pick_multiple_files(owner_hwnd: Option<usize>) -> Result<Vec<PathBuf>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::run_open_multi_dialog(owner_hwnd)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = owner_hwnd;
+        Err("Chọn tệp bản địa hiện chỉ hỗ trợ Windows; hãy kéo thả tệp vào cửa sổ".into())
+    }
+}
+
 pub fn pick_save_file(
     owner_hwnd: Option<usize>,
     suggested_name: &str,
@@ -1026,6 +1038,394 @@ pub fn resolve_download_filename_and_ext(
     (final_name, resolved_ext)
 }
 
+/// Optional conversation context used when naming downloaded images so untitled,
+/// placeholder, caption-derived, or CDN-hashed images get clean, collision-free names.
+#[derive(Debug, Clone, Default)]
+pub struct ImageDownloadNamingContext<'a> {
+    pub thread_title: Option<&'a str>,
+    pub msg_attachment_name: Option<&'a str>,
+    pub ts_ms: Option<i64>,
+    pub same_second_index: Option<usize>,
+}
+
+fn strip_vi_char_preserve_case(ch: char) -> char {
+    match ch {
+        'À' | 'Á' | 'Ạ' | 'Ả' | 'Ã' | 'Â' | 'Ầ' | 'Ấ' | 'Ậ' | 'Ẩ' | 'Ẫ' | 'Ă' | 'Ằ' | 'Ắ'
+        | 'Ặ' | 'Ẳ' | 'Ẵ' | 'Ä' | 'Å' | 'Ā' => 'A',
+        'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
+        | 'ặ' | 'ẳ' | 'ẵ' | 'ä' | 'å' | 'ā' => 'a',
+        'Ç' => 'C',
+        'ç' => 'c',
+        'Đ' => 'D',
+        'đ' => 'd',
+        'È' | 'É' | 'Ẹ' | 'Ẻ' | 'Ẽ' | 'Ê' | 'Ề' | 'Ế' | 'Ệ' | 'Ể' | 'Ễ' | 'Ë' | 'Ē' => 'E',
+        'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' | 'ë' | 'ē' => 'e',
+        'Ì' | 'Í' | 'Ị' | 'Ỉ' | 'Ĩ' | 'Î' | 'Ï' | 'Ī' => 'I',
+        'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' | 'î' | 'ï' | 'ī' => 'i',
+        'Ñ' => 'N',
+        'ñ' => 'n',
+        'Ò' | 'Ó' | 'Ọ' | 'Ỏ' | 'Õ' | 'Ô' | 'Ồ' | 'Ố' | 'Ộ' | 'Ổ' | 'Ỗ' | 'Ơ' | 'Ờ' | 'Ớ'
+        | 'Ợ' | 'Ở' | 'Ỡ' | 'Ö' | 'Ø' | 'Ō' => 'O',
+        'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ'
+        | 'ợ' | 'ở' | 'ỡ' | 'ö' | 'ø' | 'ō' => 'o',
+        'Ù' | 'Ú' | 'Ụ' | 'Ủ' | 'Ũ' | 'Ư' | 'Ừ' | 'Ứ' | 'Ự' | 'Ử' | 'Ữ' | 'Û' | 'Ü' | 'Ū' => {
+            'U'
+        }
+        'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' | 'û' | 'ü' | 'ū' => {
+            'u'
+        }
+        'Ỳ' | 'Ý' | 'Ỵ' | 'Ỷ' | 'Ỹ' | 'Ÿ' => 'Y',
+        'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' | 'ÿ' => 'y',
+        other => other,
+    }
+}
+
+/// Converts a conversation title into a clean, ASCII-only underscore slug while
+/// preserving original capitalization (e.g., `"Nhóm Kế Toán"` -> `"Nhom_Ke_Toan"`).
+pub fn slugify_ascii_preserve_case(raw: &str, max_len: usize) -> String {
+    if max_len == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_len));
+    let mut prev_sep = true;
+    for ch in raw.chars() {
+        // Ignore NFD combining diacritical marks so decomposed Vietnamese stays attached.
+        if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            continue;
+        }
+        let mapped = strip_vi_char_preserve_case(ch);
+        if mapped.is_ascii_alphanumeric() {
+            out.push(mapped);
+            prev_sep = false;
+        } else if !prev_sep {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.len() <= max_len {
+        return out;
+    }
+    let cut = &out[..max_len];
+    if let Some(last_sep) = cut.rfind('_') {
+        if last_sep >= max_len / 2 {
+            return cut[..last_sep].to_string();
+        }
+    }
+    cut.trim_end_matches('_').to_string()
+}
+
+/// Formats a conversation title for media filenames:
+/// - Vietnamese/Latin titles become clean ASCII slugs preserving case (`"Nhóm Kế Toán"` -> `"Nhom_Ke_Toan"`).
+/// - Purely non-Latin titles (e.g., Korean `"개발팀"`, Japanese `"開発"`, Chinese `"财务部"`)
+///   preserve Unicode letters/digits joined by `_` instead of dropping to `"Teza"`.
+pub fn slugify_thread_title_for_filename(raw: &str, max_chars: usize) -> String {
+    let ascii = slugify_ascii_preserve_case(raw, max_chars);
+    if !ascii.is_empty() {
+        return ascii;
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut prev_sep = true;
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            if count >= max_chars {
+                break;
+            }
+            out.push(ch);
+            count += 1;
+            prev_sep = false;
+        } else if !prev_sep && count < max_chars {
+            out.push('_');
+            count += 1;
+            prev_sep = true;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn is_sticker_id_stem(stem: &str) -> bool {
+    let lower = stem.trim().to_ascii_lowercase();
+    lower.starts_with("sticker_")
+        && lower.len() > 8
+        && lower[8..].bytes().all(|b| b.is_ascii_digit() || b == b'_')
+}
+
+fn is_uuid_like(s: &str) -> bool {
+    if s.len() != 36 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' && b != b'_' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_cdn_hash_or_random_image_stem(stem: &str) -> bool {
+    let s = stem.trim();
+    if s.is_empty() {
+        return true;
+    }
+    // Pure long numeric ID or epoch ms (e.g., `1732891234567`, `682391283912839128`).
+    if s.len() >= 13 && s.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    // Pure long hex hash (MD5/SHA1/SHA256/CDN hash, >= 16 hex chars).
+    if s.len() >= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    // UUID (`8-4-4-4-12`).
+    if is_uuid_like(s) {
+        return true;
+    }
+    // Platform CDN image name `z<10+ digits>_<8+ hex>` (e.g., `z5948123984123_a9f3e21b4c8d7e6f`).
+    let lower = s.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix('z') {
+        if let Some((digits, tail)) = rest.split_once('_') {
+            if digits.len() >= 10
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && tail.len() >= 8
+                && tail.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return true;
+            }
+        }
+    }
+    // Trailing `_<16+ hex>` or `-<16+ hex>` CDN hash segment.
+    if let Some((_, tail)) = lower.rsplit_once(['_', '-']) {
+        if tail.len() >= 16 && tail.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_generic_image_stem(stem: &str) -> bool {
+    let trimmed = stem.trim();
+    if trimmed.is_empty() || is_generic_placeholder_name(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "picture"
+            | "pic"
+            | "img"
+            | "clipboard"
+            | "clipboard-image"
+            | "clipboard_image"
+            | "pasted"
+            | "pasted-image"
+            | "pasted_image"
+            | "teza_image"
+            | "unnamed"
+            | "noname"
+            | "unknown"
+            | "default"
+            | "thumb"
+            | "thumbnail"
+            | "original"
+            | "ori"
+            | "hd"
+            | "normal"
+            | "preview"
+    ) {
+        return true;
+    }
+    // Match generic words with short copy suffix such as `image_1`, `photo-02`, `clipboard (1)`,
+    // while intentionally preserving camera names like `IMG_4821` or `DSC_0012`.
+    let base = if let Some(stripped) = lower.strip_suffix(')') {
+        if let Some((head, num)) = stripped.rsplit_once('(') {
+            if !num.is_empty() && num.len() <= 3 && num.bytes().all(|b| b.is_ascii_digit()) {
+                head.trim()
+            } else {
+                lower.as_str()
+            }
+        } else {
+            lower.as_str()
+        }
+    } else if let Some((head, tail)) = lower.rsplit_once(['_', '-', ' ']) {
+        if !tail.is_empty() && tail.len() <= 2 && tail.bytes().all(|b| b.is_ascii_digit()) {
+            head.trim()
+        } else {
+            lower.as_str()
+        }
+    } else {
+        lower.as_str()
+    };
+    base != lower.as_str()
+        && matches!(
+            base,
+            "image"
+                | "photo"
+                | "picture"
+                | "pic"
+                | "clipboard"
+                | "clipboard-image"
+                | "clipboard_image"
+                | "pasted"
+                | "pasted-image"
+                | "pasted_image"
+                | "teza-image"
+                | "teza_image"
+                | "untitled"
+                | "download"
+                | "attachment"
+                | "hình ảnh"
+                | "ảnh"
+        )
+}
+
+fn candidate_is_sticker_id(raw: &str) -> bool {
+    let seg = raw.trim().rsplit(['/', '\\']).next().unwrap_or(raw.trim());
+    let stem = seg.rsplit_once('.').map(|(s, _)| s).unwrap_or(seg);
+    is_sticker_id_stem(stem)
+}
+
+fn is_meaningful_original_media_name(raw: &str, expected_family: MediaFamily) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+        return false;
+    }
+    let seg = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let Some((stem, ext)) = seg.rsplit_once('.') else {
+        return false;
+    };
+    if !is_plausible_extension(ext) || media_family_of(ext) != expected_family {
+        return false;
+    }
+    let stem_clean = stem.trim().trim_end_matches('.');
+    if stem_clean.is_empty() || stem_clean.chars().count() > 80 {
+        return false;
+    }
+    if is_sticker_id_stem(stem_clean)
+        || is_generic_image_stem(stem_clean)
+        || is_cdn_hash_or_random_image_stem(stem_clean)
+    {
+        return false;
+    }
+    true
+}
+
+/// Resolves a download filename with smart contextual naming for conversation media
+/// (images, videos, and voice/audio messages):
+/// - Documents/archives and identified stickers keep `resolve_download_filename_and_ext`.
+/// - Media with a meaningful original filename (`bao_cao.png`, `IMG_4821.jpg`, `clip.mp4`, ...)
+///   keeps its original filename.
+/// - Untitled/placeholder/caption/CDN-hash images, videos, and voice messages are named cleanly
+///   as `<Thread_Title>_YYYY-MM-DD_HH-MM-SS[_NN].<true_ext>` (falling back to `Teza`).
+pub fn resolve_image_download_filename_and_ext(
+    suggested_name: &str,
+    content_disposition_name: Option<&str>,
+    url: &str,
+    final_url: &str,
+    mime: &str,
+    bytes: &[u8],
+    ctx: &ImageDownloadNamingContext<'_>,
+) -> (String, Option<String>) {
+    let (base_name, base_ext) = resolve_download_filename_and_ext(
+        suggested_name,
+        content_disposition_name,
+        url,
+        final_url,
+        mime,
+        bytes,
+    );
+
+    let media_family = base_ext
+        .as_deref()
+        .map(media_family_of)
+        .unwrap_or(MediaFamily::Other);
+    if !matches!(
+        media_family,
+        MediaFamily::Image | MediaFamily::Video | MediaFamily::Audio
+    ) {
+        return (base_name, base_ext);
+    }
+
+    // Preserve explicit sticker IDs (e.g., `sticker_12_345.webp`).
+    if candidate_is_sticker_id(suggested_name)
+        || ctx
+            .msg_attachment_name
+            .is_some_and(candidate_is_sticker_id)
+        || content_disposition_name.is_some_and(candidate_is_sticker_id)
+    {
+        return (base_name, base_ext);
+    }
+
+    // Priority 1: keep meaningful original filename when present.
+    if is_meaningful_original_media_name(suggested_name, media_family) {
+        return (base_name, base_ext);
+    }
+    if let Some(att_name) = ctx.msg_attachment_name {
+        if is_meaningful_original_media_name(att_name, media_family) {
+            return resolve_download_filename_and_ext(
+                att_name,
+                content_disposition_name,
+                url,
+                final_url,
+                mime,
+                bytes,
+            );
+        }
+    }
+    if let Some(cd_name) = content_disposition_name {
+        if is_meaningful_original_media_name(cd_name, media_family) {
+            return resolve_download_filename_and_ext(
+                cd_name,
+                Some(cd_name),
+                url,
+                final_url,
+                mime,
+                bytes,
+            );
+        }
+    }
+
+    // Priority 2: generate clean contextual filename `<Thread_Slug>_YYYY-MM-DD_HH-MM-SS[_NN].<ext>`.
+    // Prefer actual sniffed/MIME extension within the same media family over stale CDN extensions.
+    let matches_family = |e: &str| {
+        let f = media_family_of(e);
+        f == media_family
+            || (matches!(media_family, MediaFamily::Video | MediaFamily::Audio)
+                && matches!(f, MediaFamily::Video | MediaFamily::Audio))
+    };
+    let true_ext = sniff_extension_from_bytes(bytes)
+        .filter(|e| matches_family(e))
+        .map(str::to_string)
+        .or_else(|| {
+            extension_from_mime(mime)
+                .filter(|e| matches_family(e))
+                .map(str::to_string)
+        })
+        .or(base_ext);
+
+    let prefix = ctx
+        .thread_title
+        .map(|t| slugify_thread_title_for_filename(t, 40))
+        .filter(|s| !s.is_empty() && !(s.len() >= 10 && s.bytes().all(|b| b.is_ascii_digit())))
+        .unwrap_or_else(|| "Teza".to_string());
+    let ts_str = zalo_core::chat::format_local_filename_timestamp(ctx.ts_ms.unwrap_or(0));
+    let stem = match ctx.same_second_index {
+        Some(idx) if idx > 0 => format!("{prefix}_{ts_str}_{idx:02}"),
+        _ => format!("{prefix}_{ts_str}"),
+    };
+    let final_name = sanitize_suggested_filename_preserving_ext(&stem, true_ext.as_deref());
+    (final_name, true_ext)
+}
+
 pub fn ensure_save_path_extension(path: PathBuf, expected_ext: Option<&str>) -> PathBuf {
     let Some(ext) = expected_ext
         .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
@@ -1431,6 +1831,7 @@ mod win32 {
 
     const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
     const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
     const OFN_EXPLORER: u32 = 0x0008_0000;
@@ -1783,6 +2184,84 @@ mod win32 {
         } else {
             Ok(Some(chosen))
         }
+    }
+
+    pub(super) fn parse_multiselect_utf16_buffer(buf: &[u16]) -> Result<Vec<PathBuf>, String> {
+        let mut parts: Vec<String> = Vec::new();
+        let mut start = 0usize;
+        while start < buf.len() {
+            let rel_end = buf[start..].iter().position(|&c| c == 0);
+            let Some(len) = rel_end else {
+                break;
+            };
+            if len == 0 {
+                break;
+            }
+            let s = String::from_utf16(&buf[start..start + len]).map_err(|e| e.to_string())?;
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+            start += len + 1;
+        }
+        match parts.len() {
+            0 => Ok(Vec::new()),
+            1 => Ok(vec![PathBuf::from(&parts[0])]),
+            _ => {
+                let dir = PathBuf::from(&parts[0]);
+                Ok(parts[1..].iter().map(|name| dir.join(name)).collect())
+            }
+        }
+    }
+
+    pub fn run_open_multi_dialog(owner_hwnd: Option<usize>) -> Result<Vec<PathBuf>, String> {
+        let filter_str =
+            "Tất cả tệp (*.*)\0*.*\0Hình ảnh (*.png;*.jpg;*.jpeg;*.webp;*.gif)\0*.png;*.jpg;*.jpeg;*.webp;*.gif\0\0";
+        let filter: Vec<u16> = filter_str.encode_utf16().collect();
+        let title: Vec<u16> = "Chọn một hoặc nhiều tệp/ảnh để gửi\0"
+            .encode_utf16()
+            .collect();
+        let mut file_buf = vec![0u16; 65_536];
+
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: owner_hwnd.map(|h| h as *mut c_void).unwrap_or(null_mut()),
+            h_instance: null_mut(),
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: null(),
+            lpstr_title: title.as_ptr(),
+            flags: OFN_NOCHANGEDIR
+                | OFN_PATHMUSTEXIST
+                | OFN_FILEMUSTEXIST
+                | OFN_EXPLORER
+                | OFN_ALLOWMULTISELECT,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: null(),
+            l_cust_data: 0,
+            lpfn_hook: null_mut(),
+            lp_template_name: null(),
+            pv_reserved: null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok == 0 {
+            let err_code = unsafe { CommDlgExtendedError() };
+            if err_code == 0 {
+                return Ok(Vec::new());
+            }
+            return Err(format!("Hộp thoại chọn nhiều tệp lỗi (mã {err_code})"));
+        }
+        parse_multiselect_utf16_buffer(&file_buf)
     }
 }
 
@@ -2490,5 +2969,276 @@ mod tests {
         assert_eq!(none_cfg.effective_ext, None);
         assert_eq!(none_cfg.lpstr_def_ext, None);
         assert_eq!(none_cfg.filter_str, "Tất cả tệp (*.*)\0*.*\0\0");
+    }
+
+    #[test]
+    fn slugify_ascii_preserve_case_handles_vietnamese_symbols_and_truncation() {
+        assert_eq!(
+            slugify_ascii_preserve_case("Nhóm Kế Toán", 40),
+            "Nhom_Ke_Toan"
+        );
+        assert_eq!(
+            slugify_ascii_preserve_case("Đội Kỹ Thuật - Q4/2026!", 40),
+            "Doi_Ky_Thuat_Q4_2026"
+        );
+        assert_eq!(
+            slugify_ascii_preserve_case("🔥 Team Dự Án (Nội Bộ)", 40),
+            "Team_Du_An_Noi_Bo"
+        );
+        assert_eq!(
+            slugify_ascii_preserve_case("Cloud của tôi", 40),
+            "Cloud_cua_toi"
+        );
+        // NFD decomposed Vietnamese ("Hoà" with combining grave accent)
+        assert_eq!(
+            slugify_ascii_preserve_case("Hoa\u{0300} Bi\u{0300}nh", 40),
+            "Hoa_Binh"
+        );
+        // Non-Latin only falls back to empty (caller substitutes "Teza")
+        assert_eq!(slugify_ascii_preserve_case("개발팀 🔥", 40), "");
+        // Truncates cleanly on word boundary when > max_len
+        assert_eq!(
+            slugify_ascii_preserve_case("Nhóm Kế Toán Tổng Hợp Dự Án Chiến Lược 2026", 24),
+            "Nhom_Ke_Toan_Tong_Hop"
+        );
+    }
+
+    #[test]
+    fn resolve_image_download_filename_applies_contextual_naming_and_preserves_meaningful_originals() {
+        let jpeg_hdr = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let webp_hdr = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+        let png_hdr = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let ts = 1_764_430_205_000_i64;
+        let expected_ts = zalo_core::chat::format_local_filename_timestamp(ts);
+
+        let ctx_single = ImageDownloadNamingContext {
+            thread_title: Some("Nhóm Kế Toán"),
+            msg_attachment_name: Some("image.jpg"),
+            ts_ms: Some(ts),
+            same_second_index: None,
+        };
+
+        // 1. Placeholder `image.jpg` -> `<Thread>_YYYY-MM-DD_HH-MM-SS.jpg`
+        let (name1, ext1) = resolve_image_download_filename_and_ext(
+            "image.jpg",
+            None,
+            "https://photo-stal-6.zdn.vn/a/blob",
+            "https://photo-stal-6.zdn.vn/a/blob",
+            "image/jpeg",
+            &jpeg_hdr,
+            &ctx_single,
+        );
+        assert_eq!(name1, format!("Nhom_Ke_Toan_{expected_ts}.jpg"));
+        assert_eq!(ext1.as_deref(), Some("jpg"));
+
+        // 2. Caption text without image ext -> replaced with clean contextual name
+        let (name_cap, ext_cap) = resolve_image_download_filename_and_ext(
+            "Gửi anh ảnh hóa đơn hôm nay nhé ạ",
+            None,
+            "https://photo-stal-6.zdn.vn/a/pic.jpg",
+            "https://photo-stal-6.zdn.vn/a/pic.jpg",
+            "image/jpeg",
+            &jpeg_hdr,
+            &ctx_single,
+        );
+        assert_eq!(name_cap, format!("Nhom_Ke_Toan_{expected_ts}.jpg"));
+        assert_eq!(ext_cap.as_deref(), Some("jpg"));
+
+        // 3. CDN hash name with WebP bytes under `.jpg` -> replaced + adopts true `.webp` ext
+        let (name_hash, ext_hash) = resolve_image_download_filename_and_ext(
+            "z5948123984123_a9f3e21b4c8d7e6f0123456789abcdef.jpg",
+            None,
+            "https://photo-stal-6.zdn.vn/a/z5948123984123_a9f3e21b4c8d7e6f.jpg",
+            "https://photo-stal-6.zdn.vn/a/z5948123984123_a9f3e21b4c8d7e6f.jpg",
+            "image/webp",
+            webp_hdr,
+            &ctx_single,
+        );
+        assert_eq!(name_hash, format!("Nhom_Ke_Toan_{expected_ts}.webp"));
+        assert_eq!(ext_hash.as_deref(), Some("webp"));
+
+        // 4. Multi-photo album in same second -> `_02` suffix prevents collisions
+        let ctx_album = ImageDownloadNamingContext {
+            thread_title: Some("Đội Kỹ Thuật"),
+            msg_attachment_name: Some("Hình ảnh"),
+            ts_ms: Some(ts),
+            same_second_index: Some(2),
+        };
+        let (name_alb, ext_alb) = resolve_image_download_filename_and_ext(
+            "Hình ảnh",
+            None,
+            "https://photo-stal-6.zdn.vn/a/blob",
+            "https://photo-stal-6.zdn.vn/a/blob",
+            "image/png",
+            png_hdr,
+            &ctx_album,
+        );
+        assert_eq!(name_alb, format!("Doi_Ky_Thuat_{expected_ts}_02.png"));
+        assert_eq!(ext_alb.as_deref(), Some("png"));
+
+        // 5. Meaningful original filenames (`bao_cao_Q4.png`, `IMG_4821.jpg`) are preserved
+        let (name_orig, ext_orig) = resolve_image_download_filename_and_ext(
+            "bao_cao_Q4.png",
+            None,
+            "https://photo-stal-6.zdn.vn/a/blob",
+            "https://photo-stal-6.zdn.vn/a/blob",
+            "image/png",
+            png_hdr,
+            &ctx_single,
+        );
+        assert_eq!(name_orig, "bao_cao_Q4.png");
+        assert_eq!(ext_orig.as_deref(), Some("png"));
+
+        let (name_cam, _) = resolve_image_download_filename_and_ext(
+            "IMG_4821.jpg",
+            None,
+            "https://photo-stal-6.zdn.vn/a/blob",
+            "https://photo-stal-6.zdn.vn/a/blob",
+            "image/jpeg",
+            &jpeg_hdr,
+            &ctx_single,
+        );
+        assert_eq!(name_cam, "IMG_4821.jpg");
+
+        // 6. When WebView native Save passes generic `"image"` but stored msg has meaningful original name -> recover original!
+        let ctx_with_orig = ImageDownloadNamingContext {
+            thread_title: Some("Nhóm Kế Toán"),
+            msg_attachment_name: Some("Hoa_don_T11.png"),
+            ts_ms: Some(ts),
+            same_second_index: None,
+        };
+        let (name_rec, ext_rec) = resolve_image_download_filename_and_ext(
+            "image",
+            None,
+            "https://photo-stal-6.zdn.vn/a/blob",
+            "https://photo-stal-6.zdn.vn/a/blob",
+            "image/png",
+            png_hdr,
+            &ctx_with_orig,
+        );
+        assert_eq!(name_rec, "Hoa_don_T11.png");
+        assert_eq!(ext_rec.as_deref(), Some("png"));
+
+        // 7. Identified stickers keep their sticker ID + true extension
+        let (name_stk, ext_stk) = resolve_image_download_filename_and_ext(
+            "sticker_12_345.png",
+            None,
+            "https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid=345",
+            "https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid=345",
+            "image/webp",
+            webp_hdr,
+            &ctx_single,
+        );
+        assert_eq!(name_stk, "sticker_12_345.webp");
+        assert_eq!(ext_stk.as_deref(), Some("webp"));
+
+        // 8. Non-image documents stay completely untouched
+        let (name_doc, ext_doc) = resolve_image_download_filename_and_ext(
+            "Check NAD Change PN.xlsx",
+            None,
+            "https://file-stal-9.dlfl.vn/gr/abc/blob",
+            "https://file-stal-9.dlfl.vn/gr/abc/blob",
+            "application/octet-stream",
+            b"",
+            &ctx_single,
+        );
+        assert_eq!(name_doc, "Check NAD Change PN.xlsx");
+        assert_eq!(ext_doc.as_deref(), Some("xlsx"));
+
+        // 9. Missing/numeric-only thread title falls back cleanly to `Teza`
+        let ctx_fallback = ImageDownloadNamingContext {
+            thread_title: Some("8491234567890"),
+            msg_attachment_name: None,
+            ts_ms: Some(ts),
+            same_second_index: None,
+        };
+        let (name_fb, _) = resolve_image_download_filename_and_ext(
+            "teza-image",
+            None,
+            "https://photo-stal-6.zdn.vn/a/blob",
+            "https://photo-stal-6.zdn.vn/a/blob",
+            "image/jpeg",
+            &jpeg_hdr,
+            &ctx_fallback,
+        );
+        assert_eq!(name_fb, format!("Teza_{expected_ts}.jpg"));
+
+        // 10. Generic video & voice placeholders also get contextual `<Thread>_YYYY-MM-DD_HH-MM-SS.<ext>`
+        let mp4_hdr = [0, 0, 0, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2'];
+        let (name_vid, ext_vid) = resolve_image_download_filename_and_ext(
+            "teza-video",
+            None,
+            "https://video-stal-11.dlmd.me/v/raw",
+            "https://video-stal-11.dlmd.me/v/raw",
+            "video/mp4",
+            &mp4_hdr,
+            &ctx_single,
+        );
+        assert_eq!(name_vid, format!("Nhom_Ke_Toan_{expected_ts}.mp4"));
+        assert_eq!(ext_vid.as_deref(), Some("mp4"));
+
+        let (name_voice, ext_voice) = resolve_image_download_filename_and_ext(
+            "teza-voice",
+            None,
+            "https://voice-stal.dlmd.me/v/raw",
+            "https://voice-stal.dlmd.me/v/raw",
+            "audio/aac",
+            b"",
+            &ctx_single,
+        );
+        assert_eq!(name_voice, format!("Nhom_Ke_Toan_{expected_ts}.aac"));
+        assert_eq!(ext_voice.as_deref(), Some("aac"));
+
+        // Meaningful original video filename is preserved
+        let (name_orig_vid, _) = resolve_image_download_filename_and_ext(
+            "demo_product_v2.mp4",
+            None,
+            "https://video-stal-11.dlmd.me/v/raw",
+            "https://video-stal-11.dlmd.me/v/raw",
+            "video/mp4",
+            &mp4_hdr,
+            &ctx_single,
+        );
+        assert_eq!(name_orig_vid, "demo_product_v2.mp4");
+
+        // 11. Purely non-Latin (Korean/CJK) thread titles preserve Unicode instead of collapsing to `Teza`
+        let ctx_ko = ImageDownloadNamingContext {
+            thread_title: Some("개발팀 🔥"),
+            msg_attachment_name: Some("image.jpg"),
+            ts_ms: Some(ts),
+            same_second_index: None,
+        };
+        let (name_ko, _) = resolve_image_download_filename_and_ext(
+            "image.jpg",
+            None,
+            "https://photo-stal-6.zdn.vn/a/blob",
+            "https://photo-stal-6.zdn.vn/a/blob",
+            "image/jpeg",
+            &jpeg_hdr,
+            &ctx_ko,
+        );
+        assert_eq!(name_ko, format!("개발팀_{expected_ts}.jpg"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn parse_multiselect_utf16_buffer_handles_single_and_multiple_files() {
+        let single: Vec<u16> = "C:\\Temp\\photo.png\0\0".encode_utf16().collect();
+        assert_eq!(
+            win32::parse_multiselect_utf16_buffer(&single).unwrap(),
+            vec![PathBuf::from(r"C:\Temp\photo.png")]
+        );
+        let multi: Vec<u16> = "C:\\Temp\0a.png\0b.pdf\0\0".encode_utf16().collect();
+        assert_eq!(
+            win32::parse_multiselect_utf16_buffer(&multi).unwrap(),
+            vec![
+                PathBuf::from(r"C:\Temp\a.png"),
+                PathBuf::from(r"C:\Temp\b.pdf"),
+            ]
+        );
+        let empty: Vec<u16> = "\0\0".encode_utf16().collect();
+        assert!(win32::parse_multiselect_utf16_buffer(&empty)
+            .unwrap()
+            .is_empty());
     }
 }

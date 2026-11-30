@@ -1467,6 +1467,7 @@ pub struct HistorySyncReport {
     pub applied_messages: usize,
     pub deleted_messages: usize,
     pub deleted_threads: usize,
+    pub deleted_thread_ids: Vec<String>,
     pub orphaned_local_paths: Vec<String>,
     pub uploaded_delta_id: Option<String>,
     pub new_last_history_sync_ts: i64,
@@ -3862,6 +3863,7 @@ impl GDriveClient {
             applied_messages: 0,
             deleted_messages: 0,
             deleted_threads: 0,
+            deleted_thread_ids: Vec::new(),
             orphaned_local_paths: Vec::new(),
             uploaded_delta_id: None,
             new_last_history_sync_ts: effective_last_history_sync_ts,
@@ -3909,6 +3911,11 @@ impl GDriveClient {
             report.applied_messages += import_rep.applied_messages;
             report.deleted_messages += import_rep.deleted_messages;
             report.deleted_threads += import_rep.deleted_threads;
+            for tid in import_rep.deleted_thread_ids {
+                if !report.deleted_thread_ids.iter().any(|id| id == &tid) {
+                    report.deleted_thread_ids.push(tid);
+                }
+            }
             report
                 .orphaned_local_paths
                 .extend(import_rep.orphaned_local_paths);
@@ -5776,12 +5783,17 @@ mod tests {
             .unwrap();
         assert_eq!(rep_b1.applied_messages, 4);
 
-        // Device A recalls OLD m1, deletes OLD m2 locally, and deletes OLD thread t_gone
+        // Device A recalls OLD m1 (in explicit wipe mode), deletes OLD m2 locally, and deletes OLD thread t_gone
         {
             let mut a = store_a.lock().await;
+            a.set_keep_recalled_messages(false).unwrap();
             a.mark_recalled("t1", "m1").unwrap();
             assert!(a.delete_message("t1", "m2").unwrap());
             let _ = a.delete_thread("t_gone").unwrap();
+        }
+        {
+            let b = store_b.lock().await;
+            b.set_keep_recalled_messages(false).unwrap();
         }
 
         // Cycle 2 on Device A: exports recall & tombstones WITHOUT jumping server-clock history watermark!

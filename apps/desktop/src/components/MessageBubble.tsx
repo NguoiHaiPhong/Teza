@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Ban,
@@ -60,6 +60,7 @@ import {
   isBlobUrl,
   isDataImageUrl,
   isDataUrl,
+  isExternalLinkMessageType,
   isRemoteMediaUrl,
   normalizeMediaRequestUrl,
 } from "../utils/mediaCache";
@@ -364,6 +365,7 @@ function renderLinkedText(
   highlightQuery?: string,
   largeEmoticons = false,
   allowAll = true,
+  onOpenExternal?: (url: string) => void,
 ) {
   const parts = splitTextLinks(text);
   return parts.map((part, idx) =>
@@ -373,6 +375,16 @@ function renderLinkedText(
         href={part.url}
         target="_blank"
         rel="noreferrer"
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (selectMode) return;
+          if (onOpenExternal) {
+            onOpenExternal(part.url!);
+          } else {
+            void bridge.openExternalUrl(part.url!);
+          }
+        }}
         className="underline underline-offset-2 hover:opacity-80"
         style={{ color: isOutgoing ? "var(--link-out)" : "var(--link-in)" }}
       >
@@ -400,6 +412,7 @@ function renderLinkedText(
 function isImageAttachment(msg: MessageDto, normalizedUrl: string): boolean {
   if (!normalizedUrl) return false;
   if (isStickerMessage(msg, normalizedUrl)) return false;
+  if (isExternalLinkMessageType(msg.msg_type)) return false;
   const t = msg.msg_type.toLowerCase();
   if (t.includes("photo") || t === "2" || t.includes("gif")) {
     return (
@@ -489,10 +502,18 @@ export const MessageBubble = memo(function MessageBubble({
     setMediaRetryKey(0);
   }, [msg.attachment_url, msg.msg_type]);
   const normalizedAttachmentUrl = normalizeMediaRequestUrl(msg.attachment_url);
+  const trimmedRecalledRaw = (msg.text || "").trim();
+  const isRecalledTombstoneOnly =
+    msg.is_recalled &&
+    (!trimmedRecalledRaw || trimmedRecalledRaw === "[Tin nhắn đã thu hồi]") &&
+    !normalizedAttachmentUrl &&
+    !msg.attachment_name &&
+    !msg.quote;
+  const showArchivedRecalledBody = msg.is_recalled && !isRecalledTombstoneOnly;
   const hasVisibleTranslation = Boolean(translation?.text && !translation?.skipped);
   const isReplaced = Boolean(replaceWithTranslation && hasVisibleTranslation && !showOriginal);
-  const reminderData = !msg.is_recalled ? parseReminderPayload(msg) : null;
-  const pollData = !msg.is_recalled && !reminderData ? parsePollPayload(msg) : null;
+  const reminderData = !isRecalledTombstoneOnly ? parseReminderPayload(msg) : null;
+  const pollData = !isRecalledTombstoneOnly && !reminderData ? parsePollPayload(msg) : null;
   const sparsePollId =
     pollData && pollData.poll_id > 0 && pollData.options.length === 0 ? pollData.poll_id : 0;
   const pollClosedFlag = Boolean(
@@ -555,17 +576,18 @@ export const MessageBubble = memo(function MessageBubble({
       setNewPollOption("");
     }
   }, [pollClosedFlag, pollData?.poll_id]);
-  const callData = !msg.is_recalled && !reminderData && !pollData ? parseCallPayload(msg) : null;
+  const callData =
+    !isRecalledTombstoneOnly && !reminderData && !pollData ? parseCallPayload(msg) : null;
   const isRichCard = Boolean(reminderData || pollData || callData);
   const isBuzz = !isRichCard && isBuzzMessage(msg);
   const isStickerKind =
-    !msg.is_recalled && !isRichCard && isStickerMessage(msg, normalizedAttachmentUrl);
+    !isRecalledTombstoneOnly && !isRichCard && isStickerMessage(msg, normalizedAttachmentUrl);
   const isVoiceKind =
-    !msg.is_recalled && !isRichCard && isVoiceAttachment(msg, normalizedAttachmentUrl);
+    !isRecalledTombstoneOnly && !isRichCard && isVoiceAttachment(msg, normalizedAttachmentUrl);
   const isVideoKind =
-    !msg.is_recalled && !isRichCard && isVideoAttachment(msg, normalizedAttachmentUrl);
+    !isRecalledTombstoneOnly && !isRichCard && isVideoAttachment(msg, normalizedAttachmentUrl);
   const isImageKind =
-    !msg.is_recalled &&
+    !isRecalledTombstoneOnly &&
     !isRichCard &&
     !isVoiceKind &&
     !isVideoKind &&
@@ -577,29 +599,66 @@ export const MessageBubble = memo(function MessageBubble({
   const isImage = isImageKind && !mediaError;
   const isMediaFailed = isAnyMediaKind && mediaError;
   const nonMediaAction =
-    !msg.is_recalled && !isRichCard && !isAnyMediaKind
+    !isRecalledTombstoneOnly && !isRichCard && !isAnyMediaKind
       ? classifyNonMediaAttachment(msg)
       : "none";
+  const isExternalLinkType = isExternalLinkMessageType(msg.msg_type);
+  const rawBodyTextForLink = getDisplayBodyText(msg);
+  const primaryTextLinkUrl = useMemo(() => {
+    if (!isExternalLinkType || !rawBodyTextForLink) return "";
+    const found = splitTextLinks(rawBodyTextForLink).find((p) => Boolean(p.url));
+    return found?.url ? normalizeMediaRequestUrl(found.url) : "";
+  }, [isExternalLinkType, rawBodyTextForLink]);
+  const msgTypeLower = (msg.msg_type || "").toLowerCase();
+  const isImageLikeExternalFallback =
+    /\.(?:png|jpe?g|webp|gif|bmp|avif)(?:[?#]|$)/i.test(normalizedAttachmentUrl) ||
+    msgTypeLower.includes("ecard") ||
+    msgTypeLower.includes("recommended");
+  const externalLinkTargetUrl =
+    primaryTextLinkUrl ||
+    (nonMediaAction === "open_external" &&
+    isRemoteMediaUrl(normalizedAttachmentUrl) &&
+    !isImageLikeExternalFallback
+      ? normalizedAttachmentUrl
+      : "");
+  const externalLinkThumbUrl =
+    isExternalLinkType &&
+    Boolean(primaryTextLinkUrl) &&
+    isRemoteMediaUrl(normalizedAttachmentUrl) &&
+    normalizedAttachmentUrl !== primaryTextLinkUrl &&
+    !mediaError
+      ? normalizedAttachmentUrl
+      : "";
   const isExternalLinkCard =
-    nonMediaAction === "open_external" && isRemoteMediaUrl(normalizedAttachmentUrl);
+    !isRecalledTombstoneOnly &&
+    !isRichCard &&
+    !isAnyMediaKind &&
+    Boolean(externalLinkTargetUrl) &&
+    (nonMediaAction === "open_external" || Boolean(externalLinkThumbUrl));
   const isFileAttachment =
     nonMediaAction === "save_file" || nonMediaAction === "file_no_url";
-  const displayText = msg.is_recalled
+  const displayText = isRecalledTombstoneOnly
     ? msg.text
     : isReplaced && translation?.text
       ? translation.text
       : getDisplayBodyText(msg);
+  const hideRedundantExternalUrlBody =
+    isExternalLinkCard &&
+    !isReplaced &&
+    Boolean(displayText) &&
+    displayText.trim().replace(/\/+$/, "") === externalLinkTargetUrl.trim().replace(/\/+$/, "");
+  const renderedDisplayText = hideRedundantExternalUrlBody ? "" : displayText;
   const isPureEmoticon =
     emojiStyle === "retro" &&
     !msg.is_recalled &&
     !isRichCard &&
     !isBuzz &&
-    Boolean(displayText && isPureRetroEmoticonMessage(displayText));
+    Boolean(renderedDisplayText && isPureRetroEmoticonMessage(renderedDisplayText));
   const isPlainSticker =
     isSticker &&
     !msg.quote &&
     !msg.is_recalled &&
-    !displayText &&
+    !renderedDisplayText &&
     !isBuzz &&
     !(threadKind === "group" && !msg.is_outgoing && !groupedWithPrev);
   const hasTranslatableBody = Boolean(
@@ -617,7 +676,7 @@ export const MessageBubble = memo(function MessageBubble({
       isBlobUrl(normalizedAttachmentUrl));
   const canSaveMedia = Boolean(
     onSaveFile &&
-      !msg.is_recalled &&
+      !isRecalledTombstoneOnly &&
       (isImage || isVideo || isVoice || isSticker) &&
       (isRemoteMediaUrl(normalizedAttachmentUrl) ||
         isDataUrl(normalizedAttachmentUrl) ||
@@ -732,7 +791,7 @@ export const MessageBubble = memo(function MessageBubble({
   const visibleReactions = normalizeReactions(msg.reactions);
   const canInteractReactions = !selectMode && !msg.is_recalled && !msg.send_status;
   const useInlineMeta = Boolean(
-    displayText &&
+    renderedDisplayText &&
       !isBuzz &&
       !isPureEmoticon &&
       !isRichCard &&
@@ -1014,7 +1073,7 @@ export const MessageBubble = memo(function MessageBubble({
             style={{
               left: `${pickerPos.left}px`,
               top: `${pickerPos.top}px`,
-              background: "var(--bg-sidebar)",
+              background: "var(--bg-panel-solid)",
               border: "1px solid var(--border-subtle)",
             }}
           >
@@ -1073,7 +1132,7 @@ export const MessageBubble = memo(function MessageBubble({
             ? "rounded-2xl px-1 py-0.5"
             : `px-3 shadow-sm ${bubbleCornerClass}`
         } ${highlighted ? "ring-2 ring-sky-400" : ""} ${
-          msg.send_status === "sending" ? "opacity-80" : ""
+          msg.send_status === "sending" ? "opacity-80" : showArchivedRecalledBody ? "opacity-90" : ""
         }`}
         style={{
           paddingBlock: isPlainSticker ? undefined : "var(--bubble-py)",
@@ -1087,11 +1146,31 @@ export const MessageBubble = memo(function MessageBubble({
               ? "1px solid var(--danger-text)"
               : isPlainSticker
                 ? "none"
-                : msg.is_outgoing
-                  ? "1px solid var(--bubble-out-border)"
-                  : "1px solid var(--bubble-in-border)",
+                : showArchivedRecalledBody
+                  ? msg.is_outgoing
+                    ? "1px dashed var(--recalled-self-border)"
+                    : "1px dashed var(--recalled-border)"
+                  : msg.is_outgoing
+                    ? "1px solid var(--bubble-out-border)"
+                    : "1px solid var(--bubble-in-border)",
         }}
       >
+        {showArchivedRecalledBody && (
+          <div
+            className="mb-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+            style={{
+              background: msg.is_outgoing
+                ? "var(--recalled-self-bg)"
+                : "rgba(245, 158, 11, 0.16)",
+              color: msg.is_outgoing ? "var(--recalled-self-text)" : "var(--status-warn-text)",
+            }}
+            title={t("recalledArchivedTooltip")}
+          >
+            <RotateCcw className="h-3 w-3 shrink-0" />
+            <span>{t("recalledArchivedBadge")}</span>
+          </div>
+        )}
+
         {!msg.is_outgoing && threadKind === "group" && !groupedWithPrev && (
           <button
             type="button"
@@ -1105,7 +1184,7 @@ export const MessageBubble = memo(function MessageBubble({
           </button>
         )}
 
-        {!hideQuote && msg.quote && !msg.is_recalled && (
+        {!hideQuote && msg.quote && !isRecalledTombstoneOnly && (
           <button
             type="button"
             onClick={() => msg.quote?.msg_id && onJumpToMsg(msg.quote.msg_id)}
@@ -1270,21 +1349,35 @@ export const MessageBubble = memo(function MessageBubble({
         {isExternalLinkCard && (
           <button
             type="button"
-            onClick={() => handleOpenExternalLink(normalizedAttachmentUrl)}
+            onClick={() => handleOpenExternalLink(externalLinkTargetUrl)}
             title={t("openExternalBrowser")}
-            className="mb-1 flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition hover:brightness-95"
+            className="mb-1 flex w-full items-center gap-2.5 overflow-hidden rounded-xl px-3 py-2 text-left transition hover:brightness-95"
             style={{ background: "var(--card-bg)" }}
           >
-            <ExternalLink
-              className="h-4 w-4 shrink-0"
-              style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
-            />
+            {externalLinkThumbUrl ? (
+              <RelayImage
+                key={mediaRetryKey}
+                src={externalLinkThumbUrl}
+                threadId={msg.thread_id}
+                msgId={msg.msg_id}
+                alt={msg.attachment_name || extractLinkHost(externalLinkTargetUrl) || "Link"}
+                referrerPolicy="no-referrer"
+                onFallbackFail={() => setMediaError(true)}
+                className="h-11 w-11 shrink-0 rounded-lg object-cover"
+                loading="lazy"
+              />
+            ) : (
+              <ExternalLink
+                className="h-4 w-4 shrink-0"
+                style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
+              />
+            )}
             <div className="min-w-0 flex-1">
               <div className="truncate text-[13.5px] font-medium">
-                {msg.attachment_name || normalizedAttachmentUrl}
+                {msg.attachment_name || externalLinkTargetUrl}
               </div>
               <div className="truncate text-xs" style={{ color: "var(--text-secondary)" }}>
-                {extractLinkHost(normalizedAttachmentUrl) || t("openExternalBrowser")}
+                {extractLinkHost(externalLinkTargetUrl) || t("openExternalBrowser")}
               </div>
             </div>
             <span
@@ -1907,16 +2000,16 @@ export const MessageBubble = memo(function MessageBubble({
             <span className="text-[16px]">BUZZ!</span>
           </div>
         ) : (
-          displayText && (
+          renderedDisplayText && (
             <div
               className={`msg-body-text whitespace-pre-wrap wrap-anywhere ${
                 isPureEmoticon ? "py-0.5 leading-none" : "leading-[1.38]"
               } ${
-                msg.is_recalled ? "italic opacity-65" : ""
+                isRecalledTombstoneOnly ? "italic opacity-65" : ""
               } ${replaceWithTranslation && translation?.loading ? "opacity-75" : ""}`}
             >
               {renderLinkedText(
-                displayText,
+                renderedDisplayText,
                 msg.is_outgoing,
                 emojiStyle,
                 mentionMembers,
@@ -1926,6 +2019,7 @@ export const MessageBubble = memo(function MessageBubble({
                 highlightQuery,
                 isPureEmoticon,
                 threadKind === "group",
+                handleOpenExternalLink,
               )}
               {useInlineMeta && (
                 <span
@@ -1989,7 +2083,7 @@ export const MessageBubble = memo(function MessageBubble({
             ) : translation.error ? (
               <div
                 className="text-[13px]"
-                style={{ color: msg.is_outgoing ? "#fecaca" : "var(--danger-text)" }}
+                style={{ color: "var(--danger-text)" }}
               >
                 {translation.error}
               </div>
@@ -1997,7 +2091,7 @@ export const MessageBubble = memo(function MessageBubble({
               <div
                 className="text-[13px] opacity-85"
                 style={{
-                  color: msg.is_outgoing ? "rgba(255,255,255,0.86)" : "var(--text-secondary)",
+                  color: "var(--text-secondary)",
                 }}
               >
                 {translation.note}
@@ -2148,7 +2242,7 @@ export const MessageBubble = memo(function MessageBubble({
               style={{
                 left: `${menuPos.x}px`,
                 top: `${menuPos.y}px`,
-                background: "var(--bg-sidebar)",
+                background: "var(--bg-panel-solid)",
                 border: "1px solid var(--border-subtle)",
               }}
             >
@@ -2328,7 +2422,8 @@ export const MessageBubble = memo(function MessageBubble({
                   onRecall(msg);
                   setMenuPos(null);
                 }}
-                className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px] text-amber-500"
+                className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+                style={{ color: "var(--status-warn-text)" }}
               >
                 <RotateCcw className="h-3.5 w-3.5" /> {t("recallMessage")}
               </button>
@@ -2343,7 +2438,8 @@ export const MessageBubble = memo(function MessageBubble({
                   }
                   setMenuPos(null);
                 }}
-                className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px] text-rose-500"
+                className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+                style={{ color: "var(--danger-text)" }}
               >
                 <Trash2 className="h-3.5 w-3.5" /> {t("deleteOnDevice")}
               </button>

@@ -440,6 +440,31 @@ test("localized short labels and audit decision labels cover vi, en, and ko", ()
   assert.equal(getAuditDecisionTone("blocked", false), "danger");
 });
 
+test("obsidian MCP tools format display names and render write_file approval preview", () => {
+  assert.equal(formatToolDisplayName("teza__obsidian_search_notes", "vi"), "Tìm ghi chú Obsidian");
+  assert.equal(formatToolDisplayName("teza__obsidian_read_note", "en"), "Read Obsidian note");
+  assert.equal(formatToolDisplayName("teza__obsidian_write_note", "ko"), "Obsidian 노트 쓰기");
+  assert.equal(
+    formatToolDisplayName("teza__obsidian_append_daily_note", "vi"),
+    "Ghi Daily Note Obsidian",
+  );
+
+  const view = extractApprovalDetailView({
+    tool_name: "teza__obsidian_append_daily_note",
+    details: {
+      path: "D:\\Obsidian\\MyVault\\Daily Notes\\2026-11-29.md",
+      mode: "append",
+      content_preview: "## Tóm tắt Teza\n- Hoàn thành 5 mục",
+    },
+  });
+  assert.equal(view.kind, "write_file");
+  if (view.kind === "write_file") {
+    assert.equal(view.path, "D:\\Obsidian\\MyVault\\Daily Notes\\2026-11-29.md");
+    assert.equal(view.mode, "append");
+    assert.ok(view.contentPreview?.includes("Tóm tắt Teza"));
+  }
+});
+
 test("aiPermissions helper source contains zero forbidden branding or stale backend terms", () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const source = readFileSync(resolve(here, "../src/utils/aiPermissions.ts"), "utf8");

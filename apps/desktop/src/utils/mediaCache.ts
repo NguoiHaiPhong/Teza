@@ -223,10 +223,12 @@ export function isExternalLinkMessageType(msgType?: string | null): boolean {
   return (
     t === "chat.link" ||
     t === "link" ||
+    t === "38" ||
     t.endsWith(".link") ||
     t === "chat.location" ||
     t === "chat.location.new" ||
     t === "location" ||
+    t === "43" ||
     t === "chat.recommended" ||
     t === "recommended" ||
     t === "chat.ecard" ||

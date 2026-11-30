@@ -60,7 +60,18 @@
   --menu-hover: rgba(229, 195, 108, 0.1);
 
   --danger-bg: rgba(220, 38, 38, 0.15);
-  --danger-text: #e5a0a0;
+  --danger-text: #f87171;
+  --bg-panel-solid: #161411;
+  --status-success-text: #4ade80;
+  --status-warn-text: #fbbf24;
+  --status-info-text: #60a5fa;
+  --status-purple-text: #c4b5fd;
+  --recalled-border: rgba(255, 255, 255, 0.28);
+  --recalled-self-border: rgba(255, 255, 255, 0.38);
+  --recalled-self-bg: rgba(255, 255, 255, 0.14);
+  --recalled-self-text: rgba(255, 255, 255, 0.88);
+  --rail-badge-bg: rgba(229, 195, 108, 0.18);
+  --rail-badge-text: #f3e6be;
 }
 
 [data-theme="night-blue"] {
@@ -113,7 +124,18 @@
   --menu-hover: rgba(148, 163, 184, 0.1);
 
   --danger-bg: rgba(239, 68, 68, 0.14);
-  --danger-text: #e5a0a0;
+  --danger-text: #f87171;
+  --bg-panel-solid: #141d27;
+  --status-success-text: #4ade80;
+  --status-warn-text: #fbbf24;
+  --status-info-text: #60a5fa;
+  --status-purple-text: #c4b5fd;
+  --recalled-border: rgba(148, 163, 184, 0.34);
+  --recalled-self-border: rgba(255, 255, 255, 0.38);
+  --recalled-self-bg: rgba(255, 255, 255, 0.14);
+  --recalled-self-text: rgba(255, 255, 255, 0.88);
+  --rail-badge-bg: rgba(124, 183, 235, 0.2);
+  --rail-badge-text: #dbeafe;
 }
 
 [data-theme="dark"] {
@@ -166,7 +188,18 @@
   --menu-hover: rgba(255, 255, 255, 0.08);
 
   --danger-bg: rgba(239, 68, 68, 0.14);
-  --danger-text: #e5a0a0;
+  --danger-text: #f87171;
+  --bg-panel-solid: #17171a;
+  --status-success-text: #4ade80;
+  --status-warn-text: #fbbf24;
+  --status-info-text: #60a5fa;
+  --status-purple-text: #c4b5fd;
+  --recalled-border: rgba(255, 255, 255, 0.28);
+  --recalled-self-border: rgba(255, 255, 255, 0.38);
+  --recalled-self-bg: rgba(255, 255, 255, 0.14);
+  --recalled-self-text: rgba(255, 255, 255, 0.88);
+  --rail-badge-bg: rgba(178, 163, 240, 0.2);
+  --rail-badge-text: #ede9fe;
 }
 
 [data-theme="light"] {
@@ -220,6 +253,24 @@
 
   --danger-bg: rgba(185, 28, 28, 0.1);
   --danger-text: #991b1b;
+  --bg-panel-solid: #f3efe7;
+  --status-success-text: #15803d;
+  --status-warn-text: #b45309;
+  --status-info-text: #1d4ed8;
+  --status-purple-text: #6d28d9;
+  --recalled-border: rgba(40, 34, 26, 0.36);
+  --recalled-self-border: rgba(22, 101, 52, 0.45);
+  --recalled-self-bg: rgba(22, 101, 52, 0.12);
+  --recalled-self-text: #1e3a24;
+  --rail-badge-bg: #2e6da4;
+  --rail-badge-text: #ffffff;
+}
+
+.scrollbar-none {
+  scrollbar-width: none;
+}
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
 }
 
 select option {

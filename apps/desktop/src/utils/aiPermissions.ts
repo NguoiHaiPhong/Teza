@@ -60,6 +60,7 @@ export interface AiConfigPermissionsFields {
   system_access_level?: SystemAccessLevel;
   zeroclaw_allowed_roots?: string[];
   zeroclaw_allowed_thread_ids?: string[];
+  obsidian_vault_path?: string;
 }
 
 export type AiConfigWithPermissions = AiConfigDto & AiConfigPermissionsFields;
@@ -425,6 +426,28 @@ const TOOL_LABELS: Readonly<Record<string, Record<UiLanguage, string>>> = {
     ko: "Windows 경로 열기",
   },
 
+  // Obsidian Vault MCP Tools
+  obsidian_search_notes: {
+    vi: "Tìm ghi chú Obsidian",
+    en: "Search Obsidian notes",
+    ko: "Obsidian 노트 검색",
+  },
+  obsidian_read_note: {
+    vi: "Đọc ghi chú Obsidian",
+    en: "Read Obsidian note",
+    ko: "Obsidian 노트 읽기",
+  },
+  obsidian_write_note: {
+    vi: "Ghi chú vào Obsidian",
+    en: "Write Obsidian note",
+    ko: "Obsidian 노트 쓰기",
+  },
+  obsidian_append_daily_note: {
+    vi: "Ghi Daily Note Obsidian",
+    en: "Append Obsidian Daily Note",
+    ko: "Obsidian 일일 노트에 추가",
+  },
+
   // ZeroClaw built-in safe & native tools
   web_search_tool: {
     vi: "Tìm kiếm web",
@@ -685,7 +708,12 @@ export function extractApprovalDetailView(
     };
   }
 
-  if (baseTool === "win_write_file" || baseTool === "file_write") {
+  if (
+    baseTool === "win_write_file" ||
+    baseTool === "file_write" ||
+    baseTool === "obsidian_write_note" ||
+    baseTool === "obsidian_append_daily_note"
+  ) {
     const path = readStringField(details, ["path", "file_path", "target_path"]) ?? "";
     const rawContent = readStringField(details, ["content", "content_preview", "preview", "text"]);
     const maxPreviewLen = 1200;

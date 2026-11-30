@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -25,7 +25,7 @@ import {
 import { useI18n } from "../i18n";
 import type { ChatFolderDto, ThreadDto, ThreadKind } from "../types";
 import { filterThreadsBySearchQuery, isImeComposingEvent } from "../utils/searchNormalize";
-import { moveArrayItem } from "../utils/threadState";
+import { filterThreadsByFolder, moveArrayItem } from "../utils/threadState";
 import { ThreadAvatar } from "./ThreadAvatar";
 
 export const FOLDER_ICON_OPTIONS: { id: string; label: string; icon: typeof Folder }[] = [
@@ -95,14 +95,31 @@ export function FolderEditorModal({
   const [dragFolderIdx, setDragFolderIdx] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const foldersRef = useRef(folders);
+  foldersRef.current = folders;
+  const wasOpenRef = useRef(false);
+  const prevInitialIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      prevInitialIdRef.current = null;
+      setConfirmDeleteId(null);
+      return;
+    }
+    const nextInitId = initialEditingFolder?.id ?? null;
+    if (wasOpenRef.current && prevInitialIdRef.current === nextInitId) {
+      return;
+    }
+    wasOpenRef.current = true;
+    prevInitialIdRef.current = nextInitId;
     setThreadSearch("");
     setThreadListTab("include");
     setDragFolderIdx(null);
+    setConfirmDeleteId(null);
     setStatusMsg(null);
     setErrorMsg(null);
     if (initialEditingFolder) {
@@ -111,10 +128,10 @@ export function FolderEditorModal({
         excluded_thread_ids: initialEditingFolder.excluded_thread_ids ?? [],
       });
     } else {
-      const nextPos = folders.reduce((m, f) => Math.max(m, f.position), 0) + 1;
+      const nextPos = foldersRef.current.reduce((m, f) => Math.max(m, f.position), 0) + 1;
       setEditing(emptyDraft(nextPos));
     }
-  }, [open, initialEditingFolder, folders.length]);
+  }, [open, initialEditingFolder]);
 
   useEffect(() => {
     if (!open || isLocked) return;
@@ -193,7 +210,7 @@ export function FolderEditorModal({
   const handleSave = async () => {
     const trimmed = editing.name.trim();
     if (!trimmed) {
-      setErrorMsg("Vui lòng nhập tên thư mục");
+      setErrorMsg(t("folderErrEmptyName"));
       return;
     }
     setSaving(true);
@@ -201,7 +218,7 @@ export function FolderEditorModal({
     setStatusMsg(null);
     try {
       await onSaveFolder({ ...editing, name: trimmed });
-      setStatusMsg(`Đã lưu thư mục "${trimmed}"`);
+      setStatusMsg(t("folderSavedStatus", { name: trimmed }));
       if (!isExisting) {
         const nextPos = folders.reduce((m, f) => Math.max(m, f.position), editing.position) + 1;
         setEditing(emptyDraft(nextPos));
@@ -221,8 +238,8 @@ export function FolderEditorModal({
       const count = await onSyncRemoteLabels();
       setStatusMsg(
         count > 0
-          ? `Đã đồng bộ ${count} thư mục phân loại từ tài khoản`
-          : "Tài khoản chưa có thẻ phân loại nào từ máy chủ",
+          ? t("folderSyncedStatus", { count })
+          : t("folderSyncedEmptyStatus"),
       );
     } catch (err) {
       setErrorMsg(String(err));
@@ -234,12 +251,14 @@ export function FolderEditorModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
-      onClick={onClose}
+      onClick={() => {
+        if (!saving) onClose();
+      }}
     >
       <div
         className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl shadow-2xl"
         style={{
-          background: "var(--bg-sidebar)",
+          background: "var(--bg-panel-solid)",
           border: "1px solid var(--border-subtle)",
           color: "var(--text-primary)",
         }}
@@ -343,7 +362,7 @@ export function FolderEditorModal({
                       {onReorderFolders && (
                         <span
                           className="cursor-grab opacity-55 hover:opacity-100"
-                          title="Kéo thả để đổi thứ tự"
+                          title={t("folderDragReorderTitle")}
                         >
                           <GripVertical className="h-3.5 w-3.5" />
                         </span>
@@ -355,6 +374,7 @@ export function FolderEditorModal({
                             ...f,
                             excluded_thread_ids: f.excluded_thread_ids ?? [],
                           });
+                          setConfirmDeleteId(null);
                           setErrorMsg(null);
                           setStatusMsg(null);
                         }}
@@ -365,10 +385,10 @@ export function FolderEditorModal({
                         </span>
                         <span className="truncate">{f.name}</span>
                         <span className="shrink-0 text-[11px] opacity-70">
-                          ({f.thread_ids.length})
+                          ({filterThreadsByFolder(threads, f.id, folders).length})
                         </span>
                       </button>
-                      {onReorderFolders && folders.length > 1 && (
+                      {onReorderFolders && folders.length > 1 && confirmDeleteId !== f.id && (
                         <div className="flex shrink-0 items-center">
                           <button
                             type="button"
@@ -390,21 +410,43 @@ export function FolderEditorModal({
                           </button>
                         </div>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void onDeleteFolder(f.id).then(() => {
-                            if (editing.id === f.id) {
-                              const nextPos = folders.reduce((m, x) => Math.max(m, x.position), 0) + 1;
-                              setEditing(emptyDraft(nextPos));
-                            }
-                          });
-                        }}
-                        title={t("deleteFolder")}
-                        className="rounded-lg p-1 opacity-70 transition hover:text-rose-400 hover:opacity-100"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      {confirmDeleteId === f.id ? (
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteId(null);
+                              void onDeleteFolder(f.id).then(() => {
+                                if (editing.id === f.id) {
+                                  const nextPos = folders.reduce((m, x) => Math.max(m, x.position), 0) + 1;
+                                  setEditing(emptyDraft(nextPos));
+                                }
+                              });
+                            }}
+                            className="rounded-md bg-rose-600 px-1.5 py-0.5 text-[11px] font-semibold text-white transition hover:bg-rose-500"
+                          >
+                            {t("webappAccountsConfirmDelete")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            title={t("cancel")}
+                            className="rounded p-0.5 opacity-75 hover:opacity-100"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(f.id)}
+                          title={t("deleteFolder")}
+                          className="rounded-lg p-1 opacity-70 transition hover:opacity-100"
+                          style={{ color: active ? "inherit" : "var(--danger-text)" }}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                     </div>
                   );
                 })
@@ -415,17 +457,23 @@ export function FolderEditorModal({
           {/* Right: Folder form */}
           <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
             {errorMsg && (
-              <div className="rounded-xl bg-rose-500/15 px-3 py-2 text-xs text-rose-300">
+              <div
+                className="rounded-xl px-3 py-2 text-xs"
+                style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+              >
                 {errorMsg}
               </div>
             )}
             {statusMsg && (
-              <div className="rounded-xl bg-emerald-500/15 px-3 py-2 text-xs text-emerald-300">
+              <div
+                className="rounded-xl bg-emerald-500/15 px-3 py-2 text-xs"
+                style={{ color: "var(--status-success-text)" }}
+              >
                 {statusMsg}
               </div>
             )}
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_auto]">
+            <div className="space-y-2.5">
               <div>
                 <label className="mb-1 block text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
                   {t("folderNameLabel")}
@@ -445,7 +493,7 @@ export function FolderEditorModal({
                 <label className="mb-1 block text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
                   {t("folderIconLabel")}
                 </label>
-                <div className="flex flex-wrap gap-1">
+                <div className="flex flex-wrap gap-1.5">
                   {FOLDER_ICON_OPTIONS.map((opt) => {
                     const Icon = opt.icon;
                     const active = editing.icon === opt.id;
@@ -526,8 +574,8 @@ export function FolderEditorModal({
                     className="rounded-lg px-2.5 py-1 text-xs font-medium transition"
                     style={{
                       background:
-                        threadListTab === "exclude" ? "rgba(244,63,94,0.22)" : "transparent",
-                      color: threadListTab === "exclude" ? "#fda4af" : "var(--text-secondary)",
+                        threadListTab === "exclude" ? "var(--danger-bg)" : "transparent",
+                      color: threadListTab === "exclude" ? "var(--danger-text)" : "var(--text-secondary)",
                     }}
                   >
                     {t("folderTabExclude", { count: (editing.excluded_thread_ids ?? []).length })}

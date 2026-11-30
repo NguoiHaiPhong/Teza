@@ -97,8 +97,11 @@ test("classifyNonMediaAttachment routes links/ecards/non-file URLs to open_exter
 
   assert.equal(isExternalLinkMessageType("chat.link"), true);
   assert.equal(isExternalLinkMessageType("link"), true);
+  assert.equal(isExternalLinkMessageType("38"), true);
+  assert.equal(isExternalLinkMessageType("share.link"), true);
   assert.equal(isExternalLinkMessageType("chat.location"), true);
   assert.equal(isExternalLinkMessageType("chat.location.new"), true);
+  assert.equal(isExternalLinkMessageType("43"), true);
   assert.equal(isExternalLinkMessageType("chat.recommended"), true);
   assert.equal(isExternalLinkMessageType("chat.ecard"), true);
   assert.equal(isExternalLinkMessageType("chat.file"), false);
