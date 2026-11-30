@@ -1,0 +1,698 @@
+//! Notifications, screen shake/capture, clipboard, translation, relay, updater, passcode, and Local API commands.
+
+use std::sync::atomic::Ordering;
+
+use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_updater::UpdaterExt;
+use zalo_core::relay::{RelayConfigSummary, RelayConfigUpdate, RelayMode};
+use zalo_core::store::{ApiAuditLogDto, ApiClientDto, CreatedApiClientDto};
+use zalo_core::translate::{
+    check_translate_relay_policy, classify_skip_reason, classify_skip_reason_for_mode,
+    is_static_non_translatable, normalize_lang_base_code, provider_name,
+    translate_api_only_with_relay, TranslateConfigSummary, TranslateConfigUpdate,
+    TranslateDetectMode, TranslateInputItem, TranslateProvider, TranslationResult,
+};
+
+use crate::commands::ai::cancel_all_ai_tokens;
+use crate::commands::webapp::hide_all_webapp_children;
+use crate::local_api;
+use crate::notify_popup;
+use crate::runtime::{
+    extract_invoke_body_bytes, graceful_shutdown_services, main_window_hwnd, restart_ws_worker,
+    AppState, NotifyToastPayload,
+};
+use crate::{clipboard, screen_shake, screenshot};
+
+#[tauri::command]
+pub(crate) async fn notify_show_popup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    payload: NotifyToastPayload,
+) -> Result<(), String> {
+    state.notify_popup.show_popup(&app, payload).await
+}
+
+#[tauri::command]
+pub(crate) async fn buzz_shake_screen() -> Result<(), String> {
+    screen_shake::trigger_screen_shake()
+}
+
+#[tauri::command]
+pub(crate) async fn notify_get_current(state: State<'_, AppState>) -> Result<Option<NotifyToastPayload>, String> {
+    Ok(state.notify_popup.get_current().await)
+}
+
+#[tauri::command]
+pub(crate) async fn notify_dismiss(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.notify_popup.dismiss_popup(&app).await
+}
+
+#[tauri::command]
+pub(crate) async fn notify_click(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<(), String> {
+    state.notify_popup.click_popup(&app, thread_id).await
+}
+
+#[tauri::command]
+pub(crate) async fn app_get_keep_recalled_messages(state: State<'_, AppState>) -> Result<bool, String> {
+    let store = state.store.lock().await;
+    Ok(store.get_keep_recalled_messages())
+}
+
+#[tauri::command]
+pub(crate) async fn app_set_keep_recalled_messages(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let store = state.store.lock().await;
+    store
+        .set_keep_recalled_messages(enabled)
+        .map_err(|e| e.to_string())?;
+    Ok(enabled)
+}
+
+pub(crate) const MAX_TRANSLATE_BATCH_ITEMS: usize = 100;
+
+pub(crate) fn validate_translate_batch_len(len: usize) -> Result<(), String> {
+    if len > MAX_TRANSLATE_BATCH_ITEMS {
+        return Err(format!(
+            "Số lượng tin nhắn cần dịch vượt quá giới hạn tối đa ({MAX_TRANSLATE_BATCH_ITEMS} tin nhắn mỗi lượt)"
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn translate_get_config(state: State<'_, AppState>) -> Result<TranslateConfigSummary, String> {
+    let cfg = state.translate_cfg.lock().await;
+    Ok(cfg.summary())
+}
+
+#[tauri::command]
+pub(crate) async fn translate_save_config(
+    state: State<'_, AppState>,
+    update: TranslateConfigUpdate,
+) -> Result<TranslateConfigSummary, String> {
+    let mut cfg = state.translate_cfg.lock().await;
+    let mut staged = cfg.clone();
+    staged.apply_update(update);
+    staged
+        .save_to_file(&state.paths.translate_file())
+        .map_err(|e| format!("Không lưu được cấu hình dịch: {e}"))?;
+    *cfg = staged;
+    Ok(cfg.summary())
+}
+
+#[tauri::command]
+pub(crate) async fn translate_messages(
+    state: State<'_, AppState>,
+    items: Vec<TranslateInputItem>,
+    target_lang: Option<String>,
+    provider: Option<TranslateProvider>,
+    force_refresh: Option<bool>,
+) -> Result<Vec<TranslationResult>, String> {
+    validate_translate_batch_len(items.len())?;
+    let cfg = state.translate_cfg.lock().await.clone();
+    let relay = state.relay_cfg.lock().await.clone();
+    let eff_provider = provider.unwrap_or(cfg.provider);
+    check_translate_relay_policy(eff_provider, &relay).map_err(|e| e.to_string())?;
+    let eff_target = target_lang
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cfg.target_lang.as_str())
+        .to_ascii_uppercase();
+    let target_base = normalize_lang_base_code(&eff_target);
+    let force = force_refresh.unwrap_or(false);
+
+    let mut results: Vec<TranslationResult> = Vec::with_capacity(items.len());
+    let mut check_cache: Vec<TranslateInputItem> = Vec::new();
+    for it in items {
+        let skip = if force {
+            is_static_non_translatable(&it.text)
+        } else {
+            classify_skip_reason_for_mode(&it.text, &eff_target, TranslateDetectMode::ApiCache)
+                == Some("non_linguistic")
+        };
+        if skip {
+            results.push(TranslationResult {
+                msg_id: it.msg_id,
+                translated_text: it.text,
+                detected_source_lang: None,
+                skipped: true,
+            });
+        } else {
+            check_cache.push(it);
+        }
+    }
+
+    if check_cache.is_empty() {
+        return Ok(results);
+    }
+
+    let after_cache: Vec<TranslateInputItem> = if !force {
+        let pairs: Vec<(String, String)> = check_cache
+            .iter()
+            .map(|it| (it.msg_id.clone(), it.text.clone()))
+            .collect();
+        let cached = {
+            let store = state.store.lock().await;
+            store
+                .get_cached_translations(&pairs, &eff_target)
+                .unwrap_or_default()
+        };
+        let mut misses = Vec::new();
+        for it in check_cache {
+            if let Some(hit) = cached.get(&it.msg_id) {
+                results.push(hit.clone());
+            } else {
+                misses.push(it);
+            }
+        }
+        misses
+    } else {
+        check_cache
+    };
+
+    if after_cache.is_empty() {
+        return Ok(results);
+    }
+
+    let api_items: Vec<TranslateInputItem> =
+        if !force && cfg.detect_mode == TranslateDetectMode::LocalSmartSkip {
+            let mut rest = Vec::new();
+            for it in after_cache {
+                if classify_skip_reason(&it.text, &eff_target) == Some("same_language") {
+                    results.push(TranslationResult {
+                        msg_id: it.msg_id,
+                        translated_text: it.text,
+                        detected_source_lang: Some(target_base.clone()),
+                        skipped: true,
+                    });
+                } else {
+                    rest.push(it);
+                }
+            }
+            rest
+        } else {
+            after_cache
+        };
+
+    if api_items.is_empty() {
+        return Ok(results);
+    }
+
+    let orig_by_id: std::collections::HashMap<String, String> = api_items
+        .iter()
+        .map(|it| (it.msg_id.clone(), it.text.clone()))
+        .collect();
+    let api_res = translate_api_only_with_relay(
+        &cfg,
+        &relay,
+        &api_items,
+        Some(&eff_target),
+        Some(eff_provider),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let to_persist: Vec<(String, String, TranslationResult)> = api_res
+        .iter()
+        .filter_map(|tr| {
+            if tr.translated_text.trim().is_empty() && !tr.skipped {
+                return None;
+            }
+            orig_by_id
+                .get(&tr.msg_id)
+                .map(|orig| (tr.msg_id.clone(), orig.clone(), tr.clone()))
+        })
+        .collect();
+    if !to_persist.is_empty() {
+        let mut store = state.store.lock().await;
+        let _ = store.upsert_cached_translations(
+            &to_persist,
+            &eff_target,
+            provider_name(eff_provider),
+        );
+    }
+
+    results.extend(api_res);
+    Ok(results)
+}
+
+#[tauri::command]
+pub(crate) async fn translate_clear_cache(
+    state: State<'_, AppState>,
+    msg_ids: Option<Vec<String>>,
+    target_lang: Option<String>,
+) -> Result<usize, String> {
+    let store = state.store.lock().await;
+    store
+        .clear_cached_translations(msg_ids.as_deref(), target_lang.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RelayTestDto {
+    latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct AppUpdateDto {
+    version: String,
+    current_version: String,
+    body: Option<String>,
+    date: Option<String>,
+}
+
+#[tauri::command]
+pub(crate) async fn relay_get_config(state: State<'_, AppState>) -> Result<RelayConfigSummary, String> {
+    let cfg = state.relay_cfg.lock().await;
+    Ok(cfg.summary())
+}
+
+#[tauri::command]
+pub(crate) async fn relay_save_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    update: RelayConfigUpdate,
+) -> Result<RelayConfigSummary, String> {
+    let next_cfg = {
+        let cfg = state.relay_cfg.lock().await;
+        cfg.with_update(update).map_err(|e| e.to_string())?
+    };
+    next_cfg
+        .save_to_file(&state.paths.relay_file())
+        .map_err(|e| format!("Không lưu được cấu hình Relay: {e}"))?;
+
+    let is_authed = {
+        let mut sess = state.session.lock().await;
+        sess.set_relay(next_cfg.clone())
+            .map_err(|e| format!("Không áp dụng được Relay cho HTTP client: {e}"))?;
+        sess.is_authenticated()
+    };
+
+    let summary = {
+        let mut cfg = state.relay_cfg.lock().await;
+        *cfg = next_cfg;
+        cfg.summary()
+    };
+
+    // Cancel any active AI streams and shut down resident ZeroClaw ACP subprocesses
+    // whenever Relay configuration changes (especially when enabling Corporate Relay so
+    // direct AI requests cease immediately and no API keys remain resident in RAM).
+    cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
+    state.zeroclaw_acp.shutdown_all().await;
+
+    if is_authed {
+        restart_ws_worker(
+            app.clone(),
+            state.session.clone(),
+            state.store.clone(),
+            state.media_vault.clone(),
+            state.ws_task.clone(),
+            state.active_thread_id.clone(),
+            state.call_mgr.clone(),
+            state.paths.clone(),
+        )
+        .await;
+    }
+    if summary.enabled || !is_authed {
+        state
+            .call_mgr
+            .teardown_for_session(Some(&app), &state.session)
+            .await;
+    } else {
+        let _ = state
+            .call_mgr
+            .restart_from_session(&app, &state.session, &state.store)
+            .await;
+    }
+    if summary.enabled {
+        state
+            .gdrive
+            .pause_for_relay_and_emit(&app, &state.store)
+            .await;
+    } else {
+        state
+            .gdrive
+            .resume_after_relay_and_emit(&app, &state.store)
+            .await;
+    }
+    let _ = app.emit("core://relay-updated", &summary);
+    Ok(summary)
+}
+
+#[tauri::command]
+pub(crate) async fn relay_test_connection(
+    state: State<'_, AppState>,
+    update: Option<RelayConfigUpdate>,
+) -> Result<RelayTestDto, String> {
+    let candidate = {
+        let cfg = state.relay_cfg.lock().await;
+        match update {
+            Some(upd) => cfg.with_update(upd).map_err(|e| e.to_string())?,
+            None => cfg.clone(),
+        }
+    };
+    let latency_ms = candidate.test_connection().await.map_err(|e| e.to_string())?;
+    Ok(RelayTestDto { latency_ms })
+}
+
+#[tauri::command]
+pub(crate) async fn app_check_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<AppUpdateDto>, String> {
+    let relay_cfg = state.relay_cfg.lock().await.clone();
+    let app_before_exit = app.clone();
+    let mut builder = app
+        .updater_builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .on_before_exit(move || {
+            if let Some(st) = app_before_exit.try_state::<AppState>() {
+                st.allow_exit.store(true, Ordering::SeqCst);
+                notify_popup::force_destroy_sync(&app_before_exit, &st.notify_popup);
+                // Belt-and-suspenders shutdown right before `std::process::exit(0)` on Windows.
+                // Run on a fresh OS thread so `block_on` never panics inside a Tokio worker.
+                let app_cleanup = app_before_exit.clone();
+                let _ = std::thread::spawn(move || {
+                    if let Some(st_inner) = app_cleanup.try_state::<AppState>() {
+                        tauri::async_runtime::block_on(graceful_shutdown_services(&st_inner));
+                    }
+                })
+                .join();
+            }
+        });
+
+    if relay_cfg.enabled {
+        let mut http_relay = relay_cfg;
+        http_relay.mode = RelayMode::Http;
+        if let Some(proxy_str) = http_relay.proxy_url_string().map_err(|e| e.to_string())? {
+            let proxy_url = tauri::Url::parse(&proxy_str).map_err(|e| e.to_string())?;
+            builder = builder.proxy(proxy_url);
+        }
+    }
+
+    let updater = builder.build().map_err(|e| e.to_string())?;
+    let found = updater.check().await.map_err(|e| e.to_string())?;
+    let mut pending = state.pending_update.lock().await;
+    if let Some(upd) = found {
+        let dto = AppUpdateDto {
+            version: upd.version.clone(),
+            current_version: upd.current_version.clone(),
+            body: upd.body.clone(),
+            date: upd.date.map(|d| d.to_string()),
+        };
+        *pending = Some(upd);
+        Ok(Some(dto))
+    } else {
+        *pending = None;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn app_install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let upd = state
+        .pending_update
+        .lock()
+        .await
+        .take()
+        .ok_or_else(|| "Không có bản cập nhật nào đang chờ cài đặt".to_string())?;
+
+    let app_c = app.clone();
+    let app_d = app.clone();
+    let mut started = false;
+    let bytes = match upd
+        .download(
+            move |chunk_len, content_len| {
+                if !started {
+                    started = true;
+                    let _ = app_c.emit(
+                        "core://update-progress",
+                        serde_json::json!({ "event": "started", "total": content_len }),
+                    );
+                }
+                let _ = app_c.emit(
+                    "core://update-progress",
+                    serde_json::json!({ "event": "progress", "chunk": chunk_len }),
+                );
+            },
+            move || {
+                let _ = app_d.emit(
+                    "core://update-progress",
+                    serde_json::json!({ "event": "finished" }),
+                );
+            },
+        )
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            // #18a: Restore pending update so Retry succeeds without requiring a fresh check.
+            let mut pending = state.pending_update.lock().await;
+            if pending.is_none() {
+                *pending = Some(upd);
+            }
+            return Err(e.to_string());
+        }
+    };
+
+    // Download & signature verification succeeded. Gracefully tear down all background
+    // services (ZeroClaw ACP, local API, GDrive, media vault, calls, notify popup)
+    // BEFORE `upd.install(&bytes)` launches the Windows installer and calls `process::exit(0)`.
+    state.allow_exit.store(true, Ordering::SeqCst);
+    notify_popup::force_hide_or_destroy(&app, &state.notify_popup).await;
+    graceful_shutdown_services(&state).await;
+
+    let res = upd.install(&bytes).map_err(|e| e.to_string());
+    if res.is_err() {
+        state.allow_exit.store(false, Ordering::SeqCst);
+        let mut pending = state.pending_update.lock().await;
+        if pending.is_none() {
+            *pending = Some(upd);
+        }
+    }
+    res
+}
+
+#[tauri::command]
+pub(crate) async fn app_set_close_to_tray(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    state.close_to_tray.store(enabled, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn app_set_passcode_locked(state: State<'_, AppState>, locked: bool) {
+    state.passcode_locked.store(locked, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub(crate) async fn clipboard_copy_text(text: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || clipboard::copy_text_native(&text))
+        .await
+        .map_err(|e| format!("Lỗi tác vụ clipboard: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn clipboard_copy_rgba_image(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let width = request
+        .headers()
+        .get("x-width")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| "Thiếu chiều rộng ảnh để sao chép".to_string())?;
+    let height = request
+        .headers()
+        .get("x-height")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| "Thiếu chiều cao ảnh để sao chép".to_string())?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .filter(|&n| n <= 128 * 1024 * 1024)
+        .ok_or_else(|| "Kích thước ảnh vượt giới hạn".to_string())?;
+    let bytes = extract_invoke_body_bytes(request.body(), expected)?.into_owned();
+    tokio::task::spawn_blocking(move || clipboard::copy_rgba_image_native(width, height, &bytes))
+        .await
+        .map_err(|e| format!("Lỗi tác vụ clipboard ảnh: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn clipboard_copy_rgba_image_b64(
+    width: u32,
+    height: u32,
+    rgba_base64: String,
+) -> Result<(), String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .filter(|&n| n > 0 && n <= 128 * 1024 * 1024)
+        .ok_or_else(|| "Kích thước ảnh vượt giới hạn".to_string())?;
+    let trimmed = rgba_base64.trim();
+    let max_b64_len = expected.div_ceil(3).saturating_mul(4);
+    if trimmed.is_empty() || trimmed.len() > max_b64_len {
+        return Err("Dữ liệu ảnh base64 không hợp lệ hoặc vượt giới hạn".into());
+    }
+    let bytes = B64_STANDARD
+        .decode(trimmed)
+        .map_err(|e| format!("Dữ liệu ảnh base64 không hợp lệ: {e}"))?;
+    if bytes.len() != expected {
+        return Err("Dữ liệu pixel RGBA không khớp kích thước ảnh".into());
+    }
+    tokio::task::spawn_blocking(move || clipboard::copy_rgba_image_native(width, height, &bytes))
+        .await
+        .map_err(|e| format!("Lỗi tác vụ clipboard ảnh: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn capture_screen(
+    app: AppHandle,
+    hide_window: Option<bool>,
+    monitor_index: Option<usize>,
+    capture_all: Option<bool>,
+) -> Result<screenshot::ScreenCaptureDto, String> {
+    let owner_hwnd = main_window_hwnd(&app);
+    let main_win = app.get_window("main");
+    let mut hid_window = false;
+
+    if hide_window.unwrap_or(true) {
+        if let Some(ref win) = main_win {
+            if win.is_visible().unwrap_or(false) {
+                hide_all_webapp_children(&app);
+                if win.hide().is_ok() {
+                    hid_window = true;
+                    tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+                }
+            }
+        }
+    }
+
+    let res = tokio::task::spawn_blocking(move || {
+        screenshot::capture_screen(owner_hwnd, monitor_index, capture_all.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ chụp màn hình: {e}"))
+    .and_then(|inner| inner);
+
+    if hid_window {
+        if let Some(ref win) = main_win {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+        }
+    }
+
+    res
+}
+
+#[tauri::command]
+pub(crate) async fn local_api_get_config(
+    state: State<'_, AppState>,
+) -> Result<local_api::LocalApiConfig, String> {
+    Ok(state.local_api.config().await)
+}
+
+#[tauri::command]
+pub(crate) async fn local_api_get_status(
+    state: State<'_, AppState>,
+) -> Result<local_api::LocalApiStatusDto, String> {
+    Ok(state.local_api.status(&state.store).await)
+}
+
+#[tauri::command]
+pub(crate) async fn local_api_update_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: local_api::LocalApiConfig,
+) -> Result<local_api::LocalApiStatusDto, String> {
+    state
+        .local_api
+        .apply_config(
+            config,
+            app,
+            state.session.clone(),
+            state.store.clone(),
+            state.scheduler.clone(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn local_api_kill_switch(
+    state: State<'_, AppState>,
+) -> Result<local_api::LocalApiStatusDto, String> {
+    state.local_api.kill_switch(&state.store).await
+}
+
+#[tauri::command]
+pub(crate) async fn local_api_list_clients(state: State<'_, AppState>) -> Result<Vec<ApiClientDto>, String> {
+    let store = state.store.lock().await;
+    store.list_api_clients().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn local_api_create_client(
+    state: State<'_, AppState>,
+    name: String,
+    scopes: Vec<String>,
+    allowed_thread_ids: Vec<String>,
+    rate_limit_per_min: u32,
+) -> Result<CreatedApiClientDto, String> {
+    let store = state.store.lock().await;
+    store
+        .create_api_client(&name, &scopes, &allowed_thread_ids, rate_limit_per_min)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn local_api_update_client(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: Option<bool>,
+    scopes: Option<Vec<String>>,
+    allowed_thread_ids: Option<Vec<String>>,
+    rate_limit_per_min: Option<u32>,
+) -> Result<Option<ApiClientDto>, String> {
+    let store = state.store.lock().await;
+    store
+        .update_api_client(
+            &id,
+            enabled,
+            scopes.as_deref(),
+            allowed_thread_ids.as_deref(),
+            rate_limit_per_min,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn local_api_delete_client(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let store = state.store.lock().await;
+    store.delete_api_client(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn local_api_list_audit_logs(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<ApiAuditLogDto>, String> {
+    let capped = limit.unwrap_or(100).clamp(1, 500);
+    let store = state.store.lock().await;
+    store
+        .list_api_audit_logs(capped)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn local_api_clear_audit_logs(state: State<'_, AppState>) -> Result<usize, String> {
+    let store = state.store.lock().await;
+    store.clear_api_audit_logs().map_err(|e| e.to_string())
+}

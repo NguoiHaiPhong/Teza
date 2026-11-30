@@ -1,0 +1,2226 @@
+//! Encrypted Google Drive backup/sync runtime, background sync loop, and Tier-2 media rehydration.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::{Mutex, RwLock};
+use zalo_core::data_dir::StoragePaths;
+use zalo_core::gdrive::{
+    ensure_relay_disabled, load_or_create_device_id, CloudMasterKey, GDriveClient, GDriveConfigDto,
+    GDriveError, GDrivePruneResultDto, GDriveStatusDto, GDriveStorageOverviewDto,
+    GDriveStoredConfig, GDriveTokens, OAuthLoopbackFlow, VaultFolderIds, GDRIVE_PHASE_CONNECTING,
+    GDRIVE_PHASE_ERROR, GDRIVE_PHASE_IDLE, GDRIVE_PHASE_PAUSED_RELAY, GDRIVE_PHASE_PRUNING,
+    GDRIVE_PHASE_REHYDRATING, GDRIVE_PHASE_SYNCING_HISTORY, GDRIVE_PHASE_UPLOADING_MEDIA,
+    GDRIVE_PROVIDER_NAME, MIN_VAULT_PASSPHRASE_LEN,
+};
+use zalo_core::media_vault::MediaVault;
+use zalo_core::relay::RelayConfig;
+use zalo_core::session::{MediaDownloadError, Session};
+use zalo_core::store::{
+    CloudMediaBreakdown, MediaObjectRecord, MessageStore, MEDIA_CDN_STATUS_EXPIRED,
+    MEDIA_LOCAL_STATE_LOCAL, MEDIA_LOCAL_STATE_MISSING,
+};
+
+use crate::file_dialog;
+use crate::runtime::{chrono_now_ms, AppState, TempFileGuard};
+
+pub(crate) const GDRIVE_MEDIA_SYNC_BATCH_LIMIT: usize = 50;
+pub(crate) const GDRIVE_CLOUD_DELETE_BATCH_LIMIT: usize = 100;
+pub(crate) const GDRIVE_SYNC_WAKE_COALESCE_SECS: u64 = 2;
+pub(crate) const GDRIVE_STARTUP_SYNC_DELAY_SECS: u64 = 5;
+
+pub(crate) fn effective_gdrive_uid(uid: Option<&str>) -> &str {
+    uid.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+}
+
+pub(crate) fn check_gdrive_relay_gate(relay_enabled: bool) -> Result<(), String> {
+    ensure_relay_disabled(relay_enabled).map_err(|e| e.to_string())
+}
+
+pub(crate) fn validate_gdrive_passphrase(passphrase: &str) -> Result<(), String> {
+    if passphrase.trim().chars().count() < MIN_VAULT_PASSPHRASE_LEN {
+        return Err(format!(
+            "Mật khẩu đồng bộ E2EE phải có ít nhất {MIN_VAULT_PASSPHRASE_LEN} ký tự"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn compute_prune_cutoff_ts_ms(now_ms: i64, older_than_days: u32) -> i64 {
+    let delta_ms = i64::from(older_than_days).saturating_mul(86_400_000);
+    now_ms.saturating_sub(delta_ms)
+}
+
+pub(crate) fn should_trigger_gdrive_rehydration(
+    relay_enabled: bool,
+    gdrive_ready: bool,
+    primary_err: &anyhow::Error,
+    cloud_candidate: Option<&MediaObjectRecord>,
+) -> bool {
+    if relay_enabled || !gdrive_ready {
+        return false;
+    }
+    let Some(obj) = cloud_candidate else {
+        return false;
+    };
+    if !obj
+        .cloud_file_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    let is_cdn_expired_or_gone = primary_err
+        .downcast_ref::<MediaDownloadError>()
+        .is_some_and(|dl| {
+            dl.is_cdn_expired()
+                || matches!(dl, MediaDownloadError::HttpStatus { status } if *status == 403 || *status == 404 || *status == 410)
+        });
+    is_cdn_expired_or_gone || obj.local_state == MEDIA_LOCAL_STATE_MISSING
+}
+
+pub(crate) struct GDriveInner {
+    pub(crate) uid: Option<String>,
+    pub(crate) config: GDriveStoredConfig,
+    pub(crate) tokens: Option<GDriveTokens>,
+    pub(crate) master_key: Option<CloudMasterKey>,
+    pub(crate) has_remote_manifest: bool,
+    pub(crate) syncing: bool,
+    pub(crate) phase: String,
+    pub(crate) progress_done: u64,
+    pub(crate) progress_total: u64,
+    pub(crate) last_sync_ts: Option<i64>,
+    pub(crate) last_history_sync_ts: Option<i64>,
+    pub(crate) last_error: Option<String>,
+}
+
+pub(crate) fn build_gdrive_status_snapshot(
+    relay_blocked: bool,
+    inner: &GDriveInner,
+    breakdown: &CloudMediaBreakdown,
+) -> GDriveStatusDto {
+    let connected = inner.tokens.is_some();
+    let vault_unlocked = connected && inner.master_key.is_some();
+    let has_remote_manifest = inner.has_remote_manifest
+        || inner
+            .tokens
+            .as_ref()
+            .is_some_and(|t| t.manifest_file_id.is_some());
+    let (syncing, phase, progress_done, progress_total) = if relay_blocked {
+        (false, GDRIVE_PHASE_PAUSED_RELAY.to_string(), 0, 0)
+    } else {
+        let p = if inner.phase == GDRIVE_PHASE_PAUSED_RELAY || inner.phase.is_empty() {
+            GDRIVE_PHASE_IDLE.to_string()
+        } else {
+            inner.phase.clone()
+        };
+        (inner.syncing, p, inner.progress_done, inner.progress_total)
+    };
+    GDriveStatusDto {
+        relay_blocked,
+        oauth_configured: inner.config.is_oauth_configured(),
+        connected,
+        account_email: inner.tokens.as_ref().and_then(|t| t.account_email.clone()),
+        account_name: inner.tokens.as_ref().and_then(|t| t.account_name.clone()),
+        root_folder_id: inner.tokens.as_ref().and_then(|t| t.root_folder_id.clone()),
+        vault_unlocked,
+        has_remote_manifest,
+        sync_enabled: inner.config.sync_enabled,
+        sync_media: inner.config.sync_media,
+        sync_history: inner.config.sync_history,
+        syncing,
+        phase,
+        progress_done,
+        progress_total,
+        pending_media_count: breakdown.pending_count,
+        pending_media_bytes: breakdown.pending_bytes,
+        last_sync_ts: inner.last_sync_ts,
+        last_history_sync_ts: inner.last_history_sync_ts,
+        last_error: inner.last_error.clone(),
+    }
+}
+
+pub struct GDriveRuntime {
+    paths: StoragePaths,
+    client: GDriveClient,
+    device_id: String,
+    inner: Mutex<GDriveInner>,
+    sync_lock: Mutex<()>,
+    connect_lock: Mutex<()>,
+    sync_notify: Arc<tokio::sync::Notify>,
+    cancel_tx: tokio::sync::watch::Sender<u64>,
+    oauth_cancel: Arc<tokio::sync::Notify>,
+    bg_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    rehydrating: std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
+}
+
+impl GDriveRuntime {
+    pub(crate) fn new(
+        paths: StoragePaths,
+        uid: Option<&str>,
+        last_sync_ts: Option<i64>,
+        last_history_sync_ts: Option<i64>,
+    ) -> Self {
+        let config = GDriveStoredConfig::load_from_file(&paths.gdrive_config_file());
+        let device_id = load_or_create_device_id(&paths.gdrive_device_id_file())
+            .unwrap_or_else(|_| format!("dev-fallback-{}", std::process::id()));
+        let client = GDriveClient::new().expect("Failed to initialize direct Google Drive client");
+        let clean_uid = uid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let (tokens, master_key) = if let Some(ref u) = clean_uid {
+            let t = GDriveTokens::load_from_file(&paths.gdrive_tokens_file(Some(u)))
+                .ok()
+                .flatten();
+            let k = if t.is_some() {
+                CloudMasterKey::load_from_file(&paths.gdrive_master_key_file(Some(u)))
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            (t, k)
+        } else {
+            (None, None)
+        };
+        let has_remote_manifest = tokens
+            .as_ref()
+            .is_some_and(|t| t.manifest_file_id.is_some())
+            || master_key.is_some();
+        let (cancel_tx, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            paths,
+            client,
+            device_id,
+            inner: Mutex::new(GDriveInner {
+                uid: clean_uid,
+                config,
+                tokens,
+                master_key,
+                has_remote_manifest,
+                syncing: false,
+                phase: GDRIVE_PHASE_IDLE.to_string(),
+                progress_done: 0,
+                progress_total: 0,
+                last_sync_ts,
+                last_history_sync_ts,
+                last_error: None,
+            }),
+            sync_lock: Mutex::new(()),
+            connect_lock: Mutex::new(()),
+            sync_notify: Arc::new(tokio::sync::Notify::new()),
+            cancel_tx,
+            oauth_cancel: Arc::new(tokio::sync::Notify::new()),
+            bg_task: Mutex::new(None),
+            rehydrating: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn notify_sync(&self) {
+        self.sync_notify.notify_one();
+    }
+
+    fn cancel_active_operations(&self) {
+        self.cancel_tx.send_modify(|v| *v = v.wrapping_add(1));
+        self.oauth_cancel.notify_waiters();
+    }
+
+    fn cancel_oauth_flow(&self) {
+        self.cancel_tx.send_modify(|v| *v = v.wrapping_add(1));
+        self.oauth_cancel.notify_waiters();
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.cancel_active_operations();
+        if let Some(handle) = self.bg_task.lock().await.take() {
+            handle.abort();
+        }
+    }
+
+    async fn auto_sync_interval_secs(&self) -> u64 {
+        self.inner
+            .lock()
+            .await
+            .config
+            .auto_sync_interval_secs
+            .clamp(30, 86_400)
+    }
+
+    pub(crate) async fn is_connected_and_unlocked(&self) -> bool {
+        let guard = self.inner.lock().await;
+        guard.tokens.is_some() && guard.master_key.is_some()
+    }
+
+    async fn can_background_sync(&self) -> bool {
+        let guard = self.inner.lock().await;
+        guard.tokens.is_some()
+            && guard.master_key.is_some()
+            && guard.config.sync_enabled
+            && (guard.config.sync_media || guard.config.sync_history)
+    }
+
+    async fn snapshot_status(
+        &self,
+        relay_blocked: bool,
+        store: &Arc<Mutex<MessageStore>>,
+    ) -> GDriveStatusDto {
+        let breakdown = {
+            let guard = store.lock().await;
+            guard.compute_cloud_media_breakdown().unwrap_or_default()
+        };
+        let inner = self.inner.lock().await;
+        build_gdrive_status_snapshot(relay_blocked, &inner, &breakdown)
+    }
+
+    async fn emit_status<R: tauri::Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        relay_blocked: bool,
+        store: &Arc<Mutex<MessageStore>>,
+    ) -> GDriveStatusDto {
+        let status = self.snapshot_status(relay_blocked, store).await;
+        let _ = app.emit("core://gdrive-sync-status", &status);
+        status
+    }
+
+    pub(crate) async fn clear_for_logout_and_emit(
+        &self,
+        app: &AppHandle,
+        relay_cfg: &Arc<Mutex<RelayConfig>>,
+        store: &Arc<Mutex<MessageStore>>,
+    ) {
+        self.cancel_active_operations();
+        let relay_enabled = relay_cfg.lock().await.enabled;
+        {
+            let mut inner = self.inner.lock().await;
+            inner.uid = None;
+            inner.tokens = None;
+            inner.master_key = None;
+            inner.has_remote_manifest = false;
+            inner.syncing = false;
+            inner.phase = if relay_enabled {
+                GDRIVE_PHASE_PAUSED_RELAY.to_string()
+            } else {
+                GDRIVE_PHASE_IDLE.to_string()
+            };
+            inner.progress_done = 0;
+            inner.progress_total = 0;
+            inner.last_sync_ts = None;
+            inner.last_history_sync_ts = None;
+            inner.last_error = None;
+        }
+        let _ = self.emit_status(app, relay_enabled, store).await;
+    }
+
+    pub(crate) async fn rebind_for_uid_and_emit(
+        &self,
+        app: &AppHandle,
+        uid: Option<&str>,
+        relay_cfg: &Arc<Mutex<RelayConfig>>,
+        store: &Arc<Mutex<MessageStore>>,
+    ) {
+        self.cancel_active_operations();
+        let clean_uid = uid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let (last_sync_ts, last_history_sync_ts) = {
+            let guard = store.lock().await;
+            (
+                guard.get_gdrive_last_sync_ts().ok().flatten(),
+                guard.get_gdrive_last_history_sync_ts().ok().flatten(),
+            )
+        };
+        let (tokens, master_key) = if let Some(ref u) = clean_uid {
+            let t = GDriveTokens::load_from_file(&self.paths.gdrive_tokens_file(Some(u)))
+                .ok()
+                .flatten();
+            let k = if t.is_some() {
+                CloudMasterKey::load_from_file(&self.paths.gdrive_master_key_file(Some(u)))
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            (t, k)
+        } else {
+            (None, None)
+        };
+        let relay_enabled = relay_cfg.lock().await.enabled;
+        let should_wake = {
+            let mut inner = self.inner.lock().await;
+            inner.uid = clean_uid;
+            inner.has_remote_manifest = tokens
+                .as_ref()
+                .is_some_and(|t| t.manifest_file_id.is_some())
+                || master_key.is_some();
+            inner.tokens = tokens;
+            inner.master_key = master_key;
+            inner.syncing = false;
+            inner.phase = if relay_enabled {
+                GDRIVE_PHASE_PAUSED_RELAY.to_string()
+            } else {
+                GDRIVE_PHASE_IDLE.to_string()
+            };
+            inner.progress_done = 0;
+            inner.progress_total = 0;
+            inner.last_sync_ts = last_sync_ts;
+            inner.last_history_sync_ts = last_history_sync_ts;
+            inner.last_error = None;
+            !relay_enabled
+                && inner.config.sync_enabled
+                && inner.tokens.is_some()
+                && inner.master_key.is_some()
+        };
+        let _ = self.emit_status(app, relay_enabled, store).await;
+        if should_wake {
+            self.notify_sync();
+        }
+    }
+
+    pub(crate) async fn pause_for_relay_and_emit(
+        &self,
+        app: &AppHandle,
+        store: &Arc<Mutex<MessageStore>>,
+    ) -> GDriveStatusDto {
+        self.cancel_active_operations();
+        {
+            let mut inner = self.inner.lock().await;
+            inner.syncing = false;
+            inner.phase = GDRIVE_PHASE_PAUSED_RELAY.to_string();
+            inner.progress_done = 0;
+            inner.progress_total = 0;
+        }
+        self.emit_status(app, true, store).await
+    }
+
+    pub(crate) async fn resume_after_relay_and_emit(
+        &self,
+        app: &AppHandle,
+        store: &Arc<Mutex<MessageStore>>,
+    ) -> GDriveStatusDto {
+        let should_wake = {
+            let mut inner = self.inner.lock().await;
+            if inner.phase == GDRIVE_PHASE_PAUSED_RELAY {
+                inner.phase = GDRIVE_PHASE_IDLE.to_string();
+            }
+            inner.config.sync_enabled && inner.tokens.is_some() && inner.master_key.is_some()
+        };
+        let status = self.emit_status(app, false, store).await;
+        if should_wake {
+            self.notify_sync();
+        }
+        status
+    }
+
+    async fn ensure_fresh_tokens(
+        &self,
+        relay_enabled: bool,
+    ) -> Result<(GDriveTokens, Option<String>), GDriveError> {
+        ensure_relay_disabled(relay_enabled)?;
+        let (mut tokens, oauth_cfg, uid_opt) = {
+            let inner = self.inner.lock().await;
+            let tokens = inner.tokens.clone().ok_or(GDriveError::NotConnected)?;
+            let oauth_cfg = inner.config.resolve_oauth_config()?;
+            (tokens, oauth_cfg, inner.uid.clone())
+        };
+        let refreshed = self
+            .client
+            .refresh_access_token_with_broker(
+                relay_enabled,
+                &oauth_cfg.client_id,
+                oauth_cfg.client_secret.as_deref(),
+                oauth_cfg.token_broker_url.as_deref(),
+                &mut tokens,
+            )
+            .await?;
+        if refreshed {
+            let mut inner = self.inner.lock().await;
+            if inner.uid == uid_opt && inner.tokens.is_some() {
+                tokens.save_to_file(&self.paths.gdrive_tokens_file(uid_opt.as_deref()))?;
+                inner.tokens = Some(tokens.clone());
+            }
+        }
+        Ok((tokens, uid_opt))
+    }
+
+    async fn ensure_folders_cached(
+        &self,
+        relay_enabled: bool,
+        tokens: &mut GDriveTokens,
+        uid_opt: Option<&str>,
+    ) -> Result<VaultFolderIds, GDriveError> {
+        ensure_relay_disabled(relay_enabled)?;
+        let access_token = tokens.access_token.clone();
+        let (folders, updated) = self
+            .client
+            .verify_or_recover_vault_folders(
+                relay_enabled,
+                &access_token,
+                effective_gdrive_uid(uid_opt),
+                tokens,
+            )
+            .await?;
+        if updated {
+            let mut inner = self.inner.lock().await;
+            if inner.uid.as_deref() == uid_opt && inner.tokens.is_some() {
+                let _ = tokens.save_to_file(&self.paths.gdrive_tokens_file(uid_opt));
+                inner.tokens = Some(tokens.clone());
+                inner.has_remote_manifest = folders.manifest_file_id.is_some();
+            }
+        }
+        Ok(folders)
+    }
+}
+
+pub(crate) fn spawn_gdrive_background_sync_loop(
+    app: AppHandle,
+    gdrive: Arc<GDriveRuntime>,
+    relay_cfg: Arc<Mutex<RelayConfig>>,
+    store: Arc<Mutex<MessageStore>>,
+    media_vault: Arc<RwLock<Arc<MediaVault>>>,
+) {
+    let gdrive_bg = gdrive.clone();
+    let handle = tauri::async_runtime::spawn(async move {
+        let mut first_tick = true;
+        loop {
+            let interval_secs = if first_tick && gdrive_bg.can_background_sync().await {
+                first_tick = false;
+                GDRIVE_STARTUP_SYNC_DELAY_SECS
+            } else {
+                first_tick = false;
+                gdrive_bg.auto_sync_interval_secs().await
+            };
+            let woke_by_notify = tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(interval_secs)) => false,
+                _ = gdrive_bg.sync_notify.notified() => true,
+            };
+            if woke_by_notify {
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    GDRIVE_SYNC_WAKE_COALESCE_SECS,
+                ))
+                .await;
+            }
+            let relay_enabled = relay_cfg.lock().await.enabled;
+            if relay_enabled || !gdrive_bg.can_background_sync().await {
+                continue;
+            }
+            let _ =
+                run_gdrive_sync_cycle(&app, &gdrive_bg, &relay_cfg, &store, &media_vault, false)
+                    .await;
+        }
+    });
+    tauri::async_runtime::spawn(async move {
+        let mut guard = gdrive.bg_task.lock().await;
+        if let Some(prev) = guard.replace(handle) {
+            prev.abort();
+        }
+    });
+}
+
+pub(crate) enum SyncCycleOutcome {
+    Finished,
+    Cancelled,
+}
+
+pub(crate) async fn run_gdrive_sync_cycle(
+    app: &AppHandle,
+    gdrive: &Arc<GDriveRuntime>,
+    relay_cfg: &Arc<Mutex<RelayConfig>>,
+    store: &Arc<Mutex<MessageStore>>,
+    media_vault: &Arc<RwLock<Arc<MediaVault>>>,
+    force: bool,
+) -> Result<GDriveStatusDto, String> {
+    let initial_relay = relay_cfg.lock().await.enabled;
+    if initial_relay {
+        let status = gdrive.snapshot_status(true, store).await;
+        return if force {
+            Err(GDriveError::RelayBlocked.to_string())
+        } else {
+            Ok(status)
+        };
+    }
+
+    let _sync_guard = if force {
+        gdrive.sync_lock.lock().await
+    } else {
+        match gdrive.sync_lock.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                let relay_now = relay_cfg.lock().await.enabled;
+                return Ok(gdrive.snapshot_status(relay_now, store).await);
+            }
+        }
+    };
+
+    let relay_now = relay_cfg.lock().await.enabled;
+    if relay_now {
+        let status = gdrive.snapshot_status(true, store).await;
+        return if force {
+            Err(GDriveError::RelayBlocked.to_string())
+        } else {
+            Ok(status)
+        };
+    }
+
+    enum SyncPrep {
+        Ready {
+            master_key: CloudMasterKey,
+            uid_opt: Option<String>,
+            sync_media: bool,
+            sync_history: bool,
+        },
+        NotConnected,
+        VaultLocked,
+        Skip,
+    }
+    let prep = {
+        let mut inner = gdrive.inner.lock().await;
+        if inner.tokens.is_none() {
+            SyncPrep::NotConnected
+        } else if let Some(mk) = inner.master_key.clone() {
+            if (!force && !inner.config.sync_enabled)
+                || (!inner.config.sync_media && !inner.config.sync_history)
+            {
+                SyncPrep::Skip
+            } else {
+                inner.syncing = true;
+                inner.last_error = None;
+                inner.progress_done = 0;
+                inner.progress_total = 0;
+                inner.phase = if inner.config.sync_media {
+                    GDRIVE_PHASE_UPLOADING_MEDIA.to_string()
+                } else {
+                    GDRIVE_PHASE_SYNCING_HISTORY.to_string()
+                };
+                SyncPrep::Ready {
+                    master_key: mk,
+                    uid_opt: inner.uid.clone(),
+                    sync_media: inner.config.sync_media,
+                    sync_history: inner.config.sync_history,
+                }
+            }
+        } else {
+            SyncPrep::VaultLocked
+        }
+    };
+    let (master_key, uid_opt, sync_media, sync_history) = match prep {
+        SyncPrep::Ready {
+            master_key,
+            uid_opt,
+            sync_media,
+            sync_history,
+        } => (master_key, uid_opt, sync_media, sync_history),
+        SyncPrep::NotConnected => {
+            return if force {
+                Err(GDriveError::NotConnected.to_string())
+            } else {
+                Ok(gdrive.snapshot_status(false, store).await)
+            };
+        }
+        SyncPrep::VaultLocked => {
+            return if force {
+                Err(GDriveError::VaultLocked.to_string())
+            } else {
+                Ok(gdrive.snapshot_status(false, store).await)
+            };
+        }
+        SyncPrep::Skip => {
+            return Ok(gdrive.snapshot_status(false, store).await);
+        }
+    };
+
+    let mut cancel_rx = gdrive.cancel_tx.subscribe();
+    let _ = cancel_rx.borrow_and_update();
+    let _ = gdrive.emit_status(app, false, store).await;
+
+    let sync_body = async {
+        let relay_tokens = relay_cfg.lock().await.enabled;
+        let (mut tokens, _) = gdrive
+            .ensure_fresh_tokens(relay_tokens)
+            .await
+            .map_err(|e| e.to_string())?;
+        let relay_folders = relay_cfg.lock().await.enabled;
+        let folders = gdrive
+            .ensure_folders_cached(relay_folders, &mut tokens, uid_opt.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if let Some((reset_blobs, reset_history)) = gdrive
+            .client
+            .take_pending_store_recovery_reset(effective_gdrive_uid(uid_opt.as_deref()))
+        {
+            {
+                let guard = store.lock().await;
+                guard
+                    .reset_gdrive_sync_state_for_vault_recovery(reset_blobs, reset_history)
+                    .map_err(|e| e.to_string())?;
+            }
+            if reset_history {
+                let mut inner = gdrive.inner.lock().await;
+                inner.last_history_sync_ts = None;
+            }
+        }
+
+        // 1. Upload pending local media blobs first so history delta immediately carries new cloud_file_ids.
+        //    Non-relay media errors are captured so history/recall/tombstone sync and cloud orphan pruning
+        //    still complete in this cycle instead of being blocked by a single failing blob.
+        let mut media_err: Option<String> = None;
+        if sync_media {
+            let media_res: Result<(), GDriveError> = async {
+                let vault = media_vault.read().await.clone();
+                let initial_pending = {
+                    let guard = store.lock().await;
+                    guard
+                        .compute_cloud_media_breakdown()
+                        .map(|b| b.pending_count)
+                        .unwrap_or(0)
+                };
+                if initial_pending > 0 {
+                    {
+                        let mut inner = gdrive.inner.lock().await;
+                        inner.phase = GDRIVE_PHASE_UPLOADING_MEDIA.to_string();
+                        inner.progress_done = 0;
+                        inner.progress_total = initial_pending;
+                    }
+                    let _ = gdrive.emit_status(app, false, store).await;
+
+                    let mut attempted = std::collections::HashSet::<String>::new();
+                    let mut uploaded_count: u64 = 0;
+                    let mut first_blob_err: Option<String> = None;
+                    loop {
+                        let batch = {
+                            let guard = store.lock().await;
+                            guard
+                                .list_pending_cloud_uploads(GDRIVE_MEDIA_SYNC_BATCH_LIMIT)
+                                .map_err(|e| {
+                                    GDriveError::Other(format!(
+                                        "SQLite pending cloud uploads failed: {e}"
+                                    ))
+                                })?
+                        };
+                        let next_items: Vec<MediaObjectRecord> = batch
+                            .into_iter()
+                            .filter(|obj| attempted.insert(obj.sha256.clone()))
+                            .collect();
+                        if next_items.is_empty() {
+                            break;
+                        }
+
+                        for obj in next_items {
+                            let relay_step = relay_cfg.lock().await.enabled;
+                            ensure_relay_disabled(relay_step)?;
+
+                            let (fresh_tokens, _) = gdrive.ensure_fresh_tokens(relay_step).await?;
+                            tokens = fresh_tokens;
+
+                            let blob_name = format!("{}.tzmb", obj.sha256);
+                            let existing_id = gdrive
+                                .client
+                                .find_file_in_folder(
+                                    relay_step,
+                                    &tokens.access_token,
+                                    &folders.blobs_folder_id,
+                                    &blob_name,
+                                    None,
+                                )
+                                .await?
+                                .map(|f| f.id);
+
+                            let cloud_file_id = if let Some(fid) = existing_id {
+                                fid
+                            } else {
+                                let tmp_guard = TempFileGuard::new(
+                                    vault.next_cloud_tmp_path("gdrive-up", "tzmb"),
+                                );
+                                if let Err(prep_err) = vault
+                                    .prepare_cloud_encrypted_temp(
+                                        &obj,
+                                        master_key.as_bytes(),
+                                        tmp_guard.path(),
+                                    )
+                                    .await
+                                {
+                                    let missing_on_disk = obj
+                                        .local_rel_path
+                                        .as_deref()
+                                        .and_then(|rel| vault.resolve_blob_path(rel).ok())
+                                        .is_some_and(|p| !p.exists());
+                                    if missing_on_disk {
+                                        let guard = store.lock().await;
+                                        let _ = guard.mark_media_evicted(&obj.sha256);
+                                        continue;
+                                    }
+                                    {
+                                        let guard = store.lock().await;
+                                        let _ = guard.record_media_cloud_upload_failure(
+                                            &obj.sha256,
+                                            chrono_now_ms(),
+                                        );
+                                    }
+                                    if first_blob_err.is_none() {
+                                        first_blob_err = Some(format!(
+                                            "Không chuẩn bị được tệp mã hóa đám mây: {prep_err}"
+                                        ));
+                                    }
+                                    continue;
+                                }
+
+                                let relay_upload = relay_cfg.lock().await.enabled;
+                                ensure_relay_disabled(relay_upload)?;
+
+                                let fid = gdrive
+                                    .client
+                                    .upload_file_resumable(
+                                        relay_upload,
+                                        &tokens.access_token,
+                                        &folders.blobs_folder_id,
+                                        &blob_name,
+                                        "application/octet-stream",
+                                        tmp_guard.path(),
+                                    )
+                                    .await?;
+                                drop(tmp_guard);
+                                fid
+                            };
+
+                            let synced_ts = chrono_now_ms();
+                            {
+                                let guard = store.lock().await;
+                                guard
+                                    .mark_media_cloud_synced(
+                                        &obj.sha256,
+                                        GDRIVE_PROVIDER_NAME,
+                                        &cloud_file_id,
+                                        1,
+                                        synced_ts,
+                                    )
+                                    .map_err(|e| {
+                                        GDriveError::Other(format!(
+                                            "SQLite mark_media_cloud_synced: {e}"
+                                        ))
+                                    })?;
+                            }
+                            uploaded_count = uploaded_count.saturating_add(1);
+                            {
+                                let mut inner = gdrive.inner.lock().await;
+                                inner.progress_done = uploaded_count;
+                                if inner.progress_total < uploaded_count {
+                                    inner.progress_total = uploaded_count;
+                                }
+                            }
+                            let _ = gdrive.emit_status(app, false, store).await;
+                        }
+                    }
+                    if let Some(err_msg) = first_blob_err {
+                        return Err(GDriveError::Other(err_msg));
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(err) = media_res {
+                if matches!(err, GDriveError::RelayBlocked) {
+                    return Err(err.to_string());
+                }
+                media_err = Some(err.to_string());
+            }
+        }
+
+        // 2. Sync encrypted delta message history (pull unseen remote deltas + push local changes,
+        //    recalls/mutations via updated_ts, and message/thread deletion tombstones)
+        if sync_history {
+            let relay_hist = relay_cfg.lock().await.enabled;
+            check_gdrive_relay_gate(relay_hist)?;
+
+            {
+                let mut inner = gdrive.inner.lock().await;
+                inner.phase = GDRIVE_PHASE_SYNCING_HISTORY.to_string();
+                inner.progress_done = 0;
+                inner.progress_total = 0;
+            }
+            let _ = gdrive.emit_status(app, false, store).await;
+
+            let (fresh_tokens, _) = gdrive
+                .ensure_fresh_tokens(relay_hist)
+                .await
+                .map_err(|e| e.to_string())?;
+            tokens = fresh_tokens;
+
+            let last_hist_ts = {
+                let guard = store.lock().await;
+                guard
+                    .get_gdrive_last_history_sync_ts()
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0)
+            };
+
+            let report = gdrive
+                .client
+                .sync_history_deltas(
+                    relay_hist,
+                    &tokens.access_token,
+                    &folders.history_folder_id,
+                    store,
+                    &master_key,
+                    effective_gdrive_uid(uid_opt.as_deref()),
+                    &gdrive.device_id,
+                    last_hist_ts,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let persisted_hist_ts = {
+                let guard = store.lock().await;
+                guard.get_gdrive_last_history_sync_ts().ok().flatten()
+            };
+            {
+                let mut inner = gdrive.inner.lock().await;
+                if let Some(ts) = persisted_hist_ts {
+                    inner.last_history_sync_ts = Some(ts);
+                } else if report.new_last_history_sync_ts > 0 {
+                    inner.last_history_sync_ts = Some(report.new_last_history_sync_ts);
+                }
+            }
+            if !report.orphaned_local_paths.is_empty() {
+                let vault = media_vault.read().await.clone();
+                vault.unlink_rel_paths(&report.orphaned_local_paths).await;
+            }
+            if !report.deleted_thread_ids.is_empty() {
+                for tid in &report.deleted_thread_ids {
+                    let _ = app.emit(
+                        "core://thread-deleted",
+                        serde_json::json!({ "thread_id": tid }),
+                    );
+                }
+                if let Some(st) = app.try_state::<AppState>() {
+                    st.scheduler.notify_changed();
+                }
+                let _ = app.emit("core://schedule-updated", ());
+            }
+            if report.downloaded_deltas > 0
+                || report.applied_messages > 0
+                || report.deleted_messages > 0
+                || report.deleted_threads > 0
+            {
+                let _ = app.emit("core://threads-updated", ());
+            }
+        }
+
+        // 3. Prune unreferenced cloud media blobs queued by recall / local delete / thread delete.
+        //    Runs AFTER sync_history so remote deltas are merged before verifying zero references.
+        {
+            let relay_prune = relay_cfg.lock().await.enabled;
+            check_gdrive_relay_gate(relay_prune)?;
+            let has_pending_deletes = {
+                let guard = store.lock().await;
+                guard
+                    .list_pending_cloud_deletes(1)
+                    .map(|rows| !rows.is_empty())
+                    .unwrap_or(false)
+            };
+            if has_pending_deletes {
+                let (fresh_tokens, _) = gdrive
+                    .ensure_fresh_tokens(relay_prune)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tokens = fresh_tokens;
+                match gdrive
+                    .client
+                    .drain_pending_cloud_deletes(
+                        relay_prune,
+                        &tokens.access_token,
+                        store,
+                        GDRIVE_CLOUD_DELETE_BATCH_LIMIT,
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(GDriveError::RelayBlocked) => {
+                        return Err(GDriveError::RelayBlocked.to_string());
+                    }
+                    Err(_) => {
+                        // Best-effort cleanup; failed entries remain queued in SQLite for retry.
+                    }
+                }
+            }
+        }
+
+        let now_ms = chrono_now_ms();
+        {
+            let guard = store.lock().await;
+            let _ = guard.set_gdrive_last_sync_ts(now_ms);
+        }
+        {
+            let mut inner = gdrive.inner.lock().await;
+            inner.last_sync_ts = Some(now_ms);
+        }
+        if let Some(err) = media_err {
+            return Err(err);
+        }
+        Ok::<SyncCycleOutcome, String>(SyncCycleOutcome::Finished)
+    };
+
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => Ok(SyncCycleOutcome::Cancelled),
+        res = sync_body => res,
+    };
+
+    let relay_after = relay_cfg.lock().await.enabled;
+    match outcome {
+        Ok(SyncCycleOutcome::Finished) => {
+            {
+                let mut inner = gdrive.inner.lock().await;
+                inner.syncing = false;
+                inner.phase = if relay_after {
+                    GDRIVE_PHASE_PAUSED_RELAY.to_string()
+                } else {
+                    GDRIVE_PHASE_IDLE.to_string()
+                };
+                inner.progress_done = 0;
+                inner.progress_total = 0;
+                inner.last_error = None;
+            }
+            Ok(gdrive.emit_status(app, relay_after, store).await)
+        }
+        Ok(SyncCycleOutcome::Cancelled) => {
+            {
+                let mut inner = gdrive.inner.lock().await;
+                inner.syncing = false;
+                inner.phase = if relay_after {
+                    GDRIVE_PHASE_PAUSED_RELAY.to_string()
+                } else {
+                    GDRIVE_PHASE_IDLE.to_string()
+                };
+                inner.progress_done = 0;
+                inner.progress_total = 0;
+            }
+            let status = gdrive.emit_status(app, relay_after, store).await;
+            if force && relay_after {
+                Err(GDriveError::RelayBlocked.to_string())
+            } else {
+                Ok(status)
+            }
+        }
+        Err(err_msg) => {
+            {
+                let mut inner = gdrive.inner.lock().await;
+                inner.syncing = false;
+                if relay_after {
+                    inner.phase = GDRIVE_PHASE_PAUSED_RELAY.to_string();
+                    inner.last_error = None;
+                } else {
+                    inner.phase = GDRIVE_PHASE_ERROR.to_string();
+                    inner.last_error = Some(err_msg.clone());
+                }
+                inner.progress_done = 0;
+                inner.progress_total = 0;
+            }
+            let _ = gdrive.emit_status(app, relay_after, store).await;
+            Err(if relay_after {
+                GDriveError::RelayBlocked.to_string()
+            } else {
+                err_msg
+            })
+        }
+    }
+}
+
+pub(crate) struct CloudLookupResult {
+    obj: MediaObjectRecord,
+    original_name: Option<String>,
+    cdn_expired: bool,
+}
+
+pub(crate) async fn lookup_cloud_candidate(
+    store: &Arc<Mutex<MessageStore>>,
+    url: &str,
+    kind: &str,
+    msg_ref: Option<(&str, &str)>,
+) -> Option<CloudLookupResult> {
+    let variant = if kind.eq_ignore_ascii_case("thumb") {
+        "thumb"
+    } else {
+        "primary"
+    };
+    let guard = store.lock().await;
+    if let Some((tid, mid)) = msg_ref {
+        if let Ok(Some(obj)) = guard.lookup_media_by_msg(tid, mid, variant) {
+            if obj
+                .cloud_file_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                let mm = guard
+                    .get_message_media_record(tid, mid, variant)
+                    .ok()
+                    .flatten();
+                let original_name = mm.as_ref().and_then(|r| r.original_name.clone());
+                let cdn_expired = mm
+                    .as_ref()
+                    .is_some_and(|r| r.cdn_status == MEDIA_CDN_STATUS_EXPIRED);
+                return Some(CloudLookupResult {
+                    obj,
+                    original_name,
+                    cdn_expired,
+                });
+            }
+        }
+    }
+    if !url.trim().is_empty() {
+        let url_hash = MediaVault::sha256_url(url);
+        if let Ok(Some(obj)) = guard.lookup_media_by_url_hash(&url_hash) {
+            if obj
+                .cloud_file_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                let mm = guard
+                    .get_message_media_record("__url__", &url_hash, variant)
+                    .ok()
+                    .flatten();
+                let original_name = mm.as_ref().and_then(|r| r.original_name.clone());
+                let cdn_expired = mm
+                    .as_ref()
+                    .is_some_and(|r| r.cdn_status == MEDIA_CDN_STATUS_EXPIRED);
+                return Some(CloudLookupResult {
+                    obj,
+                    original_name,
+                    cdn_expired,
+                });
+            }
+        }
+    }
+    None
+}
+
+pub(crate) async fn try_rehydrate_local_hit(
+    vault: &Arc<MediaVault>,
+    store: &Arc<Mutex<MessageStore>>,
+    sha256: &str,
+) -> Option<MediaObjectRecord> {
+    let obj = {
+        let guard = store.lock().await;
+        guard.get_media_object(sha256).ok().flatten()?
+    };
+    if obj.local_state != MEDIA_LOCAL_STATE_LOCAL {
+        return None;
+    }
+    let rel = obj.local_rel_path.as_deref()?;
+    let path = vault.resolve_blob_path(rel).ok()?;
+    if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+        Some(obj)
+    } else {
+        None
+    }
+}
+
+pub(crate) struct RehydrateLeaderGuard<'a> {
+    pub(crate) map: &'a std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
+    pub(crate) sha: String,
+    pub(crate) tx: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Drop for RehydrateLeaderGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&self.sha);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn rehydrate_cloud_object<R: tauri::Runtime>(
+    app: Option<&AppHandle<R>>,
+    vault: &Arc<MediaVault>,
+    store: &Arc<Mutex<MessageStore>>,
+    gdrive: &Arc<GDriveRuntime>,
+    relay_cfg: &Arc<Mutex<RelayConfig>>,
+    candidate: &CloudLookupResult,
+    url: &str,
+    kind: &str,
+    msg_ref: Option<(&str, &str)>,
+) -> Result<MediaObjectRecord, GDriveError> {
+    let sha = candidate.obj.sha256.clone();
+    let cloud_file_id = candidate
+        .obj
+        .cloud_file_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(GDriveError::NotFound)?;
+
+    // Singleflight coordination per SHA-256 using watch::Receiver<bool> so Followers never miss Leader completion
+    loop {
+        enum RehydrateSlot<'a> {
+            Leader(RehydrateLeaderGuard<'a>),
+            Follower(tokio::sync::watch::Receiver<bool>),
+        }
+        let slot = {
+            let mut map = gdrive
+                .rehydrating
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&sha) {
+                RehydrateSlot::Follower(existing.clone())
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                map.insert(sha.clone(), rx);
+                RehydrateSlot::Leader(RehydrateLeaderGuard {
+                    map: &gdrive.rehydrating,
+                    sha: sha.clone(),
+                    tx: Some(tx),
+                })
+            }
+        };
+        match slot {
+            RehydrateSlot::Follower(mut rx) => {
+                let _ = rx.wait_for(|&done| done).await;
+                if let Some(hit) = try_rehydrate_local_hit(vault, store, &sha).await {
+                    return Ok(hit);
+                }
+                if relay_cfg.lock().await.enabled {
+                    return Err(GDriveError::RelayBlocked);
+                }
+                let still_has_cloud = {
+                    let guard = store.lock().await;
+                    guard
+                        .get_media_object(&sha)
+                        .ok()
+                        .flatten()
+                        .and_then(|o| o.cloud_file_id)
+                        .is_some_and(|s| !s.trim().is_empty())
+                };
+                if !still_has_cloud {
+                    return Err(GDriveError::NotFound);
+                }
+                continue;
+            }
+            RehydrateSlot::Leader(_leader_guard) => {
+                let result: Result<MediaObjectRecord, GDriveError> = async {
+                    if let Some(hit) = try_rehydrate_local_hit(vault, store, &sha).await {
+                        return Ok(hit);
+                    }
+                    let relay_now = relay_cfg.lock().await.enabled;
+                    ensure_relay_disabled(relay_now)?;
+                    let master_key = {
+                        let inner = gdrive.inner.lock().await;
+                        if inner.tokens.is_none() {
+                            return Err(GDriveError::NotConnected);
+                        }
+                        inner.master_key.clone().ok_or(GDriveError::VaultLocked)?
+                    };
+                    let (tokens, _) = gdrive.ensure_fresh_tokens(relay_now).await?;
+
+                    let set_rehydrating_phase = {
+                        let mut inner = gdrive.inner.lock().await;
+                        if !inner.syncing {
+                            inner.phase = GDRIVE_PHASE_REHYDRATING.to_string();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if set_rehydrating_phase {
+                        if let Some(app_h) = app {
+                            let _ = gdrive.emit_status(app_h, false, store).await;
+                        }
+                    }
+
+                    let mut cancel_rx = gdrive.cancel_tx.subscribe();
+                    let _ = cancel_rx.borrow_and_update();
+
+                    let tmp_guard =
+                        TempFileGuard::new(vault.next_cloud_tmp_path("gdrive-dl", "tzmb"));
+                    let relay_dl = relay_cfg.lock().await.enabled;
+                    let dl_res = tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => Err(GDriveError::RelayBlocked),
+                        res = gdrive.client.download_file_to_path(
+                            relay_dl,
+                            &tokens.access_token,
+                            &cloud_file_id,
+                            tmp_guard.path(),
+                        ) => res,
+                    };
+
+                    if set_rehydrating_phase {
+                        let relay_after = relay_cfg.lock().await.enabled;
+                        {
+                            let mut inner = gdrive.inner.lock().await;
+                            if inner.phase == GDRIVE_PHASE_REHYDRATING {
+                                inner.phase = if relay_after {
+                                    GDRIVE_PHASE_PAUSED_RELAY.to_string()
+                                } else {
+                                    GDRIVE_PHASE_IDLE.to_string()
+                                };
+                            }
+                        }
+                        if let Some(app_h) = app {
+                            let _ = gdrive.emit_status(app_h, relay_after, store).await;
+                        }
+                    }
+
+                    match dl_res {
+                        Ok(_) => {}
+                        Err(GDriveError::NotFound) => {
+                            let guard = store.lock().await;
+                            let _ = guard.clear_media_cloud_links(std::slice::from_ref(&sha));
+                            return Err(GDriveError::NotFound);
+                        }
+                        Err(e) => return Err(e),
+                    }
+
+                    let eff_kind = if candidate.obj.kind.trim().is_empty() {
+                        kind
+                    } else {
+                        candidate.obj.kind.as_str()
+                    };
+                    let eff_mime = if candidate.obj.mime.trim().is_empty() {
+                        "application/octet-stream"
+                    } else {
+                        candidate.obj.mime.as_str()
+                    };
+                    let variant = if eff_kind.eq_ignore_ascii_case("thumb") {
+                        "thumb"
+                    } else {
+                        "primary"
+                    };
+                    let msg_ref_variant = msg_ref.map(|(t, m)| (t, m, variant));
+
+                    let obj = vault
+                        .ingest_from_cloud_encrypted_temp(
+                            store,
+                            tmp_guard.path(),
+                            master_key.as_bytes(),
+                            &sha,
+                            eff_kind,
+                            eff_mime,
+                            (!url.trim().is_empty()).then_some(url),
+                            msg_ref_variant,
+                            candidate.original_name.as_deref(),
+                        )
+                        .await
+                        .map_err(|e| GDriveError::Other(e.to_string()))?;
+                    drop(tmp_guard);
+
+                    if vault.config().quota_mb > 0 {
+                        let _ = vault
+                            .run_lru_eviction_excluding(store, Some(&obj.sha256))
+                            .await;
+                    }
+                    Ok(obj)
+                }
+                .await;
+
+                return result;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_media_with_tier2_gdrive<R: tauri::Runtime, F>(
+    app: Option<&AppHandle<R>>,
+    vault: &Arc<MediaVault>,
+    session: &Session,
+    store: &Arc<Mutex<MessageStore>>,
+    gdrive: &Arc<GDriveRuntime>,
+    relay_cfg: &Arc<Mutex<RelayConfig>>,
+    url: &str,
+    kind: &str,
+    msg_ref: Option<(&str, &str)>,
+    on_progress: F,
+) -> Result<MediaObjectRecord, anyhow::Error>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    // Fast Tier 1 local hit check when a cloud record already knows CDN is expired
+    if let Some(candidate) = lookup_cloud_candidate(store, url, kind, msg_ref).await {
+        if candidate.obj.local_state == MEDIA_LOCAL_STATE_MISSING && candidate.cdn_expired {
+            let relay_enabled = relay_cfg.lock().await.enabled;
+            if !relay_enabled && gdrive.is_connected_and_unlocked().await {
+                match rehydrate_cloud_object(
+                    app, vault, store, gdrive, relay_cfg, &candidate, url, kind, msg_ref,
+                )
+                .await
+                {
+                    Ok(obj) => return Ok(obj),
+                    Err(GDriveError::NotFound) => {
+                        return Err(anyhow::Error::new(MediaDownloadError::HttpStatus {
+                            status: 404,
+                        }));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    match vault
+        .ensure_cached_url(session, store, url, kind, msg_ref, on_progress)
+        .await
+    {
+        Ok(obj) => {
+            if obj.cloud_file_id.is_none() {
+                gdrive.notify_sync();
+            }
+            Ok(obj)
+        }
+        Err(primary_err) => {
+            let candidate = lookup_cloud_candidate(store, url, kind, msg_ref).await;
+            let relay_enabled = relay_cfg.lock().await.enabled;
+            let gdrive_ready = if relay_enabled {
+                false
+            } else {
+                gdrive.is_connected_and_unlocked().await
+            };
+            if should_trigger_gdrive_rehydration(
+                relay_enabled,
+                gdrive_ready,
+                &primary_err,
+                candidate.as_ref().map(|c| &c.obj),
+            ) {
+                if let Some(cand) = candidate {
+                    return match rehydrate_cloud_object(
+                        app, vault, store, gdrive, relay_cfg, &cand, url, kind, msg_ref,
+                    )
+                    .await
+                    {
+                        Ok(obj) => Ok(obj),
+                        Err(GDriveError::NotFound) => {
+                            Err(anyhow::Error::new(MediaDownloadError::HttpStatus {
+                                status: 404,
+                            }))
+                        }
+                        Err(_) => Err(primary_err),
+                    };
+                }
+            }
+            Err(primary_err)
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn gdrive_get_config(state: State<'_, AppState>) -> Result<GDriveConfigDto, String> {
+    let inner = state.gdrive.inner.lock().await;
+    Ok(inner.config.to_dto())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn gdrive_save_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    token_broker_url: Option<String>,
+    reset_custom_oauth: Option<bool>,
+    sync_enabled: Option<bool>,
+    sync_media: Option<bool>,
+    sync_history: Option<bool>,
+) -> Result<GDriveConfigDto, String> {
+    let relay_enabled = state.relay_cfg.lock().await.enabled;
+    let (dto, should_wake) = {
+        let mut inner = state.gdrive.inner.lock().await;
+        let mut staged = inner.config.clone();
+        if reset_custom_oauth.unwrap_or(false) {
+            staged.reset_custom_oauth();
+        } else {
+            if let Some(cid) = client_id {
+                staged.client_id = cid.trim().to_string();
+            }
+            if let Some(secret) = client_secret {
+                staged
+                    .set_client_secret(Some(&secret))
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(broker) = token_broker_url {
+                staged
+                    .set_token_broker_url(Some(&broker))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(v) = sync_enabled {
+            staged.sync_enabled = v;
+        }
+        if let Some(v) = sync_media {
+            staged.sync_media = v;
+        }
+        if let Some(v) = sync_history {
+            staged.sync_history = v;
+        }
+        staged
+            .save_to_file(&state.paths.gdrive_config_file())
+            .map_err(|e| e.to_string())?;
+        inner.config = staged;
+        let dto = inner.config.to_dto();
+        let wake = !relay_enabled
+            && inner.config.sync_enabled
+            && inner.tokens.is_some()
+            && inner.master_key.is_some();
+        (dto, wake)
+    };
+    let _ = state
+        .gdrive
+        .emit_status(&app, relay_enabled, &state.store)
+        .await;
+    if should_wake {
+        state.gdrive.notify_sync();
+    }
+    Ok(dto)
+}
+
+#[tauri::command]
+pub(crate) async fn gdrive_get_status(state: State<'_, AppState>) -> Result<GDriveStatusDto, String> {
+    let relay_enabled = state.relay_cfg.lock().await.enabled;
+    Ok(state
+        .gdrive
+        .snapshot_status(relay_enabled, &state.store)
+        .await)
+}
+
+#[tauri::command]
+pub(crate) async fn gdrive_connect_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<GDriveStatusDto, String> {
+    let relay_enabled = state.relay_cfg.lock().await.enabled;
+    check_gdrive_relay_gate(relay_enabled)?;
+
+    let _connect_guard = state.gdrive.connect_lock.lock().await;
+    let relay_check = state.relay_cfg.lock().await.enabled;
+    check_gdrive_relay_gate(relay_check)?;
+
+    let current_uid = {
+        let sess = state.session.lock().await;
+        let u = sess.profile.uid.trim();
+        (!u.is_empty()).then(|| u.to_string())
+    };
+    let (oauth_cfg, uid_opt) = {
+        let mut inner = state.gdrive.inner.lock().await;
+        if current_uid.is_some() {
+            inner.uid = current_uid;
+        }
+        let oauth_cfg = inner
+            .config
+            .resolve_oauth_config()
+            .map_err(|e| e.to_string())?;
+        (oauth_cfg, inner.uid.clone())
+    };
+
+    let flow = OAuthLoopbackFlow::bind(relay_check, &oauth_cfg.client_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let auth_url = flow.auth_url.clone();
+
+    // Subscribe to cancellation watch BEFORE launching the browser so Relay-ON or disconnect
+    // during `open_url_with_shell` can never miss cancellation and leave the listener blocked.
+    let mut cancel_rx = state.gdrive.cancel_tx.subscribe();
+    let _ = cancel_rx.borrow_and_update();
+
+    {
+        let mut inner = state.gdrive.inner.lock().await;
+        inner.phase = GDRIVE_PHASE_CONNECTING.to_string();
+        inner.last_error = None;
+    }
+    let _ = state.gdrive.emit_status(&app, false, &state.store).await;
+
+    let open_res = tokio::task::spawn_blocking(move || file_dialog::open_url_with_shell(&auth_url))
+        .await
+        .map_err(|e| format!("Không mở được trình duyệt hệ thống: {e}"))
+        .and_then(|r| r);
+    if let Err(err_msg) = open_res {
+        let relay_now = state.relay_cfg.lock().await.enabled;
+        {
+            let mut inner = state.gdrive.inner.lock().await;
+            inner.phase = if relay_now {
+                GDRIVE_PHASE_PAUSED_RELAY.to_string()
+            } else {
+                GDRIVE_PHASE_ERROR.to_string()
+            };
+            inner.last_error = if relay_now { None } else { Some(err_msg.clone()) };
+        }
+        let _ = state.gdrive.emit_status(&app, relay_now, &state.store).await;
+        return Err(err_msg);
+    }
+
+    let relay_before_wait = state.relay_cfg.lock().await.enabled;
+    let wait_res = if relay_before_wait {
+        Err(GDriveError::RelayBlocked)
+    } else if cancel_rx.has_changed().unwrap_or(false) {
+        Err(GDriveError::AuthCancelled)
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if state.relay_cfg.lock().await.enabled {
+                    Err(GDriveError::RelayBlocked)
+                } else {
+                    Err(GDriveError::AuthCancelled)
+                }
+            }
+            res = flow.wait_for_code(Some(state.gdrive.oauth_cancel.clone())) => res,
+        }
+    };
+
+    let (code, code_verifier, redirect_uri) = match wait_res {
+        Ok(tuple) => tuple,
+        Err(e) => {
+            let relay_now = state.relay_cfg.lock().await.enabled;
+            let err_msg = if relay_now {
+                GDriveError::RelayBlocked.to_string()
+            } else {
+                e.to_string()
+            };
+            {
+                let mut inner = state.gdrive.inner.lock().await;
+                inner.phase = if relay_now {
+                    GDRIVE_PHASE_PAUSED_RELAY.to_string()
+                } else {
+                    GDRIVE_PHASE_IDLE.to_string()
+                };
+                inner.last_error = if relay_now
+                    || matches!(e, GDriveError::AuthCancelled | GDriveError::RelayBlocked)
+                {
+                    None
+                } else {
+                    Some(err_msg.clone())
+                };
+            }
+            let _ = state.gdrive.emit_status(&app, relay_now, &state.store).await;
+            return Err(err_msg);
+        }
+    };
+
+    let relay_after_cb = state.relay_cfg.lock().await.enabled;
+    if let Err(err_msg) = check_gdrive_relay_gate(relay_after_cb) {
+        let _ = state.gdrive.emit_status(&app, true, &state.store).await;
+        return Err(err_msg);
+    }
+
+    // Bring Teza back to the foreground right after the browser OAuth callback completes.
+    if let Some(main_win) = app.get_window("main") {
+        let _ = main_win.unminimize();
+        let _ = main_win.set_focus();
+    }
+
+    let setup_res: Result<(GDriveTokens, bool, Option<String>), GDriveError> = async {
+        let mut tokens = state
+            .gdrive
+            .client
+            .exchange_oauth_code_with_broker(
+                relay_after_cb,
+                &oauth_cfg.client_id,
+                oauth_cfg.client_secret.as_deref(),
+                oauth_cfg.token_broker_url.as_deref(),
+                &code,
+                &code_verifier,
+                &redirect_uri,
+            )
+            .await?;
+
+        let relay_quota = state.relay_cfg.lock().await.enabled;
+        let (quota, email, name) = state
+            .gdrive
+            .client
+            .fetch_drive_quota(relay_quota, &tokens.access_token)
+            .await?;
+        tokens.account_email = email;
+        tokens.account_name = name;
+
+        let access_token = tokens.access_token.clone();
+        let relay_folders = state.relay_cfg.lock().await.enabled;
+        let (has_manifest, mut connect_warning) = match state
+            .gdrive
+            .client
+            .ensure_vault_folders(
+                relay_folders,
+                &access_token,
+                effective_gdrive_uid(uid_opt.as_deref()),
+                &mut tokens,
+            )
+            .await
+        {
+            Ok(folders) => (folders.manifest_file_id.is_some(), None),
+            Err(GDriveError::StorageQuotaExceeded) => (
+                false,
+                Some(GDriveError::StorageQuotaExceeded.to_string()),
+            ),
+            Err(e) => return Err(e),
+        };
+        if connect_warning.is_none()
+            && quota
+                .drive_limit_bytes
+                .is_some_and(|lim| lim > 0 && quota.drive_usage_bytes >= lim)
+        {
+            connect_warning = Some(GDriveError::StorageQuotaExceeded.to_string());
+        }
+        Ok((tokens, has_manifest, connect_warning))
+    }
+    .await;
+
+    let (tokens, has_manifest, connect_warning) = match setup_res {
+        Ok(triple) => triple,
+        Err(e) => {
+            let relay_now = state.relay_cfg.lock().await.enabled;
+            let err_msg = if relay_now {
+                GDriveError::RelayBlocked.to_string()
+            } else {
+                e.to_string()
+            };
+            {
+                let mut inner = state.gdrive.inner.lock().await;
+                inner.phase = if relay_now {
+                    GDRIVE_PHASE_PAUSED_RELAY.to_string()
+                } else {
+                    GDRIVE_PHASE_ERROR.to_string()
+                };
+                inner.last_error = if relay_now { None } else { Some(err_msg.clone()) };
+            }
+            let _ = state.gdrive.emit_status(&app, relay_now, &state.store).await;
+            return Err(err_msg);
+        }
+    };
+
+    let relay_final = state.relay_cfg.lock().await.enabled;
+    check_gdrive_relay_gate(relay_final)?;
+
+    // Save DPAPI-sealed tokens and clear any previous cached master key so passphrase unlock matches the newly connected Drive
+    tokens
+        .save_to_file(&state.paths.gdrive_tokens_file(uid_opt.as_deref()))
+        .map_err(|e| e.to_string())?;
+    CloudMasterKey::delete_file(&state.paths.gdrive_master_key_file(uid_opt.as_deref()));
+
+    {
+        let mut inner = state.gdrive.inner.lock().await;
+        inner.tokens = Some(tokens);
+        inner.master_key = None;
+        inner.has_remote_manifest = has_manifest;
+        inner.syncing = false;
+        inner.phase = GDRIVE_PHASE_IDLE.to_string();
+        inner.progress_done = 0;
+        inner.progress_total = 0;
+        inner.last_error = connect_warning;
+    }
+
+    Ok(state.gdrive.emit_status(&app, false, &state.store).await)
+}
+
+#[tauri::command]
+pub(crate) async fn gdrive_connect_cancel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<GDriveStatusDto, String> {
+    state.gdrive.cancel_oauth_flow();
+    let relay_enabled = state.relay_cfg.lock().await.enabled;
+    {
+        let mut inner = state.gdrive.inner.lock().await;
+        if inner.phase == GDRIVE_PHASE_CONNECTING {
+            inner.phase = if relay_enabled {
+                GDRIVE_PHASE_PAUSED_RELAY.to_string()
+            } else {
+                GDRIVE_PHASE_IDLE.to_string()
+            };
+            inner.last_error = None;
+        }
+    }
+    Ok(state
+        .gdrive
+        .emit_status(&app, relay_enabled, &state.store)
+        .await)
+}
+
+#[tauri::command]
+pub(crate) async fn gdrive_disconnect(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<GDriveStatusDto, String> {
+    state.gdrive.cancel_active_operations();
+    let session_uid = {
+        let sess = state.session.lock().await;
+        let u = sess.profile.uid.trim();
+        (!u.is_empty()).then(|| u.to_string())
+    };
+    let stored_uid = {
+        let mut inner = state.gdrive.inner.lock().await;
+        let prev_uid = inner.uid.clone();
+        inner.tokens = None;
+        inner.master_key = None;
+        inner.has_remote_manifest = false;
+        inner.syncing = false;
+        inner.phase = GDRIVE_PHASE_IDLE.to_string();
+        inner.progress_done = 0;
+        inner.progress_total = 0;
+        inner.last_error = None;
+        prev_uid
+    };
+    // Remove local DPAPI tokens & cached master key for active UID while leaving remote Drive backup intact
+    GDriveTokens::delete_file(&state.paths.gdrive_tokens_file(stored_uid.as_deref()));
+    CloudMasterKey::delete_file(&state.paths.gdrive_master_key_file(stored_uid.as_deref()));
+    if session_uid != stored_uid {
+        GDriveTokens::delete_file(&state.paths.gdrive_tokens_file(session_uid.as_deref()));
+        CloudMasterKey::delete_file(&state.paths.gdrive_master_key_file(session_uid.as_deref()));
+    }
+    let relay_enabled = state.relay_cfg.lock().await.enabled;
+    Ok(state
+        .gdrive
+        .emit_status(&app, relay_enabled, &state.store)
+        .await)
+}
+
+#[tauri::command]
+pub(crate) async fn gdrive_unlock_vault(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    passphrase: String,
+) -> Result<GDriveStatusDto, String> {
+    let relay_enabled = state.relay_cfg.lock().await.enabled;
+    check_gdrive_relay_gate(relay_enabled)?;
+    validate_gdrive_passphrase(&passphrase)?;
+
+    let (mut tokens, uid_opt) = state
+        .gdrive
+        .ensure_fresh_tokens(relay_enabled)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let access_token = tokens.access_token.clone();
+    let relay_unlock = state.relay_cfg.lock().await.enabled;
+    let (master_key, _created_new) = state
+        .gdrive
+        .client
+        .unlock_or_init_vault(
+            relay_unlock,
+            &access_token,
+            effective_gdrive_uid(uid_opt.as_deref()),
+            &passphrase,
+            &mut tokens,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let relay_after = state.relay_cfg.lock().await.enabled;
+    check_gdrive_relay_gate(relay_after)?;
+
+    master_key
+        .save_to_file(&state.paths.gdrive_master_key_file(uid_opt.as_deref()))
+        .map_err(|e| e.to_string())?;
+    tokens
+        .save_to_file(&state.paths.gdrive_tokens_file(uid_opt.as_deref()))
+        .map_err(|e| e.to_string())?;
+
+    let should_wake = {
+        let mut inner = state.gdrive.inner.lock().await;
+        if inner.uid != uid_opt {
+            return Err("Tài khoản đã thay đổi trong lúc mở khóa kho đám mây".into());
+        }
+        inner.tokens = Some(tokens);
+        inner.master_key = Some(master_key);
+        inner.has_remote_manifest = true;
+        inner.phase = GDRIVE_PHASE_IDLE.to_string();
+        inner.last_error = None;
+        inner.config.sync_enabled
+    };
+
+    let status = state.gdrive.emit_status(&app, false, &state.store).await;
+    if should_wake {
+        state.gdrive.notify_sync();
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub(crate) async fn gdrive_lock_vault(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    // #52b: Cancel active operations, clear `master_key` in RAM and delete cached master key
+    // file on disk WITHOUT disconnecting Google Drive OAuth tokens.
+    state.gdrive.cancel_active_operations();
+    let session_uid = {
+        let sess = state.session.lock().await;
+        let u = sess.profile.uid.trim();
+        (!u.is_empty()).then(|| u.to_string())
+    };
+    let stored_uid = {
+        let mut inner = state.gdrive.inner.lock().await;
+        let prev_uid = inner.uid.clone();
+        inner.master_key = None;
+        inner.syncing = false;
+        inner.progress_done = 0;
+        inner.progress_total = 0;
+        if inner.phase != GDRIVE_PHASE_PAUSED_RELAY {
+            inner.phase = GDRIVE_PHASE_IDLE.to_string();
+        }
+        prev_uid
+    };
+    CloudMasterKey::delete_file(&state.paths.gdrive_master_key_file(stored_uid.as_deref()));
+    if session_uid != stored_uid {
+        CloudMasterKey::delete_file(&state.paths.gdrive_master_key_file(session_uid.as_deref()));
+    }
+    let relay_enabled = state.relay_cfg.lock().await.enabled;
+    let _ = state
+        .gdrive
+        .emit_status(&app, relay_enabled, &state.store)
+        .await;
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn gdrive_sync_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<GDriveStatusDto, String> {
+    let relay_enabled = state.relay_cfg.lock().await.enabled;
+    check_gdrive_relay_gate(relay_enabled)?;
+    run_gdrive_sync_cycle(
+        &app,
+        &state.gdrive,
+        &state.relay_cfg,
+        &state.store,
+        &state.media_vault,
+        true,
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn gdrive_get_storage_overview(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<GDriveStorageOverviewDto, String> {
+    let relay_enabled = state.relay_cfg.lock().await.enabled;
+    check_gdrive_relay_gate(relay_enabled)?;
+
+    let (mut tokens, uid_opt) = state
+        .gdrive
+        .ensure_fresh_tokens(relay_enabled)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let relay_quota = state.relay_cfg.lock().await.enabled;
+    let (quota, email, name) = state
+        .gdrive
+        .client
+        .fetch_drive_quota(relay_quota, &tokens.access_token)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if email.is_some() || name.is_some() {
+        let mut changed = false;
+        if email.is_some() && tokens.account_email != email {
+            tokens.account_email = email;
+            changed = true;
+        }
+        if name.is_some() && tokens.account_name != name {
+            tokens.account_name = name;
+            changed = true;
+        }
+        if changed {
+            let mut inner = state.gdrive.inner.lock().await;
+            if inner.uid == uid_opt && inner.tokens.is_some() {
+                let _ = tokens.save_to_file(&state.paths.gdrive_tokens_file(uid_opt.as_deref()));
+                inner.tokens = Some(tokens.clone());
+            }
+        }
+    }
+
+    let relay_folders = state.relay_cfg.lock().await.enabled;
+    let folders = state
+        .gdrive
+        .ensure_folders_cached(relay_folders, &mut tokens, uid_opt.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let relay_list = state.relay_cfg.lock().await.enabled;
+    let history_files = state
+        .gdrive
+        .client
+        .list_folder_files(
+            relay_list,
+            &tokens.access_token,
+            &folders.history_folder_id,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut history_bytes: u64 = 0;
+    let mut history_file_count: u64 = 0;
+    for f in history_files {
+        if f.name.ends_with(".delta.enc") {
+            history_bytes = history_bytes.saturating_add(f.size);
+            history_file_count = history_file_count.saturating_add(1);
+        }
+    }
+
+    let relay_after_list = state.relay_cfg.lock().await.enabled;
+    check_gdrive_relay_gate(relay_after_list)?;
+
+    let clamped_limit = limit.unwrap_or(50).clamp(1, 500);
+    let (breakdown, by_thread, largest_items) = {
+        let guard = state.store.lock().await;
+        let breakdown = guard
+            .compute_cloud_media_breakdown()
+            .map_err(|e| e.to_string())?;
+        let by_thread = guard
+            .list_cloud_usage_by_thread()
+            .map_err(|e| e.to_string())?;
+        let largest_items = guard
+            .list_largest_cloud_items(clamped_limit)
+            .map_err(|e| e.to_string())?;
+        (breakdown, by_thread, largest_items)
+    };
+
+    Ok(GDriveStorageOverviewDto {
+        quota: Some(quota),
+        teza_cloud_total_bytes: breakdown.total_bytes.saturating_add(history_bytes),
+        teza_cloud_object_count: breakdown.total_count,
+        images_bytes: breakdown.images_bytes,
+        videos_bytes: breakdown.videos_bytes,
+        voice_bytes: breakdown.voice_bytes,
+        files_bytes: breakdown.files_bytes,
+        history_bytes,
+        history_file_count,
+        by_thread,
+        largest_items,
+    })
+}
+
+pub(crate) async fn execute_gdrive_prune_targets(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    targets: Vec<(String, String, u64)>,
+) -> Result<GDrivePruneResultDto, String> {
+    let relay_enabled = state.relay_cfg.lock().await.enabled;
+    check_gdrive_relay_gate(relay_enabled)?;
+
+    let _sync_guard = state.gdrive.sync_lock.lock().await;
+    let mut cancel_rx = state.gdrive.cancel_tx.subscribe();
+    let _ = cancel_rx.borrow_and_update();
+
+    let relay_tokens = state.relay_cfg.lock().await.enabled;
+    check_gdrive_relay_gate(relay_tokens)?;
+
+    let (mut tokens, initial_uid) = state
+        .gdrive
+        .ensure_fresh_tokens(relay_tokens)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if targets.is_empty() {
+        let _ = state.gdrive.emit_status(app, false, &state.store).await;
+        return Ok(GDrivePruneResultDto::default());
+    }
+
+    let total = targets.len() as u64;
+    {
+        let mut inner = state.gdrive.inner.lock().await;
+        if inner.tokens.is_none() || inner.uid != initial_uid {
+            return Err(GDriveError::NotConnected.to_string());
+        }
+        inner.syncing = true;
+        inner.phase = GDRIVE_PHASE_PRUNING.to_string();
+        inner.progress_done = 0;
+        inner.progress_total = total;
+        inner.last_error = None;
+    }
+    let _ = state.gdrive.emit_status(app, false, &state.store).await;
+
+    let mut deleted_shas: Vec<String> = Vec::with_capacity(targets.len());
+    let mut deleted_count: u64 = 0;
+    let mut freed_bytes: u64 = 0;
+    let mut failed_count: u64 = 0;
+    let mut relay_interrupted = false;
+    let mut disconnected_interrupted = false;
+    let mut cancelled_interrupted = false;
+
+    for (idx, (sha, cloud_file_id, size_bytes)) in targets.into_iter().enumerate() {
+        // #24a: Immediately abort prune on cancel signal, Relay toggle, or Google Drive disconnect.
+        if cancel_rx.has_changed().unwrap_or(false) {
+            cancelled_interrupted = true;
+            break;
+        }
+        let relay_step = state.relay_cfg.lock().await.enabled;
+        if relay_step {
+            relay_interrupted = true;
+            break;
+        }
+        {
+            let inner = state.gdrive.inner.lock().await;
+            if inner.tokens.is_none() || inner.uid != initial_uid {
+                disconnected_interrupted = true;
+                break;
+            }
+        }
+        let refresh_res = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                cancelled_interrupted = true;
+                break;
+            }
+            res = state.gdrive.ensure_fresh_tokens(relay_step) => res,
+        };
+        match refresh_res {
+            Ok((fresh_tokens, uid_now)) => {
+                if uid_now != initial_uid {
+                    disconnected_interrupted = true;
+                    break;
+                }
+                tokens = fresh_tokens;
+            }
+            Err(GDriveError::NotConnected) => {
+                disconnected_interrupted = true;
+                break;
+            }
+            Err(GDriveError::RelayBlocked) => {
+                relay_interrupted = true;
+                break;
+            }
+            Err(_) => {
+                if state.gdrive.inner.lock().await.tokens.is_none() {
+                    disconnected_interrupted = true;
+                    break;
+                }
+            }
+        }
+        let delete_res = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                cancelled_interrupted = true;
+                break;
+            }
+            res = state
+                .gdrive
+                .client
+                .delete_drive_file(relay_step, &tokens.access_token, &cloud_file_id) => res,
+        };
+        match delete_res {
+            Ok(()) => {
+                deleted_shas.push(sha);
+                deleted_count = deleted_count.saturating_add(1);
+                freed_bytes = freed_bytes.saturating_add(size_bytes);
+            }
+            Err(GDriveError::RelayBlocked) => {
+                relay_interrupted = true;
+                break;
+            }
+            Err(_) => {
+                failed_count = failed_count.saturating_add(1);
+            }
+        }
+        {
+            let mut inner = state.gdrive.inner.lock().await;
+            if inner.tokens.is_none() || inner.uid != initial_uid {
+                disconnected_interrupted = true;
+                break;
+            }
+            inner.progress_done = (idx as u64).saturating_add(1);
+        }
+        let _ = state.gdrive.emit_status(app, false, &state.store).await;
+    }
+
+    let same_uid_after = {
+        let inner = state.gdrive.inner.lock().await;
+        inner.uid == initial_uid
+    };
+    if !deleted_shas.is_empty() && same_uid_after {
+        let guard = state.store.lock().await;
+        let _ = guard.mark_media_cloud_pruned(&deleted_shas);
+    }
+
+    let relay_after = relay_interrupted || state.relay_cfg.lock().await.enabled;
+    let disconnected_now = {
+        let mut inner = state.gdrive.inner.lock().await;
+        inner.syncing = false;
+        inner.phase = if relay_after {
+            GDRIVE_PHASE_PAUSED_RELAY.to_string()
+        } else {
+            GDRIVE_PHASE_IDLE.to_string()
+        };
+        inner.progress_done = 0;
+        inner.progress_total = 0;
+        inner.tokens.is_none() || inner.uid != initial_uid
+    };
+    let _ = state
+        .gdrive
+        .emit_status(app, relay_after, &state.store)
+        .await;
+
+    if relay_interrupted {
+        return Err(GDriveError::RelayBlocked.to_string());
+    }
+    if disconnected_interrupted || (cancelled_interrupted && disconnected_now) {
+        return Err(GDriveError::NotConnected.to_string());
+    }
+    if cancelled_interrupted {
+        return Err("Đã hủy tiến trình dọn dẹp dữ liệu đám mây".to_string());
+    }
+    Ok(GDrivePruneResultDto {
+        deleted_count,
+        freed_bytes,
+        failed_count,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn gdrive_delete_cloud_items(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    sha256s: Vec<String>,
+) -> Result<GDrivePruneResultDto, String> {
+    let relay_enabled = state.relay_cfg.lock().await.enabled;
+    check_gdrive_relay_gate(relay_enabled)?;
+    let targets = {
+        let guard = state.store.lock().await;
+        guard
+            .list_cloud_items_by_sha256s(&sha256s)
+            .map_err(|e| e.to_string())?
+    };
+    execute_gdrive_prune_targets(&app, &state, targets).await
+}
+
+#[tauri::command]
+pub(crate) async fn gdrive_delete_cloud_by_thread(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<GDrivePruneResultDto, String> {
+    let relay_enabled = state.relay_cfg.lock().await.enabled;
+    check_gdrive_relay_gate(relay_enabled)?;
+    let trimmed = thread_id.trim();
+    if trimmed.is_empty() {
+        return Err("Mã cuộc trò chuyện không hợp lệ".into());
+    }
+    let targets = {
+        let guard = state.store.lock().await;
+        guard
+            .list_cloud_items_exclusive_to_thread(trimmed)
+            .map_err(|e| e.to_string())?
+    };
+    execute_gdrive_prune_targets(&app, &state, targets).await
+}
+
+#[tauri::command]
+pub(crate) async fn gdrive_prune_cloud_older_than(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    older_than_days: u32,
+) -> Result<GDrivePruneResultDto, String> {
+    let relay_enabled = state.relay_cfg.lock().await.enabled;
+    check_gdrive_relay_gate(relay_enabled)?;
+    let cutoff_ms = compute_prune_cutoff_ts_ms(chrono_now_ms(), older_than_days);
+    let targets = {
+        let guard = state.store.lock().await;
+        guard
+            .list_cloud_items_older_than(cutoff_ms)
+            .map_err(|e| e.to_string())?
+    };
+    execute_gdrive_prune_targets(&app, &state, targets).await
+}

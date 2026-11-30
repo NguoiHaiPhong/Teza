@@ -1,0 +1,2621 @@
+//! Attachments, downloads, media vault configuration, and `teza-media://` custom protocol.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::RwLock;
+use zalo_core::chat::messaging;
+use zalo_core::chat::{MessageDto, ThreadKind};
+use zalo_core::data_dir::StoragePaths;
+use zalo_core::media_vault::{constant_time_eq, MediaVault, MediaVaultConfig};
+use zalo_core::session::{is_forbidden_svg_mime, MediaDownloadError};
+use zalo_core::store::{MediaObjectRecord, MediaVaultStatsDto};
+
+use crate::commands::chat::persist_and_emit_sent_message;
+use crate::commands::sync::resolve_media_with_tier2_gdrive;
+use crate::file_dialog;
+use crate::runtime::{
+    chrono_now_ms, clear_expired_session, expired_code, extract_invoke_body_bytes,
+    main_window_hwnd, AppState, AttachmentMetaDto, StagedRawUpload, TempFileGuard,
+    MAX_STAGED_RAW_UPLOADS, STAGED_RAW_UPLOAD_TTL_MS,
+};
+use crate::webapp_accounts;
+
+pub(crate) fn attachment_meta_from_path(path: &std::path::Path) -> Result<AttachmentMetaDto, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Không đọc được tệp: {e}"))?;
+    if !meta.is_file() {
+        return Err("Đường dẫn không phải tệp hợp lệ".into());
+    }
+    let size_bytes = meta.len();
+    messaging::validate_attachment_size(size_bytes).map_err(|e| e.to_string())?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or("attachment.bin")
+        .to_string();
+    let is_image = messaging::is_image_extension(&file_name);
+    Ok(AttachmentMetaDto {
+        path: path.to_string_lossy().into_owned(),
+        file_name,
+        size_bytes,
+        is_image,
+    })
+}
+
+pub(crate) fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn header_value_utf8(headers: &tauri::http::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(percent_decode_utf8)
+}
+
+pub(crate) fn local_demo_attachment_message(
+    thread_id: &str,
+    file_name: &str,
+    caption: &str,
+) -> MessageDto {
+    let now_ms = chrono_now_ms();
+    let is_image = messaging::is_image_extension(file_name);
+    let trimmed_cap = caption.trim();
+    let text = if is_image {
+        if trimmed_cap.is_empty() {
+            "[Hình ảnh]".into()
+        } else {
+            trimmed_cap.to_string()
+        }
+    } else if trimmed_cap.is_empty() {
+        format!("[Tập tin] {file_name}")
+    } else {
+        format!("[Tập tin] {file_name}\n{trimmed_cap}")
+    };
+    MessageDto {
+        msg_id: format!("local-{now_ms}"),
+        cli_msg_id: None,
+        thread_id: thread_id.to_string(),
+        sender_id: "me".into(),
+        sender_name: "Bạn".into(),
+        text,
+        msg_type: if is_image { "chat.photo" } else { "chat.file" }.into(),
+        ts: now_ms,
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: None,
+        attachment_name: Some(file_name.to_string()),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn pick_attachment_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<AttachmentMetaDto>, String> {
+    let owner_hwnd = main_window_hwnd(&app);
+
+    let selected = tokio::task::spawn_blocking(move || file_dialog::pick_single_file(owner_hwnd))
+        .await
+        .map_err(|e| format!("Lỗi tác vụ chọn tệp: {e}"))??;
+    let Some(path) = selected else {
+        return Ok(None);
+    };
+    let meta = attachment_meta_from_path(&path)?;
+    {
+        let mut approved = state
+            .approved_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        record_approved_attachment_path(&mut approved, &path);
+    }
+    Ok(Some(meta))
+}
+
+#[tauri::command]
+pub(crate) async fn pick_attachment_files(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<AttachmentMetaDto>, String> {
+    let owner_hwnd = main_window_hwnd(&app);
+    let paths = tokio::task::spawn_blocking(move || file_dialog::pick_multiple_files(owner_hwnd))
+        .await
+        .map_err(|e| format!("Lỗi tác vụ chọn nhiều tệp: {e}"))??;
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let meta = attachment_meta_from_path(&path)?;
+        {
+            let mut approved = state
+                .approved_attachment_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            record_approved_attachment_path(&mut approved, &path);
+        }
+        out.push(meta);
+    }
+    Ok(out)
+}
+
+pub(crate) const MAX_RECENT_SAVED_FILES: usize = 200;
+pub(crate) const MAX_APPROVED_ATTACHMENT_PATHS: usize = 200;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadProgressPayload {
+    pub id: String,
+    pub file_name: String,
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub saved_path: Option<String>,
+    pub can_open_directly: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SavedFileResult {
+    pub path: String,
+    pub file_name: String,
+    pub can_open_directly: bool,
+}
+
+pub(crate) fn emit_download_progress(app: &AppHandle, payload: DownloadProgressPayload) {
+    let _ = app.emit("core://download-progress", payload);
+}
+
+pub(crate) fn normalize_saved_lookup_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub(crate) fn record_recent_saved_file(list: &mut VecDeque<PathBuf>, path: &Path) -> PathBuf {
+    let canonical = normalize_saved_lookup_path(path);
+    if let Some(pos) = list.iter().position(|p| p == &canonical) {
+        list.remove(pos);
+    }
+    list.push_back(canonical.clone());
+    while list.len() > MAX_RECENT_SAVED_FILES {
+        list.pop_front();
+    }
+    canonical
+}
+
+pub(crate) fn is_recent_saved_file(list: &VecDeque<PathBuf>, candidate: &Path) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(candidate).ok()?;
+    list.iter().find(|p| *p == &canonical).cloned()
+}
+
+pub(crate) fn validate_open_saved_file(list: &VecDeque<PathBuf>, candidate: &Path) -> Result<PathBuf, String> {
+    let canonical = is_recent_saved_file(list, candidate)
+        .ok_or_else(|| "Tệp không nằm trong danh sách tệp vừa tải trong phiên này".to_string())?;
+    if file_dialog::is_dangerous_executable_ext(&canonical) {
+        return Err(
+            "Vì lý do an toàn, không mở trực tiếp tệp thực thi. Hãy mở thư mục chứa tệp để kiểm tra."
+                .into(),
+        );
+    }
+    Ok(canonical)
+}
+
+pub(crate) fn validate_reveal_saved_file(list: &VecDeque<PathBuf>, candidate: &Path) -> Result<PathBuf, String> {
+    is_recent_saved_file(list, candidate)
+        .ok_or_else(|| "Tệp không nằm trong danh sách tệp vừa tải trong phiên này".to_string())
+}
+
+pub(crate) fn record_approved_attachment_path(list: &mut VecDeque<PathBuf>, path: &Path) -> PathBuf {
+    let canonical = normalize_saved_lookup_path(path);
+    if let Some(pos) = list.iter().position(|p| p == &canonical) {
+        list.remove(pos);
+    }
+    list.push_back(canonical.clone());
+    while list.len() > MAX_APPROVED_ATTACHMENT_PATHS {
+        list.pop_front();
+    }
+    canonical
+}
+
+pub(crate) fn validate_approved_attachment_path(
+    list: &VecDeque<PathBuf>,
+    candidate: &Path,
+) -> Result<PathBuf, String> {
+    let canonical = std::fs::canonicalize(candidate).map_err(|_| {
+        "Tệp không nằm trong danh sách tệp đã chọn hoặc kéo thả trong phiên này".to_string()
+    })?;
+    list.iter()
+        .find(|p| *p == &canonical)
+        .cloned()
+        .ok_or_else(|| {
+            "Tệp không nằm trong danh sách tệp đã chọn hoặc kéo thả trong phiên này".to_string()
+        })
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn mark_of_the_web_ads_path(path: &Path) -> PathBuf {
+    let mut ads = path.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    PathBuf::from(ads)
+}
+
+#[tauri::command]
+pub(crate) async fn save_remote_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    suggested_name: String,
+    download_id: Option<String>,
+    thread_id: Option<String>,
+    msg_id: Option<String>,
+) -> Result<Option<SavedFileResult>, String> {
+    let dl_id = download_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("dl-{}", chrono_now_ms()));
+    let initial_name = {
+        let s = suggested_name.trim();
+        if s.is_empty() {
+            "download".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    let mut msg_ref_owned = match (
+        thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        msg_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(tid), Some(mid)) => Some((tid.to_string(), mid.to_string())),
+        _ => None,
+    };
+
+    emit_download_progress(
+        &app,
+        DownloadProgressPayload {
+            id: dl_id.clone(),
+            file_name: initial_name.clone(),
+            stage: "downloading".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            saved_path: None,
+            can_open_directly: false,
+            error: None,
+        },
+    );
+
+    enum SaveSource {
+        InlineData(Vec<u8>),
+        VaultObject {
+            vault: Arc<MediaVault>,
+            obj: Box<MediaObjectRecord>,
+        },
+    }
+
+    let trimmed = url.trim_start();
+    let is_data_url = trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"));
+
+    let (source, bytes_len, resolved_name, resolved_ext) = if is_data_url {
+        let (data, mime) = match zalo_core::session::decode_data_url_bytes(trimmed, 25 * 1024 * 1024)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = e.to_string();
+                emit_download_progress(
+                    &app,
+                    DownloadProgressPayload {
+                        id: dl_id,
+                        file_name: initial_name,
+                        stage: "error".to_string(),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        saved_path: None,
+                        can_open_directly: false,
+                        error: Some(msg.clone()),
+                    },
+                );
+                return Err(msg);
+            }
+        };
+        let total = data.len() as u64;
+        emit_download_progress(
+            &app,
+            DownloadProgressPayload {
+                id: dl_id.clone(),
+                file_name: initial_name.clone(),
+                stage: "downloading".to_string(),
+                downloaded_bytes: total,
+                total_bytes: Some(total),
+                saved_path: None,
+                can_open_directly: false,
+                error: None,
+            },
+        );
+        let img_ctx_owned = if let Some((ref tid, ref mid)) = msg_ref_owned {
+            let store = state.store.lock().await;
+            store
+                .get_image_download_context(tid, mid)
+                .unwrap_or_default()
+        } else {
+            zalo_core::store::ImageDownloadContext::default()
+        };
+        let naming_ctx = file_dialog::ImageDownloadNamingContext {
+            thread_title: img_ctx_owned.thread_title.as_deref(),
+            msg_attachment_name: img_ctx_owned.msg_attachment_name.as_deref(),
+            ts_ms: img_ctx_owned.msg_ts_ms.or_else(|| Some(chrono_now_ms())),
+            same_second_index: img_ctx_owned.same_second_index,
+        };
+        let (resolved_name, resolved_ext) = file_dialog::resolve_image_download_filename_and_ext(
+            &suggested_name,
+            None,
+            "",
+            "",
+            &mime,
+            &data,
+            &naming_ctx,
+        );
+        (
+            SaveSource::InlineData(data),
+            total,
+            resolved_name,
+            resolved_ext,
+        )
+    } else {
+        let (effective_url, unwrapped_tid, unwrapped_mid) = match unwrap_teza_media_url(trimmed) {
+            Ok(v) => v,
+            Err(msg) => {
+                emit_download_progress(
+                    &app,
+                    DownloadProgressPayload {
+                        id: dl_id,
+                        file_name: initial_name,
+                        stage: "error".to_string(),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        saved_path: None,
+                        can_open_directly: false,
+                        error: Some(msg.clone()),
+                    },
+                );
+                return Err(msg);
+            }
+        };
+        if msg_ref_owned.is_none() {
+            if let (Some(tid), Some(mid)) = (unwrapped_tid, unwrapped_mid) {
+                msg_ref_owned = Some((tid, mid));
+            }
+        }
+        let vault = state.media_vault.read().await.clone();
+        let sess_snapshot = {
+            let sess = state.session.lock().await;
+            sess.clone_shallow()
+        };
+        let kind_hint = infer_media_kind_for_download(&suggested_name, &effective_url);
+        let app_prog = app.clone();
+        let dl_id_prog = dl_id.clone();
+        let initial_name_prog = initial_name.clone();
+        let msg_ref_borrowed = msg_ref_owned
+            .as_ref()
+            .map(|(tid, mid)| (tid.as_str(), mid.as_str()));
+
+        let obj = match resolve_media_with_tier2_gdrive(
+            Some(&app),
+            &vault,
+            &sess_snapshot,
+            &state.store,
+            &state.gdrive,
+            &state.relay_cfg,
+            &effective_url,
+            kind_hint,
+            msg_ref_borrowed,
+            move |bytes, total| {
+                emit_download_progress(
+                    &app_prog,
+                    DownloadProgressPayload {
+                        id: dl_id_prog.clone(),
+                        file_name: initial_name_prog.clone(),
+                        stage: "downloading".to_string(),
+                        downloaded_bytes: bytes,
+                        total_bytes: total,
+                        saved_path: None,
+                        can_open_directly: false,
+                        error: None,
+                    },
+                );
+            },
+        )
+        .await
+        {
+            Ok(obj) => obj,
+            Err(e) => {
+                let msg = e.to_string();
+                emit_download_progress(
+                    &app,
+                    DownloadProgressPayload {
+                        id: dl_id,
+                        file_name: initial_name,
+                        stage: "error".to_string(),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        saved_path: None,
+                        can_open_directly: false,
+                        error: Some(msg.clone()),
+                    },
+                );
+                return Err(msg);
+            }
+        };
+
+        let total = obj.size_bytes;
+        emit_download_progress(
+            &app,
+            DownloadProgressPayload {
+                id: dl_id.clone(),
+                file_name: initial_name.clone(),
+                stage: "downloading".to_string(),
+                downloaded_bytes: total,
+                total_bytes: Some(total),
+                saved_path: None,
+                can_open_directly: false,
+                error: None,
+            },
+        );
+
+        let (cd_name, img_ctx_owned) = {
+            let store = state.store.lock().await;
+            let from_msg = msg_ref_owned.as_ref().and_then(|(tid, mid)| {
+                store
+                    .get_message_media_record(tid, mid, "primary")
+                    .ok()
+                    .flatten()
+                    .and_then(|rec| rec.original_name)
+                    .filter(|s| !s.trim().is_empty())
+            });
+            let cd = from_msg.or_else(|| {
+                let url_hash = MediaVault::sha256_url(&effective_url);
+                store
+                    .get_message_media_record("__url__", &url_hash, "primary")
+                    .ok()
+                    .flatten()
+                    .and_then(|rec| rec.original_name)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        store
+                            .find_media_original_name_by_hash(&url_hash)
+                            .ok()
+                            .flatten()
+                    })
+            });
+            let img_ctx = msg_ref_owned
+                .as_ref()
+                .and_then(|(tid, mid)| store.get_image_download_context(tid, mid).ok())
+                .unwrap_or_default();
+            (cd, img_ctx)
+        };
+
+        let probe_bytes = read_vault_probe_bytes(&vault, &obj).await;
+        let naming_ctx = file_dialog::ImageDownloadNamingContext {
+            thread_title: img_ctx_owned.thread_title.as_deref(),
+            msg_attachment_name: img_ctx_owned.msg_attachment_name.as_deref(),
+            ts_ms: img_ctx_owned.msg_ts_ms.or_else(|| Some(chrono_now_ms())),
+            same_second_index: img_ctx_owned.same_second_index,
+        };
+        let (resolved_name, resolved_ext) = file_dialog::resolve_image_download_filename_and_ext(
+            &suggested_name,
+            cd_name.as_deref(),
+            &effective_url,
+            &effective_url,
+            &obj.mime,
+            &probe_bytes,
+            &naming_ctx,
+        );
+        (
+            SaveSource::VaultObject {
+                vault,
+                obj: Box::new(obj),
+            },
+            total,
+            resolved_name,
+            resolved_ext,
+        )
+    };
+
+    emit_download_progress(
+        &app,
+        DownloadProgressPayload {
+            id: dl_id.clone(),
+            file_name: resolved_name.clone(),
+            stage: "saving".to_string(),
+            downloaded_bytes: bytes_len,
+            total_bytes: Some(bytes_len),
+            saved_path: None,
+            can_open_directly: false,
+            error: None,
+        },
+    );
+
+    let owner_hwnd = main_window_hwnd(&app);
+    let resolved_name_for_dlg = resolved_name.clone();
+    let target = match tokio::task::spawn_blocking(move || {
+        file_dialog::pick_save_file(owner_hwnd, &resolved_name_for_dlg, resolved_ext.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(t)) => t,
+        Ok(Err(msg)) => {
+            emit_download_progress(
+                &app,
+                DownloadProgressPayload {
+                    id: dl_id,
+                    file_name: resolved_name,
+                    stage: "error".to_string(),
+                    downloaded_bytes: bytes_len,
+                    total_bytes: Some(bytes_len),
+                    saved_path: None,
+                    can_open_directly: false,
+                    error: Some(msg.clone()),
+                },
+            );
+            return Err(msg);
+        }
+        Err(e) => {
+            let msg = format!("Lỗi hộp thoại lưu tệp: {e}");
+            emit_download_progress(
+                &app,
+                DownloadProgressPayload {
+                    id: dl_id,
+                    file_name: resolved_name,
+                    stage: "error".to_string(),
+                    downloaded_bytes: bytes_len,
+                    total_bytes: Some(bytes_len),
+                    saved_path: None,
+                    can_open_directly: false,
+                    error: Some(msg.clone()),
+                },
+            );
+            return Err(msg);
+        }
+    };
+    let Some(path) = target else {
+        emit_download_progress(
+            &app,
+            DownloadProgressPayload {
+                id: dl_id,
+                file_name: resolved_name,
+                stage: "cancelled".to_string(),
+                downloaded_bytes: bytes_len,
+                total_bytes: Some(bytes_len),
+                saved_path: None,
+                can_open_directly: false,
+                error: None,
+            },
+        );
+        return Ok(None);
+    };
+
+    let write_res: Result<(), String> = match source {
+        SaveSource::InlineData(bytes) => tokio::fs::write(&path, &bytes)
+            .await
+            .map_err(|e| format!("Không ghi được tệp: {e}")),
+        SaveSource::VaultObject { vault, obj } => vault
+            .export_to_path(&obj, &path)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("Không xuất được tệp từ kho cục bộ: {e}")),
+    };
+    if let Err(msg) = write_res {
+        emit_download_progress(
+            &app,
+            DownloadProgressPayload {
+                id: dl_id,
+                file_name: resolved_name,
+                stage: "error".to_string(),
+                downloaded_bytes: bytes_len,
+                total_bytes: Some(bytes_len),
+                saved_path: None,
+                can_open_directly: false,
+                error: Some(msg.clone()),
+            },
+        );
+        return Err(msg);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ads_path = mark_of_the_web_ads_path(&path);
+        let _ = tokio::fs::write(&ads_path, b"[ZoneTransfer]\r\nZoneId=3\r\n").await;
+    }
+
+    {
+        let mut recent = state.recent_saved_files.lock().await;
+        record_recent_saved_file(&mut recent, &path);
+    }
+
+    let display_path = file_dialog::normalize_os_display_path(&path);
+    let path_str = display_path.to_string_lossy().into_owned();
+    let saved_name = display_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&resolved_name)
+        .to_string();
+    let can_open_directly = !file_dialog::is_dangerous_executable_ext(&display_path);
+
+    if let Some((tid, mid)) = msg_ref_owned {
+        let store = state.store.lock().await;
+        let _ = store.set_message_saved_path(&tid, &mid, &path_str);
+    }
+
+    emit_download_progress(
+        &app,
+        DownloadProgressPayload {
+            id: dl_id,
+            file_name: saved_name.clone(),
+            stage: "done".to_string(),
+            downloaded_bytes: bytes_len,
+            total_bytes: Some(bytes_len),
+            saved_path: Some(path_str.clone()),
+            can_open_directly,
+            error: None,
+        },
+    );
+
+    Ok(Some(SavedFileResult {
+        path: path_str,
+        file_name: saved_name,
+        can_open_directly,
+    }))
+}
+
+#[tauri::command]
+pub(crate) async fn open_saved_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Đường dẫn tệp trống".into());
+    }
+    let canonical = {
+        let recent = state.recent_saved_files.lock().await;
+        validate_open_saved_file(&recent, Path::new(trimmed))?
+    };
+    tokio::task::spawn_blocking(move || file_dialog::open_local_file(&canonical))
+        .await
+        .map_err(|e| format!("Không thể mở tệp: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn reveal_saved_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Đường dẫn tệp trống".into());
+    }
+    let canonical = {
+        let recent = state.recent_saved_files.lock().await;
+        validate_reveal_saved_file(&recent, Path::new(trimmed))?
+    };
+    tokio::task::spawn_blocking(move || file_dialog::reveal_local_file(&canonical))
+        .await
+        .map_err(|e| format!("Không thể mở thư mục chứa tệp: {e}"))?
+}
+
+pub(crate) const MAX_PASSTHROUGH_DATA_URL_BYTES: usize = 15 * 1024 * 1024;
+
+pub(crate) fn validate_media_data_url_passthrough(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if !trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_PASSTHROUGH_DATA_URL_BYTES {
+        return Err("Dữ liệu media quá lớn (tối đa 15 MB)".into());
+    }
+    let Some((meta, _payload)) = trimmed[5..].split_once(',') else {
+        return Err("Data URL không hợp lệ".into());
+    };
+    if meta.chars().any(char::is_control) {
+        return Err("Data URL không hợp lệ".into());
+    }
+    let mime = meta
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime == "image/svg+xml" || mime.contains("svg") {
+        return Err("Không hỗ trợ định dạng SVG trong data URL".into());
+    }
+    let allowed = (mime.starts_with("image/")
+        || mime.starts_with("audio/")
+        || mime.starts_with("video/"))
+        && mime.split_once('/').is_some_and(|(_, sub)| !sub.is_empty());
+    if !allowed {
+        return Err("Chỉ hỗ trợ data URL hình ảnh, âm thanh hoặc video".into());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+#[tauri::command]
+pub(crate) async fn fetch_image_data_url(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<String, String> {
+    if let Some(passthrough) = validate_media_data_url_passthrough(&url)? {
+        return Ok(passthrough);
+    }
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    let data_url = sess_snapshot
+        .download_media_data_url(&url, 25 * 1024 * 1024)
+        .await
+        .map_err(|e| e.to_string())?;
+    if data_url
+        .get(..19)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:image/svg+xml"))
+    {
+        return Err("Không hỗ trợ định dạng SVG".into());
+    }
+    Ok(data_url)
+}
+
+pub(crate) const MAX_ATTACHMENT_IMAGE_DATA_URL_BYTES: u64 = 25 * 1024 * 1024;
+
+pub(crate) fn read_raster_image_file_as_data_url(path: &Path) -> Result<String, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "svg" || ext == "svgz" {
+        return Err("Không hỗ trợ định dạng SVG".into());
+    }
+    let meta = std::fs::metadata(path).map_err(|e| format!("Không đọc được tệp ảnh: {e}"))?;
+    if !meta.is_file() {
+        return Err("Đường dẫn không phải tệp hợp lệ".into());
+    }
+    if meta.len() == 0 {
+        return Err("Tệp ảnh trống".into());
+    }
+    if meta.len() > MAX_ATTACHMENT_IMAGE_DATA_URL_BYTES {
+        return Err("Tệp ảnh vượt quá giới hạn tối đa 25 MB".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("Không đọc được dữ liệu ảnh: {e}"))?;
+    if bytes.is_empty() {
+        return Err("Tệp ảnh trống".into());
+    }
+    if (bytes.len() as u64) > MAX_ATTACHMENT_IMAGE_DATA_URL_BYTES {
+        return Err("Tệp ảnh vượt quá giới hạn tối đa 25 MB".into());
+    }
+    let sniffed = zalo_core::media_vault::sniff_mime_from_bytes(&bytes);
+    let mime = match sniffed {
+        Some("image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp") => {
+            sniffed.unwrap()
+        }
+        _ => {
+            return Err(
+                "Chỉ hỗ trợ định dạng ảnh raster hợp lệ (PNG, JPEG, WebP, GIF, BMP)".into(),
+            );
+        }
+    };
+    Ok(format!("data:{mime};base64,{}", B64_STANDARD.encode(&bytes)))
+}
+
+#[tauri::command]
+pub(crate) async fn read_attachment_image_data_url(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<String, String> {
+    if file_path.trim().is_empty() {
+        return Err("Đường dẫn tệp trống".into());
+    }
+    let canonical = {
+        let approved = state
+            .approved_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        validate_approved_attachment_path(&approved, Path::new(&file_path))?
+    };
+    tokio::task::spawn_blocking(move || read_raster_image_file_as_data_url(&canonical))
+        .await
+        .map_err(|e| format!("Lỗi tác vụ đọc tệp ảnh: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn inspect_attachment_path(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<AttachmentMetaDto, String> {
+    if file_path.trim().is_empty() {
+        return Err("Đường dẫn tệp trống".into());
+    }
+    let canonical = {
+        let approved = state
+            .approved_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        validate_approved_attachment_path(&approved, Path::new(&file_path))?
+    };
+    let mut meta = attachment_meta_from_path(&canonical)?;
+    let display = file_dialog::normalize_os_display_path(&canonical);
+    if display.to_string_lossy().len() < 240 {
+        meta.path = display.to_string_lossy().into_owned();
+    }
+    Ok(meta)
+}
+
+#[tauri::command]
+pub(crate) async fn message_send_attachment_path(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    file_path: String,
+    caption: String,
+    attempt: Option<usize>,
+) -> Result<MessageDto, String> {
+    if file_path.trim().is_empty() {
+        return Err("Đường dẫn tệp trống".into());
+    }
+    let path = {
+        let approved = state
+            .approved_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        validate_approved_attachment_path(&approved, Path::new(&file_path))?
+    };
+    let meta = attachment_meta_from_path(&path)?;
+
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+
+    let attempt_idx = attempt.unwrap_or(0);
+    let send_opts = messaging::AttachmentSendOptions {
+        max_retries: 0,
+        host_offset: attempt_idx,
+        allow_single_shot_fallback: attempt_idx >= 2,
+    };
+
+    let msg = if sess_snapshot.is_authenticated() {
+        match messaging::send_attachment_file_with_options(
+            &sess_snapshot,
+            &thread_id,
+            kind,
+            &path,
+            &caption,
+            send_opts,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!(
+                    "[litechat][attachment] message_send_attachment_path failed (attempt={}, size={}, is_image={}): {e}",
+                    attempt_idx, meta.size_bytes, meta.is_image
+                );
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Gửi tệp thất bại: {e}"));
+            }
+        }
+    } else {
+        local_demo_attachment_message(&thread_id, &meta.file_name, &caption)
+    };
+
+    let vault = state.media_vault.read().await.clone();
+    let media_kind = infer_media_kind_for_attachment(&meta.file_name, &msg.msg_type);
+    let mime = infer_mime_from_filename_and_bytes(&meta.file_name, None);
+    let url_opt = msg.attachment_url.clone();
+    let tid = msg.thread_id.clone();
+    let mid = msg.msg_id.clone();
+    let orig_name = msg
+        .attachment_name
+        .clone()
+        .or_else(|| Some(meta.file_name.clone()));
+
+    let ingest_sync = media_kind == "image" || meta.size_bytes <= 25 * 1024 * 1024;
+    if ingest_sync {
+        if let Ok(obj) = vault
+            .ingest_local_file(
+                &state.store,
+                &path,
+                media_kind,
+                mime,
+                url_opt.as_deref(),
+                Some((tid.as_str(), mid.as_str())),
+                orig_name.as_deref(),
+            )
+            .await
+        {
+            if obj.cloud_file_id.is_none() {
+                state.gdrive.notify_sync();
+            }
+        }
+        return persist_and_emit_sent_message(&app, &state, msg).await;
+    }
+
+    let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
+    let store_arc = state.store.clone();
+    let gdrive_arc = state.gdrive.clone();
+    let src_path = path;
+    tauri::async_runtime::spawn(async move {
+        if let Ok(obj) = vault
+            .ingest_local_file(
+                &store_arc,
+                &src_path,
+                media_kind,
+                mime,
+                url_opt.as_deref(),
+                Some((tid.as_str(), mid.as_str())),
+                orig_name.as_deref(),
+            )
+            .await
+        {
+            if obj.cloud_file_id.is_none() {
+                gdrive_arc.notify_sync();
+            }
+        }
+    });
+
+    Ok(saved)
+}
+
+static STAGED_UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn sanitize_staged_upload_filename(raw: &str) -> String {
+    let seg = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .find(|part| !part.trim().is_empty())
+        .unwrap_or("");
+    let cleaned: String = seg
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\0')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "clipboard.png".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn prune_staged_raw_uploads(
+    map: &mut HashMap<String, StagedRawUpload>,
+    now_ms: i64,
+    reserve_slot: bool,
+) -> Vec<PathBuf> {
+    let mut evicted = Vec::new();
+    let expired_keys: Vec<String> = map
+        .iter()
+        .filter(|(_, entry)| now_ms.saturating_sub(entry.created_ms) > STAGED_RAW_UPLOAD_TTL_MS)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in expired_keys {
+        if let Some(removed) = map.remove(&key) {
+            evicted.push(removed.path);
+        }
+    }
+    let limit = if reserve_slot {
+        MAX_STAGED_RAW_UPLOADS.saturating_sub(1)
+    } else {
+        MAX_STAGED_RAW_UPLOADS
+    };
+    while map.len() > limit {
+        let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, entry)| entry.created_ms)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        if let Some(removed) = map.remove(&oldest_key) {
+            evicted.push(removed.path);
+        }
+    }
+    evicted
+}
+
+pub(crate) async fn send_raw_bytes_attachment_inner(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    thread_id: String,
+    file_name: String,
+    caption: String,
+    bytes: Vec<u8>,
+    attempt: usize,
+) -> Result<MessageDto, String> {
+    let tid_trimmed = thread_id.trim().to_string();
+    if tid_trimmed.is_empty() {
+        return Err("Thiếu mã hội thoại".into());
+    }
+    if bytes.is_empty() {
+        return Err("Dữ liệu tệp đính kèm trống".into());
+    }
+    messaging::validate_attachment_size(bytes.len() as u64).map_err(|e| e.to_string())?;
+    let safe_name = sanitize_staged_upload_filename(&file_name);
+
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .get_thread_kind(&tid_trimmed)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+
+    let send_opts = messaging::AttachmentSendOptions {
+        max_retries: 0,
+        host_offset: attempt,
+        allow_single_shot_fallback: attempt >= 2,
+    };
+
+    let msg = if sess_snapshot.is_authenticated() {
+        match messaging::send_attachment_bytes_with_options(
+            &sess_snapshot,
+            &tid_trimmed,
+            kind,
+            &safe_name,
+            &bytes,
+            &caption,
+            send_opts,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!(
+                    "[litechat][attachment] send_raw_bytes_attachment failed (attempt={}, size={}): {e}",
+                    attempt,
+                    bytes.len()
+                );
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Gửi tệp thất bại: {e}"));
+            }
+        }
+    } else {
+        local_demo_attachment_message(&tid_trimmed, &safe_name, &caption)
+    };
+
+    let vault = state.media_vault.read().await.clone();
+    let media_kind = infer_media_kind_for_attachment(&safe_name, &msg.msg_type);
+    let mime = infer_mime_from_filename_and_bytes(&safe_name, Some(&bytes));
+    let url_opt = msg.attachment_url.clone();
+    let tid = msg.thread_id.clone();
+    let mid = msg.msg_id.clone();
+    let orig_name = msg
+        .attachment_name
+        .clone()
+        .or_else(|| Some(safe_name.clone()));
+
+    let ingest_sync = media_kind == "image" || bytes.len() <= 25 * 1024 * 1024;
+    if ingest_sync {
+        if let Ok(obj) = vault
+            .ingest_bytes(
+                &state.store,
+                &bytes,
+                media_kind,
+                mime,
+                url_opt.as_deref(),
+                Some((tid.as_str(), mid.as_str())),
+                orig_name.as_deref(),
+            )
+            .await
+        {
+            if obj.cloud_file_id.is_none() {
+                state.gdrive.notify_sync();
+            }
+        }
+        return persist_and_emit_sent_message(app, state, msg).await;
+    }
+
+    let saved = persist_and_emit_sent_message(app, state, msg).await?;
+    let store_arc = state.store.clone();
+    let gdrive_arc = state.gdrive.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Ok(obj) = vault
+            .ingest_bytes(
+                &store_arc,
+                &bytes,
+                media_kind,
+                mime,
+                url_opt.as_deref(),
+                Some((tid.as_str(), mid.as_str())),
+                orig_name.as_deref(),
+            )
+            .await
+        {
+            if obj.cloud_file_id.is_none() {
+                gdrive_arc.notify_sync();
+            }
+        }
+    });
+
+    Ok(saved)
+}
+
+#[tauri::command]
+pub(crate) async fn message_send_raw_attachment(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<MessageDto, String> {
+    let thread_id = header_value_utf8(request.headers(), "x-thread-id")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Thiếu x-thread-id".to_string())?;
+    let file_name = header_value_utf8(request.headers(), "x-file-name")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "clipboard.png".to_string());
+    let caption = header_value_utf8(request.headers(), "x-caption").unwrap_or_default();
+    let attempt = header_value_utf8(request.headers(), "x-attempt")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let bytes =
+        extract_invoke_body_bytes(request.body(), messaging::MAX_ATTACHMENT_BYTES as usize)?
+            .into_owned();
+    send_raw_bytes_attachment_inner(&app, &state, thread_id, file_name, caption, bytes, attempt)
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn message_send_base64_attachment(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    file_name: String,
+    caption: String,
+    data_base64: String,
+    attempt: Option<usize>,
+) -> Result<MessageDto, String> {
+    let trimmed = data_base64.trim();
+    if trimmed.is_empty() {
+        return Err("Dữ liệu tệp đính kèm trống".into());
+    }
+    let max_b64_len = (messaging::MAX_ATTACHMENT_BYTES as usize)
+        .div_ceil(3)
+        .saturating_mul(4);
+    if trimmed.len() > max_b64_len {
+        return Err("Tệp vượt quá giới hạn kích thước cho phép".into());
+    }
+    let bytes = B64_STANDARD
+        .decode(trimmed)
+        .map_err(|e| format!("Dữ liệu tệp base64 không hợp lệ: {e}"))?;
+    if bytes.is_empty() {
+        return Err("Dữ liệu tệp đính kèm trống".into());
+    }
+    send_raw_bytes_attachment_inner(
+        &app,
+        &state,
+        thread_id,
+        file_name,
+        caption,
+        bytes,
+        attempt.unwrap_or(0),
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn raw_attachment_stage_begin(
+    state: State<'_, AppState>,
+    file_name: String,
+) -> Result<String, String> {
+    let safe_name = sanitize_staged_upload_filename(&file_name);
+    let tmp_dir = state.paths.root.join("tmp_uploads");
+    zalo_core::data_dir::ensure_private_dir(&tmp_dir)
+        .map_err(|e| format!("Không tạo được thư mục tải tệp tạm: {e}"))?;
+
+    let now_ms = chrono_now_ms();
+    let seq = STAGED_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let upload_id = format!("up-{now_ms}-{}-{seq}", std::process::id());
+    let tmp_path = tmp_dir.join(format!("{upload_id}.part"));
+
+    tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_path)
+        .await
+        .map_err(|e| format!("Không tạo được tệp tạm tải lên: {e}"))?;
+
+    let evicted_paths = {
+        let mut map = state
+            .staged_raw_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let evicted = prune_staged_raw_uploads(&mut map, now_ms, true);
+        map.insert(
+            upload_id.clone(),
+            StagedRawUpload {
+                path: tmp_path,
+                file_name: safe_name,
+                bytes_written: 0,
+                created_ms: now_ms,
+            },
+        );
+        evicted
+    };
+
+    for path in evicted_paths {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+
+    Ok(upload_id)
+}
+
+#[tauri::command]
+pub(crate) async fn raw_attachment_stage_chunk(
+    state: State<'_, AppState>,
+    upload_id: String,
+    chunk_base64: String,
+) -> Result<u64, String> {
+    let clean_id = upload_id.trim();
+    if clean_id.is_empty() {
+        return Err("Thiếu mã phiên tải tệp tạm".into());
+    }
+    let trimmed = chunk_base64.trim();
+    let max_b64_len = (messaging::MAX_ATTACHMENT_BYTES as usize)
+        .div_ceil(3)
+        .saturating_mul(4);
+    if trimmed.len() > max_b64_len {
+        return Err("Phần dữ liệu tệp vượt quá giới hạn kích thước cho phép".into());
+    }
+    let chunk = B64_STANDARD
+        .decode(trimmed)
+        .map_err(|e| format!("Phần dữ liệu base64 không hợp lệ: {e}"))?;
+
+    let (staged_path, current_bytes) = {
+        let map = state
+            .staged_raw_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .get(clean_id)
+            .ok_or_else(|| "Không tìm thấy phiên tải tệp tạm".to_string())?;
+        (entry.path.clone(), entry.bytes_written)
+    };
+
+    let chunk_len = chunk.len() as u64;
+    let projected = current_bytes
+        .checked_add(chunk_len)
+        .ok_or_else(|| "Kích thước tệp vượt quá giới hạn cho phép".to_string())?;
+    if projected > messaging::MAX_ATTACHMENT_BYTES {
+        return Err("Tệp vượt quá giới hạn kích thước cho phép".into());
+    }
+
+    if chunk.is_empty() {
+        return Ok(current_bytes);
+    }
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .append(true)
+        .open(&staged_path)
+        .await
+        .map_err(|e| format!("Không mở được tệp tạm để ghi dữ liệu: {e}"))?;
+    file.write_all(&chunk)
+        .await
+        .map_err(|e| format!("Không ghi được dữ liệu tệp tạm: {e}"))?;
+    file.flush()
+        .await
+        .map_err(|e| format!("Không đồng bộ được dữ liệu tệp tạm: {e}"))?;
+    drop(file);
+
+    let (updated_total, overflow_path) = {
+        let mut map = state
+            .staged_raw_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = map.get_mut(clean_id) else {
+            return Err("Phiên tải tệp tạm đã kết thúc hoặc bị hủy".into());
+        };
+        let next = entry.bytes_written.saturating_add(chunk_len);
+        if next > messaging::MAX_ATTACHMENT_BYTES {
+            let removed = map.remove(clean_id).map(|s| s.path);
+            (0, removed)
+        } else {
+            entry.bytes_written = next;
+            (next, None)
+        }
+    };
+
+    if let Some(path) = overflow_path {
+        let _ = tokio::fs::remove_file(path).await;
+        return Err("Tệp vượt quá giới hạn kích thước cho phép".into());
+    }
+
+    Ok(updated_total)
+}
+
+#[tauri::command]
+pub(crate) async fn raw_attachment_stage_send(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    upload_id: String,
+    thread_id: String,
+    caption: String,
+    attempt: Option<usize>,
+) -> Result<MessageDto, String> {
+    let tid_trimmed = thread_id.trim().to_string();
+    if tid_trimmed.is_empty() {
+        return Err("Thiếu mã hội thoại".into());
+    }
+    let clean_id = upload_id.trim();
+    if clean_id.is_empty() {
+        return Err("Thiếu mã phiên tải tệp tạm".into());
+    }
+
+    let staged = {
+        let mut map = state
+            .staged_raw_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(clean_id)
+            .ok_or_else(|| "Không tìm thấy phiên tải tệp tạm".to_string())?
+    };
+    let tmp_guard = TempFileGuard::new(staged.path);
+
+    if staged.bytes_written == 0 {
+        return Err("Dữ liệu tệp đính kèm trống".into());
+    }
+    messaging::validate_attachment_size(staged.bytes_written).map_err(|e| e.to_string())?;
+
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .get_thread_kind(&tid_trimmed)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+
+    let attempt_idx = attempt.unwrap_or(0);
+    let send_opts = messaging::AttachmentSendOptions {
+        max_retries: 0,
+        host_offset: attempt_idx,
+        allow_single_shot_fallback: attempt_idx >= 2,
+    };
+
+    let msg = if sess_snapshot.is_authenticated() {
+        match messaging::send_attachment_file_named_with_options(
+            &sess_snapshot,
+            &tid_trimmed,
+            kind,
+            tmp_guard.path(),
+            &staged.file_name,
+            &caption,
+            None,
+            send_opts,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!(
+                    "[litechat][attachment] raw_attachment_stage_send failed (attempt={}, size={}): {e}",
+                    attempt_idx, staged.bytes_written
+                );
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Gửi tệp thất bại: {e}"));
+            }
+        }
+    } else {
+        local_demo_attachment_message(&tid_trimmed, &staged.file_name, &caption)
+    };
+
+    let head_probe = {
+        let mut buf = [0u8; 64];
+        match tokio::fs::File::open(tmp_guard.path()).await {
+            Ok(mut f) => {
+                use tokio::io::AsyncReadExt;
+                let n = f.read(&mut buf).await.unwrap_or(0);
+                buf[..n].to_vec()
+            }
+            Err(_) => Vec::new(),
+        }
+    };
+    let vault = state.media_vault.read().await.clone();
+    let media_kind = infer_media_kind_for_attachment(&staged.file_name, &msg.msg_type);
+    let mime = infer_mime_from_filename_and_bytes(
+        &staged.file_name,
+        (!head_probe.is_empty()).then_some(head_probe.as_slice()),
+    );
+    let url_opt = msg.attachment_url.clone();
+    let orig_name = msg
+        .attachment_name
+        .clone()
+        .or_else(|| Some(staged.file_name.clone()));
+    if let Ok(obj) = vault
+        .ingest_local_file(
+            &state.store,
+            tmp_guard.path(),
+            media_kind,
+            mime,
+            url_opt.as_deref(),
+            Some((msg.thread_id.as_str(), msg.msg_id.as_str())),
+            orig_name.as_deref(),
+        )
+        .await
+    {
+        if obj.cloud_file_id.is_none() {
+            state.gdrive.notify_sync();
+        }
+    }
+
+    let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
+
+    let _ = tokio::fs::remove_file(tmp_guard.path()).await;
+    drop(tmp_guard);
+
+    Ok(saved)
+}
+
+#[tauri::command]
+pub(crate) async fn raw_attachment_stage_abort(
+    state: State<'_, AppState>,
+    upload_id: String,
+) -> Result<(), String> {
+    let clean_id = upload_id.trim();
+    if clean_id.is_empty() {
+        return Ok(());
+    }
+    let removed = {
+        let mut map = state
+            .staged_raw_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(clean_id)
+    };
+    if let Some(staged) = removed {
+        let _ = tokio::fs::remove_file(staged.path).await;
+    }
+    Ok(())
+}
+
+pub(crate) const MEDIA_PROTOCOL_RANGE_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MEDIA_PROTOCOL_MAX_EXPLICIT_RANGE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MEDIA_PROTOCOL_DIRECT_FULL_MAX_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MEDIA_PROTOCOL_IMAGE_FULL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const VAULT_PROBE_WINDOW_BYTES: u64 = 65_536;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaVaultConfigDto {
+    pub custom_vault_dir: Option<String>,
+    pub active_vault_dir: String,
+    pub quota_mb: u64,
+    pub encrypt_at_rest: bool,
+    pub auto_cache_images: bool,
+    pub auto_cache_voice: bool,
+    pub auto_cache_video_files: bool,
+}
+
+pub(crate) fn media_vault_config_to_dto(cfg: &MediaVaultConfig, active_dir: &Path) -> MediaVaultConfigDto {
+    let display = file_dialog::normalize_os_display_path(active_dir);
+    MediaVaultConfigDto {
+        custom_vault_dir: cfg.custom_vault_dir.clone(),
+        active_vault_dir: display.to_string_lossy().into_owned(),
+        quota_mb: cfg.quota_mb,
+        encrypt_at_rest: cfg.encrypt_at_rest,
+        auto_cache_images: cfg.auto_cache_images,
+        auto_cache_voice: cfg.auto_cache_voice,
+        auto_cache_video_files: cfg.auto_cache_video_files,
+    }
+}
+
+pub(crate) fn validate_custom_vault_dir(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return Err("Đường dẫn thư mục lưu trữ chứa ký tự không hợp lệ".into());
+    }
+    let path = PathBuf::from(&trimmed);
+    if !path.is_absolute() {
+        return Err(
+            "Đường dẫn thư mục lưu trữ phải là đường dẫn tuyệt đối (ví dụ: E:\\TezaMedia)".into(),
+        );
+    }
+    if path.exists() {
+        if !path.is_dir() {
+            return Err("Đường dẫn đã chọn là tệp tin, không phải thư mục".into());
+        }
+    } else {
+        std::fs::create_dir_all(&path)
+            .map_err(|e| format!("Không tạo được thư mục lưu trữ: {e}"))?;
+    }
+    let display = file_dialog::normalize_os_display_path(&path);
+    Ok(Some(display.to_string_lossy().into_owned()))
+}
+
+pub(crate) fn open_media_vault_with_fallback(
+    paths: &StoragePaths,
+    uid: Option<&str>,
+    cfg: MediaVaultConfig,
+) -> MediaVault {
+    match MediaVault::open(paths, uid, cfg.clone()) {
+        Ok(vault) => vault,
+        Err(first_err) => {
+            if cfg.custom_vault_dir.is_some() {
+                eprintln!(
+                    "[teza][media_vault] Failed to open custom vault dir {:?} ({first_err}); falling back to default media directory",
+                    cfg.custom_vault_dir
+                );
+                let mut fallback_cfg = cfg.clone();
+                fallback_cfg.custom_vault_dir = None;
+                if let Ok(vault) = MediaVault::open(paths, uid, fallback_cfg) {
+                    return vault;
+                }
+            }
+            let ts = chrono_now_ms().max(1);
+            eprintln!(
+                "[teza][media_vault] Default media vault open failed ({first_err}); falling back to temporary media directory"
+            );
+            let tmp_root = std::env::temp_dir().join(format!("teza_recovery_media_{ts}"));
+            let fallback_paths =
+                StoragePaths::from_dir(&tmp_root).unwrap_or_else(|_| paths.clone());
+            let mut safe_cfg = cfg;
+            safe_cfg.custom_vault_dir = None;
+            MediaVault::open(&fallback_paths, uid, safe_cfg)
+                .expect("Failed to open fallback media vault")
+        }
+    }
+}
+
+pub(crate) async fn rebind_media_vault_unlocked(
+    media_vault_lock: &Arc<RwLock<Arc<MediaVault>>>,
+    paths: &StoragePaths,
+    uid: Option<&str>,
+) {
+    let cfg = MediaVaultConfig::load_from_file(&paths.media_config_file());
+    let next = Arc::new(open_media_vault_with_fallback(paths, uid, cfg));
+    let mut guard = media_vault_lock.write().await;
+    *guard = next;
+}
+
+pub(crate) fn classify_ws_auto_cache_kind(msg_type: &str) -> Option<&'static str> {
+    let lower = msg_type.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "chat.photo" | "photo" | "2" | "chat.gif" | "gif" | "chat.sticker" | "sticker" | "5" => {
+            Some("image")
+        }
+        "chat.voice" | "voice" | "3" => Some("audio"),
+        "chat.video" | "video" | "chat.video.msg" | "4" => Some("video"),
+        "chat.file" | "file" | "19" | "share.file" => Some("file"),
+        _ => None,
+    }
+}
+
+pub(crate) fn should_auto_cache_kind(cfg: &MediaVaultConfig, kind: &str) -> bool {
+    match kind {
+        "image" => cfg.auto_cache_images,
+        "audio" => cfg.auto_cache_voice,
+        "video" | "file" => cfg.auto_cache_video_files,
+        _ => false,
+    }
+}
+
+pub(crate) fn infer_media_kind_from_ext(ext: &str) -> &'static str {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" | "heic"
+        | "heif" | "avif" => "image",
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "wmv" | "flv" | "3gp" => "video",
+        "mp3" | "wav" | "aac" | "m4a" | "ogg" | "opus" | "flac" | "wma" | "amr" => "audio",
+        _ => "file",
+    }
+}
+
+pub(crate) fn infer_media_kind_for_download(suggested_name: &str, url: &str) -> &'static str {
+    if let Some(ext) = file_dialog::extract_extension_from_name(suggested_name)
+        .or_else(|| file_dialog::extract_extension_from_url(url))
+    {
+        return infer_media_kind_from_ext(&ext);
+    }
+    "file"
+}
+
+pub(crate) fn infer_media_kind_for_attachment(file_name: &str, msg_type: &str) -> &'static str {
+    if let Some(kind) = classify_ws_auto_cache_kind(msg_type) {
+        if kind != "file" {
+            return kind;
+        }
+    }
+    if let Some(ext) = file_dialog::extract_extension_from_name(file_name) {
+        return infer_media_kind_from_ext(&ext);
+    }
+    "file"
+}
+
+pub(crate) fn infer_mime_from_filename_and_bytes(
+    file_name: &str,
+    bytes_opt: Option<&[u8]>,
+) -> &'static str {
+    let ext = bytes_opt
+        .and_then(file_dialog::sniff_extension_from_bytes)
+        .map(str::to_string)
+        .or_else(|| file_dialog::extract_extension_from_name(file_name));
+    match ext.as_deref().unwrap_or("") {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "ico" => "image/x-icon",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "avif" => "image/avif",
+        "mp4" => "video/mp4",
+        "m4v" => "video/x-m4v",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/opus",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "amr" => "audio/amr",
+        "pdf" => "application/pdf",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "zip" => "application/zip",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+pub(crate) async fn read_vault_probe_bytes(vault: &MediaVault, obj: &MediaObjectRecord) -> Vec<u8> {
+    let total = obj.size_bytes;
+    if total == 0 {
+        return Vec::new();
+    }
+    if total <= VAULT_PROBE_WINDOW_BYTES * 2 {
+        return vault.read_range(obj, 0, total - 1).await.unwrap_or_default();
+    }
+    let mut probe = vault
+        .read_range(obj, 0, VAULT_PROBE_WINDOW_BYTES - 1)
+        .await
+        .unwrap_or_default();
+    if let Ok(tail) = vault
+        .read_range(obj, total - VAULT_PROBE_WINDOW_BYTES, total - 1)
+        .await
+    {
+        probe.extend_from_slice(&tail);
+    }
+    probe
+}
+
+pub(crate) fn decode_query_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn validate_teza_media_remote_url(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("URL media chứa ký tự điều khiển".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return Err("URL media không hợp lệ".into());
+    }
+    let parsed = tauri::Url::parse(trimmed).map_err(|_| "URL media không hợp lệ".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Chỉ cho phép URL http/https cho teza-media".into());
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err("URL media thiếu tên miền".into());
+    };
+    let lower_host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower_host == "teza-media.localhost"
+        || lower_host.ends_with(".teza-media.localhost")
+        || webapp_accounts::is_forbidden_internal_webview_url(&parsed)
+    {
+        return Err("Không cho phép địa chỉ nội bộ trong teza-media".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL media không được chứa thông tin đăng nhập".into());
+    }
+    Ok(parsed.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TezaMediaQueryParams {
+    pub(crate) url: String,
+    pub(crate) kind: String,
+    pub(crate) token: String,
+    pub(crate) tid: Option<String>,
+    pub(crate) mid: Option<String>,
+}
+
+pub(crate) fn parse_teza_media_query(
+    uri: &tauri::http::Uri,
+) -> Result<TezaMediaQueryParams, (u16, &'static str)> {
+    if uri.path() != "/resolve" {
+        return Err((404, "Not Found"));
+    }
+    let mut raw_url: Option<String> = None;
+    let mut raw_kind: Option<String> = None;
+    let mut raw_token: Option<String> = None;
+    let mut raw_tid: Option<String> = None;
+    let mut raw_mid: Option<String> = None;
+
+    if let Some(query) = uri.query() {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = decode_query_component(k_raw);
+            let val = decode_query_component(v_raw);
+            match key.as_str() {
+                "url" => raw_url = Some(val),
+                "kind" => raw_kind = Some(val),
+                "t" => raw_token = Some(val),
+                "tid" => raw_tid = Some(val),
+                "mid" => raw_mid = Some(val),
+                _ => {}
+            }
+        }
+    }
+
+    let token = raw_token.unwrap_or_default();
+    let kind = match raw_kind
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("image")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "image" => "image",
+        "video" => "video",
+        "audio" => "audio",
+        "file" => "file",
+        "thumb" => "thumb",
+        _ => "image",
+    }
+    .to_string();
+
+    let tid = raw_tid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let mid = raw_mid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+
+    Ok(TezaMediaQueryParams {
+        url: raw_url.unwrap_or_default(),
+        kind,
+        token,
+        tid,
+        mid,
+    })
+}
+
+pub(crate) fn unwrap_teza_media_url(raw: &str) -> Result<(String, Option<String>, Option<String>), String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let is_vault_url = lower.starts_with("teza-media://")
+        || lower.starts_with("http://teza-media.localhost/")
+        || lower.starts_with("https://teza-media.localhost/");
+    if !is_vault_url {
+        return Ok((trimmed.to_string(), None, None));
+    }
+    let uri: tauri::http::Uri = trimmed
+        .parse()
+        .map_err(|_| "URL teza-media không hợp lệ".to_string())?;
+    let parsed = parse_teza_media_query(&uri)
+        .map_err(|(_, msg)| format!("URL teza-media không hợp lệ: {msg}"))?;
+    let remote_url = validate_teza_media_remote_url(&parsed.url)?;
+    Ok((remote_url, parsed.tid, parsed.mid))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParsedByteRange {
+    Valid { start: u64, end_inclusive: u64 },
+    Unsatisfiable,
+    Ignore,
+}
+
+pub(crate) fn parse_http_byte_range(header: &str, total: u64) -> ParsedByteRange {
+    let trimmed = header.trim();
+    let Some(spec) = trimmed
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("bytes="))
+        .map(|_| trimmed[6..].trim())
+    else {
+        return ParsedByteRange::Ignore;
+    };
+    if spec.is_empty() || spec.contains(',') {
+        return ParsedByteRange::Ignore;
+    }
+    let Some((start_raw, end_raw)) = spec.split_once('-') else {
+        return ParsedByteRange::Ignore;
+    };
+    let start_str = start_raw.trim();
+    let end_str = end_raw.trim();
+
+    if total == 0 {
+        if start_str.is_empty() && end_str.is_empty() {
+            return ParsedByteRange::Ignore;
+        }
+        return ParsedByteRange::Unsatisfiable;
+    }
+
+    if start_str.is_empty() {
+        let Ok(suffix_len) = end_str.parse::<u64>() else {
+            return ParsedByteRange::Ignore;
+        };
+        if suffix_len == 0 {
+            return ParsedByteRange::Unsatisfiable;
+        }
+        let len = suffix_len
+            .min(total)
+            .min(MEDIA_PROTOCOL_MAX_EXPLICIT_RANGE_BYTES);
+        let start = total - len;
+        return ParsedByteRange::Valid {
+            start,
+            end_inclusive: total - 1,
+        };
+    }
+
+    let Ok(start) = start_str.parse::<u64>() else {
+        return ParsedByteRange::Ignore;
+    };
+    if end_str.is_empty() {
+        if start >= total {
+            return ParsedByteRange::Unsatisfiable;
+        }
+        let end_inclusive = start
+            .saturating_add(MEDIA_PROTOCOL_RANGE_WINDOW_BYTES - 1)
+            .min(total - 1);
+        return ParsedByteRange::Valid {
+            start,
+            end_inclusive,
+        };
+    }
+
+    let Ok(end) = end_str.parse::<u64>() else {
+        return ParsedByteRange::Ignore;
+    };
+    if start > end {
+        return ParsedByteRange::Ignore;
+    }
+    if start >= total {
+        return ParsedByteRange::Unsatisfiable;
+    }
+    let end_inclusive = end
+        .min(total - 1)
+        .min(start.saturating_add(MEDIA_PROTOCOL_MAX_EXPLICIT_RANGE_BYTES - 1));
+    ParsedByteRange::Valid {
+        start,
+        end_inclusive,
+    }
+}
+
+pub(crate) fn allowed_media_cors_origin(headers: &tauri::http::HeaderMap) -> Option<String> {
+    let raw = headers.get("origin")?.to_str().ok()?.trim();
+    match raw {
+        "http://tauri.localhost"
+        | "https://tauri.localhost"
+        | "tauri://localhost"
+        | "http://localhost:1420"
+        | "http://127.0.0.1:1420" => Some(raw.to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn sanitize_media_content_type(mime: &str) -> String {
+    let trimmed = mime.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 200
+        || trimmed.chars().any(char::is_control)
+        || tauri::http::HeaderValue::from_str(trimmed).is_err()
+    {
+        return "application/octet-stream".to_string();
+    }
+    trimmed.to_string()
+}
+
+pub(crate) fn map_media_protocol_error(err: &anyhow::Error) -> u16 {
+    if let Some(dl_err) = err.downcast_ref::<MediaDownloadError>() {
+        return match dl_err {
+            MediaDownloadError::ForbiddenSvg => 415,
+            MediaDownloadError::UntrustedUrl { .. } => 403,
+            MediaDownloadError::CdnExpired { .. } => 404,
+            MediaDownloadError::HttpStatus { status } if *status == 404 || *status == 410 => 404,
+            MediaDownloadError::HttpStatus { .. } => 502,
+        };
+    }
+    502
+}
+
+pub(crate) fn build_media_error_response(
+    status: u16,
+    message: &str,
+    cors_origin: Option<&str>,
+    content_range: Option<&str>,
+) -> tauri::http::Response<Vec<u8>> {
+    let mut builder = tauri::http::Response::builder()
+        .status(status)
+        .header("content-type", "text/plain; charset=utf-8")
+        .header("x-content-type-options", "nosniff")
+        .header("cache-control", "no-store");
+    if let Some(cr) = content_range {
+        builder = builder.header("content-range", cr);
+    }
+    if let Some(origin) = cors_origin {
+        builder = builder
+            .header("access-control-allow-origin", origin)
+            .header("vary", "Origin");
+    }
+    builder.body(message.as_bytes().to_vec()).unwrap_or_else(|_| {
+        tauri::http::Response::builder()
+            .status(500)
+            .body(Vec::new())
+            .expect("static fallback HTTP response")
+    })
+}
+
+pub(crate) fn should_serve_full_without_range(is_head: bool, kind: &str, total: u64) -> bool {
+    is_head
+        || total <= MEDIA_PROTOCOL_DIRECT_FULL_MAX_BYTES
+        || (kind == "image" && total <= MEDIA_PROTOCOL_IMAGE_FULL_MAX_BYTES)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_media_success_response(
+    status: u16,
+    content_type: &str,
+    content_length: u64,
+    content_range: Option<String>,
+    content_disposition: Option<&str>,
+    cors_origin: Option<&str>,
+    body: Vec<u8>,
+) -> tauri::http::Response<Vec<u8>> {
+    let safe_ct = sanitize_media_content_type(content_type);
+    let mut builder = tauri::http::Response::builder()
+        .status(status)
+        .header("content-type", safe_ct)
+        .header("accept-ranges", "bytes")
+        .header("content-length", content_length.to_string())
+        .header("x-content-type-options", "nosniff")
+        .header("cache-control", "private, max-age=86400");
+    if let Some(cr) = content_range {
+        builder = builder.header("content-range", cr);
+    }
+    if let Some(cd) = content_disposition {
+        let trimmed = cd.trim();
+        if !trimmed.is_empty()
+            && !trimmed.chars().any(char::is_control)
+            && tauri::http::HeaderValue::from_str(trimmed).is_ok()
+        {
+            builder = builder.header("content-disposition", trimmed);
+        }
+    }
+    if let Some(origin) = cors_origin {
+        builder = builder
+            .header("access-control-allow-origin", origin)
+            .header("vary", "Origin");
+    }
+    builder.body(body).unwrap_or_else(|_| {
+        tauri::http::Response::builder()
+            .status(500)
+            .body(Vec::new())
+            .expect("static fallback HTTP response")
+    })
+}
+
+pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
+    ctx: tauri::UriSchemeContext<'_, R>,
+    request: tauri::http::Request<Vec<u8>>,
+    responder: tauri::UriSchemeResponder,
+) {
+    let cors_origin = allowed_media_cors_origin(request.headers());
+
+    if request.method() == tauri::http::Method::OPTIONS {
+        if let Some(ref origin) = cors_origin {
+            let resp = tauri::http::Response::builder()
+                .status(204)
+                .header("access-control-allow-origin", origin.as_str())
+                .header("access-control-allow-methods", "GET, HEAD")
+                .header("access-control-allow-headers", "Range")
+                .header("vary", "Origin")
+                .header("x-content-type-options", "nosniff")
+                .body(Vec::new())
+                .unwrap_or_else(|_| {
+                    tauri::http::Response::builder()
+                        .status(204)
+                        .body(Vec::new())
+                        .expect("static 204 response")
+                });
+            responder.respond(resp);
+        } else {
+            responder.respond(build_media_error_response(403, "Forbidden", None, None));
+        }
+        return;
+    }
+
+    let is_head = request.method() == tauri::http::Method::HEAD;
+    if request.method() != tauri::http::Method::GET && !is_head {
+        responder.respond(build_media_error_response(
+            405,
+            "Method Not Allowed",
+            cors_origin.as_deref(),
+            None,
+        ));
+        return;
+    }
+
+    let params = match parse_teza_media_query(request.uri()) {
+        Ok(p) => p,
+        Err((status, msg)) => {
+            responder.respond(build_media_error_response(
+                status,
+                msg,
+                cors_origin.as_deref(),
+                None,
+            ));
+            return;
+        }
+    };
+
+    let state = ctx.app_handle().state::<AppState>();
+    if params.token.is_empty()
+        || !constant_time_eq(
+            params.token.as_bytes(),
+            state.media_protocol_token.as_bytes(),
+        )
+    {
+        responder.respond(build_media_error_response(
+            403,
+            "Forbidden",
+            cors_origin.as_deref(),
+            None,
+        ));
+        return;
+    }
+
+    let remote_url = match validate_teza_media_remote_url(&params.url) {
+        Ok(u) => u,
+        Err(_) => {
+            responder.respond(build_media_error_response(
+                400,
+                "Invalid media URL",
+                cors_origin.as_deref(),
+                None,
+            ));
+            return;
+        }
+    };
+
+    let range_hdr = request
+        .headers()
+        .get("range")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let sess_arc = state.session.clone();
+    let store_arc = state.store.clone();
+    let media_vault_arc = state.media_vault.clone();
+    let gdrive_arc = state.gdrive.clone();
+    let relay_cfg_arc = state.relay_cfg.clone();
+    let app_handle = ctx.app_handle().clone();
+    let kind = params.kind;
+    let tid = params.tid;
+    let mid = params.mid;
+
+    tauri::async_runtime::spawn(async move {
+        let vault = media_vault_arc.read().await.clone();
+        let sess_snap = {
+            let sess = sess_arc.lock().await;
+            sess.clone_shallow()
+        };
+        let msg_ref = match (tid.as_deref(), mid.as_deref()) {
+            (Some(t), Some(m)) => Some((t, m)),
+            _ => None,
+        };
+
+        let obj = match resolve_media_with_tier2_gdrive(
+            Some(&app_handle),
+            &vault,
+            &sess_snap,
+            &store_arc,
+            &gdrive_arc,
+            &relay_cfg_arc,
+            &remote_url,
+            &kind,
+            msg_ref,
+            |_, _| {},
+        )
+        .await
+        {
+            Ok(obj) => obj,
+            Err(err) => {
+                let status = map_media_protocol_error(&err);
+                let label = match status {
+                    415 => "Unsupported Media Type",
+                    403 => "Forbidden",
+                    404 => "Media Not Found",
+                    _ => "Upstream Media Error",
+                };
+                responder.respond(build_media_error_response(
+                    status,
+                    label,
+                    cors_origin.as_deref(),
+                    None,
+                ));
+                return;
+            }
+        };
+
+        let effective_mime: String = if zalo_core::media_vault::is_generic_mime(&obj.mime) {
+            vault
+                .sniff_cached_mime(&obj)
+                .await
+                .map(str::to_string)
+                .unwrap_or_else(|| obj.mime.clone())
+        } else {
+            obj.mime.clone()
+        };
+
+        if is_forbidden_svg_mime(&obj.mime) || is_forbidden_svg_mime(&effective_mime) {
+            responder.respond(build_media_error_response(
+                415,
+                "SVG media is not supported",
+                cors_origin.as_deref(),
+                None,
+            ));
+            return;
+        }
+
+        let (orig_name, img_ctx_owned) = {
+            let store = store_arc.lock().await;
+            let from_msg = msg_ref.and_then(|(t, m)| {
+                store
+                    .get_message_media_record(t, m, "primary")
+                    .ok()
+                    .flatten()
+                    .and_then(|rec| rec.original_name)
+                    .filter(|s| !s.trim().is_empty())
+            });
+            let orig = from_msg.or_else(|| {
+                let url_hash = MediaVault::sha256_url(&remote_url);
+                store
+                    .get_message_media_record("__url__", &url_hash, "primary")
+                    .ok()
+                    .flatten()
+                    .and_then(|rec| rec.original_name)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        store
+                            .find_media_original_name_by_hash(&url_hash)
+                            .ok()
+                            .flatten()
+                    })
+            });
+            let img_ctx = msg_ref.and_then(|(t, m)| store.get_image_download_context(t, m).ok());
+            (orig, img_ctx)
+        };
+        let head_probe = if obj.size_bytes > 0
+            && file_dialog::extension_from_mime(&effective_mime).is_none()
+        {
+            read_vault_probe_bytes(&vault, &obj).await
+        } else {
+            Vec::new()
+        };
+        let (resolved_name, _resolved_ext) = if let Some(ref img_ctx) = img_ctx_owned {
+            let naming_ctx = file_dialog::ImageDownloadNamingContext {
+                thread_title: img_ctx.thread_title.as_deref(),
+                msg_attachment_name: img_ctx.msg_attachment_name.as_deref(),
+                ts_ms: img_ctx.msg_ts_ms.or_else(|| Some(chrono_now_ms())),
+                same_second_index: img_ctx.same_second_index,
+            };
+            file_dialog::resolve_image_download_filename_and_ext(
+                orig_name.as_deref().unwrap_or(&kind),
+                orig_name.as_deref(),
+                &remote_url,
+                &remote_url,
+                &effective_mime,
+                &head_probe,
+                &naming_ctx,
+            )
+        } else {
+            file_dialog::resolve_download_filename_and_ext(
+                orig_name.as_deref().unwrap_or(&kind),
+                orig_name.as_deref(),
+                &remote_url,
+                &remote_url,
+                &effective_mime,
+                &head_probe,
+            )
+        };
+        let content_disposition = file_dialog::build_inline_content_disposition(&resolved_name);
+
+        let total = obj.size_bytes;
+        if total == 0 {
+            if let Some(ref rh) = range_hdr {
+                if matches!(
+                    parse_http_byte_range(rh, 0),
+                    ParsedByteRange::Unsatisfiable
+                ) {
+                    responder.respond(build_media_error_response(
+                        416,
+                        "Range Not Satisfiable",
+                        cors_origin.as_deref(),
+                        Some("bytes */0"),
+                    ));
+                    return;
+                }
+            }
+            responder.respond(build_media_success_response(
+                200,
+                &effective_mime,
+                0,
+                None,
+                Some(content_disposition.as_str()),
+                cors_origin.as_deref(),
+                Vec::new(),
+            ));
+            return;
+        }
+
+        if let Some(ref rh) = range_hdr {
+            match parse_http_byte_range(rh, total) {
+                ParsedByteRange::Valid {
+                    start,
+                    end_inclusive,
+                } => {
+                    let body = if is_head {
+                        Vec::new()
+                    } else {
+                        match vault.read_range(&obj, start, end_inclusive).await {
+                            Ok(bytes) => bytes,
+                            Err(_) => {
+                                responder.respond(build_media_error_response(
+                                    502,
+                                    "Failed to read cached media range",
+                                    cors_origin.as_deref(),
+                                    None,
+                                ));
+                                return;
+                            }
+                        }
+                    };
+                    let slice_len = if is_head {
+                        end_inclusive - start + 1
+                    } else {
+                        body.len() as u64
+                    };
+                    let actual_end = if is_head || slice_len == 0 {
+                        end_inclusive
+                    } else {
+                        start + slice_len - 1
+                    };
+                    responder.respond(build_media_success_response(
+                        206,
+                        &effective_mime,
+                        slice_len,
+                        Some(format!("bytes {start}-{actual_end}/{total}")),
+                        Some(content_disposition.as_str()),
+                        cors_origin.as_deref(),
+                        body,
+                    ));
+                    return;
+                }
+                ParsedByteRange::Unsatisfiable => {
+                    let cr = format!("bytes */{total}");
+                    responder.respond(build_media_error_response(
+                        416,
+                        "Range Not Satisfiable",
+                        cors_origin.as_deref(),
+                        Some(&cr),
+                    ));
+                    return;
+                }
+                ParsedByteRange::Ignore => {}
+            }
+        }
+
+        if should_serve_full_without_range(is_head, &kind, total) {
+            let body = if is_head {
+                Vec::new()
+            } else {
+                match vault.read_range(&obj, 0, total - 1).await {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        responder.respond(build_media_error_response(
+                            502,
+                            "Failed to read cached media",
+                            cors_origin.as_deref(),
+                            None,
+                        ));
+                        return;
+                    }
+                }
+            };
+            let len = if is_head { total } else { body.len() as u64 };
+            responder.respond(build_media_success_response(
+                200,
+                &effective_mime,
+                len,
+                None,
+                Some(content_disposition.as_str()),
+                cors_origin.as_deref(),
+                body,
+            ));
+        } else {
+            let end_inclusive = (MEDIA_PROTOCOL_RANGE_WINDOW_BYTES - 1).min(total - 1);
+            let body = match vault.read_range(&obj, 0, end_inclusive).await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    responder.respond(build_media_error_response(
+                        502,
+                        "Failed to read cached media window",
+                        cors_origin.as_deref(),
+                        None,
+                    ));
+                    return;
+                }
+            };
+            let slice_len = body.len() as u64;
+            let actual_end = if slice_len == 0 {
+                end_inclusive
+            } else {
+                slice_len - 1
+            };
+            responder.respond(build_media_success_response(
+                206,
+                &effective_mime,
+                slice_len,
+                Some(format!("bytes 0-{actual_end}/{total}")),
+                Some(content_disposition.as_str()),
+                cors_origin.as_deref(),
+                body,
+            ));
+        }
+    });
+}
+
+#[tauri::command]
+pub(crate) async fn media_get_protocol_token(state: State<'_, AppState>) -> Result<String, String> {
+    Ok(state.media_protocol_token.clone())
+}
+
+#[tauri::command]
+pub(crate) async fn media_get_config(state: State<'_, AppState>) -> Result<MediaVaultConfigDto, String> {
+    let vault = state.media_vault.read().await.clone();
+    let cfg = vault.config();
+    Ok(media_vault_config_to_dto(&cfg, vault.vault_dir()))
+}
+
+#[tauri::command]
+pub(crate) async fn media_save_config(
+    state: State<'_, AppState>,
+    config: MediaVaultConfigDto,
+) -> Result<MediaVaultConfigDto, String> {
+    let custom_dir = validate_custom_vault_dir(config.custom_vault_dir)?;
+    let next_cfg = MediaVaultConfig {
+        custom_vault_dir: custom_dir,
+        quota_mb: config.quota_mb,
+        encrypt_at_rest: config.encrypt_at_rest,
+        auto_cache_images: config.auto_cache_images,
+        auto_cache_voice: config.auto_cache_voice,
+        auto_cache_video_files: config.auto_cache_video_files,
+    };
+
+    let uid_opt = {
+        let sess = state.session.lock().await;
+        let trimmed = sess.profile.uid.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+
+    let old_vault = state.media_vault.read().await.clone();
+    let old_cfg = old_vault.config();
+    let dir_changed = old_cfg.custom_vault_dir != next_cfg.custom_vault_dir;
+    old_vault.flush_access_touches(&state.store).await;
+
+    let active_vault = if dir_changed {
+        let rebound = MediaVault::open(&state.paths, uid_opt.as_deref(), next_cfg.clone())
+            .map_err(|e| format!("Không khởi tạo được thư mục kho media: {e}"))?;
+        next_cfg
+            .save_to_file(&state.paths.media_config_file())
+            .map_err(|e| format!("Không lưu được cấu hình kho media: {e}"))?;
+        let arc = Arc::new(rebound);
+        let mut guard = state.media_vault.write().await;
+        *guard = arc.clone();
+        arc
+    } else {
+        next_cfg
+            .save_to_file(&state.paths.media_config_file())
+            .map_err(|e| format!("Không lưu được cấu hình kho media: {e}"))?;
+        old_vault.update_config(next_cfg.clone());
+        old_vault
+    };
+
+    let quota_lowered =
+        next_cfg.quota_mb > 0 && (old_cfg.quota_mb == 0 || next_cfg.quota_mb < old_cfg.quota_mb);
+    if quota_lowered {
+        let _ = active_vault.run_lru_eviction(&state.store).await;
+    }
+
+    Ok(media_vault_config_to_dto(
+        &next_cfg,
+        active_vault.vault_dir(),
+    ))
+}
+
+#[tauri::command]
+pub(crate) async fn media_get_stats(state: State<'_, AppState>) -> Result<MediaVaultStatsDto, String> {
+    let vault = state.media_vault.read().await.clone();
+    vault.flush_access_touches(&state.store).await;
+    let store = state.store.lock().await;
+    store.compute_media_stats().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn media_clear_cache(
+    state: State<'_, AppState>,
+    include_pinned: Option<bool>,
+) -> Result<MediaVaultStatsDto, String> {
+    let vault = state.media_vault.read().await.clone();
+    vault
+        .clear_cache(&state.store, include_pinned.unwrap_or(false))
+        .await
+        .map_err(|e| format!("Không thể dọn bộ nhớ đệm media: {e}"))
+}
+
+#[tauri::command]
+pub(crate) async fn media_pick_vault_dir(app: AppHandle) -> Result<Option<String>, String> {
+    let owner_hwnd = main_window_hwnd(&app);
+    let picked = tokio::task::spawn_blocking(move || file_dialog::pick_directory(owner_hwnd))
+        .await
+        .map_err(|e| format!("Lỗi tác vụ chọn thư mục: {e}"))??;
+    Ok(picked.map(|p| {
+        file_dialog::normalize_os_display_path(&p)
+            .to_string_lossy()
+            .into_owned()
+    }))
+}
+
+#[tauri::command]
+pub(crate) async fn media_set_pin(
+    state: State<'_, AppState>,
+    sha256: String,
+    pinned: bool,
+) -> Result<(), String> {
+    let clean = sha256.trim();
+    if clean.is_empty() {
+        return Err("Mã SHA-256 media không hợp lệ".into());
+    }
+    let store = state.store.lock().await;
+    store
+        .set_media_pin(clean, pinned)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn media_open_vault_dir(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.media_vault.read().await.vault_dir().to_path_buf();
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Không tạo được thư mục kho media: {e}"))?;
+    }
+    tokio::task::spawn_blocking(move || file_dialog::open_directory(&dir))
+        .await
+        .map_err(|e| format!("Không thể mở thư mục kho media: {e}"))?
+}

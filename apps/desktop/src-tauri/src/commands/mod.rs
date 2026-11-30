@@ -1,0 +1,10 @@
+//! Domain-grouped Tauri IPC command modules.
+
+pub(crate) mod ai;
+pub(crate) mod call;
+pub(crate) mod chat;
+pub(crate) mod media;
+pub(crate) mod settings;
+pub(crate) mod social;
+pub(crate) mod sync;
+pub(crate) mod webapp;

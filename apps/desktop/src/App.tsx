@@ -24,7 +24,6 @@ import {
   BellOff,
   Bookmark,
   Briefcase,
-  Calendar,
   Check,
   CheckCheck,
   ChevronDown,
@@ -170,6 +169,11 @@ import {
   isSameLangCode,
   normalizeLangBase,
 } from "./utils/translateFilter";
+import {
+  AiSummaryBanner,
+  AiSummaryHeaderButton,
+  AiUnreadSummaryButton,
+} from "./components/AiSummarySlot";
 import { Composer } from "./components/Composer";
 import type { LightboxItem } from "./components/MediaLightbox";
 import type { FloatingMediaVideoState } from "./components/MediaVideoPip";
@@ -187,7 +191,28 @@ import { ThreadAvatar } from "./components/ThreadAvatar";
 import { TriforceEffects } from "./components/TriforceEffects";
 import { UpdateBanner } from "./components/UpdateBanner";
 import type { UpdateInstallProgress } from "./components/UpdateModal";
+import {
+  FloatingDatePill,
+  type FloatingDatePillHandle,
+} from "./components/FloatingDatePill";
+import {
+  VirtualizedTimelineRows,
+  type TimelineEntryMeta,
+  type VirtualizedTimelineHandle,
+} from "./components/VirtualizedTimelineRows";
 import { groupTimelineEntries } from "./utils/albumLayout";
+import {
+  computeAnchorScrollDelta,
+  estimateTimelineEntryHeight,
+  getTimelineEntryKey,
+} from "./utils/virtualTimeline";
+import { aiStreamStore } from "./stores/aiStreamStore";
+import {
+  chatStore,
+  useChatMessages,
+  useChatSelectedId,
+  useChatThreads,
+} from "./stores/chatStore";
 import {
   popDrawerFrame,
   pushDrawerFrame,
@@ -250,15 +275,12 @@ import {
   type WebAppItem,
   type WebAppsConfig,
 } from "./utils/webApps";
-import { mergeToolActivities } from "./utils/aiPermissions";
 import type {
   AccountProfile,
   AiApprovalDecision,
   AiConfigDto,
   AiConfigUpdateDto,
   AiStoredMessageDto,
-  AiSummaryDto,
-  AiToolActivityEvent,
   AiToolApprovalRequest,
   ZeroClawInstallProgressDto,
   AppUpdateInfo,
@@ -295,7 +317,6 @@ import type {
 } from "./types";
 
 const AI_AUTO_PROBE_COMPLETED_KEY = "teza.aiAutoProbeCompleted";
-const EMPTY_AI_TOOL_ACTIVITIES: AiToolActivityEvent[] = [];
 
 function hasCompletedAiAutoProbe(): boolean {
   try {
@@ -466,13 +487,17 @@ export default function App() {
   const [folderMenu, setFolderMenu] = useState<{ folder: ChatFolderDto; x: number; y: number } | null>(
     null,
   );
-  const [threads, setThreads] = useState<ThreadDto[]>([]);
+  const threads = useChatThreads();
+  const setThreads = chatStore.setThreads;
   const [filterText, setFilterText] = useState("");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<MessageDto[]>([]);
+  const selectedId = useChatSelectedId();
+  const setSelectedId = chatStore.setSelectedId;
+  const messages = useChatMessages();
+  const setMessages = chatStore.setMessages;
   const [hasMoreHistory, setHasMoreHistory] = useState(false);
   const [hasNewerHistory, setHasNewerHistory] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const loadingOlderRef = useRef(false);
   const [replyTo, setReplyTo] = useState<MessageDto | null>(null);
   const [replyFocusSeq, setReplyFocusSeq] = useState(0);
   const [activeDownloads, setActiveDownloads] = useState<DownloadProgressItem[]>([]);
@@ -577,16 +602,11 @@ export default function App() {
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [showScrollDown, setShowScrollDown] = useState(false);
   const [unreadBelow, setUnreadBelow] = useState(0);
-  const [floatingDate, setFloatingDate] = useState<{ key: string; ts: number } | null>(null);
-  const [floatingDateVisible, setFloatingDateVisible] = useState(false);
   const [datePickerOpen, setDatePickerOpen] = useState(false);
   const [datePickerValue, setDatePickerValue] = useState("");
   const [dateJumpBusy, setDateJumpBusy] = useState(false);
   const [liveUnreadMentionIds, setLiveUnreadMentionIds] = useState<Set<string>>(() => new Set());
   const [visitedMentionIds, setVisitedMentionIds] = useState<Set<string>>(() => new Set());
-  const floatingDateTimerRef = useRef<number | null>(null);
-  const datePickerOpenRef = useRef<boolean>(false);
-  datePickerOpenRef.current = datePickerOpen;
   const [dragHover, setDragHover] = useState(false);
   const [fontSize, setFontSize] = useState<FontSizeScale>(() => {
     const raw = localStorage.getItem("litechat.fontSize");
@@ -613,12 +633,8 @@ export default function App() {
       return "default";
     }
   });
-  const [aiStreamingText, setAiStreamingText] = useState("");
   const [aiIsStreaming, setAiIsStreaming] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
-  const [aiToolActivitiesBySession, setAiToolActivitiesBySession] = useState<
-    Record<string, AiToolActivityEvent[]>
-  >({});
   const [pendingAiApprovals, setPendingAiApprovals] = useState<AiToolApprovalRequest[]>([]);
   const [aiEmergencyStopping, setAiEmergencyStopping] = useState(false);
   const [aiDraftBySession, setAiDraftBySession] = useState<Record<string, string>>({});
@@ -633,17 +649,6 @@ export default function App() {
   const [activeAttachmentUploadIds, setActiveAttachmentUploadIds] = useState<Set<string>>(
     () => new Set(),
   );
-  const [aiSummaryByThread, setAiSummaryByThread] = useState<
-    Record<
-      string,
-      {
-        loading: boolean;
-        streamingText: string;
-        result: AiSummaryDto | null;
-        error: string | null;
-      }
-    >
-  >({});
   const [schedules, setSchedules] = useState<ScheduledMessageDto[]>([]);
   const [schedulesLoading, setSchedulesLoading] = useState(false);
   const [scheduledModalOpen, setScheduledModalOpen] = useState(false);
@@ -809,7 +814,13 @@ export default function App() {
     threadId: string;
     msgId: string;
     prevOffsetTop: number;
+    prevEntryOffset?: number;
   } | null>(null);
+  const virtualTimelineRef = useRef<VirtualizedTimelineHandle | null>(null);
+  const floatingDatePillRef = useRef<FloatingDatePillHandle | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const showScrollDownRef = useRef(false);
+  showScrollDownRef.current = showScrollDown;
   const pinnedBarRef = useRef<HTMLDivElement | null>(null);
   const threadMenuRef = useRef<HTMLDivElement | null>(null);
   const folderMenuRef = useRef<HTMLDivElement | null>(null);
@@ -2158,7 +2169,8 @@ export default function App() {
     const el = scrollContainerRef.current;
     if (!el) return;
     lastProgrammaticScrollAtRef.current = performance.now();
-    el.scrollTop = el.scrollHeight;
+    const totalH = virtualTimelineRef.current?.snapToBottom(el.clientHeight || 720) ?? 0;
+    el.scrollTop = Math.max(el.scrollHeight, totalH);
     if (selectedIdRef.current) {
       savedThreadScrollRef.current.set(selectedIdRef.current, {
         atBottom: true,
@@ -2166,6 +2178,25 @@ export default function App() {
       });
     }
   }, []);
+
+  const scrollVirtualToMsgId = useCallback(
+    (targetId: string, align: "start" | "center" | "end" = "center"): boolean => {
+      const el = scrollContainerRef.current;
+      if (!el) return false;
+      const targetTop = virtualTimelineRef.current?.scrollToMsgId(
+        targetId,
+        el.clientHeight || 720,
+        align,
+      );
+      if (targetTop === null || targetTop === undefined) return false;
+      stickToBottomRef.current = false;
+      const contentTop = messagesContentRef.current?.offsetTop ?? 0;
+      lastProgrammaticScrollAtRef.current = performance.now();
+      el.scrollTop = contentTop + targetTop;
+      return true;
+    },
+    [],
+  );
 
   useEffect(() => {
     return () => {
@@ -2209,10 +2240,6 @@ export default function App() {
       if (jumpRetryTimerRef.current !== null) {
         window.clearTimeout(jumpRetryTimerRef.current);
         jumpRetryTimerRef.current = null;
-      }
-      if (floatingDateTimerRef.current !== null) {
-        window.clearTimeout(floatingDateTimerRef.current);
-        floatingDateTimerRef.current = null;
       }
       if (scheduleAlertTimerRef.current !== null) {
         window.clearTimeout(scheduleAlertTimerRef.current);
@@ -2339,10 +2366,9 @@ export default function App() {
     } catch {
       // Ignore storage errors
     }
-    setAiStreamingText("");
+    aiStreamStore.reset();
     setAiIsStreaming(false);
     setAiError(null);
-    setAiToolActivitiesBySession({});
     setPendingAiApprovals([]);
     aiEmergencyStoppingRef.current = false;
     setAiEmergencyStopping(false);
@@ -2350,7 +2376,6 @@ export default function App() {
     setAiUnreadCompletedCount(0);
     setAiBackgroundNotice(null);
     setQuickApprovalBusyId(null);
-    setAiSummaryByThread({});
     setSchedules([]);
     setScheduledModalOpen(false);
     setScheduledInitialThreadId(null);
@@ -2471,12 +2496,7 @@ export default function App() {
 
   const clearAiToolActivitiesForSession = useCallback((sessionId: string) => {
     const sid = (sessionId || "").trim() || "default";
-    setAiToolActivitiesBySession((prev) => {
-      if (!prev[sid]) return prev;
-      const next = { ...prev };
-      delete next[sid];
-      return next;
-    });
+    aiStreamStore.clearToolActivities(sid);
   }, []);
 
   const handleAiSend = useCallback(
@@ -2499,7 +2519,7 @@ export default function App() {
       aiMsgFetchSeqRef.current += 1;
       clearAiToolActivitiesForSession(targetSid);
       setAiError(null);
-      setAiStreamingText("");
+      aiStreamStore.setStreamingText("");
       setAiIsStreaming(true);
       setAiMessages((prev) => [...prev, optimisticUser]);
       try {
@@ -2522,7 +2542,7 @@ export default function App() {
           }
         }
         void refreshAiSessions().catch(() => undefined);
-        setAiStreamingText("");
+        aiStreamStore.setStreamingText("");
         const isAiHidden =
           !aiChatOpenRef.current || hasActiveWebAppRef.current || webAppHubOpenRef.current;
         if (isAiHidden) {
@@ -2551,7 +2571,7 @@ export default function App() {
             sessionId: targetSid,
           });
         }
-        setAiStreamingText("");
+        aiStreamStore.setStreamingText("");
         const msgReqSeq = ++aiMsgFetchSeqRef.current;
         try {
           const synced = await bridge.aiListMessages(targetSid, 100);
@@ -2588,7 +2608,7 @@ export default function App() {
       clearAiToolActivitiesForSession(targetSid);
       selectActiveAiSessionId(targetSid);
       setAiError(null);
-      setAiStreamingText("");
+      aiStreamStore.setStreamingText("");
       setAiMessages([]);
       const msgReqSeq = ++aiMsgFetchSeqRef.current;
       try {
@@ -2620,7 +2640,7 @@ export default function App() {
       clearAiToolActivitiesForSession(activeAiSessionIdRef.current);
       selectActiveAiSessionId(created.id);
       setAiMessages([]);
-      setAiStreamingText("");
+      aiStreamStore.setStreamingText("");
       setAiError(null);
       try {
         await refreshAiSessions();
@@ -2671,7 +2691,7 @@ export default function App() {
         clearAiToolActivitiesForSession(nextSid);
         selectActiveAiSessionId(nextSid);
         setAiError(null);
-        setAiStreamingText("");
+        aiStreamStore.setStreamingText("");
         const msgReqSeq = ++aiMsgFetchSeqRef.current;
         try {
           const list = await bridge.aiListMessages(nextSid, 100);
@@ -2703,7 +2723,7 @@ export default function App() {
       clearAiToolActivitiesForSession(targetSid);
       if (activeAiSessionIdRef.current === targetSid) {
         setAiMessages([]);
-        setAiStreamingText("");
+        aiStreamStore.setStreamingText("");
         setAiError(null);
       }
       void refreshAiSessions().catch(() => undefined);
@@ -2746,8 +2766,8 @@ export default function App() {
     try {
       const res = await bridge.aiEmergencyStop();
       setPendingAiApprovals([]);
-      setAiToolActivitiesBySession({});
-      setAiStreamingText("");
+      aiStreamStore.clearAllToolActivities();
+      aiStreamStore.setStreamingText("");
       setAiIsStreaming(false);
       setAiError(null);
       showSocialNotice(
@@ -2779,46 +2799,32 @@ export default function App() {
 
   const handleSummarizeUnread = useCallback(async (threadId: string) => {
     if (!threadId) return;
-    setAiSummaryByThread((prev) => ({
-      ...prev,
-      [threadId]: {
-        loading: true,
-        streamingText: "",
-        result: null,
-        error: null,
-      },
-    }));
+    aiStreamStore.setSummary(threadId, {
+      loading: true,
+      streamingText: "",
+      result: null,
+      error: null,
+    });
     try {
       const summary = await bridge.aiSummarizeUnread(threadId);
-      setAiSummaryByThread((prev) => ({
-        ...prev,
-        [threadId]: {
-          loading: false,
-          streamingText: "",
-          result: summary,
-          error: null,
-        },
-      }));
+      aiStreamStore.setSummary(threadId, {
+        loading: false,
+        streamingText: "",
+        result: summary,
+        error: null,
+      });
     } catch (err) {
-      setAiSummaryByThread((prev) => ({
-        ...prev,
-        [threadId]: {
-          loading: false,
-          streamingText: "",
-          result: null,
-          error: err instanceof Error ? err.message : String(err),
-        },
-      }));
+      aiStreamStore.setSummary(threadId, {
+        loading: false,
+        streamingText: "",
+        result: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }, []);
 
   const handleDismissSummary = useCallback((threadId: string) => {
-    setAiSummaryByThread((prev) => {
-      if (!prev[threadId]) return prev;
-      const next = { ...prev };
-      delete next[threadId];
-      return next;
-    });
+    aiStreamStore.deleteSummary(threadId);
   }, []);
 
   useEffect(() => {
@@ -2960,7 +2966,7 @@ export default function App() {
         const sid = ev.session_id || "default";
         if (sid !== activeAiSessionIdRef.current || !aiIsStreamingRef.current) return;
         if (ev.delta) {
-          setAiStreamingText((prev) => prev + ev.delta);
+          aiStreamStore.appendStreamDelta(ev.delta);
         }
       }),
     );
@@ -2968,17 +2974,9 @@ export default function App() {
     register(
       bridge.onAiSummaryDelta((ev) => {
         if (disposed || !ev.thread_id || !ev.delta) return;
-        setAiSummaryByThread((prev) => {
-          const cur = prev[ev.thread_id];
-          if (!cur || !cur.loading) return prev;
-          return {
-            ...prev,
-            [ev.thread_id]: {
-              ...cur,
-              streamingText: cur.streamingText + ev.delta,
-            },
-          };
-        });
+        const cur = aiStreamStore.getSummary(ev.thread_id);
+        if (!cur || !cur.loading) return;
+        aiStreamStore.appendSummaryDelta(ev.thread_id, ev.delta);
       }),
     );
 
@@ -2986,11 +2984,7 @@ export default function App() {
       bridge.onAiToolActivity((ev) => {
         if (disposed || !ev || !ev.tool_call_id) return;
         const sid = (ev.session_id || "").trim() || activeAiSessionIdRef.current || "default";
-        const normalizedEv: AiToolActivityEvent = { ...ev, session_id: sid };
-        setAiToolActivitiesBySession((prev) => ({
-          ...prev,
-          [sid]: mergeToolActivities([...(prev[sid] ?? EMPTY_AI_TOOL_ACTIVITIES), normalizedEv]),
-        }));
+        aiStreamStore.pushToolActivity(sid, { ...ev, session_id: sid });
       }),
     );
 
@@ -3434,12 +3428,7 @@ export default function App() {
     setKickTarget((prev) => (prev?.groupId === groupId ? null : prev));
     setLeaveGroupTarget((prev) => (prev?.id === groupId ? null : prev));
     setDeleteThreadTarget((prev) => (prev?.id === groupId ? null : prev));
-    setAiSummaryByThread((prev) => {
-      if (!(groupId in prev)) return prev;
-      const next = { ...prev };
-      delete next[groupId];
-      return next;
-    });
+    aiStreamStore.deleteSummary(groupId);
     setThreadAutoTranslate((prev) => {
       if (!(groupId in prev)) return prev;
       const next = { ...prev };
@@ -4232,6 +4221,17 @@ export default function App() {
         listen("core://threads-updated", () => {
           void bridge.listThreads("all").then(setThreads);
         }),
+        bridge.onCoreDelta((envelope) => {
+          const report = chatStore.applyCoreDelta(envelope);
+          if (!report.accepted) return;
+          threadsRef.current = chatStore.getThreads();
+          for (const deletedId of report.deletedThreadIds) {
+            removeThreadLocallyRef.current(deletedId);
+          }
+          if (report.invalidatedThreads && authedRef.current) {
+            void bridge.listThreads("all").then(setThreads);
+          }
+        }),
         listen<{ thread_id: string }>("core://thread-deleted", (ev) => {
           if (ev.payload?.thread_id) {
             removeThreadLocallyRef.current(ev.payload.thread_id);
@@ -4756,18 +4756,32 @@ export default function App() {
 
   const jumpToMsg = useCallback(
     async (msgId: string) => {
+      const triggerHighlight = (targetId: string) => {
+        setHighlightedId(targetId);
+        if (jumpHighlightTimerRef.current !== null) {
+          window.clearTimeout(jumpHighlightTimerRef.current);
+        }
+        jumpHighlightTimerRef.current = window.setTimeout(() => {
+          jumpHighlightTimerRef.current = null;
+          setHighlightedId(null);
+        }, 1800);
+      };
       const highlightEl = (targetId: string) => {
         const el = document.getElementById(`msg-${targetId}`);
         if (el) {
           el.scrollIntoView({ behavior: "smooth", block: "center" });
-          setHighlightedId(targetId);
-          if (jumpHighlightTimerRef.current !== null) {
-            window.clearTimeout(jumpHighlightTimerRef.current);
-          }
-          jumpHighlightTimerRef.current = window.setTimeout(() => {
-            jumpHighlightTimerRef.current = null;
-            setHighlightedId(null);
-          }, 1800);
+          triggerHighlight(targetId);
+          return true;
+        }
+        if (scrollVirtualToMsgId(targetId, "center")) {
+          triggerHighlight(targetId);
+          window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => {
+              document
+                .getElementById(`msg-${targetId}`)
+                ?.scrollIntoView({ behavior: "auto", block: "center" });
+            });
+          });
           return true;
         }
         return false;
@@ -4807,7 +4821,7 @@ export default function App() {
         showError(err);
       }
     },
-    [showError],
+    [showError, scrollVirtualToMsgId],
   );
 
   useEffect(() => {
@@ -4925,12 +4939,12 @@ export default function App() {
     setMessages([]);
     setHasMoreHistory(false);
     setHasNewerHistory(false);
+    loadingOlderRef.current = false;
     setLoadingOlder(false);
     setLoadingMessages(true);
     setShowScrollDown(false);
     setUnreadBelow(0);
-    setFloatingDate(null);
-    setFloatingDateVisible(false);
+    floatingDatePillRef.current?.clear();
     setDatePickerOpen(false);
     setLiveUnreadMentionIds(new Set());
     setVisitedMentionIds(new Set());
@@ -5000,9 +5014,18 @@ export default function App() {
               raf2 = window.requestAnimationFrame(() => {
                 if (cancelled) return;
                 lastProgrammaticScrollAtRef.current = performance.now();
-                document
-                  .getElementById("unread-divider")
-                  ?.scrollIntoView({ block: "start" });
+                const unreadEl = document.getElementById("unread-divider");
+                if (unreadEl) {
+                  unreadEl.scrollIntoView({ block: "start" });
+                } else if (scrollVirtualToMsgId(targetUnreadId, "start")) {
+                  window.requestAnimationFrame(() => {
+                    if (!cancelled) {
+                      document
+                        .getElementById("unread-divider")
+                        ?.scrollIntoView({ block: "start" });
+                    }
+                  });
+                }
                 const el = scrollContainerRef.current;
                 initialScrollReadyRef.current = true;
                 if (!el || el.scrollHeight - el.scrollTop - el.clientHeight < 90) {
@@ -5135,26 +5158,56 @@ export default function App() {
     if (pending.threadId !== selectedId) return;
     const container = scrollContainerRef.current;
     if (!container) return;
+    const contentTop = messagesContentRef.current?.offsetTop ?? 0;
     const anchorEl = document.getElementById(`msg-${pending.msgId}`);
-    if (!anchorEl) return;
-    const containerRect = container.getBoundingClientRect();
-    const nextOffsetTop = anchorEl.getBoundingClientRect().top - containerRect.top;
-    const delta = nextOffsetTop - pending.prevOffsetTop;
-    if (Math.abs(delta) > 0.5) {
-      lastProgrammaticScrollAtRef.current = performance.now();
-      container.scrollTop += delta;
+    if (anchorEl) {
+      const containerRect = container.getBoundingClientRect();
+      const nextOffsetTop = anchorEl.getBoundingClientRect().top - containerRect.top;
+      const delta = nextOffsetTop - pending.prevOffsetTop;
+      if (Math.abs(delta) > 0.5) {
+        lastProgrammaticScrollAtRef.current = performance.now();
+        container.scrollTop += delta;
+      }
+      virtualTimelineRef.current?.commitScrollAnchor(
+        Math.max(0, container.scrollTop - contentTop),
+        container.clientHeight || 720,
+      );
+      return;
     }
+    const nextEntryOffset = virtualTimelineRef.current?.getEntryOffsetByMsgId(pending.msgId);
+    if (
+      nextEntryOffset !== null &&
+      nextEntryOffset !== undefined &&
+      pending.prevEntryOffset !== undefined
+    ) {
+      const delta = computeAnchorScrollDelta(pending.prevEntryOffset, nextEntryOffset);
+      if (Math.abs(delta) > 0.5) {
+        lastProgrammaticScrollAtRef.current = performance.now();
+        container.scrollTop += delta;
+      }
+    }
+    virtualTimelineRef.current?.commitScrollAnchor(
+      Math.max(0, container.scrollTop - contentTop),
+      container.clientHeight || 720,
+    );
   }, [messages, selectedId]);
 
   const loadOlderMessages = useCallback(async () => {
-    if (!selectedId || loadingOlder || !hasMoreHistory || messages.length === 0) return;
+    if (!selectedId || loadingOlderRef.current || !hasMoreHistory || messages.length === 0) return;
+    loadingOlderRef.current = true;
     stickToBottomRef.current = false;
     const oldest = messages[0];
     const existingIds = new Set(messages.map((m) => m.msg_id));
     const prevCursor = lastOlderCursorRef.current;
     lastOlderCursorRef.current = oldest.msg_id;
 
-    setLoadingOlder(true);
+    // Only flip React `loadingOlder` state if the load takes > 120ms (remote fetch);
+    // local SQLite WAL page loads finish in < 5ms and avoid an unnecessary App re-render.
+    const spinnerTimer = window.setTimeout(() => {
+      if (loadingOlderRef.current) {
+        setLoadingOlder(true);
+      }
+    }, 120);
     try {
       const page = await bridge.loadMessages(selectedId, oldest.ts, false, oldest.msg_id);
       if (selectedIdRef.current !== selectedId) return;
@@ -5164,19 +5217,30 @@ export default function App() {
         if (container) {
           const containerRect = container.getBoundingClientRect();
           const msgNodes = container.querySelectorAll<HTMLElement>("[id^='msg-']");
-          let anchor: { threadId: string; msgId: string; prevOffsetTop: number } | null = null;
+          let anchor: {
+            threadId: string;
+            msgId: string;
+            prevOffsetTop: number;
+            prevEntryOffset?: number;
+          } | null = null;
           for (const node of msgNodes) {
             const rect = node.getBoundingClientRect();
             if (rect.bottom > containerRect.top + 1) {
+              const mid = node.id.slice(4);
+              const entryOff = virtualTimelineRef.current?.getEntryOffsetByMsgId(mid);
               anchor = {
                 threadId: selectedId,
-                msgId: node.id.slice(4),
+                msgId: mid,
                 prevOffsetTop: rect.top - containerRect.top,
+                prevEntryOffset: entryOff ?? undefined,
               };
               break;
             }
           }
           olderScrollAnchorRef.current = anchor;
+          if (anchor && anchor.prevEntryOffset !== undefined) {
+            virtualTimelineRef.current?.preparePrependAnchor(anchor.msgId, anchor.prevEntryOffset);
+          }
         }
         setMessages((prev) => {
           const seen = new Set(prev.map((m) => m.msg_id));
@@ -5190,9 +5254,11 @@ export default function App() {
     } catch (err) {
       showError(err);
     } finally {
+      window.clearTimeout(spinnerTimer);
+      loadingOlderRef.current = false;
       setLoadingOlder(false);
     }
-  }, [selectedId, loadingOlder, hasMoreHistory, messages, showError]);
+  }, [selectedId, hasMoreHistory, messages, showError]);
 
   const handleSelectSearchResult = useCallback(
     async (hit: MessageDto) => {
@@ -5343,8 +5409,18 @@ export default function App() {
   useEffect(() => {
     if (!inChatActiveMatchId) return;
     const el = document.getElementById(`msg-${inChatActiveMatchId}`);
-    el?.scrollIntoView({ behavior: "smooth", block: "center" });
-  }, [inChatActiveMatchId]);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    } else if (scrollVirtualToMsgId(inChatActiveMatchId, "center")) {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          document
+            .getElementById(`msg-${inChatActiveMatchId}`)
+            ?.scrollIntoView({ behavior: "auto", block: "center" });
+        });
+      });
+    }
+  }, [inChatActiveMatchId, scrollVirtualToMsgId]);
 
   const visibleMessages = useMemo(() => {
     if (blockedStickersCfg.mode !== "hide" || blockedStickersCfg.rules.length === 0) {
@@ -5392,53 +5468,54 @@ export default function App() {
   );
 
   const updateFloatingDateFromScroll = useCallback((el: HTMLDivElement) => {
-    const content = messagesContentRef.current;
-    if (!content) return;
-    const anchors = content.querySelectorAll<HTMLElement>("[data-date-anchor]");
-    if (anchors.length === 0) {
-      setFloatingDate(null);
-      setFloatingDateVisible(false);
-      return;
-    }
-    const containerTop = el.getBoundingClientRect().top;
-    let activeAnchor: HTMLElement | null = null;
-    for (const node of anchors) {
-      if (node.getBoundingClientRect().top <= containerTop + 16) {
-        activeAnchor = node;
-      } else {
-        break;
+    const contentTopOffset = messagesContentRef.current?.offsetTop ?? 0;
+    const relScrollTop = Math.max(0, el.scrollTop - contentTopOffset + 16);
+    const picked = virtualTimelineRef.current?.getFirstVisibleMeta(relScrollTop);
+    let key = picked?.dayKeyStr ?? "";
+    let ts = picked?.firstMsgTs ?? 0;
+
+    if (!key || ts <= 0) {
+      const content = messagesContentRef.current;
+      if (!content) return;
+      const anchors = content.querySelectorAll<HTMLElement>("[data-date-anchor]");
+      if (anchors.length === 0) {
+        floatingDatePillRef.current?.update("", 0, false);
+        return;
       }
-    }
-    const picked = activeAnchor ?? anchors[0];
-    const key = picked.dataset.dateAnchor || "";
-    const ts = Number(picked.dataset.dateTs || "0");
-    if (key && ts > 0) {
-      setFloatingDate((prev) => (prev && prev.key === key ? prev : { key, ts }));
-      const scrolledEnough = el.scrollHeight - el.clientHeight > 120;
-      if (scrolledEnough) {
-        setFloatingDateVisible(true);
-        if (floatingDateTimerRef.current !== null) {
-          window.clearTimeout(floatingDateTimerRef.current);
+      const containerTop = el.getBoundingClientRect().top;
+      let activeAnchor: HTMLElement | null = null;
+      for (const node of anchors) {
+        if (node.getBoundingClientRect().top <= containerTop + 16) {
+          activeAnchor = node;
+        } else {
+          break;
         }
-        floatingDateTimerRef.current = window.setTimeout(() => {
-          floatingDateTimerRef.current = null;
-          if (!datePickerOpenRef.current) {
-            setFloatingDateVisible(false);
-          }
-        }, 1600);
       }
+      const fallback = activeAnchor ?? anchors[0];
+      key = fallback.dataset.dateAnchor || "";
+      ts = Number(fallback.dataset.dateTs || "0");
     }
+
+    const scrolledEnough = el.scrollHeight - el.clientHeight > 120;
+    floatingDatePillRef.current?.update(key, ts, scrolledEnough);
   }, []);
 
-  const openDatePickerForTs = useCallback((ts?: number) => {
-    const refTs =
-      ts ||
-      floatingDate?.ts ||
-      availableMessageDays[availableMessageDays.length - 1]?.ts ||
-      Date.now();
-    setDatePickerValue(formatLocalInputDate(refTs));
-    setDatePickerOpen((prev) => !prev);
-  }, [floatingDate?.ts, availableMessageDays]);
+  const openDatePickerForTs = useCallback(
+    (ts?: number) => {
+      const refTs =
+        ts ||
+        floatingDatePillRef.current?.getCurrentTs() ||
+        availableMessageDays[availableMessageDays.length - 1]?.ts ||
+        Date.now();
+      setDatePickerValue(formatLocalInputDate(refTs));
+      setDatePickerOpen((prev) => !prev);
+    },
+    [availableMessageDays],
+  );
+
+  const handleCloseDatePicker = useCallback(() => {
+    setDatePickerOpen(false);
+  }, []);
 
   const handleJumpToDate = useCallback(
     async (yyyyMmDd: string) => {
@@ -5446,7 +5523,7 @@ export default function App() {
       const inLoaded = findMessageForLocalDate(visibleMessages, yyyyMmDd, false);
       if (inLoaded) {
         setDatePickerOpen(false);
-        setFloatingDateVisible(false);
+        floatingDatePillRef.current?.hide();
         void jumpToMsg(inLoaded.msg_id);
         return;
       }
@@ -5470,7 +5547,7 @@ export default function App() {
         if (around.has_newer) setShowScrollDown(true);
         const target = findMessageForLocalDate(cleanLoaded, yyyyMmDd, true) ?? cleanLoaded[0];
         setDatePickerOpen(false);
-        setFloatingDateVisible(false);
+        floatingDatePillRef.current?.hide();
         if (target) {
           window.setTimeout(() => void jumpToMsg(target.msg_id), 60);
         }
@@ -5925,7 +6002,7 @@ export default function App() {
         showError(err);
       }
     },
-    [showError],
+    [showError, scrollVirtualToMsgId],
   );
 
   const handleMarkUnread = async (target: ThreadDto) => {
@@ -6017,7 +6094,7 @@ export default function App() {
         showError(err);
       }
     },
-    [showError],
+    [showError, scrollVirtualToMsgId],
   );
 
   const handleReplyMessage = useCallback((target: MessageDto) => {
@@ -7078,6 +7155,108 @@ export default function App() {
     });
   }, [visibleMessages, firstUnreadMsgId, unreadDividerCount, replyGraph.repliesByRoot]);
 
+  const activeThreadKindForLayout = activeThread?.kind ?? "direct";
+  const { timelineMeta, timelineKeys, timelineEstimates, msgIdToEntryIndex } = useMemo(() => {
+    const meta: TimelineEntryMeta[] = new Array(timelineEntries.length);
+    const keys: string[] = new Array(timelineEntries.length);
+    const estimates: number[] = new Array(timelineEntries.length);
+    const idMap = new Map<string, number>();
+
+    for (let i = 0; i < timelineEntries.length; i++) {
+      const entry = timelineEntries[i];
+      const firstMsg = entry.kind === "album" ? entry.messages[0] : entry.msg;
+      const lastMsg =
+        entry.kind === "album" ? entry.messages[entry.messages.length - 1] : entry.msg;
+      const firstIdx = entry.kind === "album" ? entry.firstIndex : entry.index;
+      const lastIdx = entry.kind === "album" ? entry.lastIndex : entry.index;
+      const prev = firstIdx > 0 ? visibleMessages[firstIdx - 1] : null;
+      const next = lastIdx < visibleMessages.length - 1 ? visibleMessages[lastIdx + 1] : null;
+      const dayKeyStr = dayKey(firstMsg.ts);
+      const showDate = !prev || dayKey(prev.ts) !== dayKeyStr;
+      const showUnread = firstUnreadMsgId === firstMsg.msg_id && unreadDividerCount > 0;
+      const groupedWithPrev =
+        !!prev &&
+        !showDate &&
+        !showUnread &&
+        prev.sender_id === firstMsg.sender_id &&
+        prev.is_outgoing === firstMsg.is_outgoing &&
+        firstMsg.ts - prev.ts < 300_000;
+      const nextShowDate = !next || dayKey(lastMsg.ts) !== dayKey(next.ts);
+      const nextShowUnread = Boolean(
+        next && firstUnreadMsgId === next.msg_id && unreadDividerCount > 0,
+      );
+      const groupedWithNext =
+        !!next &&
+        !nextShowDate &&
+        !nextShowUnread &&
+        next.sender_id === lastMsg.sender_id &&
+        next.is_outgoing === lastMsg.is_outgoing &&
+        next.ts - lastMsg.ts < 300_000;
+      const key = getTimelineEntryKey(entry);
+      const est = estimateTimelineEntryHeight(entry, {
+        showDate,
+        showUnread,
+        isGroupIncoming:
+          activeThreadKindForLayout === "group" && !firstMsg.is_outgoing && !groupedWithPrev,
+      });
+
+      meta[i] = {
+        entry,
+        key,
+        firstMsg,
+        lastMsg,
+        firstIdx,
+        lastIdx,
+        showDate,
+        showUnread,
+        groupedWithPrev,
+        groupedWithNext,
+        dayKeyStr,
+        firstMsgTs: firstMsg.ts,
+      };
+      keys[i] = key;
+      estimates[i] = est;
+
+      if (entry.kind === "album") {
+        for (const m of entry.messages) {
+          idMap.set(m.msg_id, i);
+        }
+      } else {
+        idMap.set(entry.msg.msg_id, i);
+      }
+    }
+    return {
+      timelineMeta: meta,
+      timelineKeys: keys,
+      timelineEstimates: estimates,
+      msgIdToEntryIndex: idMap,
+    };
+  }, [
+    timelineEntries,
+    visibleMessages,
+    firstUnreadMsgId,
+    unreadDividerCount,
+    activeThreadKindForLayout,
+  ]);
+
+  // Track viewport height of scrollContainerRef cleanly across window/drawer resizes.
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    virtualTimelineRef.current?.handleViewportResize(el.clientHeight || 720);
+    const ro = new ResizeObserver(() => {
+      virtualTimelineRef.current?.handleViewportResize(el.clientHeight || 720);
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, [selectedId, chatStageVisible]);
+
   const activeThreadRootMsg = useMemo(() => {
     if (!activeThreadRootId) return null;
     const hit = replyGraph.byId.get(activeThreadRootId);
@@ -8117,6 +8296,228 @@ export default function App() {
     aiBackgroundBanner,
     t,
   ]);
+
+  const renderTimelineEntry = useCallback(
+    (meta: TimelineEntryMeta) => {
+      if (!activeThread) return null;
+      const {
+        entry,
+        firstMsg,
+        lastMsg,
+        showDate,
+        showUnread,
+        groupedWithPrev,
+        groupedWithNext,
+        dayKeyStr,
+      } = meta;
+
+      const dateDividerEl = showDate ? (
+        <div
+          data-date-anchor={dayKeyStr}
+          data-date-ts={String(firstMsg.ts)}
+          className="my-2.5 flex justify-center"
+        >
+          <button
+            type="button"
+            onClick={() => openDatePickerForTs(firstMsg.ts)}
+            title={t("jumpToDateTitle")}
+            className="rounded-full px-3 py-0.5 text-xs font-medium shadow-xs transition hover:opacity-85"
+            style={{ background: "var(--pill-bg)", color: "var(--pill-text)" }}
+          >
+            {formatDayLabel(firstMsg.ts, lang)}
+          </button>
+        </div>
+      ) : null;
+
+      const unreadDividerEl = showUnread ? (
+        <div id="unread-divider" className="my-2 flex items-center gap-3">
+          <div className="h-px flex-1" style={{ background: "var(--accent)", opacity: 0.35 }} />
+          <span
+            className="rounded-full px-3 py-0.5 text-xs font-semibold"
+            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+          >
+            {t("unreadDivider", { count: unreadDividerCount })}
+          </span>
+          {aiConfig?.enabled && !relayCfg?.enabled && (
+            <AiUnreadSummaryButton
+              threadId={activeThread.id}
+              onSummarize={(tid) => void handleSummarizeUnread(tid)}
+            />
+          )}
+          <div className="h-px flex-1" style={{ background: "var(--accent)", opacity: 0.35 }} />
+        </div>
+      ) : null;
+
+      if (entry.kind === "album") {
+        const albumHighlight =
+          highlightedId && entry.messages.some((m) => m.msg_id === highlightedId)
+            ? highlightedId
+            : inChatActiveMatchId &&
+                entry.messages.some((m) => m.msg_id === inChatActiveMatchId)
+              ? inChatActiveMatchId
+              : null;
+        return (
+          <>
+            {dateDividerEl}
+            {unreadDividerEl}
+            <PhotoAlbumBubble
+              messages={entry.messages}
+              threadKind={activeThread.kind}
+              groupedWithPrev={groupedWithPrev}
+              groupedWithNext={groupedWithNext}
+              highlightedMsgId={albumHighlight}
+              isSeen={
+                lastMsg.is_outgoing &&
+                !lastMsg.is_recalled &&
+                !lastMsg.send_status &&
+                (activeThread.kind === "cloud" ||
+                  (activeThread.peer_read_ts ?? 0) >= lastMsg.ts)
+              }
+              senderAvatar={avatarByUserId.get(firstMsg.sender_id)}
+              selectMode={selectMode}
+              selectedMsgIds={selectedMsgIds}
+              onToggleSelect={handleToggleSelectMsg}
+              onStartSelect={handleStartSelect}
+              onTogglePin={handleTogglePinMessage}
+              onReply={handleReplyMessage}
+              onReact={handleReactMessage}
+              onRecall={handleRecallMessage}
+              onDeleteLocal={handleDeleteLocalMessage}
+              onOpenImage={openLightboxForUrl}
+              onOpenProfile={handleOpenProfileModal}
+              onForward={handleForwardSingle}
+              onSaveFile={handleSaveRemoteFile}
+              onCopyError={showError}
+            />
+          </>
+        );
+      }
+
+      const m = entry.msg;
+      return (
+        <>
+          {dateDividerEl}
+          {unreadDividerEl}
+          <MessageBubble
+            msg={m}
+            threadKind={activeThread.kind}
+            groupedWithPrev={groupedWithPrev}
+            groupedWithNext={groupedWithNext}
+            highlighted={highlightedId === m.msg_id || inChatActiveMatchId === m.msg_id}
+            isSeen={
+              m.is_outgoing &&
+              !m.is_recalled &&
+              !m.send_status &&
+              (activeThread.kind === "cloud" || (activeThread.peer_read_ts ?? 0) >= m.ts)
+            }
+            senderAvatar={avatarByUserId.get(m.sender_id)}
+            translation={translationsByMsg[m.msg_id]}
+            replaceWithTranslation={Boolean(activeThreadLang)}
+            replyCount={replyGraph.repliesByRoot[m.msg_id]?.length ?? 0}
+            highlightQuery={inChatSearchOpen ? inChatSearchQuery : ""}
+            selectMode={selectMode}
+            selected={selectedMsgIds.has(m.msg_id)}
+            onToggleSelect={handleToggleSelectMsg}
+            onStartSelect={handleStartSelect}
+            onTogglePin={handleTogglePinMessage}
+            onReply={handleReplyMessage}
+            onReact={handleReactMessage}
+            onRecall={handleRecallMessage}
+            onDeleteLocal={handleDeleteLocalMessage}
+            onJumpToMsg={handleJumpToMsgVoid}
+            onOpenImage={openLightboxForUrl}
+            onOpenVideoPip={handleOpenMediaVideoPip}
+            onOpenProfile={handleOpenProfileModal}
+            onOpenContactCardChat={handleOpenContactCardChat}
+            onLookupPhone={handleLookupContactCardPhone}
+            contactCardCandidates={contactCardCandidates}
+            mentionMembers={messageMentionCandidates}
+            onForward={handleForwardSingle}
+            onTranslate={handleTranslateSingle}
+            onHideTranslation={handleHideTranslation}
+            onOpenThread={handleOpenReplyThread}
+            onRetrySend={handleRetryFailedMessage}
+            onDiscardFailed={handleDiscardFailedMessage}
+            discardDisabled={activeAttachmentUploadIds.has(m.msg_id)}
+            onSaveFile={handleSaveRemoteFile}
+            onOpenExternal={handleOpenExternalUrl}
+            onCopyError={showError}
+            onVotePoll={handleVotePoll}
+            onAddPollOption={handleAddPollOption}
+            onLockPoll={handleLockPoll}
+            onRefreshPoll={handleRefreshPoll}
+            currentUserId={myProfile?.uid}
+            canManagePolls={canManageActivePolls}
+            connectionStatus={connStatus}
+            onStartVoiceCall={handleStartVoiceCall}
+            callDisabledReason={activeCallCheck.disabledReason}
+            blockedStickerRule={matchBlockedStickerRule(m, blockedStickersCfg.rules)}
+            blockedStickerMode={blockedStickersCfg.mode}
+            onBlockSticker={handleBlockSticker}
+            onUnblockSticker={handleUnblockSticker}
+          />
+        </>
+      );
+    },
+    [
+      activeThread,
+      openDatePickerForTs,
+      t,
+      lang,
+      unreadDividerCount,
+      aiConfig?.enabled,
+      relayCfg?.enabled,
+      handleSummarizeUnread,
+      highlightedId,
+      inChatActiveMatchId,
+      avatarByUserId,
+      selectMode,
+      selectedMsgIds,
+      handleToggleSelectMsg,
+      handleStartSelect,
+      handleTogglePinMessage,
+      handleReplyMessage,
+      handleReactMessage,
+      handleRecallMessage,
+      handleDeleteLocalMessage,
+      openLightboxForUrl,
+      handleOpenProfileModal,
+      handleForwardSingle,
+      handleSaveRemoteFile,
+      showError,
+      translationsByMsg,
+      activeThreadLang,
+      replyGraph.repliesByRoot,
+      inChatSearchOpen,
+      inChatSearchQuery,
+      handleJumpToMsgVoid,
+      handleOpenMediaVideoPip,
+      handleOpenContactCardChat,
+      handleLookupContactCardPhone,
+      contactCardCandidates,
+      messageMentionCandidates,
+      handleTranslateSingle,
+      handleHideTranslation,
+      handleOpenReplyThread,
+      handleRetryFailedMessage,
+      handleDiscardFailedMessage,
+      activeAttachmentUploadIds,
+      handleOpenExternalUrl,
+      handleVotePoll,
+      handleAddPollOption,
+      handleLockPoll,
+      handleRefreshPoll,
+      myProfile?.uid,
+      canManageActivePolls,
+      connStatus,
+      handleStartVoiceCall,
+      activeCallCheck.disabledReason,
+      blockedStickersCfg.rules,
+      blockedStickersCfg.mode,
+      handleBlockSticker,
+      handleUnblockSticker,
+    ],
+  );
 
   const utilityModals = (
     <>
@@ -9916,12 +10317,10 @@ export default function App() {
               messages={aiMessages}
               sessions={aiSessions}
               activeSessionId={activeAiSessionId}
-              streamingText={aiStreamingText}
               isStreaming={aiIsStreaming}
               error={aiError}
               tezaAccessLevel={aiConfig?.teza_access_level}
               systemAccessLevel={aiConfig?.system_access_level}
-              toolActivities={aiToolActivitiesBySession[activeAiSessionId] ?? EMPTY_AI_TOOL_ACTIVITIES}
               pendingApprovals={pendingAiApprovals}
               emergencyStopping={aiEmergencyStopping}
               draft={aiDraftBySession[activeAiSessionId] ?? ""}
@@ -10144,32 +10543,11 @@ export default function App() {
                     </>
                   )}
                 {aiConfig?.enabled && !relayCfg?.enabled && (
-                  <button
-                    type="button"
-                    disabled={Boolean(aiSummaryByThread[activeThread.id]?.loading)}
-                    onClick={() => void handleSummarizeUnread(activeThread.id)}
-                    title={t("aiSummarizeUnreadBtn")}
-                    className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium transition hover:opacity-85 disabled:opacity-60"
-                    style={{
-                      color:
-                        unreadDividerCount > 0 || Boolean(aiSummaryByThread[activeThread.id])
-                          ? "var(--accent)"
-                          : "var(--text-secondary)",
-                      background:
-                        unreadDividerCount > 0 || Boolean(aiSummaryByThread[activeThread.id])
-                          ? "var(--accent-soft)"
-                          : "transparent",
-                    }}
-                  >
-                    {aiSummaryByThread[activeThread.id]?.loading ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Sparkles className="h-4 w-4" />
-                    )}
-                    {unreadDividerCount > 0 && (
-                      <span className="hidden sm:inline">{t("aiSummarizeUnreadBtn")}</span>
-                    )}
-                  </button>
+                  <AiSummaryHeaderButton
+                    threadId={activeThread.id}
+                    unreadDividerCount={unreadDividerCount}
+                    onSummarize={(tid) => void handleSummarizeUnread(tid)}
+                  />
                 )}
                 <button
                   onClick={handleToggleThreadTranslate}
@@ -10509,305 +10887,33 @@ export default function App() {
               </div>
             )}
 
-            {aiSummaryByThread[activeThread.id] && (() => {
-              const summaryEntry = aiSummaryByThread[activeThread.id];
-              return (
-                <div
-                  className="shrink-0 px-4 py-3 text-[13px]"
-                  style={{
-                    background: "var(--bg-surface)",
-                    borderBottom: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span
-                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg"
-                        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                      >
-                        {summaryEntry.loading ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Sparkles className="h-3.5 w-3.5" />
-                        )}
-                      </span>
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5 font-semibold">
-                          <span>{t("aiSummaryCardTitle")}</span>
-                          {summaryEntry.result && (
-                            <span
-                              className="rounded-full px-2 py-0.5 text-[11px] font-medium"
-                              style={{
-                                background: "var(--bg-sidebar)",
-                                color: "var(--text-secondary)",
-                              }}
-                            >
-                              {t("aiSummaryMessageCount", {
-                                count: summaryEntry.result.message_count,
-                              })}
-                            </span>
-                          )}
-                          {summaryEntry.result?.model && (
-                            <span
-                              className="rounded-full px-2 py-0.5 font-mono text-[10.5px]"
-                              style={{
-                                background: "var(--accent-soft)",
-                                color: "var(--accent)",
-                              }}
-                            >
-                              {summaryEntry.result.model}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1">
-                      {!summaryEntry.loading && (
-                        <button
-                          type="button"
-                          onClick={() => void handleSummarizeUnread(activeThread.id)}
-                          className="hover-menu rounded-lg px-2 py-1 text-xs font-medium transition"
-                          style={{ color: "var(--accent)" }}
-                        >
-                          {t("aiSummaryRetryBtn")}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => handleDismissSummary(activeThread.id)}
-                        title={t("close")}
-                        className="hover-menu rounded-lg p-1 transition"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {summaryEntry.loading && (
-                    <div className="mt-2 space-y-1.5">
-                      <div
-                        className="flex items-center gap-1.5 text-xs"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" style={{ color: "var(--accent)" }} />
-                        <span>{t("aiSummarizingLabel")}</span>
-                      </div>
-                      {summaryEntry.streamingText && (
-                        <div
-                          className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded-lg px-3 py-2 text-xs leading-relaxed"
-                          style={{
-                            background: "var(--bg-sidebar)",
-                            border: "1px solid var(--border-subtle)",
-                            color: "var(--text-primary)",
-                          }}
-                        >
-                          {summaryEntry.streamingText}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {summaryEntry.error && (
-                    <div
-                      className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs"
-                      style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
-                    >
-                      <span className="wrap-anywhere flex-1">{summaryEntry.error}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSettingsInitialTab("ai");
-                          setSettingsOpen(true);
-                        }}
-                        className="rounded-lg px-2.5 py-1 text-xs font-semibold underline"
-                      >
-                        {t("aiSummarySettingsBtn")}
-                      </button>
-                    </div>
-                  )}
-
-                  {summaryEntry.result && (
-                    <div className="mt-2 max-h-56 space-y-2 overflow-y-auto pr-1 text-[13px] leading-relaxed">
-                      {summaryEntry.result.summary && (
-                        <p className="whitespace-pre-wrap" style={{ color: "var(--text-primary)" }}>
-                          {summaryEntry.result.summary}
-                        </p>
-                      )}
-                      {summaryEntry.result.bullet_points.length > 0 && (
-                        <div className="space-y-1">
-                          <div
-                            className="text-[11px] font-semibold uppercase tracking-wider"
-                            style={{ color: "var(--text-secondary)" }}
-                          >
-                            {t("aiSummaryBulletsHeading")}
-                          </div>
-                          <ul className="list-disc space-y-0.5 pl-5 text-[12.5px]">
-                            {summaryEntry.result.bullet_points.map((pt, i) => (
-                              <li key={i}>{pt}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-                      {summaryEntry.result.action_items.length > 0 && (
-                        <div className="space-y-1">
-                          <div
-                            className="text-[11px] font-semibold uppercase tracking-wider"
-                            style={{ color: "var(--accent)" }}
-                          >
-                            {t("aiSummaryActionsHeading")}
-                          </div>
-                          <ul className="space-y-1 text-[12.5px]">
-                            {summaryEntry.result.action_items.map((act, i) => (
-                              <li key={i} className="flex items-start gap-1.5">
-                                <Check
-                                  className="mt-0.5 h-3.5 w-3.5 shrink-0"
-                                  style={{ color: "var(--accent)" }}
-                                />
-                                <span>{act}</span>
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
+            <AiSummaryBanner
+              threadId={activeThread.id}
+              onSummarize={(tid) => void handleSummarizeUnread(tid)}
+              onDismiss={handleDismissSummary}
+              onOpenAiSettings={() => {
+                setSettingsInitialTab("ai");
+                setSettingsOpen(true);
+              }}
+            />
 
             <div className="relative flex min-h-0 flex-1 flex-col">
-              {((floatingDateVisible && floatingDate) || datePickerOpen) && (
-                <div className="pointer-events-none absolute left-1/2 top-2.5 z-20 flex -translate-x-1/2 flex-col items-center">
-                  <button
-                    type="button"
-                    onClick={() => openDatePickerForTs(floatingDate?.ts)}
-                    title={t("jumpToDateTitle")}
-                    className="teza-anim-float-in pointer-events-auto inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold shadow-md transition hover:opacity-95"
-                    style={{
-                      background: "var(--bg-panel-solid)",
-                      color: "var(--text-primary)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    <Calendar className="h-3 w-3" style={{ color: "var(--accent)" }} />
-                    <span>
-                      {formatDayLabel(
-                        floatingDate?.ts ??
-                          availableMessageDays[availableMessageDays.length - 1]?.ts ??
-                          Date.now(),
-                        lang,
-                      )}
-                    </span>
-                  </button>
-
-                  {datePickerOpen && (
-                    <>
-                      <div
-                        className="pointer-events-auto fixed inset-0 z-10"
-                        onClick={() => setDatePickerOpen(false)}
-                      />
-                      <div
-                        className="teza-anim-pop pointer-events-auto relative z-20 mt-1.5 w-72 max-w-[88vw] rounded-2xl p-3 shadow-2xl"
-                        style={{
-                          background: "var(--bg-panel-solid)",
-                          border: "1px solid var(--border-subtle)",
-                          color: "var(--text-primary)",
-                        }}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <div className="mb-2 flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold">{t("jumpToDateTitle")}</span>
-                          <button
-                            type="button"
-                            onClick={() => setDatePickerOpen(false)}
-                            className="hover-menu rounded-md p-0.5"
-                            title={t("close")}
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-
-                        {availableMessageDays.length > 0 && (
-                          <div className="mb-2.5">
-                            <div
-                              className="mb-1.5 text-[11px] font-medium"
-                              style={{ color: "var(--text-secondary)" }}
-                            >
-                              {t("jumpToDateRecentDays")}
-                            </div>
-                            <div className="flex flex-wrap gap-1.5">
-                              {availableMessageDays
-                                .slice(-8)
-                                .reverse()
-                                .map((d) => {
-                                  const isCur = floatingDate?.key === d.dayKey;
-                                  return (
-                                    <button
-                                      key={d.dayKey}
-                                      type="button"
-                                      onClick={() => {
-                                        setDatePickerOpen(false);
-                                        setFloatingDateVisible(false);
-                                        void jumpToMsg(d.firstMsgId);
-                                      }}
-                                      className="rounded-full px-2.5 py-1 text-[11px] font-medium transition hover:opacity-90"
-                                      style={{
-                                        background: isCur
-                                          ? "var(--accent)"
-                                          : "var(--bg-surface)",
-                                        color: isCur
-                                          ? "var(--text-on-accent)"
-                                          : "var(--text-primary)",
-                                        border: "1px solid var(--border-subtle)",
-                                      }}
-                                    >
-                                      {formatDayLabel(d.ts, lang)}
-                                    </button>
-                                  );
-                                })}
-                            </div>
-                          </div>
-                        )}
-
-                        <form
-                          className="flex items-center gap-1.5"
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            void handleJumpToDate(datePickerValue);
-                          }}
-                        >
-                          <input
-                            type="date"
-                            value={datePickerValue}
-                            onChange={(e) => setDatePickerValue(e.target.value)}
-                            className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs outline-none"
-                            style={{
-                              background: "var(--bg-input)",
-                              border: "1px solid var(--border-subtle)",
-                              color: "var(--text-primary)",
-                            }}
-                          />
-                          <button
-                            type="submit"
-                            disabled={!datePickerValue || dateJumpBusy}
-                            className="tf-btn shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
-                          >
-                            {dateJumpBusy ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              t("jumpToDateAction")
-                            )}
-                          </button>
-                        </form>
-                      </div>
-                    </>
-                  )}
-                </div>
-              )}
+              <FloatingDatePill
+                ref={floatingDatePillRef}
+                datePickerOpen={datePickerOpen}
+                datePickerValue={datePickerValue}
+                dateJumpBusy={dateJumpBusy}
+                availableMessageDays={availableMessageDays}
+                onToggleDatePicker={openDatePickerForTs}
+                onCloseDatePicker={handleCloseDatePicker}
+                onDatePickerValueChange={setDatePickerValue}
+                onSubmitDateJump={handleJumpToDate}
+                onJumpToRecentDay={handleJumpToMsgVoid}
+              />
 
               <div
                 ref={scrollContainerRef}
+                style={{ overflowAnchor: "none" }}
                 onWheel={(e) => {
                   if (e.deltaY < 0) stickToBottomRef.current = false;
                 }}
@@ -10816,40 +10922,55 @@ export default function App() {
                     stickToBottomRef.current = false;
                   }
                 }}
-                onScroll={(e) => {
-                  const el = e.currentTarget;
+                onScroll={() => {
                   if (restoringChatStageScrollRef.current) return;
-                  updateFloatingDateFromScroll(el);
-                  if (initialScrollReadyRef.current && el.scrollTop < 120 && hasMoreHistory && !loadingOlder) {
-                    void loadOlderMessages();
-                  }
-                  const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-                  if (hasNewerHistoryRef.current && distFromBottom < 40 && selectedId) {
-                    void reloadLatestMessages(selectedId);
-                    return;
-                  }
-                  if (performance.now() - lastProgrammaticScrollAtRef.current > 120) {
-                    if (distFromBottom > 120) {
-                      stickToBottomRef.current = false;
-                    } else if (distFromBottom < 40) {
-                      stickToBottomRef.current = true;
+                  if (scrollRafRef.current !== null) return;
+                  scrollRafRef.current = window.requestAnimationFrame(() => {
+                    scrollRafRef.current = null;
+                    const el = scrollContainerRef.current;
+                    if (!el || restoringChatStageScrollRef.current) return;
+                    const contentTopOffset = messagesContentRef.current?.offsetTop ?? 0;
+                    const relScrollTop = Math.max(0, el.scrollTop - contentTopOffset);
+                    virtualTimelineRef.current?.handleScroll(relScrollTop, el.clientHeight || 720);
+                    updateFloatingDateFromScroll(el);
+                    if (
+                      initialScrollReadyRef.current &&
+                      el.scrollTop < 480 &&
+                      hasMoreHistory &&
+                      !loadingOlderRef.current
+                    ) {
+                      void loadOlderMessages();
                     }
-                    if (initialScrollReadyRef.current && selectedId && chatStageVisibleRef.current) {
-                      savedThreadScrollRef.current.set(selectedId, {
-                        atBottom: stickToBottomRef.current,
-                        distFromBottom: Math.max(0, distFromBottom),
-                      });
+                    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+                    if (hasNewerHistoryRef.current && distFromBottom < 40 && selectedId) {
+                      void reloadLatestMessages(selectedId);
+                      return;
                     }
-                  }
-                  const farUp = distFromBottom > 220 || hasNewerHistoryRef.current;
-                  setShowScrollDown(farUp);
-                  if (!farUp) {
-                    setUnreadBelow(0);
-                    setLiveUnreadMentionIds((prev) => (prev.size > 0 ? new Set() : prev));
-                  }
-                  if (distFromBottom < 90 && selectedId && !hasNewerHistoryRef.current) {
-                    tryAutoMarkReadActiveThread();
-                  }
+                    if (performance.now() - lastProgrammaticScrollAtRef.current > 120) {
+                      if (distFromBottom > 120) {
+                        stickToBottomRef.current = false;
+                      } else if (distFromBottom < 40) {
+                        stickToBottomRef.current = true;
+                      }
+                      if (initialScrollReadyRef.current && selectedId && chatStageVisibleRef.current) {
+                        savedThreadScrollRef.current.set(selectedId, {
+                          atBottom: stickToBottomRef.current,
+                          distFromBottom: Math.max(0, distFromBottom),
+                        });
+                      }
+                    }
+                    const farUp = distFromBottom > 220 || hasNewerHistoryRef.current;
+                    if (farUp !== showScrollDownRef.current) {
+                      setShowScrollDown(farUp);
+                    }
+                    if (!farUp) {
+                      setUnreadBelow((prev) => (prev > 0 ? 0 : prev));
+                      setLiveUnreadMentionIds((prev) => (prev.size > 0 ? new Set() : prev));
+                    }
+                    if (distFromBottom < 90 && selectedId && !hasNewerHistoryRef.current) {
+                      tryAutoMarkReadActiveThread();
+                    }
+                  });
                 }}
                 className="relative flex-1 overflow-y-auto px-5 py-2.5"
               >
@@ -10877,210 +10998,20 @@ export default function App() {
                   </button>
                 </div>
               )}
-              <div ref={messagesContentRef}>
-                {timelineEntries.map((entry) => {
-                  const firstMsg = entry.kind === "album" ? entry.messages[0] : entry.msg;
-                  const lastMsg =
-                    entry.kind === "album"
-                      ? entry.messages[entry.messages.length - 1]
-                      : entry.msg;
-                  const firstIdx = entry.kind === "album" ? entry.firstIndex : entry.index;
-                  const lastIdx = entry.kind === "album" ? entry.lastIndex : entry.index;
-                  const prev = firstIdx > 0 ? visibleMessages[firstIdx - 1] : null;
-                  const next =
-                    lastIdx < visibleMessages.length - 1 ? visibleMessages[lastIdx + 1] : null;
-                  const showDate = !prev || dayKey(prev.ts) !== dayKey(firstMsg.ts);
-                  const showUnread =
-                    firstUnreadMsgId === firstMsg.msg_id && unreadDividerCount > 0;
-                  const groupedWithPrev =
-                    !!prev &&
-                    !showDate &&
-                    !showUnread &&
-                    prev.sender_id === firstMsg.sender_id &&
-                    prev.is_outgoing === firstMsg.is_outgoing &&
-                    firstMsg.ts - prev.ts < 300_000;
-                  const nextShowDate = !next || dayKey(lastMsg.ts) !== dayKey(next.ts);
-                  const nextShowUnread = Boolean(
-                    next && firstUnreadMsgId === next.msg_id && unreadDividerCount > 0,
-                  );
-                  const groupedWithNext =
-                    !!next &&
-                    !nextShowDate &&
-                    !nextShowUnread &&
-                    next.sender_id === lastMsg.sender_id &&
-                    next.is_outgoing === lastMsg.is_outgoing &&
-                    next.ts - lastMsg.ts < 300_000;
-
-                  const dateDividerEl = showDate ? (
-                    <div
-                      data-date-anchor={dayKey(firstMsg.ts)}
-                      data-date-ts={String(firstMsg.ts)}
-                      className="my-2.5 flex justify-center"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => openDatePickerForTs(firstMsg.ts)}
-                        title={t("jumpToDateTitle")}
-                        className="rounded-full px-3 py-0.5 text-xs font-medium shadow-xs transition hover:opacity-85"
-                        style={{ background: "var(--pill-bg)", color: "var(--pill-text)" }}
-                      >
-                        {formatDayLabel(firstMsg.ts, lang)}
-                      </button>
-                    </div>
-                  ) : null;
-
-                  const unreadDividerEl = showUnread ? (
-                    <div id="unread-divider" className="my-2 flex items-center gap-3">
-                      <div className="h-px flex-1" style={{ background: "var(--accent)", opacity: 0.35 }} />
-                      <span
-                        className="rounded-full px-3 py-0.5 text-xs font-semibold"
-                        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                      >
-                        {t("unreadDivider", { count: unreadDividerCount })}
-                      </span>
-                      {aiConfig?.enabled && !relayCfg?.enabled && (
-                        <button
-                          type="button"
-                          disabled={Boolean(aiSummaryByThread[activeThread.id]?.loading)}
-                          onClick={() => void handleSummarizeUnread(activeThread.id)}
-                          className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold transition hover:opacity-85 disabled:opacity-60"
-                          style={{
-                            background: "var(--bg-sidebar)",
-                            border: "1px solid var(--border-subtle)",
-                            color: "var(--accent)",
-                          }}
-                        >
-                          {aiSummaryByThread[activeThread.id]?.loading ? (
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                          ) : (
-                            <Sparkles className="h-3 w-3" />
-                          )}
-                          <span>{t("aiSummarizeUnreadBtn")}</span>
-                        </button>
-                      )}
-                      <div className="h-px flex-1" style={{ background: "var(--accent)", opacity: 0.35 }} />
-                    </div>
-                  ) : null;
-
-                  if (entry.kind === "album") {
-                    const albumHighlight =
-                      highlightedId && entry.messages.some((m) => m.msg_id === highlightedId)
-                        ? highlightedId
-                        : inChatActiveMatchId &&
-                            entry.messages.some((m) => m.msg_id === inChatActiveMatchId)
-                          ? inChatActiveMatchId
-                          : null;
-                    return (
-                      <div
-                        key={entry.id}
-                        className={lastIdx < visibleMessages.length - 20 ? "msg-row-perf" : undefined}
-                      >
-                        {dateDividerEl}
-                        {unreadDividerEl}
-                        <PhotoAlbumBubble
-                          messages={entry.messages}
-                          threadKind={activeThread.kind}
-                          groupedWithPrev={groupedWithPrev}
-                          groupedWithNext={groupedWithNext}
-                          highlightedMsgId={albumHighlight}
-                          isSeen={
-                            lastMsg.is_outgoing &&
-                            !lastMsg.is_recalled &&
-                            !lastMsg.send_status &&
-                            (activeThread.kind === "cloud" ||
-                              (activeThread.peer_read_ts ?? 0) >= lastMsg.ts)
-                          }
-                          senderAvatar={avatarByUserId.get(firstMsg.sender_id)}
-                          selectMode={selectMode}
-                          selectedMsgIds={selectedMsgIds}
-                          onToggleSelect={handleToggleSelectMsg}
-                          onStartSelect={handleStartSelect}
-                          onTogglePin={handleTogglePinMessage}
-                          onReply={handleReplyMessage}
-                          onReact={handleReactMessage}
-                          onRecall={handleRecallMessage}
-                          onDeleteLocal={handleDeleteLocalMessage}
-                          onOpenImage={openLightboxForUrl}
-                          onOpenProfile={handleOpenProfileModal}
-                          onForward={handleForwardSingle}
-                          onSaveFile={handleSaveRemoteFile}
-                          onCopyError={showError}
-                        />
-                      </div>
-                    );
-                  }
-
-                  const m = entry.msg;
-                  return (
-                    <div
-                      key={m.msg_id}
-                      className={firstIdx < visibleMessages.length - 20 ? "msg-row-perf" : undefined}
-                    >
-                      {dateDividerEl}
-                      {unreadDividerEl}
-                      <MessageBubble
-                        msg={m}
-                        threadKind={activeThread.kind}
-                        groupedWithPrev={groupedWithPrev}
-                        groupedWithNext={groupedWithNext}
-                        highlighted={highlightedId === m.msg_id || inChatActiveMatchId === m.msg_id}
-                        isSeen={
-                          m.is_outgoing &&
-                          !m.is_recalled &&
-                          !m.send_status &&
-                          (activeThread.kind === "cloud" || (activeThread.peer_read_ts ?? 0) >= m.ts)
-                        }
-                        senderAvatar={avatarByUserId.get(m.sender_id)}
-                        translation={translationsByMsg[m.msg_id]}
-                        replaceWithTranslation={Boolean(activeThreadLang)}
-                        replyCount={replyGraph.repliesByRoot[m.msg_id]?.length ?? 0}
-                        highlightQuery={inChatSearchOpen ? inChatSearchQuery : ""}
-                        selectMode={selectMode}
-                        selected={selectedMsgIds.has(m.msg_id)}
-                        onToggleSelect={handleToggleSelectMsg}
-                        onStartSelect={handleStartSelect}
-                        onTogglePin={handleTogglePinMessage}
-                        onReply={handleReplyMessage}
-                        onReact={handleReactMessage}
-                        onRecall={handleRecallMessage}
-                        onDeleteLocal={handleDeleteLocalMessage}
-                        onJumpToMsg={handleJumpToMsgVoid}
-                        onOpenImage={openLightboxForUrl}
-                        onOpenVideoPip={handleOpenMediaVideoPip}
-                        onOpenProfile={handleOpenProfileModal}
-                        onOpenContactCardChat={handleOpenContactCardChat}
-                        onLookupPhone={handleLookupContactCardPhone}
-                        contactCardCandidates={contactCardCandidates}
-                        mentionMembers={messageMentionCandidates}
-                        onForward={handleForwardSingle}
-                        onTranslate={handleTranslateSingle}
-                        onHideTranslation={handleHideTranslation}
-                        onOpenThread={handleOpenReplyThread}
-                        onRetrySend={handleRetryFailedMessage}
-                        onDiscardFailed={handleDiscardFailedMessage}
-                        discardDisabled={activeAttachmentUploadIds.has(m.msg_id)}
-                        onSaveFile={handleSaveRemoteFile}
-                        onOpenExternal={handleOpenExternalUrl}
-                        onCopyError={showError}
-                        onVotePoll={handleVotePoll}
-                        onAddPollOption={handleAddPollOption}
-                        onLockPoll={handleLockPoll}
-                        onRefreshPoll={handleRefreshPoll}
-                        currentUserId={myProfile?.uid}
-                        canManagePolls={canManageActivePolls}
-                        connectionStatus={connStatus}
-                        onStartVoiceCall={handleStartVoiceCall}
-                        callDisabledReason={activeCallCheck.disabledReason}
-                        blockedStickerRule={matchBlockedStickerRule(m, blockedStickersCfg.rules)}
-                        blockedStickerMode={blockedStickersCfg.mode}
-                        onBlockSticker={handleBlockSticker}
-                        onUnblockSticker={handleUnblockSticker}
-                      />
-                    </div>
-                  );
-                })}
-                <div ref={bottomRef} />
-              </div>
+              <VirtualizedTimelineRows
+                ref={virtualTimelineRef}
+                threadId={selectedId}
+                timelineMeta={timelineMeta}
+                timelineKeys={timelineKeys}
+                timelineEstimates={timelineEstimates}
+                msgIdToEntryIndex={msgIdToEntryIndex}
+                scrollContainerRef={scrollContainerRef}
+                messagesContentRef={messagesContentRef}
+                bottomRef={bottomRef}
+                stickToBottomRef={stickToBottomRef}
+                lastProgrammaticScrollAtRef={lastProgrammaticScrollAtRef}
+                renderEntry={renderTimelineEntry}
+              />
               </div>
 
               {(unreadMentionIds.length > 0 || showScrollDown || hasNewerHistory) && (

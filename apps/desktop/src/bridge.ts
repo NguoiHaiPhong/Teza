@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import type { CoreDeltaEnvelope } from "./stores/chatStore";
 import type {
   AccountProfile,
   AddGroupMembersResultDto,
@@ -3854,5 +3855,13 @@ export const bridge = {
       return enabled;
     }
     return invoke<boolean>("app_set_keep_recalled_messages", { enabled });
+  },
+  async onCoreDelta(handler: (envelope: CoreDeltaEnvelope) => void): Promise<() => void> {
+    if (!isTauri()) {
+      return () => {};
+    }
+    return listen<CoreDeltaEnvelope>("core://delta", (event) => {
+      handler(event.payload);
+    });
   },
 };

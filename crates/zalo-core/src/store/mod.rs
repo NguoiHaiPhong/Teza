@@ -1,0 +1,452 @@
+//! Encrypted SQLite persistence (AES-256-GCM with DPAPI-sealed key) + in-memory FTS5 search.
+
+mod ai;
+mod crypto;
+mod fts;
+mod gdrive;
+mod local_api;
+mod media;
+mod messages;
+mod schedules;
+mod schema;
+mod threads;
+#[cfg(test)]
+mod tests;
+
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use crate::chat::{FolderFilter, MessageDto, ThreadDto, ThreadKind};
+use crate::data_dir;
+
+#[cfg(test)]
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+#[cfg(test)]
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+#[cfg(test)]
+use md5::{Digest, Md5};
+#[cfg(test)]
+use rusqlite::TransactionBehavior;
+#[cfg(test)]
+use crate::chat::{ChatFolderDto, PollDto, QuoteRef, ReactionSummary};
+#[cfg(test)]
+use crate::translate::TranslationResult;
+#[cfg(test)]
+use crate::dpapi;
+
+// Public API re-exports (100% backwards-compatible with monolithic `store.rs`).
+pub use ai::{AiSessionDto, AiStoredMessageDto};
+pub use fts::FtsWarmupStatus;
+pub use gdrive::{
+    CloudMediaBreakdown, GDriveCloudItemDto, GDriveThreadUsageDto, HistoryCloudMediaRecord,
+    HistoryDeletedMessageTombstone, HistoryDeletedThreadTombstone, HistoryDeltaBatch,
+    HistoryDeltaImportReport, HistoryTranslationRecord, PendingCloudDeleteRecord,
+};
+pub use local_api::{
+    generate_api_token, hash_api_token, ApiAuditLogDto, ApiClientDto, ApiIdempotencyRecord,
+    CreatedApiClientDto,
+};
+pub use media::{
+    MediaObjectRecord, MediaVaultStatsDto, MessageMediaRecord, MEDIA_CDN_STATUS_EXPIRED,
+    MEDIA_CDN_STATUS_OK, MEDIA_CDN_STATUS_UNKNOWN, MEDIA_LOCAL_STATE_LOCAL,
+    MEDIA_LOCAL_STATE_MISSING,
+};
+pub use messages::{
+    compute_message_index_mask, MSG_INDEX_FILE, MSG_INDEX_LINK, MSG_INDEX_PHOTO, MSG_INDEX_PINNED,
+    MSG_INDEX_POLL, MSG_INDEX_VIDEO, MSG_INDEX_VOICE,
+};
+pub use schedules::{
+    compute_next_occurrence_in_tz, compute_next_occurrence_ts,
+    compute_next_occurrence_ts_with_anchor, NewScheduledMessageInput, ScheduledMessageDto,
+    UpdateScheduledMessageInput,
+};
+
+// Internal cross-submodule re-exports so sibling modules & tests can use `super::*`.
+use crypto::{
+    ai_msg_aad, ai_session_aad, api_audit_aad, api_idem_aad, folder_aad, message_media_aad,
+    msg_aad, sched_aad, thread_aad, translation_aad, DbCipher, KEY_CHECK_VALUE,
+};
+use fts::SharedFts;
+use local_api::sanitize_allowed_thread_ids;
+use messages::{
+    fold_poll_dto, merge_contact_card_attachment_name, parse_poll_dto_from_attachment_name,
+};
+use schedules::local_day_of_month;
+use threads::is_placeholder_thread_title;
+
+#[cfg(test)]
+use ai::{
+    AI_SESSION_AUTO_TITLE_CHARS, AI_SESSION_DEFAULT_TITLE, AI_SESSION_LEGACY_FALLBACK_TITLE,
+    AI_SESSION_MAX_ID_CHARS, AI_SESSION_MAX_TITLE_CHARS, AI_SESSION_PREVIEW_CHARS,
+};
+#[cfg(test)]
+use crypto::ENC_PREFIX;
+#[cfg(test)]
+use schedules::{resolve_local_datetime_in_tz, DAY_MS, WEEK_MS};
+#[cfg(test)]
+use threads::is_raw_numeric_uid_like;
+
+/// `(msg_id, cli_msg_id, sender_id, msg_type, ts)` for `seenv2` read receipts.
+pub type IncomingSeenMeta = (String, Option<String>, String, String, i64);
+
+/// Metadata retrieved from local history to build clean contextual image download filenames.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageDownloadContext {
+    pub thread_title: Option<String>,
+    pub msg_ts_ms: Option<i64>,
+    pub same_second_index: Option<usize>,
+    pub msg_attachment_name: Option<String>,
+}
+
+
+pub(super) fn generate_prefixed_id(prefix: &str) -> Result<String> {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).context("Không tạo được định danh ngẫu nhiên CSPRNG")?;
+    let mut hex = String::with_capacity(prefix.len() + 1 + 32);
+    hex.push_str(prefix);
+    hex.push('_');
+    for b in raw {
+        use std::fmt::Write;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+
+const WAL_READER_POOL_SIZE: usize = 3;
+
+fn is_in_memory_db_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw == ":memory:" || raw.starts_with("file::memory:") || raw.contains("mode=memory")
+}
+
+pub(super) fn open_readonly_wal_connection(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(conn)
+}
+
+/// Concurrent WAL read-only connection pool decoupled from the writer `MessageStore` mutex.
+///
+/// Shares the in-memory `DbCipher` and `SharedFts` index so UI read commands (thread listing,
+/// chat pagination, media/links/pinned drawer queries, global search) never block behind
+/// background WebSocket ingest or Google Drive delta sync writes.
+pub struct MessageStoreReader {
+    pool: Vec<StdMutex<Connection>>,
+    next_slot: AtomicUsize,
+    cipher: Arc<DbCipher>,
+    fts: Arc<SharedFts>,
+}
+
+impl MessageStoreReader {
+    fn open_pool(
+        path: &Path,
+        pool_size: usize,
+        cipher: Arc<DbCipher>,
+        fts: Arc<SharedFts>,
+    ) -> Result<Self> {
+        let count = pool_size.max(1);
+        let mut pool = Vec::with_capacity(count);
+        for _ in 0..count {
+            pool.push(StdMutex::new(open_readonly_wal_connection(path)?));
+        }
+        Ok(Self {
+            pool,
+            next_slot: AtomicUsize::new(0),
+            cipher,
+            fts,
+        })
+    }
+
+    fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let len = self.pool.len();
+        let start = self.next_slot.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            if let Ok(guard) = self.pool[idx].try_lock() {
+                return f(&guard);
+            }
+        }
+        let guard = self.pool[start].lock().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
+    }
+
+    pub fn fts_warmup_status(&self) -> FtsWarmupStatus {
+        self.fts.status()
+    }
+
+    pub fn list_threads(&self, folder: FolderFilter) -> Result<Vec<ThreadDto>> {
+        self.with_conn(|conn| MessageStore::list_threads_with_conn(conn, &self.cipher, folder))
+    }
+
+    pub fn get_thread_kind(&self, thread_id: &str) -> Result<Option<ThreadKind>> {
+        self.with_conn(|conn| MessageStore::get_thread_kind_with_conn(conn, thread_id))
+    }
+
+    pub fn resolve_known_profiles(
+        &self,
+    ) -> Result<std::collections::HashMap<String, (String, String)>> {
+        self.with_conn(|conn| MessageStore::resolve_known_profiles_with_conn(conn, &self.cipher))
+    }
+
+    pub fn resolve_known_titles(&self) -> Result<std::collections::HashMap<String, String>> {
+        Ok(self
+            .resolve_known_profiles()?
+            .into_iter()
+            .filter_map(|(id, (title, _))| {
+                (!title.is_empty() && title != id).then_some((id, title))
+            })
+            .collect())
+    }
+
+    pub fn list_thread_media(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<MessageDto>, Vec<MessageDto>)> {
+        self.with_conn(|conn| {
+            MessageStore::list_thread_media_with_conn(conn, &self.cipher, thread_id, limit)
+        })
+    }
+
+    pub fn list_thread_links(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageDto>> {
+        self.with_conn(|conn| {
+            MessageStore::list_thread_links_with_conn(conn, &self.cipher, thread_id, limit)
+        })
+    }
+
+    pub fn list_pinned_messages(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageDto>> {
+        self.with_conn(|conn| {
+            MessageStore::list_pinned_messages_with_conn(conn, &self.cipher, thread_id, limit)
+        })
+    }
+
+    pub fn get_message(&self, thread_id: &str, msg_id: &str) -> Result<Option<MessageDto>> {
+        self.with_conn(|conn| {
+            MessageStore::get_message_with_conn(conn, &self.cipher, thread_id, msg_id)
+        })
+    }
+
+    pub fn load_messages_before(
+        &self,
+        thread_id: &str,
+        before_ts: Option<i64>,
+        before_msg_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MessageDto>> {
+        self.with_conn(|conn| {
+            MessageStore::load_messages_before_with_conn(
+                conn,
+                &self.cipher,
+                thread_id,
+                before_ts,
+                before_msg_id,
+                limit,
+            )
+        })
+    }
+
+    pub fn load_messages(
+        &self,
+        thread_id: &str,
+        before_ts: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<MessageDto>> {
+        self.load_messages_before(thread_id, before_ts, None, limit)
+    }
+
+    pub fn load_messages_around_with_meta(
+        &self,
+        thread_id: &str,
+        target_ts: i64,
+        context_before: usize,
+        max_after: usize,
+    ) -> Result<(Vec<MessageDto>, bool)> {
+        self.with_conn(|conn| {
+            MessageStore::load_messages_around_with_meta_with_conn(
+                conn,
+                &self.cipher,
+                thread_id,
+                target_ts,
+                context_before,
+                max_after,
+            )
+        })
+    }
+
+    pub fn oldest_server_msg_id(&self, thread_id: &str) -> Result<Option<(i64, String)>> {
+        self.with_conn(|conn| MessageStore::oldest_server_msg_id_with_conn(conn, thread_id))
+    }
+
+    pub fn is_ts_cleared(&self, thread_id: &str, ts: i64) -> bool {
+        self.with_conn(|conn| Ok(MessageStore::is_ts_cleared_with_conn(conn, thread_id, ts)))
+            .unwrap_or(false)
+    }
+
+    pub fn count_poll_candidates(&self, thread_id: &str) -> Result<usize> {
+        self.with_conn(|conn| MessageStore::count_poll_candidates_with_conn(conn, thread_id))
+    }
+
+    pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
+        self.with_conn(|conn| {
+            MessageStore::search_messages_with_conn(conn, &self.cipher, &self.fts, query, limit)
+        })
+    }
+}
+
+pub struct MessageStore {
+    conn: Connection,
+    fts: Arc<SharedFts>,
+    cipher: Arc<DbCipher>,
+    db_path: Option<PathBuf>,
+}
+
+impl Drop for MessageStore {
+    fn drop(&mut self) {
+        self.fts.cancel();
+    }
+}
+
+
+impl MessageStore {
+    fn open_internal(path: &Path, defer_fts: bool) -> Result<Self> {
+        let in_memory = is_in_memory_db_path(path);
+        if !in_memory {
+            if let Some(parent) = path.parent() {
+                data_dir::ensure_private_dir(parent)?;
+            }
+        }
+        let db_existed = !in_memory && path.exists();
+        let (cipher, _had_key_file) = DbCipher::load_or_create(path)?;
+
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "secure_delete", "ON")?;
+        if !in_memory {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.pragma_update(None, "synchronous", "NORMAL")?;
+        }
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+
+        let fts = Arc::new(SharedFts::new()?);
+
+        let store = Self {
+            conn,
+            fts,
+            cipher: Arc::new(cipher),
+            db_path: if in_memory {
+                None
+            } else {
+                Some(path.to_path_buf())
+            },
+        };
+        store.migrate(db_existed)?;
+        if !defer_fts {
+            store.rebuild_in_memory_fts()?;
+        }
+        Ok(store)
+    }
+
+    /// Open `MessageStore` and synchronously populate the in-memory FTS5 index.
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::open_internal(path, false)
+    }
+
+    /// Open `MessageStore` without blocking on `rebuild_in_memory_fts()`.
+    ///
+    /// Call `spawn_background_fts_warmup()` right after opening to hydrate FTS5
+    /// asynchronously in batches over a dedicated WAL read-only connection.
+    /// Searches issued before warm-up completes automatically use the fast
+    /// lightweight WAL fallback scan.
+    pub fn open_deferred_fts(path: &Path) -> Result<Self> {
+        Self::open_internal(path, true)
+    }
+
+    pub fn fts_warmup_status(&self) -> FtsWarmupStatus {
+        self.fts.status()
+    }
+
+    /// Create a concurrent WAL read-only reader pool sharing the cipher and FTS5 index.
+    pub fn create_reader(&self) -> Result<MessageStoreReader> {
+        let Some(ref path) = self.db_path else {
+            bail!("Cannot create separate WAL reader pool for an in-memory MessageStore");
+        };
+        MessageStoreReader::open_pool(
+            path,
+            WAL_READER_POOL_SIZE,
+            Arc::clone(&self.cipher),
+            Arc::clone(&self.fts),
+        )
+    }
+
+
+    pub(super) fn next_local_mutation_ts_on_conn(conn: &Connection) -> Result<i64> {
+        let now_ms = chrono::Utc::now().timestamp_millis().max(1);
+        let last_sync_mut: i64 = conn
+            .query_row(
+                "SELECT v FROM store_meta WHERE k = 'gdrive_last_mutation_sync_ts' LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let last_issued: i64 = conn
+            .query_row(
+                "SELECT v FROM store_meta WHERE k = 'local_mutation_seq_ts' LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let next = now_ms
+            .max(last_sync_mut)
+            .max(last_issued.saturating_add(1))
+            .max(1);
+        conn.execute(
+            "INSERT OR REPLACE INTO store_meta (k, v) VALUES ('local_mutation_seq_ts', ?1)",
+            params![next.to_string()],
+        )?;
+        Ok(next)
+    }
+
+    pub(super) fn advance_local_mutation_seq_on_conn(conn: &Connection, ts: i64) -> Result<()> {
+        if ts <= 0 {
+            return Ok(());
+        }
+        let last_issued: i64 = conn
+            .query_row(
+                "SELECT v FROM store_meta WHERE k = 'local_mutation_seq_ts' LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if ts > last_issued {
+            conn.execute(
+                "INSERT OR REPLACE INTO store_meta (k, v) VALUES ('local_mutation_seq_ts', ?1)",
+                params![ts.to_string()],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn next_local_mutation_ts_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<i64> {
+        Self::next_local_mutation_ts_on_conn(tx)
+    }
+
+    pub(crate) fn next_local_mutation_ts(&self) -> Result<i64> {
+        Self::next_local_mutation_ts_on_conn(&self.conn)
+    }
+
+}

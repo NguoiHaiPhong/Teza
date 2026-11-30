@@ -1,0 +1,8436 @@
+use super::*;
+
+
+#[test]
+fn fts5_finds_vietnamese_messages_without_accents() {
+    let dir = std::env::temp_dir().join(format!("litechat-store-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("history.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m1".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u1".into(),
+            sender_name: "Nguyễn Văn An".into(),
+            text: "Chiều nay họp tổng kết dự án nhé!".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_700_000_100,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+
+    let hits = store.search_messages("tong ket du an", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].msg_id, "m1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stores_encrypted_rows_on_disk_and_rejects_wrong_key() {
+    let dir = std::env::temp_dir().join(format!("litechat-store-enc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("secret.db");
+    {
+        let mut store = MessageStore::open(&db_path).unwrap();
+        store
+            .upsert_thread(&ThreadDto {
+                id: "t1".into(),
+                title: "Nhóm Tài Chính Mật".into(),
+                avatar: "https://s.zalo.me/ava.jpg".into(),
+                kind: ThreadKind::Group,
+                last_preview: "Chuyển khoản ngay".into(),
+                last_ts: 1000,
+                unread_count: 1,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+            })
+            .unwrap();
+        store
+            .upsert_message(&MessageDto {
+                msg_id: "m1".into(),
+                cli_msg_id: None,
+                thread_id: "t1".into(),
+                sender_id: "u1".into(),
+                sender_name: "Lê Minh".into(),
+                text: "Mật khẩu phòng họp là 987654".into(),
+                msg_type: "chat.text".into(),
+                ts: 1000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            })
+            .unwrap();
+    }
+
+    // Verify raw SQLite file contains zero plaintext message/thread strings and no FTS table.
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let has_fts: bool = raw
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'messages_fts')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!has_fts);
+
+        let (raw_text, raw_norm, raw_sender): (String, String, String) = raw
+            .query_row(
+                "SELECT text, text_norm, sender_name FROM messages WHERE msg_id = 'm1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(raw_text.starts_with(ENC_PREFIX));
+        assert!(!raw_text.contains("987654"));
+        assert!(raw_norm.is_empty());
+        assert!(raw_sender.starts_with(ENC_PREFIX));
+
+        let (raw_title, raw_title_norm, raw_preview): (String, String, String) = raw
+            .query_row(
+                "SELECT title, title_norm, last_preview FROM threads WHERE id = 't1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(raw_title.starts_with(ENC_PREFIX));
+        assert!(!raw_title.contains("Tài Chính"));
+        assert!(raw_title_norm.is_empty());
+        assert!(raw_preview.starts_with(ENC_PREFIX));
+    }
+
+    // Re-opening with valid DPAPI key succeeds and searches cleanly.
+    {
+        let store = MessageStore::open(&db_path).unwrap();
+        let hits = store.search_messages("mat khau phong hop", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, "Mật khẩu phòng họp là 987654");
+        let threads = store.list_threads(FolderFilter::All).unwrap();
+        assert_eq!(threads[0].title, "Nhóm Tài Chính Mật");
+    }
+
+    // Replacing the .key file with another random key must fail cleanly.
+    let key_path = DbCipher::key_path_for_db(&db_path);
+    let wrong_sealed = dpapi::protect_secret(&B64.encode([7u8; 32])).unwrap();
+    data_dir::write_private_atomic(&key_path, wrong_sealed.as_bytes()).unwrap();
+    assert!(MessageStore::open(&db_path).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fts5_backfills_legacy_messages_on_migration() {
+    let dir = std::env::temp_dir().join(format!("litechat-store-mig-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let db_path = dir.join("legacy.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE messages (
+                msg_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                sender_id TEXT NOT NULL,
+                sender_name TEXT NOT NULL,
+                text TEXT NOT NULL,
+                text_norm TEXT NOT NULL,
+                msg_type TEXT NOT NULL DEFAULT 'chat.text',
+                ts INTEGER NOT NULL,
+                is_outgoing INTEGER NOT NULL DEFAULT 0,
+                is_recalled INTEGER NOT NULL DEFAULT 0,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                quote_json TEXT,
+                reactions_json TEXT NOT NULL DEFAULT '[]',
+                attachment_url TEXT,
+                attachment_name TEXT,
+                PRIMARY KEY (thread_id, msg_id)
+            );
+            INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, text_norm, ts)
+            VALUES ('old1', 't1', 'u9', 'Trần Thị Bình', 'Báo cáo tài chính quý', 'bao cao tai chinh quy', 1000);
+            "#,
+        )
+        .unwrap();
+    }
+
+    let store = MessageStore::open(&db_path).unwrap();
+    let hits = store.search_messages("tai chinh", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].msg_id, "old1");
+
+    let by_sender = store.search_messages("thi binh", 10).unwrap();
+    assert_eq!(by_sender.len(), 1);
+    assert_eq!(by_sender[0].msg_id, "old1");
+    drop(store);
+
+    // Confirm legacy plaintext row was encrypted on disk during migration.
+    let raw = Connection::open(&db_path).unwrap();
+    let raw_text: String = raw
+        .query_row("SELECT text FROM messages WHERE msg_id = 'old1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(raw_text.starts_with(ENC_PREFIX));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_messages_paginates_and_loads_around_target() {
+    let dir = std::env::temp_dir().join(format!("litechat-store-page-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("page.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+    for i in 1..=15_i64 {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: format!("m{i}"),
+                cli_msg_id: None,
+                thread_id: "t1".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: format!("Msg {i}"),
+                msg_type: "chat.text".into(),
+                ts: i * 1000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            })
+            .unwrap();
+    }
+
+    let latest = store.load_messages("t1", None, 5).unwrap();
+    assert_eq!(latest.len(), 5);
+    assert_eq!(latest[0].msg_id, "m11");
+    assert_eq!(latest[4].msg_id, "m15");
+
+    let older = store.load_messages("t1", Some(latest[0].ts), 5).unwrap();
+    assert_eq!(older.len(), 5);
+    assert_eq!(older[0].msg_id, "m6");
+    assert_eq!(older[4].msg_id, "m10");
+
+    let around = store.load_messages_around("t1", 3000, 2, 100).unwrap();
+    assert_eq!(around[0].msg_id, "m1");
+    assert!(around.iter().any(|m| m.msg_id == "m3"));
+    assert_eq!(around.last().unwrap().msg_id, "m15");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reactions_toggle_switch_and_stay_idempotent_for_me() {
+    let dir = std::env::temp_dir().join(format!("litechat-store-react-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("react.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m1".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Hi".into(),
+            msg_type: "chat.text".into(),
+            ts: 1000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+
+    // Remote user adds 👍
+    let m = store
+        .apply_reaction("t1", "m1", Some("👍"), false, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.reactions.len(), 1);
+    assert_eq!(m.reactions[0].count, 1);
+    assert!(!m.reactions[0].me);
+
+    // Toggle 👍 on for me -> count becomes 2, me = true
+    let (m, removed) = store.toggle_reaction("t1", "m1", "👍").unwrap().unwrap();
+    assert!(!removed);
+    assert_eq!(m.reactions[0].count, 2);
+    assert!(m.reactions[0].me);
+
+    // WS echo of our own 👍 -> idempotent, stays count = 2
+    let m = store
+        .apply_reaction("t1", "m1", Some("👍"), true, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.reactions[0].count, 2);
+
+    // Switch reaction to ❤️ -> 👍 drops back to 1 (me=false), ❤️ becomes 1 (me=true)
+    let (m, removed) = store.toggle_reaction("t1", "m1", "❤️").unwrap().unwrap();
+    assert!(!removed);
+    let like = m.reactions.iter().find(|r| r.emoji == "👍").unwrap();
+    assert_eq!(like.count, 1);
+    assert!(!like.me);
+    let heart = m.reactions.iter().find(|r| r.emoji == "❤️").unwrap();
+    assert_eq!(heart.count, 1);
+    assert!(heart.me);
+
+    // Toggle ❤️ off -> ❤️ disappears cleanly
+    let (m, removed) = store.toggle_reaction("t1", "m1", "❤️").unwrap().unwrap();
+    assert!(removed);
+    assert!(!m.reactions.iter().any(|r| r.emoji == "❤️"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn threads_sort_newest_message_first_and_auto_create_missing_preview() {
+    let dir = std::env::temp_dir().join(format!("litechat-store-sort-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("sort.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "pinned-old".into(),
+            title: "Pinned Old".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Cloud,
+            last_preview: "old".into(),
+            last_ts: 1_700_000_010_000,
+            unread_count: 0,
+            is_pinned: true,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "direct-sec".into(),
+            title: "Direct Sec".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "sec".into(),
+            last_ts: 1_700_000_050,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    store
+        .update_thread_preview("stranger-new", "Tin moi nhat", 1_700_000_080_000, true)
+        .unwrap();
+
+    let threads = store.list_threads(FolderFilter::All).unwrap();
+    let ids: Vec<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+    // Pinned stays first even when another thread is newer or unread
+    assert_eq!(ids, vec!["pinned-old", "stranger-new", "direct-sec"]);
+    assert_eq!(threads[2].last_ts, 1_700_000_050_000);
+    assert_eq!(threads[1].unread_count, 1);
+
+    // Among unpinned threads, newer message beats older unread message
+    store
+        .update_thread_preview("direct-sec", "Tin read moi hon", 1_700_000_085_000, false)
+        .unwrap();
+    let threads_after = store.list_threads(FolderFilter::All).unwrap();
+    let ids_after: Vec<&str> = threads_after.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids_after, vec!["pinned-old", "direct-sec", "stranger-new"]);
+
+    // After unpinning, pure last_ts DESC applies across all threads
+    store.mark_thread_read("stranger-new").unwrap();
+    store.set_thread_pinned("pinned-old", false).unwrap();
+    let threads_unpinned = store.list_threads(FolderFilter::All).unwrap();
+    let ids_unpinned: Vec<&str> = threads_unpinned.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids_unpinned, vec!["direct-sec", "stranger-new", "pinned-old"]);
+
+    // An existing unread count is cleared when the newest synced/updated message is outgoing
+    store.set_thread_unread("stranger-new", 2).unwrap();
+    store
+        .update_thread_preview_with_unread("stranger-new", "Bạn: Đã phản hồi", 1_700_000_090_000, false, true)
+        .unwrap();
+    let cleared = store.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(
+        cleared.iter().find(|t| t.id == "stranger-new").unwrap().unread_count,
+        0
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn message_pin_persists_in_store() {
+    let dir = std::env::temp_dir().join(format!("litechat-store-pin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("pin.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "pm1".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Thong bao quan trong".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_700_000_010_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+
+    let pinned = store.set_message_pinned("t1", "pm1", true).unwrap().unwrap();
+    assert!(pinned.is_pinned);
+    let reloaded = store.get_message("t1", "pm1").unwrap().unwrap();
+    assert!(reloaded.is_pinned);
+
+    let unpinned = store.set_message_pinned("t1", "pm1", false).unwrap().unwrap();
+    assert!(!unpinned.is_pinned);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn update_thread_preview_returning_created_reports_true_only_on_first_insert() {
+    let dir = std::env::temp_dir().join(format!("litechat-store-created-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("created.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    let created_first = store
+        .update_thread_preview_returning_created("t-new", "Xin chao", 1_700_000_001_000, true, false)
+        .unwrap();
+    assert!(created_first);
+
+    let created_second = store
+        .update_thread_preview_returning_created("t-new", "Tin tiep theo", 1_700_000_002_000, true, false)
+        .unwrap();
+    assert!(!created_second);
+
+    let listed = store.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].unread_count, 2);
+    assert_eq!(listed[0].last_preview, "Tin tiep theo");
+
+    let created_clear = store
+        .update_thread_preview_returning_created("t-new", "Bạn: Đã xem", 1_700_000_003_000, false, true)
+        .unwrap();
+    assert!(!created_clear);
+    let after_clear = store.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(after_clear[0].unread_count, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recall_clears_attachment_and_resync_preserves_local_pin() {
+    let dir = std::env::temp_dir().join(format!("litechat-store-recall-pin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("recall_pin.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    let original = MessageDto {
+        msg_id: "rm1".into(),
+        cli_msg_id: None,
+        thread_id: "t1".into(),
+        sender_id: "u1".into(),
+        sender_name: "An".into(),
+        text: "Anh dinh kem".into(),
+        msg_type: "chat.photo".into(),
+        ts: 1_700_000_010_000,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: Some("https://f10-zpc.zdn.vn/pic.jpg".into()),
+        attachment_name: Some("pic.jpg".into()),
+    };
+    store.upsert_message(&original).unwrap();
+    store.set_message_pinned("t1", "rm1", true).unwrap();
+
+    // Simulate remote history sync arriving without local is_pinned flag
+    store.upsert_message(&original).unwrap();
+    let after_resync = store.get_message("t1", "rm1").unwrap().unwrap();
+    assert!(after_resync.is_pinned);
+
+    // Explicit unpin still works
+    store.set_message_pinned("t1", "rm1", false).unwrap();
+    assert!(!store.get_message("t1", "rm1").unwrap().unwrap().is_pinned);
+
+    // Explicit wipe mode (keep_recalled_messages = false) strips old attachment_url & attachment_name in SQLite
+    store.set_keep_recalled_messages(false).unwrap();
+    let recalled = store.mark_recalled("t1", "rm1").unwrap().unwrap();
+    assert!(recalled.is_recalled);
+    assert!(recalled.attachment_url.is_none());
+    assert!(recalled.attachment_name.is_none());
+    let reloaded = store.get_message("t1", "rm1").unwrap().unwrap();
+    assert!(reloaded.is_recalled);
+    assert!(reloaded.attachment_url.is_none());
+    assert!(reloaded.attachment_name.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn keep_recalled_messages_default_preserves_original_content_media_and_fts() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-keep-recalled-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("keep_recalled.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+    assert!(store.get_keep_recalled_messages());
+
+    let orig = MessageDto {
+        msg_id: "kr1".into(),
+        cli_msg_id: None,
+        thread_id: "t1".into(),
+        sender_id: "u2".into(),
+        sender_name: "Bob".into(),
+        text: "Số tài khoản 123456789".into(),
+        msg_type: "chat.photo".into(),
+        ts: 1_700_000_050_000,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: Some("https://f10-zpc.zdn.vn/receipt.jpg".into()),
+        attachment_name: Some("receipt.jpg".into()),
+    };
+    store.upsert_message(&orig).unwrap();
+    let sha = "e".repeat(64);
+    store
+        .upsert_media_object(&MediaObjectRecord {
+            sha256: sha.clone(),
+            size_bytes: 1024,
+            mime: "image/jpeg".into(),
+            kind: "image".into(),
+            thumb_sha256: None,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_state: MEDIA_LOCAL_STATE_LOCAL,
+            local_rel_path: Some("blobs/ee/ee/receipt.enc".into()),
+            is_encrypted: true,
+            pin_count: 0,
+            created_ts: 1_700_000_050_000,
+            last_accessed_ts: 1_700_000_050_000,
+            cloud_provider: None,
+            cloud_file_id: None,
+            cloud_encrypted: false,
+            cloud_key_ver: 0,
+            cloud_synced_ts: None,
+        })
+        .unwrap();
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: "t1".into(),
+            msg_id: "kr1".into(),
+            variant: "primary".into(),
+            url_hash: "uh_kr1".into(),
+            sha256: Some(sha),
+            original_name: Some("receipt.jpg".into()),
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: 1_700_000_050_000,
+        })
+        .unwrap();
+
+    // 1. mark_recalled preserves original text, attachment, media link, and FTS
+    let recalled = store.mark_recalled("t1", "kr1").unwrap().unwrap();
+    assert!(recalled.is_recalled);
+    assert_eq!(recalled.text, "Số tài khoản 123456789");
+    assert_eq!(
+        recalled.attachment_url.as_deref(),
+        Some("https://f10-zpc.zdn.vn/receipt.jpg")
+    );
+    assert_eq!(recalled.attachment_name.as_deref(), Some("receipt.jpg"));
+    assert!(store
+        .get_message_media_record("t1", "kr1", "primary")
+        .unwrap()
+        .is_some());
+    assert!(!store.search_messages("123456789", 10).unwrap().is_empty());
+
+    // 2. Subsequent server history tombstone (`chat.undo` with "[Tin nhắn đã thu hồi]") MUST NOT wipe archived original content
+    let server_tombstone = MessageDto {
+        msg_id: "kr1".into(),
+        cli_msg_id: None,
+        thread_id: "t1".into(),
+        sender_id: "u2".into(),
+        sender_name: "Bob".into(),
+        text: "[Tin nhắn đã thu hồi]".into(),
+        msg_type: "chat.undo".into(),
+        ts: 1_700_000_050_000,
+        is_outgoing: false,
+        is_recalled: true,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: None,
+        attachment_name: None,
+    };
+    store.upsert_message(&server_tombstone).unwrap();
+    let after_tombstone = store.get_message("t1", "kr1").unwrap().unwrap();
+    assert!(after_tombstone.is_recalled);
+    assert_eq!(after_tombstone.text, "Số tài khoản 123456789");
+    assert_eq!(
+        after_tombstone.attachment_url.as_deref(),
+        Some("https://f10-zpc.zdn.vn/receipt.jpg")
+    );
+    assert!(!store.search_messages("123456789", 10).unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn upsert_thread_synced_updates_remote_unpin_while_preserves_on_non_synced() {
+    let dir = std::env::temp_dir().join(format!("litechat-store-sync-pin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("sync_pin.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    let t = ThreadDto {
+        id: "t1".into(),
+        title: "Alice".into(),
+        avatar: String::new(),
+        kind: ThreadKind::Direct,
+        last_preview: "hi".into(),
+        last_ts: 1_700_000_010_000,
+        unread_count: 0,
+        is_pinned: true,
+        is_muted: false,
+        last_read_in_ts: 0,
+        peer_read_ts: 0,
+        muted_until_ts: 0,
+        is_archived: false,
+    };
+    store.upsert_thread(&t).unwrap();
+    assert!(store.list_threads(FolderFilter::All).unwrap()[0].is_pinned);
+
+    // Non-synced upsert preserves existing pin
+    let unpinned = ThreadDto { is_pinned: false, ..t.clone() };
+    store.upsert_thread(&unpinned).unwrap();
+    assert!(store.list_threads(FolderFilter::All).unwrap()[0].is_pinned);
+
+    // Synced upsert applies authoritative remote unpin
+    store.upsert_thread_synced(&unpinned).unwrap();
+    assert!(!store.list_threads(FolderFilter::All).unwrap()[0].is_pinned);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_pinned_messages_returns_all_pinned_beyond_first_page() {
+    let dir = std::env::temp_dir().join(format!("litechat-store-list-pins-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("list_pins.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    for i in 0..70i64 {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: format!("m{i:03}"),
+                cli_msg_id: None,
+                thread_id: "t1".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: format!("Msg {i}"),
+                msg_type: "chat.text".into(),
+                ts: 1_700_000_000_000 + i * 1_000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: i == 5 || i == 65,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            })
+            .unwrap();
+    }
+    let pins = store.list_pinned_messages("t1", 50).unwrap();
+    let ids: Vec<&str> = pins.iter().map(|m| m.msg_id.as_str()).collect();
+    assert_eq!(ids, vec!["m005", "m065"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_thread_media_collects_files_even_after_many_photos_and_excludes_stickers() {
+    let dir = std::env::temp_dir().join(format!("litechat-store-media-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("media_files.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    // Older file message
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "file-old".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Tập tin] spec.pdf".into(),
+            msg_type: "share.file".into(),
+            ts: 1_700_000_001_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some("https://f.zdn.vn/spec.pdf".into()),
+            attachment_name: Some("spec.pdf".into()),
+        })
+        .unwrap();
+
+    // 15 newer photos and 5 stickers
+    for i in 1..=15i64 {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: format!("pic-{i:02}"),
+                cli_msg_id: None,
+                thread_id: "t1".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: "[Hình ảnh]".into(),
+                msg_type: "chat.photo".into(),
+                ts: 1_700_000_010_000 + i * 1_000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: Some(format!("https://f.zdn.vn/pic-{i}.jpg")),
+                attachment_name: None,
+            })
+            .unwrap();
+    }
+    for i in 1..=5i64 {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: format!("stk-{i}"),
+                cli_msg_id: None,
+                thread_id: "t1".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: "[Nhãn dán]".into(),
+                msg_type: "chat.sticker".into(),
+                ts: 1_700_000_050_000 + i * 1_000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: Some(format!("https://f.zdn.vn/stk-{i}.webp")),
+                attachment_name: None,
+            })
+            .unwrap();
+    }
+
+    let (media, files) = store.list_thread_media("t1", 10).unwrap();
+    assert_eq!(media.len(), 10);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].msg_id, "file-old");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_messages_before_handles_same_timestamp_tie_breaker_and_oldest_server_msg_id() {
+    let dir = std::env::temp_dir().join(format!("litechat-store-cursor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("cursor.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    for (id, ts) in [
+        ("local-opt-1", 1_700_000_000_500),
+        ("m1", 1_700_000_001_000),
+        ("m2", 1_700_000_001_000),
+        ("m3", 1_700_000_002_000),
+    ] {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: id.into(),
+                cli_msg_id: None,
+                thread_id: "t1".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: id.into(),
+                msg_type: "chat.text".into(),
+                ts,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            })
+            .unwrap();
+    }
+
+    let page1 = store
+        .load_messages_before("t1", Some(1_700_000_002_000), Some("m3"), 1)
+        .unwrap();
+    assert_eq!(page1.len(), 1);
+    assert_eq!(page1[0].msg_id, "m2");
+
+    let page2 = store
+        .load_messages_before("t1", Some(1_700_000_001_000), Some("m2"), 1)
+        .unwrap();
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].msg_id, "m1");
+
+    let oldest_srv = store.oldest_server_msg_id("t1").unwrap().unwrap();
+    assert_eq!(oldest_srv, (1_700_000_001_000, "m1".to_string()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chat_folders_crud_and_ordering() {
+    let dir = std::env::temp_dir().join(format!("teza-folders-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = MessageStore::open(&dir.join("folders.db")).unwrap();
+
+    let f2 = ChatFolderDto {
+        id: "f-work".into(),
+        name: "Công việc".into(),
+        icon: "briefcase".into(),
+        color: "#CFA13A".into(),
+        thread_ids: vec!["t1".into(), "t2".into()],
+        excluded_thread_ids: Vec::new(),
+        include_kinds: vec![ThreadKind::Group],
+        only_unread: false,
+        exclude_muted: true,
+        position: 2,
+        remote_label_id: None,
+    };
+    let f1 = ChatFolderDto {
+        id: "f-vip".into(),
+        name: "Khách hàng".into(),
+        icon: "star".into(),
+        color: String::new(),
+        thread_ids: vec!["t9".into()],
+        excluded_thread_ids: Vec::new(),
+        include_kinds: Vec::new(),
+        only_unread: true,
+        exclude_muted: false,
+        position: 1,
+        remote_label_id: Some("lbl-1".into()),
+    };
+
+    store.save_chat_folder(&f2).unwrap();
+    store.save_chat_folder(&f1).unwrap();
+    let list = store.list_chat_folders().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0], f1);
+    assert_eq!(list[1], f2);
+
+    let mut f1_updated = f1.clone();
+    f1_updated.name = "Khách VIP".into();
+    store.save_chat_folder(&f1_updated).unwrap();
+    assert_eq!(store.list_chat_folders().unwrap()[0].name, "Khách VIP");
+
+    assert!(store.delete_chat_folder("f-vip").unwrap());
+    assert!(!store.delete_chat_folder("f-missing").unwrap());
+    assert_eq!(store.list_chat_folders().unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_thread_links_extracts_http_and_https_messages() {
+    let dir = std::env::temp_dir().join(format!("teza-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("links.db")).unwrap();
+
+    for (id, text, ts, recalled) in [
+        ("m1", "Khong co link", 1_700_000_001_000, false),
+        ("m2", "Trang cu http://intranet.local/doc", 1_700_000_002_000, false),
+        ("m3", "Da thu hoi https://secret.example", 1_700_000_003_000, true),
+        ("m4", "Xem tai https://teza.app/release", 1_700_000_004_000, false),
+    ] {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: id.into(),
+                cli_msg_id: None,
+                thread_id: "t1".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: text.into(),
+                msg_type: "chat.text".into(),
+                ts,
+                is_outgoing: false,
+                is_recalled: recalled,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            })
+            .unwrap();
+    }
+
+    let links = store.list_thread_links("t1", 20).unwrap();
+    let ids: Vec<&str> = links.iter().map(|m| m.msg_id.as_str()).collect();
+    assert_eq!(ids, vec!["m4", "m2"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn thread_interaction_stats_and_recent_stickers_work() {
+    let dir = std::env::temp_dir().join(format!("teza-stats-stk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("stats.db")).unwrap();
+
+    for (id, thread_id, msg_type, url, name, ts) in [
+        ("m1", "u-1", "chat.text", None, None, 1_700_000_001_000),
+        (
+            "m2",
+            "u-1",
+            "chat.photo",
+            Some("https://f.zdn.vn/pic.jpg"),
+            Some("pic.jpg"),
+            1_700_000_002_000,
+        ),
+        (
+            "s1",
+            "u-1",
+            "chat.sticker",
+            Some("https://api.zaloapp.com/api/emoticon/sticker/webpc?eid=2005&size=130"),
+            Some("sticker_12_2005.png"),
+            1_700_000_003_000,
+        ),
+        (
+            "s2",
+            "grp-2",
+            "chat.sticker",
+            Some("https://stc-chat.zdn.vn/images/stickers/default/thumb/7.png"),
+            None,
+            1_700_000_004_000,
+        ),
+    ] {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: id.into(),
+                cli_msg_id: None,
+                thread_id: thread_id.into(),
+                sender_id: "u-1".into(),
+                sender_name: "An".into(),
+                text: id.into(),
+                msg_type: msg_type.into(),
+                ts,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: url.map(str::to_string),
+                attachment_name: name.map(str::to_string),
+            })
+            .unwrap();
+    }
+
+    let (total, media, last_ts) = store.thread_interaction_stats("u-1").unwrap();
+    assert_eq!(total, 3);
+    assert_eq!(media, 1); // excludes sticker from media count
+    assert_eq!(last_ts, 1_700_000_003_000);
+
+    let stickers = store.list_recent_stickers(10).unwrap();
+    assert_eq!(stickers.len(), 2);
+    assert_eq!(stickers[0].0, 7);
+    assert_eq!(stickers[1].0, 2005);
+    assert_eq!(stickers[1].1, 12);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_recent_gifs_deduplicates_and_excludes_recalled_and_static_photos() {
+    let dir = std::env::temp_dir().join(format!("teza-recent-gifs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("gifs.db")).unwrap();
+
+    for (id, msg_type, url, name, ts, recalled) in [
+        ("p1", "chat.photo", Some("https://f.zdn.vn/a.jpg"), Some("a.jpg"), 1000, false),
+        ("g1", "chat.gif", Some("https://f.zdn.vn/funny.gif"), Some("funny.gif"), 2000, false),
+        ("g2", "chat.photo", Some("https://f.zdn.vn/dance.gif?t=1"), Some("dance.gif"), 3000, false),
+        ("g3", "chat.gif", Some("https://f.zdn.vn/funny.gif"), Some("funny2.gif"), 4000, false),
+        ("g4", "chat.gif", Some("https://f.zdn.vn/recalled.gif"), Some("rec.gif"), 5000, true),
+    ] {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: id.into(),
+                cli_msg_id: None,
+                thread_id: "t-gif".into(),
+                sender_id: "me".into(),
+                sender_name: "Bạn".into(),
+                text: "[Ảnh GIF]".into(),
+                msg_type: msg_type.into(),
+                ts,
+                is_outgoing: true,
+                is_recalled: recalled,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: url.map(str::to_string),
+                attachment_name: name.map(str::to_string),
+            })
+            .unwrap();
+    }
+
+    let gifs = store.list_recent_gifs(10).unwrap();
+    assert_eq!(gifs.len(), 2);
+    assert_eq!(gifs[0].0, "g3");
+    assert_eq!(gifs[0].1, "https://f.zdn.vn/funny.gif");
+    assert_eq!(gifs[1].0, "g2");
+    assert_eq!(gifs[1].1, "https://f.zdn.vn/dance.gif?t=1");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_watermarks_and_peer_seen_persist_correctly() {
+    let dir = std::env::temp_dir().join(format!("teza-watermarks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("watermarks.db")).unwrap();
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "dm-1".into(),
+            title: "Minh".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "Ping".into(),
+            last_ts: 1_700_000_030_000,
+            unread_count: 1,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 1_700_000_010_000,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m1".into(),
+            cli_msg_id: None,
+            thread_id: "dm-1".into(),
+            sender_id: "dm-1".into(),
+            sender_name: "Minh".into(),
+            text: "Msg 1".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_700_000_010_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m2".into(),
+            cli_msg_id: None,
+            thread_id: "dm-1".into(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: "Msg 2".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_700_000_020_000,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m3".into(),
+            cli_msg_id: None,
+            thread_id: "dm-1".into(),
+            sender_id: "dm-1".into(),
+            sender_name: "Minh".into(),
+            text: "Msg 3".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_700_000_030_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+
+    // Peer reply advances peer_read_ts to 1_700_000_030_000
+    let listed = store.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(listed[0].peer_read_ts, 1_700_000_030_000);
+    assert_eq!(listed[0].last_read_in_ts, 1_700_000_010_000);
+
+    let latest_in = store.get_latest_incoming_message("dm-1").unwrap().unwrap();
+    assert_eq!(latest_in.0, "m3");
+    assert_eq!(latest_in.1, "dm-1");
+    assert_eq!(latest_in.2, 1_700_000_030_000);
+
+    // Mark read advances last_read_in_ts to latest incoming message ts
+    store.mark_thread_read("dm-1").unwrap();
+    let after_read = store.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(after_read[0].unread_count, 0);
+    assert_eq!(after_read[0].last_read_in_ts, 1_700_000_030_000);
+
+    // Mark unread rewinds last_read_in_ts below latest incoming ts
+    store.set_thread_unread("dm-1", 1).unwrap();
+    let after_unread = store.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(after_unread[0].unread_count, 1);
+    assert_eq!(after_unread[0].last_read_in_ts, 1_700_000_029_999);
+
+    // update_peer_read_ts advances peer_read_ts monotonically
+    let p = store.update_peer_read_ts("dm-1", 1_700_000_050).unwrap();
+    assert_eq!(p, 1_700_000_050_000);
+    let kept = store.update_peer_read_ts("dm-1", 1_700_000_010_000).unwrap();
+    assert_eq!(kept, 1_700_000_050_000);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn timed_mute_persists_and_expires_in_list_threads() {
+    let dir = std::env::temp_dir().join(format!("teza-timed-mute-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = MessageStore::open(&dir.join("mute.db")).unwrap();
+
+    let now = chrono::Utc::now().timestamp_millis();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "m-future".into(),
+            title: "Muted Future".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "hi".into(),
+            last_ts: now,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "m-expired".into(),
+            title: "Muted Expired".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "hi".into(),
+            last_ts: now - 1000,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+
+    store
+        .set_thread_muted_until("m-future", true, now + 3_600_000)
+        .unwrap();
+    store
+        .set_thread_muted_until("m-expired", true, now - 60_000)
+        .unwrap();
+
+    let list = store.list_threads(FolderFilter::All).unwrap();
+    let future = list.iter().find(|t| t.id == "m-future").unwrap();
+    assert!(future.is_muted);
+    assert!(future.muted_until_ts > now);
+
+    let expired = list.iter().find(|t| t.id == "m-expired").unwrap();
+    assert!(!expired.is_muted);
+    assert_eq!(expired.muted_until_ts, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn archive_and_folder_reorder_and_excluded_ids_persist() {
+    let dir = std::env::temp_dir().join(format!("teza-g3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = MessageStore::open(&dir.join("g3.db")).unwrap();
+
+    let now = chrono::Utc::now().timestamp_millis();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "arch-1".into(),
+            title: "Archived Thread".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "old".into(),
+            last_ts: now,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    store.set_thread_archived("arch-1", true).unwrap();
+    let list = store.list_threads(FolderFilter::All).unwrap();
+    assert!(list.iter().find(|t| t.id == "arch-1").unwrap().is_archived);
+
+    // Local upsert preserves archived flag
+    store
+        .upsert_thread(&ThreadDto {
+            id: "arch-1".into(),
+            title: "Archived Thread".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "new preview".into(),
+            last_ts: now + 1000,
+            unread_count: 1,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    let list = store.list_threads(FolderFilter::All).unwrap();
+    assert!(list.iter().find(|t| t.id == "arch-1").unwrap().is_archived);
+
+    store.set_thread_archived("arch-1", false).unwrap();
+    let list = store.list_threads(FolderFilter::All).unwrap();
+    assert!(!list.iter().find(|t| t.id == "arch-1").unwrap().is_archived);
+
+    let f1 = ChatFolderDto {
+        id: "f-a".into(),
+        name: "Folder A".into(),
+        icon: "folder".into(),
+        color: String::new(),
+        thread_ids: vec!["t1".into()],
+        excluded_thread_ids: vec!["t2".into()],
+        include_kinds: vec![ThreadKind::Direct],
+        only_unread: false,
+        exclude_muted: false,
+        position: 1,
+        remote_label_id: None,
+    };
+    let f2 = ChatFolderDto {
+        id: "f-b".into(),
+        name: "Folder B".into(),
+        icon: "star".into(),
+        color: String::new(),
+        thread_ids: vec![],
+        excluded_thread_ids: vec!["t3".into()],
+        include_kinds: vec![ThreadKind::Group],
+        only_unread: false,
+        exclude_muted: false,
+        position: 2,
+        remote_label_id: None,
+    };
+    store.save_chat_folder(&f1).unwrap();
+    store.save_chat_folder(&f2).unwrap();
+    store
+        .reorder_chat_folders(&["f-b".to_string(), "f-a".to_string()])
+        .unwrap();
+    let folders = store.list_chat_folders().unwrap();
+    assert_eq!(folders.len(), 2);
+    assert_eq!(folders[0].id, "f-b");
+    assert_eq!(folders[0].position, 1);
+    assert_eq!(folders[0].excluded_thread_ids, vec!["t3".to_string()]);
+    assert_eq!(folders[1].id, "f-a");
+    assert_eq!(folders[1].position, 2);
+    assert_eq!(folders[1].excluded_thread_ids, vec!["t2".to_string()]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_thread_media_skips_stale_external_urls_and_link_resync_clears_them() {
+    let dir = std::env::temp_dir().join(format!("teza-media-filter-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("media_filter.db")).unwrap();
+
+    // Legacy external link URL persisted in DB
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "stale-link".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Xem bài viết".into(),
+            msg_type: "chat.link".into(),
+            ts: 1_700_000_001_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some("https://vnexpress.net/bai-viet.html".into()),
+            attachment_name: Some("VnExpress".into()),
+        })
+        .unwrap();
+
+    // Legacy non-CDN image URL persisted in DB
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "stale-ext-img".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Hình ảnh]".into(),
+            msg_type: "chat.photo".into(),
+            ts: 1_700_000_002_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some("https://untrusted.example/photo.jpg".into()),
+            attachment_name: Some("photo.jpg".into()),
+        })
+        .unwrap();
+
+    // Legacy ecard & recommended rows whose href is on zalo.me must NOT leak into list_thread_media
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "stale-ecard".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Thiệp chúc]".into(),
+            msg_type: "chat.ecard".into(),
+            ts: 1_700_000_002_500,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some("https://chat.zalo.me".into()),
+            attachment_name: Some("Thiệp".into()),
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "stale-rec".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Danh thiếp]".into(),
+            msg_type: "chat.recommended".into(),
+            ts: 1_700_000_002_700,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some("https://zalo.me/g/abc123".into()),
+            attachment_name: Some("Nhóm".into()),
+        })
+        .unwrap();
+
+    // Legacy http:// URL on trusted CDN should still appear and be upgraded to https://
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "legacy-http-file".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Tập tin] report.pdf".into(),
+            msg_type: "chat.file".into(),
+            ts: 1_700_000_003_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some("http://files.zalo.cloud/report.pdf".into()),
+            attachment_name: Some("report.pdf".into()),
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "dlfl-file".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Tập tin] Check.xlsx".into(),
+            msg_type: "share.file".into(),
+            ts: 1_700_000_004_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some("https://file-stal-9.dlfl.vn/gr/test/Check.xlsx".into()),
+            attachment_name: Some("Check.xlsx".into()),
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "dlmd-video".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Video]".into(),
+            msg_type: "chat.video.msg".into(),
+            ts: 1_700_000_005_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some("https://video-stal-20.dlmd.me/v/clip.mp4".into()),
+            attachment_name: Some("clip.mp4".into()),
+        })
+        .unwrap();
+
+    let (media, files) = store.list_thread_media("t1", 20).unwrap();
+    assert_eq!(media.len(), 1);
+    assert_eq!(media[0].msg_id, "dlmd-video");
+    assert_eq!(
+        media[0].attachment_url.as_deref(),
+        Some("https://video-stal-20.dlmd.me/v/clip.mp4")
+    );
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].msg_id, "dlfl-file");
+    assert_eq!(files[1].msg_id, "legacy-http-file");
+    assert_eq!(
+        files[1].attachment_url.as_deref(),
+        Some("https://files.zalo.cloud/report.pdf")
+    );
+
+    // Resyncing the chat.link with attachment_url = None must clear the stale external URL
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "stale-link".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Xem bài viết\nhttps://vnexpress.net/bai-viet.html".into(),
+            msg_type: "chat.link".into(),
+            ts: 1_700_000_001_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    let reloaded = store.get_message("t1", "stale-link").unwrap().unwrap();
+    assert!(reloaded.attachment_url.is_none());
+    assert!(reloaded.attachment_name.is_none());
+
+    // Resyncing legacy chat.ecard / chat.recommended with None clears stale zalo.me hrefs
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "stale-ecard".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Thiệp chúc]".into(),
+            msg_type: "chat.ecard".into(),
+            ts: 1_700_000_002_500,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    let reloaded_ecard = store.get_message("t1", "stale-ecard").unwrap().unwrap();
+    assert!(reloaded_ecard.attachment_url.is_none());
+    assert!(reloaded_ecard.attachment_name.is_none());
+
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "stale-rec".into(),
+            cli_msg_id: None,
+            thread_id: "t1".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Danh thiếp]".into(),
+            msg_type: "chat.recommended".into(),
+            ts: 1_700_000_002_700,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    let reloaded_rec = store.get_message("t1", "stale-rec").unwrap().unwrap();
+    assert!(reloaded_rec.attachment_url.is_none());
+    assert!(reloaded_rec.attachment_name.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_messages() {
+    let dir = std::env::temp_dir().join(format!("teza-watermark-sync-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("watermarks_sync.db")).unwrap();
+
+    let yesterday = 1_700_000_000_000;
+    let today = yesterday + 86_400_000;
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "dm-stale".into(),
+            title: "Lan".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "Hôm qua".into(),
+            last_ts: today,
+            unread_count: 1,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: yesterday,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "old-in".into(),
+            cli_msg_id: None,
+            thread_id: "dm-stale".into(),
+            sender_id: "dm-stale".into(),
+            sender_name: "Lan".into(),
+            text: "Tin cũ hôm qua".into(),
+            msg_type: "chat.text".into(),
+            ts: yesterday,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+
+    // mark_thread_read must advance last_read_in_ts to threads.last_ts (`today`), not stay on `yesterday`
+    store.mark_thread_read("dm-stale").unwrap();
+    let after_read = store.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(after_read[0].unread_count, 0);
+    assert_eq!(after_read[0].last_read_in_ts, today);
+
+    // Upsert with clear_unread (`unread_count == 0` and `"Bạn: ..."`) on both INSERT and ON CONFLICT UPDATE must pull `last_read_in_ts`
+    let tomorrow = today + 86_400_000;
+    let next_day = tomorrow + 86_400_000;
+    store
+        .upsert_thread(&ThreadDto {
+            id: "dm-phone-insert".into(),
+            title: "Lan 2".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "Bạn: Ok nha".into(),
+            last_ts: tomorrow,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "dm-phone".into(),
+            title: "Hung".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "Hôm qua".into(),
+            last_ts: yesterday,
+            unread_count: 1,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: yesterday,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "dm-phone".into(),
+            title: "Hung".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "Bạn: Ok nha".into(),
+            last_ts: tomorrow,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    let listed = store.list_threads(FolderFilter::All).unwrap();
+    let phone_insert = listed.iter().find(|t| t.id == "dm-phone-insert").unwrap();
+    assert_eq!(phone_insert.last_read_in_ts, tomorrow);
+    let phone = listed.iter().find(|t| t.id == "dm-phone").unwrap();
+    assert_eq!(phone.unread_count, 0);
+    assert_eq!(phone.last_read_in_ts, tomorrow);
+
+    // advance_last_read_in_ts updates monotonically
+    let later = next_day + 5_000;
+    store.advance_last_read_in_ts("dm-phone", later).unwrap();
+    store.advance_last_read_in_ts("dm-phone", yesterday).unwrap();
+    let listed2 = store.list_threads(FolderFilter::All).unwrap();
+    let phone2 = listed2.iter().find(|t| t.id == "dm-phone").unwrap();
+    assert_eq!(phone2.last_read_in_ts, later);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cached_translations_encrypt_at_rest_invalidate_on_text_change_and_cleanup_on_delete() {
+    let dir = std::env::temp_dir().join(format!("teza-tr-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("tr_cache.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    let translated = TranslationResult {
+        msg_id: "tr-1".into(),
+        translated_text: "Cuộc họp bắt đầu lúc 9 giờ".into(),
+        detected_source_lang: Some("EN".into()),
+        skipped: false,
+    };
+    let skipped = TranslationResult {
+        msg_id: "tr-2".into(),
+        translated_text: "Xin chào mọi người".into(),
+        detected_source_lang: Some("VI".into()),
+        skipped: true,
+    };
+    let same_text_other_id = TranslationResult {
+        msg_id: "tr-same".into(),
+        translated_text: "Cuộc họp lúc 9h".into(),
+        detected_source_lang: Some("EN".into()),
+        skipped: false,
+    };
+    store
+        .upsert_cached_translations(
+            &[
+                ("tr-1".into(), "The meeting starts at 9am".into(), translated),
+                ("tr-2".into(), "Xin chào mọi người".into(), skipped),
+                ("tr-same".into(), "The meeting starts at 9am".into(), same_text_other_id),
+            ],
+            "VI",
+            "deepl",
+        )
+        .unwrap();
+
+    // Raw SQLite column must store ciphertext and keyed per-message MAC (never raw unkeyed MD5)
+    let raw_conn = Connection::open(&db_path).unwrap();
+    let (raw_text, hash1): (String, String) = raw_conn
+        .query_row(
+            "SELECT translated_text, text_hash FROM message_translations WHERE msg_id = 'tr-1' AND target_lang = 'VI'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let hash_same: String = raw_conn
+        .query_row(
+            "SELECT text_hash FROM message_translations WHERE msg_id = 'tr-same' AND target_lang = 'VI'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut raw_md5 = Md5::new();
+    raw_md5.update(b"The meeting starts at 9am");
+    let unkeyed_hex = raw_md5.finalize().iter().fold(String::with_capacity(32), |mut acc, b| {
+        use std::fmt::Write;
+        let _ = write!(acc, "{b:02x}");
+        acc
+    });
+    assert!(raw_text.starts_with(ENC_PREFIX));
+    assert!(!raw_text.contains("Cuộc họp"));
+    assert_eq!(hash1.len(), 32);
+    assert_ne!(hash1, unkeyed_hex);
+    assert_ne!(hash1, hash_same);
+    drop(raw_conn);
+
+    // Lookup hits matching keyed MAC and recovers both translated and skipped entries
+    let hits = store
+        .get_cached_translations(
+            &[
+                ("tr-1".into(), "The meeting starts at 9am".into()),
+                ("tr-2".into(), "Xin chào mọi người".into()),
+            ],
+            "vi",
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits["tr-1"].translated_text, "Cuộc họp bắt đầu lúc 9 giờ");
+    assert!(!hits["tr-1"].skipped);
+    assert!(hits["tr-2"].skipped);
+    assert_eq!(hits["tr-2"].detected_source_lang.as_deref(), Some("VI"));
+
+    // Changed source text misses cache cleanly
+    let changed = store
+        .get_cached_translations(
+            &[("tr-1".into(), "The meeting starts at 10am".into())],
+            "VI",
+        )
+        .unwrap();
+    assert!(changed.is_empty());
+
+    // delete_message removes its cached translations too
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "tr-1".into(),
+            cli_msg_id: None,
+            thread_id: "t-cache".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "The meeting starts at 9am".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_700_000_000_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    assert!(store.delete_message("t-cache", "tr-1").unwrap());
+    let after_del = store
+        .get_cached_translations(&[("tr-1".into(), "The meeting starts at 9am".into())], "VI")
+        .unwrap();
+    assert!(after_del.is_empty());
+
+    // clear_cached_translations(Some(&[]), ...) must be a no-op returning 0
+    assert_eq!(store.clear_cached_translations(Some(&[]), None).unwrap(), 0);
+    let still_there = store
+        .get_cached_translations(&[("tr-2".into(), "Xin chào mọi người".into())], "VI")
+        .unwrap();
+    assert_eq!(still_there.len(), 1);
+
+    // Recalling a message deletes its cached translations from disk
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "tr-2".into(),
+            cli_msg_id: None,
+            thread_id: "t-cache".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Xin chào mọi người".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_700_000_001_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    store.set_keep_recalled_messages(false).unwrap();
+    assert!(store.mark_recalled("t-cache", "tr-2").unwrap().is_some());
+    let after_recall = store
+        .get_cached_translations(&[("tr-2".into(), "Xin chào mọi người".into())], "VI")
+        .unwrap();
+    assert!(after_recall.is_empty());
+
+    // clear_cached_translations removes remaining entries (tr-same)
+    let cleared = store.clear_cached_translations(None, None).unwrap();
+    assert_eq!(cleared, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn search_messages_skips_empty_quote_punctuation_tokens_and_clamps_limit() {
+    let dir = std::env::temp_dir().join(format!("litechat-store-search-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("search.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    for idx in 0..205usize {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: format!("sm-{idx}"),
+                cli_msg_id: None,
+                thread_id: "t-search".into(),
+                sender_id: "u1".into(),
+                sender_name: "Nguyễn Văn An".into(),
+                text: format!("Báo cáo tổng kết quý {idx}"),
+                msg_type: "chat.text".into(),
+                ts: 1_700_000_000 + idx as i64,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            })
+            .unwrap();
+    }
+
+    // Empty, whitespace, quote-only, punctuation-only, and control-char queries must not fail FTS5
+    for empty_query in [
+        "",
+        "   ",
+        "\"\"",
+        "\"\"\"\" \"\"",
+        "--- *** ??? () []",
+        "\0\r\n\t",
+        "\"---\" \"...\"",
+    ] {
+        let hits = store.search_messages(empty_query, 20).unwrap();
+        assert!(
+            hits.is_empty(),
+            "expected empty result for sanitized query {empty_query:?}"
+        );
+    }
+
+    // Mixed quotes/punctuation around real tokens still match cleanly
+    let mixed = store
+        .search_messages("\"\" \"tong\" ??? ket! \"\"", 10)
+        .unwrap();
+    assert_eq!(mixed.len(), 10);
+
+    // Limit clamps safely into 1..=200 (never errors or overflows i64)
+    let min_clamped = store.search_messages("tong ket", 0).unwrap();
+    assert_eq!(min_clamped.len(), 1);
+    let max_clamped = store.search_messages("tong ket", 500).unwrap();
+    assert_eq!(max_clamped.len(), 200);
+    let huge_clamped = store.search_messages("tong ket", usize::MAX).unwrap();
+    assert_eq!(huge_clamped.len(), 200);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn upsert_thread_synced_with_read_state_clears_offline_read_and_protects_newer_ws() {
+    let dir = std::env::temp_dir().join(format!(
+        "litechat-store-sync-read-state-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("sync_read.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    let initial = ThreadDto {
+        id: "dm-1".into(),
+        title: "Alice".into(),
+        avatar: String::new(),
+        kind: ThreadKind::Direct,
+        last_preview: "Bạn có đó không?".into(),
+        last_ts: 1_700_000_020_000,
+        unread_count: 3,
+        is_pinned: false,
+        is_muted: false,
+        last_read_in_ts: 1_700_000_010_000,
+        peer_read_ts: 0,
+        muted_until_ts: 0,
+        is_archived: false,
+    };
+    store.upsert_thread(&initial).unwrap();
+
+    // 1. Non-authoritative sync with unread_count=0 on incoming preview MUST preserve local unread
+    let non_auth = ThreadDto {
+        unread_count: 0,
+        last_read_in_ts: 0,
+        ..initial.clone()
+    };
+    store
+        .upsert_thread_synced_with_read_state(&non_auth, true, false)
+        .unwrap();
+    let after_non_auth = store.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(after_non_auth[0].unread_count, 3);
+    assert_eq!(after_non_auth[0].last_read_in_ts, 1_700_000_010_000);
+
+    // 2. Stale authoritative snapshot (excluded.last_ts < threads.last_ts) MUST preserve newer local WS unread
+    let stale_auth = ThreadDto {
+        last_ts: 1_700_000_015_000,
+        unread_count: 0,
+        last_read_in_ts: 0,
+        ..initial.clone()
+    };
+    store
+        .upsert_thread_synced_with_read_state(&stale_auth, true, true)
+        .unwrap();
+    let after_stale = store.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(after_stale[0].unread_count, 3);
+    assert_eq!(after_stale[0].last_ts, 1_700_000_020_000);
+    assert_eq!(after_stale[0].last_read_in_ts, 1_700_000_010_000);
+
+    // 3. Authoritative sync when phone read offline (excluded.last_ts >= threads.last_ts, unread=0)
+    //    clears local unread_count to 0 and advances last_read_in_ts
+    let phone_read = ThreadDto {
+        last_ts: 1_700_000_025_000,
+        unread_count: 0,
+        last_read_in_ts: 0,
+        ..initial.clone()
+    };
+    store
+        .upsert_thread_synced_with_read_state(&phone_read, true, true)
+        .unwrap();
+    let after_phone_read = store.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(after_phone_read[0].unread_count, 0);
+    assert_eq!(after_phone_read[0].last_ts, 1_700_000_025_000);
+    assert_eq!(after_phone_read[0].last_read_in_ts, 1_700_000_025_000);
+
+    // 4. Authoritative remote unread mark (unread_count=1) marks thread unread again
+    let phone_marked_unread = ThreadDto {
+        last_ts: 1_700_000_025_000,
+        unread_count: 1,
+        last_read_in_ts: 0,
+        ..initial
+    };
+    store
+        .upsert_thread_synced_with_read_state(&phone_marked_unread, true, true)
+        .unwrap();
+    let after_mark_unread = store.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(after_mark_unread[0].unread_count, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn get_latest_incoming_message_with_type_returns_actual_msg_type_and_skips_outgoing() {
+    let dir = std::env::temp_dir().join(format!(
+        "litechat-store-latest-in-type-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("latest_in_type.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    assert!(store
+        .get_latest_incoming_message_with_type("t-in")
+        .unwrap()
+        .is_none());
+
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-out-only".into(),
+            cli_msg_id: None,
+            thread_id: "t-out".into(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: "out".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_700_000_001_000,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    assert!(store
+        .get_latest_incoming_message_with_type("t-out")
+        .unwrap()
+        .is_none());
+
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m1".into(),
+            cli_msg_id: None,
+            thread_id: "t-in".into(),
+            sender_id: "peer-1".into(),
+            sender_name: "Alice".into(),
+            text: "[Hình ảnh]".into(),
+            msg_type: "chat.photo".into(),
+            ts: 1_700_000_010_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m2".into(),
+            cli_msg_id: None,
+            thread_id: "t-in".into(),
+            sender_id: "peer-2".into(),
+            sender_name: "Bob".into(),
+            text: "[Nhãn dán]".into(),
+            msg_type: "chat.sticker".into(),
+            ts: 1_700_000_020_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m3".into(),
+            cli_msg_id: None,
+            thread_id: "t-in".into(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: "reply".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_700_000_030_000,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+
+    let latest = store
+        .get_latest_incoming_message_with_type("t-in")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        latest,
+        (
+            "m2".to_string(),
+            "peer-2".to_string(),
+            "chat.sticker".to_string()
+        )
+    );
+
+    // Empty msg_type normalizes to "chat.text"
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m4".into(),
+            cli_msg_id: None,
+            thread_id: "t-in".into(),
+            sender_id: "peer-3".into(),
+            sender_name: "Carol".into(),
+            text: "plain".into(),
+            msg_type: "".into(),
+            ts: 1_700_000_040_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    let latest2 = store
+        .get_latest_incoming_message_with_type("t-in")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        latest2,
+        (
+            "m4".to_string(),
+            "peer-3".to_string(),
+            "chat.text".to_string()
+        )
+    );
+
+    // `get_latest_incoming_message_for_seen` preserves `cli_msg_id` and `ts`
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m5".into(),
+            cli_msg_id: Some("1700000050123".into()),
+            thread_id: "t-in".into(),
+            sender_id: "peer-4".into(),
+            sender_name: "Dave".into(),
+            text: "with cli id".into(),
+            msg_type: "chat.photo".into(),
+            ts: 1_700_000_050_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    let seen_meta = store
+        .get_latest_incoming_message_for_seen("t-in")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        seen_meta,
+        (
+            "m5".to_string(),
+            Some("1700000050123".to_string()),
+            "peer-4".to_string(),
+            "chat.photo".to_string(),
+            1_700_000_050_000,
+        )
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn media_vault_schema_has_no_blobs_encrypts_paths_and_handles_crud_orphans_and_recalls() {
+    let dir = std::env::temp_dir().join(format!("teza-store-media-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("media_idx.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    // Confirm zero BLOB columns in media_objects and message_media
+    for table in ["media_objects", "message_media"] {
+        let mut stmt = store
+            .conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        let types: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(2))
+            .unwrap()
+            .map(|r| r.unwrap().to_ascii_uppercase())
+            .collect();
+        assert!(!types.is_empty(), "table {table} must exist");
+        assert!(
+            !types.iter().any(|t| t.contains("BLOB")),
+            "table {table} must not have BLOB columns: {types:?}"
+        );
+    }
+
+    // Insert thumb + main media + cloud-only evicted object
+    let thumb_obj = MediaObjectRecord {
+        sha256: "t".repeat(64),
+        kind: "thumb".into(),
+        mime: "image/webp".into(),
+        size_bytes: 5_000,
+        thumb_sha256: None,
+        width: Some(320),
+        height: Some(240),
+        duration_ms: None,
+        local_state: MEDIA_LOCAL_STATE_LOCAL,
+        local_rel_path: Some(format!("thumbs/tt/tt/{}.enc", "t".repeat(64))),
+        is_encrypted: true,
+        pin_count: 0,
+        created_ts: 1000,
+        last_accessed_ts: 1000,
+        cloud_provider: None,
+        cloud_file_id: None,
+        cloud_encrypted: true,
+        cloud_key_ver: 1,
+        cloud_synced_ts: None,
+    };
+    let main_obj = MediaObjectRecord {
+        sha256: "a".repeat(64),
+        kind: "video".into(),
+        mime: "video/mp4".into(),
+        size_bytes: 200_000,
+        thumb_sha256: Some(thumb_obj.sha256.clone()),
+        width: Some(1920),
+        height: Some(1080),
+        duration_ms: Some(15_000),
+        local_state: MEDIA_LOCAL_STATE_LOCAL,
+        local_rel_path: Some(format!("blobs/aa/aa/{}.enc", "a".repeat(64))),
+        is_encrypted: true,
+        pin_count: 0,
+        created_ts: 1100,
+        last_accessed_ts: 1100,
+        cloud_provider: Some("gdrive".into()),
+        cloud_file_id: Some("drv-file-1".into()),
+        cloud_encrypted: true,
+        cloud_key_ver: 1,
+        cloud_synced_ts: Some(1200),
+    };
+    let voice_obj = MediaObjectRecord {
+        sha256: "b".repeat(64),
+        kind: "voice".into(),
+        mime: "audio/aac".into(),
+        size_bytes: 30_000,
+        thumb_sha256: None,
+        width: None,
+        height: None,
+        duration_ms: Some(4_500),
+        local_state: MEDIA_LOCAL_STATE_LOCAL,
+        local_rel_path: Some(format!("blobs/bb/bb/{}.enc", "b".repeat(64))),
+        is_encrypted: true,
+        pin_count: 0,
+        created_ts: 1200,
+        last_accessed_ts: 1200,
+        cloud_provider: None,
+        cloud_file_id: None,
+        cloud_encrypted: true,
+        cloud_key_ver: 1,
+        cloud_synced_ts: None,
+    };
+    store.upsert_media_object(&thumb_obj).unwrap();
+    store.upsert_media_object(&main_obj).unwrap();
+    store.upsert_media_object(&voice_obj).unwrap();
+
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: "t1".into(),
+            msg_id: "m1".into(),
+            variant: "primary".into(),
+            url_hash: "u1".into(),
+            sha256: Some(main_obj.sha256.clone()),
+            original_name: Some("Báo cáo mật 2026.mp4".into()),
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: 1500,
+        })
+        .unwrap();
+    store
+        .set_message_saved_path("t1", "m1", "E:\\Exports\\BaoCaoMat.mp4")
+        .unwrap();
+    assert_eq!(
+        store.get_message_saved_path("t1", "m1").unwrap().as_deref(),
+        Some("E:\\Exports\\BaoCaoMat.mp4")
+    );
+
+    // Verify raw SQLite stores ciphertext (no plaintext filename/user path on disk)
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let (raw_name, raw_saved): (String, String) = raw
+            .query_row(
+                "SELECT original_name, saved_user_path FROM message_media WHERE thread_id='t1' AND msg_id='m1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(raw_name.starts_with(ENC_PREFIX));
+        assert!(!raw_name.contains("Báo cáo"));
+        assert!(raw_saved.starts_with(ENC_PREFIX));
+        assert!(!raw_saved.contains("BaoCaoMat"));
+    }
+
+    // Lookup by URL hash and by message
+    assert_eq!(
+        store.lookup_media_by_url_hash("u1").unwrap().unwrap().sha256,
+        main_obj.sha256
+    );
+    assert_eq!(
+        store.lookup_media_by_msg("t1", "m1", "primary").unwrap().unwrap().sha256,
+        main_obj.sha256
+    );
+
+    // Pin voice_obj -> excluded from LRU candidates; thumb_obj is also excluded from LRU
+    assert!(store.set_media_pin(&voice_obj.sha256, true).unwrap());
+    let candidates = store.select_lru_eviction_candidates(10).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].sha256, main_obj.sha256);
+
+    // Stats accurately break down kinds, pinned, and cloud_synced
+    let stats = store.compute_media_stats().unwrap();
+    assert_eq!(stats.object_count, 3);
+    assert_eq!(stats.total_bytes, 235_000);
+    assert_eq!(stats.pinned_count, 1);
+    assert_eq!(stats.pinned_bytes, 30_000);
+    assert_eq!(stats.video_bytes, 200_000);
+    assert_eq!(stats.voice_bytes, 30_000);
+    assert_eq!(stats.thumb_bytes, 5_000);
+    assert_eq!(stats.cloud_synced_count, 1);
+    assert_eq!(stats.cloud_total_bytes, 200_000);
+
+    // Touch & CDN expiry update
+    store
+        .batch_touch_media_access(&[(main_obj.sha256.clone(), 9_999)])
+        .unwrap();
+    assert_eq!(
+        store.get_media_object(&main_obj.sha256).unwrap().unwrap().last_accessed_ts,
+        9_999
+    );
+    assert_eq!(store.mark_media_cdn_status("u1", MEDIA_CDN_STATUS_EXPIRED).unwrap(), 1);
+    assert_eq!(
+        store
+            .get_message_media_record("t1", "m1", "primary")
+            .unwrap()
+            .unwrap()
+            .cdn_status,
+        MEDIA_CDN_STATUS_EXPIRED
+    );
+
+    // Orphan cleanup: shared blob stays until last referencing message is removed; thumb also cleaned up
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: "t1".into(),
+            msg_id: "m2".into(),
+            variant: "primary".into(),
+            url_hash: "u2".into(),
+            sha256: Some(main_obj.sha256.clone()),
+            original_name: None,
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: 1600,
+        })
+        .unwrap();
+    let orphan_1 = store.cleanup_orphaned_media_for_msg("t1", "m1").unwrap();
+    assert!(orphan_1.is_empty(), "m2 still references main_obj");
+
+    let orphan_2 = store.cleanup_orphaned_media_for_msg("t1", "m2").unwrap();
+    assert_eq!(orphan_2.len(), 2, "both main_obj and its thumb become orphaned");
+    // main_obj had cloud_file_id so row is preserved as evicted (local_state=0); thumb had no cloud so deleted
+    assert_eq!(
+        store.get_media_object(&main_obj.sha256).unwrap().unwrap().local_state,
+        MEDIA_LOCAL_STATE_MISSING
+    );
+    assert!(store.get_media_object(&thumb_obj.sha256).unwrap().is_none());
+
+    // mark_recalled and delete_message remove message_media rows
+    for mid in ["m_rec", "m_del"] {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: mid.into(),
+                cli_msg_id: None,
+                thread_id: "t2".into(),
+                sender_id: "u1".into(),
+                sender_name: "Alice".into(),
+                text: "[Voice]".into(),
+                msg_type: "chat.voice".into(),
+                ts: 2000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: Some("https://f10-zpc.zdn.vn/v.aac".into()),
+                attachment_name: None,
+            })
+            .unwrap();
+        store
+            .link_message_media(&MessageMediaRecord {
+                thread_id: "t2".into(),
+                msg_id: mid.into(),
+                variant: "primary".into(),
+                url_hash: format!("uh_{mid}"),
+                sha256: Some(voice_obj.sha256.clone()),
+                original_name: None,
+                saved_user_path: None,
+                cdn_status: MEDIA_CDN_STATUS_OK,
+                updated_ts: 2000,
+            })
+            .unwrap();
+    }
+    store.set_keep_recalled_messages(false).unwrap();
+    store.mark_recalled("t2", "m_rec").unwrap();
+    assert!(store.get_message_media_record("t2", "m_rec", "primary").unwrap().is_none());
+    assert!(store.delete_message("t2", "m_del").unwrap());
+    assert!(store.get_message_media_record("t2", "m_del", "primary").unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cloud_storage_manager_queries_breakdown_thread_usage_exclusive_prune_and_clear_links() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-cloud-mgr-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("cloud_mgr.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    for (id, title) in [("t1", "Nhóm Thiết Kế"), ("t2", "Khách Hàng VIP")] {
+        store
+            .upsert_thread(&ThreadDto {
+                id: id.into(),
+                title: title.into(),
+                avatar: String::new(),
+                kind: ThreadKind::Group,
+                last_preview: "hi".into(),
+                last_ts: 1_700_000_000_000,
+                unread_count: 0,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+            })
+            .unwrap();
+    }
+
+    let sha_img = "1".repeat(64);
+    let sha_vid = "2".repeat(64);
+    let sha_shared = "3".repeat(64);
+    let sha_pending = "4".repeat(64);
+    let sha_thumb = "5".repeat(64);
+
+    for (sha, kind, mime, size, local_state, rel, created_ts) in [
+        (
+            &sha_img,
+            "image",
+            "image/jpeg",
+            100_000u64,
+            MEDIA_LOCAL_STATE_LOCAL,
+            Some(format!("blobs/11/11/{sha_img}.enc")),
+            1_000i64,
+        ),
+        (
+            &sha_vid,
+            "video",
+            "video/mp4",
+            500_000u64,
+            MEDIA_LOCAL_STATE_MISSING,
+            None,
+            2_000i64,
+        ),
+        (
+            &sha_shared,
+            "file",
+            "application/pdf",
+            250_000u64,
+            MEDIA_LOCAL_STATE_LOCAL,
+            Some(format!("blobs/33/33/{sha_shared}.enc")),
+            3_000i64,
+        ),
+        (
+            &sha_pending,
+            "voice",
+            "audio/aac",
+            40_000u64,
+            MEDIA_LOCAL_STATE_LOCAL,
+            Some(format!("blobs/44/44/{sha_pending}.enc")),
+            4_000i64,
+        ),
+        (
+            &sha_thumb,
+            "thumb",
+            "image/webp",
+            5_000u64,
+            MEDIA_LOCAL_STATE_LOCAL,
+            Some(format!("thumbs/55/55/{sha_thumb}.enc")),
+            5_000i64,
+        ),
+    ] {
+        store
+            .upsert_media_object(&MediaObjectRecord {
+                sha256: sha.clone(),
+                kind: kind.into(),
+                mime: mime.into(),
+                size_bytes: size,
+                thumb_sha256: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                local_state,
+                local_rel_path: rel,
+                is_encrypted: true,
+                pin_count: 0,
+                created_ts,
+                last_accessed_ts: created_ts,
+                cloud_provider: None,
+                cloud_file_id: None,
+                cloud_encrypted: true,
+                cloud_key_ver: 1,
+                cloud_synced_ts: None,
+            })
+            .unwrap();
+    }
+
+    // Before marking synced: pending uploads include local non-thumbs only (excludes vid local_state=0 and thumb)
+    let pending_before = store.list_pending_cloud_uploads(10).unwrap();
+    let pending_shas: Vec<&str> = pending_before.iter().map(|o| o.sha256.as_str()).collect();
+    assert_eq!(
+        pending_shas,
+        vec![sha_img.as_str(), sha_shared.as_str(), sha_pending.as_str()]
+    );
+
+    // Mark img (old), vid (mid), shared (new) as cloud synced
+    store
+        .mark_media_cloud_synced(&sha_img, "gdrive", "drv-img", 1, 10_000)
+        .unwrap();
+    store
+        .mark_media_cloud_synced(&sha_vid, "gdrive", "drv-vid", 1, 20_000)
+        .unwrap();
+    store
+        .mark_media_cloud_synced(&sha_shared, "gdrive", "drv-shared", 1, 30_000)
+        .unwrap();
+
+    // Pending now has only sha_pending
+    let pending_after = store.list_pending_cloud_uploads(10).unwrap();
+    assert_eq!(pending_after.len(), 1);
+    assert_eq!(pending_after[0].sha256, sha_pending);
+
+    // Link media to threads:
+    // t1 has img (linked twice -> deduplicated!), vid, and shared
+    // t2 has shared (so shared is NOT exclusive to t1!)
+    for (tid, mid, uh, sha, name) in [
+        ("t1", "m1", "u1", &sha_img, Some("anh_du_an.jpg")),
+        ("t1", "m1b", "u1b", &sha_img, Some("anh_du_an_dup.jpg")),
+        ("t1", "m2", "u2", &sha_vid, Some("demo_4k.mp4")),
+        ("t1", "m3", "u3", &sha_shared, Some("hop_dong.pdf")),
+        ("t2", "m4", "u4", &sha_shared, Some("hop_dong.pdf")),
+    ] {
+        store
+            .link_message_media(&MessageMediaRecord {
+                thread_id: tid.into(),
+                msg_id: mid.into(),
+                variant: "primary".into(),
+                url_hash: uh.into(),
+                sha256: Some(sha.clone()),
+                original_name: name.map(str::to_string),
+                saved_user_path: None,
+                cdn_status: MEDIA_CDN_STATUS_OK,
+                updated_ts: 50_000,
+            })
+            .unwrap();
+    }
+
+    let bd = store.compute_cloud_media_breakdown().unwrap();
+    assert_eq!(bd.total_bytes, 850_000);
+    assert_eq!(bd.total_count, 3);
+    assert_eq!(bd.images_bytes, 100_000);
+    assert_eq!(bd.videos_bytes, 500_000);
+    assert_eq!(bd.voice_bytes, 0);
+    assert_eq!(bd.files_bytes, 250_000);
+    assert_eq!(bd.pending_count, 1);
+    assert_eq!(bd.pending_bytes, 40_000);
+
+    let by_thread = store.list_cloud_usage_by_thread().unwrap();
+    assert_eq!(by_thread.len(), 2);
+    assert_eq!(by_thread[0].thread_id, "t1");
+    assert_eq!(by_thread[0].thread_name, "Nhóm Thiết Kế");
+    assert_eq!(by_thread[0].object_count, 3); // deduplicated sha_img!
+    assert_eq!(by_thread[0].total_bytes, 850_000);
+    assert_eq!(by_thread[1].thread_id, "t2");
+    assert_eq!(by_thread[1].thread_name, "Khách Hàng VIP");
+    assert_eq!(by_thread[1].object_count, 1);
+    assert_eq!(by_thread[1].total_bytes, 250_000);
+
+    let largest = store.list_largest_cloud_items(2).unwrap();
+    assert_eq!(largest.len(), 2);
+    assert_eq!(largest[0].sha256, sha_vid);
+    assert_eq!(largest[0].cloud_file_id, "drv-vid");
+    assert_eq!(largest[0].original_name.as_deref(), Some("demo_4k.mp4"));
+    assert_eq!(largest[0].thread_name.as_deref(), Some("Nhóm Thiết Kế"));
+    assert_eq!(largest[0].local_state, 0);
+    assert_eq!(largest[1].sha256, sha_shared);
+    assert_eq!(largest[1].local_state, 1);
+
+    // Exclusive to t1 MUST skip sha_shared because t2 also references it!
+    let excl_t1 = store.list_cloud_items_exclusive_to_thread("t1").unwrap();
+    assert_eq!(
+        excl_t1,
+        vec![
+            (sha_vid.clone(), "drv-vid".to_string(), 500_000),
+            (sha_img.clone(), "drv-img".to_string(), 100_000),
+        ]
+    );
+    assert!(store.list_cloud_items_exclusive_to_thread("t2").unwrap().is_empty());
+
+    // Monotonic cloud_synced_ts ordering: img < vid < shared; older than shared_ts -> img & vid only!
+    let ts_img = store
+        .get_media_object(&sha_img)
+        .unwrap()
+        .unwrap()
+        .cloud_synced_ts
+        .unwrap();
+    let ts_vid = store
+        .get_media_object(&sha_vid)
+        .unwrap()
+        .unwrap()
+        .cloud_synced_ts
+        .unwrap();
+    let ts_shared = store
+        .get_media_object(&sha_shared)
+        .unwrap()
+        .unwrap()
+        .cloud_synced_ts
+        .unwrap();
+    assert!(ts_img < ts_vid && ts_vid < ts_shared);
+    let older = store.list_cloud_items_older_than(ts_shared).unwrap();
+    assert_eq!(
+        older,
+        vec![
+            (sha_img.clone(), "drv-img".to_string(), 100_000),
+            (sha_vid.clone(), "drv-vid".to_string(), 500_000),
+        ]
+    );
+
+    // Lookup by explicit sha256s deduplicates input and skips unsynced blobs
+    let by_shas = store
+        .list_cloud_items_by_sha256s(&[
+            sha_img.clone(),
+            sha_img.clone(),
+            sha_pending.clone(),
+        ])
+        .unwrap();
+    assert_eq!(by_shas, vec![(sha_img.clone(), "drv-img".to_string(), 100_000)]);
+
+    // Clear cloud links preserves local_state & local_rel_path!
+    let cleared = store
+        .clear_media_cloud_links(std::slice::from_ref(&sha_img))
+        .unwrap();
+    assert_eq!(cleared, 1);
+    let reloaded_img = store.get_media_object(&sha_img).unwrap().unwrap();
+    assert!(reloaded_img.cloud_file_id.is_none());
+    assert!(reloaded_img.cloud_provider.is_none());
+    assert!(reloaded_img.cloud_synced_ts.is_none());
+    assert_eq!(reloaded_img.local_state, MEDIA_LOCAL_STATE_LOCAL);
+    assert!(reloaded_img.local_rel_path.is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn history_delta_export_and_idempotent_import_preserve_state_and_avoid_regressions() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-delta-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut src = MessageStore::open(&dir.join("src.db")).unwrap();
+
+    src.upsert_thread(&ThreadDto {
+        id: "t1".into(),
+        title: "Phòng Kỹ Thuật".into(),
+        avatar: "https://s.zalo.me/t1.jpg".into(),
+        kind: ThreadKind::Group,
+        last_preview: "Đã xong bản build".into(),
+        last_ts: 1_700_000_200_000,
+        unread_count: 0,
+        is_pinned: true,
+        is_muted: false,
+        last_read_in_ts: 1_700_000_200_000,
+        peer_read_ts: 1_700_000_190_000,
+        muted_until_ts: 0,
+        is_archived: false,
+    })
+    .unwrap();
+
+    src.save_chat_folder(&ChatFolderDto {
+        id: "f-dev".into(),
+        name: "Dev".into(),
+        icon: "code".into(),
+        color: "#3b82f6".into(),
+        thread_ids: vec!["t1".into()],
+        excluded_thread_ids: Vec::new(),
+        include_kinds: vec![ThreadKind::Group],
+        only_unread: false,
+        exclude_muted: false,
+        position: 1,
+        remote_label_id: None,
+    })
+    .unwrap();
+
+    src.upsert_message(&MessageDto {
+        msg_id: "m1".into(),
+        cli_msg_id: None,
+        thread_id: "t1".into(),
+        sender_id: "u1".into(),
+        sender_name: "Minh".into(),
+        text: "Deploy bản cập nhật nhé".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_700_000_100_000,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: true,
+        quote: None,
+        reactions: vec![ReactionSummary {
+            emoji: "👍".into(),
+            count: 2,
+            me: true,
+        }],
+        attachment_url: None,
+        attachment_name: None,
+    })
+    .unwrap();
+
+    src.upsert_cached_translations(
+        &[(
+            "m1".into(),
+            "Deploy bản cập nhật nhé".into(),
+            TranslationResult {
+                msg_id: "m1".into(),
+                translated_text: "Let's deploy the update".into(),
+                detected_source_lang: Some("VI".into()),
+                skipped: false,
+            },
+        )],
+        "EN",
+        "deepl",
+    )
+    .unwrap();
+
+    let batch = src
+        .export_history_delta_since("uid-1", "dev-A", 0, 500)
+        .unwrap();
+    assert_eq!(batch.version, HistoryDeltaBatch::CURRENT_VERSION);
+    assert_eq!(batch.threads.len(), 1);
+    assert_eq!(batch.messages.len(), 1);
+    assert_eq!(batch.folders.len(), 1);
+    assert_eq!(batch.thread_folders, vec![("f-dev".into(), "t1".into())]);
+    assert_eq!(batch.translations.len(), 1);
+
+    // Import into a brand-new DB (different DbCipher key!)
+    let mut dst = MessageStore::open(&dir.join("dst.db")).unwrap();
+    assert!(!dst.is_delta_applied("delta-file-1").unwrap());
+    let first_applied = dst.import_history_delta_idempotent(&batch).unwrap();
+    assert_eq!(first_applied, 1);
+    dst.mark_delta_applied("delta-file-1", 1_700_000_300_000)
+        .unwrap();
+    assert!(dst.is_delta_applied("delta-file-1").unwrap());
+
+    // Verify thread, folder, pinned message, FTS search, and translation all imported!
+    let dst_threads = dst.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(dst_threads.len(), 1);
+    assert_eq!(dst_threads[0].title, "Phòng Kỹ Thuật");
+    assert!(dst_threads[0].is_pinned);
+    assert_eq!(dst_threads[0].last_read_in_ts, 1_700_000_200_000);
+
+    let dst_folders = dst.list_chat_folders().unwrap();
+    assert_eq!(dst_folders.len(), 1);
+    assert_eq!(dst_folders[0].thread_ids, vec!["t1".to_string()]);
+
+    let dst_msg = dst.get_message("t1", "m1").unwrap().unwrap();
+    assert!(dst_msg.is_pinned);
+    assert_eq!(dst_msg.reactions.len(), 1);
+    assert_eq!(dst.search_messages("ban cap nhat", 10).unwrap().len(), 1);
+
+    let dst_tr = dst
+        .get_cached_translations(&[("m1".into(), "Deploy bản cập nhật nhé".into())], "EN")
+        .unwrap();
+    assert_eq!(dst_tr["m1"].translated_text, "Let's deploy the update");
+
+    // Re-applying identical delta is a clean 0-change no-op
+    assert_eq!(dst.import_history_delta_idempotent(&batch).unwrap(), 0);
+
+    // Local advances last_ts & recalls m1 -> re-applying older delta MUST NOT regress or un-recall!
+    dst.update_thread_preview("t1", "Tin mới nhất cục bộ", 1_700_000_999_000, false)
+        .unwrap();
+    dst.mark_thread_read("t1").unwrap();
+    dst.mark_recalled("t1", "m1").unwrap();
+
+    assert_eq!(dst.import_history_delta_idempotent(&batch).unwrap(), 0);
+    let after_old = dst.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(after_old[0].last_ts, 1_700_000_999_000);
+    assert_eq!(after_old[0].last_read_in_ts, 1_700_000_999_000);
+    assert_eq!(after_old[0].last_preview, "Tin mới nhất cục bộ");
+    assert!(dst.get_message("t1", "m1").unwrap().unwrap().is_recalled);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mark_media_cloud_pruned_excludes_local_blob_from_pending_reupload() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-cloud-pruned-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = MessageStore::open(&dir.join("pruned.db")).unwrap();
+
+    let sha_keep = "c".repeat(64);
+    let sha_prune = "d".repeat(64);
+    for (sha, size, ts) in [(&sha_keep, 10_000u64, 1_000i64), (&sha_prune, 80_000u64, 2_000i64)]
+    {
+        store
+            .upsert_media_object(&MediaObjectRecord {
+                sha256: sha.clone(),
+                kind: "video".into(),
+                mime: "video/mp4".into(),
+                size_bytes: size,
+                thumb_sha256: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                local_state: MEDIA_LOCAL_STATE_LOCAL,
+                local_rel_path: Some(format!("blobs/cc/cc/{sha}.enc")),
+                is_encrypted: true,
+                pin_count: 0,
+                created_ts: ts,
+                last_accessed_ts: ts,
+                cloud_provider: None,
+                cloud_file_id: None,
+                cloud_encrypted: true,
+                cloud_key_ver: 1,
+                cloud_synced_ts: None,
+            })
+            .unwrap();
+    }
+    store
+        .mark_media_cloud_synced(&sha_prune, "gdrive", "drv-prune-1", 1, 5_000)
+        .unwrap();
+
+    // Before prune: sha_keep is pending (10_000), sha_prune is synced (80_000)
+    let bd_before = store.compute_cloud_media_breakdown().unwrap();
+    assert_eq!(bd_before.total_count, 1);
+    assert_eq!(bd_before.pending_count, 1);
+    assert_eq!(bd_before.pending_bytes, 10_000);
+
+    // User prunes sha_prune via Cloud Storage Manager
+    let pruned = store
+        .mark_media_cloud_pruned(std::slice::from_ref(&sha_prune))
+        .unwrap();
+    assert_eq!(pruned, 1);
+
+    // Local blob stays intact on disk, cloud link is gone, and it MUST NOT re-enter pending queue!
+    let rec = store.get_media_object(&sha_prune).unwrap().unwrap();
+    assert_eq!(rec.local_state, MEDIA_LOCAL_STATE_LOCAL);
+    assert!(rec.local_rel_path.is_some());
+    assert!(rec.cloud_file_id.is_none());
+
+    let pending = store.list_pending_cloud_uploads(10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].sha256, sha_keep);
+
+    let bd_after = store.compute_cloud_media_breakdown().unwrap();
+    assert_eq!(bd_after.total_count, 0);
+    assert_eq!(bd_after.pending_count, 1);
+    assert_eq!(bd_after.pending_bytes, 10_000);
+
+    // Explicit re-sync resets cloud_excluded = 0 cleanly
+    store
+        .mark_media_cloud_synced(&sha_prune, "gdrive", "drv-resync", 1, 9_000)
+        .unwrap();
+    // And non-prune clear_media_cloud_links (e.g., Drive 404) allows re-queueing again
+    store
+        .clear_media_cloud_links(std::slice::from_ref(&sha_prune))
+        .unwrap();
+    let pending_re = store.list_pending_cloud_uploads(10).unwrap();
+    assert_eq!(pending_re.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_history_delta_includes_boundary_ties_and_paginates_without_loss() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-delta-page-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut src = MessageStore::open(&dir.join("src_page.db")).unwrap();
+
+    // 10 messages across timestamps with 4 siblings sharing boundary ts = 2000!
+    let items = [
+        ("t1", "m01", 1_000i64),
+        ("t1", "m02", 1_500),
+        ("t1", "m03", 2_000),
+        ("t1", "m04", 2_000),
+        ("t2", "m04", 2_000), // same msg_id in different thread at identical ms!
+        ("t2", "m05", 2_000),
+        ("t1", "m06", 2_500),
+        ("t1", "m07", 3_000),
+        ("t1", "m08", 3_000),
+        ("t1", "m09", 4_000),
+    ];
+    for (tid, mid, ts) in items {
+        src.upsert_message(&MessageDto {
+            msg_id: mid.into(),
+            cli_msg_id: None,
+            thread_id: tid.into(),
+            sender_id: "u1".into(),
+            sender_name: "Alice".into(),
+            text: format!("msg {tid}/{mid}"),
+            msg_type: "chat.text".into(),
+            ts,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    }
+
+    // Paginate with tiny limit_msgs = 3 -> page 1 hits boundary ts = 2000 and must include ALL 4 siblings!
+    let dst = MessageStore::open(&dir.join("dst_page.db")).unwrap();
+    let mut cursor = 0i64;
+    let mut pages = 0usize;
+    let mut total_imported = 0usize;
+    loop {
+        let batch = src
+            .export_history_delta_since("u1", "dev-1", cursor, 3)
+            .unwrap();
+        pages += 1;
+        if pages == 1 {
+            // m01 (1000), m02 (1500), plus ALL 4 messages at boundary ts = 2000!
+            assert_eq!(batch.messages.len(), 6);
+            assert!(batch.messages_truncated);
+            assert_eq!(batch.max_message_ts(), Some(2_000));
+        }
+        total_imported += dst.import_history_delta_idempotent(&batch).unwrap();
+        if !batch.messages_truncated {
+            break;
+        }
+        cursor = batch.max_message_ts().unwrap() + 1;
+        assert!(pages < 10, "pagination must terminate");
+    }
+    assert!(pages >= 2);
+    assert_eq!(total_imported, items.len());
+    for (tid, mid, _) in items {
+        assert!(
+            dst.get_message(tid, mid).unwrap().is_some(),
+            "missing {tid}/{mid}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delete_thread_cleans_messages_fts_translations_folders_and_orphans_without_touching_others() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-delete-thread-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("delete_thread.db")).unwrap();
+
+    let make_thread = |id: &str, title: &str| ThreadDto {
+        id: id.into(),
+        title: title.into(),
+        avatar: String::new(),
+        kind: ThreadKind::Group,
+        last_preview: String::new(),
+        last_ts: 1_700_000_000_000,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false,
+        last_read_in_ts: 0,
+        peer_read_ts: 0,
+        muted_until_ts: 0,
+        is_archived: false,
+    };
+    store.upsert_thread(&make_thread("grp-del", "Nhóm Rời")).unwrap();
+    store.upsert_thread(&make_thread("grp-keep", "Nhóm Giữ")).unwrap();
+
+    let make_msg = |tid: &str, mid: &str, text: &str, ts: i64| MessageDto {
+        msg_id: mid.into(),
+        cli_msg_id: None,
+        thread_id: tid.into(),
+        sender_id: "u1".into(),
+        sender_name: "Alice".into(),
+        text: text.into(),
+        msg_type: "chat.text".into(),
+        ts,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: None,
+        attachment_name: None,
+    };
+    store.upsert_message(&make_msg("grp-del", "m-del-1", "Bí mật nhóm rời", 1_700_000_010_000)).unwrap();
+    store.upsert_message(&make_msg("grp-del", "m-shared-id", "Tin trùng id", 1_700_000_015_000)).unwrap();
+    store.upsert_message(&make_msg("grp-keep", "m-keep-1", "Thông tin nhóm giữ", 1_700_000_020_000)).unwrap();
+    store.upsert_message(&make_msg("grp-keep", "m-shared-id", "Tin trùng id", 1_700_000_025_000)).unwrap();
+
+    // Cached translations: exclusive to grp-del, exclusive to grp-keep, and shared msg_id
+    store
+        .upsert_cached_translations(
+            &[
+                (
+                    "m-del-1".into(),
+                    "Bí mật nhóm rời".into(),
+                    TranslationResult {
+                        msg_id: "m-del-1".into(),
+                        translated_text: "Secret deleted group".into(),
+                        detected_source_lang: Some("VI".into()),
+                        skipped: false,
+                    },
+                ),
+                (
+                    "m-keep-1".into(),
+                    "Thông tin nhóm giữ".into(),
+                    TranslationResult {
+                        msg_id: "m-keep-1".into(),
+                        translated_text: "Kept group info".into(),
+                        detected_source_lang: Some("VI".into()),
+                        skipped: false,
+                    },
+                ),
+                (
+                    "m-shared-id".into(),
+                    "Tin trùng id".into(),
+                    TranslationResult {
+                        msg_id: "m-shared-id".into(),
+                        translated_text: "Shared id msg".into(),
+                        detected_source_lang: Some("VI".into()),
+                        skipped: false,
+                    },
+                ),
+            ],
+            "EN",
+            "deepl",
+        )
+        .unwrap();
+
+    // Media objects:
+    // 1) local-only orphan with thumbnail (both must be deleted & returned)
+    // 2) cloud-backed orphan (local_state -> 0, local_rel_path returned, cloud row kept)
+    // 3) shared media referenced by BOTH grp-del and grp-keep (must stay intact!)
+    let sha_orphan = "1".repeat(64);
+    let sha_thumb = "2".repeat(64);
+    let sha_cloud = "3".repeat(64);
+    let sha_shared = "4".repeat(64);
+
+    let make_media_obj = |sha: &str, kind: &str, rel: &str, thumb: Option<String>, cloud_id: Option<String>| {
+        MediaObjectRecord {
+            sha256: sha.into(),
+            kind: kind.into(),
+            mime: "image/jpeg".into(),
+            size_bytes: 1024,
+            thumb_sha256: thumb,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_state: MEDIA_LOCAL_STATE_LOCAL,
+            local_rel_path: Some(rel.into()),
+            is_encrypted: true,
+            pin_count: 0,
+            created_ts: 1_000,
+            last_accessed_ts: 1_000,
+            cloud_provider: cloud_id.as_ref().map(|_| "gdrive".into()),
+            cloud_file_id: cloud_id,
+            cloud_encrypted: true,
+            cloud_key_ver: 1,
+            cloud_synced_ts: None,
+        }
+    };
+
+    store.upsert_media_object(&make_media_obj(&sha_thumb, "thumb", "blobs/thumb.enc", None, None)).unwrap();
+    store.upsert_media_object(&make_media_obj(&sha_orphan, "image", "blobs/orphan.enc", Some(sha_thumb.clone()), None)).unwrap();
+    store.upsert_media_object(&make_media_obj(&sha_cloud, "image", "blobs/cloud.enc", None, Some("drv-99".into()))).unwrap();
+    store.upsert_media_object(&make_media_obj(&sha_shared, "image", "blobs/shared.enc", None, None)).unwrap();
+
+    let make_link = |tid: &str, mid: &str, variant: &str, sha: &str| MessageMediaRecord {
+        thread_id: tid.into(),
+        msg_id: mid.into(),
+        variant: variant.into(),
+        url_hash: format!("uh-{tid}-{mid}-{variant}"),
+        sha256: Some(sha.into()),
+        original_name: None,
+        saved_user_path: None,
+        cdn_status: MEDIA_CDN_STATUS_OK,
+        updated_ts: 2_000,
+    };
+    store.link_message_media(&make_link("grp-del", "m-del-1", "primary", &sha_orphan)).unwrap();
+    store.link_message_media(&make_link("grp-del", "m-del-1", "cloud", &sha_cloud)).unwrap();
+    store.link_message_media(&make_link("grp-del", "m-shared-id", "primary", &sha_shared)).unwrap();
+    store.link_message_media(&make_link("grp-keep", "m-keep-1", "primary", &sha_shared)).unwrap();
+
+    // Chat folder referencing both grp-del and grp-keep
+    store
+        .save_chat_folder(&ChatFolderDto {
+            id: "f-work".into(),
+            name: "Công việc".into(),
+            icon: "folder".into(),
+            color: String::new(),
+            thread_ids: vec!["grp-del".into(), "grp-keep".into()],
+            excluded_thread_ids: vec!["grp-del".into()],
+            include_kinds: Vec::new(),
+            only_unread: false,
+            exclude_muted: false,
+            position: 1,
+            remote_label_id: None,
+        })
+        .unwrap();
+
+    let mut orphans = store.delete_thread("grp-del").unwrap();
+    orphans.sort();
+    assert_eq!(
+        orphans,
+        vec!["blobs/cloud.enc", "blobs/orphan.enc", "blobs/thumb.enc"]
+    );
+
+    // Deleted thread & its messages & FTS entries are gone
+    let remaining_threads = store.list_threads(FolderFilter::All).unwrap();
+    assert_eq!(remaining_threads.len(), 1);
+    assert_eq!(remaining_threads[0].id, "grp-keep");
+    assert!(store.load_messages("grp-del", None, 50).unwrap().is_empty());
+    assert!(store.search_messages("bi mat nhom roi", 10).unwrap().is_empty());
+
+    // Kept thread's messages & FTS remain intact
+    assert_eq!(store.load_messages("grp-keep", None, 50).unwrap().len(), 2);
+    assert_eq!(store.search_messages("thong tin nhom giu", 10).unwrap().len(), 1);
+
+    // Exclusive translation removed; kept & shared translations preserved
+    let trs = store
+        .get_cached_translations(
+            &[
+                ("m-del-1".into(), "Bí mật nhóm rời".into()),
+                ("m-keep-1".into(), "Thông tin nhóm giữ".into()),
+                ("m-shared-id".into(), "Tin trùng id".into()),
+            ],
+            "EN",
+        )
+        .unwrap();
+    assert!(!trs.contains_key("m-del-1"));
+    assert_eq!(trs["m-keep-1"].translated_text, "Kept group info");
+    assert_eq!(trs["m-shared-id"].translated_text, "Shared id msg");
+
+    // Orphaned local-only media & thumb removed; cloud-backed evicted locally; shared preserved
+    assert!(store.get_media_object(&sha_orphan).unwrap().is_none());
+    assert!(store.get_media_object(&sha_thumb).unwrap().is_none());
+    let cloud_after = store.get_media_object(&sha_cloud).unwrap().unwrap();
+    assert_eq!(cloud_after.local_state, MEDIA_LOCAL_STATE_MISSING);
+    assert!(cloud_after.local_rel_path.is_none());
+    assert_eq!(cloud_after.cloud_file_id.as_deref(), Some("drv-99"));
+    let shared_after = store.get_media_object(&sha_shared).unwrap().unwrap();
+    assert_eq!(shared_after.local_state, MEDIA_LOCAL_STATE_LOCAL);
+    assert_eq!(shared_after.local_rel_path.as_deref(), Some("blobs/shared.enc"));
+
+    // Chat folder scrubbed of grp-del while retaining grp-keep
+    let folders = store.list_chat_folders().unwrap();
+    assert_eq!(folders[0].thread_ids, vec!["grp-keep"]);
+    assert!(folders[0].excluded_thread_ids.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reactions_persist_full_removal_cli_msg_id_lookup_and_peer_actor_tracking() {
+    let dir = std::env::temp_dir().join(format!(
+        "litechat-store-react-sync-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("react_sync.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    // Store message with distinct server msg_id, cli_msg_id, and ts
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "7970889894523".into(),
+            cli_msg_id: Some("1782286269667".into()),
+            thread_id: "7560225984834507848".into(),
+            sender_id: "211235336".into(),
+            sender_name: "Bạn".into(),
+            text: "Tin nhan tu dien thoai".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_782_286_279_518,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+
+    // Re-upserting without cli_msg_id preserves stored cli_msg_id
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "7970889894523".into(),
+            cli_msg_id: None,
+            thread_id: "7560225984834507848".into(),
+            sender_id: "211235336".into(),
+            sender_name: "Bạn".into(),
+            text: "Tin nhan tu dien thoai".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_782_286_279_518,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+
+    // Lookup by gMsgID, by cMsgID (when gMsgID=0), and with group_ prefix all resolve same row
+    let by_gid = store
+        .get_message_by_ids("7560225984834507848", "7970889894523", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(by_gid.cli_msg_id.as_deref(), Some("1782286269667"));
+    let by_cid = store
+        .get_message_by_ids("group_7560225984834507848", "0", Some("1782286269667"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(by_cid.msg_id, "7970889894523");
+
+    // Peer Alice reacts 👍 via cMsgID (gMsgID == 0 capture from mobile)
+    let updated = store
+        .apply_reaction_event(
+            "7560225984834507848",
+            "1782286269667",
+            Some("1782286269667"),
+            Some("u-alice"),
+            Some("/-strong"),
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.msg_id, "7970889894523");
+    assert_eq!(updated.reactions.len(), 1);
+    assert_eq!(updated.reactions[0].emoji, "👍");
+    assert_eq!(updated.reactions[0].count, 1);
+    assert!(!updated.reactions[0].me);
+
+    // Idempotent replay of Alice's 👍 does NOT double-count
+    let replayed = store
+        .apply_reaction_event(
+            "7560225984834507848",
+            "7970889894523",
+            Some("1782286269667"),
+            Some("u-alice"),
+            Some("👍"),
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(replayed.reactions[0].count, 1);
+
+    // Peer Bob reacts 👍 -> count=2; Alice switches to ❤️ -> 👍=1, ❤️=1
+    let _ = store
+        .apply_reaction_event(
+            "7560225984834507848",
+            "7970889894523",
+            None,
+            Some("u-bob"),
+            Some("👍"),
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    let after_switch = store
+        .apply_reaction_event(
+            "7560225984834507848",
+            "7970889894523",
+            None,
+            Some("u-alice"),
+            Some("❤"),
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_switch.reactions.iter().find(|r| r.emoji == "👍").unwrap().count,
+        1
+    );
+    let heart = after_switch.reactions.iter().find(|r| r.emoji == "❤️").unwrap();
+    assert_eq!(heart.count, 1);
+    assert!(!heart.me);
+
+    // Self adds ❤️ (from phone) -> ❤️ count=2, me=true
+    let after_self = store
+        .apply_reaction_event(
+            "7560225984834507848",
+            "7970889894523",
+            None,
+            Some("211235336"),
+            Some("❤️"),
+            true,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    let heart = after_self.reactions.iter().find(|r| r.emoji == "❤️").unwrap();
+    assert_eq!(heart.count, 2);
+    assert!(heart.me);
+
+    // Peer Alice removes reaction (Zalo wire sends rIcon="" & rType=-1 => emoji=None!)
+    let after_alice_remove = store
+        .apply_reaction_event(
+            "7560225984834507848",
+            "7970889894523",
+            None,
+            Some("u-alice"),
+            None,
+            false,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+    let heart = after_alice_remove.reactions.iter().find(|r| r.emoji == "❤️").unwrap();
+    assert_eq!(heart.count, 1);
+    assert!(heart.me);
+
+    // Self removes ❤️ and Bob removes 👍 -> reactions become empty AND stay empty on SQLite reload!
+    let _ = store
+        .apply_reaction_event(
+            "7560225984834507848",
+            "7970889894523",
+            None,
+            Some("211235336"),
+            None,
+            true,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+    let after_all_removed = store
+        .apply_reaction_event(
+            "7560225984834507848",
+            "7970889894523",
+            None,
+            Some("u-bob"),
+            None,
+            false,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(after_all_removed.reactions.is_empty());
+
+    // Reload from SQLite (regression guard against zombie reactions when removing last reaction!)
+    let reloaded = store
+        .get_message("7560225984834507848", "7970889894523")
+        .unwrap()
+        .unwrap();
+    assert!(reloaded.reactions.is_empty());
+
+    // Legacy row without cli_msg_id can still be resolved by ts == cMsgID fallback
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "7970889899999".into(),
+            cli_msg_id: None,
+            thread_id: "dm-legacy".into(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: "Legacy".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_782_286_999_111,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    let legacy_hit = store
+        .get_message_by_ids("dm-legacy", "0", Some("1782286999111"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_hit.msg_id, "7970889899999");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_non_canonical_reactions_unreact_toggle_and_merge_cleanly() {
+    let dir = std::env::temp_dir().join(format!(
+        "litechat-store-react-legacy-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("react_legacy.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    // Pre-patch row with non-canonical emojis: "❤" (no U+FE0F, me=true), "😡" (peer), "/-heart" (peer)
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-legacy-1".into(),
+            cli_msg_id: Some("1782287000001".into()),
+            thread_id: "t-legacy".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Legacy emojis".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_782_287_000_001,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: vec![
+                ReactionSummary { emoji: "❤".into(), count: 1, me: true },
+                ReactionSummary { emoji: "/-heart".into(), count: 1, me: false },
+                ReactionSummary { emoji: "😡".into(), count: 1, me: false },
+            ],
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+
+    // Unreacting "❤️" (canonical) must merge legacy "❤" + "/-heart" -> ❤️ (count 2, me true)
+    // and remove self's reaction -> ❤️ (count 1, me false), persisted to SQLite!
+    let after_unreact = store
+        .apply_reaction_event("t-legacy", "m-legacy-1", None, None, Some("❤️"), true, true)
+        .unwrap()
+        .unwrap();
+    let heart = after_unreact.reactions.iter().find(|r| r.emoji == "❤️").unwrap();
+    assert_eq!(heart.count, 1);
+    assert!(!heart.me);
+    assert!(!after_unreact.reactions.iter().any(|r| r.emoji == "❤" || r.emoji == "/-heart"));
+    let angry = after_unreact.reactions.iter().find(|r| r.emoji == "😠").unwrap();
+    assert_eq!(angry.count, 1);
+    assert!(!angry.me);
+
+    // Self reacting "😠" merges into normalized legacy "😡" -> count 2, me true (no duplicate!)
+    let after_merge = store
+        .apply_reaction_event("t-legacy", "m-legacy-1", None, None, Some("😠"), true, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_merge.reactions.iter().filter(|r| r.emoji == "😠" || r.emoji == "😡").count(),
+        1
+    );
+    let angry = after_merge.reactions.iter().find(|r| r.emoji == "😠").unwrap();
+    assert_eq!(angry.count, 2);
+    assert!(angry.me);
+
+    // Pre-patch row with legacy "😭" (me=true): toggle_reaction("😢") must detect already_me=true and remove cleanly
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-legacy-2".into(),
+            cli_msg_id: None,
+            thread_id: "t-legacy".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Legacy cry".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_782_287_000_002,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: vec![ReactionSummary { emoji: "😭".into(), count: 1, me: true }],
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    let (toggled, removed) = store.toggle_reaction("t-legacy", "m-legacy-2", "😢").unwrap().unwrap();
+    assert!(removed);
+    assert!(toggled.reactions.is_empty());
+    let reloaded = store.get_message("t-legacy", "m-legacy-2").unwrap().unwrap();
+    assert!(reloaded.reactions.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ai_messages_encrypted_on_disk_chronological_and_clearable() {
+    let dir = std::env::temp_dir().join(format!("teza-store-ai-msg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("ai.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    let entries = [
+        AiStoredMessageDto {
+            id: "ai-1".into(),
+            session_id: "default".into(),
+            role: "user".into(),
+            content: "Bí mật dự án Alpha 2026".into(),
+            model: "gemini-2.5-flash".into(),
+            backend: "gemini_api".into(),
+            ts: 1_700_000_001_000,
+        },
+        AiStoredMessageDto {
+            id: "ai-2".into(),
+            session_id: "default".into(),
+            role: "assistant".into(),
+            content: "Đã tóm tắt kế hoạch Alpha".into(),
+            model: "gemini-2.5-flash".into(),
+            backend: "gemini_api".into(),
+            ts: 1_700_000_002_000,
+        },
+        AiStoredMessageDto {
+            id: "ai-3".into(),
+            session_id: "default".into(),
+            role: "user".into(),
+            content: "Dịch sang tiếng Anh".into(),
+            model: "gemini-2.5-flash".into(),
+            backend: "gemini_api".into(),
+            ts: 1_700_000_003_000,
+        },
+        AiStoredMessageDto {
+            id: "ai-other".into(),
+            session_id: "session-2".into(),
+            role: "user".into(),
+            content: "Phiên khác".into(),
+            model: String::new(),
+            backend: "gemini_cli".into(),
+            ts: 1_700_000_004_000,
+        },
+    ];
+    for e in &entries {
+        store.insert_ai_message(e).unwrap();
+    }
+
+    // Invalid role is rejected.
+    assert!(store
+        .insert_ai_message(&AiStoredMessageDto {
+            id: "ai-bad".into(),
+            session_id: "default".into(),
+            role: "system".into(),
+            content: "nope".into(),
+            model: String::new(),
+            backend: String::new(),
+            ts: 1_700_000_005_000,
+        })
+        .is_err());
+
+    // Latest 2 messages returned in chronological oldest->newest order, with role normalized.
+    let latest2 = store.list_ai_messages("default", 2).unwrap();
+    assert_eq!(latest2.len(), 2);
+    assert_eq!(latest2[0].id, "ai-2");
+    assert_eq!(latest2[0].role, "model");
+    assert_eq!(latest2[0].content, "Đã tóm tắt kế hoạch Alpha");
+    assert_eq!(latest2[1].id, "ai-3");
+    assert_eq!(latest2[1].role, "user");
+    assert!(store.list_ai_messages("default", 0).unwrap().is_empty());
+
+    // Raw SQLite row must store encrypted content with zero plaintext leakage.
+    let raw = Connection::open(&db_path).unwrap();
+    let raw_content: String = raw
+        .query_row("SELECT content FROM ai_messages WHERE id = 'ai-1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(raw_content.starts_with(ENC_PREFIX));
+    assert!(!raw_content.contains("Alpha"));
+    drop(raw);
+
+    // Clearing one session leaves other sessions untouched.
+    assert_eq!(store.clear_ai_messages("default").unwrap(), 3);
+    assert!(store.list_ai_messages("default", 10).unwrap().is_empty());
+    assert_eq!(store.list_ai_messages("session-2", 10).unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ai_session_legacy_orphan_messages_backfill_on_list() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-ai-session-legacy-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("ai_legacy.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    let long_first_prompt =
+        "  Phân tích   chi tiết\nkế hoạch triển khai quý IV năm 2026 cho toàn bộ đội ngũ kỹ thuật  ";
+    let long_last_reply = format!(
+        "  Báo cáo\ttổng hợp\n{}",
+        "Nội dung phản hồi dài để kiểm tra cắt ngắn preview sạch sẽ ".repeat(3)
+    );
+    for msg in [
+        AiStoredMessageDto {
+            id: "legacy-1".into(),
+            session_id: "default".into(),
+            role: "user".into(),
+            content: long_first_prompt.into(),
+            model: "gpt-4.1".into(),
+            backend: "openai".into(),
+            ts: 1_700_000_010_000,
+        },
+        AiStoredMessageDto {
+            id: "legacy-2".into(),
+            session_id: "default".into(),
+            role: "assistant".into(),
+            content: "Đã tiếp nhận yêu cầu.".into(),
+            model: "gpt-4.1".into(),
+            backend: "openai".into(),
+            ts: 1_700_000_020_000,
+        },
+        AiStoredMessageDto {
+            id: "legacy-3".into(),
+            session_id: "default".into(),
+            role: "model".into(),
+            content: long_last_reply,
+            model: "gpt-4.1".into(),
+            backend: "openai".into(),
+            ts: 1_700_000_030_000,
+        },
+        AiStoredMessageDto {
+            id: "legacy-model-only-1".into(),
+            session_id: "model-only".into(),
+            role: "model".into(),
+            content: "Xin chào! Tôi có thể giúp gì cho bạn?".into(),
+            model: "gpt-4.1".into(),
+            backend: "openai".into(),
+            ts: 1_700_000_005_000,
+        },
+    ] {
+        store.insert_ai_message(&msg).unwrap();
+    }
+
+    // Simulate a pre-upgrade DB where ai_messages existed before ai_sessions rows were written.
+    let raw = Connection::open(&db_path).unwrap();
+    raw.execute("DELETE FROM ai_sessions", []).unwrap();
+    drop(raw);
+
+    let sessions = store.list_ai_sessions(10).unwrap();
+    assert_eq!(sessions.len(), 2);
+
+    let def = &sessions[0];
+    assert_eq!(def.id, "default");
+    assert_eq!(def.created_ts, 1_700_000_010_000);
+    assert_eq!(def.updated_ts, 1_700_000_030_000);
+    assert_eq!(def.message_count, 3);
+    assert!(def.title.starts_with("Phân tích chi tiết kế hoạch"));
+    assert!(def.title.ends_with('…'));
+    assert!(def.title.chars().count() <= AI_SESSION_AUTO_TITLE_CHARS);
+    assert!(!def.title.contains('\n'));
+    assert!(def.last_preview.starts_with("Báo cáo tổng hợp Nội dung"));
+    assert!(def.last_preview.ends_with('…'));
+    assert!(def.last_preview.chars().count() <= AI_SESSION_PREVIEW_CHARS);
+    assert!(!def.last_preview.contains('\n'));
+    assert!(!def.last_preview.contains('\t'));
+
+    let model_only = &sessions[1];
+    assert_eq!(model_only.id, "model-only");
+    assert_eq!(model_only.title, AI_SESSION_LEGACY_FALLBACK_TITLE);
+    assert_eq!(model_only.created_ts, 1_700_000_005_000);
+    assert_eq!(model_only.updated_ts, 1_700_000_005_000);
+    assert_eq!(model_only.message_count, 1);
+    assert_eq!(
+        model_only.last_preview,
+        "Xin chào! Tôi có thể giúp gì cho bạn?"
+    );
+
+    // Raw SQLite row for backfilled session title must be encrypted on disk.
+    let raw = Connection::open(&db_path).unwrap();
+    let raw_title: String = raw
+        .query_row(
+            "SELECT title FROM ai_sessions WHERE id = 'default'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(raw_title.starts_with(ENC_PREFIX));
+    assert!(!raw_title.contains("Phân tích"));
+    drop(raw);
+
+    // Calling list_ai_sessions again is idempotent.
+    let sessions_again = store.list_ai_sessions(10).unwrap();
+    assert_eq!(sessions_again, sessions);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ai_session_create_auto_title_rename_preview_and_delete() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-ai-session-crud-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("ai_sessions.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    // Validation errors on create_ai_session.
+    assert!(store
+        .create_ai_session("   ", "Hợp lệ", 1_700_000_000_000)
+        .is_err());
+    let too_long_id = "s".repeat(AI_SESSION_MAX_ID_CHARS + 1);
+    assert!(store
+        .create_ai_session(&too_long_id, "Hợp lệ", 1_700_000_000_000)
+        .is_err());
+
+    // Empty title defaults to "Cuộc trò chuyện mới".
+    let s1 = store
+        .create_ai_session("sess-1", "   ", 1_700_000_001_000)
+        .unwrap();
+    assert_eq!(s1.id, "sess-1");
+    assert_eq!(s1.title, AI_SESSION_DEFAULT_TITLE);
+    assert_eq!(s1.created_ts, 1_700_000_001_000);
+    assert_eq!(s1.updated_ts, 1_700_000_001_000);
+    assert_eq!(s1.message_count, 0);
+    assert_eq!(s1.last_preview, "");
+
+    // Overlong title on create is truncated cleanly to 120 chars.
+    let long_custom_title = "Đ".repeat(AI_SESSION_MAX_TITLE_CHARS + 30);
+    let s_long = store
+        .create_ai_session("sess-long", &long_custom_title, 1_700_000_000_500)
+        .unwrap();
+    assert_eq!(s_long.title.chars().count(), AI_SESSION_MAX_TITLE_CHARS);
+
+    // Duplicate create with empty title preserves existing custom title.
+    let s_long_dup = store
+        .create_ai_session("sess-long", "", 1_700_000_009_999)
+        .unwrap();
+    assert_eq!(s_long_dup.title, s_long.title);
+    assert_eq!(s_long_dup.created_ts, 1_700_000_000_500);
+
+    // Model message first keeps placeholder title but bumps updated_ts.
+    store
+        .insert_ai_message(&AiStoredMessageDto {
+            id: "m-1".into(),
+            session_id: "sess-1".into(),
+            role: "assistant".into(),
+            content: "Chào bạn, hãy đặt câu hỏi!".into(),
+            model: "m1".into(),
+            backend: "b1".into(),
+            ts: 1_700_000_002_000,
+        })
+        .unwrap();
+    let after_model = store.list_ai_sessions(10).unwrap();
+    let s1_after_model = after_model.iter().find(|s| s.id == "sess-1").unwrap();
+    assert_eq!(s1_after_model.title, AI_SESSION_DEFAULT_TITLE);
+    assert_eq!(s1_after_model.updated_ts, 1_700_000_002_000);
+    assert_eq!(s1_after_model.message_count, 1);
+
+    // First user message upgrades placeholder title to single-line <= 48 chars with ellipsis.
+    store
+        .insert_ai_message(&AiStoredMessageDto {
+            id: "m-2".into(),
+            session_id: "sess-1".into(),
+            role: "user".into(),
+            content: "  Tóm tắt\nnhanh danh sách công việc ưu tiên trong tuần tới giúp mình nhé! "
+                .into(),
+            model: "m1".into(),
+            backend: "b1".into(),
+            ts: 1_700_000_003_000,
+        })
+        .unwrap();
+    let after_first_user = store.list_ai_sessions(10).unwrap();
+    let s1_upgraded = after_first_user.iter().find(|s| s.id == "sess-1").unwrap();
+    assert!(s1_upgraded.title.starts_with("Tóm tắt nhanh danh sách"));
+    assert!(s1_upgraded.title.ends_with('…'));
+    assert!(s1_upgraded.title.chars().count() <= AI_SESSION_AUTO_TITLE_CHARS);
+    assert!(!s1_upgraded.title.contains('\n'));
+    assert_eq!(s1_upgraded.updated_ts, 1_700_000_003_000);
+    let auto_title = s1_upgraded.title.clone();
+
+    // Second user message preserves auto-upgraded title and updates last_preview + count.
+    let long_followup = format!(
+        "Câu hỏi tiếp theo:\n{}",
+        "Chi tiết hạng mục số một cần kiểm tra kỹ lưỡng ".repeat(3)
+    );
+    store
+        .insert_ai_message(&AiStoredMessageDto {
+            id: "m-3".into(),
+            session_id: "sess-1".into(),
+            role: "user".into(),
+            content: long_followup,
+            model: "m1".into(),
+            backend: "b1".into(),
+            ts: 1_700_000_004_000,
+        })
+        .unwrap();
+    let after_second_user = store.list_ai_sessions(10).unwrap();
+    let s1_second = after_second_user.iter().find(|s| s.id == "sess-1").unwrap();
+    assert_eq!(s1_second.title, auto_title);
+    assert_eq!(s1_second.message_count, 3);
+    assert_eq!(s1_second.updated_ts, 1_700_000_004_000);
+    assert!(s1_second.last_preview.starts_with("Câu hỏi tiếp theo: Chi tiết"));
+    assert!(s1_second.last_preview.ends_with('…'));
+    assert!(s1_second.last_preview.chars().count() <= AI_SESSION_PREVIEW_CHARS);
+
+    // Inserting into an unseen session auto-creates an ai_sessions entry.
+    store
+        .insert_ai_message(&AiStoredMessageDto {
+            id: "m-s2-1".into(),
+            session_id: "sess-2".into(),
+            role: "user".into(),
+            content: "Viết email cảm ơn khách hàng".into(),
+            model: "m1".into(),
+            backend: "b1".into(),
+            ts: 1_700_000_010_000,
+        })
+        .unwrap();
+
+    // Rename validation and happy path.
+    assert!(store.rename_ai_session("", "Hợp lệ").is_err());
+    assert!(store.rename_ai_session("sess-1", "   ").is_err());
+    assert!(store
+        .rename_ai_session("sess-1", &"A".repeat(AI_SESSION_MAX_TITLE_CHARS + 1))
+        .is_err());
+    assert!(store.rename_ai_session("non-existent", "Hợp lệ").is_err());
+
+    let renamed = store
+        .rename_ai_session("sess-1", "  Bí mật Kế hoạch   Phát hành 2026  ")
+        .unwrap();
+    assert_eq!(renamed.id, "sess-1");
+    assert_eq!(renamed.title, "Bí mật Kế hoạch Phát hành 2026");
+    assert_eq!(renamed.created_ts, 1_700_000_001_000);
+    assert_eq!(renamed.updated_ts, 1_700_000_004_000);
+    assert_eq!(renamed.message_count, 3);
+    assert_eq!(renamed.last_preview, s1_second.last_preview);
+
+    // Raw SQLite title must be encrypted with zero plaintext leakage.
+    let raw = Connection::open(&db_path).unwrap();
+    let raw_title: String = raw
+        .query_row(
+            "SELECT title FROM ai_sessions WHERE id = 'sess-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(raw_title.starts_with(ENC_PREFIX));
+    assert!(!raw_title.contains("Phát hành"));
+    assert!(!raw_title.contains("2026"));
+    drop(raw);
+
+    // Ordering is updated_ts DESC, id DESC; limit is respected.
+    assert!(store.list_ai_sessions(0).unwrap().is_empty());
+    let top1 = store.list_ai_sessions(1).unwrap();
+    assert_eq!(top1.len(), 1);
+    assert_eq!(top1[0].id, "sess-2");
+    assert_eq!(top1[0].title, "Viết email cảm ơn khách hàng");
+
+    let all = store.list_ai_sessions(10).unwrap();
+    let ids: Vec<&str> = all.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, vec!["sess-2", "sess-1", "sess-long"]);
+
+    // clear_ai_messages keeps the ai_sessions row intact with 0 messages and empty preview.
+    assert_eq!(store.clear_ai_messages("sess-1").unwrap(), 3);
+    let after_clear = store.list_ai_sessions(10).unwrap();
+    let s1_cleared = after_clear.iter().find(|s| s.id == "sess-1").unwrap();
+    assert_eq!(s1_cleared.title, "Bí mật Kế hoạch Phát hành 2026");
+    assert_eq!(s1_cleared.message_count, 0);
+    assert_eq!(s1_cleared.last_preview, "");
+
+    // delete_ai_session removes messages and session row without touching other sessions.
+    assert_eq!(store.delete_ai_session("sess-2").unwrap(), 1);
+    assert!(store.list_ai_messages("sess-2", 10).unwrap().is_empty());
+    let remaining = store.list_ai_sessions(10).unwrap();
+    let remaining_ids: Vec<&str> = remaining.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(remaining_ids, vec!["sess-1", "sess-long"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_unread_messages_for_summary_respects_watermark_and_fallback() {
+    let dir =
+        std::env::temp_dir().join(format!("teza-store-unread-sum-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("unread_sum.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    let make_msg = |tid: &str, id: &str, ts: i64, outgoing: bool, recalled: bool| MessageDto {
+        msg_id: id.into(),
+        cli_msg_id: None,
+        thread_id: tid.into(),
+        sender_id: if outgoing { "me".into() } else { "peer".into() },
+        sender_name: if outgoing { "Bạn".into() } else { "An".into() },
+        text: format!("Nội dung {id}"),
+        msg_type: "chat.text".into(),
+        ts,
+        is_outgoing: outgoing,
+        is_recalled: recalled,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: None,
+        attachment_name: None,
+    };
+
+    // Thread A: last_read_in_ts > 0 -> returns non-recalled messages strictly after watermark,
+    // chronological oldest->newest, capped to latest max_count.
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t-wm".into(),
+            title: "Nhóm A".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Group,
+            last_preview: "hi".into(),
+            last_ts: 1_700_000_050_000,
+            unread_count: 3,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 1_700_000_020_000,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    for (id, ts, out, rec) in [
+        ("m1", 1_700_000_010_000, false, false),
+        ("m2", 1_700_000_020_000, false, false),
+        ("m3", 1_700_000_030_000, false, false),
+        ("m4", 1_700_000_035_000, true, false),
+        ("m5", 1_700_000_040_000, false, true),
+        ("m6", 1_700_000_050_000, false, false),
+    ] {
+        store
+            .upsert_message(&make_msg("t-wm", id, ts, out, rec))
+            .unwrap();
+    }
+
+    let unread = store.list_unread_messages_for_summary("t-wm", 20).unwrap();
+    let ids: Vec<&str> = unread.iter().map(|m| m.msg_id.as_str()).collect();
+    assert_eq!(ids, vec!["m3", "m4", "m6"]);
+
+    let capped = store.list_unread_messages_for_summary("t-wm", 2).unwrap();
+    let capped_ids: Vec<&str> = capped.iter().map(|m| m.msg_id.as_str()).collect();
+    assert_eq!(capped_ids, vec!["m4", "m6"]);
+
+    // Thread B: last_read_in_ts == 0 -> returns min(max(unread_count, 10), max_count) incoming.
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t-zero".into(),
+            title: "Nhóm B".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Group,
+            last_preview: "hi".into(),
+            last_ts: 1_700_000_200_000,
+            unread_count: 3,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    for i in 1..=15_i64 {
+        store
+            .upsert_message(&make_msg(
+                "t-zero",
+                &format!("in-{i:02}"),
+                1_700_000_000_000 + i * 1_000,
+                false,
+                false,
+            ))
+            .unwrap();
+    }
+    store
+        .upsert_message(&make_msg("t-zero", "out-1", 1_700_000_099_000, true, false))
+        .unwrap();
+
+    let fallback10 = store.list_unread_messages_for_summary("t-zero", 40).unwrap();
+    assert_eq!(fallback10.len(), 10);
+    assert_eq!(fallback10[0].msg_id, "in-06");
+    assert_eq!(fallback10[9].msg_id, "in-15");
+    assert!(fallback10.iter().all(|m| !m.is_outgoing));
+
+    // Capped below 10 when max_count < 10
+    let fallback5 = store.list_unread_messages_for_summary("t-zero", 5).unwrap();
+    assert_eq!(fallback5.len(), 5);
+    assert_eq!(fallback5[0].msg_id, "in-11");
+    assert_eq!(fallback5[4].msg_id, "in-15");
+
+    // Thread C: watermark caught up & unread_count == 0 -> empty; if unread_count > 0 -> fallback.
+    store.mark_thread_read("t-wm").unwrap();
+    assert!(store
+        .list_unread_messages_for_summary("t-wm", 20)
+        .unwrap()
+        .is_empty());
+    store
+        .conn
+        .execute(
+            "UPDATE threads SET unread_count = 2 WHERE id = 't-wm'",
+            [],
+        )
+        .unwrap();
+    let marked_unread = store.list_unread_messages_for_summary("t-wm", 20).unwrap();
+    assert!(!marked_unread.is_empty());
+    assert!(marked_unread.iter().all(|m| !m.is_outgoing));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compute_next_occurrence_ts_handles_once_daily_weekly_and_monthly_rollover() {
+    let jan31_2026 = DateTime::parse_from_rfc3339("2026-01-31T09:30:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let feb28_2026 = DateTime::parse_from_rfc3339("2026-02-28T09:30:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let mar31_2026 = DateTime::parse_from_rfc3339("2026-03-31T09:30:00Z")
+        .unwrap()
+        .timestamp_millis();
+
+    assert_eq!(
+        compute_next_occurrence_in_tz(&Utc, jan31_2026, Some(31), "once", jan31_2026),
+        None
+    );
+    assert_eq!(
+        compute_next_occurrence_in_tz(&Utc, jan31_2026, Some(31), "daily", jan31_2026),
+        Some(jan31_2026 + DAY_MS)
+    );
+    // Catch-up past 3.5 days jumps straight to day +4 at same wall time.
+    assert_eq!(
+        compute_next_occurrence_in_tz(
+            &Utc,
+            jan31_2026,
+            Some(31),
+            "daily",
+            jan31_2026 + 3 * DAY_MS + 10_000
+        ),
+        Some(jan31_2026 + 4 * DAY_MS)
+    );
+    assert_eq!(
+        compute_next_occurrence_in_tz(&Utc, jan31_2026, Some(31), "weekly", jan31_2026),
+        Some(jan31_2026 + WEEK_MS)
+    );
+    // Monthly rollover clamps Jan 31 -> Feb 28 (non-leap 2026).
+    assert_eq!(
+        compute_next_occurrence_in_tz(
+            &Utc,
+            jan31_2026,
+            Some(31),
+            "monthly",
+            jan31_2026 + 1_000
+        ),
+        Some(feb28_2026)
+    );
+    // Catch-up past Feb 28 preserves anchor day 31 -> Mar 31!
+    assert_eq!(
+        compute_next_occurrence_in_tz(
+            &Utc,
+            jan31_2026,
+            Some(31),
+            "monthly",
+            feb28_2026 + 60_000
+        ),
+        Some(mar31_2026)
+    );
+    // Leap year 2028: Jan 31 -> Feb 29.
+    let jan31_2028 = DateTime::parse_from_rfc3339("2028-01-31T08:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let feb29_2028 = DateTime::parse_from_rfc3339("2028-02-29T08:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(
+        compute_next_occurrence_in_tz(&Utc, jan31_2028, Some(31), "monthly", jan31_2028),
+        Some(feb29_2028)
+    );
+
+    // Local-timezone convenience wrapper matches local calendar wall-clock time.
+    let local_jan31 = resolve_local_datetime_in_tz(
+        &Local,
+        NaiveDate::from_ymd_opt(2026, 1, 31)
+            .unwrap()
+            .and_hms_opt(9, 30, 0)
+            .unwrap(),
+    )
+    .unwrap()
+    .timestamp_millis();
+    let local_feb28 = resolve_local_datetime_in_tz(
+        &Local,
+        NaiveDate::from_ymd_opt(2026, 2, 28)
+            .unwrap()
+            .and_hms_opt(9, 30, 0)
+            .unwrap(),
+    )
+    .unwrap()
+    .timestamp_millis();
+    let local_mar31 = resolve_local_datetime_in_tz(
+        &Local,
+        NaiveDate::from_ymd_opt(2026, 3, 31)
+            .unwrap()
+            .and_hms_opt(9, 30, 0)
+            .unwrap(),
+    )
+    .unwrap()
+    .timestamp_millis();
+    assert_eq!(compute_next_occurrence_ts(local_jan31, "once", local_jan31), None);
+    assert_eq!(
+        compute_next_occurrence_ts(local_jan31, "monthly", local_jan31 + 1_000),
+        Some(local_feb28)
+    );
+    assert_eq!(
+        compute_next_occurrence_ts_with_anchor(
+            local_feb28,
+            Some(31),
+            "monthly",
+            local_feb28 + 1_000
+        ),
+        Some(local_mar31)
+    );
+}
+
+#[test]
+fn scheduled_messages_encrypted_atomic_claim_recovery_recurrence_and_misfire() {
+    let dir = std::env::temp_dir().join(format!("teza-store-sched-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("sched.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    // Seed a thread to test auto-resolution of thread_title & thread_kind.
+    store
+        .upsert_thread(&ThreadDto {
+            id: "grp-ops".into(),
+            title: "Nhóm Vận Hành Mật".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Group,
+            last_preview: String::new(),
+            last_ts: 1_700_000_000_000,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+
+    let base_ts = 1_750_000_000_000_i64;
+    let s1 = store
+        .create_scheduled_message(&NewScheduledMessageInput {
+            thread_id: "grp-ops".into(),
+            thread_title: String::new(),
+            thread_kind: String::new(),
+            text: "Báo cáo doanh thu mật 999".into(),
+            attachment_path: r"J:\secret\report.pdf".into(),
+            send_at_ts: base_ts,
+            recurrence: "once".into(),
+            misfire_policy: "ask".into(),
+            misfire_grace_secs: 600,
+        })
+        .unwrap();
+    assert_eq!(s1.thread_title, "Nhóm Vận Hành Mật");
+    assert_eq!(s1.thread_kind, "group");
+    assert_eq!(s1.status, "pending");
+
+    let s2 = store
+        .create_scheduled_message(&NewScheduledMessageInput {
+            thread_id: "u-bob".into(),
+            thread_title: "Bob".into(),
+            thread_kind: "direct".into(),
+            text: "Chào buổi sáng".into(),
+            attachment_path: String::new(),
+            send_at_ts: base_ts + 5_000,
+            recurrence: "daily".into(),
+            misfire_policy: "skip".into(),
+            misfire_grace_secs: 300,
+        })
+        .unwrap();
+
+    let s3 = store
+        .create_scheduled_message(&NewScheduledMessageInput {
+            thread_id: "u-future".into(),
+            thread_title: "Future".into(),
+            thread_kind: "direct".into(),
+            text: "Tương lai".into(),
+            attachment_path: String::new(),
+            send_at_ts: base_ts + 60_000,
+            recurrence: "once".into(),
+            misfire_policy: "send_on_resume".into(),
+            misfire_grace_secs: 600,
+        })
+        .unwrap();
+
+    // Raw SQLite verification: all sensitive fields MUST be encrypted on disk.
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let (rt, rtxt, ratt, rerr): (String, String, String, String) = raw
+            .query_row(
+                "SELECT thread_title, text, attachment_path, last_error FROM scheduled_messages WHERE id = ?1",
+                params![&s1.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert!(rt.starts_with(ENC_PREFIX) && !rt.contains("Vận Hành"));
+        assert!(rtxt.starts_with(ENC_PREFIX) && !rtxt.contains("999"));
+        assert!(ratt.starts_with(ENC_PREFIX) && !ratt.contains("report.pdf"));
+        assert!(rerr.starts_with(ENC_PREFIX));
+    }
+
+    // Update s1 text before sending.
+    let updated = store
+        .update_scheduled_message(
+            &s1.id,
+            &UpdateScheduledMessageInput {
+                text: Some("Báo cáo đã cập nhật".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.text, "Báo cáo đã cập nhật");
+    assert_eq!(store.next_pending_schedule_ts().unwrap(), Some(base_ts));
+
+    // Atomic claim: claims s1 & s2, leaves s3 pending; second call returns empty!
+    let claimed = store
+        .claim_due_scheduled_messages(base_ts + 10_000, 10)
+        .unwrap();
+    let claimed_ids: Vec<&str> = claimed.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(claimed_ids, vec![s1.id.as_str(), s2.id.as_str()]);
+    assert!(claimed.iter().all(|c| c.status == "sending"));
+    assert!(store
+        .claim_due_scheduled_messages(base_ts + 10_000, 10)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store.next_pending_schedule_ts().unwrap(),
+        Some(base_ts + 60_000)
+    );
+
+    // Crash recovery: s1 (retry 0) -> pending (retry 1); force s2 retry_count=2 -> failed!
+    store
+        .conn
+        .execute(
+            "UPDATE scheduled_messages SET retry_count = 2 WHERE id = ?1",
+            params![&s2.id],
+        )
+        .unwrap();
+    let recovered = store
+        .recover_stuck_sending_schedules(base_ts + 15_000)
+        .unwrap();
+    assert_eq!(recovered, 2);
+    let s1_rec = store.get_scheduled_message(&s1.id).unwrap().unwrap();
+    assert_eq!(s1_rec.status, "pending");
+    assert_eq!(s1_rec.retry_count, 1);
+    let s2_rec = store.get_scheduled_message(&s2.id).unwrap().unwrap();
+    assert_eq!(s2_rec.status, "failed");
+    assert_eq!(s2_rec.retry_count, 3);
+
+    // 1-click reschedule_now on failed s2 sets next_attempt_ts + bypass_misfire WITHOUT
+    // overwriting canonical send_at_ts!
+    let s2_now = store
+        .reschedule_now(&s2.id, base_ts + 20_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(s2_now.status, "pending");
+    assert_eq!(s2_now.send_at_ts, base_ts + 5_000);
+    assert_eq!(s2_now.next_attempt_ts, Some(base_ts + 20_000));
+    assert!(s2_now.bypass_misfire);
+    assert_eq!(s2_now.retry_count, 0);
+    assert!(s2_now.last_error.is_empty());
+
+    // Complete recurring s2 -> advances from canonical send_at_ts (base_ts + 5_000), clearing
+    // next_attempt_ts & bypass_misfire!
+    let expected_s2_next1 =
+        compute_next_occurrence_ts(base_ts + 5_000, "daily", base_ts + 20_000).unwrap();
+    let s2_done = store
+        .complete_scheduled_message(&s2.id, base_ts + 20_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(s2_done.status, "pending");
+    assert_eq!(s2_done.send_at_ts, expected_s2_next1);
+    assert_eq!(s2_done.next_attempt_ts, None);
+    assert!(!s2_done.bypass_misfire);
+    assert_eq!(s2_done.sent_at_ts, base_ts + 20_000);
+
+    // Misfire "skip" on recurring s2 -> advances another day & stays pending!
+    let skip_now = expected_s2_next1 + 700_000;
+    let expected_s2_next2 =
+        compute_next_occurrence_ts(expected_s2_next1, "daily", skip_now).unwrap();
+    let s2_skipped = store
+        .mark_scheduled_message_missed(&s2.id, "Bỏ qua do tắt máy", skip_now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(s2_skipped.status, "pending");
+    assert_eq!(s2_skipped.send_at_ts, expected_s2_next2);
+    assert_eq!(s2_skipped.next_attempt_ts, None);
+    assert!(!s2_skipped.bypass_misfire);
+
+    // Retry on s1 sets next_attempt_ts WITHOUT overwriting canonical send_at_ts;
+    // then mark missed ("ask"), then reschedule_now, then complete ("once" -> sent).
+    let s1_retry = store
+        .fail_or_retry_scheduled_message(
+            &s1.id,
+            "Lỗi mạng tạm thời",
+            Some(base_ts + 50_000),
+            base_ts + 20_000,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(s1_retry.status, "pending");
+    assert_eq!(s1_retry.send_at_ts, base_ts);
+    assert_eq!(s1_retry.next_attempt_ts, Some(base_ts + 50_000));
+    assert_eq!(s1_retry.retry_count, 2);
+
+    let s1_missed = store
+        .mark_scheduled_message_missed(&s1.id, "Quá hạn chờ xác nhận", base_ts + 2_000_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(s1_missed.status, "missed");
+
+    let err_list = store
+        .list_scheduled_messages(Some("failed,missed"), 50)
+        .unwrap();
+    assert_eq!(err_list.len(), 1);
+    assert_eq!(err_list[0].id, s1.id);
+
+    let _ = store.reschedule_now(&s1.id, base_ts + 2_001_000).unwrap();
+    let s1_sent = store
+        .complete_scheduled_message(&s1.id, base_ts + 2_002_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(s1_sent.status, "sent");
+    assert_eq!(s1_sent.sent_at_ts, base_ts + 2_002_000);
+
+    // Cancel & delete s3
+    assert!(store.cancel_scheduled_message(&s3.id).unwrap());
+    assert_eq!(
+        store.get_scheduled_message(&s3.id).unwrap().unwrap().status,
+        "cancelled"
+    );
+    assert!(store.delete_scheduled_message(&s3.id).unwrap());
+    assert!(store.get_scheduled_message(&s3.id).unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn api_clients_hash_only_verification_audit_cap_and_idempotency_ttl() {
+    let dir = std::env::temp_dir().join(format!("teza-store-localapi-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("localapi.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    // Token generation & hashing
+    let t1 = generate_api_token().unwrap();
+    let t2 = generate_api_token().unwrap();
+    assert!(t1.starts_with("teza_"));
+    assert_eq!(t1.len(), 48);
+    assert_ne!(t1, t2);
+    let h1 = hash_api_token(&t1);
+    assert_eq!(h1.len(), 64);
+    assert!(h1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+    // Create client
+    let created = store
+        .create_api_client(
+            "n8n Workflow",
+            &["send".into(), "read_threads".into()],
+            &["t-1".into(), "t-2".into(), "t-1".into()],
+            30,
+        )
+        .unwrap();
+    assert!(created.raw_token.starts_with("teza_"));
+    assert_eq!(created.client.allowed_thread_ids, vec!["t-1", "t-2"]);
+    assert_eq!(created.client.rate_limit_per_min, 30);
+    // Debug redacts raw_token!
+    assert!(!format!("{created:?}").contains(&created.raw_token));
+
+    // Raw SQLite stores ONLY SHA-256 hash, never raw_token!
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let (stored_hash, stored_prefix): (String, String) = raw
+            .query_row(
+                "SELECT token_hash, token_prefix FROM api_clients WHERE id = ?1",
+                params![&created.client.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_hash, hash_api_token(&created.raw_token));
+        assert_ne!(stored_hash, created.raw_token);
+        assert!(stored_prefix.len() <= 12);
+        assert_ne!(stored_prefix, created.raw_token);
+    }
+
+    // Verify token updates last_used_at; invalid/disabled tokens return None.
+    let verified = store
+        .verify_api_token(&created.raw_token, 1_750_000_010_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verified.id, created.client.id);
+    assert_eq!(verified.last_used_at, 1_750_000_010_000);
+    assert!(store
+        .verify_api_token("teza_wrong_token", 1_750_000_020_000)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .verify_api_token(&format!(" {} ", created.raw_token), 1_750_000_020_000)
+        .unwrap()
+        .is_none());
+
+    // Disable client -> token immediately rejected.
+    let disabled = store
+        .update_api_client(&created.client.id, Some(false), None, None, None)
+        .unwrap()
+        .unwrap();
+    assert!(!disabled.enabled);
+    assert!(store
+        .verify_api_token(&created.raw_token, 1_750_000_030_000)
+        .unwrap()
+        .is_none());
+
+    // Re-enable & update scopes/rate_limit
+    let reenabled = store
+        .update_api_client(
+            &created.client.id,
+            Some(true),
+            Some(&["schedule".into()]),
+            Some(&[]),
+            Some(45),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(reenabled.enabled);
+    assert_eq!(reenabled.scopes, vec!["schedule"]);
+    assert!(reenabled.allowed_thread_ids.is_empty());
+    assert_eq!(reenabled.rate_limit_per_min, 45);
+    assert_eq!(store.list_api_clients().unwrap().len(), 1);
+
+    // Idempotency: encrypted on disk, TTL check, and >24h auto-prune.
+    let t0 = 1_750_000_000_000_i64;
+    store
+        .put_api_idempotency(
+            &created.client.id,
+            "idem-old",
+            200,
+            r#"{"ok":true,"secret":"payload-old"}"#,
+            t0,
+        )
+        .unwrap();
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let enc_resp: String = raw
+            .query_row(
+                "SELECT response_json FROM api_idempotency WHERE idem_key = 'idem-old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(enc_resp.starts_with(ENC_PREFIX));
+        assert!(!enc_resp.contains("payload-old"));
+    }
+    assert_eq!(
+        store
+            .get_api_idempotency(&created.client.id, "idem-old", 60_000, t0 + 30_000)
+            .unwrap(),
+        Some((200, r#"{"ok":true,"secret":"payload-old"}"#.to_string()))
+    );
+    // Expired TTL -> returns None
+    assert_eq!(
+        store
+            .get_api_idempotency(&created.client.id, "idem-old", 60_000, t0 + 60_001)
+            .unwrap(),
+        None
+    );
+
+    // Re-insert old key and confirm put > 24h later prunes it while keeping fresh key.
+    store
+        .put_api_idempotency(&created.client.id, "idem-stale", 200, r#"{"old":1}"#, t0)
+        .unwrap();
+    store
+        .put_api_idempotency(
+            &created.client.id,
+            "idem-fresh",
+            201,
+            r#"{"fresh":1}"#,
+            t0 + DAY_MS + 10_000,
+        )
+        .unwrap();
+    assert!(store
+        .get_api_idempotency(
+            &created.client.id,
+            "idem-stale",
+            2 * DAY_MS,
+            t0 + DAY_MS + 10_000
+        )
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store
+            .get_api_idempotency(
+                &created.client.id,
+                "idem-fresh",
+                DAY_MS,
+                t0 + DAY_MS + 20_000
+            )
+            .unwrap(),
+        Some((201, r#"{"fresh":1}"#.to_string()))
+    );
+
+    // Audit logs: encrypted detail + 500-row cap + clear.
+    for i in 1..=510_i64 {
+        store
+            .append_api_audit_log(
+                &created.client.id,
+                "n8n Workflow",
+                "POST",
+                "/v1/messages/send",
+                "t-1",
+                200,
+                "ok",
+                &format!("Chi tiết bí mật #{i}"),
+                t0 + i * 1_000,
+            )
+            .unwrap();
+    }
+    let logs = store.list_api_audit_logs(600).unwrap();
+    assert_eq!(logs.len(), 500);
+    assert_eq!(logs[0].detail, "Chi tiết bí mật #510");
+    assert_eq!(logs[499].detail, "Chi tiết bí mật #11");
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let raw_detail: String = raw
+            .query_row(
+                "SELECT detail FROM api_audit_logs ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(raw_detail.starts_with(ENC_PREFIX));
+        assert!(!raw_detail.contains("bí mật"));
+    }
+    assert_eq!(store.clear_api_audit_logs().unwrap(), 500);
+    assert!(store.list_api_audit_logs(10).unwrap().is_empty());
+
+    // Delete client cleans up client & idempotency rows.
+    assert!(store.delete_api_client(&created.client.id).unwrap());
+    assert!(store
+        .verify_api_token(&created.raw_token, t0 + DAY_MS + 30_000)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_api_idempotency(&created.client.id, "idem-fresh", DAY_MS, t0 + DAY_MS + 30_000)
+        .unwrap()
+        .is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_media_original_name_by_hash_prefers_primary_and_skips_empty_names() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-media-name-hash-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("media_name_hash.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    // Empty / unknown hash returns None.
+    assert_eq!(store.find_media_original_name_by_hash("").unwrap(), None);
+    assert_eq!(
+        store.find_media_original_name_by_hash("missing-hash").unwrap(),
+        None
+    );
+
+    // Non-primary variant with name + newer primary row with blank name -> skips blank primary,
+    // returns non-empty name; once a real primary name exists, prefers primary over newer thumb.
+    let hash = "uh-photo-abc123";
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: "t-1".into(),
+            msg_id: "m-1".into(),
+            variant: "thumb".into(),
+            url_hash: hash.into(),
+            sha256: None,
+            original_name: Some("fallback_thumb.webp".into()),
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: 5_000,
+        })
+        .unwrap();
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: "t-1".into(),
+            msg_id: "m-2".into(),
+            variant: "primary".into(),
+            url_hash: hash.into(),
+            sha256: None,
+            original_name: Some("   ".into()),
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: 6_000,
+        })
+        .unwrap();
+    assert_eq!(
+        store.find_media_original_name_by_hash(hash).unwrap(),
+        Some("fallback_thumb.webp".to_string())
+    );
+
+    // Add primary row with actual original filename -> preferred even if thumb has newer ts.
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: "t-2".into(),
+            msg_id: "m-3".into(),
+            variant: "primary".into(),
+            url_hash: hash.into(),
+            sha256: None,
+            original_name: Some("bao_cao_2026.11.26.png".into()),
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: 4_000,
+        })
+        .unwrap();
+    assert_eq!(
+        store.find_media_original_name_by_hash(hash).unwrap(),
+        Some("bao_cao_2026.11.26.png".to_string())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn search_messages_supports_korean_substrings_nfd_nfc_choseong_and_vietnamese() {
+    let dir = std::env::temp_dir().join(format!(
+        "litechat-store-ko-search-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("ko_search.db");
+
+    {
+        let mut store = MessageStore::open(&db_path).unwrap();
+        let msgs = [
+            MessageDto {
+                msg_id: "ko-1".into(),
+                cli_msg_id: None,
+                thread_id: "t-ko".into(),
+                sender_id: "u-kim".into(),
+                sender_name: "김민수".into(),
+                text: "김부장님께 보고서 보냈습니다".into(),
+                msg_type: "chat.text".into(),
+                ts: 1_700_000_100_000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            },
+            MessageDto {
+                msg_id: "ko-2".into(),
+                cli_msg_id: None,
+                thread_id: "t-ko".into(),
+                sender_id: "u-park".into(),
+                sender_name: "박지영".into(),
+                text: "회의실에서 만나요".into(),
+                msg_type: "chat.text".into(),
+                ts: 1_700_000_200_000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            },
+            MessageDto {
+                msg_id: "ko-3".into(),
+                cli_msg_id: None,
+                thread_id: "t-ko".into(),
+                sender_id: "u-kim".into(),
+                // Stored as NFD Hangul Jamo for "김민수" + "오늘보고서"
+                sender_name: "\u{1100}\u{1175}\u{11B7}\u{1106}\u{1175}\u{11AB}\u{1109}\u{116E}"
+                    .into(),
+                text: "\u{110B}\u{1169}\u{1102}\u{1173}\u{11AF}\u{1107}\u{1169}\u{1100}\u{1169}\u{1109}\u{1165} 확인 부탁드립니다"
+                    .into(),
+                msg_type: "chat.text".into(),
+                ts: 1_700_000_300_000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            },
+            MessageDto {
+                msg_id: "vi-1".into(),
+                cli_msg_id: None,
+                thread_id: "t-vi".into(),
+                sender_id: "u-minh".into(),
+                // Stored with NFD Vietnamese diacritics
+                sender_name: "Nguy\u{0065}\u{0302}\u{0303}n V\u{0061}\u{0306}n Minh".into(),
+                text: "Đà Nẵng báo cáo tiến độ dự án".into(),
+                msg_type: "chat.text".into(),
+                ts: 1_700_000_400_000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            },
+        ];
+        for m in &msgs {
+            store.upsert_message(m).unwrap();
+        }
+
+        // 1. Korean agglutinative compound substring search
+        let bujang = store.search_messages("부장", 20).unwrap();
+        assert_eq!(
+            bujang.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["ko-1"]
+        );
+
+        let sil = store.search_messages("실", 20).unwrap();
+        assert_eq!(
+            sil.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["ko-2"]
+        );
+
+        // "보고서" matches both "오늘보고서" (ko-3, newer) and "보고서" (ko-1, older) without duplicates
+        let bogoseo = store.search_messages("보고서", 20).unwrap();
+        assert_eq!(
+            bogoseo.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["ko-3", "ko-1"]
+        );
+
+        // 2. NFD Hangul query ("부장" in NFD) matches NFC stored message
+        let nfd_bujang = "\u{1107}\u{116E}\u{110C}\u{1161}\u{11BC}";
+        let nfd_hits = store.search_messages(nfd_bujang, 20).unwrap();
+        assert_eq!(
+            nfd_hits.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["ko-1"]
+        );
+
+        // NFC query ("오늘보고서") matches NFD stored message (ko-3)
+        let nfc_hits = store.search_messages("오늘보고서", 20).unwrap();
+        assert_eq!(
+            nfc_hits.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["ko-3"]
+        );
+
+        // 3. Korean Choseong search:
+        //    - "ㅎㅇ" matches both "확인" (ko-3, newer) and "회의실" (ko-2, older)
+        //    - "ㅎㅇㅅ" uniquely matches "회의실" (ko-2)
+        //    - "ㄱㅁㅅ" matches sender "김민수" (ko-3, ko-1)
+        let cho_hy = store.search_messages("ㅎㅇ", 20).unwrap();
+        assert_eq!(
+            cho_hy
+                .iter()
+                .map(|m| m.msg_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ko-3", "ko-2"]
+        );
+
+        let cho_meeting = store.search_messages("ㅎㅇㅅ", 20).unwrap();
+        assert_eq!(
+            cho_meeting
+                .iter()
+                .map(|m| m.msg_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ko-2"]
+        );
+
+        let cho_sender = store.search_messages("ㄱㅁㅅ", 20).unwrap();
+        assert_eq!(
+            cho_sender
+                .iter()
+                .map(|m| m.msg_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ko-3", "ko-1"]
+        );
+
+        // Mixed Choseong + Hangul multi-token AND
+        let cho_mixed = store.search_messages("ㄱㅁㅅ 오늘", 20).unwrap();
+        assert_eq!(
+            cho_mixed
+                .iter()
+                .map(|m| m.msg_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ko-3"]
+        );
+
+        // 4. Vietnamese NFC + NFD accent-insensitive search
+        let vi_ascii = store.search_messages("nguyen minh da nang", 20).unwrap();
+        assert_eq!(
+            vi_ascii.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["vi-1"]
+        );
+        let vi_nfd = store
+            .search_messages("Ba\u{0301}o ca\u{0301}o ti\u{0065}\u{0302}\u{0301}n", 20)
+            .unwrap();
+        assert_eq!(
+            vi_nfd.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["vi-1"]
+        );
+    }
+
+    // Re-open DB to verify `rebuild_in_memory_fts` preserves NFD->NFC Hangul & Choseong search
+    {
+        let store = MessageStore::open(&db_path).unwrap();
+        assert_eq!(
+            store
+                .search_messages("보고서", 20)
+                .unwrap()
+                .iter()
+                .map(|m| m.msg_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ko-3", "ko-1"]
+        );
+        assert_eq!(
+            store
+                .search_messages("ㅎㅇㅅ", 20)
+                .unwrap()
+                .iter()
+                .map(|m| m.msg_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ko-2"]
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_optimistic_poll_message_removes_synthetic_rows_and_prevents_duplicates() {
+    let dir = std::env::temp_dir().join(format!(
+        "litechat-store-poll-dedupe-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("poll_dedupe.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    let make_poll_msg = |msg_id: &str, poll_id: i64, text: &str, ts: i64| MessageDto {
+        msg_id: msg_id.to_string(),
+        cli_msg_id: None,
+        thread_id: "grp-1".into(),
+        sender_id: "me".into(),
+        sender_name: "Bạn".into(),
+        text: text.to_string(),
+        msg_type: "chat.poll".into(),
+        ts,
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: None,
+        attachment_name: Some(format!(
+            "teza-poll:{{\"poll_id\":{poll_id},\"question\":\"Lunch?\",\"options\":[]}}"
+        )),
+    };
+
+    // Insert synthetic poll-99, local-poll-99, timestamp local-poll-1700000001234 (same poll_id 99),
+    // plus an unrelated poll-100 that must NOT be touched.
+    store
+        .upsert_message(&make_poll_msg("poll-99", 99, "Bình chọn tạm 99", 1_700_000_100_000))
+        .unwrap();
+    store
+        .upsert_message(&make_poll_msg(
+            "local-poll-99",
+            99,
+            "Bình chọn cục bộ 99",
+            1_700_000_100_500,
+        ))
+        .unwrap();
+    store
+        .upsert_message(&make_poll_msg(
+            "local-poll-1700000001234",
+            99,
+            "Bình chọn lạc quan 99",
+            1_700_000_101_000,
+        ))
+        .unwrap();
+    store
+        .upsert_message(&make_poll_msg(
+            "poll-100",
+            100,
+            "Bình chọn khác 100",
+            1_700_000_102_000,
+        ))
+        .unwrap();
+
+    let real_msg = make_poll_msg(
+        "srv-msg-9901",
+        99,
+        "Bình chọn thật 99",
+        1_700_000_105_000,
+    );
+    store
+        .replace_optimistic_poll_message("grp-1", 99, &real_msg)
+        .unwrap();
+
+    // Synthetic rows for poll 99 are gone from both `messages` and `messages_fts`.
+    assert!(store.get_message("grp-1", "poll-99").unwrap().is_none());
+    assert!(store.get_message("grp-1", "local-poll-99").unwrap().is_none());
+    assert!(store
+        .get_message("grp-1", "local-poll-1700000001234")
+        .unwrap()
+        .is_none());
+    assert!(store.search_messages("binh chon tam 99", 10).unwrap().is_empty());
+    assert!(store
+        .search_messages("binh chon cuc bo 99", 10)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .search_messages("binh chon lac quan 99", 10)
+        .unwrap()
+        .is_empty());
+
+    // Real server message is persisted & searchable; unrelated poll-100 is untouched.
+    assert_eq!(
+        store
+            .get_message("grp-1", "srv-msg-9901")
+            .unwrap()
+            .unwrap()
+            .text,
+        "Bình chọn thật 99"
+    );
+    assert_eq!(
+        store
+            .search_messages("binh chon that 99", 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(store.get_message("grp-1", "poll-100").unwrap().is_some());
+
+    // In-place update when real_msg.msg_id == "poll-100" keeps the row intact without self-deleting.
+    let updated_100 = make_poll_msg(
+        "poll-100",
+        100,
+        "Bình chọn cập nhật 100",
+        1_700_000_106_000,
+    );
+    store
+        .replace_optimistic_poll_message("grp-1", 100, &updated_100)
+        .unwrap();
+    assert_eq!(
+        store.get_message("grp-1", "poll-100").unwrap().unwrap().text,
+        "Bình chọn cập nhật 100"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn upsert_or_merge_poll_message_merges_real_votes_in_place_and_preserves_flags() {
+    let dir = std::env::temp_dir().join(format!(
+        "litechat-store-poll-upsert-merge-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("poll_upsert_merge.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    let make_poll = |msg_id: &str,
+                     sender_id: &str,
+                     sender_name: &str,
+                     is_outgoing: bool,
+                     ts: i64,
+                     text: &str,
+                     poll: &PollDto| {
+        let poll_json = serde_json::to_string(poll).unwrap();
+        MessageDto {
+            msg_id: msg_id.to_string(),
+            cli_msg_id: None,
+            thread_id: "grp-poll".into(),
+            sender_id: sender_id.to_string(),
+            sender_name: sender_name.to_string(),
+            text: text.to_string(),
+            msg_type: "chat.poll".into(),
+            ts,
+            is_outgoing,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: Some(format!("teza-poll:{poll_json}")),
+        }
+    };
+
+    // 1. Insert optimistic synthetic card with full flags & options.
+    let syn_poll = PollDto {
+        poll_id: 55,
+        question: "Trưa ăn gì?".into(),
+        options: vec![
+            crate::chat::PollOptionDto {
+                id: 1,
+                content: "Phở".into(),
+                votes: 0,
+                voted: false,
+            },
+            crate::chat::PollOptionDto {
+                id: 2,
+                content: "Bún chả".into(),
+                votes: 0,
+                voted: false,
+            },
+        ],
+        allow_multi: true,
+        allow_add_option: true,
+        is_anonymous: true,
+        expired_time: 1_800_000_000_000,
+        closed: false,
+    };
+    let syn_msg = make_poll(
+        "local-poll-55",
+        "u-alice",
+        "Alice",
+        true,
+        1_700_000_100_000,
+        "Bình chọn: Trưa ăn gì?",
+        &syn_poll,
+    );
+    store.upsert_message(&syn_msg).unwrap();
+
+    // 2. Case 2: Sparse real server creation message M1 arrives -> replaces synthetic,
+    //    preserves synthetic flags/options, returns was_updated_existing = false.
+    let sparse_m1_poll = PollDto {
+        poll_id: 55,
+        question: "Trưa ăn gì?".into(),
+        options: Vec::new(),
+        allow_multi: false,
+        allow_add_option: false,
+        is_anonymous: false,
+        expired_time: 0,
+        closed: false,
+    };
+    let m1 = make_poll(
+        "M1",
+        "u-alice",
+        "Alice",
+        true,
+        1_700_000_101_000,
+        "Bình chọn",
+        &sparse_m1_poll,
+    );
+    let (saved_m1, updated_existing) = store
+        .upsert_or_merge_poll_message("grp-poll", 55, &m1)
+        .unwrap();
+    assert!(!updated_existing);
+    assert_eq!(saved_m1.msg_id, "M1");
+    assert_eq!(saved_m1.text, "Bình chọn: Trưa ăn gì?");
+    assert!(store.get_message("grp-poll", "local-poll-55").unwrap().is_none());
+    let dto_after_m1 =
+        parse_poll_dto_from_attachment_name(saved_m1.attachment_name.as_deref()).unwrap();
+    assert!(dto_after_m1.allow_multi);
+    assert!(dto_after_m1.allow_add_option);
+    assert!(dto_after_m1.is_anonymous);
+    assert_eq!(dto_after_m1.options.len(), 2);
+
+    // 3. Case 1 (different server msgId M2 on poll vote): merges INTO canonical M1 in place!
+    let vote_m2_poll = PollDto {
+        poll_id: 55,
+        question: "Bình chọn".into(),
+        options: vec![
+            crate::chat::PollOptionDto {
+                id: 1,
+                content: "Phở".into(),
+                votes: 2,
+                voted: true,
+            },
+            crate::chat::PollOptionDto {
+                id: 2,
+                content: "Bún chả".into(),
+                votes: 1,
+                voted: false,
+            },
+        ],
+        allow_multi: false,
+        allow_add_option: false,
+        is_anonymous: false,
+        expired_time: 0,
+        closed: false,
+    };
+    let m2 = make_poll(
+        "M2",
+        "u-bob",
+        "Bob",
+        false,
+        1_700_000_200_000,
+        "Bob đã bình chọn",
+        &vote_m2_poll,
+    );
+    let (saved_after_m2, updated_existing) = store
+        .upsert_or_merge_poll_message("grp-poll", 55, &m2)
+        .unwrap();
+    assert!(updated_existing);
+    assert_eq!(saved_after_m2.msg_id, "M1");
+    assert_eq!(saved_after_m2.ts, 1_700_000_101_000);
+    assert_eq!(saved_after_m2.sender_id, "u-alice");
+    assert_eq!(saved_after_m2.sender_name, "Alice");
+    assert!(saved_after_m2.is_outgoing);
+    assert_eq!(saved_after_m2.text, "Bình chọn: Trưa ăn gì?");
+    assert!(store.get_message("grp-poll", "M2").unwrap().is_none());
+    let dto_after_m2 =
+        parse_poll_dto_from_attachment_name(saved_after_m2.attachment_name.as_deref()).unwrap();
+    assert_eq!(dto_after_m2.question, "Trưa ăn gì?");
+    assert_eq!(dto_after_m2.options[0].votes, 2);
+    assert!(dto_after_m2.options[0].voted);
+    assert!(dto_after_m2.allow_multi);
+    assert!(dto_after_m2.allow_add_option);
+    assert!(dto_after_m2.is_anonymous);
+
+    // 4. Case 1 (same msgId M1 updated with closed=true): updates in place, returns true.
+    let mut closed_poll = dto_after_m2.clone();
+    closed_poll.closed = true;
+    let m1_closed = make_poll(
+        "M1",
+        "u-alice",
+        "Alice",
+        true,
+        1_700_000_300_000,
+        "Bình chọn: Trưa ăn gì?",
+        &closed_poll,
+    );
+    let (saved_closed, updated_existing) = store
+        .upsert_or_merge_poll_message("grp-poll", 55, &m1_closed)
+        .unwrap();
+    assert!(updated_existing);
+    assert_eq!(saved_closed.msg_id, "M1");
+    assert_eq!(saved_closed.ts, 1_700_000_101_000);
+    assert!(
+        parse_poll_dto_from_attachment_name(saved_closed.attachment_name.as_deref())
+            .unwrap()
+            .closed
+    );
+
+    // 5. Case 1 (synthetic row arrives after real M1 exists): never inserts synthetic, merges into M1.
+    let late_syn = make_poll(
+        "poll-55",
+        "u-alice",
+        "Alice",
+        true,
+        1_700_000_400_000,
+        "Bình chọn: Trưa ăn gì?",
+        &syn_poll,
+    );
+    let (saved_after_syn, updated_existing) = store
+        .upsert_or_merge_poll_message("grp-poll", 55, &late_syn)
+        .unwrap();
+    assert!(updated_existing);
+    assert_eq!(saved_after_syn.msg_id, "M1");
+    assert!(store.get_message("grp-poll", "poll-55").unwrap().is_none());
+    assert!(
+        parse_poll_dto_from_attachment_name(saved_after_syn.attachment_name.as_deref())
+            .unwrap()
+            .closed
+    );
+
+    // Exactly 1 message exists in the entire thread.
+    let all_msgs = store.load_messages("grp-poll", None, 50).unwrap();
+    assert_eq!(all_msgs.len(), 1);
+    assert_eq!(all_msgs[0].msg_id, "M1");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dedupe_duplicate_poll_messages_in_thread_collapses_preexisting_duplicates() {
+    let dir = std::env::temp_dir().join(format!(
+        "litechat-store-poll-dedupe-thread-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("poll_dedupe_thread.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    let make_poll_row = |msg_id: &str, sender: &str, ts: i64, text: &str, poll: &PollDto| {
+        MessageDto {
+            msg_id: msg_id.to_string(),
+            cli_msg_id: None,
+            thread_id: "grp-dup".into(),
+            sender_id: format!("u-{sender}"),
+            sender_name: sender.to_string(),
+            text: text.to_string(),
+            msg_type: "chat.poll".into(),
+            ts,
+            is_outgoing: sender == "Alice",
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: Some(format!(
+                "teza-poll:{}",
+                serde_json::to_string(poll).unwrap()
+            )),
+        }
+    };
+
+    let p88_v1 = PollDto {
+        poll_id: 88,
+        question: "Đi chơi cuối tuần?".into(),
+        options: vec![crate::chat::PollOptionDto {
+            id: 1,
+            content: "Đà Lạt".into(),
+            votes: 1,
+            voted: true,
+        }],
+        allow_multi: true,
+        allow_add_option: false,
+        is_anonymous: false,
+        expired_time: 0,
+        closed: false,
+    };
+    let p88_v2 = PollDto {
+        poll_id: 88,
+        question: "Bình chọn".into(),
+        options: vec![crate::chat::PollOptionDto {
+            id: 1,
+            content: "Đà Lạt".into(),
+            votes: 3,
+            voted: true,
+        }],
+        allow_multi: false,
+        allow_add_option: false,
+        is_anonymous: false,
+        expired_time: 0,
+        closed: false,
+    };
+    let p88_v3 = PollDto {
+        poll_id: 88,
+        question: "Bình chọn".into(),
+        options: vec![crate::chat::PollOptionDto {
+            id: 1,
+            content: "Đà Lạt".into(),
+            votes: 4,
+            voted: true,
+        }],
+        allow_multi: false,
+        allow_add_option: false,
+        is_anonymous: false,
+        expired_time: 0,
+        closed: true,
+    };
+    let p89 = PollDto {
+        poll_id: 89,
+        question: "Họp thứ mấy?".into(),
+        options: Vec::new(),
+        allow_multi: false,
+        allow_add_option: false,
+        is_anonymous: false,
+        expired_time: 0,
+        closed: false,
+    };
+
+    // Pre-populate duplicate rows for poll 88 (synthetic + 3 real server rows),
+    // plus an unrelated poll 89 and a regular text message.
+    store
+        .upsert_message(&make_poll_row(
+            "poll-88",
+            "Alice",
+            1_700_000_099_000,
+            "Bình chọn tạm 88",
+            &p88_v1,
+        ))
+        .unwrap();
+    store
+        .upsert_message(&make_poll_row(
+            "M1",
+            "Alice",
+            1_700_000_100_000,
+            "Bình chọn: Đi chơi cuối tuần?",
+            &p88_v1,
+        ))
+        .unwrap();
+    store
+        .upsert_message(&make_poll_row(
+            "M2",
+            "Bob",
+            1_700_000_200_000,
+            "Bình chọn dup M2",
+            &p88_v2,
+        ))
+        .unwrap();
+    store
+        .upsert_message(&make_poll_row(
+            "M3",
+            "Carol",
+            1_700_000_300_000,
+            "Bình chọn dup M3",
+            &p88_v3,
+        ))
+        .unwrap();
+    store
+        .upsert_message(&make_poll_row(
+            "M89",
+            "Alice",
+            1_700_000_400_000,
+            "Bình chọn: Họp thứ mấy?",
+            &p89,
+        ))
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "TXT1".into(),
+            cli_msg_id: None,
+            thread_id: "grp-dup".into(),
+            sender_id: "u-bob".into(),
+            sender_name: "Bob".into(),
+            text: "Chốt lịch nhé".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_700_000_500_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+
+    let removed = store
+        .dedupe_duplicate_poll_messages_in_thread("grp-dup")
+        .unwrap();
+    assert_eq!(removed, 3);
+
+    // Second run is a clean no-op.
+    assert_eq!(
+        store
+            .dedupe_duplicate_poll_messages_in_thread("grp-dup")
+            .unwrap(),
+        0
+    );
+
+    let msgs = store.load_messages("grp-dup", None, 50).unwrap();
+    let ids: Vec<&str> = msgs.iter().map(|m| m.msg_id.as_str()).collect();
+    assert_eq!(ids, vec!["M1", "M89", "TXT1"]);
+
+    // Canonical M1 kept earliest identity & merged newest votes/closed/flags.
+    assert_eq!(msgs[0].sender_name, "Alice");
+    assert_eq!(msgs[0].ts, 1_700_000_100_000);
+    assert_eq!(msgs[0].text, "Bình chọn: Đi chơi cuối tuần?");
+    let merged_88 =
+        parse_poll_dto_from_attachment_name(msgs[0].attachment_name.as_deref()).unwrap();
+    assert_eq!(merged_88.options[0].votes, 4);
+    assert!(merged_88.allow_multi);
+    assert!(merged_88.closed);
+
+    // Duplicate FTS entries were cleaned too.
+    assert!(store.search_messages("dup M2", 10).unwrap().is_empty());
+    assert!(store.search_messages("dup M3", 10).unwrap().is_empty());
+    assert!(store.search_messages("binh chon tam 88", 10).unwrap().is_empty());
+    assert_eq!(
+        store.search_messages("di choi cuoi tuan", 10).unwrap().len(),
+        1
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stranger_thread_fallback_meta_profile_upsert_ensure_and_unresolved_listing() {
+    let dir = std::env::temp_dir().join(format!(
+        "litechat-store-stranger-threads-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("stranger_threads.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    // 1. Brand-new stub uses real fallback_title + fallback_avatar instead of raw ID.
+    let created = store
+        .update_thread_preview_with_fallback_meta(
+            "900001",
+            "Xin chào shop",
+            1_700_000_100_000,
+            true,
+            false,
+            Some("Anh Minh"),
+            Some("https://avt.zdn.vn/minh.jpg"),
+        )
+        .unwrap();
+    assert!(created);
+    let t1 = store.get_thread_row("900001").unwrap().unwrap();
+    assert_eq!(t1.title, "Anh Minh");
+    assert_eq!(t1.avatar, "https://avt.zdn.vn/minh.jpg");
+    assert_eq!(t1.last_preview, "Xin chào shop");
+    assert_eq!(t1.unread_count, 1);
+
+    // 2. Numeric fallback_title falls back to thread_id; later real fallback upgrades it.
+    let created2 = store
+        .update_thread_preview_with_fallback_meta(
+            "900002",
+            "Alo",
+            1_700_000_200_000,
+            true,
+            false,
+            Some("900002"),
+            Some(""),
+        )
+        .unwrap();
+    assert!(created2);
+    let t2_stub = store.get_thread_row("900002").unwrap().unwrap();
+    assert_eq!(t2_stub.title, "900002");
+    assert!(t2_stub.avatar.is_empty());
+
+    let created2_again = store
+        .update_thread_preview_with_fallback_meta(
+            "900002",
+            "Còn hàng không?",
+            1_700_000_205_000,
+            true,
+            false,
+            Some("Chị Lan"),
+            Some("https://avt.zdn.vn/lan.jpg"),
+        )
+        .unwrap();
+    assert!(!created2_again);
+    let t2_upgraded = store.get_thread_row("900002").unwrap().unwrap();
+    assert_eq!(t2_upgraded.title, "Chị Lan");
+    assert_eq!(t2_upgraded.avatar, "https://avt.zdn.vn/lan.jpg");
+    assert_eq!(t2_upgraded.unread_count, 2);
+
+    // Existing real title/avatar are NOT overwritten by fallback meta on subsequent previews.
+    let _ = store
+        .update_thread_preview_with_fallback_meta(
+            "900002",
+            "Cảm ơn nhé",
+            1_700_000_210_000,
+            true,
+            false,
+            Some("Tên Khác"),
+            Some("https://avt.zdn.vn/other.jpg"),
+        )
+        .unwrap();
+    let t2_kept = store.get_thread_row("900002").unwrap().unwrap();
+    assert_eq!(t2_kept.title, "Chị Lan");
+    assert_eq!(t2_kept.avatar, "https://avt.zdn.vn/lan.jpg");
+
+    // 3. upsert_thread_profile_meta updates title/avatar without clobbering thread state.
+    store.set_thread_pinned("900001", true).unwrap();
+    store.set_thread_muted("900001", true).unwrap();
+    store.set_thread_archived("900001", true).unwrap();
+    assert!(!store
+        .upsert_thread_profile_meta("nonexistent", "Nobody", "https://avt.zdn.vn/x.jpg")
+        .unwrap());
+    // Raw numeric title + empty avatar must NOT downgrade real profile.
+    assert!(!store
+        .upsert_thread_profile_meta("900001", "900001", "")
+        .unwrap());
+    assert!(store
+        .upsert_thread_profile_meta(
+            "900001",
+            "Anh Minh (VIP)",
+            "https://avt.zdn.vn/minh_new.jpg"
+        )
+        .unwrap());
+    let t1_after = store.get_thread_row("900001").unwrap().unwrap();
+    assert_eq!(t1_after.title, "Anh Minh (VIP)");
+    assert_eq!(t1_after.avatar, "https://avt.zdn.vn/minh_new.jpg");
+    assert_eq!(t1_after.last_preview, "Xin chào shop");
+    assert_eq!(t1_after.last_ts, 1_700_000_100_000);
+    assert_eq!(t1_after.unread_count, 1);
+    assert!(t1_after.is_pinned);
+    assert!(t1_after.is_muted);
+    assert!(t1_after.is_archived);
+    assert_eq!(t1_after.kind, ThreadKind::Direct);
+
+    // 4. ensure_direct_thread creates missing thread (last_ts=0, unread=0) and updates existing safely.
+    let ensured_new = store
+        .ensure_direct_thread("900003", "Khách Mới", "https://avt.zdn.vn/new.jpg")
+        .unwrap();
+    assert_eq!(ensured_new.id, "900003");
+    assert_eq!(ensured_new.title, "Khách Mới");
+    assert_eq!(ensured_new.avatar, "https://avt.zdn.vn/new.jpg");
+    assert_eq!(ensured_new.kind, ThreadKind::Direct);
+    assert_eq!(ensured_new.last_ts, 0);
+    assert_eq!(ensured_new.unread_count, 0);
+
+    let ensured_existing = store
+        .ensure_direct_thread("900001", "Anh Minh (VIP 2)", "")
+        .unwrap();
+    assert_eq!(ensured_existing.title, "Anh Minh (VIP 2)");
+    assert_eq!(ensured_existing.avatar, "https://avt.zdn.vn/minh_new.jpg");
+    assert_eq!(ensured_existing.last_preview, "Xin chào shop");
+    assert_eq!(ensured_existing.last_ts, 1_700_000_100_000);
+    assert_eq!(ensured_existing.unread_count, 1);
+    assert!(ensured_existing.is_pinned);
+
+    // 5. list_unresolved_direct_thread_ids filters cloud_*/g*/group/resolved & orders by last_ts DESC.
+    let make_thread = |id: &str, title: &str, avatar: &str, kind: ThreadKind, last_ts: i64| {
+        ThreadDto {
+            id: id.into(),
+            title: title.into(),
+            avatar: avatar.into(),
+            kind,
+            last_preview: "hi".into(),
+            last_ts,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        }
+    };
+    store
+        .upsert_thread(&make_thread(
+            "cloud_me",
+            "",
+            "",
+            ThreadKind::Direct,
+            1_700_000_999_000,
+        ))
+        .unwrap();
+    store
+        .upsert_thread(&make_thread(
+            "g123456",
+            "",
+            "",
+            ThreadKind::Direct,
+            1_700_000_998_000,
+        ))
+        .unwrap();
+    store
+        .upsert_thread(&make_thread(
+            "777000",
+            "",
+            "",
+            ThreadKind::Group,
+            1_700_000_997_000,
+        ))
+        .unwrap();
+    store
+        .upsert_thread(&make_thread(
+            "800001",
+            "800001",
+            "https://avt.zdn.vn/1.jpg",
+            ThreadKind::Direct,
+            1_700_000_900_000,
+        ))
+        .unwrap();
+    store
+        .upsert_thread(&make_thread(
+            "800002",
+            "Người Không Avatar",
+            "",
+            ThreadKind::Direct,
+            1_700_000_800_000,
+        ))
+        .unwrap();
+    store
+        .upsert_thread(&make_thread(
+            "800003",
+            "",
+            "https://avt.zdn.vn/3.jpg",
+            ThreadKind::Direct,
+            1_700_000_700_000,
+        ))
+        .unwrap();
+    store
+        .upsert_thread(&make_thread(
+            "800004",
+            "999888777",
+            "https://avt.zdn.vn/4.jpg",
+            ThreadKind::Direct,
+            1_700_000_600_000,
+        ))
+        .unwrap();
+
+    assert_eq!(
+        store.list_unresolved_direct_thread_ids(2).unwrap(),
+        vec!["800001".to_string(), "800002".to_string()]
+    );
+    assert_eq!(
+        store.list_unresolved_direct_thread_ids(20).unwrap(),
+        vec![
+            "800001".to_string(),
+            "800002".to_string(),
+            "800003".to_string(),
+            "800004".to_string(),
+        ]
+    );
+    assert!(store
+        .list_unresolved_direct_thread_ids(0)
+        .unwrap()
+        .is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn suffixed_numeric_uid_title_is_treated_as_placeholder_rejected_as_fallback_and_rehydrated() {
+    let dir = std::env::temp_dir().join(format!(
+        "litechat-store-suffixed-uid-placeholder-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("suffixed_uid_placeholder.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    // Pure helper checks: numeric and `<digits>_<digits>` match; real names with `_` do not.
+    assert!(is_raw_numeric_uid_like("777001"));
+    assert!(is_raw_numeric_uid_like("777001_0"));
+    assert!(is_raw_numeric_uid_like(" 777001_12 "));
+    assert!(!is_raw_numeric_uid_like(""));
+    assert!(!is_raw_numeric_uid_like("   "));
+    assert!(!is_raw_numeric_uid_like("minh_anh"));
+    assert!(!is_raw_numeric_uid_like("user_123"));
+    assert!(!is_raw_numeric_uid_like("123_abc"));
+    assert!(!is_raw_numeric_uid_like("777001_"));
+    assert!(!is_raw_numeric_uid_like("_0"));
+    assert!(is_placeholder_thread_title("777001_0", "777001"));
+    assert!(!is_placeholder_thread_title("minh_anh", "777001"));
+
+    // 1. `"777001_0"` is rejected as `fallback_title` when inserting a stub (falls back to thread_id).
+    let created = store
+        .update_thread_preview_with_fallback_meta(
+            "777001",
+            "Xin chào",
+            1_700_000_100_000,
+            true,
+            false,
+            Some("777001_0"),
+            Some("https://avt.zdn.vn/777001.jpg"),
+        )
+        .unwrap();
+    assert!(created);
+    let stub = store.get_thread_row("777001").unwrap().unwrap();
+    assert_eq!(stub.title, "777001");
+    assert_eq!(stub.avatar, "https://avt.zdn.vn/777001.jpg");
+
+    // 2. A thread whose stored title is `"777001_0"` (even with an avatar) is treated as
+    //    unresolved by `list_unresolved_direct_thread_ids`.
+    store
+        .upsert_thread(&ThreadDto {
+            id: "777002".into(),
+            title: "777001_0".into(),
+            avatar: "https://avt.zdn.vn/777002.jpg".into(),
+            kind: ThreadKind::Direct,
+            last_preview: "Alo".into(),
+            last_ts: 1_700_000_200_000,
+            unread_count: 1,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    assert_eq!(
+        store.list_unresolved_direct_thread_ids(10).unwrap(),
+        vec!["777002".to_string(), "777001".to_string()]
+    );
+
+    // 3. When a real name arrives via `update_thread_preview_with_fallback_meta`, `"777001_0"`
+    //    is upgraded cleanly and leaves `list_unresolved_direct_thread_ids`.
+    let created_again = store
+        .update_thread_preview_with_fallback_meta(
+            "777002",
+            "Gửi anh báo giá",
+            1_700_000_205_000,
+            true,
+            false,
+            Some("minh_anh"),
+            None,
+        )
+        .unwrap();
+    assert!(!created_again);
+    let upgraded = store.get_thread_row("777002").unwrap().unwrap();
+    assert_eq!(upgraded.title, "minh_anh");
+    assert_eq!(upgraded.avatar, "https://avt.zdn.vn/777002.jpg");
+
+    // 4. `upsert_thread_profile_meta` rejects downgrading a real name to `"777001_0"`,
+    //    and upgrades `"777001"` to a real name so zero unresolved threads remain.
+    assert!(!store
+        .upsert_thread_profile_meta("777002", "777001_0", "")
+        .unwrap());
+    assert_eq!(
+        store.get_thread_row("777002").unwrap().unwrap().title,
+        "minh_anh"
+    );
+    assert!(store
+        .upsert_thread_profile_meta("777001", "Trần Quốc Bảo", "")
+        .unwrap());
+    assert_eq!(
+        store.get_thread_row("777001").unwrap().unwrap().title,
+        "Trần Quốc Bảo"
+    );
+    assert!(store
+        .list_unresolved_direct_thread_ids(10)
+        .unwrap()
+        .is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recall_of_old_synced_message_exports_via_updated_ts_and_cleans_media_on_import() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-recall-delta-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut src = MessageStore::open(&dir.join("src.db")).unwrap();
+    let dst = MessageStore::open(&dir.join("dst.db")).unwrap();
+
+    let make_msg = |mid: &str, text: &str, ts: i64, att: Option<&str>| MessageDto {
+        msg_id: mid.into(),
+        cli_msg_id: None,
+        thread_id: "t1".into(),
+        sender_id: "u1".into(),
+        sender_name: "Alice".into(),
+        text: text.into(),
+        msg_type: if att.is_some() { "chat.photo" } else { "chat.text" }.into(),
+        ts,
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: att.map(str::to_string),
+        attachment_name: att.map(|_| "secret.jpg".into()),
+    };
+
+    src.upsert_message(&make_msg(
+        "m1",
+        "Confidential photo",
+        1_600_000_001_000,
+        Some("https://f10-zpc.zdn.vn/secret.jpg"),
+    ))
+    .unwrap();
+    src.upsert_message(&make_msg("m2", "Followup", 1_600_000_002_000, None))
+        .unwrap();
+    src.upsert_cached_translations(
+        &[(
+            "m1".into(),
+            "Confidential photo".into(),
+            TranslationResult {
+                msg_id: "m1".into(),
+                translated_text: "Anh bi mat".into(),
+                detected_source_lang: Some("EN".into()),
+                skipped: false,
+            },
+        )],
+        "VI",
+        "deepl",
+    )
+    .unwrap();
+
+    let sha_m1 = "a".repeat(64);
+    src.upsert_media_object(&MediaObjectRecord {
+        sha256: sha_m1.clone(),
+        kind: "image".into(),
+        mime: "image/jpeg".into(),
+        size_bytes: 50_000,
+        thumb_sha256: None,
+        width: None,
+        height: None,
+        duration_ms: None,
+        local_state: MEDIA_LOCAL_STATE_LOCAL,
+        local_rel_path: Some("blobs/aa/aa/src_m1.enc".into()),
+        is_encrypted: true,
+        pin_count: 0,
+        created_ts: 1_600_000_001_000,
+        last_accessed_ts: 1_600_000_001_000,
+        cloud_provider: Some("gdrive".into()),
+        cloud_file_id: Some("drv-m1-secret".into()),
+        cloud_encrypted: true,
+        cloud_key_ver: 1,
+        cloud_synced_ts: Some(1_600_000_001_500),
+    })
+    .unwrap();
+    src.link_message_media(&MessageMediaRecord {
+        thread_id: "t1".into(),
+        msg_id: "m1".into(),
+        variant: "primary".into(),
+        url_hash: "uh-m1".into(),
+        sha256: Some(sha_m1.clone()),
+        original_name: Some("secret.jpg".into()),
+        saved_user_path: None,
+        cdn_status: MEDIA_CDN_STATUS_OK,
+        updated_ts: 1_600_000_001_500,
+    })
+    .unwrap();
+
+    // Initial delta sync
+    let delta1 = src
+        .export_history_delta_since_with_mutation_cursor("u1", "dev-A", 0, 0, 500)
+        .unwrap();
+    assert_eq!(delta1.messages.len(), 2);
+    assert_eq!(delta1.cloud_media.len(), 1);
+    assert_eq!(delta1.max_message_ts_cursor, Some(1_600_000_002_000));
+    assert_eq!(delta1.max_mutation_ts_cursor, None);
+
+    let imp1 = dst.import_history_delta_idempotent_detailed(&delta1).unwrap();
+    assert_eq!(imp1.applied_messages, 2);
+    // Simulate dst having also hydrated the blob locally on disk
+    dst.upsert_media_object(&MediaObjectRecord {
+        sha256: sha_m1.clone(),
+        kind: "image".into(),
+        mime: "image/jpeg".into(),
+        size_bytes: 50_000,
+        thumb_sha256: None,
+        width: None,
+        height: None,
+        duration_ms: None,
+        local_state: MEDIA_LOCAL_STATE_LOCAL,
+        local_rel_path: Some("blobs/aa/aa/dst_m1.enc".into()),
+        is_encrypted: true,
+        pin_count: 0,
+        created_ts: 1_600_000_001_000,
+        last_accessed_ts: 1_600_000_001_000,
+        cloud_provider: Some("gdrive".into()),
+        cloud_file_id: Some("drv-m1-secret".into()),
+        cloud_encrypted: true,
+        cloud_key_ver: 1,
+        cloud_synced_ts: Some(1_600_000_001_500),
+    })
+    .unwrap();
+
+    // Recall OLD m1 (ts < cursor_ts = 1_600_000_002_001) on src in explicit wipe mode
+    src.set_keep_recalled_messages(false).unwrap();
+    dst.set_keep_recalled_messages(false).unwrap();
+    let recalled = src.mark_recalled("t1", "m1").unwrap().unwrap();
+    assert!(recalled.is_recalled);
+
+    // Cloud delete queue must contain m1's blob on src!
+    let pending_del = src.list_pending_cloud_deletes(10).unwrap();
+    assert_eq!(pending_del.len(), 1);
+    assert_eq!(pending_del[0].sha256, sha_m1);
+    assert_eq!(pending_del[0].cloud_file_id, "drv-m1-secret");
+
+    // Export since (cursor_ts=1_600_000_002_001, mut_cursor=0) MUST include old recalled m1!
+    let delta2 = src
+        .export_history_delta_since_with_mutation_cursor(
+            "u1",
+            "dev-A",
+            1_600_000_002_001,
+            0,
+            500,
+        )
+        .unwrap();
+    assert_eq!(delta2.messages.len(), 1);
+    assert_eq!(delta2.messages[0].msg_id, "m1");
+    assert!(delta2.messages[0].is_recalled);
+    assert!(delta2.messages[0].attachment_url.is_none());
+    assert_eq!(delta2.max_message_ts_cursor, None);
+    assert!(delta2.max_mutation_ts_cursor.is_some());
+
+    // Import recall delta on dst -> overwrites m1, deletes translation & media, returns local orphan path!
+    let imp2 = dst.import_history_delta_idempotent_detailed(&delta2).unwrap();
+    assert_eq!(imp2.applied_messages, 1);
+    assert_eq!(imp2.orphaned_local_paths, vec!["blobs/aa/aa/dst_m1.enc"]);
+    let dst_m1 = dst.get_message("t1", "m1").unwrap().unwrap();
+    assert!(dst_m1.is_recalled);
+    assert!(dst_m1.attachment_url.is_none());
+    assert!(dst
+        .get_message_media_record("t1", "m1", "primary")
+        .unwrap()
+        .is_none());
+    // Remote recall evicts local blob AND queues cloud deletion for known cloud_file_id
+    let dst_obj = dst.get_media_object(&sha_m1).unwrap().unwrap();
+    assert_eq!(dst_obj.local_state, MEDIA_LOCAL_STATE_MISSING);
+    assert!(dst_obj.local_rel_path.is_none());
+    let dst_pending = dst.list_pending_cloud_deletes(10).unwrap();
+    assert_eq!(dst_pending.len(), 1);
+    assert_eq!(dst_pending[0].sha256, sha_m1);
+    assert_eq!(dst_pending[0].cloud_file_id, "drv-m1-secret");
+    dst.complete_pending_cloud_delete_for_file(&sha_m1, "drv-m1-secret")
+        .unwrap();
+    assert!(dst.get_media_object(&sha_m1).unwrap().is_none());
+    // Importing recall must NOT trigger echo re-export on dst (updated_ts stays 0)
+    let dst_echo = dst
+        .export_history_delta_since_with_mutation_cursor("u1", "dev-B", 1_600_000_002_001, 0, 500)
+        .unwrap();
+    assert!(dst_echo.messages.is_empty());
+
+    // Re-importing OLD pre-recall delta1 on dst must NOT un-recall m1 OR re-link cloud_media!
+    let imp_old = dst.import_history_delta_idempotent_detailed(&delta1).unwrap();
+    assert_eq!(imp_old.applied_messages, 0);
+    assert!(dst.get_message("t1", "m1").unwrap().unwrap().is_recalled);
+    assert!(dst
+        .get_message_media_record("t1", "m1", "primary")
+        .unwrap()
+        .is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delete_message_and_delete_thread_tombstones_sync_prevent_resurrection_and_handle_rejoin() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-tombstones-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut src = MessageStore::open(&dir.join("src.db")).unwrap();
+    let dst_in_order = MessageStore::open(&dir.join("dst_in_order.db")).unwrap();
+    let dst_ooo = MessageStore::open(&dir.join("dst_ooo.db")).unwrap();
+
+    let make_thread = |id: &str, title: &str, last_ts: i64| ThreadDto {
+        id: id.into(),
+        title: title.into(),
+        avatar: String::new(),
+        kind: ThreadKind::Group,
+        last_preview: "hi".into(),
+        last_ts,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false,
+        last_read_in_ts: 0,
+        peer_read_ts: 0,
+        muted_until_ts: 0,
+        is_archived: false,
+    };
+    let make_msg = |tid: &str, mid: &str, text: &str, ts: i64| MessageDto {
+        msg_id: mid.into(),
+        cli_msg_id: None,
+        thread_id: tid.into(),
+        sender_id: "u1".into(),
+        sender_name: "Alice".into(),
+        text: text.into(),
+        msg_type: "chat.text".into(),
+        ts,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: None,
+        attachment_name: None,
+    };
+
+    src.upsert_thread(&make_thread("t_keep", "Keep", 1_600_000_010_000))
+        .unwrap();
+    src.upsert_thread(&make_thread("g_leave", "Leave Group", 1_600_000_020_000))
+        .unwrap();
+    src.save_chat_folder(&ChatFolderDto {
+        id: "f-work".into(),
+        name: "Work".into(),
+        icon: "folder".into(),
+        color: String::new(),
+        thread_ids: vec!["t_keep".into(), "g_leave".into()],
+        excluded_thread_ids: Vec::new(),
+        include_kinds: Vec::new(),
+        only_unread: false,
+        exclude_muted: false,
+        position: 0,
+        remote_label_id: None,
+    })
+    .unwrap();
+    src.upsert_message(&make_msg("t_keep", "m_keep", "keep me", 1_600_000_005_000))
+        .unwrap();
+    src.upsert_message(&make_msg("t_keep", "m_del", "delete me", 1_600_000_010_000))
+        .unwrap();
+    src.upsert_message(&make_msg("g_leave", "m_grp", "group msg", 1_600_000_020_000))
+        .unwrap();
+
+    let delta1 = src
+        .export_history_delta_since_with_mutation_cursor("u1", "dev-A", 0, 0, 500)
+        .unwrap();
+
+    // Delete m_del locally and leave g_leave
+    assert!(src.delete_message("t_keep", "m_del").unwrap());
+    let _ = src.delete_thread("g_leave").unwrap();
+
+    let delta2 = src
+        .export_history_delta_since_with_mutation_cursor(
+            "u1",
+            "dev-A",
+            1_600_000_020_001,
+            0,
+            500,
+        )
+        .unwrap();
+    assert_eq!(delta2.deleted_messages.len(), 1);
+    assert_eq!(delta2.deleted_messages[0].msg_id, "m_del");
+    assert_eq!(delta2.deleted_threads.len(), 1);
+    assert_eq!(delta2.deleted_threads[0].thread_id, "g_leave");
+    let thread_del_ts = delta2.deleted_threads[0].deleted_ts;
+
+    // 1) In-order restore (delta1 -> delta2)
+    dst_in_order
+        .import_history_delta_idempotent_detailed(&delta1)
+        .unwrap();
+    let rep2 = dst_in_order
+        .import_history_delta_idempotent_detailed(&delta2)
+        .unwrap();
+    assert_eq!(rep2.deleted_messages, 1);
+    assert_eq!(rep2.deleted_threads, 1);
+    assert!(dst_in_order.get_message("t_keep", "m_keep").unwrap().is_some());
+    assert!(dst_in_order.get_message("t_keep", "m_del").unwrap().is_none());
+    assert!(dst_in_order.get_message("g_leave", "m_grp").unwrap().is_none());
+    assert_eq!(dst_in_order.list_threads(FolderFilter::All).unwrap().len(), 1);
+    assert_eq!(
+        dst_in_order.list_chat_folders().unwrap()[0].thread_ids,
+        vec!["t_keep".to_string()]
+    );
+    // Must not echo imported tombstones back out
+    let echo_batch = dst_in_order
+        .export_history_delta_since_with_mutation_cursor(
+            "u1",
+            "dev-B",
+            1_600_000_020_001,
+            0,
+            500,
+        )
+        .unwrap();
+    assert!(echo_batch.deleted_messages.is_empty());
+    assert!(echo_batch.deleted_threads.is_empty());
+
+    // 2) Out-of-order restore (delta2 -> delta1) MUST converge to exact same state!
+    dst_ooo
+        .import_history_delta_idempotent_detailed(&delta2)
+        .unwrap();
+    dst_ooo
+        .import_history_delta_idempotent_detailed(&delta1)
+        .unwrap();
+    assert!(dst_ooo.get_message("t_keep", "m_keep").unwrap().is_some());
+    assert!(dst_ooo.get_message("t_keep", "m_del").unwrap().is_none());
+    assert!(dst_ooo.get_message("g_leave", "m_grp").unwrap().is_none());
+    assert_eq!(dst_ooo.list_threads(FolderFilter::All).unwrap().len(), 1);
+    assert_eq!(
+        dst_ooo.list_chat_folders().unwrap()[0].thread_ids,
+        vec!["t_keep".to_string()]
+    );
+
+    // 3) Re-joining g_leave later (timestamps strictly after thread_del_ts) MUST succeed while keeping old m_grp blocked!
+    let rejoin_ts = thread_del_ts + 5_000;
+    let delta3 = HistoryDeltaBatch {
+        version: HistoryDeltaBatch::CURRENT_VERSION,
+        uid: "u1".into(),
+        device_id: "dev-A".into(),
+        exported_ts: rejoin_ts,
+        threads: vec![make_thread("g_leave", "Leave Group (Rejoined)", rejoin_ts)],
+        messages: vec![
+            make_msg("g_leave", "m_grp", "stale pre-leave msg", 1_600_000_020_000),
+            make_msg("g_leave", "m_rejoin", "welcome back!", rejoin_ts),
+        ],
+        folders: Vec::new(),
+        thread_folders: Vec::new(),
+        translations: Vec::new(),
+        cloud_media: Vec::new(),
+        deleted_messages: Vec::new(),
+        deleted_threads: Vec::new(),
+        messages_truncated: false,
+        cloud_media_truncated: false,
+        mutations_truncated: false,
+        max_message_ts_cursor: None,
+        max_cloud_media_cursor_ts: None,
+        max_mutation_ts_cursor: None,
+    };
+    dst_ooo
+        .import_history_delta_idempotent_detailed(&delta3)
+        .unwrap();
+    assert!(dst_ooo.get_message("g_leave", "m_grp").unwrap().is_none());
+    assert_eq!(
+        dst_ooo
+            .get_message("g_leave", "m_rejoin")
+            .unwrap()
+            .unwrap()
+            .text,
+        "welcome back!"
+    );
+    assert_eq!(dst_ooo.list_threads(FolderFilter::All).unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pending_cloud_delete_queue_respects_shared_blobs_relinks_and_remote_recall_upsert() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-cloud-del-queue-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("q.db")).unwrap();
+
+    let sha_shared = "e".repeat(64);
+    let sha_remote = "f".repeat(64);
+    for (sha, cid, rel) in [
+        (&sha_shared, "drv-shared", "blobs/ee/ee/shared.enc"),
+        (&sha_remote, "drv-remote", "blobs/ff/ff/remote.enc"),
+    ] {
+        store
+            .upsert_media_object(&MediaObjectRecord {
+                sha256: sha.clone(),
+                kind: "image".into(),
+                mime: "image/png".into(),
+                size_bytes: 12_345,
+                thumb_sha256: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                local_state: MEDIA_LOCAL_STATE_LOCAL,
+                local_rel_path: Some(rel.into()),
+                is_encrypted: true,
+                pin_count: 0,
+                created_ts: 1_000,
+                last_accessed_ts: 1_000,
+                cloud_provider: Some("gdrive".into()),
+                cloud_file_id: Some(cid.into()),
+                cloud_encrypted: true,
+                cloud_key_ver: 1,
+                cloud_synced_ts: Some(2_000),
+            })
+            .unwrap();
+    }
+
+    let make_link = |mid: &str, sha: &str| MessageMediaRecord {
+        thread_id: "t1".into(),
+        msg_id: mid.into(),
+        variant: "primary".into(),
+        url_hash: format!("uh-{mid}"),
+        sha256: Some(sha.into()),
+        original_name: None,
+        saved_user_path: None,
+        cdn_status: MEDIA_CDN_STATUS_OK,
+        updated_ts: 2_000,
+    };
+    store.link_message_media(&make_link("m1", &sha_shared)).unwrap();
+    store.link_message_media(&make_link("m2", &sha_shared)).unwrap();
+    store.link_message_media(&make_link("m_rem", &sha_remote)).unwrap();
+
+    // Removing m1 keeps sha_shared referenced by m2 -> NOT queued
+    let _ = store.cleanup_orphaned_media_for_msg("t1", "m1").unwrap();
+    assert!(store.list_pending_cloud_deletes(10).unwrap().is_empty());
+
+    // Removing m2 orphans sha_shared -> queued!
+    let _ = store.cleanup_orphaned_media_for_msg("t1", "m2").unwrap();
+    let queued = store.list_pending_cloud_deletes(10).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].sha256, sha_shared);
+    assert!(store.is_media_unreferenced(&sha_shared).unwrap());
+
+    // Re-linking sha_shared to m3 cancels the queued cloud delete automatically!
+    store.link_message_media(&make_link("m3", &sha_shared)).unwrap();
+    assert!(store.list_pending_cloud_deletes(10).unwrap().is_empty());
+    assert!(!store.is_media_unreferenced(&sha_shared).unwrap());
+
+    // Remote recall via upsert_message_returning_orphans cleans local blob AND queues cloud delete!
+    let mut msg_rem = MessageDto {
+        msg_id: "m_rem".into(),
+        cli_msg_id: None,
+        thread_id: "t1".into(),
+        sender_id: "u2".into(),
+        sender_name: "Bob".into(),
+        text: "photo".into(),
+        msg_type: "chat.photo".into(),
+        ts: 1_500,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: Some("https://f10-zpc.zdn.vn/r.png".into()),
+        attachment_name: Some("r.png".into()),
+    };
+    store.upsert_message(&msg_rem).unwrap();
+    store.set_keep_recalled_messages(false).unwrap();
+    msg_rem.is_recalled = true;
+    msg_rem.text = "[Tin nhắn đã thu hồi]".into();
+    let orphans = store.upsert_message_returning_orphans(&msg_rem).unwrap();
+    assert_eq!(orphans, vec!["blobs/ff/ff/remote.enc"]);
+
+    let queued2 = store.list_pending_cloud_deletes(10).unwrap();
+    assert_eq!(queued2.len(), 1);
+    assert_eq!(queued2[0].sha256, sha_remote);
+    assert_eq!(queued2[0].cloud_file_id, "drv-remote");
+
+    // Completing pending cloud delete removes queue row & drops unreferenced evicted media_objects row
+    store.complete_pending_cloud_delete(&sha_remote).unwrap();
+    assert!(store.list_pending_cloud_deletes(10).unwrap().is_empty());
+    assert!(store.get_media_object(&sha_remote).unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cloud_media_uses_mutation_cursor_and_monotonic_mutation_seq_never_collides() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-cm-mut-cursor-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("cm_mut.db")).unwrap();
+
+    let make_msg = |mid: &str, ts: i64| MessageDto {
+        msg_id: mid.into(),
+        cli_msg_id: None,
+        thread_id: "t1".into(),
+        sender_id: "u1".into(),
+        sender_name: "Alice".into(),
+        text: format!("msg {mid}"),
+        msg_type: "chat.photo".into(),
+        ts,
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: Some("https://f10-zpc.zdn.vn/a.jpg".into()),
+        attachment_name: Some("a.jpg".into()),
+    };
+    store.upsert_message(&make_msg("m1", 1_600_000_001_000)).unwrap();
+
+    let sha = "a".repeat(64);
+    store
+        .upsert_media_object(&MediaObjectRecord {
+            sha256: sha.clone(),
+            kind: "image".into(),
+            mime: "image/jpeg".into(),
+            size_bytes: 1234,
+            thumb_sha256: None,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_state: MEDIA_LOCAL_STATE_LOCAL,
+            local_rel_path: Some("blobs/aa/aa/a.enc".into()),
+            is_encrypted: true,
+            pin_count: 0,
+            created_ts: 1_500_000_000_000,
+            last_accessed_ts: 1_500_000_000_000,
+            cloud_provider: None,
+            cloud_file_id: None,
+            cloud_encrypted: true,
+            cloud_key_ver: 1,
+            cloud_synced_ts: None,
+        })
+        .unwrap();
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: "t1".into(),
+            msg_id: "m1".into(),
+            variant: "primary".into(),
+            url_hash: "uh-a".into(),
+            sha256: Some(sha.clone()),
+            original_name: Some("a.jpg".into()),
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: 1_500_000_000_000,
+        })
+        .unwrap();
+
+    // Simulate PC clock behind server cursor (`since_ts` far ahead of `cloud_synced_ts`):
+    // `mark_media_cloud_synced` allocates monotonic ts >= now_ms and `cloud_media` filters by `since_mutation_ts`!
+    store
+        .mark_media_cloud_synced(&sha, "gdrive", "drv-a", 1, 1_500_000_000_500)
+        .unwrap();
+    let synced_ts = store
+        .get_media_object(&sha)
+        .unwrap()
+        .unwrap()
+        .cloud_synced_ts
+        .unwrap();
+    assert!(synced_ts > 1_500_000_000_500);
+
+    // Even when server `since_ts` is far ahead of `synced_ts`, `since_mutation_ts = 0` STILL exports cloud_media!
+    let batch = store
+        .export_history_delta_since_with_mutation_cursor(
+            "u1",
+            "dev-A",
+            synced_ts + 999_999_999,
+            0,
+            500,
+        )
+        .unwrap();
+    assert!(batch.messages.is_empty());
+    assert_eq!(batch.max_message_ts_cursor, None);
+    assert_eq!(batch.cloud_media.len(), 1);
+    assert_eq!(batch.max_cloud_media_cursor_ts, Some(synced_ts));
+
+    // Once mutation cursor advances past `synced_ts`, `cloud_media` is NOT re-exported;
+    // also `mark_media_cdn_status` must NOT bump `updated_ts`!
+    store
+        .mark_media_cdn_status("uh-a", MEDIA_CDN_STATUS_EXPIRED)
+        .unwrap();
+    let batch_after = store
+        .export_history_delta_since_with_mutation_cursor("u1", "dev-A", 0, synced_ts + 1, 500)
+        .unwrap();
+    assert!(batch_after.cloud_media.is_empty());
+
+    // Strictly monotonic `next_local_mutation_ts`: rapid calls in the same ms (and even when
+    // wall clock is behind `gdrive_last_mutation_sync_ts`) never collide!
+    store
+        .set_gdrive_last_mutation_sync_ts(synced_ts + 10_000_000)
+        .unwrap();
+    let m1 = store.next_local_mutation_ts().unwrap();
+    let m2 = store.next_local_mutation_ts().unwrap();
+    let m3 = store.next_local_mutation_ts().unwrap();
+    assert!(m1 >= synced_ts + 10_000_000);
+    assert_eq!(m2, m1 + 1);
+    assert_eq!(m3, m2 + 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn upsert_message_prevents_unrecall_and_sets_insert_updated_ts_for_backfill_and_recall() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-upsert-recall-backfill-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("ur.db")).unwrap();
+
+    let orig = MessageDto {
+        msg_id: "m1".into(),
+        cli_msg_id: None,
+        thread_id: "t1".into(),
+        sender_id: "u1".into(),
+        sender_name: "Alice".into(),
+        text: "Top secret payload".into(),
+        msg_type: "chat.photo".into(),
+        ts: 1_600_000_010_000,
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: Some("https://f10-zpc.zdn.vn/secret.jpg".into()),
+        attachment_name: Some("secret.jpg".into()),
+    };
+    store.upsert_message(&orig).unwrap();
+    store.set_keep_recalled_messages(false).unwrap();
+    store.mark_recalled("t1", "m1").unwrap();
+
+    let recalled_before = store.get_message("t1", "m1").unwrap().unwrap();
+    assert!(recalled_before.is_recalled);
+    let mut_cursor_after_recall = store
+        .export_history_delta_since_with_mutation_cursor("u1", "dev-A", 1_600_000_020_000, 0, 500)
+        .unwrap()
+        .max_mutation_ts_cursor
+        .unwrap();
+
+    // Stale non-recalled packet arrives -> MUST NOT un-recall, restore text/attachments, corrupt FTS, or bump updated_ts!
+    store.upsert_message(&orig).unwrap();
+    let after_stale = store.get_message("t1", "m1").unwrap().unwrap();
+    assert!(after_stale.is_recalled);
+    assert_eq!(after_stale.text, "[Tin nhắn đã thu hồi]");
+    assert!(after_stale.attachment_url.is_none());
+    assert!(after_stale.attachment_name.is_none());
+    assert!(store.search_messages("Top secret", 10).unwrap().is_empty());
+    let no_echo = store
+        .export_history_delta_since_with_mutation_cursor(
+            "u1",
+            "dev-A",
+            1_600_000_020_000,
+            mut_cursor_after_recall + 1,
+            500,
+        )
+        .unwrap();
+    assert!(no_echo.messages.is_empty());
+
+    // Set `gdrive_last_history_sync_ts` ahead, then insert a scrolled-back old message AND a brand-new recalled message:
+    // both MUST receive `updated_ts > 0` on INSERT so they export via `since_mutation_ts`!
+    store
+        .set_gdrive_last_history_sync_ts(1_600_000_050_000)
+        .unwrap();
+    let mut backfilled = orig.clone();
+    backfilled.msg_id = "m_old_backfill".into();
+    backfilled.text = "Scrolled back message".into();
+    backfilled.ts = 1_600_000_001_000;
+    store.upsert_message(&backfilled).unwrap();
+
+    let mut new_recalled = orig.clone();
+    new_recalled.msg_id = "m_new_recalled".into();
+    new_recalled.text = "[Tin nhắn đã thu hồi]".into();
+    new_recalled.ts = 1_600_000_002_000;
+    new_recalled.is_recalled = true;
+    store.upsert_message(&new_recalled).unwrap();
+
+    let exported = store
+        .export_history_delta_since_with_mutation_cursor(
+            "u1",
+            "dev-A",
+            1_600_000_050_000,
+            mut_cursor_after_recall + 1,
+            500,
+        )
+        .unwrap();
+    let ids: Vec<&str> = exported.messages.iter().map(|m| m.msg_id.as_str()).collect();
+    assert_eq!(ids, vec!["m_old_backfill", "m_new_recalled"]);
+    assert!(exported.messages[1].is_recalled);
+    assert!(exported.messages[1].attachment_url.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delete_thread_anchors_to_server_clock_and_step5_blocks_zombie_cloud_media() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-thread-tomb-skew-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut src = MessageStore::open(&dir.join("src.db")).unwrap();
+    let dst = MessageStore::open(&dir.join("dst.db")).unwrap();
+
+    // Thread with server timestamps far behind current PC wall-clock (simulating PC clock lead!)
+    src.upsert_thread(&ThreadDto {
+        id: "g1".into(),
+        title: "Team Chat".into(),
+        avatar: String::new(),
+        kind: ThreadKind::Group,
+        last_preview: "old".into(),
+        last_ts: 1_600_000_010_000,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false,
+        last_read_in_ts: 0,
+        peer_read_ts: 0,
+        muted_until_ts: 0,
+        is_archived: false,
+    })
+    .unwrap();
+    src.upsert_message(&MessageDto {
+        msg_id: "m_old".into(),
+        cli_msg_id: None,
+        thread_id: "g1".into(),
+        sender_id: "u1".into(),
+        sender_name: "Alice".into(),
+        text: "old".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_600_000_010_000,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: None,
+        attachment_name: None,
+    })
+    .unwrap();
+
+    let _ = src.delete_thread("g1").unwrap();
+    let tomb_batch = src
+        .export_history_delta_since_with_mutation_cursor("u1", "dev-A", 1_600_000_020_000, 0, 500)
+        .unwrap();
+    assert_eq!(tomb_batch.deleted_threads.len(), 1);
+    // MUST anchor to server clock 1_600_000_010_000, NOT PC wall-clock (~1.79e12)!
+    assert_eq!(tomb_batch.deleted_threads[0].deleted_ts, 1_600_000_010_000);
+
+    dst.import_history_delta_idempotent_detailed(&tomb_batch)
+        .unwrap();
+
+    // Post-rejoin message at server_ts = 1_600_000_015_000 (still behind PC wall-clock!) MUST survive,
+    // while a late cloud_media record (with PC wall-clock cloud_synced_ts > del_ts!) for deleted `m_old`
+    // MUST be rejected (no zombie message_media/media_objects resurrection)!
+    let sha_zombie = "9".repeat(64);
+    let late_batch = HistoryDeltaBatch {
+        version: HistoryDeltaBatch::CURRENT_VERSION,
+        uid: "u1".into(),
+        device_id: "dev-B".into(),
+        exported_ts: 1_900_000_000_000,
+        threads: vec![ThreadDto {
+            id: "g1".into(),
+            title: "Team Chat".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Group,
+            last_preview: "rejoined".into(),
+            last_ts: 1_600_000_015_000,
+            unread_count: 1,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        }],
+        messages: vec![MessageDto {
+            msg_id: "m_rejoin".into(),
+            cli_msg_id: None,
+            thread_id: "g1".into(),
+            sender_id: "u2".into(),
+            sender_name: "Bob".into(),
+            text: "rejoined".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_600_000_015_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        }],
+        folders: Vec::new(),
+        thread_folders: Vec::new(),
+        translations: Vec::new(),
+        cloud_media: vec![HistoryCloudMediaRecord {
+            thread_id: "g1".into(),
+            msg_id: "m_old".into(),
+            variant: "primary".into(),
+            url_hash: "uh-zombie".into(),
+            sha256: sha_zombie.clone(),
+            kind: "image".into(),
+            mime: "image/jpeg".into(),
+            size_bytes: 4096,
+            original_name: Some("zombie.jpg".into()),
+            cloud_provider: "gdrive".into(),
+            cloud_file_id: "drv-zombie".into(),
+            cloud_key_ver: 1,
+            cloud_synced_ts: 1_900_000_000_000,
+        }],
+        deleted_messages: Vec::new(),
+        deleted_threads: Vec::new(),
+        messages_truncated: false,
+        cloud_media_truncated: false,
+        mutations_truncated: false,
+        max_message_ts_cursor: None,
+        max_cloud_media_cursor_ts: None,
+        max_mutation_ts_cursor: None,
+    };
+    dst.import_history_delta_idempotent_detailed(&late_batch)
+        .unwrap();
+    assert!(dst.get_message("g1", "m_rejoin").unwrap().is_some());
+    assert!(dst.get_message("g1", "m_old").unwrap().is_none());
+    assert!(dst
+        .get_message_media_record("g1", "m_old", "primary")
+        .unwrap()
+        .is_none());
+    assert!(dst.get_media_object(&sha_zombie).unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cloud_delete_backoff_poison_drop_qualified_complete_upload_backoff_and_vault_reset() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-queue-backoff-reset-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = MessageStore::open(&dir.join("qbr.db")).unwrap();
+
+    let sha_poison = "1".repeat(64);
+    let sha_ok = "2".repeat(64);
+    for (sha, cid, rel) in [
+        (&sha_poison, "drv-poison", "blobs/11/11/p.enc"),
+        (&sha_ok, "drv-ok", "blobs/22/22/o.enc"),
+    ] {
+        store
+            .upsert_media_object(&MediaObjectRecord {
+                sha256: sha.clone(),
+                kind: "image".into(),
+                mime: "image/jpeg".into(),
+                size_bytes: 1000,
+                thumb_sha256: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                local_state: MEDIA_LOCAL_STATE_LOCAL,
+                local_rel_path: Some(rel.into()),
+                is_encrypted: true,
+                pin_count: 0,
+                created_ts: 1_000,
+                last_accessed_ts: 1_000,
+                cloud_provider: Some("gdrive".into()),
+                cloud_file_id: Some(cid.into()),
+                cloud_encrypted: true,
+                cloud_key_ver: 1,
+                cloud_synced_ts: Some(1_000),
+            })
+            .unwrap();
+        store
+            .link_message_media(&MessageMediaRecord {
+                thread_id: "t1".into(),
+                msg_id: format!("m-{cid}"),
+                variant: "primary".into(),
+                url_hash: format!("uh-{cid}"),
+                sha256: Some(sha.clone()),
+                original_name: None,
+                saved_user_path: None,
+                cdn_status: MEDIA_CDN_STATUS_OK,
+                updated_ts: 1_000,
+            })
+            .unwrap();
+        let _ = store
+            .cleanup_orphaned_media_for_msg("t1", &format!("m-{cid}"))
+            .unwrap();
+    }
+
+    // Before any history pull, `require_history_pull = true` returns empty!
+    let now = chrono::Utc::now().timestamp_millis();
+    assert!(store
+        .list_ready_pending_cloud_deletes(10, true, 0, now)
+        .unwrap()
+        .is_empty());
+
+    // After history pull completes, both items become ready
+    store.record_gdrive_history_pull_completed(now).unwrap();
+    let ready = store
+        .list_ready_pending_cloud_deletes(10, true, 0, now)
+        .unwrap();
+    assert_eq!(ready.len(), 2);
+
+    // Recording 1st permanent 403 failure backs off `sha_poison`, unblocking `sha_ok` immediately!
+    assert!(!store
+        .record_pending_cloud_delete_failure(&sha_poison, "drv-poison", true, now)
+        .unwrap());
+    let ready_after_1 = store
+        .list_ready_pending_cloud_deletes(10, true, 0, now)
+        .unwrap();
+    assert_eq!(ready_after_1.len(), 1);
+    assert_eq!(ready_after_1[0].sha256, sha_ok);
+
+    // Attempts 2 and 3 drop permanent poison row completely
+    assert!(!store
+        .record_pending_cloud_delete_failure(&sha_poison, "drv-poison", true, now + 120_000)
+        .unwrap());
+    assert!(store
+        .record_pending_cloud_delete_failure(&sha_poison, "drv-poison", true, now + 500_000)
+        .unwrap());
+    assert!(store
+        .list_ready_pending_cloud_deletes(10, true, 0, now + 10_000_000)
+        .unwrap()
+        .iter()
+        .all(|r| r.sha256 != sha_poison));
+
+    // Qualified `complete_pending_cloud_delete_for_file` MUST NOT clobber a newer `cloud_file_id`!
+    store
+        .mark_media_cloud_synced(&sha_ok, "gdrive", "drv-ok-newer", 1, now)
+        .unwrap();
+    store
+        .complete_pending_cloud_delete_for_file(&sha_ok, "drv-ok")
+        .unwrap();
+    assert_eq!(
+        store
+            .get_media_object(&sha_ok)
+            .unwrap()
+            .unwrap()
+            .cloud_file_id
+            .as_deref(),
+        Some("drv-ok-newer")
+    );
+
+    // Pending upload backoff isolates failing local blob so healthy newer blob is returned first
+    let sha_bad_up = "3".repeat(64);
+    let sha_good_up = "4".repeat(64);
+    for (sha, created_ts) in [(&sha_bad_up, 1_000i64), (&sha_good_up, 2_000i64)] {
+        store
+            .upsert_media_object(&MediaObjectRecord {
+                sha256: sha.clone(),
+                kind: "image".into(),
+                mime: "image/jpeg".into(),
+                size_bytes: 512,
+                thumb_sha256: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                local_state: MEDIA_LOCAL_STATE_LOCAL,
+                local_rel_path: Some(format!("blobs/33/33/{sha}.enc")),
+                is_encrypted: true,
+                pin_count: 0,
+                created_ts,
+                last_accessed_ts: created_ts,
+                cloud_provider: None,
+                cloud_file_id: None,
+                cloud_encrypted: true,
+                cloud_key_ver: 1,
+                cloud_synced_ts: None,
+            })
+            .unwrap();
+    }
+    store
+        .record_media_cloud_upload_failure(&sha_bad_up, now)
+        .unwrap();
+    let pending_up = store.list_pending_cloud_uploads(10).unwrap();
+    assert_eq!(pending_up.len(), 1);
+    assert_eq!(pending_up[0].sha256, sha_good_up);
+
+    // Vault recovery reset clears stale cloud links (preserving local blobs), drops orphan
+    // cloud-only rows, clears applied deltas, and resets sync cursors
+    store
+        .mark_media_cloud_synced(&sha_good_up, "gdrive", "drv-good-old", 1, now)
+        .unwrap();
+    store.set_gdrive_last_history_sync_ts(999).unwrap();
+    store.set_gdrive_last_mutation_sync_ts(888).unwrap();
+    store.mark_delta_applied("d1", now).unwrap();
+    store
+        .reset_gdrive_sync_state_for_vault_recovery(true, true)
+        .unwrap();
+    assert_eq!(store.get_gdrive_last_history_sync_ts().unwrap(), Some(0));
+    assert_eq!(store.get_gdrive_last_mutation_sync_ts().unwrap(), Some(0));
+    assert!(!store.is_delta_applied("d1").unwrap());
+    assert!(store.get_media_object(&sha_ok).unwrap().is_none());
+    let good_after = store.get_media_object(&sha_good_up).unwrap().unwrap();
+    assert_eq!(good_after.local_state, MEDIA_LOCAL_STATE_LOCAL);
+    assert!(good_after.cloud_file_id.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn atomic_recalled_backfill_and_ai_session_validation_trim_same_ms_title() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-backfill-ai-52-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("bf.db");
+
+    {
+        let mut store = MessageStore::open(&db_path).unwrap();
+        store
+            .upsert_message(&MessageDto {
+                msg_id: "m_rec".into(),
+                cli_msg_id: None,
+                thread_id: "t1".into(),
+                sender_id: "u1".into(),
+                sender_name: "Alice".into(),
+                text: "[Tin nhắn đã thu hồi]".into(),
+                msg_type: "chat.text".into(),
+                ts: 1_600_000_001_000,
+                is_outgoing: true,
+                is_recalled: true,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            })
+            .unwrap();
+        // Simulate a crash between `ALTER TABLE messages ADD COLUMN updated_ts` and the backfill UPDATE:
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET updated_ts = 0 WHERE msg_id = 'm_rec'",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "DELETE FROM store_meta WHERE k = 'backfilled_recalled_updated_ts_v1'",
+                [],
+            )
+            .unwrap();
+    }
+
+    // Reopening MUST atomically detect missing sentinel and backfill `updated_ts > 0`!
+    let store = MessageStore::open(&db_path).unwrap();
+    let upd_ts: i64 = store
+        .conn
+        .query_row(
+            "SELECT updated_ts FROM messages WHERE msg_id = 'm_rec'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(upd_ts > 0);
+
+    // P3 #52: `insert_ai_message` rejects >64-char session_id; `list_ai_messages`/`clear_ai_messages` trim;
+    // same-ms model reply derives title from legacy un-backfilled user message at identical ms!
+    let too_long_sid = "s".repeat(65);
+    assert!(store
+        .insert_ai_message(&AiStoredMessageDto {
+            id: "ai-long".into(),
+            session_id: too_long_sid,
+            role: "user".into(),
+            content: "hello".into(),
+            model: "m".into(),
+            backend: "cloud".into(),
+            ts: 1_700_000_000_000,
+        })
+        .is_err());
+
+    // Seed an un-backfilled legacy user row in `ai_messages` without an `ai_sessions` row,
+    // then insert a `model` reply sharing the EXACT same millisecond.
+    let enc_legacy_user = store
+        .cipher
+        .encrypt_str(&ai_msg_aad("u-same-ms"), "Hỏi về lịch họp tuần sau")
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO ai_messages (id, session_id, role, content, model, backend, ts)
+             VALUES ('u-same-ms', 'legacy-same', 'user', ?1, 'm', 'cloud', 1700000005000)",
+            params![enc_legacy_user],
+        )
+        .unwrap();
+    store
+        .insert_ai_message(&AiStoredMessageDto {
+            id: "m-same-ms".into(),
+            session_id: "  legacy-same  ".into(),
+            role: "model".into(),
+            content: "Lịch họp vào thứ Hai lúc 9h.".into(),
+            model: "m".into(),
+            backend: "cloud".into(),
+            ts: 1_700_000_005_000,
+        })
+        .unwrap();
+
+    let sessions = store.list_ai_sessions(10).unwrap();
+    let sess = sessions.iter().find(|s| s.id == "legacy-same").unwrap();
+    assert_eq!(sess.title, "Hỏi về lịch họp tuần sau");
+
+    let listed = store.list_ai_messages("  legacy-same  ", 10).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(store.clear_ai_messages("  legacy-same  ").unwrap(), 2);
+    assert!(store.list_ai_messages("legacy-same", 10).unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MockUsEastern2026;
+
+impl MockUsEastern2026 {
+    fn est() -> chrono::FixedOffset {
+        chrono::FixedOffset::west_opt(5 * 3600).unwrap()
+    }
+    fn edt() -> chrono::FixedOffset {
+        chrono::FixedOffset::west_opt(4 * 3600).unwrap()
+    }
+}
+
+impl TimeZone for MockUsEastern2026 {
+    type Offset = chrono::FixedOffset;
+
+    fn from_offset(_offset: &Self::Offset) -> Self {
+        MockUsEastern2026
+    }
+
+    fn offset_from_local_date(
+        &self,
+        local: &NaiveDate,
+    ) -> chrono::LocalResult<Self::Offset> {
+        let start = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+        let end = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        if *local >= start && *local < end {
+            chrono::LocalResult::Single(Self::edt())
+        } else {
+            chrono::LocalResult::Single(Self::est())
+        }
+    }
+
+    fn offset_from_local_datetime(
+        &self,
+        local: &NaiveDateTime,
+    ) -> chrono::LocalResult<Self::Offset> {
+        let spring_start = NaiveDate::from_ymd_opt(2026, 3, 8)
+            .unwrap()
+            .and_hms_opt(2, 0, 0)
+            .unwrap();
+        let spring_end = NaiveDate::from_ymd_opt(2026, 3, 8)
+            .unwrap()
+            .and_hms_opt(3, 0, 0)
+            .unwrap();
+        let fall_start = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_hms_opt(1, 0, 0)
+            .unwrap();
+        let fall_end = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_hms_opt(2, 0, 0)
+            .unwrap();
+
+        if *local < spring_start {
+            chrono::LocalResult::Single(Self::est())
+        } else if *local < spring_end {
+            chrono::LocalResult::None
+        } else if *local < fall_start {
+            chrono::LocalResult::Single(Self::edt())
+        } else if *local < fall_end {
+            chrono::LocalResult::Ambiguous(Self::edt(), Self::est())
+        } else {
+            chrono::LocalResult::Single(Self::est())
+        }
+    }
+
+    fn offset_from_utc_date(&self, utc: &NaiveDate) -> Self::Offset {
+        let start = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+        let end = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        if *utc >= start && *utc < end {
+            Self::edt()
+        } else {
+            Self::est()
+        }
+    }
+
+    fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
+        let spring_utc = NaiveDate::from_ymd_opt(2026, 3, 8)
+            .unwrap()
+            .and_hms_opt(7, 0, 0)
+            .unwrap();
+        let fall_utc = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_hms_opt(6, 0, 0)
+            .unwrap();
+        if *utc >= spring_utc && *utc < fall_utc {
+            Self::edt()
+        } else {
+            Self::est()
+        }
+    }
+}
+
+#[test]
+fn compute_next_occurrence_preserves_anchor_day_utc_plus_7_and_dst_wall_clock() {
+    let vn = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+
+    // Bug #8 (Vietnam UTC+7 1st-of-month): Mar 1 01:00 +07:00 (= Feb 28 18:00Z) MUST roll
+    // to Apr 1 01:00 +07:00, NEVER Mar 29!
+    let mar1_vn = DateTime::parse_from_rfc3339("2026-03-01T01:00:00+07:00")
+        .unwrap()
+        .timestamp_millis();
+    let apr1_vn = DateTime::parse_from_rfc3339("2026-04-01T01:00:00+07:00")
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(
+        compute_next_occurrence_in_tz(&vn, mar1_vn, Some(1), "monthly", mar1_vn),
+        Some(apr1_vn)
+    );
+    // Even with anchor_day = None, derives day 1 in +07:00 (not Feb 28 in UTC!)
+    assert_eq!(
+        compute_next_occurrence_in_tz(&vn, mar1_vn, None, "monthly", mar1_vn),
+        Some(apr1_vn)
+    );
+
+    // May 1 06:00 +07:00 (= Apr 30 23:00Z) MUST roll to Jun 1 06:00 +07:00, NEVER May 31!
+    let may1_vn = DateTime::parse_from_rfc3339("2026-05-01T06:00:00+07:00")
+        .unwrap()
+        .timestamp_millis();
+    let jun1_vn = DateTime::parse_from_rfc3339("2026-06-01T06:00:00+07:00")
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(
+        compute_next_occurrence_in_tz(&vn, may1_vn, Some(1), "monthly", may1_vn),
+        Some(jun1_vn)
+    );
+
+    // Bug #8 (anchor_day = 31): Jan 31 -> Feb 28 -> Mar 31 -> Apr 30 -> May 31 (no drift!)
+    let jan31_vn = DateTime::parse_from_rfc3339("2026-01-31T09:30:00+07:00")
+        .unwrap()
+        .timestamp_millis();
+    let feb28_vn = DateTime::parse_from_rfc3339("2026-02-28T09:30:00+07:00")
+        .unwrap()
+        .timestamp_millis();
+    let mar31_vn = DateTime::parse_from_rfc3339("2026-03-31T09:30:00+07:00")
+        .unwrap()
+        .timestamp_millis();
+    let apr30_vn = DateTime::parse_from_rfc3339("2026-04-30T09:30:00+07:00")
+        .unwrap()
+        .timestamp_millis();
+    let may31_vn = DateTime::parse_from_rfc3339("2026-05-31T09:30:00+07:00")
+        .unwrap()
+        .timestamp_millis();
+
+    assert_eq!(
+        compute_next_occurrence_in_tz(&vn, jan31_vn, Some(31), "monthly", jan31_vn),
+        Some(feb28_vn)
+    );
+    assert_eq!(
+        compute_next_occurrence_in_tz(&vn, feb28_vn, Some(31), "monthly", feb28_vn),
+        Some(mar31_vn)
+    );
+    assert_eq!(
+        compute_next_occurrence_in_tz(&vn, mar31_vn, Some(31), "monthly", mar31_vn),
+        Some(apr30_vn)
+    );
+    assert_eq!(
+        compute_next_occurrence_in_tz(&vn, apr30_vn, Some(31), "monthly", apr30_vn),
+        Some(may31_vn)
+    );
+
+    // Leap year 2028: Jan 31 -> Feb 29 -> Mar 31
+    let jan31_2028_vn = DateTime::parse_from_rfc3339("2028-01-31T08:00:00+07:00")
+        .unwrap()
+        .timestamp_millis();
+    let feb29_2028_vn = DateTime::parse_from_rfc3339("2028-02-29T08:00:00+07:00")
+        .unwrap()
+        .timestamp_millis();
+    let mar31_2028_vn = DateTime::parse_from_rfc3339("2028-03-31T08:00:00+07:00")
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(
+        compute_next_occurrence_in_tz(&vn, jan31_2028_vn, Some(31), "monthly", jan31_2028_vn),
+        Some(feb29_2028_vn)
+    );
+    assert_eq!(
+        compute_next_occurrence_in_tz(&vn, feb29_2028_vn, Some(31), "monthly", feb29_2028_vn),
+        Some(mar31_2028_vn)
+    );
+
+    // Bug #8 (DST preservation): daily/weekly across spring-forward (23h) & fall-back (25h)
+    let tz = MockUsEastern2026;
+    let mar7_0900 = DateTime::parse_from_rfc3339("2026-03-07T09:00:00-05:00")
+        .unwrap()
+        .timestamp_millis();
+    let mar8_0900 = DateTime::parse_from_rfc3339("2026-03-08T09:00:00-04:00")
+        .unwrap()
+        .timestamp_millis();
+    let mar14_0900 = DateTime::parse_from_rfc3339("2026-03-14T09:00:00-04:00")
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(mar8_0900 - mar7_0900, 23 * 3600 * 1000);
+    assert_eq!(
+        compute_next_occurrence_in_tz(&tz, mar7_0900, None, "daily", mar7_0900),
+        Some(mar8_0900)
+    );
+    assert_eq!(
+        compute_next_occurrence_in_tz(&tz, mar7_0900, None, "weekly", mar7_0900),
+        Some(mar14_0900)
+    );
+
+    let oct31_0900 = DateTime::parse_from_rfc3339("2026-10-31T09:00:00-04:00")
+        .unwrap()
+        .timestamp_millis();
+    let nov1_0900 = DateTime::parse_from_rfc3339("2026-11-01T09:00:00-05:00")
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(nov1_0900 - oct31_0900, 25 * 3600 * 1000);
+    assert_eq!(
+        compute_next_occurrence_in_tz(&tz, oct31_0900, None, "daily", oct31_0900),
+        Some(nov1_0900)
+    );
+
+    // DST spring-forward non-existent gap (02:30 on Mar 8) resolves to 03:00 EDT, NOT None!
+    let mar7_0230 = DateTime::parse_from_rfc3339("2026-03-07T02:30:00-05:00")
+        .unwrap()
+        .timestamp_millis();
+    let mar8_0300 = DateTime::parse_from_rfc3339("2026-03-08T03:00:00-04:00")
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(
+        compute_next_occurrence_in_tz(&tz, mar7_0230, None, "daily", mar7_0230),
+        Some(mar8_0300)
+    );
+
+    // DST fall-back ambiguous hour (01:30 on Nov 1) resolves cleanly to earliest (01:30 EDT).
+    let oct31_0130 = DateTime::parse_from_rfc3339("2026-10-31T01:30:00-04:00")
+        .unwrap()
+        .timestamp_millis();
+    let nov1_0130_edt = DateTime::parse_from_rfc3339("2026-11-01T01:30:00-04:00")
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(
+        compute_next_occurrence_in_tz(&tz, oct31_0130, None, "daily", oct31_0130),
+        Some(nov1_0130_edt)
+    );
+}
+
+#[test]
+fn scheduled_messages_cadence_revert_edit_reset_delete_guard_filter_and_migration() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-sched-ux-fixes-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("sched_ux.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    // 1. Monthly anchor_day = 31 survives Jan 31 -> Feb 28 -> Mar 31 via complete_scheduled_message,
+    //    even when retry backoff and reschedule_now occur!
+    let jan31_local = resolve_local_datetime_in_tz(
+        &Local,
+        NaiveDate::from_ymd_opt(2026, 1, 31)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap(),
+    )
+    .unwrap()
+    .timestamp_millis();
+    let feb28_local = resolve_local_datetime_in_tz(
+        &Local,
+        NaiveDate::from_ymd_opt(2026, 2, 28)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap(),
+    )
+    .unwrap()
+    .timestamp_millis();
+    let mar31_local = resolve_local_datetime_in_tz(
+        &Local,
+        NaiveDate::from_ymd_opt(2026, 3, 31)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap(),
+    )
+    .unwrap()
+    .timestamp_millis();
+
+    let monthly = store
+        .create_scheduled_message(&NewScheduledMessageInput {
+            thread_id: "t-monthly".into(),
+            thread_title: "Kế toán".into(),
+            thread_kind: "group".into(),
+            text: "Chốt lương cuối tháng".into(),
+            attachment_path: String::new(),
+            send_at_ts: jan31_local,
+            recurrence: "monthly".into(),
+            misfire_policy: "ask".into(),
+            misfire_grace_secs: 600,
+        })
+        .unwrap();
+    assert_eq!(monthly.anchor_day, Some(31));
+    assert_eq!(monthly.next_attempt_ts, None);
+    assert!(!monthly.bypass_misfire);
+
+    // Claim at jan31_local, hit transient error -> retry sets next_attempt_ts (+30s) without mutating send_at_ts!
+    let claimed = store
+        .claim_due_scheduled_messages(jan31_local, 10)
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    // #67d: delete_scheduled_message MUST reject while status == 'sending'
+    assert!(!store.delete_scheduled_message(&monthly.id).unwrap());
+    assert!(store.get_scheduled_message(&monthly.id).unwrap().is_some());
+
+    // #5 helper: revert_scheduled_message_to_pending reverts 'sending' -> 'pending' WITHOUT incrementing retry_count
+    let reverted = store
+        .revert_scheduled_message_to_pending(&monthly.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reverted.status, "pending");
+    assert_eq!(reverted.retry_count, 0);
+    assert_eq!(reverted.next_attempt_ts, None);
+    assert!(!reverted.bypass_misfire);
+    // Re-calling revert when not 'sending' returns None
+    assert!(store
+        .revert_scheduled_message_to_pending(&monthly.id)
+        .unwrap()
+        .is_none());
+
+    // Claim again, fail with retry at +30s
+    assert_eq!(
+        store
+            .claim_due_scheduled_messages(jan31_local, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    let retried = store
+        .fail_or_retry_scheduled_message(
+            &monthly.id,
+            "network blip",
+            Some(jan31_local + 30_000),
+            jan31_local + 1_000,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(retried.send_at_ts, jan31_local);
+    assert_eq!(retried.next_attempt_ts, Some(jan31_local + 30_000));
+    assert_eq!(retried.retry_count, 1);
+    // Scheduler next_pending_schedule_ts respects next_attempt_ts and claim skips before +30s!
+    assert_eq!(
+        store.next_pending_schedule_ts().unwrap(),
+        Some(jan31_local + 30_000)
+    );
+    assert!(store
+        .claim_due_scheduled_messages(jan31_local + 29_999, 10)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store
+            .claim_due_scheduled_messages(jan31_local + 30_000, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Complete at +35s -> rolls to Feb 28 09:00 (NOT 09:00:30!) and keeps anchor_day = 31!
+    let after_jan = store
+        .complete_scheduled_message(&monthly.id, jan31_local + 35_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_jan.status, "pending");
+    assert_eq!(after_jan.send_at_ts, feb28_local);
+    assert_eq!(after_jan.anchor_day, Some(31));
+    assert_eq!(after_jan.next_attempt_ts, None);
+    assert!(!after_jan.bypass_misfire);
+
+    // Suppose Feb 28 misfires -> user clicks "Gửi ngay" at 14:37 -> send_at_ts stays Feb 28 09:00!
+    let feb28_late = feb28_local + 5 * 3600 * 1000 + 37 * 60 * 1000;
+    let _ = store
+        .mark_scheduled_message_missed(&monthly.id, "Quá giờ", feb28_late)
+        .unwrap();
+    let resched = store
+        .reschedule_now(&monthly.id, feb28_late + 1_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resched.status, "pending");
+    assert_eq!(resched.send_at_ts, feb28_local);
+    assert_eq!(resched.next_attempt_ts, Some(feb28_late + 1_000));
+    assert!(resched.bypass_misfire);
+    assert_eq!(resched.retry_count, 0);
+    assert!(resched.last_error.is_empty());
+
+    // Completing "Gửi ngay" rolls cleanly to Mar 31 09:00 using anchor_day = 31!
+    let after_feb = store
+        .complete_scheduled_message(&monthly.id, feb28_late + 2_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_feb.send_at_ts, mar31_local);
+    assert_eq!(after_feb.anchor_day, Some(31));
+    assert_eq!(after_feb.next_attempt_ts, None);
+    assert!(!after_feb.bypass_misfire);
+
+    // 2. #67c: Updating send_at_ts or recurrence on a pending retrying item resets retry state
+    //    and updates anchor_day; updating text alone leaves retry state untouched.
+    let _ = store
+        .fail_or_retry_scheduled_message(
+            &monthly.id,
+            "temp err",
+            Some(mar31_local + 60_000),
+            mar31_local + 1_000,
+        )
+        .unwrap();
+    let text_only = store
+        .update_scheduled_message(
+            &monthly.id,
+            &UpdateScheduledMessageInput {
+                text: Some("Chốt lương (đã sửa nội dung)".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(text_only.retry_count, 1);
+    assert_eq!(text_only.last_error, "temp err");
+    assert_eq!(text_only.next_attempt_ts, Some(mar31_local + 60_000));
+
+    let apr15_local = resolve_local_datetime_in_tz(
+        &Local,
+        NaiveDate::from_ymd_opt(2026, 4, 15)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap(),
+    )
+    .unwrap()
+    .timestamp_millis();
+    let ts_changed = store
+        .update_scheduled_message(
+            &monthly.id,
+            &UpdateScheduledMessageInput {
+                send_at_ts: Some(apr15_local),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(ts_changed.retry_count, 0);
+    assert!(ts_changed.last_error.is_empty());
+    assert_eq!(ts_changed.next_attempt_ts, None);
+    assert!(!ts_changed.bypass_misfire);
+    assert_eq!(ts_changed.anchor_day, Some(15));
+
+    // Now set retry state again and change ONLY recurrence -> also resets retry state!
+    let _ = store
+        .fail_or_retry_scheduled_message(
+            &monthly.id,
+            "temp err 2",
+            Some(apr15_local + 60_000),
+            apr15_local + 1_000,
+        )
+        .unwrap();
+    let rec_changed = store
+        .update_scheduled_message(
+            &monthly.id,
+            &UpdateScheduledMessageInput {
+                recurrence: Some("weekly".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_changed.recurrence, "weekly");
+    assert_eq!(rec_changed.retry_count, 0);
+    assert!(rec_changed.last_error.is_empty());
+    assert_eq!(rec_changed.next_attempt_ts, None);
+    assert!(!rec_changed.bypass_misfire);
+
+    // 3. #37: list_scheduled_messages_filtered applies allowed_thread_ids BEFORE LIMIT
+    for i in 1..=3_i64 {
+        store
+            .create_scheduled_message(&NewScheduledMessageInput {
+                thread_id: "t-other".into(),
+                thread_title: "Other".into(),
+                thread_kind: "direct".into(),
+                text: format!("other {i}"),
+                attachment_path: String::new(),
+                send_at_ts: 1_750_000_000_000 + i * 1_000,
+                recurrence: "once".into(),
+                misfire_policy: "send_on_resume".into(),
+                misfire_grace_secs: 600,
+            })
+            .unwrap();
+    }
+    for i in 1..=2_i64 {
+        store
+            .create_scheduled_message(&NewScheduledMessageInput {
+                thread_id: "t-allowed".into(),
+                thread_title: "Allowed".into(),
+                thread_kind: "direct".into(),
+                text: format!("allowed {i}"),
+                attachment_path: String::new(),
+                send_at_ts: 1_750_000_100_000 + i * 1_000,
+                recurrence: "once".into(),
+                misfire_policy: "send_on_resume".into(),
+                misfire_grace_secs: 600,
+            })
+            .unwrap();
+    }
+    let filtered = store
+        .list_scheduled_messages_filtered(Some("pending"), Some(&["t-allowed".to_string()]), 2)
+        .unwrap();
+    assert_eq!(filtered.len(), 2);
+    assert!(filtered.iter().all(|s| s.thread_id == "t-allowed"));
+    // Empty allowed_thread_ids slice behaves as unrestricted (matches ApiClientDto semantics)
+    let unrestricted = store
+        .list_scheduled_messages_filtered(Some("pending"), Some(&[]), 2)
+        .unwrap();
+    assert_eq!(unrestricted.len(), 2);
+    assert!(unrestricted.iter().all(|s| s.thread_id == "t-other"));
+
+    // 4. Reopening with NULL anchor_day triggers safe backfill migration
+    store
+        .conn
+        .execute(
+            "UPDATE scheduled_messages SET anchor_day = NULL WHERE id = ?1",
+            params![&monthly.id],
+        )
+        .unwrap();
+    drop(store);
+    let reopened = MessageStore::open(&db_path).unwrap();
+    let reloaded = reopened
+        .get_scheduled_message(&monthly.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded.anchor_day, Some(15));
+    assert!(reopened.delete_scheduled_message(&monthly.id).unwrap());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn api_idempotency_hash_load_around_has_newer_and_preview_fallback_kind() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-idem-around-kind-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("ux_meta.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    // #13: ApiIdempotencyRecord stores & returns request_hash while legacy helpers keep working
+    let t0 = 1_760_000_000_000_i64;
+    store
+        .put_api_idempotency_with_hash(
+            "cli_1",
+            "send:key-1",
+            200,
+            r#"{"ok":true,"msg_id":"m1"}"#,
+            "a1b2c3d4",
+            t0,
+        )
+        .unwrap();
+    let rec = store
+        .get_api_idempotency_record("cli_1", "send:key-1", DAY_MS, t0 + 5_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec,
+        ApiIdempotencyRecord {
+            status_code: 200,
+            response_json: r#"{"ok":true,"msg_id":"m1"}"#.to_string(),
+            request_hash: "a1b2c3d4".to_string(),
+        }
+    );
+    // Legacy wrapper returns (status, response_json)
+    assert_eq!(
+        store
+            .get_api_idempotency("cli_1", "send:key-1", DAY_MS, t0 + 5_000)
+            .unwrap(),
+        Some((200, r#"{"ok":true,"msg_id":"m1"}"#.to_string()))
+    );
+    // Legacy put stores empty request_hash
+    store
+        .put_api_idempotency("cli_1", "send:key-legacy", 201, r#"{"ok":true}"#, t0)
+        .unwrap();
+    let legacy_rec = store
+        .get_api_idempotency_record("cli_1", "send:key-legacy", DAY_MS, t0 + 1_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_rec.request_hash, "");
+    assert_eq!(legacy_rec.status_code, 201);
+
+    // #21: load_messages_around_with_meta accurately computes has_newer
+    for i in 1..=10_i64 {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: format!("m-{i:02}"),
+                cli_msg_id: None,
+                thread_id: "t-hist".into(),
+                sender_id: "u1".into(),
+                sender_name: "Alice".into(),
+                text: format!("message {i}"),
+                msg_type: "chat.text".into(),
+                ts: i * 1_000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            })
+            .unwrap();
+    }
+    let (slice_mid, has_newer_mid) = store
+        .load_messages_around_with_meta("t-hist", 3_000, 2, 3)
+        .unwrap();
+    let mid_ids: Vec<&str> = slice_mid.iter().map(|m| m.msg_id.as_str()).collect();
+    assert_eq!(mid_ids, vec!["m-01", "m-02", "m-03", "m-04", "m-05"]);
+    assert!(has_newer_mid);
+
+    // Exact boundary (8, 9, 10 == 3 items -> no newer items remain!)
+    let (slice_end, has_newer_end) = store
+        .load_messages_around_with_meta("t-hist", 8_000, 2, 3)
+        .unwrap();
+    let end_ids: Vec<&str> = slice_end.iter().map(|m| m.msg_id.as_str()).collect();
+    assert_eq!(end_ids, vec!["m-06", "m-07", "m-08", "m-09", "m-10"]);
+    assert!(!has_newer_end);
+
+    // max_after == 0 still reports has_newer == true when messages exist at/after target_ts
+    let (slice_zero, has_newer_zero) = store
+        .load_messages_around_with_meta("t-hist", 3_000, 2, 0)
+        .unwrap();
+    let zero_ids: Vec<&str> = slice_zero.iter().map(|m| m.msg_id.as_str()).collect();
+    assert_eq!(zero_ids, vec!["m-01", "m-02"]);
+    assert!(has_newer_zero);
+
+    // #32: update_thread_preview_with_fallback_kind_and_meta creates Group/Cloud rows accurately
+    let created_grp = store
+        .update_thread_preview_with_fallback_kind_and_meta(
+            "g888123",
+            "Bạn: Báo cáo tuần",
+            t0,
+            false,
+            true,
+            Some(ThreadKind::Group),
+            Some("Nhóm Kỹ Thuật"),
+            None,
+        )
+        .unwrap();
+    assert!(created_grp);
+    let grp_row = store.get_thread_row("g888123").unwrap().unwrap();
+    assert_eq!(grp_row.kind, ThreadKind::Group);
+    assert_eq!(grp_row.title, "Nhóm Kỹ Thuật");
+
+    let created_cloud = store
+        .update_thread_preview_with_fallback_kind_and_meta(
+            "cloud_me",
+            "Bạn: Ghi chú nhanh",
+            t0,
+            false,
+            true,
+            Some(ThreadKind::Cloud),
+            Some("Cloud của tôi"),
+            None,
+        )
+        .unwrap();
+    assert!(created_cloud);
+    let cloud_row = store.get_thread_row("cloud_me").unwrap().unwrap();
+    assert_eq!(cloud_row.kind, ThreadKind::Cloud);
+    assert_eq!(cloud_row.title, "Cloud của tôi");
+
+    // Backward-compatible wrapper still creates Direct rows by default
+    let created_direct = store
+        .update_thread_preview_returning_created("u-direct-new", "Xin chào", t0, true, false)
+        .unwrap();
+    assert!(created_direct);
+    let direct_row = store.get_thread_row("u-direct-new").unwrap().unwrap();
+    assert_eq!(direct_row.kind, ThreadKind::Direct);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_messages() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-clear-delete-thread-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("clear_del.db")).unwrap();
+
+    let tid = "u-clear-test";
+    let t_old = 1_700_000_001_000_i64;
+    let t_clear = 1_700_000_005_000_i64;
+    let t_new = 1_700_000_010_000_i64;
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: tid.into(),
+            title: "Minh Anh".into(),
+            avatar: "https://example.com/a.jpg".into(),
+            kind: ThreadKind::Direct,
+            last_preview: "Tin nhắn cũ".into(),
+            last_ts: t_old,
+            unread_count: 2,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+
+    let old_msg = MessageDto {
+        msg_id: "m-old-1".into(),
+        cli_msg_id: None,
+        thread_id: tid.into(),
+        sender_id: tid.into(),
+        sender_name: "Minh Anh".into(),
+        text: "Bí mật lịch sử cần xóa sạch".into(),
+        msg_type: "chat.photo".into(),
+        ts: t_old,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: Some("https://cdn.example.com/old.jpg".into()),
+        attachment_name: Some("old.jpg".into()),
+    };
+    store.upsert_message(&old_msg).unwrap();
+
+    let sha = "c".repeat(64);
+    store
+        .upsert_media_object(&MediaObjectRecord {
+            sha256: sha.clone(),
+            kind: "image".into(),
+            mime: "image/jpeg".into(),
+            size_bytes: 512,
+            thumb_sha256: None,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_state: MEDIA_LOCAL_STATE_LOCAL,
+            local_rel_path: Some("blobs/cc/cc/old.enc".into()),
+            is_encrypted: true,
+            pin_count: 0,
+            created_ts: t_old,
+            last_accessed_ts: t_old,
+            cloud_provider: None,
+            cloud_file_id: None,
+            cloud_encrypted: false,
+            cloud_key_ver: 0,
+            cloud_synced_ts: None,
+        })
+        .unwrap();
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: tid.into(),
+            msg_id: "m-old-1".into(),
+            variant: "primary".into(),
+            url_hash: "uh-old".into(),
+            sha256: Some(sha.clone()),
+            original_name: Some("old.jpg".into()),
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: t_old,
+        })
+        .unwrap();
+
+    assert_eq!(store.list_threads(FolderFilter::All).unwrap().len(), 1);
+    assert_eq!(store.load_messages_before(tid, None, None, 20).unwrap().len(), 1);
+    assert!(!store.search_messages("bi mat lich su", 10).unwrap().is_empty());
+
+    // Permanently delete thread & full history with watermark
+    let orphans = store.clear_and_delete_thread(tid, t_clear).unwrap();
+    assert_eq!(orphans, vec!["blobs/cc/cc/old.enc".to_string()]);
+    assert_eq!(store.get_thread_cleared_before_ts(tid), t_clear);
+    assert!(store.is_ts_cleared(tid, t_old));
+    assert!(store.is_ts_cleared(tid, t_clear));
+    assert!(!store.is_ts_cleared(tid, t_new));
+    assert!(store.list_threads(FolderFilter::All).unwrap().is_empty());
+    assert!(store.load_messages_before(tid, None, None, 20).unwrap().is_empty());
+    assert!(store.search_messages("bi mat lich su", 10).unwrap().is_empty());
+
+    // Stale remote resyncs (<= watermark) MUST NOT resurrect thread or old messages
+    store.upsert_message(&old_msg).unwrap();
+    assert!(store.load_messages_before(tid, None, None, 20).unwrap().is_empty());
+
+    store
+        .upsert_thread_synced(&ThreadDto {
+            id: tid.into(),
+            title: "Minh Anh".into(),
+            avatar: "".into(),
+            kind: ThreadKind::Direct,
+            last_preview: "Tin nhắn cũ".into(),
+            last_ts: t_old,
+            unread_count: 1,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    assert!(store.list_threads(FolderFilter::All).unwrap().is_empty());
+
+    let stale_created = store
+        .update_thread_preview_returning_created(tid, "Tin nhắn cũ", t_clear, true, false)
+        .unwrap();
+    assert!(!stale_created);
+    assert!(store.list_threads(FolderFilter::All).unwrap().is_empty());
+
+    // Explicitly re-opening a direct chat creates a clean empty row without leaking stale sync preview
+    let ensured = store.ensure_direct_thread(tid, "Minh Anh", "").unwrap();
+    assert_eq!(ensured.id, tid);
+    assert!(store.get_thread_row(tid).unwrap().is_some());
+    assert_eq!(store.get_thread_row(tid).unwrap().unwrap().last_preview, "");
+    store
+        .upsert_thread_synced(&ThreadDto {
+            id: tid.into(),
+            title: "Minh Anh".into(),
+            avatar: "".into(),
+            kind: ThreadKind::Direct,
+            last_preview: "Tin nhắn cũ không được hiện lại".into(),
+            last_ts: t_old,
+            unread_count: 5,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    assert_eq!(store.get_thread_row(tid).unwrap().unwrap().last_preview, "");
+
+    // Genuinely newer message (> watermark) is stored and updates preview normally
+    let new_msg = MessageDto {
+        msg_id: "m-new-1".into(),
+        cli_msg_id: None,
+        thread_id: tid.into(),
+        sender_id: tid.into(),
+        sender_name: "Minh Anh".into(),
+        text: "Chào bạn ngày mới".into(),
+        msg_type: "chat.text".into(),
+        ts: t_new,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: None,
+        attachment_name: None,
+    };
+    store.upsert_message(&new_msg).unwrap();
+    let _ = store
+        .update_thread_preview_returning_created(tid, "Chào bạn ngày mới", t_new, true, false)
+        .unwrap();
+    let loaded = store.load_messages_before(tid, None, None, 20).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].msg_id, "m-new-1");
+    assert_eq!(
+        store.get_thread_row(tid).unwrap().unwrap().last_preview,
+        "Chào bạn ngày mới"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn get_image_download_context_resolves_thread_title_ts_and_album_same_second_index() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-img-dl-ctx-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("img_ctx.db")).unwrap();
+
+    let tid = "g-ke-toan";
+    let base_sec_ms = 1_764_430_205_000_i64;
+    store
+        .upsert_thread(&ThreadDto {
+            id: tid.into(),
+            title: "Nhóm Kế Toán".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Group,
+            last_preview: String::new(),
+            last_ts: base_sec_ms,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+
+    let make_photo = |mid: &str, ts: i64, name: Option<&str>| MessageDto {
+        msg_id: mid.into(),
+        cli_msg_id: None,
+        thread_id: tid.into(),
+        sender_id: "u1".into(),
+        sender_name: "Lan".into(),
+        text: String::new(),
+        msg_type: "chat.photo".into(),
+        ts,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: Some(format!("https://photo.zdn.vn/{mid}.jpg")),
+        attachment_name: name.map(str::to_string),
+    };
+
+    // Single photo in its own second -> same_second_index == None
+    store
+        .upsert_message(&make_photo("m-single", base_sec_ms - 5_000, Some("image.jpg")))
+        .unwrap();
+    let single_ctx = store.get_image_download_context(tid, "m-single").unwrap();
+    assert_eq!(single_ctx.thread_title.as_deref(), Some("Nhóm Kế Toán"));
+    assert_eq!(single_ctx.msg_ts_ms, Some(base_sec_ms - 5_000));
+    assert_eq!(single_ctx.same_second_index, None);
+    assert_eq!(single_ctx.msg_attachment_name.as_deref(), Some("image.jpg"));
+
+    // Album of 3 photos sent in the same second -> indices 1, 2, 3
+    store
+        .upsert_message(&make_photo("m-alb-1", base_sec_ms + 100, Some("image.jpg")))
+        .unwrap();
+    store
+        .upsert_message(&make_photo("m-alb-2", base_sec_ms + 250, Some("bao_cao.png")))
+        .unwrap();
+    store
+        .upsert_message(&make_photo("m-alb-3", base_sec_ms + 400, None))
+        .unwrap();
+
+    let c1 = store.get_image_download_context(tid, "m-alb-1").unwrap();
+    let c2 = store.get_image_download_context(tid, "m-alb-2").unwrap();
+    let c3 = store.get_image_download_context(tid, "m-alb-3").unwrap();
+    assert_eq!(c1.same_second_index, Some(1));
+    assert_eq!(c2.same_second_index, Some(2));
+    assert_eq!(c2.msg_attachment_name.as_deref(), Some("bao_cao.png"));
+    assert_eq!(c3.same_second_index, Some(3));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quote_preview_fts()
+{
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-audit-p0-fixes-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("audit_p0.db")).unwrap();
+    let t_base = 1_764_430_000_000_i64;
+
+    // 1. P0 #2: delete_thread cancels pending scheduled_messages targeting that thread
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t-sched".into(),
+            title: "Khách A".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "Hi".into(),
+            last_ts: t_base,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    let sched = store
+        .create_scheduled_message(&NewScheduledMessageInput {
+            thread_id: "t-sched".into(),
+            thread_title: "Khách A".into(),
+            thread_kind: "direct".into(),
+            text: "Chúc mừng sinh nhật".into(),
+            attachment_path: String::new(),
+            send_at_ts: Utc::now().timestamp_millis() + 3_600_000,
+            recurrence: "once".into(),
+            misfire_policy: "send_on_resume".into(),
+            misfire_grace_secs: 600,
+        })
+        .unwrap();
+    assert_eq!(sched.status, "pending");
+    store.clear_and_delete_thread("t-sched", t_base + 5_000).unwrap();
+    let after = store.list_scheduled_messages(None, 20).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].status, "cancelled");
+
+    // 2. P0 #4: keep_recalled = false wipes quote_json, updates sidebar last_preview, and blocks GDrive text/FTS leak
+    store.set_keep_recalled_messages(false).unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t-rec".into(),
+            title: "Đối tác B".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "Mật khẩu mật tuyệt đối".into(),
+            last_ts: t_base,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-rec-1".into(),
+            cli_msg_id: None,
+            thread_id: "t-rec".into(),
+            sender_id: "u2".into(),
+            sender_name: "Đối tác B".into(),
+            text: "Mật khẩu mật tuyệt đối".into(),
+            msg_type: "chat.text".into(),
+            ts: t_base,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: Some(QuoteRef {
+                msg_id: "m-orig".into(),
+                sender_name: "Bạn".into(),
+                snippet: "Gửi mật khẩu giúp mình".into(),
+            }),
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    let recalled = store.mark_recalled("t-rec", "m-rec-1").unwrap().unwrap();
+    assert!(recalled.is_recalled);
+    assert_eq!(recalled.text, "[Tin nhắn đã thu hồi]");
+    assert!(recalled.quote.is_none());
+    assert_eq!(
+        store.get_thread_row("t-rec").unwrap().unwrap().last_preview,
+        "[Tin nhắn đã thu hồi]"
+    );
+    assert!(store.search_messages("mat khau mat", 10).unwrap().is_empty());
+
+    // 3. P0 #3 & P0 #4 (GDrive delta import): remote deleted_threads sets watermark & returns deleted_thread_ids;
+    //    remote recalled message with keep_recalled = false never leaks text/quote/FTS.
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t-remote-del".into(),
+            title: "Nhóm Xóa Xa".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Group,
+            last_preview: "Cũ".into(),
+            last_ts: t_base,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    let batch = HistoryDeltaBatch {
+        version: 1,
+        uid: "u-self".into(),
+        device_id: "dev-A".into(),
+        exported_ts: t_base + 10_000,
+        threads: Vec::new(),
+        messages: vec![MessageDto {
+            msg_id: "m-remote-rec".into(),
+            cli_msg_id: None,
+            thread_id: "t-rec".into(),
+            sender_id: "u2".into(),
+            sender_name: "Đối tác B".into(),
+            text: "Bí mật tài chính từ máy A".into(),
+            msg_type: "chat.text".into(),
+            ts: t_base + 2_000,
+            is_outgoing: false,
+            is_recalled: true,
+            is_pinned: false,
+            quote: Some(QuoteRef {
+                msg_id: "m-q".into(),
+                sender_name: "Bạn".into(),
+                snippet: "Hỏi bí mật".into(),
+            }),
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        }],
+        folders: Vec::new(),
+        thread_folders: Vec::new(),
+        translations: Vec::new(),
+        cloud_media: Vec::new(),
+        deleted_messages: Vec::new(),
+        deleted_threads: vec![HistoryDeletedThreadTombstone {
+            thread_id: "t-remote-del".into(),
+            deleted_ts: t_base + 5_000,
+        }],
+        messages_truncated: false,
+        cloud_media_truncated: false,
+        mutations_truncated: false,
+        max_message_ts_cursor: None,
+        max_cloud_media_cursor_ts: None,
+        max_mutation_ts_cursor: None,
+    };
+    let rep = store
+        .import_history_delta_idempotent_detailed(&batch)
+        .unwrap();
+    assert_eq!(rep.deleted_threads, 1);
+    assert_eq!(rep.deleted_thread_ids, vec!["t-remote-del".to_string()]);
+    assert_eq!(
+        store.get_thread_cleared_before_ts("t-remote-del"),
+        t_base + 5_000
+    );
+    // Stale sync must NOT resurrect `t-remote-del` on Machine B
+    store
+        .upsert_thread_synced(&ThreadDto {
+            id: "t-remote-del".into(),
+            title: "Nhóm Xóa Xa".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Group,
+            last_preview: "Cũ".into(),
+            last_ts: t_base,
+            unread_count: 1,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        })
+        .unwrap();
+    assert!(store.get_thread_row("t-remote-del").unwrap().is_none());
+
+    // Remote recalled message under keep_recalled = false was wiped clean
+    let remote_rec = store.get_message("t-rec", "m-remote-rec").unwrap().unwrap();
+    assert_eq!(remote_rec.text, "[Tin nhắn đã thu hồi]");
+    assert!(remote_rec.quote.is_none());
+    assert!(store.search_messages("bi mat tai chinh", 10).unwrap().is_empty());
+
+    // 4. P1 #14: list_thread_media excludes `share.link` / `38` / `43` external link thumbnails
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-link-38".into(),
+            cli_msg_id: None,
+            thread_id: "t-rec".into(),
+            sender_id: "u2".into(),
+            sender_name: "Đối tác B".into(),
+            text: "https://example.com/news".into(),
+            msg_type: "38".into(),
+            ts: t_base + 3_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some("https://photo-stal-6.zdn.vn/thumb.jpg".into()),
+            attachment_name: Some("News".into()),
+        })
+        .unwrap();
+    let (media_items, file_items) = store.list_thread_media("t-rec", 20).unwrap();
+    assert!(media_items.is_empty());
+    assert!(file_items.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn index_mask_backfill_partial_indexes_and_mutations_work() {
+    let dir = std::env::temp_dir().join(format!(
+        "litechat-store-index-mask-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("index_mask.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+    let t_base = 1_700_600_000_000i64;
+
+    // 1. Insert representative rows covering all 7 bits + exclusions
+    let rows = vec![
+        MessageDto {
+            msg_id: "m-file-deep".into(),
+            cli_msg_id: None,
+            thread_id: "t-mask".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Tập tin] proposal.pdf".into(),
+            msg_type: "share.file".into(),
+            ts: t_base,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some("https://f.zdn.vn/proposal.pdf".into()),
+            attachment_name: Some("proposal.pdf".into()),
+        },
+        MessageDto {
+            msg_id: "m-voice".into(),
+            cli_msg_id: None,
+            thread_id: "t-mask".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Tin nhắn thoại]".into(),
+            msg_type: "chat.voice".into(),
+            ts: t_base + 1_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some("https://f.zdn.vn/voice.aac".into()),
+            attachment_name: Some("voice.aac".into()),
+        },
+        MessageDto {
+            msg_id: "m-video".into(),
+            cli_msg_id: None,
+            thread_id: "t-mask".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Video]".into(),
+            msg_type: "chat.video".into(),
+            ts: t_base + 2_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some("https://f.zdn.vn/clip.mp4".into()),
+            attachment_name: Some("clip.mp4".into()),
+        },
+        MessageDto {
+            msg_id: "m-link-pin".into(),
+            cli_msg_id: None,
+            thread_id: "t-mask".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Xem tài liệu tại https://docs.teza.app/guide".into(),
+            msg_type: "chat.text".into(),
+            ts: t_base + 3_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: true,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        },
+        MessageDto {
+            msg_id: "poll-999".into(),
+            cli_msg_id: None,
+            thread_id: "t-mask".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "[Bình chọn] Chọn ngày họp".into(),
+            msg_type: "chat.poll".into(),
+            ts: t_base + 4_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: Some("teza-poll:{\"poll_id\":999}".into()),
+        },
+        MessageDto {
+            msg_id: "m-card".into(),
+            cli_msg_id: None,
+            thread_id: "t-mask".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Danh thiếp: Minh".into(),
+            msg_type: "chat.card".into(),
+            ts: t_base + 5_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: Some("teza-card:{\"userId\":\"123\"}".into()),
+        },
+    ];
+    for r in &rows {
+        store.upsert_message(r).unwrap();
+    }
+    // Insert 350 newer photos to verify deep file is never truncated by a scan cap
+    for i in 0..350i64 {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: format!("m-photo-{i:03}"),
+                cli_msg_id: None,
+                thread_id: "t-mask".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: "[Hình ảnh]".into(),
+                msg_type: "chat.photo".into(),
+                ts: t_base + 10_000 + i * 1_000,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: Some(format!("https://f.zdn.vn/p-{i}.jpg")),
+                attachment_name: None,
+            })
+            .unwrap();
+    }
+
+    let mask_of = |s: &MessageStore, mid: &str| -> i64 {
+        s.conn
+            .query_row(
+                "SELECT index_mask FROM messages WHERE thread_id = 't-mask' AND msg_id = ?1",
+                params![mid],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(mask_of(&store, "m-file-deep"), MSG_INDEX_FILE);
+    assert_eq!(mask_of(&store, "m-voice"), MSG_INDEX_VOICE);
+    assert_eq!(mask_of(&store, "m-video"), MSG_INDEX_VIDEO);
+    assert_eq!(mask_of(&store, "m-photo-000"), MSG_INDEX_PHOTO);
+    assert_eq!(mask_of(&store, "m-link-pin"), MSG_INDEX_LINK | MSG_INDEX_PINNED);
+    assert_eq!(mask_of(&store, "poll-999"), MSG_INDEX_POLL);
+    assert_eq!(mask_of(&store, "m-card"), 0);
+
+    // 2. Verify SQLite uses partial indexes via EXPLAIN QUERY PLAN
+    let explain = |sql: &str| -> String {
+        let mut stmt = store.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let details: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        details.join(" | ")
+    };
+    assert!(
+        explain("SELECT msg_id FROM messages WHERE thread_id = 't-mask' AND is_recalled = 0 AND (index_mask & 3) != 0 ORDER BY ts DESC, msg_id DESC LIMIT 20")
+            .contains("idx_messages_mask_photo_video")
+    );
+    assert!(
+        explain("SELECT msg_id FROM messages WHERE thread_id = 't-mask' AND is_recalled = 0 AND (index_mask & 12) != 0 ORDER BY ts DESC, msg_id DESC LIMIT 20")
+            .contains("idx_messages_mask_file_voice")
+    );
+    assert!(
+        explain("SELECT msg_id FROM messages WHERE thread_id = 't-mask' AND is_recalled = 0 AND (index_mask & 16) != 0 ORDER BY ts DESC, msg_id DESC LIMIT 20")
+            .contains("idx_messages_mask_link")
+    );
+    assert!(
+        explain("SELECT msg_id FROM messages WHERE thread_id = 't-mask' AND is_recalled = 0 AND (index_mask & 32) != 0 ORDER BY ts DESC, msg_id DESC LIMIT 20")
+            .contains("idx_messages_mask_pinned")
+    );
+    assert!(
+        explain("SELECT msg_id FROM messages WHERE thread_id = 't-mask' AND (index_mask & 64) != 0 ORDER BY ts ASC, msg_id ASC")
+            .contains("idx_messages_mask_poll")
+    );
+
+    // 3. Deep file is found immediately even past 350 newer photos
+    let (media, files) = store.list_thread_media("t-mask", 20).unwrap();
+    assert_eq!(media.len(), 20);
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].msg_id, "m-voice");
+    assert_eq!(files[1].msg_id, "m-file-deep");
+
+    // 4. Pin/unpin and recall mutate index_mask accurately
+    store.set_message_pinned("t-mask", "m-link-pin", false).unwrap();
+    assert_eq!(mask_of(&store, "m-link-pin"), MSG_INDEX_LINK);
+    assert!(store.list_pinned_messages("t-mask", 10).unwrap().is_empty());
+
+    store.set_message_pinned("t-mask", "m-video", true).unwrap();
+    assert_eq!(mask_of(&store, "m-video"), MSG_INDEX_VIDEO | MSG_INDEX_PINNED);
+    assert_eq!(store.list_pinned_messages("t-mask", 10).unwrap().len(), 1);
+
+    store.mark_recalled("t-mask", "m-video").unwrap();
+    assert_eq!(mask_of(&store, "m-video"), 0);
+    assert!(store.list_pinned_messages("t-mask", 10).unwrap().is_empty());
+
+    // 5. Simulate legacy DB (all index_mask = 0 + no sentinel) and verify Rust backfill on reopen
+    store
+        .conn
+        .execute_batch(
+            "UPDATE messages SET index_mask = 0;
+             DELETE FROM store_meta WHERE k = 'backfilled_index_mask_v1';",
+        )
+        .unwrap();
+    drop(store);
+
+    let reopened = MessageStore::open(&db_path).unwrap();
+    assert_eq!(mask_of(&reopened, "m-file-deep"), MSG_INDEX_FILE);
+    assert_eq!(mask_of(&reopened, "m-voice"), MSG_INDEX_VOICE);
+    assert_eq!(mask_of(&reopened, "m-video"), 0); // recalled stays 0
+    assert_eq!(mask_of(&reopened, "m-link-pin"), MSG_INDEX_LINK);
+    assert_eq!(mask_of(&reopened, "poll-999"), MSG_INDEX_POLL);
+    assert_eq!(reopened.list_thread_links("t-mask", 10).unwrap().len(), 1);
+    let (_, files_after) = reopened.list_thread_media("t-mask", 10).unwrap();
+    assert_eq!(files_after.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wal_reader_pool_reads_concurrently_and_async_fts_warmup_preserves_live_writes() {
+    let dir = std::env::temp_dir().join(format!(
+        "litechat-store-wal-fts-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("wal_fts.db");
+    let t_base = 1_700_700_000_000i64;
+
+    // 1. Seed a file-backed DB with 620 messages (spans >1 warm-up batch of 500)
+    {
+        let mut store = MessageStore::open(&db_path).unwrap();
+        store
+            .upsert_thread(&ThreadDto {
+                id: "t-wal".into(),
+                title: "Nhóm WAL".into(),
+                avatar: String::new(),
+                kind: ThreadKind::Group,
+                last_preview: "Xin chào".into(),
+                last_ts: t_base + 700_000,
+                unread_count: 0,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+            })
+            .unwrap();
+        for i in 0..620i64 {
+            let text = match i {
+                10 => "Báo cáo mật khẩu dự án Alpha cũ".to_string(),
+                20 => "Tin nhắn sẽ bị xóa trước khi FTS warm-up xong".to_string(),
+                615 => "안녕하세요 팀장님 회의 일정".to_string(),
+                _ => format!("Tin nhắn thường số {i}"),
+            };
+            store
+                .upsert_message(&MessageDto {
+                    msg_id: format!("m-{i:04}"),
+                    cli_msg_id: None,
+                    thread_id: "t-wal".into(),
+                    sender_id: "u1".into(),
+                    sender_name: "An".into(),
+                    text,
+                    msg_type: "chat.text".into(),
+                    ts: t_base + i * 1_000,
+                    is_outgoing: false,
+                    is_recalled: false,
+                    is_pinned: i == 10,
+                    quote: None,
+                    reactions: Vec::new(),
+                    attachment_url: None,
+                    attachment_name: None,
+                })
+                .unwrap();
+        }
+    }
+
+    // 2. Reopen in deferred-FTS mode: instant open, status == Pending
+    let mut store = MessageStore::open_deferred_fts(&db_path).unwrap();
+    assert_eq!(store.fts_warmup_status(), FtsWarmupStatus::Pending);
+    let reader = store.create_reader().unwrap();
+    assert_eq!(reader.fts_warmup_status(), FtsWarmupStatus::Pending);
+
+    // 3. Fallback search works immediately BEFORE FTS warm-up starts (Vietnamese + Korean Choseong)
+    let fb_vi = reader.search_messages("du an alpha", 10).unwrap();
+    assert_eq!(fb_vi.len(), 1);
+    assert_eq!(fb_vi[0].msg_id, "m-0010");
+    let fb_ko = reader.search_messages("ㅎㅇ", 10).unwrap();
+    assert!(fb_ko.iter().any(|m| m.msg_id == "m-0615"));
+
+    // 4. Live write + live delete while Pending/Warming must survive background warm-up
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-live-new".into(),
+            cli_msg_id: None,
+            thread_id: "t-wal".into(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: "Ghi chú nóng trong lúc khởi động".into(),
+            msg_type: "chat.text".into(),
+            ts: t_base + 900_000,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        })
+        .unwrap();
+    assert!(store.delete_message("t-wal", "m-0020").unwrap());
+
+    // 5. Concurrent WAL read while writer holds an open write transaction
+    {
+        let tx = store.conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        // Reader must NOT block or fail while writer holds the WAL write lock!
+        let threads = reader.list_threads(FolderFilter::All).unwrap();
+        assert_eq!(threads.len(), 1);
+        let page = reader.load_messages_before("t-wal", None, None, 20).unwrap();
+        assert_eq!(page.len(), 20);
+        let pins = reader.list_pinned_messages("t-wal", 10).unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].msg_id, "m-0010");
+        tx.rollback().unwrap();
+    }
+
+    // 6. Launch background FTS5 warm-up and wait until Ready
+    assert!(store.spawn_background_fts_warmup());
+    assert!(!store.spawn_background_fts_warmup()); // idempotent
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while store.fts_warmup_status() != FtsWarmupStatus::Ready {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Background FTS5 warm-up did not finish within 10s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert_eq!(reader.fts_warmup_status(), FtsWarmupStatus::Ready);
+
+    // 7. Full FTS5 finds old rows + live new row, and never resurrects deleted row
+    let hit_old = reader.search_messages("du an alpha", 10).unwrap();
+    assert_eq!(hit_old.len(), 1);
+    assert_eq!(hit_old[0].msg_id, "m-0010");
+
+    let hit_live = reader.search_messages("ghi chu nong", 10).unwrap();
+    assert_eq!(hit_live.len(), 1);
+    assert_eq!(hit_live[0].msg_id, "m-live-new");
+
+    let hit_deleted = reader.search_messages("se bi xoa truoc", 10).unwrap();
+    assert!(hit_deleted.is_empty());
+
+    drop(reader);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn contact_card_upsert_preserves_rich_metadata_across_sparse_ws_echoes() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-card-merge-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("card_merge.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+    let thread = ThreadDto {
+        id: "u-phong".into(),
+        title: "Phong".into(),
+        avatar: String::new(),
+        kind: ThreadKind::Direct,
+        last_preview: String::new(),
+        last_ts: 1_700_000_000_000,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false,
+        last_read_in_ts: 0,
+        peer_read_ts: 0,
+        muted_until_ts: 0,
+        is_archived: false,
+    };
+    store.upsert_thread(&thread).unwrap();
+
+    let rich_card = MessageDto {
+        msg_id: "8544827769418".into(),
+        cli_msg_id: Some("1700000001".into()),
+        thread_id: "u-phong".into(),
+        sender_id: "me".into(),
+        sender_name: "Bạn".into(),
+        text: "Danh thiếp: Tinh Thần Thép".into(),
+        msg_type: "chat.card".into(),
+        ts: 1_700_000_001_000,
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: None,
+        attachment_name: Some(
+            r#"teza-card:{"userId":"842918273645123456","displayName":"Tinh Thần Thép","avatar":"https://s120.avatar.talk.zdn.vn/d/6/8/c/16/120/e211c8cd2dde36db9f6e2dca4388f448.jpg","phone":"0909888777","qrCodeUrl":"https://f48-zpg-r.zdn.vn/1/qr.jpg"}"#
+                .into(),
+        ),
+    };
+    store.upsert_message(&rich_card).unwrap();
+
+    // 1. Sparser WS echo parsed as `chat.card` missing userId/phone/qrCodeUrl must NOT wipe them
+    let sparse_card_echo = MessageDto {
+        text: "Danh thiếp: Tinh Thần Thép".into(),
+        msg_type: "chat.card".into(),
+        attachment_url: None,
+        attachment_name: Some(
+            r#"teza-card:{"userId":"","displayName":"Tinh Thần Thép","avatar":"https://s120.avatar.talk.zdn.vn/d/6/8/c/16/120/e211c8cd2dde36db9f6e2dca4388f448.jpg","phone":"","qrCodeUrl":""}"#
+                .into(),
+        ),
+        ..rich_card.clone()
+    };
+    store.upsert_message(&sparse_card_echo).unwrap();
+
+    // 2. Even a legacy non-card `chat.recommended` echo for the same msg_id must NOT downgrade it
+    let legacy_echo = MessageDto {
+        text: "Tinh Thần Thép\nhttps://zaloapp.com".into(),
+        msg_type: "chat.recommended".into(),
+        attachment_url: Some(
+            "https://s120.avatar.talk.zdn.vn/d/6/8/c/16/120/e211c8cd2dde36db9f6e2dca4388f448.jpg"
+                .into(),
+        ),
+        attachment_name: Some("Tinh Thần Thép".into()),
+        ..rich_card.clone()
+    };
+    store.upsert_message(&legacy_echo).unwrap();
+
+    let saved = store
+        .get_message_by_ids("u-phong", "8544827769418", None)
+        .unwrap()
+        .expect("contact card row should exist");
+    assert_eq!(saved.msg_type, "chat.card");
+    assert_eq!(saved.attachment_url, None);
+    assert_eq!(saved.text, "Danh thiếp: Tinh Thần Thép");
+    let meta_raw = saved
+        .attachment_name
+        .as_deref()
+        .and_then(|s| s.strip_prefix("teza-card:"))
+        .expect("must keep teza-card JSON");
+    let meta: serde_json::Value = serde_json::from_str(meta_raw).unwrap();
+    assert_eq!(meta["userId"], "842918273645123456");
+    assert_eq!(meta["displayName"], "Tinh Thần Thép");
+    assert_eq!(meta["phone"], "0909888777");
+    assert_eq!(meta["qrCodeUrl"], "https://f48-zpg-r.zdn.vn/1/qr.jpg");
+    assert_eq!(
+        meta["avatar"],
+        "https://s120.avatar.talk.zdn.vn/d/6/8/c/16/120/e211c8cd2dde36db9f6e2dca4388f448.jpg"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

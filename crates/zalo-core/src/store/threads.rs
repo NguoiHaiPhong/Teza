@@ -1,0 +1,1129 @@
+use anyhow::{anyhow, bail, Result};
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+
+use super::{folder_aad, sched_aad, thread_aad, DbCipher, MessageStore};
+use crate::chat::parser::normalize_ts_ms;
+use crate::chat::{ChatFolderDto, FolderFilter, ThreadDto, ThreadKind};
+
+pub(super) fn is_raw_numeric_uid_like(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if let Some((lhs, rhs)) = t.split_once('_') {
+        return !lhs.is_empty()
+            && !rhs.is_empty()
+            && lhs.chars().all(|c| c.is_ascii_digit())
+            && rhs.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+pub(super) fn is_placeholder_thread_title(title: &str, thread_id: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty() || trimmed == thread_id.trim() || is_raw_numeric_uid_like(trimmed)
+}
+
+
+impl MessageStore {
+    pub fn upsert_thread(&self, t: &ThreadDto) -> Result<()> {
+        self.upsert_thread_inner(t, false, false, false)
+    }
+
+    pub fn upsert_thread_synced(&self, t: &ThreadDto) -> Result<()> {
+        self.upsert_thread_inner(t, true, false, false)
+    }
+
+    pub fn upsert_thread_synced_with_read_state(
+        &self,
+        t: &ThreadDto,
+        overwrite_pinned: bool,
+        remote_read_authoritative: bool,
+    ) -> Result<()> {
+        self.upsert_thread_inner(t, overwrite_pinned, remote_read_authoritative, false)
+    }
+
+    fn upsert_thread_inner(
+        &self,
+        t: &ThreadDto,
+        overwrite_pinned: bool,
+        remote_read_authoritative: bool,
+        ignore_clear_watermark: bool,
+    ) -> Result<()> {
+        let kind_str = match t.kind {
+            ThreadKind::Direct => "direct",
+            ThreadKind::Group => "group",
+            ThreadKind::Cloud => "cloud",
+        };
+        let aad = thread_aad(&t.id);
+        let enc_title = self.cipher.encrypt_str(&aad, &t.title)?;
+        let enc_avatar = self.cipher.encrypt_str(&aad, &t.avatar)?;
+        let enc_preview = self.cipher.encrypt_str(&aad, &t.last_preview)?;
+        let preview_empty = t.last_preview.is_empty() as i64;
+        let avatar_empty = t.avatar.is_empty() as i64;
+        let title_fallback = (t.title == t.id) as i64;
+        let clear_unread = (t.unread_count == 0
+            && (t.last_preview.starts_with("Bạn:") || remote_read_authoritative))
+            as i64;
+        let last_ts = normalize_ts_ms(t.last_ts);
+        if !ignore_clear_watermark && self.is_ts_cleared(&t.id, last_ts) {
+            return Ok(());
+        }
+        let explicit_read_in_ts = normalize_ts_ms(t.last_read_in_ts);
+        let read_in_ts = if clear_unread == 1 {
+            last_ts.max(explicit_read_in_ts)
+        } else {
+            explicit_read_in_ts
+        };
+        self.conn.execute(
+            r#"
+            INSERT INTO threads (id, title, title_norm, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived)
+            VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?15, ?16, ?17, ?18)
+            ON CONFLICT(id) DO UPDATE SET
+                title = CASE WHEN ?12 = 1 THEN threads.title ELSE excluded.title END,
+                title_norm = '',
+                avatar = CASE WHEN ?11 = 1 THEN threads.avatar ELSE excluded.avatar END,
+                kind = excluded.kind,
+                last_preview = CASE WHEN ?10 = 1 THEN threads.last_preview ELSE excluded.last_preview END,
+                last_ts = MAX(excluded.last_ts, threads.last_ts),
+                unread_count = CASE
+                    WHEN ?13 = 1 AND excluded.last_ts >= threads.last_ts THEN 0
+                    ELSE MAX(excluded.unread_count, threads.unread_count)
+                END,
+                is_pinned = CASE
+                    WHEN ?14 = 1 THEN excluded.is_pinned
+                    ELSE MAX(excluded.is_pinned, threads.is_pinned)
+                END,
+                is_muted = MAX(excluded.is_muted, threads.is_muted),
+                last_read_in_ts = CASE
+                    WHEN ?13 = 1 AND excluded.last_ts >= threads.last_ts
+                    THEN MAX(threads.last_read_in_ts, excluded.last_read_in_ts, excluded.last_ts)
+                    ELSE MAX(threads.last_read_in_ts, ?19)
+                END,
+                peer_read_ts = MAX(threads.peer_read_ts, excluded.peer_read_ts),
+                muted_until_ts = MAX(threads.muted_until_ts, excluded.muted_until_ts),
+                is_archived = MAX(threads.is_archived, excluded.is_archived)
+            "#,
+            params![
+                t.id,
+                enc_title,
+                enc_avatar,
+                kind_str,
+                enc_preview,
+                last_ts,
+                t.unread_count,
+                t.is_pinned as i64,
+                t.is_muted as i64,
+                preview_empty,
+                avatar_empty,
+                title_fallback,
+                clear_unread,
+                overwrite_pinned as i64,
+                read_in_ts,
+                normalize_ts_ms(t.peer_read_ts),
+                normalize_ts_ms(t.muted_until_ts),
+                t.is_archived as i64,
+                explicit_read_in_ts,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn list_threads_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        folder: FolderFilter,
+    ) -> Result<Vec<ThreadDto>> {
+        let where_clause = match folder {
+            FolderFilter::All => "",
+            FolderFilter::Unread => "WHERE unread_count > 0",
+            FolderFilter::Direct => "WHERE kind = 'direct'",
+            FolderFilter::Group => "WHERE kind = 'group'",
+            FolderFilter::Cloud => "WHERE kind = 'cloud'",
+        };
+        let sql = format!(
+            "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived
+             FROM threads {where_clause} ORDER BY is_pinned DESC, last_ts DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, i64>(11)?,
+                row.get::<_, i64>(12)?,
+            ))
+        })?;
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut out = Vec::new();
+        for r in rows {
+            let (
+                id,
+                enc_title,
+                enc_avatar,
+                kind_str,
+                enc_preview,
+                last_ts,
+                unread,
+                pinned,
+                muted,
+                last_read_in_ts,
+                peer_read_ts,
+                raw_muted_until_ts,
+                archived,
+            ) = r?;
+            let aad = thread_aad(&id);
+            let title = cipher.decrypt_str(&aad, &enc_title)?;
+            let avatar = cipher.decrypt_str(&aad, &enc_avatar)?;
+            let last_preview = cipher.decrypt_str(&aad, &enc_preview)?;
+            let kind = match kind_str.as_str() {
+                "group" => ThreadKind::Group,
+                "cloud" => ThreadKind::Cloud,
+                _ => ThreadKind::Direct,
+            };
+            let mute_expired =
+                muted != 0 && raw_muted_until_ts > 0 && raw_muted_until_ts <= now_ms;
+            let is_muted = muted != 0 && !mute_expired;
+            let muted_until_ts = if is_muted { raw_muted_until_ts } else { 0 };
+            out.push(ThreadDto {
+                id,
+                title,
+                avatar,
+                kind,
+                last_preview,
+                last_ts,
+                unread_count: unread.max(0) as u32,
+                is_pinned: pinned != 0,
+                is_muted,
+                last_read_in_ts,
+                peer_read_ts,
+                muted_until_ts,
+                is_archived: archived != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_threads(&self, folder: FolderFilter) -> Result<Vec<ThreadDto>> {
+        Self::list_threads_with_conn(&self.conn, &self.cipher, folder)
+    }
+
+
+    pub(super) fn get_thread_cleared_before_ts_in_tx(tx: &Transaction<'_>, thread_id: &str) -> i64 {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return 0;
+        }
+        tx.query_row(
+            "SELECT cleared_before_ts FROM thread_clear_watermarks WHERE thread_id = ?1 LIMIT 1",
+            params![tid],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+    }
+
+    fn get_thread_cleared_before_ts_with_conn(conn: &Connection, thread_id: &str) -> i64 {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return 0;
+        }
+        conn.query_row(
+            "SELECT cleared_before_ts FROM thread_clear_watermarks WHERE thread_id = ?1 LIMIT 1",
+            params![tid],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+    }
+
+    pub fn get_thread_cleared_before_ts(&self, thread_id: &str) -> i64 {
+        Self::get_thread_cleared_before_ts_with_conn(&self.conn, thread_id)
+    }
+
+    pub(super) fn is_ts_cleared_with_conn(conn: &Connection, thread_id: &str, ts: i64) -> bool {
+        let cleared_before_ts = Self::get_thread_cleared_before_ts_with_conn(conn, thread_id);
+        cleared_before_ts > 0 && normalize_ts_ms(ts) <= cleared_before_ts
+    }
+
+    pub fn is_ts_cleared(&self, thread_id: &str, ts: i64) -> bool {
+        Self::is_ts_cleared_with_conn(&self.conn, thread_id, ts)
+    }
+
+
+    /// Atomically removes a thread and all of its local messages, translations, media links,
+    /// folder memberships, and in-memory FTS entries. Returns `local_rel_path`s of newly
+    /// orphaned media blobs so the caller can unlink them from disk outside the store mutex.
+    pub fn delete_thread(&mut self, thread_id: &str) -> Result<Vec<String>> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let tx = self.conn.transaction()?;
+
+        let max_msg_ts: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(ts), 0) FROM messages WHERE thread_id = ?1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let thread_last_ts: i64 = tx
+            .query_row(
+                "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+
+        // Delete cached translations for messages belonging exclusively to this thread.
+        tx.execute(
+            "DELETE FROM message_translations
+             WHERE msg_id IN (SELECT msg_id FROM messages WHERE thread_id = ?1)
+               AND msg_id NOT IN (SELECT msg_id FROM messages WHERE thread_id != ?1)",
+            params![tid],
+        )?;
+
+        // Collect media object hashes referenced by this thread before unlinking `message_media`.
+        let shas: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT sha256
+                 FROM message_media
+                 WHERE thread_id = ?1 AND sha256 IS NOT NULL AND sha256 != ''",
+            )?;
+            let out = stmt
+                .query_map(params![tid], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
+
+        tx.execute("DELETE FROM message_media WHERE thread_id = ?1", params![tid])?;
+
+        let orphaned_paths =
+            Self::cleanup_orphaned_media_for_shas_in_tx(&tx, shas, Some("thread_deleted"))?;
+
+        // Scrub thread membership from any encrypted `chat_folders` entries.
+        let folder_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, config_json FROM chat_folders")?;
+            let out = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
+        for (fid, enc_json) in folder_rows {
+            let aad = folder_aad(&fid);
+            if let Ok(raw_json) = self.cipher.decrypt_str(&aad, &enc_json) {
+                if let Ok(mut dto) = serde_json::from_str::<ChatFolderDto>(&raw_json) {
+                    let prev_inc = dto.thread_ids.len();
+                    let prev_exc = dto.excluded_thread_ids.len();
+                    dto.thread_ids.retain(|id| id != tid);
+                    dto.excluded_thread_ids.retain(|id| id != tid);
+                    if dto.thread_ids.len() != prev_inc || dto.excluded_thread_ids.len() != prev_exc
+                    {
+                        let updated_json = serde_json::to_string(&dto)?;
+                        let updated_enc = self.cipher.encrypt_str(&aad, &updated_json)?;
+                        tx.execute(
+                            "UPDATE chat_folders SET config_json = ?2 WHERE id = ?1",
+                            params![fid, updated_enc],
+                        )?;
+                    }
+                }
+            }
+        }
+
+        // Cancel any pending/missed scheduled messages targeting this deleted thread so the
+        // background scheduler cannot later resurrect the conversation.
+        let sched_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM scheduled_messages
+                 WHERE thread_id = ?1 AND status IN ('pending', 'missed')",
+            )?;
+            let out = stmt
+                .query_map(params![tid], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
+        if !sched_ids.is_empty() {
+            let now_ms = Utc::now().timestamp_millis();
+            for sid in sched_ids {
+                let aad = sched_aad(&sid);
+                let enc_err = self.cipher.encrypt_str(&aad, "Hội thoại đã bị xóa")?;
+                tx.execute(
+                    "UPDATE scheduled_messages
+                     SET status = 'cancelled',
+                         next_attempt_ts = NULL,
+                         bypass_misfire = 0,
+                         last_error = ?2,
+                         updated_at = ?3
+                     WHERE id = ?1",
+                    params![sid, enc_err, now_ms],
+                )?;
+            }
+        }
+
+        let del_msgs = tx.execute("DELETE FROM messages WHERE thread_id = ?1", params![tid])?;
+        let del_threads = tx.execute("DELETE FROM threads WHERE id = ?1", params![tid])?;
+        if del_msgs > 0 || del_threads > 0 {
+            let mut_ts = Self::next_local_mutation_ts_in_tx(&tx)?;
+            let server_anchor_ts = max_msg_ts.max(thread_last_ts);
+            let deleted_ts = if server_anchor_ts > 0 {
+                server_anchor_ts
+            } else {
+                mut_ts
+            };
+            tx.execute(
+                "INSERT INTO gdrive_deleted_threads (thread_id, deleted_ts, local_mutation_ts)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(thread_id) DO UPDATE SET
+                     deleted_ts = MAX(gdrive_deleted_threads.deleted_ts, excluded.deleted_ts),
+                     local_mutation_ts = MAX(gdrive_deleted_threads.local_mutation_ts, excluded.local_mutation_ts)",
+                params![tid, deleted_ts, mut_ts],
+            )?;
+        }
+        tx.commit()?;
+
+        self.fts.delete_thread(tid)?;
+
+        Ok(orphaned_paths)
+    }
+
+    /// Permanently delete a conversation and all of its local history/media, and record
+    /// a `cleared_before_ts` watermark so older messages & stale thread snapshots from remote
+    /// sync will not reappear until genuinely newer activity occurs.
+    pub fn clear_and_delete_thread(
+        &mut self,
+        thread_id: &str,
+        cleared_before_ts: i64,
+    ) -> Result<Vec<String>> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_msg_ts: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(ts), 0) FROM messages WHERE thread_id = ?1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let thread_last_ts: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let watermark = normalize_ts_ms(cleared_before_ts)
+            .max(max_msg_ts)
+            .max(thread_last_ts);
+        if watermark > 0 {
+            self.conn.execute(
+                "INSERT INTO thread_clear_watermarks (thread_id, cleared_before_ts)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(thread_id) DO UPDATE SET
+                     cleared_before_ts = MAX(thread_clear_watermarks.cleared_before_ts, excluded.cleared_before_ts)",
+                params![tid, watermark],
+            )?;
+        }
+        self.delete_thread(tid)
+    }
+
+
+    pub fn update_thread_preview(
+        &self,
+        thread_id: &str,
+        preview: &str,
+        ts: i64,
+        inc_unread: bool,
+    ) -> Result<()> {
+        self.update_thread_preview_with_unread(thread_id, preview, ts, inc_unread, false)
+    }
+
+    pub fn update_thread_preview_with_unread(
+        &self,
+        thread_id: &str,
+        preview: &str,
+        ts: i64,
+        inc_unread: bool,
+        clear_unread: bool,
+    ) -> Result<()> {
+        let _ = self.update_thread_preview_returning_created(
+            thread_id,
+            preview,
+            ts,
+            inc_unread,
+            clear_unread,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn get_thread_row(&self, thread_id: &str) -> Result<Option<ThreadDto>> {
+        struct RawThreadRow {
+            id: String,
+            enc_title: String,
+            enc_avatar: String,
+            kind_str: String,
+            enc_preview: String,
+            last_ts: i64,
+            unread: i64,
+            pinned: i64,
+            muted: i64,
+            last_read_in_ts: i64,
+            peer_read_ts: i64,
+            raw_muted_until_ts: i64,
+            archived: i64,
+        }
+        let row: Option<RawThreadRow> = self
+            .conn
+            .query_row(
+                "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived
+                 FROM threads WHERE id = ?1 LIMIT 1",
+                params![thread_id],
+                |row| {
+                    Ok(RawThreadRow {
+                        id: row.get(0)?,
+                        enc_title: row.get(1)?,
+                        enc_avatar: row.get(2)?,
+                        kind_str: row.get(3)?,
+                        enc_preview: row.get(4)?,
+                        last_ts: row.get(5)?,
+                        unread: row.get(6)?,
+                        pinned: row.get(7)?,
+                        muted: row.get(8)?,
+                        last_read_in_ts: row.get(9)?,
+                        peer_read_ts: row.get(10)?,
+                        raw_muted_until_ts: row.get(11)?,
+                        archived: row.get(12)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(RawThreadRow {
+            id,
+            enc_title,
+            enc_avatar,
+            kind_str,
+            enc_preview,
+            last_ts,
+            unread,
+            pinned,
+            muted,
+            last_read_in_ts,
+            peer_read_ts,
+            raw_muted_until_ts,
+            archived,
+        }) = row
+        else {
+            return Ok(None);
+        };
+        let aad = thread_aad(&id);
+        let title = self.cipher.decrypt_str(&aad, &enc_title)?;
+        let avatar = self.cipher.decrypt_str(&aad, &enc_avatar)?;
+        let last_preview = self.cipher.decrypt_str(&aad, &enc_preview)?;
+        let kind = match kind_str.as_str() {
+            "group" => ThreadKind::Group,
+            "cloud" => ThreadKind::Cloud,
+            _ => ThreadKind::Direct,
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mute_expired = muted != 0 && raw_muted_until_ts > 0 && raw_muted_until_ts <= now_ms;
+        let is_muted = muted != 0 && !mute_expired;
+        let muted_until_ts = if is_muted { raw_muted_until_ts } else { 0 };
+        Ok(Some(ThreadDto {
+            id,
+            title,
+            avatar,
+            kind,
+            last_preview,
+            last_ts,
+            unread_count: unread.max(0) as u32,
+            is_pinned: pinned != 0,
+            is_muted,
+            last_read_in_ts,
+            peer_read_ts,
+            muted_until_ts,
+            is_archived: archived != 0,
+        }))
+    }
+
+    /// Updates thread preview & unread counters, returning `true` when a brand-new thread row
+    /// was inserted locally because `thread_id` did not exist in SQLite yet.
+    ///
+    /// When inserting a new stub thread, uses `fallback_kind` (defaulting to [`ThreadKind::Direct`]),
+    /// prefers `fallback_title` (if non-empty and not raw numeric) over raw `thread_id`, and
+    /// `fallback_avatar` if non-empty. When the thread row already exists with a placeholder title
+    /// (`title == id`, empty, or raw numeric), upgrades `title` (and `avatar` if currently empty)
+    /// without clobbering real names or avatars.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_thread_preview_with_fallback_kind_and_meta(
+        &self,
+        thread_id: &str,
+        preview: &str,
+        ts: i64,
+        inc_unread: bool,
+        clear_unread: bool,
+        fallback_kind: Option<ThreadKind>,
+        fallback_title: Option<&str>,
+        fallback_avatar: Option<&str>,
+    ) -> Result<bool> {
+        let ts = normalize_ts_ms(ts);
+        if self.is_ts_cleared(thread_id, ts) {
+            return Ok(false);
+        }
+        let aad = thread_aad(thread_id);
+        let enc_preview = self.cipher.encrypt_str(&aad, preview)?;
+        let clean_fallback_title = fallback_title
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !is_raw_numeric_uid_like(t));
+        let clean_fallback_avatar = fallback_avatar.map(str::trim).filter(|a| !a.is_empty());
+
+        let updated = self.conn.execute(
+            "UPDATE threads
+             SET last_preview = ?2,
+                 last_ts = MAX(last_ts, ?3),
+                 last_read_in_ts = CASE
+                     WHEN ?5 = 1 THEN MAX(last_read_in_ts, ?3)
+                     ELSE last_read_in_ts
+                 END,
+                 unread_count = CASE
+                     WHEN ?5 = 1 THEN 0
+                     ELSE unread_count + ?4
+                 END
+             WHERE id = ?1",
+            params![
+                thread_id,
+                enc_preview,
+                ts,
+                if inc_unread && !clear_unread { 1 } else { 0 },
+                clear_unread as i64
+            ],
+        )?;
+        if updated == 0 {
+            self.upsert_thread(&ThreadDto {
+                id: thread_id.to_string(),
+                title: clean_fallback_title.unwrap_or(thread_id).to_string(),
+                avatar: clean_fallback_avatar.unwrap_or("").to_string(),
+                kind: fallback_kind.unwrap_or(ThreadKind::Direct),
+                last_preview: preview.to_string(),
+                last_ts: ts,
+                unread_count: if inc_unread && !clear_unread { 1 } else { 0 },
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: if clear_unread { ts } else { 0 },
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+            })?;
+            return Ok(true);
+        }
+
+        if clean_fallback_title.is_some() || clean_fallback_avatar.is_some() {
+            let existing: Option<(String, String)> = self
+                .conn
+                .query_row(
+                    "SELECT title, avatar FROM threads WHERE id = ?1 LIMIT 1",
+                    params![thread_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((enc_title, enc_avatar)) = existing {
+                let curr_title = self.cipher.decrypt_str(&aad, &enc_title)?;
+                let curr_avatar = self.cipher.decrypt_str(&aad, &enc_avatar)?;
+                let upgrade_title = clean_fallback_title
+                    .filter(|_| is_placeholder_thread_title(&curr_title, thread_id));
+                let upgrade_avatar = clean_fallback_avatar.filter(|_| curr_avatar.trim().is_empty());
+                if upgrade_title.is_some() || upgrade_avatar.is_some() {
+                    let next_enc_title = match upgrade_title {
+                        Some(t) => self.cipher.encrypt_str(&aad, t)?,
+                        None => enc_title,
+                    };
+                    let next_enc_avatar = match upgrade_avatar {
+                        Some(a) => self.cipher.encrypt_str(&aad, a)?,
+                        None => enc_avatar,
+                    };
+                    self.conn.execute(
+                        "UPDATE threads SET title = ?2, avatar = ?3, title_norm = '' WHERE id = ?1",
+                        params![thread_id, next_enc_title, next_enc_avatar],
+                    )?;
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Updates thread preview & unread counters, returning `true` when a brand-new thread row
+    /// was inserted locally because `thread_id` did not exist in SQLite yet (defaulting to
+    /// [`ThreadKind::Direct`] when creating a new row).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_thread_preview_with_fallback_meta(
+        &self,
+        thread_id: &str,
+        preview: &str,
+        ts: i64,
+        inc_unread: bool,
+        clear_unread: bool,
+        fallback_title: Option<&str>,
+        fallback_avatar: Option<&str>,
+    ) -> Result<bool> {
+        self.update_thread_preview_with_fallback_kind_and_meta(
+            thread_id,
+            preview,
+            ts,
+            inc_unread,
+            clear_unread,
+            None,
+            fallback_title,
+            fallback_avatar,
+        )
+    }
+
+    /// Updates thread preview & unread counters, returning `true` when a brand-new thread row
+    /// was inserted locally because `thread_id` did not exist in SQLite yet.
+    pub fn update_thread_preview_returning_created(
+        &self,
+        thread_id: &str,
+        preview: &str,
+        ts: i64,
+        inc_unread: bool,
+        clear_unread: bool,
+    ) -> Result<bool> {
+        self.update_thread_preview_with_fallback_meta(
+            thread_id,
+            preview,
+            ts,
+            inc_unread,
+            clear_unread,
+            None,
+            None,
+        )
+    }
+
+    /// Updates `title` and/or `avatar` on an existing thread row without clobbering `last_preview`,
+    /// `last_ts`, `unread_count`, `is_pinned`, `is_muted`, `is_archived`, or `kind`.
+    /// Returns `true` if the existing row was modified.
+    pub fn upsert_thread_profile_meta(
+        &self,
+        thread_id: &str,
+        title: &str,
+        avatar: &str,
+    ) -> Result<bool> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(false);
+        }
+        let existing: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT title, avatar FROM threads WHERE id = ?1 LIMIT 1",
+                params![tid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((enc_title, enc_avatar)) = existing else {
+            return Ok(false);
+        };
+
+        let aad = thread_aad(tid);
+        let curr_title = self.cipher.decrypt_str(&aad, &enc_title)?;
+        let curr_avatar = self.cipher.decrypt_str(&aad, &enc_avatar)?;
+
+        let clean_title = title.trim();
+        let clean_avatar = avatar.trim();
+        let incoming_title_is_real =
+            !clean_title.is_empty() && !is_raw_numeric_uid_like(clean_title);
+        let curr_title_is_placeholder = is_placeholder_thread_title(&curr_title, tid);
+
+        let next_title = if incoming_title_is_real
+            || (!clean_title.is_empty() && curr_title_is_placeholder)
+        {
+            clean_title
+        } else {
+            curr_title.as_str()
+        };
+        let next_avatar = if !clean_avatar.is_empty() {
+            clean_avatar
+        } else {
+            curr_avatar.as_str()
+        };
+
+        if next_title == curr_title && next_avatar == curr_avatar {
+            return Ok(false);
+        }
+
+        let next_enc_title = if next_title != curr_title {
+            self.cipher.encrypt_str(&aad, next_title)?
+        } else {
+            enc_title
+        };
+        let next_enc_avatar = if next_avatar != curr_avatar {
+            self.cipher.encrypt_str(&aad, next_avatar)?
+        } else {
+            enc_avatar
+        };
+        let affected = self.conn.execute(
+            "UPDATE threads SET title = ?2, avatar = ?3, title_norm = '' WHERE id = ?1",
+            params![tid, next_enc_title, next_enc_avatar],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Ensures a `ThreadKind::Direct` row exists for `thread_id`: inserts a new row (with
+    /// `last_ts = 0`, `unread_count = 0`) if missing, or updates `title`/`avatar` via
+    /// `upsert_thread_profile_meta` if already present, returning the resulting `ThreadDto`.
+    pub fn ensure_direct_thread(
+        &self,
+        thread_id: &str,
+        title: &str,
+        avatar: &str,
+    ) -> Result<ThreadDto> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            bail!("Mã hội thoại không hợp lệ");
+        }
+        if self.get_thread_row(tid)?.is_some() {
+            let _ = self.upsert_thread_profile_meta(tid, title, avatar)?;
+            return self
+                .get_thread_row(tid)?
+                .ok_or_else(|| anyhow!("Không tìm thấy hội thoại sau khi cập nhật"));
+        }
+        let clean_title = title.trim();
+        let effective_title = if clean_title.is_empty() {
+            tid.to_string()
+        } else {
+            clean_title.to_string()
+        };
+        let dto = ThreadDto {
+            id: tid.to_string(),
+            title: effective_title,
+            avatar: avatar.trim().to_string(),
+            kind: ThreadKind::Direct,
+            last_preview: String::new(),
+            last_ts: 0,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+        };
+        self.upsert_thread_inner(&dto, false, false, true)?;
+        Ok(dto)
+    }
+
+    /// Returns direct thread IDs (`kind = 'direct'`, excluding `cloud_*` / `g*`) whose `title`
+    /// is empty, equals `id`, or consists solely of ASCII digits, OR whose `avatar` is empty,
+    /// ordered by `last_ts DESC` up to `limit`.
+    pub fn list_unresolved_direct_thread_ids(&self, limit: usize) -> Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, avatar
+             FROM threads
+             WHERE kind = 'direct'
+               AND LOWER(id) NOT LIKE 'cloud\\_%' ESCAPE '\\'
+               AND LOWER(id) NOT LIKE 'g%'
+             ORDER BY last_ts DESC, id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let trimmed_id = id.trim();
+            if trimmed_id.is_empty() {
+                continue;
+            }
+            let lower_id = trimmed_id.to_ascii_lowercase();
+            if lower_id.starts_with("cloud_") || lower_id.starts_with('g') {
+                continue;
+            }
+            let enc_title: String = row.get(1)?;
+            let enc_avatar: String = row.get(2)?;
+            let aad = thread_aad(&id);
+            let title = self.cipher.decrypt_str(&aad, &enc_title).unwrap_or_default();
+            let avatar = self
+                .cipher
+                .decrypt_str(&aad, &enc_avatar)
+                .unwrap_or_default();
+            if is_placeholder_thread_title(&title, &id) || avatar.trim().is_empty() {
+                out.push(id);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn mark_thread_read(&self, thread_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads
+             SET unread_count = 0,
+                 last_read_in_ts = MAX(
+                     last_read_in_ts,
+                     last_ts,
+                     COALESCE((SELECT MAX(ts) FROM messages WHERE thread_id = ?1 AND is_outgoing = 0), 0)
+                 )
+             WHERE id = ?1",
+            params![thread_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn advance_last_read_in_ts(&self, thread_id: &str, ts: i64) -> Result<()> {
+        let ts = normalize_ts_ms(ts);
+        if ts <= 0 {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE threads SET last_read_in_ts = MAX(last_read_in_ts, ?2) WHERE id = ?1",
+            params![thread_id, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_thread_unread(&self, thread_id: &str, unread: u32) -> Result<()> {
+        if unread == 0 {
+            return self.mark_thread_read(thread_id);
+        }
+        self.conn.execute(
+            "UPDATE threads
+             SET unread_count = ?2,
+                 last_read_in_ts = CASE
+                     WHEN (SELECT MAX(ts) FROM messages WHERE thread_id = ?1 AND is_outgoing = 0) IS NOT NULL
+                          AND last_read_in_ts >= (SELECT MAX(ts) FROM messages WHERE thread_id = ?1 AND is_outgoing = 0)
+                     THEN (SELECT MAX(ts) FROM messages WHERE thread_id = ?1 AND is_outgoing = 0) - 1
+                     ELSE last_read_in_ts
+                 END
+             WHERE id = ?1",
+            params![thread_id, unread],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_peer_read_ts(&self, thread_id: &str, seen_ts: i64) -> Result<i64> {
+        let ts = normalize_ts_ms(seen_ts);
+        self.conn.execute(
+            "UPDATE threads SET peer_read_ts = MAX(peer_read_ts, ?2) WHERE id = ?1",
+            params![thread_id, ts],
+        )?;
+        let saved: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT peer_read_ts FROM threads WHERE id = ?1 LIMIT 1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(saved.unwrap_or(ts))
+    }
+
+
+    pub fn set_thread_pinned(&self, thread_id: &str, pinned: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET is_pinned = ?2 WHERE id = ?1",
+            params![thread_id, pinned as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_thread_muted_until(
+        &self,
+        thread_id: &str,
+        muted: bool,
+        muted_until_ts: i64,
+    ) -> Result<()> {
+        let until = if muted { muted_until_ts.max(0) } else { 0 };
+        self.conn.execute(
+            "UPDATE threads SET is_muted = ?2, muted_until_ts = ?3 WHERE id = ?1",
+            params![thread_id, muted as i64, until],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_thread_muted(&self, thread_id: &str, muted: bool) -> Result<()> {
+        self.set_thread_muted_until(thread_id, muted, 0)
+    }
+
+    pub fn set_thread_archived(&self, thread_id: &str, archived: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET is_archived = ?2 WHERE id = ?1",
+            params![thread_id, archived as i64],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn resolve_known_profiles_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+    ) -> Result<std::collections::HashMap<String, (String, String)>> {
+        let mut stmt = conn.prepare("SELECT id, title, avatar FROM threads WHERE kind = 'direct'")?;
+        let mut rows = stmt.query([])?;
+        let mut map = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let enc_title: String = row.get(1)?;
+            let enc_avatar: String = row.get(2)?;
+            let aad = thread_aad(&id);
+            if let Ok(title) = cipher.decrypt_str(&aad, &enc_title) {
+                let avatar = cipher.decrypt_str(&aad, &enc_avatar).unwrap_or_default();
+                if (!title.is_empty() && title != id) || !avatar.is_empty() {
+                    map.insert(id, (title, avatar));
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn resolve_known_profiles(
+        &self,
+    ) -> Result<std::collections::HashMap<String, (String, String)>> {
+        Self::resolve_known_profiles_with_conn(&self.conn, &self.cipher)
+    }
+
+    pub fn resolve_known_titles(&self) -> Result<std::collections::HashMap<String, String>> {
+        Ok(self
+            .resolve_known_profiles()?
+            .into_iter()
+            .filter_map(|(id, (title, _))| {
+                (!title.is_empty() && title != id).then_some((id, title))
+            })
+            .collect())
+    }
+
+
+    pub(super) fn get_thread_kind_with_conn(conn: &Connection, thread_id: &str) -> Result<Option<ThreadKind>> {
+        let mut stmt = conn.prepare("SELECT kind FROM threads WHERE id = ?1 LIMIT 1")?;
+        let kind_str: Option<String> = stmt
+            .query_map(params![thread_id], |r| r.get(0))?
+            .next()
+            .transpose()?;
+        Ok(kind_str.map(|s| match s.as_str() {
+            "group" => ThreadKind::Group,
+            "cloud" => ThreadKind::Cloud,
+            _ => ThreadKind::Direct,
+        }))
+    }
+
+    pub fn get_thread_kind(&self, thread_id: &str) -> Result<Option<ThreadKind>> {
+        Self::get_thread_kind_with_conn(&self.conn, thread_id)
+    }
+
+
+    pub fn list_chat_folders(&self) -> Result<Vec<ChatFolderDto>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, config_json FROM chat_folders ORDER BY position ASC, id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let enc_json: String = row.get(1)?;
+            let raw_json = self.cipher.decrypt_str(&folder_aad(&id), &enc_json)?;
+            if let Ok(mut dto) = serde_json::from_str::<ChatFolderDto>(&raw_json) {
+                if dto.id.is_empty() {
+                    dto.id = id;
+                }
+                out.push(dto);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_chat_folder(&self, folder: &ChatFolderDto) -> Result<()> {
+        let aad = folder_aad(&folder.id);
+        let enc_name = self.cipher.encrypt_str(&aad, &folder.name)?;
+        let raw_json = serde_json::to_string(folder)?;
+        let enc_json = self.cipher.encrypt_str(&aad, &raw_json)?;
+        self.conn.execute(
+            "INSERT INTO chat_folders (id, name, icon, config_json, position)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 icon = excluded.icon,
+                 config_json = excluded.config_json,
+                 position = excluded.position",
+            params![folder.id, enc_name, folder.icon, enc_json, folder.position],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_chat_folder(&self, folder_id: &str) -> Result<bool> {
+        let affected = self.conn.execute(
+            "DELETE FROM chat_folders WHERE id = ?1",
+            params![folder_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn reorder_chat_folders(&self, ordered_ids: &[String]) -> Result<()> {
+        let mut existing = self.list_chat_folders()?;
+        if existing.is_empty() {
+            return Ok(());
+        }
+        let mut ordered: Vec<ChatFolderDto> = Vec::with_capacity(existing.len());
+        for id in ordered_ids {
+            if let Some(pos) = existing.iter().position(|f| &f.id == id) {
+                ordered.push(existing.remove(pos));
+            }
+        }
+        ordered.extend(existing);
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<()> {
+            for (idx, mut folder) in ordered.into_iter().enumerate() {
+                folder.position = (idx + 1) as i64;
+                self.save_chat_folder(&folder)?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn thread_interaction_stats(&self, thread_id: &str) -> Result<(u64, u64, i64)> {
+        let row: (i64, i64, i64) = self.conn.query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN attachment_url IS NOT NULL AND attachment_url != '' AND LOWER(msg_type) NOT IN ('chat.sticker', 'sticker', '5', '35', '36') THEN 1 ELSE 0 END), 0),
+                COALESCE(MAX(ts), 0)
+             FROM messages
+             WHERE thread_id = ?1 AND is_recalled = 0",
+            params![thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok((row.0.max(0) as u64, row.1.max(0) as u64, row.2))
+    }
+
+}

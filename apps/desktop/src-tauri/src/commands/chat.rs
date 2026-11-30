@@ -1,0 +1,3580 @@
+//! Authentication, thread management, messaging, reminders, polls, stickers, GIFs, contact cards, search, and schedules.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use zalo_core::chat::messaging;
+use zalo_core::chat::parser::{
+    clean_group_id, format_thread_preview, is_raw_numeric_id, pick_str, sticker_image_url,
+};
+use zalo_core::chat::threads;
+use zalo_core::chat::{
+    ChatFolderDto, FolderFilter, MessageDto, PollDto, ThreadDetailsDto, ThreadDto, ThreadKind,
+};
+use zalo_core::data_dir::StoragePaths;
+use zalo_core::media_vault::MediaVault;
+use zalo_core::qr::{self, QrTicket};
+use zalo_core::session::{Session, SessionStatus};
+use zalo_core::store::{
+    MediaObjectRecord, MessageMediaRecord, MessageStore, NewScheduledMessageInput,
+    ScheduledMessageDto, UpdateScheduledMessageInput, MEDIA_CDN_STATUS_OK,
+};
+
+use crate::commands::ai::{bump_all_ai_session_epochs, cancel_all_ai_tokens};
+use crate::commands::media::{
+    infer_media_kind_for_attachment, infer_media_kind_for_download,
+    infer_mime_from_filename_and_bytes, local_demo_attachment_message, read_vault_probe_bytes,
+    rebind_media_vault_unlocked, unwrap_teza_media_url, validate_approved_attachment_path,
+};
+use crate::commands::sync::{
+    lookup_cloud_candidate, rehydrate_cloud_object, resolve_media_with_tier2_gdrive,
+    try_rehydrate_local_hit,
+};
+use crate::delta::{emit_core_delta, emit_core_delta_for_app, CoreDeltaOp, ThreadDeltaPatch};
+use crate::file_dialog;
+use crate::runtime::{
+    chrono_now_ms, clear_expired_session, ensure_ws_worker, expired_code,
+    pick_latest_incoming_meta_for_seen, rebind_store_and_reader, restart_ws_worker, AppState,
+    AuthStatusDto, MessagesAroundResult, MessagesPageDto, QrStartDto, TempFileGuard,
+    ThreadMessagesSyncedPayload,
+};
+
+#[tauri::command]
+pub(crate) async fn auth_get_status(app: AppHandle, state: State<'_, AppState>) -> Result<AuthStatusDto, String> {
+    let (authed, mut profile, mut sess_snapshot) = {
+        let sess = state.session.lock().await;
+        (sess.is_authenticated(), sess.profile.clone(), sess.clone_shallow())
+    };
+    if !authed {
+        return Ok(AuthStatusDto::NeedsQr);
+    }
+
+    match sess_snapshot.verify_and_refresh_profile().await {
+        SessionStatus::Valid => {
+            if sess_snapshot.profile.uid != profile.uid
+                || sess_snapshot.profile.display_name != profile.display_name
+                || sess_snapshot.profile.avatar != profile.avatar
+            {
+                let uid_changed = sess_snapshot.profile.uid != profile.uid;
+                profile = sess_snapshot.profile.clone();
+                let mut sess = state.session.lock().await;
+                sess.profile = profile.clone();
+                let _ = sess.save_to_file(&state.paths.session_file());
+                drop(sess);
+                if uid_changed && !profile.uid.is_empty() {
+                    state
+                        .gdrive
+                        .rebind_for_uid_and_emit(
+                            &app,
+                            Some(&profile.uid),
+                            &state.relay_cfg,
+                            &state.store,
+                        )
+                        .await;
+                }
+            }
+            ensure_ws_worker(
+                app.clone(),
+                state.session.clone(),
+                state.store.clone(),
+                state.media_vault.clone(),
+                state.ws_task.clone(),
+                state.active_thread_id.clone(),
+                state.call_mgr.clone(),
+                state.paths.clone(),
+            )
+            .await;
+            let _ = state
+                .call_mgr
+                .ensure_started_from_session(&app, &state.session, &state.store)
+                .await;
+            Ok(AuthStatusDto::Authenticated { profile })
+        }
+        SessionStatus::Unreachable => {
+            ensure_ws_worker(
+                app.clone(),
+                state.session.clone(),
+                state.store.clone(),
+                state.media_vault.clone(),
+                state.ws_task.clone(),
+                state.active_thread_id.clone(),
+                state.call_mgr.clone(),
+                state.paths.clone(),
+            )
+            .await;
+            let _ = state
+                .call_mgr
+                .ensure_started_from_session(&app, &state.session, &state.store)
+                .await;
+            Ok(AuthStatusDto::Authenticated { profile })
+        }
+        SessionStatus::Expired { code } => {
+            let reason = format!(
+                "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+            );
+            clear_expired_session(
+                &app,
+                &state.session,
+                Some(&state.ws_task),
+                &state.paths,
+                reason.clone(),
+                false,
+            )
+            .await;
+            Ok(AuthStatusDto::Expired { reason })
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn auth_start_qr(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<QrStartDto, String> {
+    // #50b: Monotonic generation prevents concurrent `auth_start_qr` calls from leaking
+    // an older polling task or emitting stale `core://auth-error` / `core://auth-authenticated`.
+    let my_gen = state.qr_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(prev) = state.qr_task.lock().await.take() {
+        prev.abort();
+    }
+
+    let mut sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+
+    let ticket: QrTicket = qr::request_qr(&sess_snapshot, "vi")
+        .await
+        .map_err(|e| format!("Không tạo được mã QR: {e}"))?;
+
+    let dto = QrStartDto {
+        token_id: ticket.token_id.clone(),
+        qr_svg: ticket.qr_svg.clone(),
+        qr_timeout: ticket.qr_timeout,
+    };
+
+    let sess_arc = state.session.clone();
+    let store_arc = state.store.clone();
+    let store_reader_arc = state.store_reader.clone();
+    let media_vault_arc = state.media_vault.clone();
+    let gdrive_arc = state.gdrive.clone();
+    let relay_cfg_arc = state.relay_cfg.clone();
+    let ws_task_arc = state.ws_task.clone();
+    let active_thread_arc = state.active_thread_id.clone();
+    let call_mgr_arc = state.call_mgr.clone();
+    let scheduler_for_qr = state.scheduler.clone();
+    let qr_gen_arc = state.qr_generation.clone();
+    let paths = state.paths.clone();
+
+    let mut qr_guard = state.qr_task.lock().await;
+    if qr_gen_arc.load(Ordering::SeqCst) != my_gen {
+        // Superseded by a newer `auth_start_qr` or `auth_logout` while `request_qr().await` ran.
+        return Ok(dto);
+    }
+    if let Some(prev) = qr_guard.take() {
+        prev.abort();
+    }
+
+    let handle = tokio::spawn(async move {
+        let is_current = || qr_gen_arc.load(Ordering::SeqCst) == my_gen;
+        match qr::wait_for_scan(&sess_snapshot, &ticket).await {
+            Ok(scanned_name) => {
+                if !is_current() {
+                    return;
+                }
+                let _ = app.emit("core://qr-scanned", scanned_name);
+                let _ = app.emit(
+                    "core://auth-stage",
+                    "Đã quét mã — vui lòng bấm Xác nhận trên điện thoại...",
+                );
+                if let Err(e) = qr::wait_for_confirm(&mut sess_snapshot, &ticket).await {
+                    if is_current() {
+                        let _ = app.emit("core://auth-error", e.to_string());
+                    }
+                    return;
+                }
+                if !is_current() {
+                    return;
+                }
+                let _ = app.emit(
+                    "core://auth-stage",
+                    "Đã xác nhận! Đang hoàn tất phiên đăng nhập...",
+                );
+                if let Err(e) = sess_snapshot.save_to_file(&paths.session_file()) {
+                    if is_current() {
+                        let _ = app.emit("core://auth-error", format!("Lỗi lưu phiên: {e}"));
+                    }
+                    return;
+                }
+                if !is_current() {
+                    return;
+                }
+                let profile = sess_snapshot.profile.clone();
+                {
+                    let mut guard = sess_arc.lock().await;
+                    if !is_current() {
+                        return;
+                    }
+                    let latest_relay = guard.relay.clone();
+                    if sess_snapshot.relay != latest_relay {
+                        let _ = sess_snapshot.set_relay(latest_relay);
+                    }
+                    *guard = sess_snapshot;
+                }
+
+                if !profile.uid.is_empty() {
+                    let prev_vault = media_vault_arc.read().await.clone();
+                    prev_vault.flush_access_touches(&store_arc).await;
+                    let db_path = paths.history_db(Some(&profile.uid));
+                    rebind_store_and_reader(&store_arc, &store_reader_arc, &db_path, true).await;
+                    if let Some(st) = app.try_state::<AppState>() {
+                        st.account.bump_epoch();
+                    }
+                    emit_core_delta_for_app(&app, vec![CoreDeltaOp::ThreadsInvalidate]);
+                    scheduler_for_qr.notify_changed();
+                    rebind_media_vault_unlocked(&media_vault_arc, &paths, Some(&profile.uid)).await;
+                    gdrive_arc
+                        .rebind_for_uid_and_emit(
+                            &app,
+                            Some(&profile.uid),
+                            &relay_cfg_arc,
+                            &store_arc,
+                        )
+                        .await;
+                }
+
+                if !is_current() {
+                    return;
+                }
+                let _ = app.emit("core://auth-authenticated", &profile);
+                restart_ws_worker(
+                    app.clone(),
+                    sess_arc.clone(),
+                    store_arc.clone(),
+                    media_vault_arc,
+                    ws_task_arc,
+                    active_thread_arc,
+                    call_mgr_arc.clone(),
+                    paths,
+                )
+                .await;
+                let _ = call_mgr_arc
+                    .restart_from_session(&app, &sess_arc, &store_arc)
+                    .await;
+            }
+            Err(e) => {
+                if is_current() {
+                    let _ = app.emit("core://auth-error", e.to_string());
+                }
+            }
+        }
+    });
+
+    *qr_guard = Some(handle);
+    Ok(dto)
+}
+
+#[tauri::command]
+pub(crate) async fn auth_logout(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.qr_generation.fetch_add(1, Ordering::SeqCst);
+    if let Some(handle) = state.qr_task.lock().await.take() {
+        handle.abort();
+    }
+    if let Some(handle) = state.ws_task.lock().await.take() {
+        handle.abort();
+    }
+    *state.active_thread_id.lock().await = None;
+    {
+        let mut sess = state.session.lock().await;
+        *sess = Session::new_with_relay(sess.relay.clone()).map_err(|e| e.to_string())?;
+    }
+    bump_all_ai_session_epochs(&state.ai_session_epochs).await;
+    cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
+    state.mcp_bridge.reset_for_logout().await;
+    state.zeroclaw_acp.shutdown_all().await;
+    state
+        .call_mgr
+        .teardown_for_session(Some(&app), &state.session)
+        .await;
+    let path = state.paths.session_file();
+    if path.exists() {
+        std::fs::remove_file(&path).map_err(|e| format!("Không xóa được session.json: {e}"))?;
+    }
+    {
+        let prev_vault = state.media_vault.read().await.clone();
+        prev_vault.flush_access_touches(&state.store).await;
+    }
+    let fallback_db = state.paths.history_db(None);
+    rebind_store_and_reader(&state.store, &state.store_reader, &fallback_db, false).await;
+    state.account.bump_epoch();
+    emit_core_delta(&app, &state.account, vec![CoreDeltaOp::ThreadsInvalidate]);
+    state.scheduler.notify_changed();
+    rebind_media_vault_unlocked(&state.media_vault, &state.paths, None).await;
+    state
+        .gdrive
+        .clear_for_logout_and_emit(&app, &state.relay_cfg, &state.store)
+        .await;
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn threads_sync(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder: FolderFilter,
+) -> Result<Vec<ThreadDto>, String> {
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        if !sess.is_authenticated() {
+            return Err("Chưa đăng nhập".into());
+        }
+        sess.clone_shallow()
+    };
+    let remote = match threads::sync_threads_full(&sess_snapshot).await {
+        Ok(res) => res,
+        Err(e) => {
+            if let Some(code) = expired_code(&e) {
+                let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+                clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, reason.clone(), true).await;
+                return Err(reason);
+            }
+            return Err(format!("Đồng bộ danh bạ lỗi: {e}"));
+        }
+    };
+    let unresolved = {
+        let store = state.store.lock().await;
+        for t in &remote.threads {
+            let remote_read_authoritative = remote.is_remote_read_authoritative(&t.id);
+            let _ = store.upsert_thread_synced_with_read_state(
+                t,
+                remote.pinned_synced,
+                remote_read_authoritative,
+            );
+        }
+        store
+            .list_unresolved_direct_thread_ids(60)
+            .unwrap_or_default()
+    };
+    if !unresolved.is_empty() && sess_snapshot.is_authenticated() {
+        let resolved =
+            threads::hydrate_unresolved_direct_threads(&sess_snapshot, &unresolved).await;
+        if !resolved.is_empty() {
+            let store = state.store.lock().await;
+            for uid in &unresolved {
+                let found = resolved.get(uid).or_else(|| {
+                    uid.split('_')
+                        .next()
+                        .and_then(|bare| resolved.get(bare))
+                });
+                if let Some((name, avatar)) = found {
+                    let _ = store.upsert_thread_profile_meta(uid, name, avatar);
+                }
+            }
+        }
+    }
+    let store = state.store.lock().await;
+    store.list_threads(folder).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn thread_ensure_direct(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    title: String,
+    avatar: Option<String>,
+) -> Result<ThreadDto, String> {
+    let thread = {
+        let store = state.store.lock().await;
+        store
+            .ensure_direct_thread(&thread_id, &title, avatar.as_deref().unwrap_or(""))
+            .map_err(|e| e.to_string())?
+    };
+    let _ = app.emit("core://threads-updated", ());
+    Ok(thread)
+}
+
+#[tauri::command]
+pub(crate) async fn threads_list(
+    state: State<'_, AppState>,
+    folder: FolderFilter,
+) -> Result<Vec<ThreadDto>, String> {
+    let reader = state.store_reader.read().await.clone();
+    tokio::task::spawn_blocking(move || reader.list_threads(folder).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+pub(crate) fn spawn_best_effort_thread_sync<F>(
+    app: AppHandle,
+    state: &State<'_, AppState>,
+    fut_fn: impl FnOnce(Session) -> F + Send + 'static,
+) where
+    F: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let sess_arc = state.session.clone();
+    let ws_arc = state.ws_task.clone();
+    let paths = state.paths.clone();
+    tauri::async_runtime::spawn(async move {
+        let sess_snapshot = {
+            let sess = sess_arc.lock().await;
+            sess.clone_shallow()
+        };
+        if !sess_snapshot.is_authenticated() {
+            return;
+        }
+        if let Err(e) = fut_fn(sess_snapshot).await {
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(&app, &sess_arc, Some(&ws_arc), &paths, reason, true).await;
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub(crate) async fn thread_set_active(
+    state: State<'_, AppState>,
+    thread_id: Option<String>,
+) -> Result<(), String> {
+    *state.active_thread_id.lock().await = thread_id;
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn thread_mark_read(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<(), String> {
+    let (kind, latest_incoming) = {
+        let store = state.store.lock().await;
+        store.mark_thread_read(&thread_id).map_err(|e| e.to_string())?;
+        let kind = store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct);
+        let latest = store
+            .get_latest_incoming_message_for_seen(&thread_id)
+            .ok()
+            .flatten()
+            .filter(|(mid, _, _, _, _)| is_server_msg_id(mid));
+        (kind, latest)
+    };
+    if thread_id != "cloud-me" {
+        let tid = thread_id.clone();
+        spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+            let res = threads::sync_unread_mark(&sess, &tid, kind, false).await;
+            if res.as_ref().is_err_and(|e| expired_code(e).is_some()) {
+                return res;
+            }
+            let is_cloud = kind == ThreadKind::Cloud
+                || (!sess.profile.send2me_id.is_empty() && tid == sess.profile.send2me_id);
+            if !is_cloud {
+                let target = match latest_incoming {
+                    Some(item) => Some(item),
+                    None => match threads::fetch_thread_history(&sess, &tid, kind, 10).await {
+                        Ok(msgs) => pick_latest_incoming_meta_for_seen(&msgs),
+                        Err(e) if expired_code(&e).is_some() => return Err(e),
+                        Err(_) => None,
+                    },
+                };
+                if let Some((mid, cli_mid, sender_id, msg_type, ts)) = target {
+                    let seen_res = threads::send_seen_event_with_meta(
+                        &sess,
+                        &tid,
+                        kind,
+                        &mid,
+                        cli_mid.as_deref(),
+                        &sender_id,
+                        &msg_type,
+                        ts,
+                    )
+                    .await;
+                    if seen_res.as_ref().is_err_and(|e| expired_code(e).is_some()) {
+                        return seen_res;
+                    }
+                }
+            }
+            res
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn thread_mark_unread(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<(), String> {
+    {
+        let mut active = state.active_thread_id.lock().await;
+        if active.as_deref() == Some(thread_id.as_str()) {
+            *active = None;
+        }
+    }
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .set_thread_unread(&thread_id, 1)
+            .map_err(|e| e.to_string())?;
+        store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    emit_core_delta(
+        &app,
+        &state.account,
+        vec![CoreDeltaOp::UnreadChanged {
+            thread_id: thread_id.clone(),
+            unread_count: Some(1),
+            is_unread: Some(true),
+            peer_read_ts: None,
+        }],
+    );
+    if thread_id != "cloud-me" {
+        let tid = thread_id.clone();
+        spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+            threads::sync_unread_mark(&sess, &tid, kind, true).await
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn thread_toggle_pin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    pinned: bool,
+) -> Result<(), String> {
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .set_thread_pinned(&thread_id, pinned)
+            .map_err(|e| e.to_string())?;
+        store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    emit_core_delta(
+        &app,
+        &state.account,
+        vec![CoreDeltaOp::ThreadPatch {
+            thread_id: thread_id.clone(),
+            patch: ThreadDeltaPatch {
+                is_pinned: Some(pinned),
+                ..Default::default()
+            },
+        }],
+    );
+    if thread_id != "cloud-me" {
+        let tid = thread_id.clone();
+        spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+            threads::sync_pin_thread(&sess, &tid, kind, pinned).await
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn thread_toggle_mute(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    muted: bool,
+    duration_secs: Option<i64>,
+) -> Result<i64, String> {
+    let muted_until_ts = if muted {
+        duration_secs
+            .filter(|d| *d > 0)
+            .map(|d| chrono_now_ms().saturating_add(d.saturating_mul(1000)))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .set_thread_muted_until(&thread_id, muted, muted_until_ts)
+            .map_err(|e| e.to_string())?;
+        store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    emit_core_delta(
+        &app,
+        &state.account,
+        vec![CoreDeltaOp::ThreadPatch {
+            thread_id: thread_id.clone(),
+            patch: ThreadDeltaPatch {
+                is_muted: Some(muted),
+                muted_until_ts: Some(muted_until_ts),
+                ..Default::default()
+            },
+        }],
+    );
+    if thread_id != "cloud-me" {
+        let tid = thread_id.clone();
+        spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+            threads::sync_mute_thread(&sess, &tid, kind, muted, duration_secs).await
+        });
+    }
+    Ok(muted_until_ts)
+}
+
+#[tauri::command]
+pub(crate) async fn thread_toggle_archive(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    archived: bool,
+) -> Result<(), String> {
+    {
+        let store = state.store.lock().await;
+        store
+            .set_thread_archived(&thread_id, archived)
+            .map_err(|e| e.to_string())?;
+    }
+    emit_core_delta(
+        &app,
+        &state.account,
+        vec![CoreDeltaOp::ThreadPatch {
+            thread_id,
+            patch: ThreadDeltaPatch {
+                is_archived: Some(archived),
+                ..Default::default()
+            },
+        }],
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn thread_delete_history(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<(), String> {
+    let tid = thread_id.trim().to_string();
+    if tid.is_empty() {
+        return Err("Mã hội thoại không hợp lệ".to_string());
+    }
+    let cleared_before_ts = chrono_now_ms();
+    let orphaned_paths = {
+        let mut store = state.store.lock().await;
+        store
+            .clear_and_delete_thread(&tid, cleared_before_ts)
+            .map_err(|e| e.to_string())?
+    };
+    if !orphaned_paths.is_empty() {
+        let vault = state.media_vault.read().await.clone();
+        vault.unlink_rel_paths(&orphaned_paths).await;
+    }
+    {
+        let mut active = state.active_thread_id.lock().await;
+        if active.as_deref() == Some(tid.as_str()) {
+            *active = None;
+        }
+    }
+    let _ = app.emit(
+        "core://thread-deleted",
+        serde_json::json!({ "thread_id": tid }),
+    );
+    state.scheduler.notify_changed();
+    let _ = app.emit("core://schedule-updated", ());
+    state.gdrive.notify_sync();
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn thread_get_details(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<ThreadDetailsDto, String> {
+    let (kind, media_items, file_items, link_items, known_profiles) = {
+        let reader = state.store_reader.read().await.clone();
+        let tid = thread_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let kind = reader
+                .get_thread_kind(&tid)
+                .ok()
+                .flatten()
+                .unwrap_or(ThreadKind::Direct);
+            let (media, files) = reader.list_thread_media(&tid, 60).unwrap_or_default();
+            let links = reader.list_thread_links(&tid, 60).unwrap_or_default();
+            let known = if kind == ThreadKind::Group {
+                reader.resolve_known_profiles().unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            (kind, media, files, links, known)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    };
+
+    let mut total_members = None;
+    let mut members = Vec::new();
+    let mut creator_id = String::new();
+    let mut admin_ids = Vec::new();
+    if kind == ThreadKind::Group {
+        let sess_snapshot = {
+            let sess = state.session.lock().await;
+            sess.clone_shallow()
+        };
+        if sess_snapshot.is_authenticated() {
+            if let Ok(details) =
+                threads::fetch_group_details(&sess_snapshot, &thread_id, &known_profiles).await
+            {
+                total_members = details.total_members;
+                members = details.members;
+                creator_id = details.creator_id;
+                admin_ids = details.admin_ids;
+            }
+        }
+    }
+
+    Ok(ThreadDetailsDto {
+        thread_id,
+        total_members,
+        members,
+        creator_id,
+        admin_ids,
+        media_items,
+        file_items,
+        link_items,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn folders_list(state: State<'_, AppState>) -> Result<Vec<ChatFolderDto>, String> {
+    let store = state.store.lock().await;
+    store.list_chat_folders().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn folder_save(
+    state: State<'_, AppState>,
+    mut folder: ChatFolderDto,
+) -> Result<Vec<ChatFolderDto>, String> {
+    folder.id = folder.id.trim().to_string();
+    folder.name = folder.name.trim().to_string();
+    if folder.id.is_empty() {
+        return Err("Mã thư mục không hợp lệ".into());
+    }
+    if folder.name.is_empty() {
+        return Err("Tên thư mục không được để trống".into());
+    }
+    if folder.icon.trim().is_empty() {
+        folder.icon = "folder".to_string();
+    }
+    let store = state.store.lock().await;
+    store.save_chat_folder(&folder).map_err(|e| e.to_string())?;
+    store.list_chat_folders().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn folder_delete(
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> Result<Vec<ChatFolderDto>, String> {
+    let store = state.store.lock().await;
+    store
+        .delete_chat_folder(&folder_id)
+        .map_err(|e| e.to_string())?;
+    store.list_chat_folders().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn folders_reorder(
+    state: State<'_, AppState>,
+    ordered_ids: Vec<String>,
+) -> Result<Vec<ChatFolderDto>, String> {
+    let store = state.store.lock().await;
+    store
+        .reorder_chat_folders(&ordered_ids)
+        .map_err(|e| e.to_string())?;
+    store.list_chat_folders().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn folders_sync_remote_labels(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<ChatFolderDto>, String> {
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        if !sess.is_authenticated() {
+            return Err("Chưa đăng nhập".into());
+        }
+        sess.clone_shallow()
+    };
+    let remote = match threads::fetch_remote_labels(&sess_snapshot).await {
+        Ok(list) => list,
+        Err(e) => {
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            return Err(format!("Không đồng bộ được thẻ phân loại: {e}"));
+        }
+    };
+    let store = state.store.lock().await;
+    let existing = store.list_chat_folders().unwrap_or_default();
+    for mut rf in remote {
+        if let Some(old) = existing
+            .iter()
+            .find(|f| f.remote_label_id.is_some() && f.remote_label_id == rf.remote_label_id)
+        {
+            rf.id = old.id.clone();
+            rf.icon = old.icon.clone();
+            rf.include_kinds = old.include_kinds.clone();
+            rf.excluded_thread_ids = old.excluded_thread_ids.clone();
+            rf.only_unread = old.only_unread;
+            rf.exclude_muted = old.exclude_muted;
+            rf.position = old.position;
+        }
+        let _ = store.save_chat_folder(&rf);
+    }
+    store.list_chat_folders().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn reminder_create(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    title: String,
+    start_time_ms: i64,
+    repeat: i32,
+) -> Result<MessageDto, String> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return Err("Nội dung nhắc hẹn không được để trống".into());
+    }
+    let now_ms = chrono_now_ms();
+    let start_time_ms = threads::validate_reminder_start_time(
+        start_time_ms,
+        now_ms,
+        threads::REMINDER_MIN_LEAD_MS,
+    )
+    .map_err(|e| e.to_string())?;
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    let msg = if sess_snapshot.is_authenticated() {
+        match threads::create_reminder(
+            &sess_snapshot,
+            &thread_id,
+            kind,
+            clean_title,
+            start_time_ms,
+            repeat,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(code) = expired_code(&e) {
+                    let reason =
+                        format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Tạo nhắc hẹn thất bại: {e}"));
+            }
+        }
+    } else {
+        let now_ms = chrono_now_ms();
+        let meta = serde_json::json!({
+            "title": clean_title,
+            "startTime": start_time_ms,
+            "repeat": repeat,
+            "reminderId": format!("local-rem-{now_ms}"),
+        })
+        .to_string();
+        MessageDto {
+            msg_id: format!("local-rem-{now_ms}"),
+            cli_msg_id: None,
+            thread_id: thread_id.clone(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: format!("Nhắc hẹn: {clean_title}"),
+            msg_type: "chat.reminder".into(),
+            ts: now_ms,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: Some(format!("teza-reminder:{meta}")),
+        }
+    };
+    persist_and_emit_sent_message(&app, &state, msg).await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub(crate) async fn poll_create(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    question: String,
+    options: Vec<String>,
+    expired_time_ms: i64,
+    allow_multi: bool,
+    allow_add_option: bool,
+    is_anonymous: bool,
+) -> Result<MessageDto, String> {
+    let clean_q = question.trim();
+    if clean_q.is_empty() {
+        return Err("Câu hỏi bình chọn không được để trống".into());
+    }
+    let clean_opts: Vec<String> = options
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_opts.len() < 2 {
+        return Err("Cần ít nhất 2 lựa chọn để tạo bình chọn".into());
+    }
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    let msg = if sess_snapshot.is_authenticated() {
+        match threads::create_poll(
+            &sess_snapshot,
+            &thread_id,
+            clean_q,
+            &clean_opts,
+            expired_time_ms,
+            allow_multi,
+            allow_add_option,
+            is_anonymous,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(code) = expired_code(&e) {
+                    let reason =
+                        format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Tạo bình chọn thất bại: {e}"));
+            }
+        }
+    } else {
+        let now_ms = chrono_now_ms();
+        let dto = PollDto {
+            poll_id: now_ms,
+            question: clean_q.to_string(),
+            options: clean_opts
+                .iter()
+                .enumerate()
+                .map(|(i, content)| zalo_core::chat::PollOptionDto {
+                    id: (i + 1) as i64,
+                    content: content.clone(),
+                    votes: 0,
+                    voted: false,
+                })
+                .collect(),
+            allow_multi,
+            allow_add_option,
+            is_anonymous,
+            expired_time: expired_time_ms.max(0),
+            closed: false,
+        };
+        let poll_json = serde_json::to_string(&dto).map_err(|e| e.to_string())?;
+        MessageDto {
+            msg_id: format!("local-poll-{now_ms}"),
+            cli_msg_id: None,
+            thread_id: thread_id.clone(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: format!("Bình chọn: {clean_q}"),
+            msg_type: "chat.poll".into(),
+            ts: now_ms,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: Some(format!("teza-poll:{poll_json}")),
+        }
+    };
+    let persist_result = {
+        let mut store = state.store.lock().await;
+        persist_created_poll_message_in_store(&mut store, msg)?
+    };
+    match persist_result {
+        PollCreatePersistResult::InsertedNew {
+            msg,
+            thread_created,
+        } => {
+            let _ = app.emit("core://message-new", &msg);
+            if thread_created {
+                let _ = app.emit("core://threads-updated", ());
+            }
+            Ok(msg)
+        }
+        PollCreatePersistResult::MergedIntoReal { msg } => {
+            let _ = app.emit("core://message-updated", &msg);
+            Ok(msg)
+        }
+    }
+}
+
+pub(crate) enum PollCreatePersistResult {
+    InsertedNew {
+        msg: MessageDto,
+        thread_created: bool,
+    },
+    MergedIntoReal {
+        msg: MessageDto,
+    },
+}
+
+pub(crate) fn persist_created_poll_message_in_store(
+    store: &mut MessageStore,
+    msg: MessageDto,
+) -> Result<PollCreatePersistResult, String> {
+    if is_synthetic_poll_msg_id(&msg.msg_id) {
+        if let Some(created_poll) = parse_message_poll_dto(&msg).filter(|p| p.poll_id > 0) {
+            if let Some(existing_real) =
+                find_local_poll_message(store, Some(&msg.thread_id), None, created_poll.poll_id)
+                    .filter(|m| !is_synthetic_poll_msg_id(&m.msg_id))
+            {
+                if let Some((merged_msg, _)) = apply_poll_update_to_store(
+                    store,
+                    Some(&existing_real.thread_id),
+                    Some(&existing_real.msg_id),
+                    &created_poll,
+                ) {
+                    return Ok(PollCreatePersistResult::MergedIntoReal { msg: merged_msg });
+                }
+            }
+        }
+    }
+    store.upsert_message(&msg).map_err(|e| e.to_string())?;
+    let preview = format_thread_preview(&msg.text, true, "", false);
+    let thread_created = store
+        .update_thread_preview_returning_created(&msg.thread_id, &preview, msg.ts, false, true)
+        .unwrap_or(false);
+    Ok(PollCreatePersistResult::InsertedNew {
+        msg,
+        thread_created,
+    })
+}
+
+pub(crate) fn parse_message_poll_dto(msg: &MessageDto) -> Option<PollDto> {
+    let raw = msg
+        .attachment_name
+        .as_deref()
+        .and_then(|s| s.strip_prefix("teza-poll:"))?;
+    serde_json::from_str::<PollDto>(raw).ok()
+}
+
+pub(crate) fn is_synthetic_poll_msg_id(msg_id: &str) -> bool {
+    msg_id.starts_with("poll-") || msg_id.starts_with("local-poll-")
+}
+
+pub(crate) fn real_poll_id_for_dedupe(msg: &MessageDto) -> Option<i64> {
+    if is_synthetic_poll_msg_id(&msg.msg_id) {
+        return None;
+    }
+    parse_message_poll_dto(msg)
+        .map(|p| p.poll_id)
+        .filter(|&id| id > 0)
+}
+
+pub(crate) fn candidate_thread_ids(thread_id: Option<&str>) -> Vec<String> {
+    let mut out = Vec::with_capacity(2);
+    if let Some(raw) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(raw.to_string());
+        let bare = clean_group_id(raw);
+        if !bare.is_empty() && !out.iter().any(|t| t == bare) {
+            out.push(bare.to_string());
+        }
+    }
+    out
+}
+
+pub(crate) fn upsert_incoming_message_with_orphans(
+    store: &mut MessageStore,
+    msg: &mut MessageDto,
+) -> Result<(bool, Vec<String>), String> {
+    if let Some(poll_id) = real_poll_id_for_dedupe(msg) {
+        let (merged, was_updated_existing) = store
+            .upsert_or_merge_poll_message(&msg.thread_id, poll_id, msg)
+            .map_err(|e| e.to_string())?;
+        *msg = merged;
+        Ok((was_updated_existing, Vec::new()))
+    } else {
+        let orphans = store
+            .upsert_message_returning_orphans(msg)
+            .map_err(|e| e.to_string())?;
+        Ok((false, orphans))
+    }
+}
+
+pub(crate) fn upsert_incoming_message(
+    store: &mut MessageStore,
+    msg: &mut MessageDto,
+) -> Result<bool, String> {
+    upsert_incoming_message_with_orphans(store, msg).map(|(updated, _)| updated)
+}
+
+pub(crate) fn find_local_poll_message(
+    store: &MessageStore,
+    thread_id: Option<&str>,
+    msg_id: Option<&str>,
+    poll_id: i64,
+) -> Option<MessageDto> {
+    let mut tids = candidate_thread_ids(thread_id);
+    if tids.is_empty() && poll_id > 0 {
+        if let Ok(groups) = store.list_threads(FolderFilter::Group) {
+            tids.extend(groups.into_iter().map(|t| t.id));
+        }
+    }
+
+    if let Some(mid) = msg_id.map(str::trim).filter(|s| !s.is_empty()) {
+        for tid in &tids {
+            if let Ok(Some(msg)) = store.get_message(tid, mid) {
+                return Some(msg);
+            }
+        }
+    }
+
+    if poll_id <= 0 {
+        return None;
+    }
+
+    for tid in &tids {
+        if let Ok(msgs) = store.load_messages(tid, None, 200) {
+            let mut synthetic_match: Option<MessageDto> = None;
+            for m in msgs.into_iter().rev() {
+                if parse_message_poll_dto(&m).is_some_and(|p| p.poll_id == poll_id) {
+                    if !is_synthetic_poll_msg_id(&m.msg_id) {
+                        return Some(m);
+                    }
+                    if synthetic_match.is_none() {
+                        synthetic_match = Some(m);
+                    }
+                }
+            }
+            if let Some(syn) = synthetic_match {
+                return Some(syn);
+            }
+        }
+        for syn_id in [format!("poll-{poll_id}"), format!("local-poll-{poll_id}")] {
+            if let Ok(Some(msg)) = store.get_message(tid, &syn_id) {
+                return Some(msg);
+            }
+        }
+    }
+
+    None
+}
+
+pub(crate) fn apply_poll_update_to_store(
+    store: &mut MessageStore,
+    thread_id: Option<&str>,
+    msg_id: Option<&str>,
+    poll: &PollDto,
+) -> Option<(MessageDto, PollDto)> {
+    let mut msg = find_local_poll_message(store, thread_id, msg_id, poll.poll_id)?;
+    let merged = match parse_message_poll_dto(&msg) {
+        Some(existing) => threads::merge_poll_dto(&existing, poll),
+        None => poll.clone(),
+    };
+    let poll_json = serde_json::to_string(&merged).ok()?;
+    msg.msg_type = "chat.poll".to_string();
+    if (msg.text.trim().is_empty() || msg.text.trim() == "Bình chọn")
+        && !merged.question.trim().is_empty()
+        && merged.question != "Bình chọn"
+    {
+        msg.text = format!("Bình chọn: {}", merged.question);
+    }
+    msg.attachment_url = None;
+    msg.attachment_name = Some(format!("teza-poll:{poll_json}"));
+    store.upsert_message(&msg).ok()?;
+    Some((msg, merged))
+}
+
+pub(crate) async fn update_local_poll_message(
+    app: &AppHandle,
+    store_arc: &Arc<Mutex<MessageStore>>,
+    thread_id: Option<&str>,
+    msg_id: Option<&str>,
+    poll: &PollDto,
+) -> Option<PollDto> {
+    let updated = {
+        let mut store = store_arc.lock().await;
+        apply_poll_update_to_store(&mut store, thread_id, msg_id, poll)
+    };
+    if let Some((msg, merged)) = updated {
+        let _ = app.emit("core://message-updated", &msg);
+        Some(merged)
+    } else {
+        None
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn poll_get_detail(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    poll_id: i64,
+    thread_id: Option<String>,
+    msg_id: Option<String>,
+) -> Result<PollDto, String> {
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if !sess_snapshot.is_authenticated() {
+        return Err("Chế độ xem trước không đồng bộ dữ liệu máy chủ".into());
+    }
+    let poll = match threads::get_poll_detail(&sess_snapshot, poll_id).await {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(code) = expired_code(&e) {
+                let reason =
+                    format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            return Err(format!("Không tải được bình chọn: {e}"));
+        }
+    };
+    let merged = update_local_poll_message(
+        &app,
+        &state.store,
+        thread_id.as_deref(),
+        msg_id.as_deref(),
+        &poll,
+    )
+    .await;
+    Ok(merged.unwrap_or(poll))
+}
+
+#[tauri::command]
+pub(crate) async fn poll_vote(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    poll_id: i64,
+    option_ids: Vec<i64>,
+    thread_id: Option<String>,
+    msg_id: Option<String>,
+) -> Result<PollDto, String> {
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if !sess_snapshot.is_authenticated() {
+        return Err("Chế độ xem trước không đồng bộ bình chọn máy chủ".into());
+    }
+    let poll = match threads::vote_poll(&sess_snapshot, poll_id, &option_ids).await {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(code) = expired_code(&e) {
+                let reason =
+                    format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            return Err(format!("Bình chọn thất bại: {e}"));
+        }
+    };
+    let merged = update_local_poll_message(
+        &app,
+        &state.store,
+        thread_id.as_deref(),
+        msg_id.as_deref(),
+        &poll,
+    )
+    .await;
+    Ok(merged.unwrap_or(poll))
+}
+
+#[tauri::command]
+pub(crate) async fn poll_add_options(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    poll_id: i64,
+    new_options: Vec<String>,
+    voted_option_ids: Vec<i64>,
+    msg_id: Option<String>,
+) -> Result<PollDto, String> {
+    let clean_opts: Vec<String> = new_options
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_opts.is_empty() {
+        return Err("Lựa chọn mới không được để trống".into());
+    }
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if !sess_snapshot.is_authenticated() {
+        return Err("Chế độ xem trước không đồng bộ bình chọn máy chủ".into());
+    }
+    let poll = match threads::add_poll_options(
+        &sess_snapshot,
+        poll_id,
+        &clean_opts,
+        &voted_option_ids,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(code) = expired_code(&e) {
+                let reason =
+                    format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            return Err(format!("Không thêm được lựa chọn bình chọn: {e}"));
+        }
+    };
+    let merged = update_local_poll_message(
+        &app,
+        &state.store,
+        Some(thread_id.as_str()),
+        msg_id.as_deref(),
+        &poll,
+    )
+    .await;
+    Ok(merged.unwrap_or(poll))
+}
+
+#[tauri::command]
+pub(crate) async fn poll_lock(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    poll_id: i64,
+    msg_id: Option<String>,
+) -> Result<PollDto, String> {
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if !sess_snapshot.is_authenticated() {
+        return Err("Chế độ xem trước không đồng bộ bình chọn máy chủ".into());
+    }
+    let poll = match threads::lock_poll(&sess_snapshot, poll_id).await {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(code) = expired_code(&e) {
+                let reason =
+                    format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            return Err(format!("Không khóa được bình chọn: {e}"));
+        }
+    };
+    let merged = update_local_poll_message(
+        &app,
+        &state.store,
+        Some(thread_id.as_str()),
+        msg_id.as_deref(),
+        &poll,
+    )
+    .await;
+    Ok(merged.unwrap_or(poll))
+}
+
+pub(crate) struct RemoteThreadSyncCtx {
+    app: AppHandle,
+    store: Arc<Mutex<MessageStore>>,
+    session: Arc<Mutex<Session>>,
+    ws_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    paths: StoragePaths,
+    sess: Session,
+    thread_id: String,
+    kind: ThreadKind,
+    limit: usize,
+}
+
+pub(crate) type MessageSyncSig = (
+    String,
+    i64,
+    bool,
+    bool,
+    Vec<(String, u32, bool)>,
+    String,
+    String,
+);
+
+pub(crate) fn message_sync_sig(m: &MessageDto) -> MessageSyncSig {
+    (
+        m.msg_id.clone(),
+        m.ts,
+        m.is_recalled,
+        m.is_pinned,
+        m.reactions
+            .iter()
+            .map(|r| (r.emoji.clone(), r.count, r.me))
+            .collect(),
+        m.text.clone(),
+        m.sender_name.clone(),
+    )
+}
+
+pub(crate) fn is_server_msg_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with("local-")
+        && !id.starts_with("out_")
+        && !id.starts_with("opt-")
+}
+
+pub(crate) async fn resolve_and_upsert_remote_messages(
+    app: &AppHandle,
+    store_arc: &Arc<Mutex<MessageStore>>,
+    sess: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    remote_msgs: &mut [MessageDto],
+    update_preview: bool,
+) {
+    let mut known_titles = {
+        let store = store_arc.lock().await;
+        store.resolve_known_titles().unwrap_or_default()
+    };
+    let unresolved_senders: Vec<String> = remote_msgs
+        .iter()
+        .filter(|m| {
+            !m.is_outgoing
+                && !m.sender_id.is_empty()
+                && (m.sender_name == m.sender_id || is_raw_numeric_id(&m.sender_name))
+                && !known_titles.contains_key(&m.sender_id)
+        })
+        .map(|m| m.sender_id.clone())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .take(50)
+        .collect();
+    if !unresolved_senders.is_empty() {
+        if let Ok(mp) = threads::get_mini_profiles(sess, &unresolved_senders).await {
+            for (uid, p) in mp {
+                if let Some(name) =
+                    pick_str(&p, &["displayName", "zaloName", "name", "display_name"])
+                {
+                    known_titles.insert(uid, name);
+                }
+            }
+        }
+    }
+
+    let mut orphaned_media_paths: Vec<String> = Vec::new();
+    let mut newly_recalled = false;
+    {
+        let mut store = store_arc.lock().await;
+        for m in remote_msgs.iter_mut() {
+            if !m.is_outgoing && (m.sender_name == m.sender_id || is_raw_numeric_id(&m.sender_name))
+            {
+                if let Some(name) = known_titles.get(&m.sender_id) {
+                    m.sender_name = name.clone();
+                }
+            }
+            if m.is_recalled
+                && !m.msg_id.is_empty()
+                && store
+                    .get_message(&m.thread_id, &m.msg_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|prev| !prev.is_recalled)
+            {
+                newly_recalled = true;
+            }
+            if let Ok((_, orphans)) = upsert_incoming_message_with_orphans(&mut store, m) {
+                if !orphans.is_empty() {
+                    orphaned_media_paths.extend(orphans);
+                }
+            }
+        }
+        if kind == ThreadKind::Group || thread_id.starts_with('g') {
+            let _ = store.dedupe_duplicate_poll_messages_in_thread(thread_id);
+        }
+        if let Some(max_out_ts) = remote_msgs
+            .iter()
+            .filter(|m| m.is_outgoing && !store.is_ts_cleared(thread_id, m.ts))
+            .map(|m| m.ts)
+            .max()
+        {
+            if max_out_ts > 0 {
+                let _ = store.advance_last_read_in_ts(thread_id, max_out_ts);
+            }
+        }
+        if update_preview {
+            if let Some(newest) = remote_msgs
+                .iter()
+                .filter(|m| !store.is_ts_cleared(thread_id, m.ts))
+                .max_by_key(|m| m.ts)
+            {
+                let raw_text = if newest.text.is_empty() {
+                    newest
+                        .attachment_name
+                        .as_deref()
+                        .map(|n| format!("[Tệp: {n}]"))
+                        .unwrap_or_else(|| format!("[{}]", newest.msg_type))
+                } else {
+                    newest.text.clone()
+                };
+                let preview = format_thread_preview(
+                    &raw_text,
+                    newest.is_outgoing,
+                    &newest.sender_name,
+                    kind == ThreadKind::Group,
+                );
+                let created = store
+                    .update_thread_preview_returning_created(
+                        thread_id,
+                        &preview,
+                        newest.ts,
+                        false,
+                        newest.is_outgoing,
+                    )
+                    .unwrap_or(false);
+                if created {
+                    let _ = app.emit("core://threads-updated", ());
+                }
+            }
+        }
+    }
+    if !orphaned_media_paths.is_empty() {
+        orphaned_media_paths.sort();
+        orphaned_media_paths.dedup();
+        if let Some(st) = app.try_state::<AppState>() {
+            let vault = st.media_vault.read().await.clone();
+            vault.unlink_rel_paths(&orphaned_media_paths).await;
+            st.gdrive.notify_sync();
+        }
+    } else if newly_recalled {
+        if let Some(st) = app.try_state::<AppState>() {
+            st.gdrive.notify_sync();
+        }
+    }
+}
+
+pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Option<bool> {
+    match threads::fetch_thread_history_page(&ctx.sess, &ctx.thread_id, ctx.kind, ctx.limit as u32)
+        .await
+    {
+        Ok(mut page) => {
+            let hit_clear_watermark = if !page.messages.is_empty() {
+                let hit = {
+                    let store = ctx.store.lock().await;
+                    page.messages
+                        .iter()
+                        .any(|m| store.is_ts_cleared(&ctx.thread_id, m.ts))
+                };
+                resolve_and_upsert_remote_messages(
+                    &ctx.app,
+                    &ctx.store,
+                    &ctx.sess,
+                    &ctx.thread_id,
+                    ctx.kind,
+                    &mut page.messages,
+                    true,
+                )
+                .await;
+                hit
+            } else {
+                false
+            };
+            Some(page.has_more && !hit_clear_watermark)
+        }
+        Err(e) => {
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    &ctx.app,
+                    &ctx.session,
+                    Some(&ctx.ws_task),
+                    &ctx.paths,
+                    reason,
+                    true,
+                )
+                .await;
+            }
+            None
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn messages_load(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    before_ts: Option<i64>,
+    before_msg_id: Option<String>,
+    limit: Option<usize>,
+    sync_remote: Option<bool>,
+) -> Result<MessagesPageDto, String> {
+    let limit = limit.unwrap_or(50).clamp(1, 200);
+    let reader = state.store_reader.read().await.clone();
+    let (mut cached, cached_kind, needs_poll_dedupe) = {
+        let r = reader.clone();
+        let tid = thread_id.clone();
+        let b_mid = before_msg_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<(Vec<MessageDto>, ThreadKind, bool), String> {
+            let kind = r
+                .get_thread_kind(&tid)
+                .ok()
+                .flatten()
+                .unwrap_or(ThreadKind::Direct);
+            let needs_dedupe = before_ts.is_none()
+                && (tid.starts_with('g') || kind == ThreadKind::Group)
+                && r.count_poll_candidates(&tid).unwrap_or(0) >= 2;
+            let msgs = r
+                .load_messages_before(&tid, before_ts, b_mid.as_deref(), limit + 1)
+                .map_err(|e| e.to_string())?;
+            Ok((msgs, kind, needs_dedupe))
+        })
+        .await
+        .map_err(|e| e.to_string())??
+    };
+    if needs_poll_dedupe {
+        let deduped = {
+            let store = state.store.lock().await;
+            store
+                .dedupe_duplicate_poll_messages_in_thread(&thread_id)
+                .unwrap_or(0)
+        };
+        if deduped > 0 {
+            let r = reader.clone();
+            let tid = thread_id.clone();
+            let b_mid = before_msg_id.clone();
+            cached = tokio::task::spawn_blocking(move || {
+                r.load_messages_before(&tid, before_ts, b_mid.as_deref(), limit + 1)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+    }
+
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        if sess.is_authenticated() {
+            Some(sess.clone_shallow())
+        } else {
+            None
+        }
+    };
+    let is_authed = sess_snapshot.is_some();
+    let mut remote_has_more: Option<bool> = None;
+
+    if let Some(sess) = sess_snapshot {
+        let kind = cached_kind;
+
+        if before_ts.is_none() && cached.is_empty() {
+            let ctx = RemoteThreadSyncCtx {
+                app: app.clone(),
+                store: Arc::clone(&state.store),
+                session: Arc::clone(&state.session),
+                ws_task: Arc::clone(&state.ws_task),
+                paths: state.paths.clone(),
+                sess,
+                thread_id: thread_id.clone(),
+                kind,
+                limit,
+            };
+            remote_has_more = sync_remote_thread_history(&ctx).await;
+            if remote_has_more.is_some() {
+                let r = reader.clone();
+                let tid = thread_id.clone();
+                cached = tokio::task::spawn_blocking(move || {
+                    r.load_messages_before(&tid, None, None, limit + 1)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+            }
+        } else if before_ts.is_none() && sync_remote == Some(true) {
+            let prev_has_more = cached.len() > limit || (is_authed && !cached.is_empty());
+            let mut snapshot = cached.clone();
+            if snapshot.len() > limit {
+                let excess = snapshot.len() - limit;
+                snapshot.drain(0..excess);
+            }
+            let prev_sigs: Vec<_> = snapshot.iter().map(message_sync_sig).collect();
+            let ctx = RemoteThreadSyncCtx {
+                app: app.clone(),
+                store: Arc::clone(&state.store),
+                session: Arc::clone(&state.session),
+                ws_task: Arc::clone(&state.ws_task),
+                paths: state.paths.clone(),
+                sess,
+                thread_id: thread_id.clone(),
+                kind,
+                limit,
+            };
+            let bg_reader = reader.clone();
+            tokio::spawn(async move {
+                if let Some(rm_has_more) = sync_remote_thread_history(&ctx).await {
+                    let tid = ctx.thread_id.clone();
+                    let fetch_limit = ctx.limit + 1;
+                    let latest = tokio::task::spawn_blocking(move || {
+                        bg_reader
+                            .load_messages_before(&tid, None, None, fetch_limit)
+                            .ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(mut msgs) = latest {
+                        let synced_has_more = msgs.len() > ctx.limit || rm_has_more;
+                        if msgs.len() > ctx.limit {
+                            let excess = msgs.len() - ctx.limit;
+                            msgs.drain(0..excess);
+                        }
+                        let next_sigs: Vec<_> = msgs.iter().map(message_sync_sig).collect();
+                        if next_sigs != prev_sigs || synced_has_more != prev_has_more {
+                            let _ = ctx.app.emit(
+                                "core://thread-messages-synced",
+                                ThreadMessagesSyncedPayload {
+                                    thread_id: ctx.thread_id.clone(),
+                                    messages: msgs,
+                                    has_more: synced_has_more,
+                                },
+                            );
+                        }
+                    }
+                }
+            });
+        } else if before_ts.is_some() && cached.len() <= limit {
+            let mut cursor_id = cached
+                .iter()
+                .find(|m| is_server_msg_id(&m.msg_id))
+                .map(|m| m.msg_id.clone())
+                .or_else(|| {
+                    before_msg_id
+                        .as_deref()
+                        .filter(|s| is_server_msg_id(s))
+                        .map(str::to_string)
+                });
+            if cursor_id.is_none() {
+                let r = reader.clone();
+                let tid = thread_id.clone();
+                cursor_id = tokio::task::spawn_blocking(move || {
+                    r.oldest_server_msg_id(&tid)
+                        .ok()
+                        .flatten()
+                        .map(|(_, id)| id)
+                })
+                .await
+                .ok()
+                .flatten();
+            }
+            if let Some(cursor_id) = cursor_id {
+                match threads::fetch_older_thread_history_page(
+                    &sess,
+                    &thread_id,
+                    kind,
+                    &cursor_id,
+                    limit as u32,
+                )
+                .await
+                {
+                    Ok(mut page) => {
+                        let hit_clear_watermark = {
+                            let r = reader.clone();
+                            let tid = thread_id.clone();
+                            let ts_list: Vec<i64> = page.messages.iter().map(|m| m.ts).collect();
+                            tokio::task::spawn_blocking(move || {
+                                ts_list.into_iter().any(|ts| r.is_ts_cleared(&tid, ts))
+                            })
+                            .await
+                            .unwrap_or(false)
+                        };
+                        remote_has_more = Some(page.has_more && !hit_clear_watermark);
+                        if !page.messages.is_empty() {
+                            resolve_and_upsert_remote_messages(
+                                &app,
+                                &state.store,
+                                &sess,
+                                &thread_id,
+                                kind,
+                                &mut page.messages,
+                                false,
+                            )
+                            .await;
+                            let r = reader.clone();
+                            let tid = thread_id.clone();
+                            let b_mid = before_msg_id.clone();
+                            cached = tokio::task::spawn_blocking(move || {
+                                r.load_messages_before(&tid, before_ts, b_mid.as_deref(), limit + 1)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await
+                            .map_err(|e| e.to_string())??;
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(code) = expired_code(&e) {
+                            let reason = format!(
+                                "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                            );
+                            clear_expired_session(
+                                &app,
+                                &state.session,
+                                Some(&state.ws_task),
+                                &state.paths,
+                                reason,
+                                true,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let local_has_more = cached.len() > limit;
+    if local_has_more {
+        let excess = cached.len() - limit;
+        cached.drain(0..excess);
+    }
+    let has_more = if local_has_more {
+        true
+    } else if before_ts.is_some() {
+        remote_has_more.unwrap_or(false)
+    } else {
+        remote_has_more.unwrap_or(is_authed && !cached.is_empty())
+    };
+    Ok(MessagesPageDto {
+        messages: cached,
+        has_more,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn messages_load_around(
+    state: State<'_, AppState>,
+    thread_id: String,
+    target_ts: i64,
+) -> Result<MessagesAroundResult, String> {
+    let reader = state.store_reader.read().await.clone();
+    let needs_dedupe = {
+        let r = reader.clone();
+        let tid = thread_id.clone();
+        tokio::task::spawn_blocking(move || {
+            (tid.starts_with('g') || r.get_thread_kind(&tid).ok().flatten() == Some(ThreadKind::Group))
+                && r.count_poll_candidates(&tid).unwrap_or(0) >= 2
+        })
+        .await
+        .unwrap_or(false)
+    };
+    if needs_dedupe {
+        let store = state.store.lock().await;
+        let _ = store.dedupe_duplicate_poll_messages_in_thread(&thread_id);
+    }
+    let tid = thread_id.clone();
+    tokio::task::spawn_blocking(move || -> Result<MessagesAroundResult, String> {
+        let (msgs, has_newer) = reader
+            .load_messages_around_with_meta(&tid, target_ts, 25, 1000)
+            .map_err(|e| e.to_string())?;
+        let has_more = if let Some(first) = msgs.first() {
+            !reader
+                .load_messages(&tid, Some(first.ts), 1)
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        } else {
+            false
+        };
+        Ok(MessagesAroundResult {
+            messages: msgs,
+            has_more,
+            has_newer,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn messages_list_pinned(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<Vec<MessageDto>, String> {
+    let reader = state.store_reader.read().await.clone();
+    let (kind, known_titles) = {
+        let r = reader.clone();
+        let tid = thread_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let kind = r
+                .get_thread_kind(&tid)
+                .ok()
+                .flatten()
+                .unwrap_or(ThreadKind::Direct);
+            let titles = r.resolve_known_titles().unwrap_or_default();
+            (kind, titles)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        if sess.is_authenticated() {
+            Some(sess.clone_shallow())
+        } else {
+            None
+        }
+    };
+    if let Some(sess) = sess_snapshot {
+        if let Ok(remote_pins) =
+            threads::fetch_pinned_messages(&sess, &thread_id, kind, &known_titles).await
+        {
+            if !remote_pins.is_empty() {
+                let mut store = state.store.lock().await;
+                for mut pm in remote_pins {
+                    if store.get_message(&thread_id, &pm.msg_id).ok().flatten().is_some() {
+                        let _ = store.set_message_pinned(&thread_id, &pm.msg_id, true);
+                    } else if !pm.text.is_empty() || pm.attachment_url.is_some() {
+                        pm.is_pinned = true;
+                        let _ = upsert_incoming_message(&mut store, &mut pm);
+                    }
+                }
+            }
+        }
+    }
+    let tid = thread_id.clone();
+    tokio::task::spawn_blocking(move || {
+        reader
+            .list_pinned_messages(&tid, 50)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn message_get_by_id(
+    state: State<'_, AppState>,
+    thread_id: String,
+    msg_id: String,
+) -> Result<Option<MessageDto>, String> {
+    let reader = state.store_reader.read().await.clone();
+    tokio::task::spawn_blocking(move || {
+        reader
+            .get_message(&thread_id, &msg_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn message_send_text(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    text: String,
+) -> Result<MessageDto, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Tin nhắn không được để trống".into());
+    }
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+
+    let msg = if sess_snapshot.is_authenticated() {
+        match messaging::send_text(&sess_snapshot, &thread_id, kind, trimmed).await {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+                    clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, reason.clone(), true).await;
+                    return Err(reason);
+                }
+                return Err(format!("Gửi tin nhắn thất bại: {e}"));
+            }
+        }
+    } else {
+        let now_ms = chrono_now_ms();
+        MessageDto {
+            msg_id: format!("local-{now_ms}"),
+            cli_msg_id: None,
+            thread_id: thread_id.clone(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: trimmed.to_string(),
+            msg_type: "chat.text".into(),
+            ts: now_ms,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        }
+    };
+
+    persist_and_emit_sent_message(&app, &state, msg).await
+}
+
+#[tauri::command]
+pub(crate) async fn message_send_quote(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    text: String,
+    quoted_msg_id: String,
+) -> Result<MessageDto, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Tin nhắn không được để trống".into());
+    }
+    let (kind, quoted) = {
+        let store = state.store.lock().await;
+        let kind = store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct);
+        let quoted = store
+            .get_message(&thread_id, &quoted_msg_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Không tìm thấy tin nhắn gốc để trích dẫn".to_string())?;
+        (kind, quoted)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+
+    let msg = if sess_snapshot.is_authenticated() {
+        match messaging::send_quote(&sess_snapshot, &thread_id, kind, trimmed, &quoted).await {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+                    clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, reason.clone(), true).await;
+                    return Err(reason);
+                }
+                return Err(format!("Gửi trích dẫn thất bại: {e}"));
+            }
+        }
+    } else {
+        let now_ms = chrono_now_ms();
+        MessageDto {
+            msg_id: format!("local-{now_ms}"),
+            cli_msg_id: None,
+            thread_id: thread_id.clone(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: trimmed.to_string(),
+            msg_type: "chat.text".into(),
+            ts: now_ms,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: Some(zalo_core::chat::QuoteRef {
+                msg_id: quoted.msg_id,
+                sender_name: quoted.sender_name,
+                snippet: quoted.text,
+            }),
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        }
+    };
+
+    persist_and_emit_sent_message(&app, &state, msg).await
+}
+
+static FORWARD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn effective_forward_attachment_name<'a>(
+    src_attachment_name: Option<&'a str>,
+    source_media_rec: Option<&'a MessageMediaRecord>,
+) -> Option<&'a str> {
+    src_attachment_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            source_media_rec
+                .and_then(|r| r.original_name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            source_media_rec
+                .and_then(|r| r.sha256.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|_| "attachment.bin")
+        })
+}
+
+pub(crate) async fn resolve_local_vault_media_by_msg(
+    vault: &Arc<MediaVault>,
+    store: &Arc<Mutex<MessageStore>>,
+    msg_ref: Option<(&str, &str)>,
+) -> Option<MediaObjectRecord> {
+    let (tid, mid) = msg_ref?;
+    let sha = {
+        let guard = store.lock().await;
+        guard
+            .lookup_media_by_msg(tid, mid, "primary")
+            .ok()
+            .flatten()
+            .map(|obj| obj.sha256)
+    }?;
+    try_rehydrate_local_hit(vault, store, &sha).await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub(crate) async fn message_forward(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_thread_id: String,
+    source_msg_id: String,
+    target_thread_id: String,
+    fallback_text: Option<String>,
+    fallback_msg_type: Option<String>,
+    fallback_attachment_url: Option<String>,
+    fallback_attachment_name: Option<String>,
+) -> Result<MessageDto, String> {
+    let target_tid = target_thread_id.trim().to_string();
+    if target_tid.is_empty() {
+        return Err("Mã hội thoại đích không được để trống".into());
+    }
+    let src_tid = source_thread_id.trim();
+    let src_mid = source_msg_id.trim();
+
+    let (stored_src, target_kind, source_media_rec) = {
+        let store = state.store.lock().await;
+        let src = if !src_tid.is_empty() && !src_mid.is_empty() {
+            store.get_message(src_tid, src_mid).ok().flatten()
+        } else {
+            None
+        };
+        let kind = store
+            .get_thread_kind(&target_tid)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct);
+        let mm = if !src_tid.is_empty() && !src_mid.is_empty() {
+            store
+                .get_message_media_record(src_tid, src_mid, "primary")
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        (src, kind, mm)
+    };
+
+    let clean_fb_text = fallback_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_fb_type = fallback_msg_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_fb_url = fallback_attachment_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_fb_name = fallback_attachment_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let src = match stored_src {
+        Some(mut m) => {
+            if m.text.trim().is_empty() {
+                if let Some(ft) = clean_fb_text {
+                    m.text = ft;
+                }
+            }
+            if m.msg_type.trim().is_empty() {
+                if let Some(fmt) = clean_fb_type {
+                    m.msg_type = fmt;
+                }
+            }
+            if m.attachment_url
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                m.attachment_url = clean_fb_url;
+            }
+            if m.attachment_name
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                m.attachment_name = clean_fb_name;
+            }
+            m
+        }
+        None => MessageDto {
+            msg_id: src_mid.to_string(),
+            cli_msg_id: None,
+            thread_id: src_tid.to_string(),
+            sender_id: String::new(),
+            sender_name: String::new(),
+            text: clean_fb_text.unwrap_or_default(),
+            msg_type: clean_fb_type.unwrap_or_else(|| "chat.text".to_string()),
+            ts: 0,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: clean_fb_url,
+            attachment_name: clean_fb_name,
+        },
+    };
+
+    if src.is_recalled {
+        return Err("Không thể chuyển tiếp tin nhắn đã thu hồi".into());
+    }
+
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+
+    let mt_lower = src.msg_type.trim().to_ascii_lowercase();
+    let is_sticker = matches!(
+        mt_lower.as_str(),
+        "chat.sticker" | "sticker" | "5" | "35" | "36"
+    ) || mt_lower.contains("sticker");
+
+    // Branch A — Sticker
+    if is_sticker {
+        if let Some((cate_id, sticker_id)) = messaging::parse_sticker_ids_from_message(
+            src.attachment_name.as_deref(),
+            src.attachment_url.as_deref(),
+        ) {
+            let cid = u64::try_from(cate_id).unwrap_or(0);
+            let sid = u64::try_from(sticker_id).unwrap_or(0);
+            if sid > 0 {
+                let msg = if sess_snapshot.is_authenticated() {
+                    match messaging::send_sticker(
+                        &sess_snapshot,
+                        &target_tid,
+                        target_kind,
+                        sid,
+                        cid,
+                        1,
+                    )
+                    .await
+                    {
+                        Ok(m) => m,
+                        Err(e) => {
+                            if let Some(code) = expired_code(&e) {
+                                let reason = format!(
+                                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                                );
+                                clear_expired_session(
+                                    &app,
+                                    &state.session,
+                                    Some(&state.ws_task),
+                                    &state.paths,
+                                    reason.clone(),
+                                    true,
+                                )
+                                .await;
+                                return Err(reason);
+                            }
+                            return Err(format!("Chuyển tiếp nhãn dán thất bại: {e}"));
+                        }
+                    }
+                } else {
+                    let now_ms = chrono_now_ms();
+                    MessageDto {
+                        msg_id: format!("local-{now_ms}"),
+                        cli_msg_id: None,
+                        thread_id: target_tid.clone(),
+                        sender_id: "me".into(),
+                        sender_name: "Bạn".into(),
+                        text: "[Nhãn dán]".into(),
+                        msg_type: "chat.sticker".into(),
+                        ts: now_ms,
+                        is_outgoing: true,
+                        is_recalled: false,
+                        is_pinned: false,
+                        quote: None,
+                        reactions: Vec::new(),
+                        attachment_url: sticker_image_url(sid, cid)
+                            .or_else(|| src.attachment_url.clone()),
+                        attachment_name: Some(format!("sticker_{cid}_{sid}.png")),
+                    }
+                };
+                return persist_and_emit_sent_message(&app, &state, msg).await;
+            }
+        }
+        return Err("Không xác định được mã nhãn dán để chuyển tiếp".into());
+    }
+
+    // Branch B — Real Media / File Attachment
+    let forward_att_name_for_check =
+        effective_forward_attachment_name(src.attachment_name.as_deref(), source_media_rec.as_ref());
+    if messaging::is_forwardable_media_message(
+        &src.msg_type,
+        src.attachment_url.as_deref(),
+        forward_att_name_for_check,
+    ) {
+        let real_caption = messaging::extract_forward_caption(
+            &src.msg_type,
+            &src.text,
+            src.attachment_name.as_deref(),
+        );
+
+        if !sess_snapshot.is_authenticated() {
+            let file_name = forward_att_name_for_check.unwrap_or("attachment.bin");
+            let mut demo = local_demo_attachment_message(&target_tid, file_name, &real_caption);
+            if !src.msg_type.trim().is_empty() {
+                demo.msg_type = src.msg_type.clone();
+            }
+            demo.attachment_url = src.attachment_url.clone();
+            demo.attachment_name = src
+                .attachment_name
+                .clone()
+                .or_else(|| Some(file_name.to_string()));
+            return persist_and_emit_sent_message(&app, &state, demo).await;
+        }
+
+        let raw_url_opt = src
+            .attachment_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if raw_url_opt.is_none() && source_media_rec.is_none() {
+            return Err("Không tìm thấy tệp phương tiện gốc để chuyển tiếp".into());
+        }
+
+        let (effective_url, unwrapped_tid, unwrapped_mid) = match raw_url_opt {
+            Some(raw_url) => unwrap_teza_media_url(raw_url)?,
+            None => (String::new(), None, None),
+        };
+        let msg_ref_owned = if !src_tid.is_empty() && !src_mid.is_empty() {
+            Some((src_tid.to_string(), src_mid.to_string()))
+        } else {
+            match (unwrapped_tid, unwrapped_mid) {
+                (Some(t), Some(m)) => Some((t, m)),
+                _ => None,
+            }
+        };
+
+        let raw_att_name = forward_att_name_for_check.unwrap_or("");
+        let kind_hint = {
+            let from_att = infer_media_kind_for_attachment(raw_att_name, &src.msg_type);
+            if from_att != "file" || effective_url.is_empty() {
+                from_att
+            } else {
+                infer_media_kind_for_download(raw_att_name, &effective_url)
+            }
+        };
+
+        let vault = state.media_vault.read().await.clone();
+        let msg_ref_borrowed = msg_ref_owned
+            .as_ref()
+            .map(|(tid, mid)| (tid.as_str(), mid.as_str()));
+        let obj = if let Some(local_obj) =
+            resolve_local_vault_media_by_msg(&vault, &state.store, msg_ref_borrowed).await
+        {
+            local_obj
+        } else if effective_url.is_empty() {
+            let candidate =
+                lookup_cloud_candidate(&state.store, "", kind_hint, msg_ref_borrowed).await;
+            let relay_enabled = state.relay_cfg.lock().await.enabled;
+            if let Some(cand) = candidate {
+                if !relay_enabled && state.gdrive.is_connected_and_unlocked().await {
+                    rehydrate_cloud_object(
+                        Some(&app),
+                        &vault,
+                        &state.store,
+                        &state.gdrive,
+                        &state.relay_cfg,
+                        &cand,
+                        "",
+                        kind_hint,
+                        msg_ref_borrowed,
+                    )
+                    .await
+                    .map_err(|e| {
+                        format!("Không tải được phương tiện từ kho đám mây để chuyển tiếp: {e}")
+                    })?
+                } else {
+                    return Err("Không tìm thấy tệp phương tiện gốc để chuyển tiếp".into());
+                }
+            } else {
+                return Err("Không tìm thấy tệp phương tiện gốc để chuyển tiếp".into());
+            }
+        } else {
+            resolve_media_with_tier2_gdrive(
+                Some(&app),
+                &vault,
+                &sess_snapshot,
+                &state.store,
+                &state.gdrive,
+                &state.relay_cfg,
+                &effective_url,
+                kind_hint,
+                msg_ref_borrowed,
+                |_, _| {},
+            )
+            .await
+            .map_err(|e| format!("Không tải được phương tiện để chuyển tiếp: {e}"))?
+        };
+        messaging::validate_attachment_size(obj.size_bytes).map_err(|e| e.to_string())?;
+
+        let cd_name = if let Some(name) = source_media_rec
+            .as_ref()
+            .and_then(|r| r.original_name.clone())
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(name)
+        } else {
+            let store = state.store.lock().await;
+            let from_msg = msg_ref_owned.as_ref().and_then(|(tid, mid)| {
+                store
+                    .get_message_media_record(tid, mid, "primary")
+                    .ok()
+                    .flatten()
+                    .and_then(|rec| rec.original_name)
+                    .filter(|s| !s.trim().is_empty())
+            });
+            from_msg.or_else(|| {
+                if effective_url.is_empty() {
+                    return None;
+                }
+                let url_hash = MediaVault::sha256_url(&effective_url);
+                store
+                    .get_message_media_record("__url__", &url_hash, "primary")
+                    .ok()
+                    .flatten()
+                    .and_then(|rec| rec.original_name)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        store
+                            .find_media_original_name_by_hash(&url_hash)
+                            .ok()
+                            .flatten()
+                    })
+            })
+        };
+
+        let effective_mime = if zalo_core::media_vault::is_generic_mime(&obj.mime) {
+            vault
+                .sniff_cached_mime(&obj)
+                .await
+                .map(str::to_string)
+                .unwrap_or_else(|| obj.mime.clone())
+        } else {
+            obj.mime.clone()
+        };
+        let probe_bytes = read_vault_probe_bytes(&vault, &obj).await;
+        let suggested_name = src
+            .attachment_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(match kind_hint {
+                "image" => "image",
+                "video" => "video",
+                "audio" => "voice",
+                _ => "attachment",
+            });
+        let (resolved_name, _resolved_ext) = file_dialog::resolve_download_filename_and_ext(
+            suggested_name,
+            cd_name.as_deref(),
+            &effective_url,
+            &effective_url,
+            &effective_mime,
+            &probe_bytes,
+        );
+
+        let tmp_dir = state.paths.root.join("tmp_forward");
+        zalo_core::data_dir::ensure_private_dir(&tmp_dir)
+            .map_err(|e| format!("Không tạo được thư mục tạm chuyển tiếp: {e}"))?;
+        let seq = FORWARD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = tmp_dir.join(format!(
+            "fwd-{}-{}-{seq}.bin",
+            std::process::id(),
+            chrono_now_ms()
+        ));
+        let tmp_guard = TempFileGuard::new(tmp_path);
+
+        vault
+            .export_to_path(&obj, tmp_guard.path())
+            .await
+            .map_err(|e| format!("Không xuất được phương tiện từ kho cục bộ: {e}"))?;
+
+        let is_photo_or_gif = matches!(
+            mt_lower.as_str(),
+            "chat.photo" | "photo" | "2" | "chat.gif" | "gif"
+        );
+        let force_image = if is_photo_or_gif && messaging::is_image_extension(&resolved_name) {
+            Some(true)
+        } else {
+            None
+        };
+
+        let msg = match messaging::send_attachment_file_named(
+            &sess_snapshot,
+            &target_tid,
+            target_kind,
+            tmp_guard.path(),
+            &resolved_name,
+            &real_caption,
+            force_image,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Chuyển tiếp tệp thất bại: {e}"));
+            }
+        };
+
+        let _ = tokio::fs::remove_file(tmp_guard.path()).await;
+        drop(tmp_guard);
+
+        let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
+        {
+            let store = state.store.lock().await;
+            let url_hash = saved
+                .attachment_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(MediaVault::sha256_url)
+                .unwrap_or_default();
+            let _ = store.link_message_media(&MessageMediaRecord {
+                thread_id: saved.thread_id.clone(),
+                msg_id: saved.msg_id.clone(),
+                variant: "primary".to_string(),
+                url_hash,
+                sha256: Some(obj.sha256.clone()),
+                original_name: Some(resolved_name),
+                saved_user_path: None,
+                cdn_status: MEDIA_CDN_STATUS_OK,
+                updated_ts: chrono_now_ms(),
+            });
+        }
+        if obj.cloud_file_id.is_none() {
+            state.gdrive.notify_sync();
+        }
+        return Ok(saved);
+    }
+
+    // Branch C — Text / Links / Cards (never append CDN thumbnail URLs)
+    let recovered_link_fallback = {
+        let trimmed = src.text.trim();
+        let is_placeholder = trimmed.is_empty()
+            || matches!(trimmed, "[Liên kết]" | "[Danh thiếp]" | "[Thiệp chúc]");
+        if is_placeholder {
+            let from_name = src
+                .attachment_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .map(str::to_string);
+            let from_non_cdn_url = src
+                .attachment_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| {
+                    (s.starts_with("http://") || s.starts_with("https://"))
+                        && zalo_core::session::normalize_allowed_media_url(s).is_err()
+                })
+                .map(str::to_string);
+            from_name.or(from_non_cdn_url)
+        } else {
+            None
+        }
+    };
+    let forward_text = recovered_link_fallback
+        .as_deref()
+        .unwrap_or_else(|| src.text.trim());
+    if forward_text.is_empty() {
+        return Err("Tin nhắn không có nội dung để chuyển tiếp".into());
+    }
+
+    let msg = if sess_snapshot.is_authenticated() {
+        match messaging::send_text(&sess_snapshot, &target_tid, target_kind, forward_text).await {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Chuyển tiếp tin nhắn thất bại: {e}"));
+            }
+        }
+    } else {
+        let now_ms = chrono_now_ms();
+        MessageDto {
+            msg_id: format!("local-{now_ms}"),
+            cli_msg_id: None,
+            thread_id: target_tid,
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: forward_text.to_string(),
+            msg_type: "chat.text".into(),
+            ts: now_ms,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        }
+    };
+
+    persist_and_emit_sent_message(&app, &state, msg).await
+}
+
+#[tauri::command]
+pub(crate) async fn message_react(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    msg_id: String,
+    emoji: String,
+) -> Result<MessageDto, String> {
+    let canonical_emoji = zalo_core::chat::parser::canonicalize_reaction_emoji(&emoji)
+        .unwrap_or_else(|| emoji.trim().to_string());
+    if canonical_emoji.is_empty() {
+        return Err("Biểu tượng cảm xúc không hợp lệ".to_string());
+    }
+    let (kind, msg) = {
+        let store = state.store.lock().await;
+        let msg = store
+            .get_message_by_ids(&thread_id, &msg_id, None)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Không tìm thấy tin nhắn".to_string())?;
+        let kind = store
+            .get_thread_kind(&msg.thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct);
+        (kind, msg)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    let remove = msg.reactions.iter().any(|r| {
+        r.me && (r.emoji == canonical_emoji
+            || zalo_core::chat::parser::canonicalize_reaction_emoji(&r.emoji).as_deref()
+                == Some(canonical_emoji.as_str()))
+    });
+    if sess_snapshot.is_authenticated() {
+        if let Err(e) = messaging::send_reaction(
+            &sess_snapshot,
+            &msg.thread_id,
+            kind,
+            &msg,
+            &canonical_emoji,
+            remove,
+        )
+        .await
+        {
+            if let Some(code) = expired_code(&e) {
+                let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+                clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, reason.clone(), true).await;
+                return Err(reason);
+            }
+            return Err(format!("Thả cảm xúc thất bại: {e}"));
+        }
+    }
+    let mut store = state.store.lock().await;
+    let updated = store
+        .apply_reaction_event(
+            &msg.thread_id,
+            &msg.msg_id,
+            msg.cli_msg_id.as_deref(),
+            None,
+            Some(&canonical_emoji),
+            true,
+            remove,
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Không cập nhật được cảm xúc".to_string())?;
+    let _ = app.emit("core://message-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub(crate) async fn message_recall(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    msg_id: String,
+) -> Result<MessageDto, String> {
+    let (kind, msg) = {
+        let store = state.store.lock().await;
+        let kind = store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct);
+        let msg = store
+            .get_message(&thread_id, &msg_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Không tìm thấy tin nhắn".to_string())?;
+        (kind, msg)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if sess_snapshot.is_authenticated() {
+        if let Err(e) = messaging::recall_message(&sess_snapshot, &thread_id, kind, &msg).await {
+            if let Some(code) = expired_code(&e) {
+                let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+                clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, reason.clone(), true).await;
+                return Err(reason);
+            }
+            return Err(format!("Thu hồi tin nhắn thất bại: {e}"));
+        }
+    }
+    let (updated, orphaned_paths, refresh_threads) = {
+        let mut store = state.store.lock().await;
+        let keep_rec = store.get_keep_recalled_messages();
+        let orphans = if !keep_rec {
+            store
+                .cleanup_orphaned_media_for_msg(&thread_id, &msg_id)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let updated = store
+            .mark_recalled(&thread_id, &msg_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Không cập nhật được trạng thái thu hồi".to_string())?;
+        (updated, orphans, !keep_rec)
+    };
+    if !orphaned_paths.is_empty() {
+        let vault = state.media_vault.read().await.clone();
+        vault.unlink_rel_paths(&orphaned_paths).await;
+    }
+    let _ = app.emit("core://message-updated", &updated);
+    if refresh_threads {
+        let _ = app.emit("core://threads-updated", ());
+    }
+    state.gdrive.notify_sync();
+    Ok(updated)
+}
+
+#[tauri::command]
+pub(crate) async fn message_delete_local(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    msg_id: String,
+) -> Result<(), String> {
+    let orphaned_paths = {
+        let mut store = state.store.lock().await;
+        let orphans = store
+            .cleanup_orphaned_media_for_msg(&thread_id, &msg_id)
+            .unwrap_or_default();
+        store
+            .delete_message(&thread_id, &msg_id)
+            .map_err(|e| e.to_string())?;
+        orphans
+    };
+    if !orphaned_paths.is_empty() {
+        let vault = state.media_vault.read().await.clone();
+        vault.unlink_rel_paths(&orphaned_paths).await;
+    }
+    let _ = app.emit(
+        "core://message-deleted",
+        serde_json::json!({ "thread_id": thread_id, "msg_id": msg_id }),
+    );
+    state.gdrive.notify_sync();
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn message_toggle_pin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    msg_id: String,
+    pinned: bool,
+) -> Result<MessageDto, String> {
+    let updated = {
+        let store = state.store.lock().await;
+        store
+            .set_message_pinned(&thread_id, &msg_id, pinned)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Không tìm thấy tin nhắn để ghim".to_string())?
+    };
+    let _ = app.emit("core://message-updated", &updated);
+    state.gdrive.notify_sync();
+    Ok(updated)
+}
+
+#[tauri::command]
+pub(crate) async fn stickers_list(state: State<'_, AppState>) -> Result<Vec<messaging::StickerItem>, String> {
+    let recent: Vec<messaging::StickerItem> = {
+        let store = state.store.lock().await;
+        store
+            .list_recent_stickers(40)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, cate_id, url)| messaging::StickerItem {
+                id,
+                cate_id,
+                sticker_type: 1,
+                url,
+                category: "Gần đây".into(),
+            })
+            .collect()
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    messaging::list_stickers(&sess_snapshot, recent)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn stickers_search(
+    state: State<'_, AppState>,
+    keyword: String,
+) -> Result<Vec<messaging::StickerItem>, String> {
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    messaging::search_stickers(&sess_snapshot, &keyword)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn stickers_suggest(
+    state: State<'_, AppState>,
+    keyword: String,
+    limit: Option<usize>,
+) -> Result<Vec<messaging::StickerItem>, String> {
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    messaging::suggest_stickers(&sess_snapshot, &keyword, limit.unwrap_or(16))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn message_send_sticker(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    sticker_id: u64,
+    cate_id: u64,
+    sticker_type: u64,
+) -> Result<MessageDto, String> {
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+
+    let msg = if sess_snapshot.is_authenticated() {
+        match messaging::send_sticker(
+            &sess_snapshot,
+            &thread_id,
+            kind,
+            sticker_id,
+            cate_id,
+            sticker_type,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Gửi nhãn dán thất bại: {e}"));
+            }
+        }
+    } else {
+        let now_ms = chrono_now_ms();
+        MessageDto {
+            msg_id: format!("local-{now_ms}"),
+            cli_msg_id: None,
+            thread_id: thread_id.clone(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: "[Nhãn dán]".into(),
+            msg_type: "chat.sticker".into(),
+            ts: now_ms,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: sticker_image_url(sticker_id, cate_id),
+            attachment_name: Some(format!("sticker_{cate_id}_{sticker_id}.png")),
+        }
+    };
+
+    persist_and_emit_sent_message(&app, &state, msg).await
+}
+
+#[tauri::command]
+pub(crate) async fn gifs_list(state: State<'_, AppState>) -> Result<Vec<messaging::GifItem>, String> {
+    let recent: Vec<messaging::GifItem> = {
+        let store = state.store.lock().await;
+        store
+            .list_recent_gifs(40)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, url, title)| messaging::GifItem {
+                id,
+                preview_url: url.clone(),
+                url,
+                title,
+                width: 0,
+                height: 0,
+                category: "Gần đây".into(),
+                source: "recent".into(),
+            })
+            .collect()
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    messaging::list_gifs(&sess_snapshot, recent)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn gifs_search(
+    state: State<'_, AppState>,
+    keyword: String,
+) -> Result<Vec<messaging::GifItem>, String> {
+    let recent: Vec<messaging::GifItem> = {
+        let store = state.store.lock().await;
+        store
+            .list_recent_gifs(40)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, url, title)| messaging::GifItem {
+                id,
+                preview_url: url.clone(),
+                url,
+                title,
+                width: 0,
+                height: 0,
+                category: "Gần đây".into(),
+                source: "recent".into(),
+            })
+            .collect()
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    messaging::search_gifs(&sess_snapshot, &keyword, recent)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn message_send_gif(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    gif_url: String,
+    title: Option<String>,
+    caption: Option<String>,
+    attempt: Option<usize>,
+) -> Result<MessageDto, String> {
+    let tid_trimmed = thread_id.trim().to_string();
+    if tid_trimmed.is_empty() {
+        return Err("Thiếu mã hội thoại".into());
+    }
+    let clean_url = gif_url.trim().to_string();
+    if clean_url.is_empty() {
+        return Err("Thiếu đường dẫn ảnh GIF".into());
+    }
+    let clean_title = title.unwrap_or_default();
+    let clean_caption = caption.unwrap_or_default();
+    let attempt_idx = attempt.unwrap_or(0);
+
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .get_thread_kind(&tid_trimmed)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+
+    if !sess_snapshot.is_authenticated() {
+        let now_ms = chrono_now_ms();
+        let msg = MessageDto {
+            msg_id: format!("local-gif-{now_ms}"),
+            cli_msg_id: None,
+            thread_id: tid_trimmed,
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: if clean_caption.trim().is_empty() {
+                "[Ảnh GIF]".into()
+            } else {
+                clean_caption.trim().to_string()
+            },
+            msg_type: "chat.gif".into(),
+            ts: now_ms,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some(clean_url),
+            attachment_name: Some("teza-gif.gif".into()),
+        };
+        return persist_and_emit_sent_message(&app, &state, msg).await;
+    }
+
+    let send_opts = messaging::AttachmentSendOptions {
+        max_retries: 0,
+        host_offset: attempt_idx,
+        allow_single_shot_fallback: attempt_idx >= 2,
+    };
+
+    let sent = match messaging::send_gif_from_url_with_options(
+        &sess_snapshot,
+        &tid_trimmed,
+        kind,
+        &clean_url,
+        &clean_title,
+        &clean_caption,
+        send_opts,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!(
+                "[litechat][gif] message_send_gif failed (attempt={attempt_idx}): {e}"
+            );
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            return Err(format!("Gửi ảnh GIF thất bại: {e}"));
+        }
+    };
+
+    let vault = state.media_vault.read().await.clone();
+    let mime = infer_mime_from_filename_and_bytes(&sent.file_name, Some(&sent.bytes));
+    let url_opt = sent.message.attachment_url.clone();
+    let orig_name = sent
+        .message
+        .attachment_name
+        .clone()
+        .or_else(|| Some(sent.file_name.clone()));
+    if let Ok(obj) = vault
+        .ingest_bytes(
+            &state.store,
+            &sent.bytes,
+            "image",
+            mime,
+            url_opt.as_deref(),
+            Some((sent.message.thread_id.as_str(), sent.message.msg_id.as_str())),
+            orig_name.as_deref(),
+        )
+        .await
+    {
+        if obj.cloud_file_id.is_none() {
+            state.gdrive.notify_sync();
+        }
+    }
+
+    persist_and_emit_sent_message(&app, &state, sent.message).await
+}
+
+#[tauri::command]
+pub(crate) async fn message_send_contact_card(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    contact_user_id: String,
+    display_name: Option<String>,
+    avatar: Option<String>,
+    phone_number: Option<String>,
+) -> Result<MessageDto, String> {
+    let clean_uid = contact_user_id.trim();
+    if clean_uid.is_empty() {
+        return Err("Thiếu thông tin người dùng cho danh thiếp".into());
+    }
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+
+    let msg = if sess_snapshot.is_authenticated() {
+        match messaging::send_contact_card(
+            &sess_snapshot,
+            &thread_id,
+            kind,
+            clean_uid,
+            display_name.as_deref().unwrap_or(""),
+            avatar.as_deref().unwrap_or(""),
+            phone_number.as_deref(),
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("[litechat][card] message_send_contact_card failed: {e}");
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Gửi danh thiếp thất bại: {e}"));
+            }
+        }
+    } else {
+        let name_str = display_name.unwrap_or_default().trim().to_string();
+        let avatar_str = avatar.unwrap_or_default().trim().to_string();
+        let phone_str = phone_number.unwrap_or_default().trim().to_string();
+        let meta = serde_json::json!({
+            "userId": clean_uid,
+            "displayName": name_str,
+            "avatar": avatar_str,
+            "phone": phone_str,
+            "qrCodeUrl": "",
+        });
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        MessageDto {
+            msg_id: format!("local-card-{ts}"),
+            cli_msg_id: None,
+            thread_id: thread_id.clone(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: if name_str.is_empty() {
+                "[Danh thiếp]".into()
+            } else {
+                format!("Danh thiếp: {name_str}")
+            },
+            msg_type: "chat.card".into(),
+            ts,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: Some(format!("teza-card:{meta}")),
+        }
+    };
+
+    persist_and_emit_sent_message(&app, &state, msg).await
+}
+
+pub(crate) async fn persist_and_emit_sent_message(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    msg: MessageDto,
+) -> Result<MessageDto, String> {
+    let mut store = state.store.lock().await;
+    store.upsert_message(&msg).map_err(|e| e.to_string())?;
+    let preview = format_thread_preview(&msg.text, true, "", false);
+    let created = store
+        .update_thread_preview_returning_created(&msg.thread_id, &preview, msg.ts, false, true)
+        .unwrap_or(false);
+    let _ = app.emit("core://message-new", &msg);
+    if created {
+        let _ = app.emit("core://threads-updated", ());
+    }
+    Ok(msg)
+}
+
+pub(crate) const MAX_SEARCH_GLOBAL_LIMIT: usize = 200;
+
+pub(crate) fn clamp_search_global_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(30).clamp(1, MAX_SEARCH_GLOBAL_LIMIT)
+}
+
+#[tauri::command]
+pub(crate) async fn search_global(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<MessageDto>, String> {
+    let capped_limit = clamp_search_global_limit(limit);
+    let reader = state.store_reader.read().await.clone();
+    tokio::task::spawn_blocking(move || {
+        reader
+            .search_messages(&query, capped_limit)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn schedule_list(
+    state: State<'_, AppState>,
+    status_filter: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<ScheduledMessageDto>, String> {
+    let capped = limit.unwrap_or(200).clamp(1, 1000);
+    let store = state.store.lock().await;
+    store
+        .list_scheduled_messages(status_filter.as_deref(), capped)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn schedule_create(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut input: NewScheduledMessageInput,
+) -> Result<ScheduledMessageDto, String> {
+    if input.thread_id.trim().is_empty() {
+        return Err("Mã cuộc trò chuyện không được để trống".into());
+    }
+    if input.text.trim().is_empty() && input.attachment_path.trim().is_empty() {
+        return Err("Cần nhập nội dung tin nhắn hoặc chọn tệp đính kèm".into());
+    }
+    if !input.attachment_path.trim().is_empty() {
+        let canonical = {
+            let approved = state
+                .approved_attachment_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            validate_approved_attachment_path(&approved, Path::new(input.attachment_path.trim()))?
+        };
+        input.attachment_path = canonical.to_string_lossy().into_owned();
+    }
+    let created = {
+        let store = state.store.lock().await;
+        store
+            .create_scheduled_message(&input)
+            .map_err(|e| e.to_string())?
+    };
+    state.scheduler.notify_changed();
+    let _ = app.emit("core://schedule-updated", &created);
+    Ok(created)
+}
+
+#[tauri::command]
+pub(crate) async fn schedule_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    mut input: UpdateScheduledMessageInput,
+) -> Result<Option<ScheduledMessageDto>, String> {
+    if let Some(ref att_raw) = input.attachment_path {
+        let trimmed = att_raw.trim();
+        if !trimmed.is_empty() {
+            let unchanged = {
+                let store = state.store.lock().await;
+                store
+                    .get_scheduled_message(&id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|cur| cur.attachment_path.trim() == trimmed)
+            };
+            if !unchanged {
+                let canonical = {
+                    let approved = state
+                        .approved_attachment_paths
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    validate_approved_attachment_path(&approved, Path::new(trimmed))?
+                };
+                input.attachment_path = Some(canonical.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let updated = {
+        let store = state.store.lock().await;
+        store
+            .update_scheduled_message(&id, &input)
+            .map_err(|e| e.to_string())?
+    };
+    if let Some(ref dto) = updated {
+        state.scheduler.notify_changed();
+        let _ = app.emit("core://schedule-updated", dto);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+pub(crate) async fn schedule_cancel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let (cancelled, updated) = {
+        let store = state.store.lock().await;
+        let ok = store
+            .cancel_scheduled_message(&id)
+            .map_err(|e| e.to_string())?;
+        let dto = if ok {
+            store.get_scheduled_message(&id).ok().flatten()
+        } else {
+            None
+        };
+        (ok, dto)
+    };
+    if cancelled {
+        state.scheduler.notify_changed();
+        if let Some(ref dto) = updated {
+            let _ = app.emit("core://schedule-updated", dto);
+        } else {
+            let _ = app.emit("core://schedule-updated", serde_json::Value::Null);
+        }
+    }
+    Ok(cancelled)
+}
+
+#[tauri::command]
+pub(crate) async fn schedule_delete(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let deleted = {
+        let store = state.store.lock().await;
+        store
+            .delete_scheduled_message(&id)
+            .map_err(|e| e.to_string())?
+    };
+    if deleted {
+        state.scheduler.notify_changed();
+        let _ = app.emit("core://schedule-updated", serde_json::Value::Null);
+    }
+    Ok(deleted)
+}
+
+#[tauri::command]
+pub(crate) async fn schedule_send_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<ScheduledMessageDto>, String> {
+    let updated = {
+        let store = state.store.lock().await;
+        store
+            .reschedule_now(&id, chrono_now_ms())
+            .map_err(|e| e.to_string())?
+    };
+    if let Some(ref dto) = updated {
+        state.scheduler.notify_changed();
+        let _ = app.emit("core://schedule-updated", dto);
+    }
+    Ok(updated)
+}

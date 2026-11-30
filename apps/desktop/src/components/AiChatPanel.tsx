@@ -32,6 +32,7 @@ import {
   X,
 } from "lucide-react";
 import { useI18n, type TranslationKey } from "../i18n";
+import { useAiStreamingText, useAiToolActivities } from "../stores/aiStreamStore";
 import { copyTextReliable } from "../utils/clipboard";
 import {
   computeApprovalRemainingSecs,
@@ -153,12 +154,12 @@ export interface AiChatPanelProps {
   messages: AiStoredMessageDto[];
   sessions?: AiSessionDto[];
   activeSessionId?: string;
-  streamingText: string;
+  streamingText?: string;
   isStreaming: boolean;
   error: string | null;
   tezaAccessLevel?: TezaAccessLevel;
   systemAccessLevel?: SystemAccessLevel;
-  toolActivities?: AiToolActivityEvent[];
+  toolActivities?: readonly AiToolActivityEvent[];
   pendingApprovals?: AiToolApprovalRequest[];
   emergencyStopping?: boolean;
   draft?: string;
@@ -417,12 +418,12 @@ export function AiChatPanel({
   messages,
   sessions = [],
   activeSessionId = "default",
-  streamingText,
+  streamingText: streamingTextProp,
   isStreaming,
   error,
   tezaAccessLevel,
   systemAccessLevel,
-  toolActivities = [],
+  toolActivities: toolActivitiesProp,
   pendingApprovals = [],
   emergencyStopping = false,
   draft: controlledDraft,
@@ -444,6 +445,10 @@ export function AiChatPanel({
   onResolveApproval,
   onEmergencyStop,
 }: AiChatPanelProps) {
+  const storeStreamingText = useAiStreamingText();
+  const storeToolActivities = useAiToolActivities(activeSessionId);
+  const streamingText = streamingTextProp !== undefined ? streamingTextProp : storeStreamingText;
+  const toolActivities = toolActivitiesProp !== undefined ? toolActivitiesProp : storeToolActivities;
   const { t, lang } = useI18n();
   const tr = useCallback(
     (key: string, fallback: string, vars?: Record<string, string | number>): string => {
