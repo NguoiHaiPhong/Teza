@@ -1,6 +1,94 @@
-import type { MessageDto, PendingAttachment } from "../types.ts";
+import type { GifItem, MessageDto, PendingAttachment } from "../types.ts";
 
 export const MAX_STAGED_ATTACHMENTS = 20;
+export const ATTACHMENT_AUTO_RETRY_MAX = 2;
+export const ATTACHMENT_AUTO_RETRY_DELAYS_MS = [550, 1300] as const;
+
+const NON_RETRYABLE_ATTACHMENT_ERROR_PATTERNS = [
+  "chưa đăng nhập",
+  "phiên đăng nhập đã hết hạn",
+  "quét lại mã qr",
+  "session expired",
+  "tệp đính kèm rỗng",
+  "dữ liệu tệp đính kèm trống",
+  "0 byte",
+  "tệp quá lớn",
+  "vượt quá giới hạn",
+  "đường dẫn tệp trống",
+  "đường dẫn không phải tệp",
+  "không nằm trong danh sách tệp",
+  "base64 không hợp lệ",
+  "invalid mime",
+  "từ chối upload tới host",
+  "từ chối gửi cookie",
+  "url không hợp lệ",
+  "thiếu mã hội thoại",
+  "407",
+  "proxy authentication",
+  "proxy authorization",
+  "not allowed by ruleset",
+  "connection not allowed",
+  "enoent",
+  "no such file",
+  "permission denied",
+];
+
+export function isRetryableAttachmentSendError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return true;
+  return !NON_RETRYABLE_ATTACHMENT_ERROR_PATTERNS.some((needle) => lower.includes(needle));
+}
+
+export interface AttachmentAutoRetryOptions {
+  maxRetries?: number;
+  delaysMs?: readonly number[];
+  isRetryable?: (err: unknown) => boolean;
+  shouldContinue?: () => boolean;
+  onBeforeRetry?: (retryNumber: number, maxRetries: number, err: unknown) => void;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+const defaultSleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    globalThis.setTimeout(resolve, ms);
+  });
+
+export async function runAttachmentSendWithAutoRetry<T>(
+  sendAttempt: (attempt: number) => Promise<T>,
+  opts?: AttachmentAutoRetryOptions,
+): Promise<T> {
+  const maxRetries = Math.max(0, opts?.maxRetries ?? ATTACHMENT_AUTO_RETRY_MAX);
+  const delaysMs = opts?.delaysMs ?? ATTACHMENT_AUTO_RETRY_DELAYS_MS;
+  const isRetryable = opts?.isRetryable ?? isRetryableAttachmentSendError;
+  const shouldContinue = opts?.shouldContinue;
+  const sleep = opts?.sleep ?? defaultSleep;
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (attempt > 0 && shouldContinue && !shouldContinue()) {
+      throw lastErr;
+    }
+    try {
+      return await sendAttempt(attempt);
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= maxRetries || !isRetryable(err)) {
+        throw err;
+      }
+      if (shouldContinue && !shouldContinue()) {
+        throw err;
+      }
+      const retryNumber = attempt + 1;
+      opts?.onBeforeRetry?.(retryNumber, maxRetries, err);
+      const delayMs = delaysMs[Math.min(attempt, Math.max(0, delaysMs.length - 1))] ?? 550;
+      if (delayMs > 0) {
+        await sleep(delayMs);
+      }
+    }
+  }
+  throw lastErr;
+}
 
 export interface OutboxAttachmentPayload {
   att: PendingAttachment;
@@ -9,10 +97,16 @@ export interface OutboxAttachmentPayload {
   rootMsgId?: string;
 }
 
+export interface OutboxGifPayload {
+  item: GifItem;
+  rootMsgId?: string;
+}
+
 export interface OutboxEntry {
   msg: MessageDto;
   quoteTarget?: MessageDto | null;
   attachment?: OutboxAttachmentPayload;
+  gif?: OutboxGifPayload;
 }
 
 export type OutboxByThread = Record<string, OutboxEntry[]>;
@@ -88,6 +182,42 @@ export function findOutboxEntry(
   return null;
 }
 
+export function updateOutboxRetryState(
+  outbox: OutboxByThread,
+  threadId: string,
+  tempId: string,
+  retryAttempt: number,
+  retryMax: number,
+): { next: OutboxByThread; updated: OutboxEntry | null } {
+  const list = outbox[threadId];
+  if (!list || list.length === 0) {
+    return { next: outbox, updated: null };
+  }
+  const idx = list.findIndex((item) => item.msg.msg_id === tempId);
+  if (idx < 0) {
+    return { next: outbox, updated: null };
+  }
+  const prevEntry = list[idx];
+  const updated: OutboxEntry = {
+    ...prevEntry,
+    msg: {
+      ...prevEntry.msg,
+      send_status: "sending",
+      send_error: undefined,
+      send_retry_attempt: retryAttempt,
+      send_retry_max: retryMax,
+    },
+  };
+  const nextList = list.map((item, i) => (i === idx ? updated : item));
+  return {
+    next: {
+      ...outbox,
+      [threadId]: nextList,
+    },
+    updated,
+  };
+}
+
 export function markOutboxFailed(
   outbox: OutboxByThread,
   threadId: string,
@@ -109,6 +239,8 @@ export function markOutboxFailed(
       ...prevEntry.msg,
       send_status: "failed",
       send_error: errorMsg,
+      send_retry_attempt: undefined,
+      send_retry_max: undefined,
     },
   };
   const nextList = list.map((item, i) => (i === idx ? updated : item));

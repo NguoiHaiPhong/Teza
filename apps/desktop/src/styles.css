@@ -929,10 +929,80 @@ body.fx-off .fay-trail {
   animation: teza-indeterminate 1.25s ease-in-out infinite;
 }
 
+/* ==================== PHASE 1 MICRO-ANIMATIONS ==================== */
+@keyframes teza-pop-in {
+  0% {
+    opacity: 0;
+    transform: translateY(4px) scale(0.975);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes teza-slide-in-right {
+  0% {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes teza-float-in {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes teza-setting-pulse {
+  0% {
+    box-shadow: 0 0 0 0 var(--accent);
+    background-color: var(--accent-soft);
+  }
+  25% {
+    box-shadow: 0 0 0 2px var(--accent);
+    background-color: var(--accent-soft);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    background-color: transparent;
+  }
+}
+
+.teza-anim-pop {
+  animation: teza-pop-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.teza-anim-slide-right {
+  animation: teza-slide-in-right 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.teza-anim-float-in {
+  animation: teza-float-in 170ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.teza-setting-highlight {
+  border-radius: 14px;
+  animation: teza-setting-pulse 1.8s ease-out both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .buzz-shaking,
   .notify-buzz-shaking,
   .teza-progress-indeterminate,
+  .teza-anim-pop,
+  .teza-anim-slide-right,
+  .teza-anim-float-in,
+  .teza-setting-highlight,
   .re-anim-bounce,
   .re-anim-rofl,
   .re-anim-wink,

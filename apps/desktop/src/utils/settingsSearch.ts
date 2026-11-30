@@ -1,0 +1,581 @@
+import type { TranslationKey } from "../i18n/vi.ts";
+import { foldVietnameseText } from "./mentions.ts";
+import { matchesSearchQuery } from "./searchNormalize.ts";
+
+export type SettingsSearchTabId =
+  | "notifications"
+  | "appearance"
+  | "folders"
+  | "webapps"
+  | "calls"
+  | "translate"
+  | "ai"
+  | "local-api"
+  | "storage"
+  | "network"
+  | "account"
+  | "system";
+
+export interface SettingsSearchEntry {
+  /** Matches `data-setting-id` on the section/control element in SettingsModal. */
+  id: string;
+  tab: SettingsSearchTabId;
+  tabLabelKey: TranslationKey;
+  titleKey: TranslationKey;
+  descKey?: TranslationKey;
+  /** Multilingual synonyms & technical terms (vi/en/ko) for fast discovery. */
+  keywords: string[];
+}
+
+export interface SettingsSearchMatch {
+  entry: SettingsSearchEntry;
+  title: string;
+  tabLabel: string;
+  desc: string;
+  score: number;
+}
+
+export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
+  // Notifications
+  {
+    id: "notify-general",
+    tab: "notifications",
+    tabLabelKey: "tabNotifications",
+    titleKey: "notifyGeneralHeading",
+    descKey: "notifyEnableDesc",
+    keywords: [
+      "notification",
+      "thong bao",
+      "popup",
+      "toast",
+      "sound",
+      "am thanh",
+      "buzz",
+      "rung",
+      "shake",
+      "알림",
+      "소리",
+    ],
+  },
+  {
+    id: "notify-rules",
+    tab: "notifications",
+    tabLabelKey: "tabNotifications",
+    titleKey: "notifyRulesHeading",
+    descKey: "notifyMentionLabel",
+    keywords: [
+      "mention",
+      "nhac ten",
+      "group",
+      "nhom",
+      "direct",
+      "ca nhan",
+      "quy tac",
+      "rules",
+      "멘션",
+    ],
+  },
+  {
+    id: "notify-position",
+    tab: "notifications",
+    tabLabelKey: "tabNotifications",
+    titleKey: "notifyPosHeading",
+    descKey: "notifyDurationLabel",
+    keywords: [
+      "position",
+      "vi tri",
+      "corner",
+      "goc man hinh",
+      "duration",
+      "thoi gian",
+      "popup",
+      "위치",
+    ],
+  },
+  {
+    id: "notify-privacy",
+    tab: "notifications",
+    tabLabelKey: "tabNotifications",
+    titleKey: "notifyPrivacyHeading",
+    keywords: [
+      "privacy",
+      "rieng tu",
+      "hide content",
+      "an noi dung",
+      "preview",
+      "xem truoc",
+      "개인정보",
+    ],
+  },
+  {
+    id: "notify-badge",
+    tab: "notifications",
+    tabLabelKey: "tabNotifications",
+    titleKey: "notifyBadgeHeading",
+    keywords: ["badge", "bo dem", "unread", "chua doc", "title", "tieu de", "배지"],
+  },
+
+  // Appearance & Chat
+  {
+    id: "appearance-language",
+    tab: "appearance",
+    tabLabelKey: "tabAppearance",
+    titleKey: "uiLanguageHeading",
+    keywords: [
+      "language",
+      "ngon ngu",
+      "tieng viet",
+      "english",
+      "korean",
+      "tieng han",
+      "i18n",
+      "언어",
+      "한국어",
+    ],
+  },
+  {
+    id: "appearance-theme",
+    tab: "appearance",
+    tabLabelKey: "tabAppearance",
+    titleKey: "themeHeading",
+    keywords: [
+      "theme",
+      "chu de",
+      "mau sac",
+      "dark",
+      "light",
+      "sang",
+      "toi",
+      "obsidian gold",
+      "obsidian vang kim",
+      "gold",
+      "vang kim",
+      "night blue",
+      "테마",
+      "다크",
+      "라이트",
+    ],
+  },
+  {
+    id: "appearance-font-density",
+    tab: "appearance",
+    tabLabelKey: "tabAppearance",
+    titleKey: "fontSizeHeading",
+    descKey: "densityHeading",
+    keywords: [
+      "font",
+      "co chu",
+      "size",
+      "density",
+      "mat do",
+      "compact",
+      "comfortable",
+      "thoang",
+      "gon",
+      "글꼴",
+      "밀도",
+    ],
+  },
+  {
+    id: "appearance-composer",
+    tab: "appearance",
+    tabLabelKey: "tabAppearance",
+    titleKey: "effectsComposerHeading",
+    descKey: "sendOnEnterLabel",
+    keywords: [
+      "enter",
+      "ctrl+enter",
+      "send",
+      "gui tin",
+      "composer",
+      "soan thao",
+      "emoji",
+      "retro",
+      "sticker suggest",
+      "goi y nhan dan",
+      "fx",
+      "hieu ung",
+      "엔터",
+      "이모지",
+    ],
+  },
+  {
+    id: "appearance-blocked-stickers",
+    tab: "appearance",
+    tabLabelKey: "tabAppearance",
+    titleKey: "blockedStickersSectionTitle",
+    descKey: "blockedStickersSectionDesc",
+    keywords: [
+      "sticker",
+      "nhan dan",
+      "block",
+      "chan",
+      "hide",
+      "collapse",
+      "스티커",
+      "차단",
+    ],
+  },
+
+  // Folders
+  {
+    id: "folders-manage",
+    tab: "folders",
+    tabLabelKey: "tabFolders",
+    titleKey: "foldersSectionHeading",
+    keywords: ["folder", "thu muc", "phan loai", "tag", "the", "label", "폴더"],
+  },
+  {
+    id: "folders-rail-display",
+    tab: "folders",
+    tabLabelKey: "tabFolders",
+    titleKey: "railDisplayHeading",
+    descKey: "builtInFoldersHeading",
+    keywords: [
+      "rail",
+      "sidebar",
+      "thanh ben",
+      "icon",
+      "text",
+      "mac dinh",
+      "built-in",
+      "사이드바",
+    ],
+  },
+
+  // WebApps
+  {
+    id: "webapps-hub",
+    tab: "webapps",
+    tabLabelKey: "tabWebApps",
+    titleKey: "webappSectionHeading",
+    descKey: "webappEnableLabel",
+    keywords: [
+      "webapp",
+      "web app",
+      "browser",
+      "trinh duyet",
+      "autofill",
+      "tu dong dien",
+      "password",
+      "mat khau",
+      "gmail",
+      "calendar",
+      "웹앱",
+    ],
+  },
+
+  // Calls & Audio
+  {
+    id: "calls-audio",
+    tab: "calls",
+    tabLabelKey: "tabCalls",
+    titleKey: "callAudioSettingsHeading",
+    keywords: [
+      "call",
+      "cuoc goi",
+      "voice",
+      "video",
+      "mic",
+      "microphone",
+      "speaker",
+      "loa",
+      "camera",
+      "audio",
+      "am thanh",
+      "통화",
+      "마이크",
+      "스피커",
+    ],
+  },
+
+  // Translate
+  {
+    id: "translate-config",
+    tab: "translate",
+    tabLabelKey: "tabTranslate",
+    titleKey: "translateConfigHeading",
+    keywords: [
+      "translate",
+      "dich",
+      "dich thuat",
+      "deepl",
+      "auto translate",
+      "tu dong dich",
+      "api key",
+      "번역",
+    ],
+  },
+
+  // AI Assistant
+  {
+    id: "ai-assistant",
+    tab: "ai",
+    tabLabelKey: "tabAiAssistant",
+    titleKey: "tabAiAssistant",
+    keywords: [
+      "ai",
+      "tro ly",
+      "assistant",
+      "zeroclaw",
+      "groq",
+      "openrouter",
+      "grok",
+      "xai",
+      "model",
+      "mcp",
+      "obsidian",
+      "vault",
+      "powershell",
+      "permission",
+      "quyen",
+      "allowed root",
+      "thu muc cho phep",
+      "safe tools",
+      "summarize",
+      "tom tat",
+      "인공지능",
+      "비서",
+    ],
+  },
+
+  // Local API
+  {
+    id: "local-api-server",
+    tab: "local-api",
+    tabLabelKey: "tabLocalApi",
+    titleKey: "tabLocalApi",
+    keywords: [
+      "local api",
+      "rest",
+      "http",
+      "token",
+      "bearer",
+      "automation",
+      "tu dong hoa",
+      "webhook",
+      "bot",
+      "port",
+      "cong",
+      "127.0.0.1",
+      "audit",
+      "로컬 API",
+    ],
+  },
+
+  // Storage & Media
+  {
+    id: "storage-vault",
+    tab: "storage",
+    tabLabelKey: "settingsTabStorage",
+    titleKey: "storageHeading",
+    descKey: "storageVaultFolderLabel",
+    keywords: [
+      "storage",
+      "luu tru",
+      "media",
+      "vault",
+      "cache",
+      "bo nho dem",
+      "quota",
+      "lru",
+      "encrypt",
+      "ma hoa",
+      "dpapi",
+      "auto cache",
+      "저장소",
+      "캐시",
+    ],
+  },
+  {
+    id: "storage-keep-recalled",
+    tab: "storage",
+    tabLabelKey: "settingsTabStorage",
+    titleKey: "storageKeepRecalledHeading",
+    descKey: "storageKeepRecalledTitle",
+    keywords: [
+      "recall",
+      "thu hoi",
+      "anti-recall",
+      "chong thu hoi",
+      "deleted",
+      "giu tin",
+      "회수",
+    ],
+  },
+  {
+    id: "storage-gdrive",
+    tab: "storage",
+    tabLabelKey: "settingsTabStorage",
+    titleKey: "storageCloudSectionTitle",
+    descKey: "storageCloudReadyHint",
+    keywords: [
+      "google drive",
+      "gdrive",
+      "cloud",
+      "sync",
+      "dong bo",
+      "backup",
+      "sao luu",
+      "e2ee",
+      "oauth",
+      "passphrase",
+      "클라우드",
+      "동기화",
+    ],
+  },
+
+  // Network & Relay
+  {
+    id: "network-relay",
+    tab: "network",
+    tabLabelKey: "tabNetwork",
+    titleKey: "networkHeading",
+    descKey: "relayEnableLabel",
+    keywords: [
+      "network",
+      "mang",
+      "relay",
+      "proxy",
+      "socks5",
+      "http connect",
+      "lan",
+      "noi bo",
+      "port",
+      "host",
+      "프록시",
+      "네트워크",
+    ],
+  },
+
+  // Account
+  {
+    id: "account-current",
+    tab: "account",
+    tabLabelKey: "tabAccount",
+    titleKey: "accountHeading",
+    keywords: [
+      "account",
+      "tai khoan",
+      "profile",
+      "ho so",
+      "logout",
+      "dang xuat",
+      "uid",
+      "계정",
+      "로그아웃",
+    ],
+  },
+
+  // System & Shortcuts
+  {
+    id: "system-passcode",
+    tab: "system",
+    tabLabelKey: "tabSystem",
+    titleKey: "passcodeHeading",
+    keywords: [
+      "passcode",
+      "pin",
+      "lock",
+      "khoa ung dung",
+      "auto lock",
+      "tu dong khoa",
+      "ctrl+l",
+      "security",
+      "bao mat",
+      "비밀번호",
+      "잠금",
+    ],
+  },
+  {
+    id: "system-tray-update",
+    tab: "system",
+    tabLabelKey: "tabSystem",
+    titleKey: "systemTrayHeading",
+    descKey: "closeToTrayLabel",
+    keywords: [
+      "tray",
+      "khay he thong",
+      "minimize",
+      "thu nho",
+      "update",
+      "cap nhat",
+      "version",
+      "phien ban",
+      "업데이트",
+      "트레이",
+    ],
+  },
+  {
+    id: "system-shortcuts",
+    tab: "system",
+    tabLabelKey: "tabSystem",
+    titleKey: "shortcutsHeading",
+    keywords: [
+      "shortcut",
+      "hotkey",
+      "phim tat",
+      "keyboard",
+      "ban phim",
+      "ctrl+k",
+      "ctrl+f",
+      "ctrl+shift+s",
+      "screenshot",
+      "chup man hinh",
+      "단축키",
+    ],
+  },
+];
+
+export function searchSettingsEntries(
+  query: string,
+  t: (key: TranslationKey) => string,
+  limit = 10,
+): SettingsSearchMatch[] {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  const foldedQuery = foldVietnameseText(trimmed).toLowerCase();
+
+  const matches: SettingsSearchMatch[] = [];
+  for (const entry of SETTINGS_SEARCH_INDEX) {
+    const title = t(entry.titleKey);
+    const tabLabel = t(entry.tabLabelKey);
+    const desc = entry.descKey ? t(entry.descKey) : "";
+    const keywordText = entry.keywords.join(" ");
+
+    const titleHit = matchesSearchQuery(title, trimmed);
+    const tabHit = matchesSearchQuery(tabLabel, trimmed);
+    const descHit = desc ? matchesSearchQuery(desc, trimmed) : false;
+    const kwHit = matchesSearchQuery(keywordText, trimmed);
+
+    if (!titleHit && !tabHit && !descHit && !kwHit) continue;
+
+    let score = 0;
+    const foldedTitle = foldVietnameseText(title).toLowerCase();
+    if (foldedTitle === foldedQuery) {
+      score += 120;
+    } else if (foldedTitle.startsWith(foldedQuery)) {
+      score += 90;
+    } else if (titleHit) {
+      score += 65;
+    }
+    if (tabHit) score += 40;
+    if (descHit) score += 25;
+    if (kwHit) {
+      const exactKw = entry.keywords.some(
+        (k) => foldVietnameseText(k).toLowerCase() === foldedQuery,
+      );
+      const prefixKw =
+        !exactKw &&
+        entry.keywords.some((k) =>
+          foldVietnameseText(k).toLowerCase().startsWith(foldedQuery),
+        );
+      score += exactKw ? 60 : prefixKw ? 45 : 20;
+    }
+
+    matches.push({ entry, title, tabLabel, desc, score });
+  }
+
+  matches.sort((a, b) => b.score - a.score || a.title.localeCompare(b.title));
+  return matches.slice(0, limit);
+}

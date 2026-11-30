@@ -215,6 +215,8 @@ export interface MessageDto {
   is_live?: boolean;
   send_status?: "sending" | "failed";
   send_error?: string;
+  send_retry_attempt?: number;
+  send_retry_max?: number;
 }
 
 export interface MessagesAroundResult {
@@ -236,6 +238,17 @@ export interface StickerItem {
   sticker_type: number;
   url: string;
   category?: string;
+}
+
+export interface GifItem {
+  id: string;
+  url: string;
+  preview_url: string;
+  title?: string;
+  width?: number;
+  height?: number;
+  category?: string;
+  source?: string;
 }
 
 export type RelayMode = "socks5" | "http";

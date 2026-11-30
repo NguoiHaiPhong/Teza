@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Info, LocateFixed, MessagesSquare } from "lucide-react";
 import { useI18n } from "../i18n";
-import type { MessageDto, PendingAttachment, StickerItem, ThreadKind, ThreadMemberDto } from "../types";
+import type { GifItem, MessageDto, PendingAttachment, StickerItem, ThreadKind, ThreadMemberDto } from "../types";
 import {
   matchBlockedStickerRule,
   type BlockedStickerDisplayMode,
@@ -66,6 +66,7 @@ interface Props {
   displayMentionMembers?: MentionCandidate[];
   onSendSticker?: (sticker: StickerItem) => Promise<void>;
   onSendThreadSticker?: (sticker: StickerItem, targetMsgId: string) => Promise<void>;
+  onSendGif?: (gif: GifItem, opts?: { rootMsgId?: string }) => Promise<unknown>;
   onTogglePin?: (msg: MessageDto) => void;
   blockedStickerRules?: readonly BlockedStickerRule[];
   blockedStickerMode?: BlockedStickerDisplayMode;
@@ -123,6 +124,7 @@ export function ReplyThreadPanel({
   displayMentionMembers,
   onSendSticker,
   onSendThreadSticker,
+  onSendGif,
   onTogglePin,
   blockedStickerRules,
   blockedStickerMode = "collapse",
@@ -480,6 +482,14 @@ export function ReplyThreadPanel({
                 setReplyTarget(rootMessage);
               }
             : onSendSticker
+        }
+        onSendGif={
+          onSendGif
+            ? async (gif) => {
+                await onSendGif(gif, { rootMsgId: effectiveReplyTarget.msg_id });
+                setReplyTarget(rootMessage);
+              }
+            : undefined
         }
         onCancelReply={() => setReplyTarget(rootMessage)}
         onSendText={async (text) => {

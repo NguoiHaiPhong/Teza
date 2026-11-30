@@ -324,33 +324,64 @@ export function AiSettingsSection({
 
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
+  const hydratedBaseline = useMemo(() => {
+    if (!config) return null;
+    const baseBackend: AiBackendKind = config.backend === "cloud_api" ? "cloud_api" : "zeroclaw";
+    const baseUrl = config.api_base_url || DEFAULT_CLOUD_API_BASE_URL;
+    const matchedPreset = getAiCloudProviderPreset(detectAiCloudProvider(baseUrl));
+    const hasConcreteModel = Boolean(config.model && config.model !== DEFAULT_ZEROCLAW_MODEL);
+    const baseModel = hasConcreteModel
+      ? config.model
+      : config.backend === "zeroclaw" && config.zeroclaw_gateway_url
+        ? DEFAULT_ZEROCLAW_MODEL
+        : matchedPreset?.defaultModel || DEFAULT_CLOUD_API_MODEL;
+    return {
+      enabled: Boolean(config.enabled),
+      backend: baseBackend,
+      cloudModel: baseModel.trim(),
+      apiBaseUrl: baseUrl.trim(),
+      zeroclawPath: (config.zeroclaw_path || DEFAULT_ZEROCLAW_PATH).trim(),
+      zeroclawGatewayUrl: (config.zeroclaw_gateway_url || "").trim(),
+      zeroclawSafeTools: Boolean(config.zeroclaw_safe_tools),
+      tezaAccessLevel: normalizeTezaAccessLevel(config.teza_access_level),
+      systemAccessLevel: normalizeSystemAccessLevel(config.system_access_level),
+      obsidianVaultPath: (config.obsidian_vault_path ?? "").trim(),
+      allowedRootsJson: JSON.stringify(normalizeAllowedRoots(config.zeroclaw_allowed_roots)),
+      allowedThreadIdsJson: JSON.stringify(
+        normalizeAllowedThreadIds(config.zeroclaw_allowed_thread_ids),
+      ),
+      systemPrompt: (config.system_prompt || DEFAULT_AI_SYSTEM_PROMPT).trim(),
+      summaryLanguage: config.summary_language || "vi",
+      maxSummaryMessages: clampSummaryMessageCount(config.max_summary_messages),
+    };
+  }, [config]);
   const isFormDirty = Boolean(
-    config &&
-      (enabled !== Boolean(config.enabled) ||
-        (backend !== (config.backend || "zeroclaw")) ||
-        cloudModel.trim() !== (config.model || "").trim() ||
-        apiBaseUrl.trim() !== (config.api_base_url || "").trim() ||
+    hydratedConfigRef.current &&
+      hydratedBaseline &&
+      (enabled !== hydratedBaseline.enabled ||
+        backend !== hydratedBaseline.backend ||
+        cloudModel.trim() !== hydratedBaseline.cloudModel ||
+        apiBaseUrl.trim() !== hydratedBaseline.apiBaseUrl ||
         apiKeyInput.trim().length > 0 ||
         clearApiKey ||
-        zeroclawPath.trim() !== (config.zeroclaw_path || DEFAULT_ZEROCLAW_PATH).trim() ||
-        zeroclawGatewayUrl.trim() !== (config.zeroclaw_gateway_url || "").trim() ||
+        zeroclawPath.trim() !== hydratedBaseline.zeroclawPath ||
+        zeroclawGatewayUrl.trim() !== hydratedBaseline.zeroclawGatewayUrl ||
         zeroclawTokenInput.trim().length > 0 ||
         clearZeroclawToken ||
-        zeroclawSafeTools !== Boolean(config.zeroclaw_safe_tools) ||
-        tezaAccessLevel !== normalizeTezaAccessLevel(config.teza_access_level) ||
-        systemAccessLevel !== normalizeSystemAccessLevel(config.system_access_level) ||
-        obsidianVaultPath.trim() !== (config.obsidian_vault_path ?? "").trim() ||
+        zeroclawSafeTools !== hydratedBaseline.zeroclawSafeTools ||
+        tezaAccessLevel !== hydratedBaseline.tezaAccessLevel ||
+        systemAccessLevel !== hydratedBaseline.systemAccessLevel ||
+        obsidianVaultPath.trim() !== hydratedBaseline.obsidianVaultPath ||
         allowedRootInput.trim().length > 0 ||
         selectedThreadIdToAdd.trim().length > 0 ||
         manualThreadIdInput.trim().length > 0 ||
         JSON.stringify(normalizeAllowedRoots(allowedRoots)) !==
-          JSON.stringify(normalizeAllowedRoots(config.zeroclaw_allowed_roots)) ||
+          hydratedBaseline.allowedRootsJson ||
         JSON.stringify(normalizeAllowedThreadIds(allowedThreadIds)) !==
-          JSON.stringify(normalizeAllowedThreadIds(config.zeroclaw_allowed_thread_ids)) ||
-        systemPrompt.trim() !== (config.system_prompt || DEFAULT_AI_SYSTEM_PROMPT).trim() ||
-        summaryLanguage !== (config.summary_language || "vi") ||
-        clampSummaryMessageCount(maxSummaryMessages) !==
-          clampSummaryMessageCount(config.max_summary_messages)),
+          hydratedBaseline.allowedThreadIdsJson ||
+        systemPrompt.trim() !== hydratedBaseline.systemPrompt ||
+        summaryLanguage !== hydratedBaseline.summaryLanguage ||
+        clampSummaryMessageCount(maxSummaryMessages) !== hydratedBaseline.maxSummaryMessages),
   );
   useEffect(() => {
     onDirtyChangeRef.current?.(isFormDirty);

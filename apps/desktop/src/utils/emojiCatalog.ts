@@ -207,7 +207,7 @@ export const EMOJI_CATEGORIES: EmojiCategory[] = [
       { emoji: "💭", keywords: "suy nghi mo mong" },
       { emoji: "💤", keywords: "ngu zzz" },
       { emoji: "✨", keywords: "lap lanh toa sang sparkle" },
-      { emoji: "🔥", keywords: "chay hot tuyet dinh fire lit" },
+      { emoji: "🔥", keywords: "lua chay hot tuyet dinh fire lit" },
       { emoji: "⚡", keywords: "set nhanh buzz lightning" },
       { emoji: "🌟", keywords: "ngoi sao sang star" },
     ],

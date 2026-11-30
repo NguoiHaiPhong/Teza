@@ -33,6 +33,27 @@ export default defineConfig({
           if (normalized.includes("/src/i18n/")) {
             return "app-i18n";
           }
+          if (normalized.includes("/src/bridge")) {
+            return "app-bridge";
+          }
+          if (
+            normalized.includes("/src/components/MessageBubble") ||
+            normalized.includes("/src/components/Composer") ||
+            normalized.includes("/src/utils/richMessage") ||
+            normalized.includes("/src/utils/mentions") ||
+            normalized.includes("/src/utils/stickerSuggest") ||
+            normalized.includes("/src/utils/clipboardParse")
+          ) {
+            return "app-chat-ui";
+          }
+          if (
+            normalized.includes("/src/utils/videoCallMedia") ||
+            normalized.includes("/src/utils/callState") ||
+            normalized.includes("/src/utils/callRingtone") ||
+            normalized.includes("/src/utils/videoPipLayout")
+          ) {
+            return "app-call-media";
+          }
           if (
             normalized.includes("/src/utils/emojiCatalog") ||
             normalized.includes("/src/utils/retroEmoticons") ||

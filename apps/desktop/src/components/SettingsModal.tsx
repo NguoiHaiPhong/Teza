@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -33,6 +33,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Send,
   Shield,
   SlidersHorizontal,
@@ -85,6 +86,7 @@ import type {
 } from "../utils/blockedStickers";
 import { hashPasscode, validatePasscodeCandidate, verifyPasscode } from "../utils/passcode";
 import { isImeComposingEvent } from "../utils/searchNormalize";
+import { searchSettingsEntries } from "../utils/settingsSearch";
 import {
   extractWebAppDomain,
   normalizeWebUrl,
@@ -405,18 +407,77 @@ export function SettingsModal({
   const aiDirtyRef = useRef(false);
   const localApiDirtyRef = useRef(false);
   const [pendingLeaveAction, setPendingLeaveAction] = useState<
-    { kind: "close" } | { kind: "tab"; tab: SettingsTab } | null
+    { kind: "close" } | { kind: "tab"; tab: SettingsTab; settingId?: string } | null
   >(null);
+  const [settingsQuery, setSettingsQuery] = useState("");
+  const [settingsSearchIdx, setSettingsSearchIdx] = useState(0);
+  const [highlightedSettingId, setHighlightedSettingId] = useState<string | null>(null);
   const tabBtnRefs = useRef<Partial<Record<SettingsTab, HTMLButtonElement | null>>>({});
+  const rightPanelRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
   const onAiConfigChangeRef = useRef(onAiConfigChange);
   onAiConfigChangeRef.current = onAiConfigChange;
   const storageReqSeqRef = useRef(0);
 
+  const settingsSearchResults = useMemo(
+    () => searchSettingsEntries(settingsQuery, t),
+    [settingsQuery, t],
+  );
+
   useEffect(() => {
-    if (!open) return;
+    setSettingsSearchIdx(0);
+  }, [settingsQuery]);
+
+  useEffect(() => {
+    if (!open) {
+      setSettingsQuery("");
+      setHighlightedSettingId(null);
+      return;
+    }
     tabBtnRefs.current[activeTab]?.scrollIntoView({ inline: "nearest", block: "nearest" });
   }, [open, activeTab]);
+
+  useEffect(() => {
+    if (!open || !highlightedSettingId) return;
+    let cancelled = false;
+    let clearTimer: number | null = null;
+    let retryTimer: number | null = null;
+    let attempts = 0;
+
+    const tryFocusTarget = () => {
+      if (cancelled) return;
+      const container = rightPanelRef.current;
+      const target = container?.querySelector<HTMLElement>(
+        `[data-setting-id="${highlightedSettingId}"]`,
+      );
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        target.classList.remove("teza-setting-highlight");
+        void target.offsetWidth;
+        target.classList.add("teza-setting-highlight");
+        clearTimer = window.setTimeout(() => {
+          target.classList.remove("teza-setting-highlight");
+          if (!cancelled) setHighlightedSettingId(null);
+        }, 1850);
+        return;
+      }
+      if (attempts < 10) {
+        attempts += 1;
+        retryTimer = window.setTimeout(tryFocusTarget, 50);
+      } else if (!cancelled) {
+        setHighlightedSettingId(null);
+      }
+    };
+
+    const raf = window.requestAnimationFrame(tryFocusTarget);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(raf);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      if (clearTimer !== null) window.clearTimeout(clearTimer);
+    };
+  }, [open, activeTab, highlightedSettingId]);
   const storageConfigRef = useRef<MediaVaultConfigDto | null>(null);
   storageConfigRef.current = storageConfig;
 
@@ -660,23 +721,50 @@ export function SettingsModal({
     onClose();
   };
 
-  const requestTabChange = (nextTab: SettingsTab) => {
-    if (nextTab === activeTab) return;
+  const requestTabChange = (nextTab: SettingsTab, targetSettingId?: string) => {
+    if (nextTab === activeTab) {
+      if (targetSettingId) {
+        setHighlightedSettingId(null);
+        window.requestAnimationFrame(() => setHighlightedSettingId(targetSettingId));
+      }
+      return;
+    }
     if (activeTab === "local-api" && !confirmLeaveUnsavedLocalApiToken()) return;
     if (isActiveTabDirty()) {
-      setPendingLeaveAction({ kind: "tab", tab: nextTab });
+      setPendingLeaveAction({ kind: "tab", tab: nextTab, settingId: targetSettingId });
       return;
     }
     setPendingLeaveAction(null);
     setActiveTab(nextTab);
+    if (targetSettingId) {
+      setHighlightedSettingId(targetSettingId);
+    }
+  };
+
+  const handleSelectSearchEntry = (tab: SettingsTab, settingId: string) => {
+    setSettingsQuery("");
+    setSettingsSearchIdx(0);
+    requestTabChange(tab, settingId);
   };
 
   useEffect(() => {
     if (!open || isLocked) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || isImeComposingEvent(e) || e.key !== "Escape") return;
+      if (e.defaultPrevented || isImeComposingEvent(e)) return;
+      if ((e.ctrlKey || e.metaKey) && (e.key === "f" || e.key === "F")) {
+        e.preventDefault();
+        e.stopPropagation();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+      if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
+      if (settingsQuery.trim()) {
+        setSettingsQuery("");
+        return;
+      }
       if (pendingLeaveAction) {
         setPendingLeaveAction(null);
         return;
@@ -694,7 +782,7 @@ export function SettingsModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, isLocked, activeTab, isRelayDirty, pendingLeaveAction, onClose, t]);
+  }, [open, isLocked, activeTab, isRelayDirty, pendingLeaveAction, settingsQuery, onClose, t]);
 
   if (!open) return null;
 
@@ -885,24 +973,147 @@ export function SettingsModal({
       >
         {/* Top Modal Header */}
         <div
-          className="flex shrink-0 items-center justify-between px-5 py-3.5"
+          className="flex shrink-0 items-center justify-between px-5 py-3"
           style={{ borderBottom: "1px solid var(--border-subtle)" }}
         >
-          <div className="flex items-center gap-2.5">
-            <SlidersHorizontal className="h-5 w-5" style={{ color: "var(--accent)" }} />
-            <h3 className="text-[16px] font-semibold">{t("settingsTeza")}</h3>
-            <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
+          <div className="flex min-w-0 items-center gap-2.5">
+            <SlidersHorizontal className="h-5 w-5 shrink-0" style={{ color: "var(--accent)" }} />
+            <h3 className="shrink-0 text-[16px] font-semibold">{t("settingsTeza")}</h3>
+            <span className="truncate text-xs" style={{ color: "var(--text-secondary)" }}>
               · {activeTitle}
             </span>
           </div>
           <button
             type="button"
             onClick={requestClose}
-            className="hover-menu rounded-lg p-1.5"
+            className="hover-menu shrink-0 rounded-lg p-1.5"
             title={`${t("close")} (Esc)`}
           >
             <X className="h-4 w-4" />
           </button>
+        </div>
+
+        {/* Settings Search Bar */}
+        <div
+          className="relative shrink-0 px-4 py-2"
+          style={{
+            borderBottom: "1px solid var(--border-subtle)",
+            background: "var(--bg-stage)",
+          }}
+        >
+          <div
+            className="flex items-center gap-2 rounded-xl px-3 py-1.5"
+            style={{
+              background: "var(--bg-input)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <Search className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-secondary)" }} />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={settingsQuery}
+              onChange={(e) => setSettingsQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) return;
+                if (e.key === "ArrowDown" && settingsSearchResults.length > 0) {
+                  e.preventDefault();
+                  setSettingsSearchIdx((prev) => (prev + 1) % settingsSearchResults.length);
+                } else if (e.key === "ArrowUp" && settingsSearchResults.length > 0) {
+                  e.preventDefault();
+                  setSettingsSearchIdx(
+                    (prev) =>
+                      (prev - 1 + settingsSearchResults.length) % settingsSearchResults.length,
+                  );
+                } else if (e.key === "Enter" && settingsSearchResults.length > 0) {
+                  e.preventDefault();
+                  const hit = settingsSearchResults[settingsSearchIdx] ?? settingsSearchResults[0];
+                  if (hit) handleSelectSearchEntry(hit.entry.tab, hit.entry.id);
+                } else if (e.key === "Escape" && settingsQuery.trim()) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSettingsQuery("");
+                }
+              }}
+              placeholder={t("settingsSearchPlaceholder")}
+              aria-label={t("settingsSearchPlaceholder")}
+              className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+              style={{ color: "var(--text-primary)" }}
+            />
+            {settingsQuery.trim() && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsQuery("");
+                  searchInputRef.current?.focus();
+                }}
+                title={t("settingsSearchClear")}
+                aria-label={t("settingsSearchClear")}
+                className="hover-menu rounded-md p-0.5"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          {settingsQuery.trim().length > 0 && (
+            <div
+              className="teza-anim-pop absolute left-4 right-4 top-full z-30 mt-1 max-h-64 overflow-y-auto rounded-xl p-1.5 shadow-2xl"
+              style={{
+                background: "var(--bg-panel-solid)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              {settingsSearchResults.length === 0 ? (
+                <div
+                  className="px-3 py-2.5 text-center text-xs"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {t("settingsSearchEmpty")}
+                </div>
+              ) : (
+                settingsSearchResults.map((hit, idx) => {
+                  const selected = idx === settingsSearchIdx;
+                  return (
+                    <button
+                      key={hit.entry.id}
+                      type="button"
+                      onMouseEnter={() => setSettingsSearchIdx(idx)}
+                      onClick={() => handleSelectSearchEntry(hit.entry.tab, hit.entry.id)}
+                      className="flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left transition"
+                      style={{
+                        background: selected ? "var(--accent-soft)" : "transparent",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs font-semibold">{hit.title}</div>
+                        {hit.desc && (
+                          <div
+                            className="truncate text-[11px]"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {hit.desc}
+                          </div>
+                        )}
+                      </div>
+                      <span
+                        className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                        style={{
+                          background: "var(--bg-surface)",
+                          color: selected ? "var(--accent)" : "var(--text-secondary)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        {hit.tabLabel}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          )}
         </div>
 
         {pendingLeaveAction && (
@@ -937,6 +1148,9 @@ export function SettingsModal({
                     onClose();
                   } else {
                     setActiveTab(action.tab);
+                    if (action.settingId) {
+                      setHighlightedSettingId(action.settingId);
+                    }
                   }
                 }}
                 className="rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white transition hover:bg-rose-500"
@@ -986,10 +1200,10 @@ export function SettingsModal({
           </nav>
 
           {/* Right Panel */}
-          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5">
+          <div ref={rightPanelRef} className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5">
             {activeTab === "notifications" && (
               <>
-                <section className="space-y-2">
+                <section data-setting-id="notify-general" className="space-y-2">
                   <h4
                     className="text-xs font-semibold uppercase tracking-wider"
                     style={{ color: "var(--text-secondary)" }}
@@ -1048,7 +1262,7 @@ export function SettingsModal({
                   </div>
                 </section>
 
-                <section className="space-y-2">
+                <section data-setting-id="notify-rules" className="space-y-2">
                   <h4
                     className="text-xs font-semibold uppercase tracking-wider"
                     style={{ color: "var(--text-secondary)" }}
@@ -1079,7 +1293,7 @@ export function SettingsModal({
                 </section>
 
                 {/* Position Picker + Duration */}
-                <section className="space-y-2.5">
+                <section data-setting-id="notify-position" className="space-y-2.5">
                   <div className="flex items-center justify-between">
                     <h4
                       className="text-xs font-semibold uppercase tracking-wider"
@@ -1173,7 +1387,7 @@ export function SettingsModal({
                 </section>
 
                 {/* Privacy Preview Mode */}
-                <section className="space-y-2">
+                <section data-setting-id="notify-privacy" className="space-y-2">
                   <h4
                     className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
                     style={{ color: "var(--text-secondary)" }}
@@ -1212,7 +1426,7 @@ export function SettingsModal({
                 </section>
 
                 {/* Unread Badge Count */}
-                <section className="space-y-2">
+                <section data-setting-id="notify-badge" className="space-y-2">
                   <h4
                     className="text-xs font-semibold uppercase tracking-wider"
                     style={{ color: "var(--text-secondary)" }}
@@ -1261,7 +1475,7 @@ export function SettingsModal({
 
             {activeTab === "appearance" && (
               <>
-                <section className="space-y-2.5">
+                <section data-setting-id="appearance-language" className="space-y-2.5">
                   <h4
                     className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
                     style={{ color: "var(--text-secondary)" }}
@@ -1294,7 +1508,7 @@ export function SettingsModal({
                   </div>
                 </section>
 
-                <section className="space-y-3">
+                <section data-setting-id="appearance-theme" className="space-y-3">
                   <h4
                     className="text-xs font-semibold uppercase tracking-wider"
                     style={{ color: "var(--text-secondary)" }}
@@ -1327,7 +1541,7 @@ export function SettingsModal({
                   </div>
                 </section>
 
-                <section className="grid grid-cols-2 gap-3">
+                <section data-setting-id="appearance-font-density" className="grid grid-cols-2 gap-3">
                   <div>
                     <div
                       className="mb-1.5 text-xs font-medium"
@@ -1402,7 +1616,7 @@ export function SettingsModal({
                   </div>
                 </section>
 
-                <section className="space-y-2">
+                <section data-setting-id="appearance-composer" className="space-y-2">
                   <h4
                     className="text-xs font-semibold uppercase tracking-wider"
                     style={{ color: "var(--text-secondary)" }}
@@ -1501,7 +1715,7 @@ export function SettingsModal({
                 </section>
 
                 {blockedStickersConfig && (
-                  <section className="space-y-3">
+                  <section data-setting-id="appearance-blocked-stickers" className="space-y-3">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <h4
@@ -1690,7 +1904,7 @@ export function SettingsModal({
             )}
 
             {activeTab === "folders" && (
-              <section className="space-y-3">
+              <section data-setting-id="folders-manage" className="space-y-3">
                 <h4
                   className="text-xs font-semibold uppercase tracking-wider"
                   style={{ color: "var(--text-secondary)" }}
@@ -1725,6 +1939,7 @@ export function SettingsModal({
                 </div>
 
                 <h4
+                  data-setting-id="folders-rail-display"
                   className="pt-2 text-xs font-semibold uppercase tracking-wider"
                   style={{ color: "var(--text-secondary)" }}
                 >
@@ -1791,7 +2006,7 @@ export function SettingsModal({
             )}
 
             {activeTab === "webapps" && (
-              <section className="space-y-3">
+              <section data-setting-id="webapps-hub" className="space-y-3">
                 <h4
                   className="text-xs font-semibold uppercase tracking-wider"
                   style={{ color: "var(--text-secondary)" }}
@@ -2043,7 +2258,7 @@ export function SettingsModal({
             )}
 
             {activeTab === "calls" && (
-              <section className="space-y-4">
+              <section data-setting-id="calls-audio" className="space-y-4">
                 <h4
                   className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
                   style={{ color: "var(--text-secondary)" }}
@@ -2335,7 +2550,7 @@ export function SettingsModal({
             )}
 
             {activeTab === "translate" && (
-              <section className="space-y-3">
+              <section data-setting-id="translate-config" className="space-y-3">
                 <h4
                   className="text-xs font-semibold uppercase tracking-wider"
                   style={{ color: "var(--text-secondary)" }}
@@ -2379,7 +2594,7 @@ export function SettingsModal({
             )}
 
             {activeTab === "ai" && (
-              <div className="space-y-4">
+              <div data-setting-id="ai-assistant" className="space-y-4">
                 {onToggleShowTezaAiCard && (
                   <div
                     className="rounded-xl px-4 py-1"
@@ -2478,6 +2693,7 @@ export function SettingsModal({
             )}
 
             {activeTab === "local-api" && (
+              <div data-setting-id="local-api-server">
               <Suspense
                 fallback={
                   <div
@@ -2590,10 +2806,11 @@ export function SettingsModal({
                   }}
                 />
               </Suspense>
+              </div>
             )}
 
             {activeTab === "storage" && (
-              <div className="space-y-4">
+              <div data-setting-id="storage-vault" className="space-y-4">
                 <div className="space-y-1">
                   <h4
                     className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
@@ -2635,7 +2852,7 @@ export function SettingsModal({
                 ) : (
                   <>
                     {/* Keep Recalled Messages Archive */}
-                    <section className="space-y-2">
+                    <section data-setting-id="storage-keep-recalled" className="space-y-2">
                       <h5
                         className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
                         style={{ color: "var(--text-secondary)" }}
@@ -3082,7 +3299,7 @@ export function SettingsModal({
                     </section>
 
                     {/* Cloud Storage (Google Drive E2EE) */}
-                    <section className="space-y-2">
+                    <section data-setting-id="storage-gdrive" className="space-y-2">
                       <h5
                         className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
                         style={{ color: "var(--text-secondary)" }}
@@ -3122,7 +3339,7 @@ export function SettingsModal({
             )}
 
             {activeTab === "network" && (
-              <div ref={relaySectionRef} className="space-y-2.5">
+              <div ref={relaySectionRef} data-setting-id="network-relay" className="space-y-2.5">
                 <h4
                   className="text-xs font-semibold uppercase tracking-wider"
                   style={{ color: "var(--text-secondary)" }}
@@ -3326,7 +3543,7 @@ export function SettingsModal({
             )}
 
             {activeTab === "account" && (
-              <section className="space-y-3">
+              <section data-setting-id="account-current" className="space-y-3">
                 <h4
                   className="text-xs font-semibold uppercase tracking-wider"
                   style={{ color: "var(--text-secondary)" }}
@@ -3407,7 +3624,7 @@ export function SettingsModal({
 
             {activeTab === "system" && (
               <>
-                <section className="space-y-2">
+                <section data-setting-id="system-passcode" className="space-y-2">
                   <div className="flex items-center justify-between">
                     <h4
                       className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
@@ -3720,7 +3937,7 @@ export function SettingsModal({
                   </div>
                 </section>
 
-                <section className="space-y-2">
+                <section data-setting-id="system-tray-update" className="space-y-2">
                   <h4
                     className="text-xs font-semibold uppercase tracking-wider"
                     style={{ color: "var(--text-secondary)" }}
@@ -3763,7 +3980,7 @@ export function SettingsModal({
                   </div>
                 </section>
 
-                <section className="space-y-2">
+                <section data-setting-id="system-shortcuts" className="space-y-2">
                   <h4
                     className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
                     style={{ color: "var(--text-secondary)" }}

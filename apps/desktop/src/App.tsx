@@ -19,10 +19,12 @@ import {
   ArchiveRestore,
   ArrowDownToLine,
   ArrowLeft,
+  AtSign,
   Bell,
   BellOff,
   Bookmark,
   Briefcase,
+  Calendar,
   Check,
   CheckCheck,
   ChevronDown,
@@ -201,6 +203,7 @@ import {
   type DownloadProgressItem,
 } from "./utils/downloadState";
 import {
+  ATTACHMENT_AUTO_RETRY_MAX,
   MAX_STAGED_ATTACHMENTS,
   appendStagedAttachments,
   collectAllOutboxEntries,
@@ -214,11 +217,22 @@ import {
   removeOutboxEntriesForThread,
   removeOutboxEntry,
   removeStagedAttachmentAt,
+  runAttachmentSendWithAutoRetry,
   summarizeThreadOutbox,
+  updateOutboxRetryState,
   upsertOutboxEntry,
   type OutboxByThread,
 } from "./utils/outboxState";
 import { buildComposerMentionMembers, isPlaceholderMemberName } from "./utils/mentions";
+import {
+  extractAvailableMessageDays,
+  findMessageForLocalDate,
+  findUnreadMentionMessageIds,
+  formatCornerBadgeCount,
+  formatLocalInputDate,
+  messageMentionsCurrentUser,
+  parseLocalDateToStartMs,
+} from "./utils/chatNavigation";
 import { parsePollPayload } from "./utils/richMessage";
 import {
   loadWebAppsConfig,
@@ -260,6 +274,7 @@ import type {
   RelayConfigSummary,
   SavedFileResultDto,
   ScheduledMessageDto,
+  GifItem,
   StickerItem,
   ThemeMode,
   ThreadDetailsDto,
@@ -540,6 +555,16 @@ export default function App() {
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [showScrollDown, setShowScrollDown] = useState(false);
   const [unreadBelow, setUnreadBelow] = useState(0);
+  const [floatingDate, setFloatingDate] = useState<{ key: string; ts: number } | null>(null);
+  const [floatingDateVisible, setFloatingDateVisible] = useState(false);
+  const [datePickerOpen, setDatePickerOpen] = useState(false);
+  const [datePickerValue, setDatePickerValue] = useState("");
+  const [dateJumpBusy, setDateJumpBusy] = useState(false);
+  const [liveUnreadMentionIds, setLiveUnreadMentionIds] = useState<Set<string>>(() => new Set());
+  const [visitedMentionIds, setVisitedMentionIds] = useState<Set<string>>(() => new Set());
+  const floatingDateTimerRef = useRef<number | null>(null);
+  const datePickerOpenRef = useRef<boolean>(false);
+  datePickerOpenRef.current = datePickerOpen;
   const [dragHover, setDragHover] = useState(false);
   const [fontSize, setFontSize] = useState<FontSizeScale>(() => {
     const raw = localStorage.getItem("litechat.fontSize");
@@ -850,6 +875,12 @@ export default function App() {
     (
       att: PendingAttachment,
       caption: string,
+      opts?: { threadId?: string; rootMsgId?: string },
+    ) => Promise<MessageDto | false>
+  >(async () => false);
+  const handleSendGifRef = useRef<
+    (
+      gif: GifItem,
       opts?: { threadId?: string; rootMsgId?: string },
     ) => Promise<MessageDto | false>
   >(async () => false);
@@ -2141,6 +2172,10 @@ export default function App() {
       if (jumpRetryTimerRef.current !== null) {
         window.clearTimeout(jumpRetryTimerRef.current);
         jumpRetryTimerRef.current = null;
+      }
+      if (floatingDateTimerRef.current !== null) {
+        window.clearTimeout(floatingDateTimerRef.current);
+        floatingDateTimerRef.current = null;
       }
       if (scheduleAlertTimerRef.current !== null) {
         window.clearTimeout(scheduleAlertTimerRef.current);
@@ -3943,6 +3978,7 @@ export default function App() {
                 stickToBottomRef.current = true;
                 setUnreadDividerCount(0);
                 setUnreadBelow(0);
+                setLiveUnreadMentionIds((prev) => (prev.size > 0 ? new Set() : prev));
               }
               if (
                 (nearBottom &&
@@ -3959,6 +3995,19 @@ export default function App() {
               } else if (!msg.is_outgoing && !isBlockedSticker) {
                 setUnreadBelow((n) => n + 1);
                 setShowScrollDown(true);
+                if (
+                  messageMentionsCurrentUser(msg, {
+                    myUid: myProfileRef.current?.uid,
+                    myName: myProfileRef.current?.display_name,
+                  })
+                ) {
+                  setLiveUnreadMentionIds((prev) => {
+                    if (prev.has(msg.msg_id)) return prev;
+                    const next = new Set(prev);
+                    next.add(msg.msg_id);
+                    return next;
+                  });
+                }
               }
             }
           }
@@ -4840,6 +4889,11 @@ export default function App() {
     setLoadingMessages(true);
     setShowScrollDown(false);
     setUnreadBelow(0);
+    setFloatingDate(null);
+    setFloatingDateVisible(false);
+    setDatePickerOpen(false);
+    setLiveUnreadMentionIds(new Set());
+    setVisitedMentionIds(new Set());
     void refreshPinnedMessages(selectedId);
     void bridge
       .loadMessages(selectedId, undefined, true)
@@ -5268,6 +5322,151 @@ export default function App() {
     () => findFirstUnreadMsgId(visibleMessages, unreadWatermarkTs, unreadDividerCount),
     [visibleMessages, unreadWatermarkTs, unreadDividerCount],
   );
+
+  const availableMessageDays = useMemo(
+    () => extractAvailableMessageDays(visibleMessages),
+    [visibleMessages],
+  );
+
+  const unreadMentionIds = useMemo(
+    () =>
+      findUnreadMentionMessageIds(visibleMessages, {
+        myUid: myProfile?.uid,
+        myName: myProfile?.display_name,
+        threadKind: activeThread?.kind,
+        unreadWatermarkTs,
+        unreadCount: unreadDividerCount,
+        extraUnreadIds: liveUnreadMentionIds,
+        visitedIds: visitedMentionIds,
+      }),
+    [
+      visibleMessages,
+      myProfile?.uid,
+      myProfile?.display_name,
+      activeThread?.kind,
+      unreadWatermarkTs,
+      unreadDividerCount,
+      liveUnreadMentionIds,
+      visitedMentionIds,
+    ],
+  );
+
+  const updateFloatingDateFromScroll = useCallback((el: HTMLDivElement) => {
+    const content = messagesContentRef.current;
+    if (!content) return;
+    const anchors = content.querySelectorAll<HTMLElement>("[data-date-anchor]");
+    if (anchors.length === 0) {
+      setFloatingDate(null);
+      setFloatingDateVisible(false);
+      return;
+    }
+    const containerTop = el.getBoundingClientRect().top;
+    let activeAnchor: HTMLElement | null = null;
+    for (const node of anchors) {
+      if (node.getBoundingClientRect().top <= containerTop + 16) {
+        activeAnchor = node;
+      } else {
+        break;
+      }
+    }
+    const picked = activeAnchor ?? anchors[0];
+    const key = picked.dataset.dateAnchor || "";
+    const ts = Number(picked.dataset.dateTs || "0");
+    if (key && ts > 0) {
+      setFloatingDate((prev) => (prev && prev.key === key ? prev : { key, ts }));
+      const scrolledEnough = el.scrollHeight - el.clientHeight > 120;
+      if (scrolledEnough) {
+        setFloatingDateVisible(true);
+        if (floatingDateTimerRef.current !== null) {
+          window.clearTimeout(floatingDateTimerRef.current);
+        }
+        floatingDateTimerRef.current = window.setTimeout(() => {
+          floatingDateTimerRef.current = null;
+          if (!datePickerOpenRef.current) {
+            setFloatingDateVisible(false);
+          }
+        }, 1600);
+      }
+    }
+  }, []);
+
+  const openDatePickerForTs = useCallback((ts?: number) => {
+    const refTs =
+      ts ||
+      floatingDate?.ts ||
+      availableMessageDays[availableMessageDays.length - 1]?.ts ||
+      Date.now();
+    setDatePickerValue(formatLocalInputDate(refTs));
+    setDatePickerOpen((prev) => !prev);
+  }, [floatingDate?.ts, availableMessageDays]);
+
+  const handleJumpToDate = useCallback(
+    async (yyyyMmDd: string) => {
+      if (!selectedId || !yyyyMmDd.trim() || dateJumpBusy) return;
+      const inLoaded = findMessageForLocalDate(visibleMessages, yyyyMmDd, false);
+      if (inLoaded) {
+        setDatePickerOpen(false);
+        setFloatingDateVisible(false);
+        void jumpToMsg(inLoaded.msg_id);
+        return;
+      }
+      const startMs = parseLocalDateToStartMs(yyyyMmDd);
+      if (startMs === null) return;
+      setDateJumpBusy(true);
+      try {
+        const around = await bridge.loadMessagesAround(selectedId, startMs + 12 * 3600 * 1000);
+        if (selectedIdRef.current !== selectedId) return;
+        const cleanLoaded = dedupeOptimisticPollMessages(around.messages);
+        if (cleanLoaded.length === 0) {
+          showError(t("jumpToDateNotFound"));
+          return;
+        }
+        stickToBottomRef.current = false;
+        setMessages(
+          mergeOutboxIntoMessages(selectedId, cleanLoaded, outboxByThreadRef.current),
+        );
+        setHasMoreHistory(Boolean(around.has_more));
+        setHasNewerHistory(Boolean(around.has_newer));
+        if (around.has_newer) setShowScrollDown(true);
+        const target = findMessageForLocalDate(cleanLoaded, yyyyMmDd, true) ?? cleanLoaded[0];
+        setDatePickerOpen(false);
+        setFloatingDateVisible(false);
+        if (target) {
+          window.setTimeout(() => void jumpToMsg(target.msg_id), 60);
+        }
+      } catch (err) {
+        showError(err);
+      } finally {
+        setDateJumpBusy(false);
+      }
+    },
+    [selectedId, dateJumpBusy, visibleMessages, jumpToMsg, showError, t],
+  );
+
+  const handleJumpToNextUnreadMention = useCallback(() => {
+    const nextId = unreadMentionIds[0];
+    if (!nextId) return;
+    setVisitedMentionIds((prev) => {
+      if (prev.has(nextId)) return prev;
+      const next = new Set(prev);
+      next.add(nextId);
+      return next;
+    });
+    void jumpToMsg(nextId);
+  }, [unreadMentionIds, jumpToMsg]);
+
+  useEffect(() => {
+    if (!datePickerOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setDatePickerOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [datePickerOpen]);
 
   const archivedThreads = useMemo(
     () => threads.filter((t) => Boolean(t.is_archived)).sort(compareThreads),
@@ -5972,6 +6171,15 @@ export default function App() {
         if (isRevocableBlobUrl(savedAtt.ownedPreviewUrl)) {
           URL.revokeObjectURL(savedAtt.ownedPreviewUrl);
         }
+        return;
+      }
+
+      if (removed?.gif) {
+        const savedGif = removed.gif;
+        void handleSendGifRef.current(savedGif.item, {
+          threadId: failedMsg.thread_id,
+          rootMsgId: savedGif.rootMsgId,
+        });
         return;
       }
 
@@ -6773,25 +6981,56 @@ export default function App() {
             return next;
           });
           try {
-            let msg: MessageDto;
-            if (att.kind === "path") {
-              msg = await bridge.sendAttachmentPath(targetThreadId, att.path, caption);
-            } else {
-              const rawBytes = new Uint8Array(await att.file.arrayBuffer());
+            let cachedRawBytes: Uint8Array | null = null;
+            if (att.kind === "raw") {
+              cachedRawBytes = new Uint8Array(await att.file.arrayBuffer());
               if (
                 !authedRef.current ||
                 !findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)
               ) {
                 return;
               }
-              msg = await bridge.sendRawAttachment(
-                targetThreadId,
-                att.fileName,
-                rawBytes,
-                caption,
-                ownedPreviewUrl,
-              );
             }
+            const msg = await runAttachmentSendWithAutoRetry(
+              async (attempt) => {
+                if (att.kind === "path") {
+                  return bridge.sendAttachmentPath(targetThreadId, att.path, caption, attempt);
+                }
+                return bridge.sendRawAttachment(
+                  targetThreadId,
+                  att.fileName,
+                  cachedRawBytes!,
+                  caption,
+                  ownedPreviewUrl,
+                  attempt,
+                );
+              },
+              {
+                maxRetries: ATTACHMENT_AUTO_RETRY_MAX,
+                shouldContinue: () =>
+                  authedRef.current &&
+                  Boolean(findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)),
+                onBeforeRetry: (retryNumber, retryMax) => {
+                  const { next, updated } = updateOutboxRetryState(
+                    outboxByThreadRef.current,
+                    targetThreadId,
+                    tempId,
+                    retryNumber,
+                    retryMax,
+                  );
+                  if (!updated) return;
+                  commitOutbox(next);
+                  if (selectedIdRef.current === targetThreadId) {
+                    const retryMsg = updated.msg;
+                    setMessages((prev) =>
+                      prev.some((m) => m.msg_id === tempId)
+                        ? prev.map((m) => (m.msg_id === tempId ? retryMsg : m))
+                        : upsertMsg(prev, retryMsg),
+                    );
+                  }
+                },
+              },
+            );
             if (!authedRef.current) return;
             const removedRes = removeOutboxEntry(
               outboxByThreadRef.current,
@@ -6877,6 +7116,176 @@ export default function App() {
   );
 
   handleSendAttachmentRef.current = handleSendAttachment;
+
+  const handleSendGif = useCallback(
+    async (
+      gif: GifItem,
+      opts?: { threadId?: string; rootMsgId?: string },
+    ): Promise<MessageDto | false> => {
+      const targetThreadId = opts?.threadId || selectedIdRef.current;
+      if (!targetThreadId) return false;
+      setReplyTo(null);
+      setUnreadDividerCount(0);
+      setUnreadWatermarkTs(0);
+      completeMarkReadForThread(targetThreadId);
+
+      const tempId = `opt-gif-${Date.now()}-${++outboxSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
+      const optimistic: MessageDto = {
+        msg_id: tempId,
+        thread_id: targetThreadId,
+        sender_id: myProfileRef.current?.uid || "me",
+        sender_name: "Bạn",
+        text: "[Ảnh GIF]",
+        msg_type: "chat.gif",
+        ts: nextOptimisticTs(),
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: null,
+        reactions: [],
+        attachment_url: gif.preview_url || gif.url,
+        attachment_name: `${gif.id || "teza-gif"}.gif`,
+        send_status: "sending",
+      };
+
+      commitOutbox(
+        upsertOutboxEntry(outboxByThreadRef.current, {
+          msg: optimistic,
+          gif: {
+            item: gif,
+            rootMsgId: opts?.rootMsgId,
+          },
+        }),
+      );
+      if (opts?.rootMsgId) {
+        persistLocalThreadLink(tempId, opts.rootMsgId);
+      }
+      if (selectedIdRef.current === targetThreadId) {
+        setMessages((prev) => upsertMsg(prev, optimistic));
+        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 24);
+      }
+      setThreads((prev) => bumpThreadList(prev, optimistic, false));
+
+      const prevQueue = attachmentUploadQueueRef.current.get(targetThreadId) ?? Promise.resolve();
+      const uploadTask = prevQueue
+        .catch(() => undefined)
+        .then(async () => {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+          if (
+            !authedRef.current ||
+            !findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)
+          ) {
+            return;
+          }
+          activeAttachmentUploadIdsRef.current.add(tempId);
+          setActiveAttachmentUploadIds((prev) => {
+            const next = new Set(prev);
+            next.add(tempId);
+            return next;
+          });
+          try {
+            const msg = await runAttachmentSendWithAutoRetry(
+              async (attempt) => bridge.sendGif(targetThreadId, gif, "", attempt),
+              {
+                maxRetries: ATTACHMENT_AUTO_RETRY_MAX,
+                shouldContinue: () =>
+                  authedRef.current &&
+                  Boolean(findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)),
+                onBeforeRetry: (retryNumber, retryMax) => {
+                  const { next, updated } = updateOutboxRetryState(
+                    outboxByThreadRef.current,
+                    targetThreadId,
+                    tempId,
+                    retryNumber,
+                    retryMax,
+                  );
+                  if (!updated) return;
+                  commitOutbox(next);
+                  if (selectedIdRef.current === targetThreadId) {
+                    const retryMsg = updated.msg;
+                    setMessages((prev) =>
+                      prev.some((m) => m.msg_id === tempId)
+                        ? prev.map((m) => (m.msg_id === tempId ? retryMsg : m))
+                        : upsertMsg(prev, retryMsg),
+                    );
+                  }
+                },
+              },
+            );
+            if (!authedRef.current) return;
+            const removedRes = removeOutboxEntry(
+              outboxByThreadRef.current,
+              tempId,
+              targetThreadId,
+            );
+            commitOutbox(removedRes.next);
+            if (!removedRes.removed) return;
+            if (opts?.rootMsgId) {
+              persistLocalThreadLink(msg.msg_id, opts.rootMsgId, tempId);
+            }
+            if (selectedIdRef.current === targetThreadId) {
+              setMessages((prev) =>
+                mergeOutboxIntoMessages(
+                  targetThreadId,
+                  upsertMsg(
+                    prev.filter((m) => m.msg_id !== tempId),
+                    msg,
+                  ),
+                  outboxByThreadRef.current,
+                ),
+              );
+              setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
+            }
+            setThreads((prev) => bumpThreadList(prev, msg, false));
+            setDetailsRefreshTick((n) => n + 1);
+          } catch (err) {
+            const errMsg = String(err);
+            const { next, updated } = markOutboxFailed(
+              outboxByThreadRef.current,
+              targetThreadId,
+              tempId,
+              errMsg,
+            );
+            if (!updated) return;
+            commitOutbox(next);
+            const failedMsg = updated.msg;
+            if (selectedIdRef.current === targetThreadId) {
+              setMessages((prev) =>
+                prev.some((m) => m.msg_id === tempId)
+                  ? prev.map((m) => (m.msg_id === tempId ? failedMsg : m))
+                  : upsertMsg(prev, failedMsg),
+              );
+              showError(err);
+            } else {
+              const targetTitle = threadsRef.current.find((th) => th.id === targetThreadId)?.title;
+              showError(
+                targetTitle
+                  ? tRef.current("sendFailedInThreadToast", { title: targetTitle, error: errMsg })
+                  : err,
+              );
+            }
+          } finally {
+            activeAttachmentUploadIdsRef.current.delete(tempId);
+            setActiveAttachmentUploadIds((prev) => {
+              if (!prev.has(tempId)) return prev;
+              const next = new Set(prev);
+              next.delete(tempId);
+              return next;
+            });
+          }
+        })
+        .finally(() => {
+          if (attachmentUploadQueueRef.current.get(targetThreadId) === uploadTask) {
+            attachmentUploadQueueRef.current.delete(targetThreadId);
+          }
+        });
+      attachmentUploadQueueRef.current.set(targetThreadId, uploadTask);
+      return optimistic;
+    },
+    [commitOutbox, completeMarkReadForThread, nextOptimisticTs, persistLocalThreadLink, showError],
+  );
+
+  handleSendGifRef.current = handleSendGif;
 
   const closeScreenshotEditor = useCallback(() => {
     setScreenshotEditor((prev) => {
@@ -9373,6 +9782,7 @@ export default function App() {
               displayMentionMembers={messageMentionCandidates}
               onSendSticker={handleSendSticker}
               onSendThreadSticker={handleSendThreadSticker}
+              onSendGif={handleSendGif}
               onTogglePin={handleTogglePinMessage}
               blockedStickerRules={blockedStickersCfg.rules}
               blockedStickerMode={blockedStickersCfg.mode}
@@ -10030,49 +10440,183 @@ export default function App() {
               );
             })()}
 
-            <div
-              ref={scrollContainerRef}
-              onWheel={(e) => {
-                if (e.deltaY < 0) stickToBottomRef.current = false;
-              }}
-              onPointerDown={(e) => {
-                if (e.target === e.currentTarget) {
-                  stickToBottomRef.current = false;
-                }
-              }}
-              onScroll={(e) => {
-                const el = e.currentTarget;
-                if (restoringChatStageScrollRef.current) return;
-                if (initialScrollReadyRef.current && el.scrollTop < 120 && hasMoreHistory && !loadingOlder) {
-                  void loadOlderMessages();
-                }
-                const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-                if (hasNewerHistoryRef.current && distFromBottom < 40 && selectedId) {
-                  void reloadLatestMessages(selectedId);
-                  return;
-                }
-                if (performance.now() - lastProgrammaticScrollAtRef.current > 120) {
-                  if (distFromBottom > 120) {
+            <div className="relative flex min-h-0 flex-1 flex-col">
+              {((floatingDateVisible && floatingDate) || datePickerOpen) && (
+                <div className="pointer-events-none absolute left-1/2 top-2.5 z-20 flex -translate-x-1/2 flex-col items-center">
+                  <button
+                    type="button"
+                    onClick={() => openDatePickerForTs(floatingDate?.ts)}
+                    title={t("jumpToDateTitle")}
+                    className="teza-anim-float-in pointer-events-auto inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold shadow-md transition hover:opacity-95"
+                    style={{
+                      background: "var(--bg-panel-solid)",
+                      color: "var(--text-primary)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <Calendar className="h-3 w-3" style={{ color: "var(--accent)" }} />
+                    <span>
+                      {formatDayLabel(
+                        floatingDate?.ts ??
+                          availableMessageDays[availableMessageDays.length - 1]?.ts ??
+                          Date.now(),
+                        lang,
+                      )}
+                    </span>
+                  </button>
+
+                  {datePickerOpen && (
+                    <>
+                      <div
+                        className="pointer-events-auto fixed inset-0 z-10"
+                        onClick={() => setDatePickerOpen(false)}
+                      />
+                      <div
+                        className="teza-anim-pop pointer-events-auto relative z-20 mt-1.5 w-72 max-w-[88vw] rounded-2xl p-3 shadow-2xl"
+                        style={{
+                          background: "var(--bg-panel-solid)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-primary)",
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold">{t("jumpToDateTitle")}</span>
+                          <button
+                            type="button"
+                            onClick={() => setDatePickerOpen(false)}
+                            className="hover-menu rounded-md p-0.5"
+                            title={t("close")}
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        {availableMessageDays.length > 0 && (
+                          <div className="mb-2.5">
+                            <div
+                              className="mb-1.5 text-[11px] font-medium"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {t("jumpToDateRecentDays")}
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {availableMessageDays
+                                .slice(-8)
+                                .reverse()
+                                .map((d) => {
+                                  const isCur = floatingDate?.key === d.dayKey;
+                                  return (
+                                    <button
+                                      key={d.dayKey}
+                                      type="button"
+                                      onClick={() => {
+                                        setDatePickerOpen(false);
+                                        setFloatingDateVisible(false);
+                                        void jumpToMsg(d.firstMsgId);
+                                      }}
+                                      className="rounded-full px-2.5 py-1 text-[11px] font-medium transition hover:opacity-90"
+                                      style={{
+                                        background: isCur
+                                          ? "var(--accent)"
+                                          : "var(--bg-surface)",
+                                        color: isCur
+                                          ? "var(--text-on-accent)"
+                                          : "var(--text-primary)",
+                                        border: "1px solid var(--border-subtle)",
+                                      }}
+                                    >
+                                      {formatDayLabel(d.ts, lang)}
+                                    </button>
+                                  );
+                                })}
+                            </div>
+                          </div>
+                        )}
+
+                        <form
+                          className="flex items-center gap-1.5"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleJumpToDate(datePickerValue);
+                          }}
+                        >
+                          <input
+                            type="date"
+                            value={datePickerValue}
+                            onChange={(e) => setDatePickerValue(e.target.value)}
+                            className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs outline-none"
+                            style={{
+                              background: "var(--bg-input)",
+                              border: "1px solid var(--border-subtle)",
+                              color: "var(--text-primary)",
+                            }}
+                          />
+                          <button
+                            type="submit"
+                            disabled={!datePickerValue || dateJumpBusy}
+                            className="tf-btn shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                          >
+                            {dateJumpBusy ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              t("jumpToDateAction")
+                            )}
+                          </button>
+                        </form>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              <div
+                ref={scrollContainerRef}
+                onWheel={(e) => {
+                  if (e.deltaY < 0) stickToBottomRef.current = false;
+                }}
+                onPointerDown={(e) => {
+                  if (e.target === e.currentTarget) {
                     stickToBottomRef.current = false;
-                  } else if (distFromBottom < 40) {
-                    stickToBottomRef.current = true;
                   }
-                  if (initialScrollReadyRef.current && selectedId && chatStageVisibleRef.current) {
-                    savedThreadScrollRef.current.set(selectedId, {
-                      atBottom: stickToBottomRef.current,
-                      distFromBottom: Math.max(0, distFromBottom),
-                    });
+                }}
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  if (restoringChatStageScrollRef.current) return;
+                  updateFloatingDateFromScroll(el);
+                  if (initialScrollReadyRef.current && el.scrollTop < 120 && hasMoreHistory && !loadingOlder) {
+                    void loadOlderMessages();
                   }
-                }
-                const farUp = distFromBottom > 220 || hasNewerHistoryRef.current;
-                setShowScrollDown(farUp);
-                if (!farUp) setUnreadBelow(0);
-                if (distFromBottom < 90 && selectedId && !hasNewerHistoryRef.current) {
-                  tryAutoMarkReadActiveThread();
-                }
-              }}
-              className="relative flex-1 overflow-y-auto px-5 py-2.5"
-            >
+                  const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+                  if (hasNewerHistoryRef.current && distFromBottom < 40 && selectedId) {
+                    void reloadLatestMessages(selectedId);
+                    return;
+                  }
+                  if (performance.now() - lastProgrammaticScrollAtRef.current > 120) {
+                    if (distFromBottom > 120) {
+                      stickToBottomRef.current = false;
+                    } else if (distFromBottom < 40) {
+                      stickToBottomRef.current = true;
+                    }
+                    if (initialScrollReadyRef.current && selectedId && chatStageVisibleRef.current) {
+                      savedThreadScrollRef.current.set(selectedId, {
+                        atBottom: stickToBottomRef.current,
+                        distFromBottom: Math.max(0, distFromBottom),
+                      });
+                    }
+                  }
+                  const farUp = distFromBottom > 220 || hasNewerHistoryRef.current;
+                  setShowScrollDown(farUp);
+                  if (!farUp) {
+                    setUnreadBelow(0);
+                    setLiveUnreadMentionIds((prev) => (prev.size > 0 ? new Set() : prev));
+                  }
+                  if (distFromBottom < 90 && selectedId && !hasNewerHistoryRef.current) {
+                    tryAutoMarkReadActiveThread();
+                  }
+                }}
+                className="relative flex-1 overflow-y-auto px-5 py-2.5"
+              >
               {loadingMessages && messages.length === 0 && (
                 <div className="flex h-full items-center justify-center gap-2 text-[14px]" style={{ color: "var(--text-secondary)" }}>
                   <RefreshCw className="h-4 w-4 animate-spin" style={{ color: "var(--accent)" }} />
@@ -10128,13 +10672,20 @@ export default function App() {
                       className={idx < visibleMessages.length - 20 ? "msg-row-perf" : undefined}
                     >
                       {showDate && (
-                        <div className="my-2.5 flex justify-center">
-                          <span
-                            className="rounded-full px-3 py-0.5 text-xs font-medium shadow-xs"
+                        <div
+                          data-date-anchor={dayKey(m.ts)}
+                          data-date-ts={String(m.ts)}
+                          className="my-2.5 flex justify-center"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => openDatePickerForTs(m.ts)}
+                            title={t("jumpToDateTitle")}
+                            className="rounded-full px-3 py-0.5 text-xs font-medium shadow-xs transition hover:opacity-85"
                             style={{ background: "var(--pill-bg)", color: "var(--pill-text)" }}
                           >
                             {formatDayLabel(m.ts, lang)}
-                          </span>
+                          </button>
                         </div>
                       )}
                       {showUnread && (
@@ -10228,41 +10779,79 @@ export default function App() {
                 })}
                 <div ref={bottomRef} />
               </div>
-            </div>
+              </div>
 
-            {(showScrollDown || hasNewerHistory) && (
-              <button
-                type="button"
-                onClick={() => {
-                  if (hasNewerHistory && selectedId) {
-                    void reloadLatestMessages(selectedId);
-                    return;
-                  }
-                  stickToBottomRef.current = true;
-                  bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-                  setUnreadBelow(0);
-                  setShowScrollDown(false);
-                  if (selectedId) completeMarkReadForThread(selectedId);
-                }}
-                title={t("scrollToBottomTitle")}
-                className="absolute bottom-20 right-6 z-20 flex items-center gap-1.5 rounded-full px-3 py-2 text-xs font-medium shadow-lg transition hover:opacity-90"
-                style={{
-                  background: "var(--bg-sidebar)",
-                  color: "var(--text-primary)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-              >
-                <ChevronDown className="h-4 w-4" style={{ color: "var(--accent)" }} />
-                {unreadBelow > 0 && (
-                  <span
-                    className="rounded-full px-1.5 py-0.5 text-[10px] font-bold"
-                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                  >
-                    {unreadBelow}
-                  </span>
-                )}
-              </button>
-            )}
+              {(unreadMentionIds.length > 0 || showScrollDown || hasNewerHistory) && (
+                <div className="pointer-events-none absolute bottom-3.5 right-5 z-20 flex flex-col items-end gap-2.5">
+                  {unreadMentionIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleJumpToNextUnreadMention}
+                      title={t("unreadMentionsCornerTitle", { count: unreadMentionIds.length })}
+                      aria-label={t("unreadMentionsCornerTitle", {
+                        count: unreadMentionIds.length,
+                      })}
+                      className="teza-anim-float-in pointer-events-auto relative flex h-10 w-10 items-center justify-center rounded-full shadow-lg transition hover:-translate-y-0.5 hover:opacity-95"
+                      style={{
+                        background: "var(--bg-panel-solid)",
+                        color: "var(--accent)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <AtSign className="h-4 w-4" />
+                      <span
+                        className="absolute -right-1 -top-1.5 min-w-[18px] rounded-full px-1.5 py-0.5 text-center text-[10px] font-bold leading-none shadow-sm"
+                        style={{
+                          background: "var(--accent)",
+                          color: "var(--text-on-accent)",
+                        }}
+                      >
+                        {formatCornerBadgeCount(unreadMentionIds.length)}
+                      </span>
+                    </button>
+                  )}
+
+                  {(showScrollDown || hasNewerHistory) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (hasNewerHistory && selectedId) {
+                          void reloadLatestMessages(selectedId);
+                          return;
+                        }
+                        stickToBottomRef.current = true;
+                        bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+                        setUnreadBelow(0);
+                        setShowScrollDown(false);
+                        setLiveUnreadMentionIds((prev) => (prev.size > 0 ? new Set() : prev));
+                        if (selectedId) completeMarkReadForThread(selectedId);
+                      }}
+                      title={t("scrollToBottomTitle")}
+                      aria-label={t("scrollToBottomTitle")}
+                      className="teza-anim-float-in pointer-events-auto relative flex h-10 w-10 items-center justify-center rounded-full shadow-lg transition hover:-translate-y-0.5 hover:opacity-95"
+                      style={{
+                        background: "var(--bg-panel-solid)",
+                        color: "var(--text-primary)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <ChevronDown className="h-5 w-5" style={{ color: "var(--accent)" }} />
+                      {unreadBelow > 0 && (
+                        <span
+                          className="absolute -right-1 -top-1.5 min-w-[18px] rounded-full px-1.5 py-0.5 text-center text-[10px] font-bold leading-none shadow-sm"
+                          style={{
+                            background: "var(--accent)",
+                            color: "var(--text-on-accent)",
+                          }}
+                        >
+                          {formatCornerBadgeCount(unreadBelow)}
+                        </span>
+                      )}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
 
             {selectMode ? (
               <footer
@@ -10335,6 +10924,7 @@ export default function App() {
                 onClearPendingAttachments={clearPendingAttachments}
                 mentionMembers={composerMentionMembers}
                 onSendSticker={handleSendSticker}
+                onSendGif={handleSendGif}
                 onCancelReply={() => setReplyTo(null)}
                 onSendText={handleSendText}
                 onSendAttachment={handleSendAttachment}
@@ -10396,7 +10986,7 @@ export default function App() {
           <aside
             className={
               layout.autoCompactDrawer
-                ? "fixed inset-y-0 right-0 z-30 flex w-80 max-w-[90vw] shrink-0 flex-col overflow-hidden p-4 shadow-2xl"
+                ? "teza-anim-slide-right fixed inset-y-0 right-0 z-30 flex w-80 max-w-[90vw] shrink-0 flex-col overflow-hidden p-4 shadow-2xl"
                 : "static z-10 flex w-80 shrink-0 flex-col overflow-hidden p-4"
             }
             style={{
@@ -11068,7 +11658,7 @@ export default function App() {
         return (
         <div
           ref={threadMenuRef}
-          className="fixed z-50 w-56 overflow-y-auto rounded-xl py-1 shadow-2xl"
+          className="teza-anim-pop fixed z-50 w-56 overflow-y-auto rounded-xl py-1 shadow-2xl"
           style={{
             left: Math.max(8, Math.min(threadMenu.x, window.innerWidth - 232)),
             top: clampedTop,
@@ -11277,7 +11867,7 @@ export default function App() {
       {folderMenu && (
         <div
           ref={folderMenuRef}
-          className="fixed z-50 w-52 overflow-y-auto rounded-xl py-1 shadow-2xl"
+          className="teza-anim-pop fixed z-50 w-52 overflow-y-auto rounded-xl py-1 shadow-2xl"
           style={{
             left: Math.max(8, Math.min(folderMenu.x, window.innerWidth - 220)),
             top: Math.max(8, Math.min(folderMenu.y, window.innerHeight - 150)),

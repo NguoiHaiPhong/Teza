@@ -4614,6 +4614,65 @@ impl MessageStore {
         Ok(out)
     }
 
+    /// Return recent unique GIFs sent or received across conversations `(msg_id, url, title)`.
+    pub fn list_recent_gifs(&self, limit: usize) -> Result<Vec<(String, String, String)>> {
+        let scan_limit = limit.saturating_mul(10).max(240) as i64;
+        // Note: `attachment_url` and `attachment_name` are encrypted at rest in SQLite,
+        // so filter `chat.gif`/`chat.photo` candidates in SQL and inspect decrypted URLs/names in Rust.
+        let rows = self.query_messages(
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+             FROM messages
+             WHERE is_recalled = 0
+               AND attachment_url IS NOT NULL
+               AND attachment_url != ''
+               AND LOWER(msg_type) IN ('chat.gif', 'gif', '49', 'chat.photo', 'photo', '2', '32')
+             ORDER BY ts DESC, msg_id DESC
+             LIMIT ?1",
+            params![scan_limit],
+        )?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for m in rows {
+            if out.len() >= limit {
+                break;
+            }
+            let Some(url) = m
+                .attachment_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            else {
+                continue;
+            };
+            let mt = m.msg_type.trim().to_ascii_lowercase();
+            let url_path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+            let name_lower = m
+                .attachment_name
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_gif = matches!(mt.as_str(), "chat.gif" | "gif" | "49")
+                || url_path.ends_with(".gif")
+                || name_lower.ends_with(".gif");
+            if !is_gif {
+                continue;
+            }
+            let canonical_key = url.to_ascii_lowercase();
+            if !seen.insert(canonical_key) {
+                continue;
+            }
+            let title = m
+                .attachment_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("GIF")
+                .to_string();
+            out.push((m.msg_id, url.to_string(), title));
+        }
+        Ok(out)
+    }
+
     pub fn list_pinned_messages(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageDto>> {
         let mut msgs = self.query_messages(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
@@ -10477,6 +10536,50 @@ mod tests {
         assert_eq!(stickers[0].0, 7);
         assert_eq!(stickers[1].0, 2005);
         assert_eq!(stickers[1].1, 12);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_recent_gifs_deduplicates_and_excludes_recalled_and_static_photos() {
+        let dir = std::env::temp_dir().join(format!("teza-recent-gifs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = MessageStore::open(&dir.join("gifs.db")).unwrap();
+
+        for (id, msg_type, url, name, ts, recalled) in [
+            ("p1", "chat.photo", Some("https://f.zdn.vn/a.jpg"), Some("a.jpg"), 1000, false),
+            ("g1", "chat.gif", Some("https://f.zdn.vn/funny.gif"), Some("funny.gif"), 2000, false),
+            ("g2", "chat.photo", Some("https://f.zdn.vn/dance.gif?t=1"), Some("dance.gif"), 3000, false),
+            ("g3", "chat.gif", Some("https://f.zdn.vn/funny.gif"), Some("funny2.gif"), 4000, false),
+            ("g4", "chat.gif", Some("https://f.zdn.vn/recalled.gif"), Some("rec.gif"), 5000, true),
+        ] {
+            store
+                .upsert_message(&MessageDto {
+                    msg_id: id.into(),
+                    cli_msg_id: None,
+                    thread_id: "t-gif".into(),
+                    sender_id: "me".into(),
+                    sender_name: "Bạn".into(),
+                    text: "[Ảnh GIF]".into(),
+                    msg_type: msg_type.into(),
+                    ts,
+                    is_outgoing: true,
+                    is_recalled: recalled,
+                    is_pinned: false,
+                    quote: None,
+                    reactions: Vec::new(),
+                    attachment_url: url.map(str::to_string),
+                    attachment_name: name.map(str::to_string),
+                })
+                .unwrap();
+        }
+
+        let gifs = store.list_recent_gifs(10).unwrap();
+        assert_eq!(gifs.len(), 2);
+        assert_eq!(gifs[0].0, "g3");
+        assert_eq!(gifs[0].1, "https://f.zdn.vn/funny.gif");
+        assert_eq!(gifs[1].0, "g2");
+        assert_eq!(gifs[1].1, "https://f.zdn.vn/dance.gif?t=1");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

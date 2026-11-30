@@ -23,6 +23,29 @@ pub struct StickerItem {
     pub category: String,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GifItem {
+    pub id: String,
+    pub url: String,
+    pub preview_url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+pub struct SentGifResult {
+    pub message: MessageDto,
+    pub bytes: Vec<u8>,
+    pub file_name: String,
+}
+
 pub fn default_stickers() -> Vec<StickerItem> {
     (1_u64..=30)
         .filter_map(|id| {
@@ -544,6 +567,372 @@ pub async fn send_sticker(
         reactions: Vec::new(),
         attachment_url: sticker_image_url(sticker_id, cate_id),
         attachment_name: Some(format!("sticker_{cate_id}_{sticker_id}.png")),
+    })
+}
+
+fn json_u32(v: &Value) -> Option<u32> {
+    v.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
+}
+
+fn pick_allowed_gif_url(node: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(raw) = node.get(*key).and_then(Value::as_str) {
+            if let Ok(u) = crate::session::normalize_allowed_gif_url(raw) {
+                return Some(u.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_single_gif_value(it: &Value, category: &str, fallback_idx: usize) -> Option<GifItem> {
+    if !it.is_object() {
+        return None;
+    }
+
+    let nested_gif_url = it
+        .get("media_formats")
+        .and_then(|mf| {
+            mf.get("gif")
+                .or_else(|| mf.get("mediumgif"))
+                .or_else(|| mf.get("tinygif"))
+        })
+        .and_then(|g| pick_allowed_gif_url(g, &["url"]))
+        .or_else(|| {
+            it.get("images")
+                .and_then(|imgs| {
+                    imgs.get("downsized_medium")
+                        .or_else(|| imgs.get("fixed_height"))
+                        .or_else(|| imgs.get("original"))
+                })
+                .and_then(|g| pick_allowed_gif_url(g, &["url"]))
+        });
+
+    let nested_preview_url = it
+        .get("media_formats")
+        .and_then(|mf| {
+            mf.get("tinygif")
+                .or_else(|| mf.get("nanogif"))
+                .or_else(|| mf.get("gif"))
+        })
+        .and_then(|g| pick_allowed_gif_url(g, &["url"]))
+        .or_else(|| {
+            it.get("images")
+                .and_then(|imgs| {
+                    imgs.get("fixed_height_small")
+                        .or_else(|| imgs.get("fixed_width_small"))
+                        .or_else(|| imgs.get("preview_gif"))
+                        .or_else(|| imgs.get("fixed_height"))
+                })
+                .and_then(|g| pick_allowed_gif_url(g, &["url"]))
+        });
+
+    let url = pick_allowed_gif_url(
+        it,
+        &[
+            "gifUrl",
+            "gif_url",
+            "oriUrl",
+            "ori_url",
+            "normalUrl",
+            "hdUrl",
+            "url",
+            "href",
+            "src",
+        ],
+    )
+    .or(nested_gif_url)?;
+
+    let preview_url = pick_allowed_gif_url(
+        it,
+        &[
+            "thumbUrl",
+            "thumb_url",
+            "previewUrl",
+            "preview_url",
+            "tinygif",
+            "thumb",
+            "thumbnail",
+        ],
+    )
+    .or(nested_preview_url)
+    .unwrap_or_else(|| url.clone());
+
+    let id = pick_str(it, &["id", "gifId", "gif_id", "sticker_id", "stickerId"])
+        .unwrap_or_else(|| format!("gif-{fallback_idx}-{}", url.len()));
+    let title = pick_str(it, &["title", "text", "desc", "description", "content_description", "name"])
+        .unwrap_or_default();
+
+    let dim_node = it
+        .get("media_formats")
+        .and_then(|mf| mf.get("gif").or_else(|| mf.get("tinygif")))
+        .or_else(|| it.get("images").and_then(|imgs| imgs.get("fixed_height")))
+        .unwrap_or(it);
+    let (width, height) = if let Some(dims) = dim_node.get("dims").and_then(Value::as_array) {
+        (
+            dims.first().and_then(json_u32).unwrap_or(0),
+            dims.get(1).and_then(json_u32).unwrap_or(0),
+        )
+    } else {
+        (
+            dim_node.get("width").and_then(json_u32).unwrap_or(0),
+            dim_node.get("height").and_then(json_u32).unwrap_or(0),
+        )
+    };
+
+    Some(GifItem {
+        id,
+        url,
+        preview_url,
+        title,
+        width,
+        height,
+        category: category.to_string(),
+        source: "zalo".to_string(),
+    })
+}
+
+/// Extract GIF items from Zalo's `/api/message/sticker/suggest/stickers` (`gif=1`) payloads.
+pub fn parse_gif_response_items(dec: &Value, category: &str) -> Vec<GifItem> {
+    let data_owned: Option<Value> = match dec.get("data") {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s.trim()).ok(),
+        Some(v) => Some(v.clone()),
+        None => Some(dec.clone()),
+    };
+    let Some(data_node) = data_owned else {
+        return Vec::new();
+    };
+
+    let mut raw_items: Vec<Value> = Vec::new();
+    for key in [
+        "sugg_gif",
+        "suggGif",
+        "sugg_gifs",
+        "suggGifs",
+        "sugg_guggy",
+        "suggGuggy",
+        "gifs",
+        "gifList",
+        "gif_list",
+        "giphys",
+        "tenor",
+        "results",
+    ] {
+        if let Some(arr) = data_node.get(key).and_then(Value::as_array) {
+            raw_items.extend(arr.iter().cloned());
+        } else if let Some(obj_node) = data_node.get(key).and_then(Value::as_object) {
+            for inner in ["items", "list", "results", "data", "gifs"] {
+                if let Some(arr) = obj_node.get(inner).and_then(Value::as_array) {
+                    raw_items.extend(arr.iter().cloned());
+                }
+            }
+        }
+    }
+
+    // Some Zalo builds include `.gif` entries inside sticker arrays with type=49 or `.gif` URLs.
+    for key in ["sugg_sticker", "suggSticker", "stickers", "items", "list"] {
+        if let Some(arr) = data_node.get(key).and_then(Value::as_array) {
+            for it in arr {
+                let is_gif_type = it
+                    .get("type")
+                    .or_else(|| it.get("msgType"))
+                    .and_then(json_u64)
+                    == Some(49);
+                let has_gif_url = pick_str(it, &["gifUrl", "gif_url", "url", "oriUrl"])
+                    .is_some_and(|u| u.to_ascii_lowercase().contains(".gif"));
+                if is_gif_type || has_gif_url {
+                    raw_items.push(it.clone());
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (idx, it) in raw_items.into_iter().enumerate() {
+        let Some(item) = parse_single_gif_value(&it, category, idx) else {
+            continue;
+        };
+        let key = item.url.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(item);
+    }
+    out
+}
+
+async fn fetch_gif_suggest(session: &Session, keyword: &str, category: &str) -> Vec<GifItem> {
+    let base = session.domains.sticker.trim_end_matches('/');
+    if base.is_empty() {
+        return Vec::new();
+    }
+    let body = obj(&[
+        ("keyword", json!(keyword)),
+        ("gif", json!(1)),
+        ("guggy", json!(1)),
+        ("imei", json!(session.imei)),
+    ]);
+    let Ok(params) = session.encoded_params(&body) else {
+        return Vec::new();
+    };
+    let url = format!(
+        "{base}/api/message/sticker/suggest/stickers?{}&params={params}",
+        session.common_params()
+    );
+    let Ok(Ok(raw)) =
+        tokio::time::timeout(std::time::Duration::from_secs(4), session.get_json(&url)).await
+    else {
+        return Vec::new();
+    };
+    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+    parse_gif_response_items(&dec, category)
+}
+
+pub async fn list_gifs(session: &Session, recent: Vec<GifItem>) -> Result<Vec<GifItem>> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for mut g in recent {
+        if g.url.trim().is_empty() {
+            continue;
+        }
+        let key = g.url.trim().to_ascii_lowercase();
+        if seen.insert(key) {
+            if g.category.is_empty() {
+                g.category = "Gần đây".into();
+            }
+            if g.source.is_empty() {
+                g.source = "recent".into();
+            }
+            out.push(g);
+        }
+    }
+
+    if session.is_authenticated() {
+        let keywords = ["", "haha", "love", "ok", "hi", "thanks", "cute", "cry"];
+        let mut set = tokio::task::JoinSet::new();
+        for kw in keywords {
+            let sess_c = session.clone_shallow();
+            let kw_s = kw.to_string();
+            set.spawn(async move { fetch_gif_suggest(&sess_c, &kw_s, "Gợi ý").await });
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok(items) = res {
+                for g in items {
+                    let key = g.url.to_ascii_lowercase();
+                    if seen.insert(key) {
+                        out.push(g);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+pub async fn search_gifs(
+    session: &Session,
+    keyword: &str,
+    recent: Vec<GifItem>,
+) -> Result<Vec<GifItem>> {
+    let trimmed = keyword.trim();
+    if trimmed.is_empty() {
+        return list_gifs(session, recent).await;
+    }
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // First include matching recent GIFs (instant local recall).
+    let folded_q = strip_vietnamese_diacritics(&trimmed.to_lowercase());
+    for g in recent {
+        let haystack = strip_vietnamese_diacritics(&g.title.to_lowercase());
+        if !folded_q.is_empty() && haystack.contains(&folded_q) {
+            let key = g.url.to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(g);
+            }
+        }
+    }
+
+    if !session.is_authenticated() {
+        return Ok(out);
+    }
+
+    let primary = fetch_gif_suggest(session, trimmed, "Tìm kiếm").await;
+    for g in primary {
+        let key = g.url.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(g);
+        }
+    }
+    if out.is_empty() {
+        for fallback in canonical_sticker_fallback_keywords(trimmed).into_iter().take(2) {
+            let items = fetch_gif_suggest(session, &fallback, "Tìm kiếm").await;
+            for g in items {
+                let key = g.url.to_ascii_lowercase();
+                if seen.insert(key) {
+                    out.push(g);
+                }
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Maximum size accepted when downloading a remote GIF to upload & send (15 MiB).
+pub const MAX_REMOTE_GIF_BYTES: usize = 15 * 1024 * 1024;
+
+pub async fn send_gif_from_url_with_options(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    gif_url: &str,
+    title: &str,
+    caption: &str,
+    opts: AttachmentSendOptions,
+) -> Result<SentGifResult> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let (bytes, ext) = session
+        .download_gif_bytes(gif_url, MAX_REMOTE_GIF_BYTES)
+        .await?;
+    let slug: String = title
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(28)
+        .collect();
+    let file_name = if slug.is_empty() {
+        format!("teza-gif.{ext}")
+    } else {
+        format!("{slug}.{ext}")
+    };
+    let mut message = send_attachment_bytes_with_options(
+        session,
+        thread_id,
+        kind,
+        &file_name,
+        &bytes,
+        caption,
+        opts,
+    )
+    .await?;
+    message.msg_type = "chat.gif".into();
+    if caption.trim().is_empty() {
+        message.text = "[Ảnh GIF]".into();
+    }
+    Ok(SentGifResult {
+        message,
+        bytes,
+        file_name,
     })
 }
 
@@ -1361,6 +1750,90 @@ async fn read_chunk_exact<R: AsyncRead + Unpin>(reader: &mut R, max_len: usize) 
     Ok(buf)
 }
 
+/// Configuration for end-to-end attachment upload/send retries and file-host rotation.
+#[derive(Debug, Clone, Copy)]
+pub struct AttachmentSendOptions {
+    /// Automatic retries after the initial attempt (e.g. `2` => up to 3 total attempts).
+    pub max_retries: usize,
+    /// Starting host offset into `file_candidate_hosts(session)` for caller-managed retry rotation.
+    pub host_offset: usize,
+    /// Allow legacy single-shot photo endpoint fallback on the final attempt for <= 1 MB images.
+    pub allow_single_shot_fallback: bool,
+}
+
+impl Default for AttachmentSendOptions {
+    fn default() -> Self {
+        Self {
+            max_retries: 2,
+            host_offset: 0,
+            allow_single_shot_fallback: true,
+        }
+    }
+}
+
+fn file_candidate_hosts(session: &Session) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let push_unique = |list: &mut Vec<String>, raw: &str| {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if !trimmed.is_empty() && !list.iter().any(|h| h.eq_ignore_ascii_case(trimmed)) {
+            list.push(trimmed.to_string());
+        }
+    };
+    for candidate in session.domains.candidates("file") {
+        push_unique(&mut hosts, &candidate);
+    }
+    push_unique(&mut hosts, &session.domains.file);
+    if let Some(svc) = crate::endpoints::service("file") {
+        push_unique(&mut hosts, svc);
+    }
+    push_unique(&mut hosts, "https://tt-files-wpa.chat.zalo.me");
+    hosts
+}
+
+/// Returns `true` for permanent errors that will not succeed on automatic retry
+/// (expired session, missing/invalid local file, size/auth/relay-policy blocks).
+pub fn is_non_retryable_attachment_error(err: &anyhow::Error) -> bool {
+    if matches!(
+        err.downcast_ref::<SessionError>(),
+        Some(SessionError::Expired { .. })
+    ) {
+        return true;
+    }
+    if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+        if matches!(
+            io_err.kind(),
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::InvalidInput
+        ) {
+            return true;
+        }
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    [
+        "chưa đăng nhập",
+        "phiên đăng nhập đã hết hạn",
+        "tệp đính kèm rỗng",
+        "dữ liệu tệp đính kèm trống",
+        "tệp quá lớn",
+        "vượt quá giới hạn",
+        "đường dẫn không phải tệp",
+        "đường dẫn tệp trống",
+        "không nằm trong danh sách tệp",
+        "từ chối upload tới host",
+        "từ chối gửi cookie",
+        "url không hợp lệ",
+        "invalid mime",
+        "407",
+        "proxy authentication",
+        "proxy authorization",
+        "not allowed by ruleset",
+        "connection not allowed",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 struct UploadTarget<'a> {
     file_host: &'a str,
     target: &'a str,
@@ -1374,8 +1847,9 @@ struct UploadTarget<'a> {
 }
 
 impl<'a> UploadTarget<'a> {
-    fn new(
-        session: &'a Session,
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_host(
+        file_host: &'a str,
         thread_id: &'a str,
         is_group: bool,
         file_name: &'a str,
@@ -1384,11 +1858,7 @@ impl<'a> UploadTarget<'a> {
         caption: &'a str,
     ) -> Self {
         Self {
-            file_host: if session.domains.file.is_empty() {
-                "https://tt-files-wpa.chat.zalo.me"
-            } else {
-                session.domains.file.trim_end_matches('/')
-            },
+            file_host: file_host.trim_end_matches('/'),
             target: if is_group {
                 clean_group_id(thread_id)
             } else {
@@ -1462,6 +1932,7 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     session: &Session,
     thread_id: &str,
     ctx: &UploadTarget<'_>,
+    allow_single_shot_fallback: bool,
     reader: &mut R,
 ) -> Result<MessageDto> {
     let header_len = ctx.total_size.min(65_536) as usize;
@@ -1479,50 +1950,31 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     let last_up = match upload_attempt {
         Ok(v) => v,
         Err(e) => {
-            if matches!(e.downcast_ref::<SessionError>(), Some(SessionError::Expired { .. })) {
+            eprintln!(
+                "[litechat][photo] upload failed (host={}, size={}, client_id={}): {e}",
+                ctx.file_host, ctx.total_size, ctx.client_id
+            );
+            if is_non_retryable_attachment_error(&e) {
                 return Err(e);
             }
-            if ctx.total_size <= UPLOAD_CHUNK_SIZE as u64 {
+            if allow_single_shot_fallback && ctx.total_size <= UPLOAD_CHUNK_SIZE as u64 {
                 Value::Null
             } else {
-                // Retry multi-chunk upload once from offset 0 on transient upload hiccups.
-                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                reader.seek(SeekFrom::Start(0)).await?;
-                stream_chunks_upload(session, reader, ctx, upload_ep, true, None).await?
+                return Err(e);
             }
         }
     };
 
-    let extract_upload_meta = |up: &Value| {
-        let data_node = up.get("data").unwrap_or(up);
-        let photo_id = pick_str(data_node, &["photoId", "clientFileId"]);
-        let normal_url =
-            pick_str(data_node, &["normalUrl", "hdUrl", "oriUrl", "url"]).unwrap_or_default();
-        let hd_url = pick_str(data_node, &["hdUrl", "normalUrl", "oriUrl"])
-            .unwrap_or_else(|| normal_url.clone());
-        let ori_url = pick_str(data_node, &["oriUrl", "hdUrl", "normalUrl"])
-            .unwrap_or_else(|| normal_url.clone());
-        let thumb_url = pick_str(data_node, &["thumbUrl", "normalUrl", "hdUrl"])
-            .unwrap_or_else(|| normal_url.clone());
-        (photo_id, normal_url, hd_url, ori_url, thumb_url)
-    };
-
-    let (mut photo_id, mut normal_url, mut hd_url, mut ori_url, mut thumb_url) =
-        extract_upload_meta(&last_up);
-
-    // Some Zalo edge nodes briefly return empty photoId/normalUrl on multi-chunk uploads;
-    // rewind and retry the upload once before failing.
-    if (photo_id.is_none() || normal_url.is_empty()) && ctx.total_size > UPLOAD_CHUNK_SIZE as u64 {
-        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-        reader.seek(SeekFrom::Start(0)).await?;
-        let retry_up = stream_chunks_upload(session, reader, ctx, upload_ep, true, None).await?;
-        let meta = extract_upload_meta(&retry_up);
-        photo_id = meta.0;
-        normal_url = meta.1;
-        hd_url = meta.2;
-        ori_url = meta.3;
-        thumb_url = meta.4;
-    }
+    let data_node = last_up.get("data").unwrap_or(&last_up);
+    let photo_id = pick_str(data_node, &["photoId", "clientFileId"]);
+    let normal_url =
+        pick_str(data_node, &["normalUrl", "hdUrl", "oriUrl", "url"]).unwrap_or_default();
+    let hd_url = pick_str(data_node, &["hdUrl", "normalUrl", "oriUrl"])
+        .unwrap_or_else(|| normal_url.clone());
+    let ori_url = pick_str(data_node, &["oriUrl", "hdUrl", "normalUrl"])
+        .unwrap_or_else(|| normal_url.clone());
+    let thumb_url = pick_str(data_node, &["thumbUrl", "normalUrl", "hdUrl"])
+        .unwrap_or_else(|| normal_url.clone());
 
     let send_dec = if let Some(pid) = photo_id.filter(|_| !normal_url.is_empty()) {
         let send_ep = if ctx.is_group {
@@ -1557,11 +2009,33 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         }
         let params = session.encoded_params(&Value::Object(send_obj))?;
         let url = format!("{}{send_ep}?{}", ctx.file_host, session.common_params());
+        let form_body = format!("params={params}");
         let raw = session
-            .post_form_idempotent(&url, format!("params={params}"))
+            .post_form_idempotent(&url, form_body.clone())
             .await?;
-        session.maybe_decrypt(raw, session.session_key_bytes())
-    } else if ctx.total_size <= UPLOAD_CHUNK_SIZE as u64 {
+        let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+        match check_error_code(&dec) {
+            Ok(()) => dec,
+            Err(err) if !is_non_retryable_attachment_error(&err) => {
+                // Edge nodes occasionally lag indexing a freshly uploaded photoId; retry the
+                // idempotent send once after a short pause without re-uploading bytes.
+                eprintln!(
+                    "[litechat][photo] photo_original/send transient error (host={}, client_id={}): {err}; retrying send once",
+                    ctx.file_host, ctx.client_id
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                let raw2 = session.post_form_idempotent(&url, form_body).await?;
+                let dec2 = session.maybe_decrypt(raw2, session.session_key_bytes());
+                check_error_code(&dec2)?;
+                dec2
+            }
+            Err(err) => return Err(err),
+        }
+    } else if allow_single_shot_fallback && ctx.total_size <= UPLOAD_CHUNK_SIZE as u64 {
+        eprintln!(
+            "[litechat][photo] falling back to single-shot photo upload (host={}, size={}, client_id={})",
+            ctx.file_host, ctx.total_size, ctx.client_id
+        );
         reader.seek(SeekFrom::Start(0)).await?;
         let small_bytes = read_chunk_exact(reader, ctx.total_size as usize).await?;
         let single_ep = if ctx.is_group {
@@ -1591,12 +2065,12 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         let raw = session
             .post_multipart(&url, "fileContent", ctx.file_name, ctx.mime, &small_bytes)
             .await?;
-        session.maybe_decrypt(raw, session.session_key_bytes())
+        let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+        check_error_code(&dec)?;
+        dec
     } else {
-        anyhow::bail!("Upload ảnh phân mảnh không trả về photoId hợp lệ");
+        anyhow::bail!("Upload ảnh không trả về photoId/URL hợp lệ");
     };
-
-    check_error_code(&send_dec)?;
 
     let send_data = send_dec.get("data").unwrap_or(&send_dec);
     let msg_id = pick_str(send_data, &["msgId", "globalMsgId"])
@@ -1612,6 +2086,7 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     };
     let final_url = normalize_media_url(&raw_final_url);
 
+    let is_gif = ctx.mime == "image/gif";
     Ok(MessageDto {
         msg_id,
         cli_msg_id: Some(ctx.client_id.to_string()),
@@ -1619,11 +2094,19 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         sender_id: session.profile.uid.clone(),
         sender_name: "Bạn".into(),
         text: if ctx.caption.trim().is_empty() {
-            "[Hình ảnh]".into()
+            if is_gif {
+                "[Ảnh GIF]".into()
+            } else {
+                "[Hình ảnh]".into()
+            }
         } else {
             ctx.caption.trim().to_string()
         },
-        msg_type: "chat.photo".into(),
+        msg_type: if is_gif {
+            "chat.gif".into()
+        } else {
+            "chat.photo".into()
+        },
         ts: ctx.client_id as i64,
         is_outgoing: true,
         is_recalled: false,
@@ -1700,11 +2183,26 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
 
     let params = session.encoded_params(&Value::Object(send_obj))?;
     let url = format!("{}{send_ep}?{}", ctx.file_host, session.common_params());
+    let form_body = format!("params={params}");
     let raw = session
-        .post_form_idempotent(&url, format!("params={params}"))
+        .post_form_idempotent(&url, form_body.clone())
         .await?;
     let send_dec = session.maybe_decrypt(raw, session.session_key_bytes());
-    check_error_code(&send_dec)?;
+    let send_dec = match check_error_code(&send_dec) {
+        Ok(()) => send_dec,
+        Err(err) if !is_non_retryable_attachment_error(&err) => {
+            eprintln!(
+                "[litechat][file] asyncfile/msg transient error (host={}, client_id={}): {err}; retrying send once",
+                ctx.file_host, ctx.client_id
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            let raw2 = session.post_form_idempotent(&url, form_body).await?;
+            let dec2 = session.maybe_decrypt(raw2, session.session_key_bytes());
+            check_error_code(&dec2)?;
+            dec2
+        }
+        Err(err) => return Err(err),
+    };
 
     let msg_id = send_dec
         .get("data")
@@ -1742,7 +2240,7 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_attachment_reader<R: AsyncRead + AsyncSeek + Unpin>(
+async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
     session: &Session,
     thread_id: &str,
     kind: ThreadKind,
@@ -1750,6 +2248,7 @@ async fn send_attachment_reader<R: AsyncRead + AsyncSeek + Unpin>(
     total_size: u64,
     caption: &str,
     force_image: Option<bool>,
+    opts: AttachmentSendOptions,
     reader: &mut R,
 ) -> Result<MessageDto> {
     if !session.is_authenticated() {
@@ -1762,17 +2261,53 @@ async fn send_attachment_reader<R: AsyncRead + AsyncSeek + Unpin>(
         mime = "image/jpeg";
     }
     let is_group = kind == ThreadKind::Group;
-    let ctx = UploadTarget::new(
-        session, thread_id, is_group, file_name, mime, total_size, caption,
-    );
-    if send_as_image {
-        send_photo_reader(session, thread_id, &ctx, reader).await
-    } else {
-        send_file_reader(session, thread_id, &ctx, reader).await
+    let hosts = file_candidate_hosts(session);
+    let total_attempts = opts.max_retries.saturating_add(1);
+
+    for attempt in 0..total_attempts {
+        if attempt > 0 {
+            reader.seek(SeekFrom::Start(0)).await?;
+        }
+        let file_host = &hosts[(opts.host_offset + attempt) % hosts.len()];
+        let ctx = UploadTarget::new_with_host(
+            file_host, thread_id, is_group, file_name, mime, total_size, caption,
+        );
+        let is_final_attempt = attempt + 1 >= total_attempts;
+        let allow_fallback = opts.allow_single_shot_fallback && is_final_attempt;
+        let res = if send_as_image {
+            send_photo_reader(session, thread_id, &ctx, allow_fallback, reader).await
+        } else {
+            send_file_reader(session, thread_id, &ctx, reader).await
+        };
+        match res {
+            Ok(msg) => {
+                if attempt > 0 {
+                    eprintln!(
+                        "[litechat][attachment] recovered on retry {attempt}/{} (image={send_as_image}, host={file_host}, size={total_size})",
+                        opts.max_retries
+                    );
+                }
+                return Ok(msg);
+            }
+            Err(err) => {
+                eprintln!(
+                    "[litechat][attachment] attempt {}/{total_attempts} failed (image={send_as_image}, host={file_host}, size={total_size}): {err}",
+                    attempt + 1
+                );
+                if is_final_attempt || is_non_retryable_attachment_error(&err) {
+                    return Err(err);
+                }
+                let backoff_ms = if attempt == 0 { 450 } else { 1100 };
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            }
+        }
     }
+
+    unreachable!("attachment send retry loop always returns")
 }
 
-pub async fn send_attachment_file_named(
+#[allow(clippy::too_many_arguments)]
+pub async fn send_attachment_file_named_with_options(
     session: &Session,
     thread_id: &str,
     kind: ThreadKind,
@@ -1780,6 +2315,7 @@ pub async fn send_attachment_file_named(
     file_name: &str,
     caption: &str,
     force_image: Option<bool>,
+    opts: AttachmentSendOptions,
 ) -> Result<MessageDto> {
     let meta = tokio::fs::metadata(path).await?;
     if !meta.is_file() {
@@ -1800,7 +2336,7 @@ pub async fn send_attachment_file_named(
         })
         .unwrap_or("attachment.bin");
     let mut file = tokio::fs::File::open(path).await?;
-    send_attachment_reader(
+    send_attachment_reader_with_options(
         session,
         thread_id,
         kind,
@@ -1808,7 +2344,56 @@ pub async fn send_attachment_file_named(
         total_size,
         caption,
         force_image,
+        opts,
         &mut file,
+    )
+    .await
+}
+
+pub async fn send_attachment_file_named(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    path: &Path,
+    file_name: &str,
+    caption: &str,
+    force_image: Option<bool>,
+) -> Result<MessageDto> {
+    send_attachment_file_named_with_options(
+        session,
+        thread_id,
+        kind,
+        path,
+        file_name,
+        caption,
+        force_image,
+        AttachmentSendOptions::default(),
+    )
+    .await
+}
+
+pub async fn send_attachment_file_with_options(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    path: &Path,
+    caption: &str,
+    opts: AttachmentSendOptions,
+) -> Result<MessageDto> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or("attachment.bin");
+    send_attachment_file_named_with_options(
+        session,
+        thread_id,
+        kind,
+        path,
+        file_name,
+        caption,
+        None,
+        opts,
     )
     .await
 }
@@ -1820,12 +2405,41 @@ pub async fn send_attachment_file(
     path: &Path,
     caption: &str,
 ) -> Result<MessageDto> {
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or("attachment.bin");
-    send_attachment_file_named(session, thread_id, kind, path, file_name, caption, None).await
+    send_attachment_file_with_options(
+        session,
+        thread_id,
+        kind,
+        path,
+        caption,
+        AttachmentSendOptions::default(),
+    )
+    .await
+}
+
+pub async fn send_attachment_bytes_with_options(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    file_name: &str,
+    bytes: &[u8],
+    caption: &str,
+    opts: AttachmentSendOptions,
+) -> Result<MessageDto> {
+    let total_size = bytes.len() as u64;
+    validate_attachment_size(total_size)?;
+    let mut cursor = std::io::Cursor::new(bytes);
+    send_attachment_reader_with_options(
+        session,
+        thread_id,
+        kind,
+        file_name,
+        total_size,
+        caption,
+        None,
+        opts,
+        &mut cursor,
+    )
+    .await
 }
 
 pub async fn send_attachment_bytes(
@@ -1836,18 +2450,14 @@ pub async fn send_attachment_bytes(
     bytes: &[u8],
     caption: &str,
 ) -> Result<MessageDto> {
-    let total_size = bytes.len() as u64;
-    validate_attachment_size(total_size)?;
-    let mut cursor = std::io::Cursor::new(bytes);
-    send_attachment_reader(
+    send_attachment_bytes_with_options(
         session,
         thread_id,
         kind,
         file_name,
-        total_size,
+        bytes,
         caption,
-        None,
-        &mut cursor,
+        AttachmentSendOptions::default(),
     )
     .await
 }
@@ -2454,5 +3064,129 @@ mod tests {
         let packed: u32 = (640 - 1) | ((480 - 1) << 14);
         vp8l[21..25].copy_from_slice(&packed.to_le_bytes());
         assert_eq!(detect_image_dimensions(&vp8l), Some((640, 480)));
+    }
+
+    #[test]
+    fn is_non_retryable_attachment_error_classifies_permanent_vs_transient_failures() {
+        // Permanent failures must stop immediately without wasting retries.
+        assert!(is_non_retryable_attachment_error(&anyhow::Error::new(
+            SessionError::Expired { code: -102 }
+        )));
+        assert!(is_non_retryable_attachment_error(&anyhow::Error::new(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing file")
+        )));
+        assert!(is_non_retryable_attachment_error(&anyhow::Error::new(
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")
+        )));
+        assert!(is_non_retryable_attachment_error(&anyhow::anyhow!(
+            "Tệp quá lớn (120.0 MB, tối đa 100 MB)"
+        )));
+        assert!(is_non_retryable_attachment_error(&anyhow::anyhow!(
+            "Tệp đính kèm rỗng (0 byte)"
+        )));
+        assert!(is_non_retryable_attachment_error(&anyhow::anyhow!(
+            "Proxy authentication required (407)"
+        )));
+
+        // Transient upload/protocol/network failures must be retried automatically.
+        assert!(!is_non_retryable_attachment_error(&anyhow::Error::new(
+            SessionError::Protocol {
+                code: -1,
+                message: "Temporary server busy".into(),
+            }
+        )));
+        assert!(!is_non_retryable_attachment_error(&anyhow::Error::new(
+            SessionError::Http {
+                status: 502,
+                body: "Bad Gateway".into(),
+            }
+        )));
+        assert!(!is_non_retryable_attachment_error(&anyhow::Error::new(
+            SessionError::Network("unexpected eof".into())
+        )));
+        assert!(!is_non_retryable_attachment_error(&anyhow::anyhow!(
+            "Upload ảnh không trả về photoId/URL hợp lệ"
+        )));
+    }
+
+    #[test]
+    fn file_candidate_hosts_deduplicates_primary_service_map_and_fallback() {
+        let mut session = Session::new().unwrap();
+        session.domains.file = "https://tt-files-wpa.chat.zalo.me/".into();
+        session.domains.service_map_candidates.insert(
+            "file".into(),
+            vec![
+                "https://tt-files-wpa.chat.zalo.me".into(),
+                "https://tt-files-wpa.api.zaloapp.com/".into(),
+            ],
+        );
+        let hosts = file_candidate_hosts(&session);
+        assert_eq!(
+            hosts,
+            vec![
+                "https://tt-files-wpa.chat.zalo.me".to_string(),
+                "https://tt-files-wpa.api.zaloapp.com".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_gif_response_items_extracts_zalo_tenor_giphy_dedupes_and_rejects_untrusted_urls() {
+        let payload = json!({
+            "error_code": 0,
+            "data": {
+                "sugg_gif": [
+                    {
+                        "id": "g1",
+                        "gifUrl": "https://media.tenor.com/abc/haha.gif",
+                        "thumbUrl": "https://media.tenor.com/abc/haha-tiny.gif",
+                        "title": "Haha dance",
+                        "width": 320,
+                        "height": 240
+                    },
+                    {
+                        "id": "g1-dup",
+                        "url": "https://media.tenor.com/abc/haha.gif",
+                        "title": "Duplicate URL"
+                    },
+                    {
+                        "id": "g-evil",
+                        "gifUrl": "https://evil.example/tracker.gif",
+                        "title": "Untrusted"
+                    }
+                ],
+                "gifs": [
+                    {
+                        "id": "t1",
+                        "content_description": "Cat typing",
+                        "media_formats": {
+                            "gif": { "url": "https://media.tenor.com/cat/full.gif", "dims": [480, 270] },
+                            "tinygif": { "url": "https://media.tenor.com/cat/tiny.gif" }
+                        }
+                    },
+                    {
+                        "id": "gp1",
+                        "title": "Party parrot",
+                        "images": {
+                            "fixed_height": { "url": "https://media0.giphy.com/media/p1/200.gif", "width": "200", "height": "200" },
+                            "fixed_height_small": { "url": "https://media0.giphy.com/media/p1/100.gif" }
+                        }
+                    }
+                ]
+            }
+        });
+        let items = parse_gif_response_items(&payload, "Gợi ý");
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].id, "g1");
+        assert_eq!(items[0].url, "https://media.tenor.com/abc/haha.gif");
+        assert_eq!(items[0].preview_url, "https://media.tenor.com/abc/haha-tiny.gif");
+        assert_eq!((items[0].width, items[0].height), (320, 240));
+        assert_eq!(items[1].id, "t1");
+        assert_eq!(items[1].preview_url, "https://media.tenor.com/cat/tiny.gif");
+        assert_eq!((items[1].width, items[1].height), (480, 270));
+        assert_eq!(items[2].id, "gp1");
+        assert_eq!(items[2].url, "https://media0.giphy.com/media/p1/200.gif");
+        assert_eq!(items[2].preview_url, "https://media0.giphy.com/media/p1/100.gif");
+        assert_eq!((items[2].width, items[2].height), (200, 200));
     }
 }

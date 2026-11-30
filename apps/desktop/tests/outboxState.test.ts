@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { MessageDto, PendingAttachment } from "../src/types.ts";
 import {
+  ATTACHMENT_AUTO_RETRY_MAX,
   MAX_STAGED_ATTACHMENTS,
   appendStagedAttachments,
   buildAttachmentSendBatch,
@@ -10,12 +11,15 @@ import {
   diffRevocableAttachmentUrls,
   findOutboxEntry,
   getOutboxMessages,
+  isRetryableAttachmentSendError,
   markOutboxFailed,
   mergeOutboxIntoMessages,
   removeOutboxEntriesForThread,
   removeOutboxEntry,
   removeStagedAttachmentAt,
+  runAttachmentSendWithAutoRetry,
   summarizeThreadOutbox,
+  updateOutboxRetryState,
   upsertOutboxEntry,
   type OutboxByThread,
 } from "../src/utils/outboxState.ts";
@@ -461,4 +465,136 @@ test("discarding a queued sending attachment removes only that outbox entry so q
   assert.equal(discarded.removed?.msg.msg_id, "opt-q-2");
   assert.equal(findOutboxEntry(outbox, "opt-q-2", "t-q"), null);
   assert.equal(findOutboxEntry(outbox, "opt-q-1", "t-q")?.msg.msg_id, "opt-q-1");
+});
+
+test("runAttachmentSendWithAutoRetry retries transient image send errors up to 2 times and succeeds on retry 2", async () => {
+  assert.equal(ATTACHMENT_AUTO_RETRY_MAX, 2);
+  const attempts: number[] = [];
+  const retryEvents: Array<[number, number]> = [];
+  const slept: number[] = [];
+
+  let outbox: OutboxByThread = upsertOutboxEntry({}, {
+    msg: makeMsg({
+      msg_id: "opt-img-1",
+      thread_id: "t-retry",
+      msg_type: "chat.photo",
+      attachment_name: "shot.png",
+      ts: 1_700_000_100_000,
+      send_status: "sending",
+    }),
+  });
+
+  const result = await runAttachmentSendWithAutoRetry(
+    async (attempt) => {
+      attempts.push(attempt);
+      if (attempt < 2) {
+        throw new Error(`Gửi tệp thất bại: Máy chủ trả về HTTP 502 (attempt ${attempt})`);
+      }
+      return "ok-on-third-attempt";
+    },
+    {
+      delaysMs: [50, 120],
+      sleep: async (ms) => {
+        slept.push(ms);
+      },
+      onBeforeRetry: (retryNum, maxRetries) => {
+        retryEvents.push([retryNum, maxRetries]);
+        const updated = updateOutboxRetryState(outbox, "t-retry", "opt-img-1", retryNum, maxRetries);
+        outbox = updated.next;
+      },
+    },
+  );
+
+  assert.equal(result, "ok-on-third-attempt");
+  assert.deepEqual(attempts, [0, 1, 2]);
+  assert.deepEqual(retryEvents, [
+    [1, 2],
+    [2, 2],
+  ]);
+  assert.deepEqual(slept, [50, 120]);
+  const entry = findOutboxEntry(outbox, "opt-img-1", "t-retry");
+  assert.equal(entry?.msg.send_status, "sending");
+  assert.equal(entry?.msg.send_retry_attempt, 2);
+  assert.equal(entry?.msg.send_retry_max, 2);
+});
+
+test("runAttachmentSendWithAutoRetry throws after exhausting 2 retries and markOutboxFailed clears retry counters", async () => {
+  const attempts: number[] = [];
+  let outbox: OutboxByThread = upsertOutboxEntry({}, {
+    msg: makeMsg({
+      msg_id: "opt-img-fail",
+      thread_id: "t-fail",
+      msg_type: "chat.photo",
+      ts: 1_700_000_200_000,
+      send_status: "sending",
+    }),
+  });
+
+  await assert.rejects(
+    () =>
+      runAttachmentSendWithAutoRetry(
+        async (attempt) => {
+          attempts.push(attempt);
+          throw new Error("Gửi tệp thất bại: Upload ảnh không trả về photoId/URL hợp lệ");
+        },
+        {
+          delaysMs: [10, 20],
+          sleep: async () => undefined,
+          onBeforeRetry: (retryNum, maxRetries) => {
+            outbox = updateOutboxRetryState(outbox, "t-fail", "opt-img-fail", retryNum, maxRetries).next;
+          },
+        },
+      ),
+    /photoId\/URL hợp lệ/,
+  );
+
+  assert.deepEqual(attempts, [0, 1, 2]);
+  const failed = markOutboxFailed(outbox, "t-fail", "opt-img-fail", "Upload failed");
+  assert.equal(failed.updated?.msg.send_status, "failed");
+  assert.equal(failed.updated?.msg.send_retry_attempt, undefined);
+  assert.equal(failed.updated?.msg.send_retry_max, undefined);
+});
+
+test("runAttachmentSendWithAutoRetry stops immediately on non-retryable errors and cancelled sends", async () => {
+  assert.equal(isRetryableAttachmentSendError(new Error("Phiên đăng nhập đã hết hạn (mã -102). Vui lòng quét lại mã QR.")), false);
+  assert.equal(isRetryableAttachmentSendError(new Error("Tệp đính kèm rỗng (0 byte)")), false);
+  assert.equal(isRetryableAttachmentSendError(new Error("Tệp vượt quá giới hạn 100 MB")), false);
+  assert.equal(isRetryableAttachmentSendError(new Error("Tệp không nằm trong danh sách tệp đã chọn")), false);
+  assert.equal(isRetryableAttachmentSendError(new Error("Proxy authentication required (407)")), false);
+  assert.equal(isRetryableAttachmentSendError(new Error("Gửi tệp thất bại: unexpected eof")), true);
+
+  let nonRetryableCalls = 0;
+  await assert.rejects(
+    () =>
+      runAttachmentSendWithAutoRetry(
+        async () => {
+          nonRetryableCalls += 1;
+          throw new Error("Phiên đăng nhập đã hết hạn (mã -102). Vui lòng quét lại mã QR.");
+        },
+        { sleep: async () => undefined },
+      ),
+    /hết hạn/,
+  );
+  assert.equal(nonRetryableCalls, 1);
+
+  let active = true;
+  let cancelCalls = 0;
+  await assert.rejects(
+    () =>
+      runAttachmentSendWithAutoRetry(
+        async () => {
+          cancelCalls += 1;
+          throw new Error("Gửi tệp thất bại: connection reset");
+        },
+        {
+          shouldContinue: () => active,
+          onBeforeRetry: () => {
+            active = false;
+          },
+          sleep: async () => undefined,
+        },
+      ),
+    /connection reset/,
+  );
+  assert.equal(cancelCalls, 1);
 });

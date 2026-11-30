@@ -4671,6 +4671,197 @@ async fn message_send_sticker(
     persist_and_emit_sent_message(&app, &state, msg).await
 }
 
+#[tauri::command]
+async fn gifs_list(state: State<'_, AppState>) -> Result<Vec<messaging::GifItem>, String> {
+    let recent: Vec<messaging::GifItem> = {
+        let store = state.store.lock().await;
+        store
+            .list_recent_gifs(40)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, url, title)| messaging::GifItem {
+                id,
+                preview_url: url.clone(),
+                url,
+                title,
+                width: 0,
+                height: 0,
+                category: "Gần đây".into(),
+                source: "recent".into(),
+            })
+            .collect()
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    messaging::list_gifs(&sess_snapshot, recent)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn gifs_search(
+    state: State<'_, AppState>,
+    keyword: String,
+) -> Result<Vec<messaging::GifItem>, String> {
+    let recent: Vec<messaging::GifItem> = {
+        let store = state.store.lock().await;
+        store
+            .list_recent_gifs(40)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, url, title)| messaging::GifItem {
+                id,
+                preview_url: url.clone(),
+                url,
+                title,
+                width: 0,
+                height: 0,
+                category: "Gần đây".into(),
+                source: "recent".into(),
+            })
+            .collect()
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    messaging::search_gifs(&sess_snapshot, &keyword, recent)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn message_send_gif(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    gif_url: String,
+    title: Option<String>,
+    caption: Option<String>,
+    attempt: Option<usize>,
+) -> Result<MessageDto, String> {
+    let tid_trimmed = thread_id.trim().to_string();
+    if tid_trimmed.is_empty() {
+        return Err("Thiếu mã hội thoại".into());
+    }
+    let clean_url = gif_url.trim().to_string();
+    if clean_url.is_empty() {
+        return Err("Thiếu đường dẫn ảnh GIF".into());
+    }
+    let clean_title = title.unwrap_or_default();
+    let clean_caption = caption.unwrap_or_default();
+    let attempt_idx = attempt.unwrap_or(0);
+
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .get_thread_kind(&tid_trimmed)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+
+    if !sess_snapshot.is_authenticated() {
+        let now_ms = chrono_now_ms();
+        let msg = MessageDto {
+            msg_id: format!("local-gif-{now_ms}"),
+            cli_msg_id: None,
+            thread_id: tid_trimmed,
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: if clean_caption.trim().is_empty() {
+                "[Ảnh GIF]".into()
+            } else {
+                clean_caption.trim().to_string()
+            },
+            msg_type: "chat.gif".into(),
+            ts: now_ms,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some(clean_url),
+            attachment_name: Some("teza-gif.gif".into()),
+        };
+        return persist_and_emit_sent_message(&app, &state, msg).await;
+    }
+
+    let send_opts = messaging::AttachmentSendOptions {
+        max_retries: 0,
+        host_offset: attempt_idx,
+        allow_single_shot_fallback: attempt_idx >= 2,
+    };
+
+    let sent = match messaging::send_gif_from_url_with_options(
+        &sess_snapshot,
+        &tid_trimmed,
+        kind,
+        &clean_url,
+        &clean_title,
+        &clean_caption,
+        send_opts,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!(
+                "[litechat][gif] message_send_gif failed (attempt={attempt_idx}): {e}"
+            );
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            return Err(format!("Gửi ảnh GIF thất bại: {e}"));
+        }
+    };
+
+    let vault = state.media_vault.read().await.clone();
+    let mime = infer_mime_from_filename_and_bytes(&sent.file_name, Some(&sent.bytes));
+    let url_opt = sent.message.attachment_url.clone();
+    let orig_name = sent
+        .message
+        .attachment_name
+        .clone()
+        .or_else(|| Some(sent.file_name.clone()));
+    if let Ok(obj) = vault
+        .ingest_bytes(
+            &state.store,
+            &sent.bytes,
+            "image",
+            mime,
+            url_opt.as_deref(),
+            Some((sent.message.thread_id.as_str(), sent.message.msg_id.as_str())),
+            orig_name.as_deref(),
+        )
+        .await
+    {
+        if obj.cloud_file_id.is_none() {
+            state.gdrive.notify_sync();
+        }
+    }
+
+    persist_and_emit_sent_message(&app, &state, sent.message).await
+}
+
 fn attachment_meta_from_path(path: &std::path::Path) -> Result<AttachmentMetaDto, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("Không đọc được tệp: {e}"))?;
     if !meta.is_file() {
@@ -5571,6 +5762,7 @@ async fn message_send_attachment_path(
     thread_id: String,
     file_path: String,
     caption: String,
+    attempt: Option<usize>,
 ) -> Result<MessageDto, String> {
     if file_path.trim().is_empty() {
         return Err("Đường dẫn tệp trống".into());
@@ -5597,12 +5789,30 @@ async fn message_send_attachment_path(
         sess.clone_shallow()
     };
 
+    let attempt_idx = attempt.unwrap_or(0);
+    let send_opts = messaging::AttachmentSendOptions {
+        max_retries: 0,
+        host_offset: attempt_idx,
+        allow_single_shot_fallback: attempt_idx >= 2,
+    };
+
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_attachment_file(&sess_snapshot, &thread_id, kind, &path, &caption)
-            .await
+        match messaging::send_attachment_file_with_options(
+            &sess_snapshot,
+            &thread_id,
+            kind,
+            &path,
+            &caption,
+            send_opts,
+        )
+        .await
         {
             Ok(m) => m,
             Err(e) => {
+                eprintln!(
+                    "[litechat][attachment] message_send_attachment_path failed (attempt={}, size={}, is_image={}): {e}",
+                    attempt_idx, meta.size_bytes, meta.is_image
+                );
                 if let Some(code) = expired_code(&e) {
                     let reason = format!(
                         "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
@@ -5625,27 +5835,48 @@ async fn message_send_attachment_path(
         local_demo_attachment_message(&thread_id, &meta.file_name, &caption)
     };
 
-    let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
-
     let vault = state.media_vault.read().await.clone();
-    let store_arc = state.store.clone();
-    let gdrive_arc = state.gdrive.clone();
-    let src_path = path;
-    let kind = infer_media_kind_for_attachment(&meta.file_name, &saved.msg_type);
+    let media_kind = infer_media_kind_for_attachment(&meta.file_name, &msg.msg_type);
     let mime = infer_mime_from_filename_and_bytes(&meta.file_name, None);
-    let url_opt = saved.attachment_url.clone();
-    let tid = saved.thread_id.clone();
-    let mid = saved.msg_id.clone();
-    let orig_name = saved
+    let url_opt = msg.attachment_url.clone();
+    let tid = msg.thread_id.clone();
+    let mid = msg.msg_id.clone();
+    let orig_name = msg
         .attachment_name
         .clone()
         .or_else(|| Some(meta.file_name.clone()));
+
+    let ingest_sync = media_kind == "image" || meta.size_bytes <= 25 * 1024 * 1024;
+    if ingest_sync {
+        if let Ok(obj) = vault
+            .ingest_local_file(
+                &state.store,
+                &path,
+                media_kind,
+                mime,
+                url_opt.as_deref(),
+                Some((tid.as_str(), mid.as_str())),
+                orig_name.as_deref(),
+            )
+            .await
+        {
+            if obj.cloud_file_id.is_none() {
+                state.gdrive.notify_sync();
+            }
+        }
+        return persist_and_emit_sent_message(&app, &state, msg).await;
+    }
+
+    let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
+    let store_arc = state.store.clone();
+    let gdrive_arc = state.gdrive.clone();
+    let src_path = path;
     tauri::async_runtime::spawn(async move {
         if let Ok(obj) = vault
             .ingest_local_file(
                 &store_arc,
                 &src_path,
-                kind,
+                media_kind,
                 mime,
                 url_opt.as_deref(),
                 Some((tid.as_str(), mid.as_str())),
@@ -5725,6 +5956,7 @@ async fn send_raw_bytes_attachment_inner(
     file_name: String,
     caption: String,
     bytes: Vec<u8>,
+    attempt: usize,
 ) -> Result<MessageDto, String> {
     let tid_trimmed = thread_id.trim().to_string();
     if tid_trimmed.is_empty() {
@@ -5749,19 +5981,31 @@ async fn send_raw_bytes_attachment_inner(
         sess.clone_shallow()
     };
 
+    let send_opts = messaging::AttachmentSendOptions {
+        max_retries: 0,
+        host_offset: attempt,
+        allow_single_shot_fallback: attempt >= 2,
+    };
+
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_attachment_bytes(
+        match messaging::send_attachment_bytes_with_options(
             &sess_snapshot,
             &tid_trimmed,
             kind,
             &safe_name,
             &bytes,
             &caption,
+            send_opts,
         )
         .await
         {
             Ok(m) => m,
             Err(e) => {
+                eprintln!(
+                    "[litechat][attachment] send_raw_bytes_attachment failed (attempt={}, size={}): {e}",
+                    attempt,
+                    bytes.len()
+                );
                 if let Some(code) = expired_code(&e) {
                     let reason = format!(
                         "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
@@ -5784,20 +6028,41 @@ async fn send_raw_bytes_attachment_inner(
         local_demo_attachment_message(&tid_trimmed, &safe_name, &caption)
     };
 
-    let saved = persist_and_emit_sent_message(app, state, msg).await?;
-
     let vault = state.media_vault.read().await.clone();
-    let store_arc = state.store.clone();
-    let gdrive_arc = state.gdrive.clone();
-    let media_kind = infer_media_kind_for_attachment(&safe_name, &saved.msg_type);
+    let media_kind = infer_media_kind_for_attachment(&safe_name, &msg.msg_type);
     let mime = infer_mime_from_filename_and_bytes(&safe_name, Some(&bytes));
-    let url_opt = saved.attachment_url.clone();
-    let tid = saved.thread_id.clone();
-    let mid = saved.msg_id.clone();
-    let orig_name = saved
+    let url_opt = msg.attachment_url.clone();
+    let tid = msg.thread_id.clone();
+    let mid = msg.msg_id.clone();
+    let orig_name = msg
         .attachment_name
         .clone()
         .or_else(|| Some(safe_name.clone()));
+
+    let ingest_sync = media_kind == "image" || bytes.len() <= 25 * 1024 * 1024;
+    if ingest_sync {
+        if let Ok(obj) = vault
+            .ingest_bytes(
+                &state.store,
+                &bytes,
+                media_kind,
+                mime,
+                url_opt.as_deref(),
+                Some((tid.as_str(), mid.as_str())),
+                orig_name.as_deref(),
+            )
+            .await
+        {
+            if obj.cloud_file_id.is_none() {
+                state.gdrive.notify_sync();
+            }
+        }
+        return persist_and_emit_sent_message(app, state, msg).await;
+    }
+
+    let saved = persist_and_emit_sent_message(app, state, msg).await?;
+    let store_arc = state.store.clone();
+    let gdrive_arc = state.gdrive.clone();
     tauri::async_runtime::spawn(async move {
         if let Ok(obj) = vault
             .ingest_bytes(
@@ -5833,11 +6098,15 @@ async fn message_send_raw_attachment(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "clipboard.png".to_string());
     let caption = header_value_utf8(request.headers(), "x-caption").unwrap_or_default();
+    let attempt = header_value_utf8(request.headers(), "x-attempt")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
 
     let bytes =
         extract_invoke_body_bytes(request.body(), messaging::MAX_ATTACHMENT_BYTES as usize)?
             .into_owned();
-    send_raw_bytes_attachment_inner(&app, &state, thread_id, file_name, caption, bytes).await
+    send_raw_bytes_attachment_inner(&app, &state, thread_id, file_name, caption, bytes, attempt)
+        .await
 }
 
 #[tauri::command]
@@ -5848,6 +6117,7 @@ async fn message_send_base64_attachment(
     file_name: String,
     caption: String,
     data_base64: String,
+    attempt: Option<usize>,
 ) -> Result<MessageDto, String> {
     let trimmed = data_base64.trim();
     if trimmed.is_empty() {
@@ -5865,7 +6135,16 @@ async fn message_send_base64_attachment(
     if bytes.is_empty() {
         return Err("Dữ liệu tệp đính kèm trống".into());
     }
-    send_raw_bytes_attachment_inner(&app, &state, thread_id, file_name, caption, bytes).await
+    send_raw_bytes_attachment_inner(
+        &app,
+        &state,
+        thread_id,
+        file_name,
+        caption,
+        bytes,
+        attempt.unwrap_or(0),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -6006,6 +6285,7 @@ async fn raw_attachment_stage_send(
     upload_id: String,
     thread_id: String,
     caption: String,
+    attempt: Option<usize>,
 ) -> Result<MessageDto, String> {
     let tid_trimmed = thread_id.trim().to_string();
     if tid_trimmed.is_empty() {
@@ -6044,8 +6324,15 @@ async fn raw_attachment_stage_send(
         sess.clone_shallow()
     };
 
+    let attempt_idx = attempt.unwrap_or(0);
+    let send_opts = messaging::AttachmentSendOptions {
+        max_retries: 0,
+        host_offset: attempt_idx,
+        allow_single_shot_fallback: attempt_idx >= 2,
+    };
+
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_attachment_file_named(
+        match messaging::send_attachment_file_named_with_options(
             &sess_snapshot,
             &tid_trimmed,
             kind,
@@ -6053,11 +6340,16 @@ async fn raw_attachment_stage_send(
             &staged.file_name,
             &caption,
             None,
+            send_opts,
         )
         .await
         {
             Ok(m) => m,
             Err(e) => {
+                eprintln!(
+                    "[litechat][attachment] raw_attachment_stage_send failed (attempt={}, size={}): {e}",
+                    attempt_idx, staged.bytes_written
+                );
                 if let Some(code) = expired_code(&e) {
                     let reason = format!(
                         "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
@@ -6080,8 +6372,6 @@ async fn raw_attachment_stage_send(
         local_demo_attachment_message(&tid_trimmed, &staged.file_name, &caption)
     };
 
-    let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
-
     let head_probe = {
         let mut buf = [0u8; 64];
         match tokio::fs::File::open(tmp_guard.path()).await {
@@ -6094,13 +6384,13 @@ async fn raw_attachment_stage_send(
         }
     };
     let vault = state.media_vault.read().await.clone();
-    let media_kind = infer_media_kind_for_attachment(&staged.file_name, &saved.msg_type);
+    let media_kind = infer_media_kind_for_attachment(&staged.file_name, &msg.msg_type);
     let mime = infer_mime_from_filename_and_bytes(
         &staged.file_name,
         (!head_probe.is_empty()).then_some(head_probe.as_slice()),
     );
-    let url_opt = saved.attachment_url.clone();
-    let orig_name = saved
+    let url_opt = msg.attachment_url.clone();
+    let orig_name = msg
         .attachment_name
         .clone()
         .or_else(|| Some(staged.file_name.clone()));
@@ -6111,7 +6401,7 @@ async fn raw_attachment_stage_send(
             media_kind,
             mime,
             url_opt.as_deref(),
-            Some((saved.thread_id.as_str(), saved.msg_id.as_str())),
+            Some((msg.thread_id.as_str(), msg.msg_id.as_str())),
             orig_name.as_deref(),
         )
         .await
@@ -6120,6 +6410,8 @@ async fn raw_attachment_stage_send(
             state.gdrive.notify_sync();
         }
     }
+
+    let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
 
     let _ = tokio::fs::remove_file(tmp_guard.path()).await;
     drop(tmp_guard);
@@ -11919,6 +12211,9 @@ pub fn run() {
             stickers_search,
             stickers_suggest,
             message_send_sticker,
+            gifs_list,
+            gifs_search,
+            message_send_gif,
             pick_attachment_file,
             pick_attachment_files,
             save_remote_file,

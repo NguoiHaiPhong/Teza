@@ -21,6 +21,7 @@ export interface ResolvedMediaOptions {
   kind?: TezaMediaKind;
   threadId?: string;
   msgId?: string;
+  retryKey?: number;
 }
 
 export function isDataUrl(raw?: string | null): boolean {
@@ -346,6 +347,7 @@ export function useResolvedMediaUrl(
   const kind: TezaMediaKind = opts?.kind ?? "image";
   const threadId = opts?.threadId;
   const msgId = opts?.msgId;
+  const retryKey = opts?.retryKey ?? 0;
   const isRemoteHttp = isTauri() && isRemoteMediaUrl(clean) && !isTezaMediaUrl(clean);
   const isPlainHttp = isTauri() && /^http:\/\//i.test(clean) && !isTezaMediaUrl(clean);
 
@@ -434,7 +436,7 @@ export function useResolvedMediaUrl(
     return () => {
       cancelled = true;
     };
-  }, [clean, shouldFetchViaRust]);
+  }, [clean, shouldFetchViaRust, retryKey]);
 
   let src: string;
   let loading = false;

@@ -82,6 +82,15 @@ fn host_matches_suffix(normalized_host: &str, suffix: &str) -> bool {
             .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
 }
 
+/// Trusted GIF CDN suffixes returned by Zalo's built-in `@GIF` / sticker suggest API.
+/// Kept strictly separate from `ALLOWED_MEDIA_HOST_SUFFIXES`; requests never attach Zalo cookies.
+const ALLOWED_GIF_CDN_HOST_SUFFIXES: &[&str] = &[
+    "tenor.com",
+    "giphy.com",
+    "guggy.com",
+    "klipy.com",
+];
+
 /// Returns `true` for trusted official Zalo/VNG media & CDN hosts.
 pub fn is_allowed_media_host(host: &str) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -89,6 +98,20 @@ pub fn is_allowed_media_host(host: &str) -> bool {
         return false;
     }
     ALLOWED_MEDIA_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| host_matches_suffix(&h, suffix))
+}
+
+/// Returns `true` for trusted Zalo media hosts OR known third-party GIF CDNs used by Zalo.
+pub fn is_allowed_gif_host(host: &str) -> bool {
+    if is_allowed_media_host(host) {
+        return true;
+    }
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    ALLOWED_GIF_CDN_HOST_SUFFIXES
         .iter()
         .any(|suffix| host_matches_suffix(&h, suffix))
 }
@@ -291,14 +314,10 @@ fn format_media_network_error(
     }
 }
 
-/// Canonicalize a candidate media URL to HTTPS and validate against `is_allowed_media_host`.
-///
-/// - Trims whitespace, unescapes `\/` -> `/`, and expands protocol-relative `//...` to `https://...`.
-/// - Accepts `https` (default/443) and upgrades `http` (default/80) when the host is in
-///   `ALLOWED_MEDIA_HOST_SUFFIXES`.
-/// - Rejects userinfo, non-standard ports, and untrusted hosts, returning a privacy-safe
-///   origin-only diagnostic (`scheme://host[:port]` or generic parse reason — never paths/queries).
-pub fn normalize_allowed_media_url(raw: &str) -> std::result::Result<reqwest::Url, String> {
+fn normalize_allowed_url_with(
+    raw: &str,
+    host_check: fn(&str) -> bool,
+) -> std::result::Result<reqwest::Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("URL trống".to_string());
@@ -327,7 +346,7 @@ pub fn normalize_allowed_media_url(raw: &str) -> std::result::Result<reqwest::Ur
                     return Err(origin);
                 }
             }
-            if !url.host_str().is_some_and(is_allowed_media_host) {
+            if !url.host_str().is_some_and(host_check) {
                 return Err(origin);
             }
             Ok(url)
@@ -338,7 +357,7 @@ pub fn normalize_allowed_media_url(raw: &str) -> std::result::Result<reqwest::Ur
                     return Err(origin);
                 }
             }
-            if !url.host_str().is_some_and(is_allowed_media_host) {
+            if !url.host_str().is_some_and(host_check) {
                 return Err(origin);
             }
             let _ = url.set_port(None);
@@ -349,6 +368,22 @@ pub fn normalize_allowed_media_url(raw: &str) -> std::result::Result<reqwest::Ur
         }
         _ => Err(origin),
     }
+}
+
+/// Canonicalize a candidate media URL to HTTPS and validate against `is_allowed_media_host`.
+///
+/// - Trims whitespace, unescapes `\/` -> `/`, and expands protocol-relative `//...` to `https://...`.
+/// - Accepts `https` (default/443) and upgrades `http` (default/80) when the host is in
+///   `ALLOWED_MEDIA_HOST_SUFFIXES`.
+/// - Rejects userinfo, non-standard ports, and untrusted hosts, returning a privacy-safe
+///   origin-only diagnostic (`scheme://host[:port]` or generic parse reason — never paths/queries).
+pub fn normalize_allowed_media_url(raw: &str) -> std::result::Result<reqwest::Url, String> {
+    normalize_allowed_url_with(raw, is_allowed_media_host)
+}
+
+/// Canonicalize a candidate GIF URL to HTTPS and validate against `is_allowed_gif_host`.
+pub fn normalize_allowed_gif_url(raw: &str) -> std::result::Result<reqwest::Url, String> {
+    normalize_allowed_url_with(raw, is_allowed_gif_host)
 }
 
 fn is_allowed_url_with(raw: &str, expected_scheme: &str, host_check: fn(&str) -> bool) -> bool {
@@ -621,6 +656,14 @@ impl Domains {
     }
 
     pub fn apply_service_map(&mut self, map: &Value) {
+        if let Some(obj) = map.as_object() {
+            for (key, value) in obj {
+                let urls = all_urls(value);
+                if !urls.is_empty() {
+                    self.service_map_candidates.insert(key.clone(), urls);
+                }
+            }
+        }
         for (key, slot) in [
             ("chat", &mut self.chat),
             ("friend", &mut self.friend),
@@ -633,10 +676,8 @@ impl Domains {
             ("sticker", &mut self.sticker),
             ("voice_call", &mut self.voice_call),
         ] {
-            let urls = map.get(key).map(all_urls).unwrap_or_default();
-            if !urls.is_empty() {
-                self.service_map_candidates.insert(key.into(), urls.clone());
-                if slot.is_empty() || endpoints::service(key).is_none() {
+            if let Some(urls) = self.service_map_candidates.get(key) {
+                if !urls.is_empty() && (slot.is_empty() || endpoints::service(key).is_none()) {
                     *slot = urls[0].clone();
                 }
             }
@@ -661,6 +702,12 @@ impl Domains {
         };
         if !primary.is_empty() && is_allowed_zalo_http_url(primary) {
             out.push(primary.to_string());
+        } else if let Some(extra) = self.service_map_candidates.get(endpoint) {
+            for u in extra {
+                if is_allowed_zalo_http_url(u) && !out.iter().any(|x| x == u) {
+                    out.push(u.clone());
+                }
+            }
         }
         if let Some(v) = endpoints::service(endpoint) {
             if is_allowed_zalo_http_url(v) && !out.iter().any(|x| x == v) {
@@ -1711,6 +1758,52 @@ impl Session {
         let final_mime = infer_media_data_url_mime(url, &mime);
         Ok(format!("data:{final_mime};base64,{}", B64.encode(&bytes)))
     }
+
+    /// Download a remote GIF/WebP image from an allowlisted Zalo or GIF CDN host without
+    /// attaching Zalo auth cookies, enforcing `max_bytes` and animated/raster image magic bytes.
+    pub async fn download_gif_bytes(&self, url: &str, max_bytes: usize) -> Result<(Vec<u8>, &'static str)> {
+        let mut resp = self
+            .send_media_get_with_validator(url, normalize_allowed_gif_url)
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            anyhow::bail!("Không tải được ảnh GIF (HTTP {})", status.as_u16());
+        }
+        let ct = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ct.contains("svg") {
+            anyhow::bail!("Không hỗ trợ định dạng SVG cho GIF");
+        }
+        if let Some(cl) = resp.content_length() {
+            if cl > max_bytes as u64 {
+                anyhow::bail!("Ảnh GIF vượt quá giới hạn kích thước cho phép");
+            }
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            SessionError::Network(format_media_network_error(resp.url(), &self.relay, &e))
+        })? {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                anyhow::bail!("Ảnh GIF vượt quá giới hạn kích thước cho phép");
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if buf.len() < 12 {
+            anyhow::bail!("Dữ liệu ảnh GIF không hợp lệ hoặc trống");
+        }
+        let ext = if &buf[0..6] == b"GIF87a" || &buf[0..6] == b"GIF89a" {
+            "gif"
+        } else if &buf[0..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
+            "webp"
+        } else {
+            anyhow::bail!("Tệp tải về không phải ảnh động GIF/WebP hợp lệ");
+        };
+        Ok((buf, ext))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2363,6 +2456,17 @@ mod tests {
         assert!(!s.domains.candidates("reaction").iter().any(|u| u.contains("evil.com")));
         assert!(s.domains.candidates("chat").iter().all(|u| is_allowed_zalo_http_url(u)));
         assert!(!s.domains.candidates("chat").iter().any(|u| u.contains("evil.com")));
+
+        // Non-slot service map entries such as `label` are retained and sanitized.
+        s.apply_server_info(&serde_json::json!({
+            "zpw_service_map_v3": {
+                "label": ["http://label-wpa.chat.zalo.me", "https://evil.com", "https://tt-label-wpa.chat.zalo.me"]
+            }
+        }));
+        let label_cands = s.domains.candidates("label");
+        assert!(label_cands.contains(&"https://label-wpa.chat.zalo.me".to_string()));
+        assert!(label_cands.contains(&"https://tt-label-wpa.chat.zalo.me".to_string()));
+        assert!(!label_cands.iter().any(|u| u.contains("evil.com")));
     }
 
     #[tokio::test]
@@ -2443,6 +2547,43 @@ mod tests {
             infer_media_data_url_mime("https://f.zdn.vn/blob", "application/octet-stream"),
             "image/png"
         );
+    }
+
+    #[test]
+    fn gif_host_allowlist_permits_zalo_and_gif_cdns_while_keeping_media_allowlist_strict() {
+        for ok_host in [
+            "f10-zpc.zdn.vn",
+            "media.tenor.com",
+            "c.tenor.com",
+            "media0.giphy.com",
+            "i.giphy.com",
+            "cdn.guggy.com",
+            "static.klipy.com",
+        ] {
+            assert!(is_allowed_gif_host(ok_host), "expected GIF host allowed: {ok_host}");
+        }
+        // Strict media allowlist must remain official Zalo/VNG only.
+        assert!(!is_allowed_media_host("media.tenor.com"));
+        assert!(!is_allowed_media_host("media0.giphy.com"));
+
+        // Untrusted / SSRF targets must always be rejected.
+        for bad in [
+            "http://127.0.0.1/a.gif",
+            "https://evil.example/a.gif",
+            "https://media.tenor.com.evil.example/a.gif",
+            "https://user:pass@media.tenor.com/a.gif",
+            "https://media.tenor.com:8443/a.gif",
+            "file:///C:/Windows/win.ini",
+        ] {
+            assert!(
+                normalize_allowed_gif_url(bad).is_err(),
+                "expected unsafe GIF URL rejected: {bad}"
+            );
+        }
+
+        // Standard http -> https upgrade works for allowlisted GIF CDN hosts.
+        let upgraded = normalize_allowed_gif_url("http://media.tenor.com/demo/cat.gif").unwrap();
+        assert_eq!(upgraded.as_str(), "https://media.tenor.com/demo/cat.gif");
     }
 
     #[test]

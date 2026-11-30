@@ -1,8 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { BarChart3, CalendarClock, Clock, CornerUpLeft, FileText, Image as ImageIcon, Loader2, Paperclip, Pencil, Plus, Scissors, Search, Send, Smile, Sparkles, Users, X, Zap } from "lucide-react";
+import { BarChart3, CalendarClock, Clock, CornerUpLeft, FileText, Image as ImageIcon, Loader2, Paperclip, Pencil, Plus, Scissors, Search, Send, Smile, Sparkles, Upload, Users, X, Zap } from "lucide-react";
 import { bridge, isTauri, MAX_ATTACHMENT_BYTES } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
-import type { MessageDto, PendingAttachment, StickerItem, ThreadMemberDto } from "../types";
+import type { GifItem, MessageDto, PendingAttachment, StickerItem, ThreadMemberDto } from "../types";
 import { extFromMime, extractAttachmentsFromClipboard } from "../utils/clipboardParse";
 import { shouldFocusComposerOnReply } from "../utils/downloadState";
 import { EMOJI_CATEGORIES, searchEmojis } from "../utils/emojiCatalog";
@@ -35,7 +35,24 @@ import { ThreadAvatar } from "./ThreadAvatar";
 const RECENT_EMOJIS_KEY = "teza.recentEmojis";
 const MAX_RECENT_EMOJIS = 24;
 const STICKER_QUICK_TAGS = ["Haha", "Hi", "Love", "OK", "Thanks", "Cute"];
+const GIF_QUICK_TAGS = ["Haha", "Love", "OK", "Hi", "Thanks", "Cute", "Cry"];
 const STICKER_CATEGORY_TABS = ["Tất cả", "Gần đây", "Gợi ý", "Mặc định"] as const;
+const GIF_CATEGORY_TABS = ["Tất cả", "Gần đây", "Gợi ý"] as const;
+const GIF_CAT_LABEL_KEYS: Record<(typeof GIF_CATEGORY_TABS)[number], TranslationKey> = {
+  "Tất cả": "folderAll",
+  "Gần đây": "recentUsedLabel",
+  "Gợi ý": "stickerCatSuggested",
+};
+const EXTERNAL_GIF_CDN_HOSTS = ["tenor.com", "giphy.com", "guggy.com", "klipy.com"];
+
+function isExternalGifCdnUrl(raw: string): boolean {
+  try {
+    const host = new URL(raw).hostname.toLowerCase();
+    return EXTERNAL_GIF_CDN_HOSTS.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+  } catch {
+    return false;
+  }
+}
 const STICKER_CAT_LABEL_KEYS: Record<(typeof STICKER_CATEGORY_TABS)[number], TranslationKey> = {
   "Tất cả": "folderAll",
   "Gần đây": "recentUsedLabel",
@@ -85,6 +102,7 @@ interface Props {
   onClearPendingAttachments?: () => void;
   mentionMembers?: ThreadMemberDto[];
   onSendSticker?: (sticker: StickerItem) => Promise<unknown>;
+  onSendGif?: (gif: GifItem) => Promise<unknown>;
   onCancelReply: () => void;
   onSendText: (text: string) => Promise<boolean | void>;
   onSendAttachment?: (att: PendingAttachment, caption: string) => Promise<boolean | void | unknown>;
@@ -124,6 +142,7 @@ export function Composer({
   onClearPendingAttachments,
   mentionMembers = [],
   onSendSticker,
+  onSendGif,
   onCancelReply,
   onSendText,
   onSendAttachment,
@@ -250,7 +269,7 @@ export function Composer({
   const { emojiStyle } = useEmojiStyle();
   const [sending, setSending] = useState(false);
   const [emojiOpen, setEmojiOpen] = useState(false);
-  const [pickerMode, setPickerMode] = useState<"emoji" | "sticker">(() =>
+  const [pickerMode, setPickerMode] = useState<"emoji" | "sticker" | "gif">(() =>
     onSendSticker ? "sticker" : "emoji",
   );
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
@@ -353,6 +372,13 @@ export function Composer({
   const [stickerCategory, setStickerCategory] = useState<(typeof STICKER_CATEGORY_TABS)[number]>("Tất cả");
   const [searchedStickers, setSearchedStickers] = useState<StickerItem[] | null>(null);
   const [stickersSearching, setStickersSearching] = useState(false);
+  const [gifs, setGifs] = useState<GifItem[] | null>(null);
+  const [gifsLoading, setGifsLoading] = useState(false);
+  const [gifQuery, setGifQuery] = useState("");
+  const [gifCategory, setGifCategory] = useState<(typeof GIF_CATEGORY_TABS)[number]>("Tất cả");
+  const [searchedGifs, setSearchedGifs] = useState<GifItem[] | null>(null);
+  const [gifsSearching, setGifsSearching] = useState(false);
+  const gifFileInputRef = useRef<HTMLInputElement | null>(null);
   const [suggestedStickers, setSuggestedStickers] = useState<StickerItem[]>([]);
   const [suggestedForQuery, setSuggestedForQuery] = useState<string | null>(null);
   const [suggestDismissedFor, setSuggestDismissedFor] = useState<string | null>(null);
@@ -483,19 +509,21 @@ export function Composer({
     void bridge
       .listStickers()
       .then((list) => {
-        if (!cancelled) setStickers(list);
+        if (!cancelled) {
+          setStickers(list);
+          setStickersLoading(false);
+        }
       })
       .catch((err) => {
         if (!cancelled) {
           setStickers([]);
+          setStickersLoading(false);
           onError(err);
         }
-      })
-      .finally(() => {
-        if (!cancelled) setStickersLoading(false);
       });
     return () => {
       cancelled = true;
+      setStickersLoading(false);
     };
   }, [emojiOpen, pickerMode, stickers, onSendSticker, onError]);
 
@@ -513,20 +541,82 @@ export function Composer({
       void bridge
         .searchStickers(trimmed)
         .then((list) => {
-          if (!cancelled) setSearchedStickers(list);
+          if (!cancelled) {
+            setSearchedStickers(list);
+            setStickersSearching(false);
+          }
         })
         .catch(() => {
-          if (!cancelled) setSearchedStickers([]);
-        })
-        .finally(() => {
-          if (!cancelled) setStickersSearching(false);
+          if (!cancelled) {
+            setSearchedStickers([]);
+            setStickersSearching(false);
+          }
         });
     }, 250);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      setStickersSearching(false);
     };
   }, [emojiOpen, pickerMode, stickerQuery, onSendSticker]);
+
+  useEffect(() => {
+    if (!emojiOpen || pickerMode !== "gif" || gifs !== null || (!onSendGif && !onSendAttachment)) return;
+    let cancelled = false;
+    setGifsLoading(true);
+    void bridge
+      .listGifs()
+      .then((list) => {
+        if (!cancelled) {
+          setGifs(list);
+          setGifsLoading(false);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setGifs([]);
+          setGifsLoading(false);
+          onError(err);
+        }
+      });
+    return () => {
+      cancelled = true;
+      setGifsLoading(false);
+    };
+  }, [emojiOpen, pickerMode, gifs, onSendGif, onSendAttachment, onError]);
+
+  useEffect(() => {
+    if (!emojiOpen || pickerMode !== "gif" || (!onSendGif && !onSendAttachment)) return;
+    const trimmed = gifQuery.trim();
+    if (!trimmed) {
+      setSearchedGifs(null);
+      setGifsSearching(false);
+      return;
+    }
+    let cancelled = false;
+    setGifsSearching(true);
+    const timer = window.setTimeout(() => {
+      void bridge
+        .searchGifs(trimmed)
+        .then((list) => {
+          if (!cancelled) {
+            setSearchedGifs(list);
+            setGifsSearching(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setSearchedGifs([]);
+            setGifsSearching(false);
+          }
+        });
+    }, 260);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      setGifsSearching(false);
+    };
+  }, [emojiOpen, pickerMode, gifQuery, onSendGif, onSendAttachment]);
 
   const activeEmojiCategory = useMemo(
     () => EMOJI_CATEGORIES.find((cat) => cat.id === emojiTab) ?? EMOJI_CATEGORIES[0],
@@ -555,6 +645,50 @@ export function Composer({
     if (stickerCategory === "Tất cả") return stickers;
     return stickers.filter((s) => (s.category ?? "Mặc định") === stickerCategory);
   }, [stickerQuery, searchedStickers, stickers, stickerCategory]);
+
+  const visibleGifs = useMemo(() => {
+    if (gifQuery.trim()) return searchedGifs ?? [];
+    if (!gifs) return [];
+    if (gifCategory === "Tất cả") return gifs;
+    return gifs.filter((g) => (g.category ?? "Gợi ý") === gifCategory);
+  }, [gifQuery, searchedGifs, gifs, gifCategory]);
+
+  const handleSendLocalGifFile = (file: File) => {
+    if (!onSendAttachment) return;
+    if (file.size === 0) {
+      onError(new Error(t("composerAttachmentEmptyError")));
+      return;
+    }
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      onError(
+        new Error(
+          t("composerAttachmentTooLargeError", {
+            name: file.name,
+            size: formatBytes(file.size),
+            maxMb: MAX_ATTACHMENT_BYTES / (1024 * 1024),
+          }),
+        ),
+      );
+      return;
+    }
+    const rawName = (file.name || "").trim();
+    const fileName = !rawName
+      ? `animation-${Date.now()}.gif`
+      : /\.gif$/i.test(rawName)
+        ? rawName
+        : `${rawName}.gif`;
+    const att: PendingAttachment = {
+      id: `gif-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      kind: "raw",
+      file,
+      fileName,
+      sizeBytes: file.size,
+      isImage: true,
+      previewUrl: null,
+    };
+    closeEmojiPicker();
+    void onSendAttachment(att, "");
+  };
 
   const insertEmojiAtCaret = (emoji: string) => {
     const input = textareaRef.current;
@@ -1448,6 +1582,20 @@ export function Composer({
                     {t("stickerTabLabel")}
                   </button>
                 )}
+                {(onSendGif || onSendAttachment) && (
+                  <button
+                    type="button"
+                    data-testid="composer-gif-tab"
+                    onClick={() => setPickerMode("gif")}
+                    className="rounded-lg px-2.5 py-1 text-xs font-semibold transition"
+                    style={{
+                      background: pickerMode === "gif" ? "var(--accent-soft)" : "transparent",
+                      color: pickerMode === "gif" ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {t("gifTabLabel")}
+                  </button>
+                )}
               </div>
               <button
                 type="button"
@@ -1629,7 +1777,7 @@ export function Composer({
                   );
                 })()}
               </>
-            ) : (
+            ) : pickerMode === "sticker" ? (
               <>
                 <div
                   className="mb-2 flex items-center gap-1.5 rounded-xl px-2.5 py-1.5"
@@ -1747,6 +1895,184 @@ export function Composer({
                   </div>
                 )}
               </>
+            ) : (
+              <>
+                <div className="mb-2 flex items-center gap-1.5">
+                  <div
+                    className="flex min-w-0 flex-1 items-center gap-1.5 rounded-xl px-2.5 py-1.5"
+                    style={{ background: "var(--bg-input)", border: "1px solid var(--border-subtle)" }}
+                  >
+                    <Search className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-muted)" }} />
+                    <input
+                      type="text"
+                      data-testid="composer-gif-search"
+                      value={gifQuery}
+                      onChange={(e) => setGifQuery(e.target.value)}
+                      placeholder={t("searchGifPlaceholder")}
+                      className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+                      style={{ color: "var(--text-primary)" }}
+                    />
+                    {gifQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setGifQuery("")}
+                        className="rounded p-0.5 transition hover:opacity-80"
+                        style={{ color: "var(--text-secondary)" }}
+                        aria-label={t("clearGifSearchLabel")}
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                  {onSendAttachment && (
+                    <button
+                      type="button"
+                      data-testid="composer-upload-gif-btn"
+                      onClick={() => gifFileInputRef.current?.click()}
+                      title={t("uploadLocalGifTitle")}
+                      className="hover-surface inline-flex shrink-0 items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold transition"
+                      style={{
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--border-subtle)",
+                        color: "var(--accent)",
+                      }}
+                    >
+                      <Upload className="h-3 w-3" />
+                      <span>{t("uploadLocalGifBtn")}</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="mb-2 flex flex-wrap gap-1">
+                  {GIF_QUICK_TAGS.map((tag) => {
+                    const active = gifQuery.trim().toLowerCase() === tag.toLowerCase();
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => setGifQuery(active ? "" : tag)}
+                        className="rounded-full px-2 py-0.5 text-[11px] font-medium transition"
+                        style={{
+                          background: active ? "var(--accent-soft)" : "var(--bg-hover)",
+                          color: active ? "var(--accent)" : "var(--text-secondary)",
+                        }}
+                      >
+                        {tag}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {!gifQuery.trim() && (
+                  <div className="mb-2 flex gap-1 overflow-x-auto pb-0.5">
+                    {GIF_CATEGORY_TABS.map((cat) => {
+                      const active = gifCategory === cat;
+                      return (
+                        <button
+                          key={cat}
+                          type="button"
+                          onClick={() => setGifCategory(cat)}
+                          className="shrink-0 rounded-lg px-2 py-1 text-[11px] font-medium transition"
+                          style={{
+                            background: active ? "var(--accent-soft)" : "transparent",
+                            color: active ? "var(--accent)" : "var(--text-secondary)",
+                          }}
+                        >
+                          {t(GIF_CAT_LABEL_KEYS[cat])}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {(gifQuery.trim() ? gifsSearching : gifsLoading) ? (
+                  <div
+                    className="flex h-48 items-center justify-center gap-2 text-xs"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>{gifQuery.trim() ? t("searchingGifs") : t("loadingGifs")}</span>
+                  </div>
+                ) : visibleGifs.length === 0 ? (
+                  <div
+                    className="flex h-48 flex-col items-center justify-center gap-2.5 px-4 text-center text-xs"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <span>{gifQuery.trim() ? t("noGifFound") : t("noGifsAvailable")}</span>
+                    {onSendAttachment && (
+                      <button
+                        type="button"
+                        onClick={() => gifFileInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition hover:opacity-90"
+                        style={{
+                          background: "var(--accent-soft)",
+                          color: "var(--accent)",
+                        }}
+                      >
+                        <Upload className="h-3.5 w-3.5" />
+                        <span>{t("uploadLocalGifBtn")}</span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div
+                    data-testid="composer-gif-grid"
+                    className="grid max-h-60 grid-cols-2 gap-1.5 overflow-y-auto pr-1"
+                  >
+                    {visibleGifs.map((g, idx) => {
+                      const previewUrl = g.preview_url || g.url;
+                      const isExternal = isExternalGifCdnUrl(previewUrl);
+                      return (
+                        <button
+                          key={`${g.id}-${idx}`}
+                          type="button"
+                          title={g.title || "GIF"}
+                          onClick={() => {
+                            setGifs((prev) =>
+                              prev
+                                ? [
+                                    { ...g, category: "Gần đây", source: "recent" },
+                                    ...prev.filter((item) => item.url !== g.url),
+                                  ]
+                                : prev,
+                            );
+                            closeEmojiPicker();
+                            void onSendGif?.(g);
+                          }}
+                          className="group/gif relative h-24 overflow-hidden rounded-xl transition hover:scale-[1.02] focus:outline-none"
+                          style={{
+                            background: "var(--bg-input)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {isExternal ? (
+                            <img
+                              src={previewUrl}
+                              alt={g.title || "GIF"}
+                              loading="lazy"
+                              decoding="async"
+                              referrerPolicy="no-referrer"
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <RelayImage
+                              src={previewUrl}
+                              alt={g.title || "GIF"}
+                              loading="lazy"
+                              decoding="async"
+                              referrerPolicy="no-referrer"
+                              className="h-full w-full object-cover"
+                            />
+                          )}
+                          <span className="pointer-events-none absolute bottom-1 right-1 rounded bg-black/65 px-1.5 py-0.5 text-[9.5px] font-bold tracking-wider text-white">
+                            GIF
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
             )}
             </div>
             {/* Transparent right-aligned hover bridge covering gap down to Smile button column */}
@@ -1754,7 +2080,7 @@ export function Composer({
               aria-hidden="true"
               onMouseEnter={cancelEmojiHoverClose}
               onMouseLeave={scheduleEmojiHoverClose}
-              className="pointer-events-auto h-5 w-24"
+              className="pointer-events-auto h-12 w-24 @[540px]:h-5"
             />
           </div>
         )}
@@ -1764,7 +2090,7 @@ export function Composer({
             ref={actionsMenuRef}
             role="menu"
             data-teza-floating-popup="true"
-            className="absolute bottom-full left-3 z-30 mb-2 w-60 max-w-[calc(100vw-2rem)] rounded-2xl p-1.5 shadow-2xl @[540px]:left-4"
+            className="teza-anim-pop absolute bottom-full left-3 z-30 mb-2 w-60 max-w-[calc(100vw-2rem)] rounded-2xl p-1.5 shadow-2xl @[540px]:left-4"
             style={{
               background: "var(--bg-panel-solid)",
               border: "1px solid var(--border-subtle)",
@@ -1808,8 +2134,21 @@ export function Composer({
             }
           }}
         />
-        {/* Toolbar Group: wraps cleanly onto Row 2 when composer < 540px, sits left on Row 1 when >= 540px */}
-        <div className="order-2 flex flex-wrap items-center gap-1 @[540px]:order-1 @[540px]:shrink-0">
+        <input
+          ref={gifFileInputRef}
+          type="file"
+          accept="image/gif,.gif"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file) {
+              handleSendLocalGifFile(file);
+            }
+          }}
+        />
+        {/* Toolbar Group: sits on Row 1 ABOVE the input when composer < 540px, sits left on Row 1 when >= 540px */}
+        <div className="flex flex-wrap items-center gap-1 @[540px]:shrink-0">
           {onSendAttachment && onAddPendingAttachments && (
             <button
               type="button"
@@ -1896,7 +2235,7 @@ export function Composer({
         </div>
 
         {/* Input Row: Textarea + Right-side Hover Sticker/Emoji button + Fixed Buzz/Send Slot */}
-        <div className="order-1 flex min-w-0 flex-1 items-end gap-1.5 @[540px]:order-2">
+        <div className="flex min-w-0 flex-1 items-end gap-1.5">
           <textarea
             ref={textareaRef}
             rows={1}

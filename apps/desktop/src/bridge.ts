@@ -42,6 +42,7 @@ import type {
   GDriveStatusDto,
   GDriveStorageOverviewDto,
   GDriveThreadUsageDto,
+  GifItem,
   KickGroupMembersResultDto,
   LeaveGroupResultDto,
   LocalApiConfigDto,
@@ -1268,6 +1269,7 @@ export const bridge = {
     threadId: string,
     filePath: string,
     caption: string,
+    attempt = 0,
   ): Promise<MessageDto> {
     if (!isTauri()) {
       const fileName = filePath.split(/[\\/]/).pop() || "attachment.bin";
@@ -1300,6 +1302,7 @@ export const bridge = {
       threadId,
       filePath,
       caption,
+      attempt,
     });
   },
   async sendRawAttachment(
@@ -1308,6 +1311,7 @@ export const bridge = {
     bytes: Uint8Array,
     caption: string,
     previewUrl?: string | null,
+    attempt = 0,
   ): Promise<MessageDto> {
     if (bytes.byteLength === 0) {
       throw new Error("Tệp đính kèm rỗng (0 byte)");
@@ -1348,6 +1352,7 @@ export const bridge = {
         fileName,
         caption,
         dataBase64: uint8ArrayToBase64(bytes),
+        attempt,
       });
     }
     const uploadId = await invoke<string>("raw_attachment_stage_begin", { fileName });
@@ -1367,6 +1372,7 @@ export const bridge = {
         uploadId,
         threadId,
         caption,
+        attempt,
       });
     } catch (err) {
       void invoke("raw_attachment_stage_abort", { uploadId }).catch(() => undefined);
@@ -1560,6 +1566,78 @@ export const bridge = {
       stickerId: sticker.id,
       cateId: sticker.cate_id,
       stickerType: sticker.sticker_type,
+    });
+  },
+  async listGifs(): Promise<GifItem[]> {
+    if (!isTauri()) {
+      const demoSeeds = [
+        { id: "demo-gif-haha", title: "Haha cười vỡ bụng", label: "HAHA", bg: "#f59e0b", fg: "#1e1b4b", cat: "Gợi ý" },
+        { id: "demo-gif-love", title: "Love thả tim yêu thương", label: "LOVE", bg: "#ec4899", fg: "#ffffff", cat: "Gợi ý" },
+        { id: "demo-gif-ok", title: "OK chốt đơn chuẩn luôn", label: "OK!", bg: "#10b981", fg: "#052e16", cat: "Gợi ý" },
+        { id: "demo-gif-hi", title: "Hi xin chào mọi người", label: "HI 👋", bg: "#38bdf8", fg: "#082f49", cat: "Gần đây" },
+        { id: "demo-gif-thanks", title: "Thanks cảm ơn nhiều", label: "THANKS", bg: "#8b5cf6", fg: "#ffffff", cat: "Gợi ý" },
+        { id: "demo-gif-cute", title: "Cute dễ thương quá", label: "CUTE", bg: "#fb7185", fg: "#ffffff", cat: "Gần đây" },
+      ];
+      return demoSeeds.map((item) => {
+        const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='240' height='140' viewBox='0 0 240 140'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0%' stop-color='${item.bg}'/><stop offset='100%' stop-color='#0f172a'/></linearGradient></defs><rect width='240' height='140' rx='18' fill='url(#g)'/><text x='120' y='80' text-anchor='middle' font-size='28' font-weight='800' font-family='Segoe UI,Arial,sans-serif' fill='${item.fg}'>${item.label}</text></svg>`;
+        const dataUrl = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+        return {
+          id: item.id,
+          url: dataUrl,
+          preview_url: dataUrl,
+          title: item.title,
+          width: 240,
+          height: 140,
+          category: item.cat,
+          source: "demo",
+        };
+      });
+    }
+    return invoke<GifItem[]>("gifs_list");
+  },
+  async searchGifs(keyword: string): Promise<GifItem[]> {
+    const trimmed = keyword.trim();
+    if (!isTauri()) {
+      const all = await this.listGifs();
+      if (!trimmed) return all;
+      const q = trimmed.toLowerCase();
+      return all.filter((g) => `${g.title ?? ""} ${g.id}`.toLowerCase().includes(q));
+    }
+    return invoke<GifItem[]>("gifs_search", { keyword: trimmed });
+  },
+  async sendGif(
+    threadId: string,
+    gif: GifItem,
+    caption = "",
+    attempt = 0,
+  ): Promise<MessageDto> {
+    if (!isTauri()) {
+      const msg: MessageDto = {
+        msg_id: `preview-gif-${Date.now()}`,
+        thread_id: threadId,
+        sender_id: "me",
+        sender_name: "Bạn",
+        text: caption.trim() || "[Ảnh GIF]",
+        msg_type: "chat.gif",
+        ts: Date.now(),
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: null,
+        reactions: [],
+        attachment_url: gif.url,
+        attachment_name: `${gif.id || "teza-gif"}.gif`,
+      };
+      DEMO_MESSAGES[threadId] = [...(DEMO_MESSAGES[threadId] ?? []), msg];
+      touchDemoThread(threadId, msg.text, msg.ts);
+      return msg;
+    }
+    return invoke<MessageDto>("message_send_gif", {
+      threadId,
+      gifUrl: gif.url,
+      title: gif.title ?? "",
+      caption,
+      attempt,
     });
   },
   async getRelayConfig(): Promise<RelayConfigSummary> {

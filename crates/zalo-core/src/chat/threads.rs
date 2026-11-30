@@ -1,6 +1,8 @@
 //! Thread list synchronization (`getfriends`, `getlg/v4`, `getmg-v2`, `get-last-msgs`) and history loading.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{json, Map, Value};
@@ -1224,13 +1226,72 @@ fn parse_remote_label_direct_uids(resp: &Value) -> Vec<String> {
     out
 }
 
+const STRANGER_HISTORY_MISS_TTL: Duration = Duration::from_secs(30 * 60);
+const STRANGER_HISTORY_MISS_MAX_ENTRIES: usize = 512;
+
+fn stranger_history_miss_cache() -> &'static Mutex<HashMap<(String, String), Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_stranger_history_miss_cached(my_uid: &str, tid: &str, now: Instant) -> bool {
+    let Ok(mut map) = stranger_history_miss_cache().lock() else {
+        return false;
+    };
+    let key = (my_uid.to_string(), tid.to_string());
+    if let Some(&recorded_at) = map.get(&key) {
+        if now.saturating_duration_since(recorded_at) < STRANGER_HISTORY_MISS_TTL {
+            return true;
+        }
+        map.remove(&key);
+    }
+    false
+}
+
+fn record_stranger_history_miss(my_uid: &str, tid: &str, now: Instant) {
+    let Ok(mut map) = stranger_history_miss_cache().lock() else {
+        return;
+    };
+    if map.len() >= STRANGER_HISTORY_MISS_MAX_ENTRIES {
+        map.retain(|_, ts| now.saturating_duration_since(*ts) < STRANGER_HISTORY_MISS_TTL);
+        if map.len() >= STRANGER_HISTORY_MISS_MAX_ENTRIES {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+    }
+    map.insert((my_uid.to_string(), tid.to_string()), now);
+}
+
+fn clear_stranger_history_miss(my_uid: &str, tid: &str) {
+    if let Ok(mut map) = stranger_history_miss_cache().lock() {
+        map.remove(&(my_uid.to_string(), tid.to_string()));
+    }
+}
+
+fn build_remote_labels_path_and_query(common_params: &str, encoded_params: &str) -> String {
+    format!("/api/convlabel/get?{common_params}&params={encoded_params}")
+}
+
+fn build_archived_chat_list_body(imei: &str) -> Value {
+    obj(&[("version", json!(1)), ("imei", json!(imei))])
+}
+
+fn build_archived_chat_list_path_and_query(common_params: &str, encoded_params: &str) -> String {
+    format!("/api/archivedchat/list?{common_params}&params={encoded_params}")
+}
+
 async fn fetch_remote_label_direct_uids(session: &Session) -> Result<Vec<String>> {
     if !session.is_authenticated() {
         return Ok(Vec::new());
     }
     let body = obj(&[("imei", json!(session.imei))]);
     let params = session.encoded_params(&body)?;
-    let path_and_query = format!("/api/label/get?{}&params={params}", session.common_params());
+    let path_and_query = build_remote_labels_path_and_query(&session.common_params(), &params);
     let raw = session.get_endpoint("label", &path_and_query).await?;
     let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
     ensure_not_expired(&resp)?;
@@ -1383,8 +1444,17 @@ async fn fetch_direct_uids_from_conv_endpoint(
 }
 
 async fn fetch_archived_direct_uids(session: &Session) -> Result<Vec<String>> {
-    let body = obj(&[("version", json!(0)), ("imei", json!(session.imei))]);
-    fetch_direct_uids_from_conv_endpoint(session, "api/archivedchat/list", &body).await
+    if !session.is_authenticated() {
+        return Ok(Vec::new());
+    }
+    let body = build_archived_chat_list_body(&session.imei);
+    let params = session.encoded_params(&body)?;
+    let path_and_query =
+        build_archived_chat_list_path_and_query(&session.common_params(), &params);
+    let raw = session.get_endpoint("label", &path_and_query).await?;
+    let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+    ensure_not_expired(&resp)?;
+    Ok(parse_direct_thread_ids_from_conv_list(&resp))
 }
 
 async fn fetch_hidden_direct_uids(session: &Session) -> Result<Vec<String>> {
@@ -1778,11 +1848,16 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
             .then_with(|| ta.id.cmp(&tb.id))
     });
     hydrate_indices.truncate(12);
+    let now = Instant::now();
     for idx in hydrate_indices {
         let tid = threads[idx].id.clone();
+        if is_stranger_history_miss_cached(&session.profile.uid, &tid, now) {
+            continue;
+        }
         match fetch_thread_history_page(session, &tid, ThreadKind::Direct, 1).await {
             Ok(page) => {
                 if let Some(last_msg) = page.messages.last() {
+                    clear_stranger_history_miss(&session.profile.uid, &tid);
                     if last_msg.ts > threads[idx].last_ts {
                         threads[idx].last_ts = last_msg.ts;
                     }
@@ -1804,6 +1879,8 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
                     {
                         threads[idx].title = last_msg.sender_name.clone();
                     }
+                } else {
+                    record_stranger_history_miss(&session.profile.uid, &tid, Instant::now());
                 }
             }
             Err(e) if is_expired_err(&e) => return Err(e),
@@ -1891,12 +1968,18 @@ fn unwrap_history_data_node(resp: &Value) -> Option<Value> {
     }
 }
 
+fn is_empty_history_error_code(err_code: i64) -> bool {
+    // `-69`: end of cloud message history; `10002` ("Successful."): thread has no group/cloud
+    // message bucket on `group_cloud_message` (common for non-friend / alias direct UIDs).
+    matches!(err_code, -69 | 10002)
+}
+
 pub fn extract_history_items(resp: &Value) -> Result<Vec<Value>> {
     let err_code = resp
         .get("error_code")
         .and_then(value_as_i64)
         .unwrap_or(0);
-    if err_code == -69 {
+    if is_empty_history_error_code(err_code) {
         return Ok(Vec::new());
     }
     ensure_not_expired(resp)?;
@@ -1926,7 +2009,7 @@ pub fn extract_history_has_more(resp: &Value, item_count: usize) -> bool {
         .get("error_code")
         .and_then(value_as_i64)
         .unwrap_or(0);
-    if err_code == -69 {
+    if is_empty_history_error_code(err_code) {
         return false;
     }
     let Some(data_node) = unwrap_history_data_node(resp) else {
@@ -3606,7 +3689,7 @@ pub async fn fetch_remote_labels(session: &Session) -> Result<Vec<ChatFolderDto>
     }
     let body = obj(&[("imei", json!(session.imei))]);
     let params = session.encoded_params(&body)?;
-    let path_and_query = format!("/api/label/get?{}&params={params}", session.common_params());
+    let path_and_query = build_remote_labels_path_and_query(&session.common_params(), &params);
     let raw = session.get_endpoint("label", &path_and_query).await?;
     let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
     ensure_not_expired(&resp)?;
@@ -5525,7 +5608,67 @@ mod tests {
             "error_message": "End of history",
             "data": { "msgs": [] }
         });
+        assert!(extract_history_items(&end_resp).unwrap().is_empty());
         assert!(!extract_history_has_more(&end_resp, 0));
+
+        // Direct / stranger UIDs without cloud-message buckets return code 10002 ("Successful.").
+        let no_bucket_resp = json!({
+            "error_code": 10002,
+            "error_message": "Successful.",
+            "data": ""
+        });
+        assert!(extract_history_items(&no_bucket_resp).unwrap().is_empty());
+        assert!(!extract_history_has_more(&no_bucket_resp, 0));
+        let page = parse_remote_history_page(&no_bucket_resp, "1161481530544789589", "999", "", false, None).unwrap();
+        assert!(page.messages.is_empty());
+        assert!(!page.has_more);
+        assert_eq!(page.error_code, 10002);
+
+        // Real server errors and expired session codes must still surface as Err.
+        let server_err = json!({
+            "error_code": 500,
+            "error_message": "Internal error"
+        });
+        assert!(extract_history_items(&server_err).is_err());
+        let expired_err = json!({
+            "error_code": -102,
+            "error_message": "Session expired"
+        });
+        assert!(is_expired_err(&extract_history_items(&expired_err).unwrap_err()));
+    }
+
+    #[test]
+    fn remote_label_and_archived_endpoints_and_stranger_cooldown_work() {
+        let label_path = build_remote_labels_path_and_query("zpw_ver=663&zpw_type=30", "ENC1");
+        assert_eq!(
+            label_path,
+            "/api/convlabel/get?zpw_ver=663&zpw_type=30&params=ENC1"
+        );
+
+        let archived_body = build_archived_chat_list_body("imei-test");
+        assert_eq!(archived_body["version"], json!(1));
+        assert_eq!(archived_body["imei"], json!("imei-test"));
+        let archived_path =
+            build_archived_chat_list_path_and_query("zpw_ver=663&zpw_type=30", "ENC2");
+        assert_eq!(
+            archived_path,
+            "/api/archivedchat/list?zpw_ver=663&zpw_type=30&params=ENC2"
+        );
+
+        let t0 = Instant::now();
+        clear_stranger_history_miss("u_cache_test", "stranger_1");
+        assert!(!is_stranger_history_miss_cached("u_cache_test", "stranger_1", t0));
+        record_stranger_history_miss("u_cache_test", "stranger_1", t0);
+        assert!(is_stranger_history_miss_cached(
+            "u_cache_test",
+            "stranger_1",
+            t0 + Duration::from_secs(60)
+        ));
+        assert!(!is_stranger_history_miss_cached(
+            "u_cache_test",
+            "stranger_1",
+            t0 + STRANGER_HISTORY_MISS_TTL + Duration::from_secs(1)
+        ));
     }
 
     #[test]

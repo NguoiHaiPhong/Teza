@@ -1,4 +1,11 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   Ban,
@@ -7,6 +14,7 @@ import {
   Check,
   CheckCheck,
   CheckSquare,
+  ChevronDown,
   Copy,
   CornerUpLeft,
   Download,
@@ -29,7 +37,7 @@ import {
   RefreshCw,
   Repeat,
   RotateCcw,
-  Smile,
+  Search,
   Trash2,
   Video,
   X,
@@ -73,11 +81,29 @@ import {
 import { tokenizeMentions, type MentionCandidate } from "../utils/mentions";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import {
-  QUICK_REACTION_EMOJIS,
   getDisplayBodyText,
   normalizeReactions,
   splitTextLinks,
 } from "../utils/threadState";
+import {
+  EXTENDED_REACTION_EMOJIS,
+  HOVER_REACTION_HIDE_DELAY_MS,
+  HOVER_REACTION_SHOW_DELAY_MS,
+  PINNED_POPOVER_REACTIONS,
+  PRIMARY_HOVER_REACTIONS,
+  REACTION_POPOVER_HOVER_CLOSE_DELAY_MS,
+  REACTION_POPOVER_HOVER_OPEN_DELAY_MS,
+  ZALO_NATIVE_REACTION_EMOJIS,
+  computeReactionPopoverPosition,
+  exceededHoverDwellThreshold,
+  filterReactionEmojis,
+  loadRecentReactions,
+  recordRecentReaction,
+  shouldToggleCloseReactionPopoverOnClick,
+  shouldTriggerBubbleDoubleClickReply,
+  type PointLike,
+  type PopoverLayout,
+} from "../utils/reactionPicker";
 import { RelayAudio, RelayImage, RelayVideo } from "./RelayImage";
 import { ThreadAvatar } from "./ThreadAvatar";
 
@@ -481,7 +507,22 @@ export const MessageBubble = memo(function MessageBubble({
   const { lang, locale, t } = useI18n();
   const { emojiStyle } = useEmojiStyle();
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
-  const [pickerPos, setPickerPos] = useState<{ left: number; top: number } | null>(null);
+  const [pickerPos, setPickerPos] = useState<PopoverLayout | null>(null);
+  const [hoverActionsVisible, setHoverActionsVisible] = useState(false);
+  const [reactionSearch, setReactionSearch] = useState("");
+  const [recentReactions, setRecentReactions] = useState<string[]>([]);
+  const moreReactBtnRef = useRef<HTMLButtonElement | null>(null);
+  const hoverShowTimerRef = useRef<number | null>(null);
+  const hoverHideTimerRef = useRef<number | null>(null);
+  const hoverOriginRef = useRef<PointLike | null>(null);
+  const hoverVisibleRef = useRef(false);
+  hoverVisibleRef.current = hoverActionsVisible;
+  const rowHoveredRef = useRef(false);
+  const pickerOpenRef = useRef(false);
+  pickerOpenRef.current = Boolean(pickerPos);
+  const popoverOpenTimerRef = useRef<number | null>(null);
+  const popoverCloseTimerRef = useRef<number | null>(null);
+  const popoverHoverOpenedAtRef = useRef<number | null>(null);
   const [mediaError, setMediaError] = useState(false);
   const [mediaRetryKey, setMediaRetryKey] = useState(0);
   const [showOriginal, setShowOriginal] = useState(false);
@@ -702,8 +743,34 @@ export const MessageBubble = memo(function MessageBubble({
   useEffect(() => {
     if (!menuPos && !pickerPos) return;
     const close = () => {
+      if (popoverOpenTimerRef.current !== null) {
+        window.clearTimeout(popoverOpenTimerRef.current);
+        popoverOpenTimerRef.current = null;
+      }
+      if (popoverCloseTimerRef.current !== null) {
+        window.clearTimeout(popoverCloseTimerRef.current);
+        popoverCloseTimerRef.current = null;
+      }
+      popoverHoverOpenedAtRef.current = null;
       setMenuPos(null);
       setPickerPos(null);
+      setReactionSearch("");
+      if (!rowHoveredRef.current && hoverVisibleRef.current) {
+        setHoverActionsVisible(false);
+      }
+    };
+    const onScroll = (e: Event) => {
+      const target = e.target;
+      if (target instanceof Element && target.closest('[data-teza-floating-popup="true"]')) {
+        return;
+      }
+      close();
+    };
+    const onOtherPopup = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      if (detail !== msg.msg_id) {
+        close();
+      }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !e.defaultPrevented && !isImeComposingEvent(e)) {
@@ -714,19 +781,172 @@ export const MessageBubble = memo(function MessageBubble({
     };
     window.addEventListener("click", close);
     window.addEventListener("contextmenu", close);
-    window.addEventListener("scroll", close, true);
+    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", close);
     window.addEventListener("blur", close);
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("teza:close-msg-popups", onOtherPopup);
     return () => {
       window.removeEventListener("click", close);
       window.removeEventListener("contextmenu", close);
-      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", close);
       window.removeEventListener("blur", close);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("teza:close-msg-popups", onOtherPopup);
     };
-  }, [menuPos, pickerPos]);
+  }, [menuPos, pickerPos, msg.msg_id]);
+
+  const clearPopoverTimers = () => {
+    if (popoverOpenTimerRef.current !== null) {
+      window.clearTimeout(popoverOpenTimerRef.current);
+      popoverOpenTimerRef.current = null;
+    }
+    if (popoverCloseTimerRef.current !== null) {
+      window.clearTimeout(popoverCloseTimerRef.current);
+      popoverCloseTimerRef.current = null;
+    }
+  };
+
+  const closeReactionPopover = () => {
+    clearPopoverTimers();
+    popoverHoverOpenedAtRef.current = null;
+    setPickerPos(null);
+    setReactionSearch("");
+    if (!rowHoveredRef.current && hoverVisibleRef.current) {
+      setHoverActionsVisible(false);
+    }
+  };
+
+  const openReactionPopover = (anchorEl: HTMLElement | null, viaHover: boolean) => {
+    clearPopoverTimers();
+    if (hoverHideTimerRef.current !== null) {
+      window.clearTimeout(hoverHideTimerRef.current);
+      hoverHideTimerRef.current = null;
+    }
+    if (!anchorEl) return;
+    window.dispatchEvent(new CustomEvent("teza:close-msg-popups", { detail: msg.msg_id }));
+    const rect = anchorEl.getBoundingClientRect();
+    setMenuPos(null);
+    setRecentReactions(loadRecentReactions());
+    setReactionSearch("");
+    popoverHoverOpenedAtRef.current = viaHover ? Date.now() : null;
+    setPickerPos(
+      computeReactionPopoverPosition(rect, {
+        width: window.innerWidth,
+        height: window.innerHeight,
+      }),
+    );
+  };
+
+  const schedulePopoverOpen = (anchorEl: HTMLElement | null) => {
+    if (popoverCloseTimerRef.current !== null) {
+      window.clearTimeout(popoverCloseTimerRef.current);
+      popoverCloseTimerRef.current = null;
+    }
+    if (hoverHideTimerRef.current !== null) {
+      window.clearTimeout(hoverHideTimerRef.current);
+      hoverHideTimerRef.current = null;
+    }
+    if (pickerOpenRef.current || !anchorEl) return;
+    if (popoverOpenTimerRef.current !== null) {
+      window.clearTimeout(popoverOpenTimerRef.current);
+    }
+    popoverOpenTimerRef.current = window.setTimeout(() => {
+      popoverOpenTimerRef.current = null;
+      openReactionPopover(anchorEl, true);
+    }, REACTION_POPOVER_HOVER_OPEN_DELAY_MS);
+  };
+
+  const schedulePopoverClose = () => {
+    if (popoverOpenTimerRef.current !== null) {
+      window.clearTimeout(popoverOpenTimerRef.current);
+      popoverOpenTimerRef.current = null;
+    }
+    if (!pickerOpenRef.current) return;
+    if (popoverCloseTimerRef.current !== null) {
+      window.clearTimeout(popoverCloseTimerRef.current);
+    }
+    popoverCloseTimerRef.current = window.setTimeout(() => {
+      popoverCloseTimerRef.current = null;
+      closeReactionPopover();
+    }, REACTION_POPOVER_HOVER_CLOSE_DELAY_MS);
+  };
+
+  const handlePickReaction = (emoji: string) => {
+    setRecentReactions(recordRecentReaction(emoji));
+    onReact(msg, emoji);
+    closeReactionPopover();
+  };
+
+  const clearHoverTimers = () => {
+    if (hoverShowTimerRef.current !== null) {
+      window.clearTimeout(hoverShowTimerRef.current);
+      hoverShowTimerRef.current = null;
+    }
+    if (hoverHideTimerRef.current !== null) {
+      window.clearTimeout(hoverHideTimerRef.current);
+      hoverHideTimerRef.current = null;
+    }
+    clearPopoverTimers();
+  };
+
+  const scheduleHoverShow = (point: PointLike) => {
+    if (hoverHideTimerRef.current !== null) {
+      window.clearTimeout(hoverHideTimerRef.current);
+      hoverHideTimerRef.current = null;
+    }
+    if (hoverVisibleRef.current) return;
+    hoverOriginRef.current = point;
+    if (hoverShowTimerRef.current !== null) {
+      window.clearTimeout(hoverShowTimerRef.current);
+    }
+    hoverShowTimerRef.current = window.setTimeout(() => {
+      hoverShowTimerRef.current = null;
+      setHoverActionsVisible(true);
+    }, HOVER_REACTION_SHOW_DELAY_MS);
+  };
+
+  const scheduleHoverHide = (immediate = false) => {
+    if (hoverShowTimerRef.current !== null) {
+      window.clearTimeout(hoverShowTimerRef.current);
+      hoverShowTimerRef.current = null;
+    }
+    hoverOriginRef.current = null;
+    if (pickerOpenRef.current) return;
+    if (hoverHideTimerRef.current !== null) {
+      window.clearTimeout(hoverHideTimerRef.current);
+      hoverHideTimerRef.current = null;
+    }
+    if (immediate) {
+      if (hoverVisibleRef.current) setHoverActionsVisible(false);
+      return;
+    }
+    if (!hoverVisibleRef.current) return;
+    hoverHideTimerRef.current = window.setTimeout(() => {
+      hoverHideTimerRef.current = null;
+      setHoverActionsVisible(false);
+    }, HOVER_REACTION_HIDE_DELAY_MS);
+  };
+
+  useEffect(() => {
+    if (selectMode || msg.is_recalled || msg.send_status) {
+      clearHoverTimers();
+      rowHoveredRef.current = false;
+      hoverOriginRef.current = null;
+      popoverHoverOpenedAtRef.current = null;
+      setPickerPos(null);
+      setHoverActionsVisible(false);
+    }
+    return () => {
+      clearHoverTimers();
+    };
+  }, [selectMode, msg.is_recalled, msg.send_status]);
+
+  const reactionSearchResults = useMemo(
+    () => (pickerPos && reactionSearch.trim() ? filterReactionEmojis(reactionSearch) : []),
+    [pickerPos, reactionSearch],
+  );
 
   const handleCopy = () => {
     const textToCopy = isReplaced && translation?.text ? translation.text : msg.text;
@@ -828,7 +1048,16 @@ export const MessageBubble = memo(function MessageBubble({
       )}
       <span>{formatClock(msg.ts)}</span>
       {msg.is_outgoing && !msg.is_recalled && msg.send_status === "sending" && (
-        <span title={t("sendingStatus")}>
+        <span
+          title={
+            msg.send_retry_attempt && msg.send_retry_max
+              ? t("retryingSendStatus", {
+                  attempt: msg.send_retry_attempt,
+                  max: msg.send_retry_max,
+                })
+              : t("sendingStatus")
+          }
+        >
           <Loader2 className="h-3 w-3 animate-spin" />
         </span>
       )}
@@ -926,10 +1155,73 @@ export const MessageBubble = memo(function MessageBubble({
     );
   }
 
+  const handleRowDoubleClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    const target = e.target instanceof Element ? e.target : null;
+    const isInteractiveTarget = Boolean(
+      target?.closest(
+        'a, button, input, textarea, select, audio, video, [contenteditable="true"], [data-no-dblclick-reply="true"]',
+      ),
+    );
+    const isRowBackground = e.target === e.currentTarget;
+    const selectedText = window.getSelection()?.toString() ?? "";
+    if (
+      shouldTriggerBubbleDoubleClickReply({
+        selectMode,
+        isRecalled: msg.is_recalled,
+        hasSendStatus: Boolean(msg.send_status),
+        isInteractiveTarget,
+        isRowBackground,
+        selectedText,
+      })
+    ) {
+      e.preventDefault();
+      window.getSelection()?.removeAllRanges();
+      onReply(msg);
+    }
+  };
+
+  const isHoverPillVisible = Boolean(pickerPos) || hoverActionsVisible;
+
   return (
     <div
       id={`msg-${msg.msg_id}`}
       onClick={selectMode && !msg.send_status ? () => onToggleSelect?.(msg.msg_id) : undefined}
+      onDoubleClick={handleRowDoubleClick}
+      onMouseEnter={
+        canInteractReactions
+          ? (e) => {
+              rowHoveredRef.current = true;
+              scheduleHoverShow({ x: e.clientX, y: e.clientY });
+            }
+          : undefined
+      }
+      onMouseMove={
+        canInteractReactions
+          ? (e) => {
+              rowHoveredRef.current = true;
+              if (hoverVisibleRef.current) {
+                if (hoverHideTimerRef.current !== null) {
+                  window.clearTimeout(hoverHideTimerRef.current);
+                  hoverHideTimerRef.current = null;
+                }
+                return;
+              }
+              const pt = { x: e.clientX, y: e.clientY };
+              if (exceededHoverDwellThreshold(hoverOriginRef.current, pt)) {
+                scheduleHoverShow(pt);
+              }
+            }
+          : undefined
+      }
+      onMouseLeave={
+        canInteractReactions
+          ? () => {
+              rowHoveredRef.current = false;
+              scheduleHoverHide(false);
+            }
+          : undefined
+      }
+      onWheel={canInteractReactions ? () => scheduleHoverHide(true) : undefined}
       className={`group relative flex ${msg.is_outgoing ? "justify-end" : "justify-start"} ${
         selectMode ? "cursor-pointer rounded-xl px-1.5 py-0.5 transition" : ""
       }`}
@@ -975,91 +1267,99 @@ export const MessageBubble = memo(function MessageBubble({
         </div>
       )}
 
-      {/* Quick hover actions (left side for outgoing, right side for incoming) */}
+      {/* Quick hover reaction pill (appears after 250ms pointer dwell; pointer-events-none while hidden) */}
       {!selectMode && !msg.is_recalled && !msg.send_status && (
         <div
+          data-no-dblclick-reply="true"
+          data-hover-visible={isHoverPillVisible ? "true" : "false"}
           onClick={(e) => e.stopPropagation()}
-          className={`flex items-center gap-1 self-center opacity-0 transition group-hover:opacity-100 ${
-            msg.is_outgoing ? "order-1 mr-2" : "order-3 ml-2"
-          }`}
+          onDoubleClick={(e) => e.stopPropagation()}
+          onMouseEnter={() => {
+            if (hoverHideTimerRef.current !== null) {
+              window.clearTimeout(hoverHideTimerRef.current);
+              hoverHideTimerRef.current = null;
+            }
+          }}
+          onFocus={() => setHoverActionsVisible(true)}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              scheduleHoverHide(false);
+            }
+          }}
+          className={`flex items-center gap-0.5 self-center rounded-full px-1 py-0.5 shadow-sm transition-all duration-150 ${
+            isHoverPillVisible
+              ? "pointer-events-auto scale-100 opacity-100"
+              : "pointer-events-none scale-95 opacity-0 focus-within:pointer-events-auto focus-within:scale-100 focus-within:opacity-100"
+          } ${msg.is_outgoing ? "order-1 mr-2" : "order-3 ml-2"}`}
+          style={{
+            background: "var(--bg-surface)",
+            border: "1px solid var(--border-subtle)",
+          }}
         >
-          <button
-            onClick={() => onReply(msg)}
-            title={t("replyTitle")}
-            className="hover-surface rounded-full p-1.5 transition"
-            style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-          >
-            <CornerUpLeft className="h-3.5 w-3.5" />
-          </button>
-          {onOpenThread && (
-            <button
-              onClick={() => onOpenThread(msg)}
-              title={replyCount > 0 ? t("viewThreadReplies", { count: replyCount }) : t("openThreadReplies")}
-              className="hover-surface rounded-full p-1.5 transition"
-              style={{
-                background: "var(--bg-surface)",
-                color: replyCount > 0 ? "var(--accent)" : "var(--text-secondary)",
-              }}
-            >
-              <MessagesSquare className="h-3.5 w-3.5" />
-            </button>
-          )}
-          {onTranslate && hasTranslatableBody && (
-            <button
-              onClick={() =>
-                hasVisibleTranslation ? onHideTranslation?.(msg.msg_id) : onTranslate(msg)
-              }
-              title={hasVisibleTranslation ? t("hideTranslation") : t("translateMessage")}
-              className="hover-surface rounded-full p-1.5 transition"
-              style={{
-                background: "var(--bg-surface)",
-                color: hasVisibleTranslation ? "var(--accent)" : "var(--text-secondary)",
-              }}
-            >
-              <Languages className="h-3.5 w-3.5" />
-            </button>
-          )}
-          {onForward && (
-            <button
-              onClick={() => onForward(msg)}
-              title={t("forwardMessage")}
-              className="hover-surface rounded-full p-1.5 transition"
-              style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-            >
-              <Forward className="h-3.5 w-3.5" />
-            </button>
-          )}
-          <div className="relative">
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                if (pickerPos) {
-                  setPickerPos(null);
-                  return;
+          {PRIMARY_HOVER_REACTIONS.map((emoji) => {
+            const active = visibleReactions.some((r) => r.emoji === emoji && r.me);
+            return (
+              <button
+                key={emoji}
+                type="button"
+                aria-pressed={active}
+                aria-label={active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })}
+                title={active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })}
+                onClick={() => handlePickReaction(emoji)}
+                className="inline-flex h-6 w-6 items-center justify-center rounded-full transition-transform duration-150 hover:scale-125 active:scale-95"
+                style={
+                  active
+                    ? {
+                        background: "var(--accent-soft)",
+                        boxShadow: "inset 0 0 0 1px var(--accent)",
+                      }
+                    : undefined
                 }
-                const rect = e.currentTarget.getBoundingClientRect();
-                const pickerW = 240;
-                const left = Math.max(
-                  12,
-                  Math.min(
-                    rect.left + rect.width / 2 - pickerW / 2,
-                    window.innerWidth - pickerW - 12,
-                  ),
-                );
-                const top =
-                  rect.top >= 58
-                    ? rect.top - 48
-                    : Math.min(window.innerHeight - 52, rect.bottom + 8);
-                setMenuPos(null);
-                setPickerPos({ left, top });
-              }}
-              title={t("reactTitle")}
-              className="rounded-full p-1.5 hover:opacity-80"
-              style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-            >
-              <Smile className="h-3.5 w-3.5" />
-            </button>
-          </div>
+              >
+                <EmojiGlyph emoji={emoji} size={15} />
+              </button>
+            );
+          })}
+          <button
+            ref={moreReactBtnRef}
+            type="button"
+            data-testid="msg-more-reactions-btn"
+            aria-label={t("moreReactionsTitle")}
+            aria-haspopup="dialog"
+            aria-expanded={Boolean(pickerPos)}
+            title={t("moreReactionsTitle")}
+            onMouseEnter={() => schedulePopoverOpen(moreReactBtnRef.current)}
+            onMouseLeave={() => schedulePopoverClose()}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (pickerPos) {
+                if (
+                  shouldToggleCloseReactionPopoverOnClick(
+                    true,
+                    popoverHoverOpenedAtRef.current,
+                    Date.now(),
+                  )
+                ) {
+                  closeReactionPopover();
+                } else {
+                  popoverHoverOpenedAtRef.current = null;
+                }
+                return;
+              }
+              openReactionPopover(e.currentTarget, false);
+            }}
+            className="hover-surface inline-flex h-6 w-6 items-center justify-center rounded-full transition"
+            style={{
+              color: pickerPos ? "var(--accent)" : "var(--text-secondary)",
+              background: pickerPos ? "var(--accent-soft)" : undefined,
+            }}
+          >
+            <ChevronDown
+              className={`h-3.5 w-3.5 transition-transform duration-150 ${
+                pickerPos ? "rotate-180" : ""
+              }`}
+            />
+          </button>
         </div>
       )}
 
@@ -1068,41 +1368,271 @@ export const MessageBubble = memo(function MessageBubble({
         createPortal(
           <div
             data-teza-floating-popup="true"
+            data-testid="reaction-picker-popover"
+            role="dialog"
+            aria-label={t("moreReactionsTitle")}
             onClick={(e) => e.stopPropagation()}
-            className="fixed z-[80] flex items-center gap-1 rounded-full px-2 py-1 shadow-xl"
+            onDoubleClick={(e) => e.stopPropagation()}
+            onMouseEnter={() => {
+              clearPopoverTimers();
+              if (hoverHideTimerRef.current !== null) {
+                window.clearTimeout(hoverHideTimerRef.current);
+                hoverHideTimerRef.current = null;
+              }
+            }}
+            onMouseLeave={() => schedulePopoverClose()}
+            className="teza-anim-pop fixed z-[80] flex flex-col overflow-visible"
             style={{
               left: `${pickerPos.left}px`,
               top: `${pickerPos.top}px`,
-              background: "var(--bg-panel-solid)",
-              border: "1px solid var(--border-subtle)",
+              width: `${pickerPos.width}px`,
+              maxHeight: `${pickerPos.maxHeight}px`,
             }}
           >
-            {QUICK_REACTION_EMOJIS.map((emoji) => {
-              const active = visibleReactions.some((r) => r.emoji === emoji && r.me);
-              return (
-                <button
-                  key={emoji}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => {
-                    onReact(msg, emoji);
-                    setPickerPos(null);
+            {/* Invisible hover-bridge across the 8px anchor gap so gliding into the panel never auto-closes */}
+            <div
+              aria-hidden="true"
+              className={`pointer-events-auto absolute inset-x-0 h-3 ${
+                pickerPos.placement === "above" ? "-bottom-2.5" : "-top-2.5"
+              }`}
+            />
+            <div
+              className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl shadow-2xl"
+              style={{
+                maxHeight: `${pickerPos.maxHeight}px`,
+                background: "var(--bg-panel-solid)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+            {/* Top classic 6 Zalo quick reaction strip */}
+            <div
+              className="flex items-center justify-between gap-1 border-b px-2.5 py-2"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              {PINNED_POPOVER_REACTIONS.map((emoji) => {
+                const active = visibleReactions.some((r) => r.emoji === emoji && r.me);
+                return (
+                  <button
+                    key={emoji}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => handlePickReaction(emoji)}
+                    title={active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })}
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-full transition-transform duration-150 hover:scale-125 active:scale-95"
+                    style={
+                      active
+                        ? {
+                            background: "var(--accent-soft)",
+                            boxShadow: "inset 0 0 0 1px var(--accent)",
+                          }
+                        : undefined
+                    }
+                  >
+                    <EmojiGlyph emoji={emoji} size={20} />
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Compact keyword search */}
+            <div
+              className="border-b px-2.5 py-1.5"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <div
+                className="flex items-center gap-1.5 rounded-lg px-2 py-1"
+                style={{
+                  background: "var(--bg-input)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <Search className="h-3.5 w-3.5 shrink-0 opacity-65" />
+                <input
+                  type="text"
+                  value={reactionSearch}
+                  onChange={(e) => setReactionSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !isImeComposingEvent(e)) {
+                      if (reactionSearchResults.length > 0) {
+                        e.preventDefault();
+                        handlePickReaction(reactionSearchResults[0]);
+                      }
+                    }
                   }}
-                  title={active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })}
-                  className="inline-flex items-center justify-center rounded-full p-1 text-sm transition hover:scale-125"
-                  style={
-                    active
-                      ? {
-                          background: "rgba(56, 189, 248, 0.24)",
-                          outline: "1px solid var(--accent)",
-                        }
-                      : undefined
-                  }
-                >
-                  <EmojiGlyph emoji={emoji} size={18} />
-                </button>
-              );
-            })}
+                  placeholder={t("reactionSearchPlaceholder")}
+                  aria-label={t("reactionSearchPlaceholder")}
+                  className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+                  style={{ color: "var(--text-primary)" }}
+                />
+                {reactionSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setReactionSearch("")}
+                    aria-label={t("clearEmojiSearchLabel")}
+                    className="rounded-full p-0.5 opacity-70 transition hover:opacity-100"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Scrollable rich reaction catalog */}
+            <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2">
+              {reactionSearch.trim() ? (
+                reactionSearchResults.length > 0 ? (
+                  <div className="grid grid-cols-8 gap-0.5">
+                    {reactionSearchResults.map((emoji) => {
+                      const active = visibleReactions.some((r) => r.emoji === emoji && r.me);
+                      return (
+                        <button
+                          key={`search-${emoji}`}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => handlePickReaction(emoji)}
+                          title={
+                            active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })
+                          }
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 hover:bg-white/10 active:scale-95"
+                          style={
+                            active
+                              ? {
+                                  background: "var(--accent-soft)",
+                                  boxShadow: "inset 0 0 0 1px var(--accent)",
+                                }
+                              : undefined
+                          }
+                        >
+                          <EmojiGlyph emoji={emoji} size={19} />
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div
+                    className="py-6 text-center text-xs"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {t("noEmojiFound")}
+                  </div>
+                )
+              ) : (
+                <div className="space-y-2.5">
+                  {recentReactions.length > 0 && (
+                    <div>
+                      <div
+                        className="mb-1 px-0.5 text-[10.5px] font-semibold uppercase tracking-wide"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {t("recentUsedLabel")}
+                      </div>
+                      <div className="grid grid-cols-8 gap-0.5">
+                        {recentReactions.slice(0, 8).map((emoji) => {
+                          const active = visibleReactions.some((r) => r.emoji === emoji && r.me);
+                          return (
+                            <button
+                              key={`recent-${emoji}`}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => handlePickReaction(emoji)}
+                              title={
+                                active
+                                  ? t("reactToggleRemoveTitle")
+                                  : t("reactWithTitle", { emoji })
+                              }
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 hover:bg-white/10 active:scale-95"
+                              style={
+                                active
+                                  ? {
+                                      background: "var(--accent-soft)",
+                                      boxShadow: "inset 0 0 0 1px var(--accent)",
+                                    }
+                                  : undefined
+                              }
+                            >
+                              <EmojiGlyph emoji={emoji} size={19} />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <div>
+                    <div
+                      className="mb-1 px-0.5 text-[10.5px] font-semibold uppercase tracking-wide"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {t("reactionSectionZaloNative")}
+                    </div>
+                    <div className="grid grid-cols-8 gap-0.5">
+                      {ZALO_NATIVE_REACTION_EMOJIS.map((emoji) => {
+                        const active = visibleReactions.some((r) => r.emoji === emoji && r.me);
+                        return (
+                          <button
+                            key={`native-${emoji}`}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => handlePickReaction(emoji)}
+                            title={
+                              active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })
+                            }
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 hover:bg-white/10 active:scale-95"
+                            style={
+                              active
+                                ? {
+                                    background: "var(--accent-soft)",
+                                    boxShadow: "inset 0 0 0 1px var(--accent)",
+                                  }
+                                : undefined
+                            }
+                          >
+                            <EmojiGlyph emoji={emoji} size={19} />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div
+                      className="mb-1 px-0.5 text-[10.5px] font-semibold uppercase tracking-wide"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {t("reactionSectionExtended")}
+                    </div>
+                    <div className="grid grid-cols-8 gap-0.5">
+                      {EXTENDED_REACTION_EMOJIS.map((emoji) => {
+                        const active = visibleReactions.some((r) => r.emoji === emoji && r.me);
+                        return (
+                          <button
+                            key={`ext-${emoji}`}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => handlePickReaction(emoji)}
+                            title={
+                              active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })
+                            }
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 hover:bg-white/10 active:scale-95"
+                            style={
+                              active
+                                ? {
+                                    background: "var(--accent-soft)",
+                                    boxShadow: "inset 0 0 0 1px var(--accent)",
+                                  }
+                                : undefined
+                            }
+                          >
+                            <EmojiGlyph emoji={emoji} size={19} />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+            </div>
           </div>,
           document.body,
         )}
@@ -1111,7 +1641,11 @@ export const MessageBubble = memo(function MessageBubble({
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
+          window.dispatchEvent(new CustomEvent("teza:close-msg-popups", { detail: msg.msg_id }));
+          clearPopoverTimers();
+          popoverHoverOpenedAtRef.current = null;
           setPickerPos(null);
+          setReactionSearch("");
           const menuW = hasBlockStickerActions ? 256 : 210;
           const maxMenuH = Math.max(120, window.innerHeight - 16);
           const menuH = Math.min(hasBlockStickerActions ? 470 : 390, maxMenuH);
@@ -1119,13 +1653,6 @@ export const MessageBubble = memo(function MessageBubble({
             x: Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8)),
             y: Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8)),
           });
-        }}
-        onDoubleClick={(e) => {
-          if (selectMode || msg.is_recalled || msg.send_status) return;
-          if ((window.getSelection()?.toString().trim().length ?? 0) > 0) return;
-          const el = e.target instanceof Element ? e.target : null;
-          if (el?.closest("a, button, input, textarea, audio, video")) return;
-          onReply(msg);
         }}
         className={`selectable-text wrap-anywhere relative order-2 min-w-0 max-w-[72%] transition ${
           isPlainSticker
@@ -1272,7 +1799,14 @@ export const MessageBubble = memo(function MessageBubble({
               <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/30">
                 <span className="inline-flex items-center gap-1.5 rounded-full bg-black/70 px-3 py-1 text-xs font-medium text-white shadow">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  <span>{t("sendingStatus")}</span>
+                  <span>
+                    {msg.send_retry_attempt && msg.send_retry_max
+                      ? t("retryingSendStatus", {
+                          attempt: msg.send_retry_attempt,
+                          max: msg.send_retry_max,
+                        })
+                      : t("sendingStatus")}
+                  </span>
                 </span>
               </span>
             )}
@@ -1293,7 +1827,12 @@ export const MessageBubble = memo(function MessageBubble({
                 {msg.attachment_name || t("photoAlt")}
               </div>
               <div className="text-[11.5px] opacity-80" style={{ color: "var(--text-secondary)" }}>
-                {t("sendingStatus")}
+                {msg.send_retry_attempt && msg.send_retry_max
+                  ? t("retryingSendStatus", {
+                      attempt: msg.send_retry_attempt,
+                      max: msg.send_retry_max,
+                    })
+                  : t("sendingStatus")}
               </div>
             </div>
           </div>
