@@ -16,6 +16,8 @@ export interface ThreadDeltaPatch {
   is_muted?: boolean;
   muted_until_ts?: number;
   is_archived?: boolean;
+  is_hidden?: boolean;
+  is_low_priority?: boolean;
   last_read_in_ts?: number;
   peer_read_ts?: number;
 }

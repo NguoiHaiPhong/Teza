@@ -595,17 +595,24 @@ export function extractFirstUrl(text: string): string | null {
   return hit?.url ?? null;
 }
 
+export function isValidHiddenPin(pin: string): boolean {
+  return /^\d{4}$/.test(pin);
+}
+
 export function filterThreadsByFolder(
   threads: ThreadDto[],
   selection: string,
   customFolders: ChatFolderDto[],
   nowMs = Date.now(),
 ): ThreadDto[] {
+  const nonHidden = threads.filter((t) => !t.is_hidden);
   if (selection === "archived") {
-    return threads.filter((t) => Boolean(t.is_archived));
+    return nonHidden.filter((t) => Boolean(t.is_archived));
   }
-  const active = threads.filter((t) => !t.is_archived);
+  const active = nonHidden.filter((t) => !t.is_archived);
   if (selection === "all") return active;
+  if (selection === "priority") return active.filter((t) => !t.is_low_priority);
+  if (selection === "low_priority") return active.filter((t) => Boolean(t.is_low_priority));
   if (selection === "unread") return active.filter((t) => t.unread_count > 0);
   if (selection === "direct" || selection === "group" || selection === "cloud") {
     return active.filter((t) => t.kind === selection);
@@ -817,10 +824,16 @@ export function resolveFolderForOpenedThread(
     return currentFolder;
   }
   const target = threads.find((t) => t.id === targetThreadId);
+  if (target?.is_hidden) {
+    return currentFolder;
+  }
   if (target?.is_archived) {
     return "archived";
   }
-  return "all";
+  if (target?.is_low_priority) {
+    return "low_priority";
+  }
+  return "priority";
 }
 
 export function computeThreadRenderLimitForTarget(

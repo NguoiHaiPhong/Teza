@@ -18,6 +18,8 @@ pub enum ThreadKind {
 #[serde(rename_all = "snake_case")]
 pub enum FolderFilter {
     All,
+    Priority,
+    LowPriority,
     Unread,
     Direct,
     Group,
@@ -43,6 +45,10 @@ pub struct ThreadDto {
     pub muted_until_ts: i64,
     #[serde(default)]
     pub is_archived: bool,
+    #[serde(default)]
+    pub is_hidden: bool,
+    #[serde(default)]
+    pub is_low_priority: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

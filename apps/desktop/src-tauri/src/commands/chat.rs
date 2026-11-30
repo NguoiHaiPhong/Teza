@@ -665,6 +665,126 @@ pub(crate) async fn thread_toggle_archive(
 }
 
 #[tauri::command]
+pub(crate) async fn thread_toggle_hidden(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    hidden: bool,
+) -> Result<(), String> {
+    {
+        let store = state.store.lock().await;
+        if hidden && !store.has_hidden_pin().map_err(|e| e.to_string())? {
+            return Err("Chưa đặt mã PIN 4 số cho trò chuyện ẩn".to_string());
+        }
+        store
+            .set_thread_hidden(&thread_id, hidden)
+            .map_err(|e| e.to_string())?;
+    }
+    emit_core_delta(
+        &app,
+        &state.account,
+        vec![CoreDeltaOp::ThreadPatch {
+            thread_id,
+            patch: ThreadDeltaPatch {
+                is_hidden: Some(hidden),
+                ..Default::default()
+            },
+        }],
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn thread_toggle_low_priority(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    low_priority: bool,
+) -> Result<(), String> {
+    {
+        let store = state.store.lock().await;
+        store
+            .set_thread_low_priority(&thread_id, low_priority)
+            .map_err(|e| e.to_string())?;
+    }
+    emit_core_delta(
+        &app,
+        &state.account,
+        vec![CoreDeltaOp::ThreadPatch {
+            thread_id,
+            patch: ThreadDeltaPatch {
+                is_low_priority: Some(low_priority),
+                ..Default::default()
+            },
+        }],
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn hidden_pin_has(state: State<'_, AppState>) -> Result<bool, String> {
+    let store = state.store.lock().await;
+    store.has_hidden_pin().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn hidden_pin_set(
+    state: State<'_, AppState>,
+    pin: String,
+) -> Result<(), String> {
+    let store = state.store.lock().await;
+    store.set_hidden_pin(&pin).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn hidden_pin_verify(
+    state: State<'_, AppState>,
+    pin: String,
+) -> Result<bool, String> {
+    let store = state.store.lock().await;
+    store.verify_hidden_pin(&pin).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn hidden_pin_change(
+    state: State<'_, AppState>,
+    current_pin: String,
+    new_pin: String,
+) -> Result<bool, String> {
+    let store = state.store.lock().await;
+    store
+        .change_hidden_pin(&current_pin, &new_pin)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn hidden_pin_reset(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    let unhidden = {
+        let store = state.store.lock().await;
+        store
+            .reset_hidden_pin_and_unhide_all()
+            .map_err(|e| e.to_string())?
+    };
+    if !unhidden.is_empty() {
+        let ops = unhidden
+            .iter()
+            .map(|tid| CoreDeltaOp::ThreadPatch {
+                thread_id: tid.clone(),
+                patch: ThreadDeltaPatch {
+                    is_hidden: Some(false),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        emit_core_delta(&app, &state.account, ops);
+    }
+    Ok(unhidden)
+}
+
+#[tauri::command]
 pub(crate) async fn thread_delete_history(
     app: AppHandle,
     state: State<'_, AppState>,

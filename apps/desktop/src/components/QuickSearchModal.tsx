@@ -45,14 +45,27 @@ export function QuickSearchModal({
   const [activeIndex, setActiveIndex] = useState(0);
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
+  const hiddenThreadIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const th of threads) {
+      if (th.is_hidden) set.add(th.id);
+    }
+    return set;
+  }, [threads]);
+
   const trimmedQuery = query.trim();
   const resultsAreFresh = Boolean(trimmedQuery) && resultsQuery === trimmedQuery;
-  const freshResults = resultsAreFresh ? results : [];
+  const freshResults = useMemo(
+    () => (resultsAreFresh ? results.filter((hit) => !hiddenThreadIds.has(hit.thread_id)) : []),
+    [resultsAreFresh, results, hiddenThreadIds],
+  );
 
   const threadTitleMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const th of threads) {
-      map.set(th.id, th.title);
+      if (!th.is_hidden) {
+        map.set(th.id, th.title);
+      }
     }
     return map;
   }, [threads]);
@@ -62,7 +75,11 @@ export function QuickSearchModal({
   const matchedThreads = useMemo(() => {
     if (!trimmedQuery || !onSelectThread) return [];
     return threads
-      .filter((th) => matchesSearchQuery(`${th.title}\n${th.last_preview}\n${th.id}`, trimmedQuery))
+      .filter(
+        (th) =>
+          !th.is_hidden &&
+          matchesSearchQuery(`${th.title}\n${th.last_preview}\n${th.id}`, trimmedQuery),
+      )
       .slice(0, 6);
   }, [threads, trimmedQuery, onSelectThread]);
 

@@ -516,3 +516,57 @@ test("isMessageMentioningMe and shouldNotifyMessage disable @all/@everyone/@mọ
     { showPopup: true, playSound: true },
   );
 });
+
+test("hidden conversations suppress notifications, sounds, and unread badge counts completely", () => {
+  const hiddenThread: ThreadDto = {
+    id: "u-secret",
+    title: "Bí mật",
+    avatar: "",
+    kind: "direct",
+    last_preview: "tin riêng tư",
+    last_ts: 1000,
+    unread_count: 7,
+    is_pinned: false,
+    is_muted: false,
+    is_hidden: true,
+  };
+  const visibleThread: ThreadDto = {
+    id: "u-normal",
+    title: "Lan",
+    avatar: "",
+    kind: "direct",
+    last_preview: "hi",
+    last_ts: 900,
+    unread_count: 2,
+    is_pinned: false,
+    is_muted: false,
+  };
+
+  assert.deepEqual(
+    shouldNotifyMessage({
+      msg: makeMsg({ thread_id: "u-secret", text: "@Tuan gấp lắm" }),
+      thread: hiddenThread,
+      isActiveThread: false,
+      windowFocused: false,
+      prefs: DEFAULT_NOTIFY_PREFS,
+      myUid: "u-me",
+      myName: "Tuan",
+    }),
+    { showPopup: false, playSound: false },
+  );
+
+  assert.equal(
+    computeTotalUnreadBadge([hiddenThread, visibleThread], {
+      badgeMode: "unread_messages",
+      includeMutedInBadge: true,
+    }),
+    2,
+  );
+  assert.equal(
+    computeTotalUnreadBadge([hiddenThread, visibleThread], {
+      badgeMode: "unread_chats",
+      includeMutedInBadge: true,
+    }),
+    1,
+  );
+});

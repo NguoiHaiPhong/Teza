@@ -17,8 +17,10 @@ import {
   AlertCircle,
   Archive,
   ArchiveRestore,
+  ArrowDownCircle,
   ArrowDownToLine,
   ArrowLeft,
+  ArrowUpCircle,
   AtSign,
   Bell,
   BellOff,
@@ -31,6 +33,8 @@ import {
   Clock,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileText,
   Flame,
   Folder,
@@ -136,6 +140,7 @@ import {
   formatDayLabel,
   formatThreadTime,
   getDisplayBodyText,
+  isValidHiddenPin,
   looksLikePhoneQuery,
   normalizeReactionEmoji,
   normalizeReactions,
@@ -195,6 +200,10 @@ import {
   FloatingDatePill,
   type FloatingDatePillHandle,
 } from "./components/FloatingDatePill";
+import {
+  HiddenChatPinModal,
+  type HiddenChatPinModalMode,
+} from "./components/HiddenChatPinModal";
 import {
   VirtualizedTimelineRows,
   type TimelineEntryMeta,
@@ -443,10 +452,9 @@ const TRANSLATE_LANG_OPTIONS = [
 ];
 
 const FOLDERS: { id: FolderFilter; labelKey: TranslationKey; icon: typeof MessageSquare }[] = [
+  { id: "priority", labelKey: "folderPriority", icon: Star },
+  { id: "low_priority", labelKey: "folderLowPriority", icon: ArrowDownCircle },
   { id: "all", labelKey: "folderAll", icon: MessagesSquare },
-  { id: "unread", labelKey: "folderUnread", icon: MessageSquare },
-  { id: "direct", labelKey: "folderDirect", icon: User },
-  { id: "group", labelKey: "folderGroup", icon: Users },
   { id: "cloud", labelKey: "folderCloud", icon: Bookmark },
 ];
 
@@ -480,13 +488,19 @@ export default function App() {
   const [syncing, setSyncing] = useState(false);
   const [toastError, setToastError] = useState<string | null>(null);
 
-  const [folder, setFolder] = useState<string>("all");
+  const [folder, setFolder] = useState<string>("priority");
   const [customFolders, setCustomFolders] = useState<ChatFolderDto[]>([]);
   const [folderModalOpen, setFolderModalOpen] = useState(false);
   const [editingFolder, setEditingFolder] = useState<ChatFolderDto | null>(null);
   const [folderMenu, setFolderMenu] = useState<{ folder: ChatFolderDto; x: number; y: number } | null>(
     null,
   );
+  const [hasHiddenPin, setHasHiddenPin] = useState(false);
+  const [hiddenPinSearchMatched, setHiddenPinSearchMatched] = useState(false);
+  const [hiddenPinModal, setHiddenPinModal] = useState<{
+    mode: HiddenChatPinModalMode;
+    targetThread?: ThreadDto | null;
+  } | null>(null);
   const threads = useChatThreads();
   const setThreads = chatStore.setThreads;
   const [filterText, setFilterText] = useState("");
@@ -686,7 +700,7 @@ export default function App() {
       if (!Array.isArray(parsed)) return [];
       return parsed.filter(
         (x): x is BuiltInRailFolderId =>
-          x === "unread" || x === "direct" || x === "group" || x === "cloud",
+          x === "low_priority" || x === "all" || x === "cloud",
       );
     } catch {
       return [];
@@ -986,6 +1000,7 @@ export default function App() {
       friendRequestsOpen ||
       Boolean(leaveGroupTarget) ||
       Boolean(deleteThreadTarget) ||
+      Boolean(hiddenPinModal) ||
       addMembersOpen ||
       createReminderOpen ||
       sendContactCardOpen ||
@@ -1476,7 +1491,7 @@ export default function App() {
         if (hasBlockingOverlayRef.current) return;
         const railIds: string[] = [
           ...FOLDERS.filter(
-            (item) => item.id === "all" || !hiddenBuiltInFoldersRef.current.includes(item.id),
+            (item) => item.id === "priority" || !hiddenBuiltInFoldersRef.current.includes(item.id),
           ).map((item) => item.id),
           ...customFoldersRef.current.map((cf) => `custom:${cf.id}`),
         ];
@@ -2307,7 +2322,10 @@ export default function App() {
     setThreadAutoTranslate({});
     setThreads([]);
     setCustomFolders([]);
-    setFolder("all");
+    setFolder("priority");
+    setHasHiddenPin(false);
+    setHiddenPinSearchMatched(false);
+    setHiddenPinModal(null);
     setMessages([]);
     setSelectedId(null);
     setReplyTo(null);
@@ -3354,7 +3372,13 @@ export default function App() {
         }
       }
       if (!selectedIdRef.current && list.length > 0) {
-        setSelectedId(list[0].id);
+        const firstVisible =
+          list.find((t) => !t.is_hidden && !t.is_archived && !t.is_low_priority) ??
+          list.find((t) => !t.is_hidden && !t.is_archived) ??
+          list.find((t) => !t.is_hidden);
+        if (firstVisible) {
+          setSelectedId(firstVisible.id);
+        }
       }
       if (notify) {
         showSocialNotice(tRef.current("syncThreadsDoneToast", { count: list.length }), "success");
@@ -4052,7 +4076,7 @@ export default function App() {
           if (!isBuzzMessage(msg)) {
             resetBuzzStreak(buzzStreaksRef.current, msg.thread_id);
           }
-          if (!msg.is_outgoing && isBuzzMessage(msg) && prefs.buzz) {
+          if (!msg.is_outgoing && isBuzzMessage(msg) && prefs.buzz && !matchedThread?.is_hidden) {
             if (!threadMuted && isRecent) {
               const streak = recordIncomingBuzz(
                 buzzStreaksRef.current,
@@ -4491,15 +4515,57 @@ export default function App() {
     void bridge.listThreads("all").then((list) => {
       setThreads(list);
       if (!selectedIdRef.current && list.length > 0) {
-        setSelectedId(list[0].id);
+        const firstVisible =
+          list.find((t) => !t.is_hidden && !t.is_archived && !t.is_low_priority) ??
+          list.find((t) => !t.is_hidden && !t.is_archived) ??
+          list.find((t) => !t.is_hidden);
+        if (firstVisible) {
+          setSelectedId(firstVisible.id);
+        }
       }
     });
     void bridge
       .listChatFolders()
       .then(setCustomFolders)
       .catch(() => undefined);
+    void bridge
+      .hasHiddenPin()
+      .then(setHasHiddenPin)
+      .catch(() => undefined);
     void refreshFriendRequestsCount();
   }, [authed, refreshFriendRequestsCount]);
+
+  useEffect(() => {
+    const q = filterText.trim();
+    if (!authed || !hasHiddenPin || !isValidHiddenPin(q)) {
+      setHiddenPinSearchMatched(false);
+      return;
+    }
+    let cancelled = false;
+    void bridge
+      .verifyHiddenPin(q)
+      .then((matched) => {
+        if (!cancelled) setHiddenPinSearchMatched(matched);
+      })
+      .catch(() => {
+        if (!cancelled) setHiddenPinSearchMatched(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authed, hasHiddenPin, filterText]);
+
+  useEffect(() => {
+    if (!effectiveLocked) return;
+    setHiddenPinSearchMatched(false);
+    const curId = selectedIdRef.current;
+    if (curId) {
+      const cur = threadsRef.current.find((t) => t.id === curId);
+      if (cur?.is_hidden) {
+        setSelectedId(null);
+      }
+    }
+  }, [effectiveLocked]);
 
   useEffect(() => {
     if (!authed) return;
@@ -5297,19 +5363,40 @@ export default function App() {
     [selectedId, messages, jumpToMsg, showError, leaveWebApps, selectAndRevealThread],
   );
 
+  const hiddenThreads = useMemo(
+    () => threads.filter((t) => Boolean(t.is_hidden)).sort(compareThreads),
+    [threads],
+  );
+
+  const nonHiddenThreads = useMemo(
+    () => threads.filter((t) => !t.is_hidden),
+    [threads],
+  );
+
   const visibleThreads = useMemo(() => {
     const q = filterText.trim();
+    if (hiddenPinSearchMatched && isValidHiddenPin(q)) {
+      return hiddenThreads;
+    }
     const byFolder =
-      q && folder === "all"
-        ? threads
-        : filterThreadsByFolder(threads, folder, customFolders, muteTickNow);
+      q && (folder === "priority" || folder === "all")
+        ? nonHiddenThreads
+        : filterThreadsByFolder(nonHiddenThreads, folder, customFolders, muteTickNow);
     const base = q
       ? byFolder.filter((t) =>
           matchesSearchQuery(`${t.title}\n${t.last_preview}\n${t.id}`, q),
         )
       : [...byFolder];
     return base.sort(compareThreads);
-  }, [threads, folder, customFolders, filterText, muteTickNow]);
+  }, [
+    nonHiddenThreads,
+    hiddenThreads,
+    hiddenPinSearchMatched,
+    folder,
+    customFolders,
+    filterText,
+    muteTickNow,
+  ]);
   visibleThreadsRef.current = visibleThreads;
 
   useEffect(() => {
@@ -5586,7 +5673,7 @@ export default function App() {
   }, [datePickerOpen]);
 
   const archivedThreads = useMemo(
-    () => threads.filter((t) => Boolean(t.is_archived)).sort(compareThreads),
+    () => threads.filter((t) => Boolean(t.is_archived) && !t.is_hidden).sort(compareThreads),
     [threads],
   );
 
@@ -5600,7 +5687,7 @@ export default function App() {
   );
 
   const visibleBuiltInFolders = useMemo(
-    () => FOLDERS.filter((item) => item.id === "all" || !hiddenBuiltInFolders.includes(item.id)),
+    () => FOLDERS.filter((item) => item.id === "priority" || !hiddenBuiltInFolders.includes(item.id)),
     [hiddenBuiltInFolders],
   );
 
@@ -5617,7 +5704,7 @@ export default function App() {
         return next;
       });
       if (folderRef.current === id) {
-        setFolder("all");
+        setFolder("priority");
       }
     },
     [],
@@ -5915,10 +6002,10 @@ export default function App() {
       );
       if (!archived && folderRef.current === "archived") {
         const remaining = threadsRef.current.filter(
-          (t) => t.id !== target.id && Boolean(t.is_archived),
+          (t) => t.id !== target.id && Boolean(t.is_archived) && !t.is_hidden,
         ).length;
         if (remaining === 0) {
-          setFolder("all");
+          setFolder("priority");
         }
       }
       if (!silent) {
@@ -5933,6 +6020,105 @@ export default function App() {
           },
         );
       }
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleToggleLowPriority = async (
+    target: ThreadDto,
+    lowPriority: boolean,
+    silent = false,
+  ) => {
+    try {
+      await bridge.toggleLowPriority(target.id, lowPriority);
+      setThreads((prev) =>
+        prev.map((t) => (t.id === target.id ? { ...t, is_low_priority: lowPriority } : t)),
+      );
+      if (!silent) {
+        showSocialNotice(
+          tRef.current(
+            lowPriority ? "movedToLowPriorityToast" : "movedToPriorityToast",
+            { name: target.title },
+          ),
+          "info",
+          {
+            label: tRef.current("undoBtn"),
+            onClick: () => void handleToggleLowPriority(target, !lowPriority, true),
+          },
+        );
+      }
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleToggleHidden = async (target: ThreadDto, hidden: boolean) => {
+    try {
+      await bridge.toggleHidden(target.id, hidden);
+      setThreads((prev) =>
+        prev.map((t) => (t.id === target.id ? { ...t, is_hidden: hidden } : t)),
+      );
+      if (hidden && selectedIdRef.current === target.id) {
+        setSelectedId(null);
+        setActiveThreadRootId(null);
+        setMobilePane("list");
+      }
+      showSocialNotice(
+        tRef.current(hidden ? "threadHiddenToast" : "threadUnhiddenToast", {
+          name: target.title,
+        }),
+        "info",
+      );
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleRequestHideThread = (target: ThreadDto) => {
+    if (target.is_hidden) {
+      void handleToggleHidden(target, false);
+      return;
+    }
+    if (!hasHiddenPin) {
+      setHiddenPinModal({ mode: "setup", targetThread: target });
+      return;
+    }
+    void handleToggleHidden(target, true);
+  };
+
+  const handleSubmitSetupHiddenPin = async (pin: string) => {
+    await bridge.setHiddenPin(pin);
+    setHasHiddenPin(true);
+    const pendingThread = hiddenPinModal?.targetThread;
+    if (pendingThread) {
+      await handleToggleHidden(pendingThread, true);
+    } else {
+      showSocialNotice(tRef.current("hiddenPinSavedToast"), "success");
+    }
+  };
+
+  const handleSubmitChangeHiddenPin = async (currentPin: string, newPin: string) => {
+    const ok = await bridge.changeHiddenPin(currentPin, newPin);
+    if (ok) {
+      setHasHiddenPin(true);
+      showSocialNotice(tRef.current("hiddenPinChangedToast"), "success");
+    }
+    return ok;
+  };
+
+  const handleResetHiddenPin = async () => {
+    try {
+      const unhiddenIds = await bridge.resetHiddenPin();
+      setHasHiddenPin(false);
+      setHiddenPinSearchMatched(false);
+      if (unhiddenIds.length > 0) {
+        const unhiddenSet = new Set(unhiddenIds);
+        setThreads((prev) =>
+          prev.map((t) => (unhiddenSet.has(t.id) ? { ...t, is_hidden: false } : t)),
+        );
+      }
+      showSocialNotice(tRef.current("hiddenPinResetToast"), "info");
     } catch (err) {
       showError(err);
     }
@@ -8569,7 +8755,7 @@ export default function App() {
             open={folderModalOpen}
             isLocked={effectiveLocked}
             folders={customFolders}
-            threads={threads}
+            threads={nonHiddenThreads}
             initialEditingFolder={editingFolder}
             onClose={() => {
               setFolderModalOpen(false);
@@ -8583,7 +8769,7 @@ export default function App() {
               const updated = await bridge.deleteChatFolder(folderId);
               setCustomFolders(updated);
               if (folder === `custom:${folderId}`) {
-                setFolder("all");
+                setFolder("priority");
               }
             }}
             onReorderFolders={async (orderedIds) => {
@@ -8638,9 +8824,9 @@ export default function App() {
             onTestSound={() => playMessageSound(true)}
             onTestNotification={() => {
               const sampleThread =
-                threads.find((t) => t.id === selectedId) ??
-                threads.find((t) => t.kind !== "cloud") ??
-                threads[0];
+                nonHiddenThreads.find((t) => t.id === selectedId) ??
+                nonHiddenThreads.find((t) => t.kind !== "cloud") ??
+                nonHiddenThreads[0];
               const sampleMsg: MessageDto = {
                 msg_id: `preview-${Date.now()}`,
                 thread_id: sampleThread?.id || "cloud-me",
@@ -8694,9 +8880,14 @@ export default function App() {
             onLockNow={() => {
               if (passcodeCfg.enabled) setIsLocked(true);
             }}
+            hasHiddenPin={hasHiddenPin}
+            hiddenThreadsCount={hiddenThreads.length}
+            onOpenSetupHiddenPin={() => setHiddenPinModal({ mode: "setup", targetThread: null })}
+            onOpenChangeHiddenPin={() => setHiddenPinModal({ mode: "change" })}
+            onResetHiddenPin={handleResetHiddenPin}
             translateCfg={translateCfg}
             onOpenTranslateModal={() => setTranslateModalOpen(true)}
-            threads={threads}
+            threads={nonHiddenThreads}
             aiConfig={aiConfig}
             onAiConfigChange={(cfg) => {
               aiConfigRef.current = cfg;
@@ -8805,7 +8996,7 @@ export default function App() {
           <ScheduledMessagesModal
             open={scheduledModalOpen}
             isLocked={effectiveLocked}
-            threads={threads}
+            threads={nonHiddenThreads}
             schedules={schedules}
             loading={schedulesLoading}
             initialThreadId={scheduledInitialThreadId}
@@ -8839,6 +9030,14 @@ export default function App() {
           />
         </Suspense>
       )}
+      <HiddenChatPinModal
+        open={Boolean(hiddenPinModal)}
+        mode={hiddenPinModal?.mode ?? "setup"}
+        targetThread={hiddenPinModal?.targetThread ?? null}
+        onClose={() => setHiddenPinModal(null)}
+        onSubmitSetup={handleSubmitSetupHiddenPin}
+        onSubmitChange={handleSubmitChangeHiddenPin}
+      />
     </>
   );
 
@@ -9039,7 +9238,7 @@ export default function App() {
                     className={
                       isTextOnly
                         ? "min-w-0 flex-1 truncate text-left leading-tight"
-                        : "max-w-full truncate px-0.5"
+                        : "line-clamp-2 max-w-full px-0.5 text-center text-[11px] leading-[1.15]"
                     }
                   >
                     {itemLabel}
@@ -9103,7 +9302,7 @@ export default function App() {
                     className={
                       isTextOnly
                         ? "min-w-0 flex-1 truncate text-left leading-tight"
-                        : "max-w-full truncate px-0.5"
+                        : "line-clamp-2 max-w-full px-0.5 text-center text-[11px] leading-[1.15]"
                     }
                   >
                     {cf.name}
@@ -9615,7 +9814,47 @@ export default function App() {
             }
           }}
         >
-          {folder === "archived" && (
+          {hiddenPinSearchMatched && isValidHiddenPin(filterText.trim()) && (
+            <div
+              data-testid="hidden-chats-banner"
+              className="mb-2 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
+              style={{
+                background: "var(--accent-soft)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              {layout.mode === "compact" ? (
+                <button
+                  type="button"
+                  onClick={() => setFilterText("")}
+                  title={t("hideHiddenChatsAgain")}
+                  className="flex w-full items-center justify-center py-0.5"
+                  style={{ color: "var(--accent)" }}
+                >
+                  <Lock className="h-4 w-4" />
+                </button>
+              ) : (
+                <>
+                  <div className="flex min-w-0 items-center gap-2 font-semibold" style={{ color: "var(--accent)" }}>
+                    <Lock className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">
+                      {t("hiddenChatsBannerTitle", { count: hiddenThreads.length })}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setFilterText("")}
+                    className="shrink-0 rounded-lg px-2 py-1 font-medium transition hover:opacity-85"
+                    style={{ background: "var(--bg-panel-solid)", color: "var(--text-primary)" }}
+                  >
+                    {t("hideHiddenChatsAgain")}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
+          {folder === "archived" && !hiddenPinSearchMatched && (
             <div
               className="mb-2 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
               style={{
@@ -9626,8 +9865,8 @@ export default function App() {
               {layout.mode === "compact" ? (
                 <button
                   type="button"
-                  onClick={() => setFolder("all")}
-                  title={t("backToAllThreads")}
+                  onClick={() => setFolder("priority")}
+                  title={t("backToPriorityThreads")}
                   className="flex w-full items-center justify-center py-0.5"
                   style={{ color: "var(--accent)" }}
                 >
@@ -9643,7 +9882,7 @@ export default function App() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setFolder("all")}
+                    onClick={() => setFolder("priority")}
                     className="shrink-0 rounded-lg px-2 py-1 font-medium transition hover:opacity-85"
                     style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
                   >
@@ -9657,7 +9896,9 @@ export default function App() {
           {(showTezaAiCard ||
             pendingAiApprovals.length > 0 ||
             aiIsStreaming ||
-            aiUnreadCompletedCount > 0) && folder === "all" && !filterText.trim() && (
+            aiUnreadCompletedCount > 0) &&
+            (folder === "priority" || folder === "all") &&
+            !filterText.trim() && (
             layout.mode === "compact" ? (
               <button
                 type="button"
@@ -9808,7 +10049,7 @@ export default function App() {
             )
           )}
 
-          {folder === "all" && !filterText.trim() && archivedThreads.length > 0 && (
+          {(folder === "priority" || folder === "all") && !filterText.trim() && archivedThreads.length > 0 && (
             layout.mode === "compact" ? (
               <button
                 type="button"
@@ -9880,13 +10121,15 @@ export default function App() {
             <div className="px-4 py-12 text-center text-[13px]" style={{ color: "var(--text-secondary)" }}>
               {layout.mode === "compact"
                 ? t("emptyCompact")
-                : filterText.trim()
-                  ? t("emptySearch")
-                  : folder === "archived"
-                    ? t("emptyArchived")
-                    : folder === "unread"
-                      ? t("emptyUnread")
-                      : t("emptyThreads")}
+                : hiddenPinSearchMatched
+                  ? t("emptyHiddenThreads")
+                  : filterText.trim()
+                    ? t("emptySearch")
+                    : folder === "archived"
+                      ? t("emptyArchived")
+                      : folder === "low_priority"
+                        ? t("emptyLowPriority")
+                        : t("emptyThreads")}
             </div>
           ) : (
             visibleThreads.slice(0, threadRenderLimit).map((thread) => {
@@ -10035,6 +10278,29 @@ export default function App() {
                         >
                           {thread.title}
                         </span>
+                        {thread.is_hidden && (
+                          <span
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
+                            style={{
+                              background: active ? "rgba(255,255,255,0.2)" : "var(--accent-soft)",
+                              color: active ? "var(--text-on-active)" : "var(--accent)",
+                            }}
+                          >
+                            <EyeOff className="h-2.5 w-2.5" />
+                            {t("hiddenBadge")}
+                          </span>
+                        )}
+                        {thread.is_low_priority && !thread.is_hidden && folder === "all" && (
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
+                            style={{
+                              background: active ? "rgba(255,255,255,0.2)" : "var(--bg-surface)",
+                              color: active ? "var(--text-on-active)" : "var(--text-secondary)",
+                            }}
+                          >
+                            {t("lowPriorityBadge")}
+                          </span>
+                        )}
                         {thread.is_archived && folder !== "archived" && (
                           <span
                             className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
@@ -10470,7 +10736,21 @@ export default function App() {
                   />
                 )}
                 <div className="min-w-0">
-                  <h2 className="truncate text-[16px] font-semibold">{activeThread.title}</h2>
+                  <div className="flex items-center gap-1.5">
+                    <h2 className="truncate text-[16px] font-semibold">{activeThread.title}</h2>
+                    {activeThread.is_hidden && (
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleHidden(activeThread, false)}
+                        title={t("unhideThread")}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold transition hover:opacity-85"
+                        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                      >
+                        <EyeOff className="h-3 w-3" />
+                        <span>{t("hiddenBadge")}</span>
+                      </button>
+                    )}
+                  </div>
                   <p className="text-[13px]" style={{ color: "var(--text-secondary)" }}>
                     {activeThread.kind === "group"
                       ? (() => {
@@ -12108,6 +12388,48 @@ export default function App() {
             </div>
           )}
           <div className="my-1 h-px" style={{ background: "var(--border-subtle)" }} />
+          {!threadMenu.thread.is_archived && !threadMenu.thread.is_hidden && (
+            <button
+              type="button"
+              onClick={() => {
+                void handleToggleLowPriority(
+                  threadMenu.thread,
+                  !threadMenu.thread.is_low_priority,
+                );
+                setThreadMenu(null);
+              }}
+              className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
+            >
+              {threadMenu.thread.is_low_priority ? (
+                <>
+                  <ArrowUpCircle className="h-3.5 w-3.5" /> {t("moveToPriorityThread")}
+                </>
+              ) : (
+                <>
+                  <ArrowDownCircle className="h-3.5 w-3.5" /> {t("moveToLowPriorityThread")}
+                </>
+              )}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              const target = threadMenu.thread;
+              setThreadMenu(null);
+              handleRequestHideThread(target);
+            }}
+            className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
+          >
+            {threadMenu.thread.is_hidden ? (
+              <>
+                <Eye className="h-3.5 w-3.5" /> {t("unhideThread")}
+              </>
+            ) : (
+              <>
+                <EyeOff className="h-3.5 w-3.5" /> {t("hideThread")}
+              </>
+            )}
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -12257,7 +12579,7 @@ export default function App() {
                   setFolderMenuConfirmDelete(false);
                   void bridge.deleteChatFolder(fid).then((list) => {
                     setCustomFolders(list);
-                    if (folder === `custom:${fid}`) setFolder("all");
+                    if (folder === `custom:${fid}`) setFolder("priority");
                   });
                 }}
                 className="flex-1 rounded-lg bg-rose-600 px-2.5 py-1 text-center text-xs font-semibold text-white transition hover:bg-rose-500"
@@ -12293,7 +12615,7 @@ export default function App() {
           <QuickSearchModal
             open={quickSearchOpen}
             isLocked={effectiveLocked}
-            threads={threads}
+            threads={nonHiddenThreads}
             onClose={() => setQuickSearchOpen(false)}
             onSelectMessage={(hit) => void handleSelectSearchResult(hit)}
             onSelectThread={(threadId) => openThreadById(threadId)}
@@ -12312,7 +12634,7 @@ export default function App() {
             isLocked={effectiveLocked}
             threadId={activeThread.id}
             groupTitle={activeThread.title}
-            threads={threads}
+            threads={nonHiddenThreads}
             existingMemberIds={(activeThreadDetails?.members ?? activeMentionMembers).map((m) => m.id)}
             onClose={() => setAddMembersOpen(false)}
             onAdded={(res) => {
@@ -12398,7 +12720,7 @@ export default function App() {
         <Suspense fallback={null}>
           <ForwardModal
             messages={forwardMessages}
-            threads={threads}
+            threads={nonHiddenThreads}
             isLocked={effectiveLocked}
             onClose={() => setForwardMessages([])}
             onForwardTo={async (targetThreadIds, msgs) => {

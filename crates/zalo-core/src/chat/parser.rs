@@ -250,6 +250,8 @@ pub fn parse_friend_thread(v: &Value) -> Option<ThreadDto> {
         peer_read_ts: 0,
         muted_until_ts: 0,
         is_archived: false,
+        is_hidden: false,
+        is_low_priority: false,
     })
 }
 

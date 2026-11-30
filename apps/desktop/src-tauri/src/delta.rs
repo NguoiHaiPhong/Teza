@@ -32,6 +32,10 @@ pub struct ThreadDeltaPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_archived: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_hidden: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_low_priority: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_read_in_ts: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_read_ts: Option<i64>,
@@ -157,6 +161,8 @@ mod tests {
                         peer_read_ts: 0,
                         muted_until_ts: 0,
                         is_archived: false,
+                        is_hidden: false,
+                        is_low_priority: false,
                     }),
                 },
                 CoreDeltaOp::ThreadsInvalidate,

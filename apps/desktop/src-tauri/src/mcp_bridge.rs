@@ -2820,6 +2820,7 @@ async fn tool_list_threads(args: &Value, ctx: &McpServerContext) -> Result<(Stri
         store.list_threads(folder).map_err(|e| e.to_string())?
     };
 
+    threads.retain(|t| !t.is_hidden);
     if unread_only {
         threads.retain(|t| t.unread_count > 0);
     }
@@ -3032,9 +3033,10 @@ async fn tool_search_messages(
             .unwrap_or_default()
             .into_iter()
             .filter(|t| {
-                thread_filter
-                    .as_deref()
-                    .is_none_or(|tid| t.id == tid)
+                !t.is_hidden
+                    && thread_filter
+                        .as_deref()
+                        .is_none_or(|tid| t.id == tid)
                     && strip_vi_accents(&t.title).contains(&q_norm)
             })
             .take(20)
@@ -3067,6 +3069,7 @@ async fn tool_list_friends(args: &Value, ctx: &McpServerContext) -> Result<(Stri
             .list_threads(FolderFilter::Direct)
             .map_err(|e| e.to_string())?
             .iter()
+            .filter(|t| !t.is_hidden)
             .map(thread_summary_json)
             .collect()
     };
@@ -6316,6 +6319,8 @@ mod tests {
                     peer_read_ts: 0,
                     muted_until_ts: 0,
                     is_archived: false,
+                    is_hidden: false,
+                    is_low_priority: false,
                 })
                 .expect("upsert thread");
             store
@@ -6761,6 +6766,8 @@ mod tests {
                         peer_read_ts: 0,
                         muted_until_ts: 0,
                         is_archived: false,
+                    is_hidden: false,
+                    is_low_priority: false,
                     })
                     .expect("upsert thread");
             }

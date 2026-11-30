@@ -1,6 +1,7 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDownCircle,
   ArrowDownToLine,
   AtSign,
   Bell,
@@ -25,6 +26,7 @@ import {
   Lock,
   LogOut,
   MessageSquare,
+  MessagesSquare,
   Mic,
   Monitor,
   Network,
@@ -161,6 +163,11 @@ interface Props {
   passcodeCfg: PasscodeConfig;
   onUpdatePasscode: (next: PasscodeConfig) => void;
   onLockNow: () => void;
+  hasHiddenPin?: boolean;
+  hiddenThreadsCount?: number;
+  onOpenSetupHiddenPin?: () => void;
+  onOpenChangeHiddenPin?: () => void;
+  onResetHiddenPin?: () => Promise<void> | void;
   translateCfg: TranslateConfigSummary | null;
   onOpenTranslateModal: () => void;
   threads?: ThreadDto[];
@@ -323,6 +330,11 @@ export function SettingsModal({
   passcodeCfg,
   onUpdatePasscode,
   onLockNow,
+  hasHiddenPin = false,
+  hiddenThreadsCount = 0,
+  onOpenSetupHiddenPin,
+  onOpenChangeHiddenPin,
+  onResetHiddenPin,
   translateCfg,
   onOpenTranslateModal,
   threads = [],
@@ -373,6 +385,8 @@ export function SettingsModal({
   const [confirmPin, setConfirmPin] = useState("");
   const [pinBusy, setPinBusy] = useState(false);
   const [pinFeedback, setPinFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [confirmResetHiddenPin, setConfirmResetHiddenPin] = useState(false);
+  const [resettingHiddenPin, setResettingHiddenPin] = useState(false);
   const [waEditingId, setWaEditingId] = useState<string | null>(null);
   const [waName, setWaName] = useState("");
   const [waUrl, setWaUrl] = useState("");
@@ -1986,9 +2000,8 @@ export function SettingsModal({
                 <div className="space-y-1 rounded-xl p-2" style={{ background: "var(--bg-surface)" }}>
                   {(
                     [
-                      { id: "unread", label: t("folderUnread"), desc: t("builtInUnreadDesc"), icon: <MessageSquare className="h-4 w-4" /> },
-                      { id: "direct", label: t("folderDirect"), desc: t("builtInDirectDesc"), icon: <User className="h-4 w-4" /> },
-                      { id: "group", label: t("folderGroup"), desc: t("builtInGroupDesc"), icon: <Users className="h-4 w-4" /> },
+                      { id: "low_priority", label: t("folderLowPriority"), desc: t("builtInLowPriorityDesc"), icon: <ArrowDownCircle className="h-4 w-4" /> },
+                      { id: "all", label: t("folderAll"), desc: t("builtInAllDesc"), icon: <MessagesSquare className="h-4 w-4" /> },
                       { id: "cloud", label: t("folderCloud"), desc: t("builtInCloudDesc"), icon: <Bookmark className="h-4 w-4" /> },
                     ] as const
                   ).map((item) => (
@@ -3934,6 +3947,116 @@ export function SettingsModal({
                         {pinFeedback.text}
                       </div>
                     )}
+                  </div>
+                </section>
+
+                <section data-setting-id="system-hidden-chat-pin" className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h4
+                      className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <EyeOff className="h-3.5 w-3.5" />
+                      {t("hiddenChatPinHeading")}
+                    </h4>
+                    <span
+                      className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+                      style={{
+                        background: hasHiddenPin
+                          ? "rgba(16,185,129,0.16)"
+                          : "var(--bg-surface)",
+                        color: hasHiddenPin ? "#34d399" : "var(--text-secondary)",
+                      }}
+                    >
+                      {hasHiddenPin ? t("hiddenChatPinConfigured") : t("hiddenChatPinNotSet")}
+                    </span>
+                  </div>
+                  <div
+                    className="space-y-3 rounded-xl p-3.5"
+                    style={{ background: "var(--bg-surface)" }}
+                  >
+                    <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                      {t("hiddenChatPinDesc")}
+                    </p>
+                    {hasHiddenPin && (
+                      <div className="text-xs font-medium" style={{ color: "var(--text-primary)" }}>
+                        {t("hiddenChatCountSummary", { count: hiddenThreadsCount })}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!hasHiddenPin ? (
+                        <button
+                          type="button"
+                          onClick={() => onOpenSetupHiddenPin?.()}
+                          className="tf-btn rounded-lg px-3.5 py-1.5 text-xs font-semibold"
+                        >
+                          {t("hiddenChatPinSetupBtn")}
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onOpenChangeHiddenPin?.()}
+                            className="tf-btn rounded-lg px-3 py-1.5 text-xs font-semibold"
+                          >
+                            {t("hiddenChatPinChangeBtn")}
+                          </button>
+                          {!confirmResetHiddenPin ? (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmResetHiddenPin(true)}
+                              className="rounded-lg px-3 py-1.5 text-xs font-medium hover:opacity-90"
+                              style={{
+                                background: "var(--danger-bg)",
+                                color: "var(--danger-text)",
+                              }}
+                            >
+                              {t("hiddenChatPinResetBtn")}
+                            </button>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className="text-xs font-medium"
+                                style={{ color: "var(--danger-text)" }}
+                              >
+                                {t("hiddenChatPinResetConfirmPrompt")}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={resettingHiddenPin}
+                                onClick={() => {
+                                  if (resettingHiddenPin) return;
+                                  setResettingHiddenPin(true);
+                                  void Promise.resolve(onResetHiddenPin?.()).finally(() => {
+                                    setResettingHiddenPin(false);
+                                    setConfirmResetHiddenPin(false);
+                                  });
+                                }}
+                                className="rounded-lg px-2.5 py-1 text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+                                style={{
+                                  background: "var(--danger-bg)",
+                                  color: "var(--danger-text)",
+                                }}
+                              >
+                                {t("confirm")}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={resettingHiddenPin}
+                                onClick={() => setConfirmResetHiddenPin(false)}
+                                className="hover-menu rounded-lg px-2.5 py-1 text-xs font-medium"
+                                style={{
+                                  background: "var(--bg-sidebar)",
+                                  color: "var(--text-primary)",
+                                }}
+                              >
+                                {t("cancel")}
+                              </button>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
                   </div>
                 </section>
 

@@ -27,9 +27,9 @@ export interface TranslationResult {
   skipped?: boolean;
 }
 
-export type FolderFilter = "all" | "unread" | "direct" | "group" | "cloud";
+export type FolderFilter = "priority" | "low_priority" | "all" | "cloud";
 
-export type BuiltInRailFolderId = "unread" | "direct" | "group" | "cloud";
+export type BuiltInRailFolderId = "low_priority" | "all" | "cloud";
 
 export type RailDisplayMode = "icon-text" | "icon-only" | "text-only";
 
@@ -84,6 +84,8 @@ export interface ThreadDto {
   peer_read_ts?: number;
   muted_until_ts?: number;
   is_archived?: boolean;
+  is_hidden?: boolean;
+  is_low_priority?: boolean;
 }
 
 export type NotifyPosition = "top-left" | "top-right" | "bottom-left" | "bottom-right";

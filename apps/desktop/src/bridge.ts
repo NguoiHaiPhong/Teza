@@ -809,9 +809,8 @@ export const bridge = {
   async listThreads(folder: FolderFilter): Promise<ThreadDto[]> {
     if (!isTauri()) {
       return DEMO_THREADS.filter((t) => {
-        if (folder === "unread") return t.unread_count > 0;
-        if (folder === "direct") return t.kind === "direct";
-        if (folder === "group") return t.kind === "group";
+        if (folder === "priority") return !t.is_archived && !t.is_hidden && !t.is_low_priority;
+        if (folder === "low_priority") return !t.is_archived && !t.is_hidden && Boolean(t.is_low_priority);
         if (folder === "cloud") return t.kind === "cloud";
         return true;
       }).sort(
@@ -918,6 +917,73 @@ export const bridge = {
       return;
     }
     return invoke("thread_toggle_archive", { threadId, archived });
+  },
+  async toggleHidden(threadId: string, hidden: boolean): Promise<void> {
+    if (!isTauri()) {
+      if (hidden && !localStorage.getItem("teza.demo.hiddenPin")) {
+        throw new Error("Chưa đặt mã PIN 4 số cho trò chuyện ẩn");
+      }
+      const thread = DEMO_THREADS.find((t) => t.id === threadId);
+      if (thread) thread.is_hidden = hidden;
+      return;
+    }
+    return invoke("thread_toggle_hidden", { threadId, hidden });
+  },
+  async toggleLowPriority(threadId: string, lowPriority: boolean): Promise<void> {
+    if (!isTauri()) {
+      const thread = DEMO_THREADS.find((t) => t.id === threadId);
+      if (thread) thread.is_low_priority = lowPriority;
+      return;
+    }
+    return invoke("thread_toggle_low_priority", { threadId, lowPriority });
+  },
+  async hasHiddenPin(): Promise<boolean> {
+    if (!isTauri()) {
+      return Boolean(localStorage.getItem("teza.demo.hiddenPin"));
+    }
+    return invoke<boolean>("hidden_pin_has");
+  },
+  async setHiddenPin(pin: string): Promise<void> {
+    if (!/^\d{4}$/.test(pin)) {
+      throw new Error("Mã PIN phải gồm đúng 4 chữ số");
+    }
+    if (!isTauri()) {
+      localStorage.setItem("teza.demo.hiddenPin", pin);
+      return;
+    }
+    return invoke("hidden_pin_set", { pin });
+  },
+  async verifyHiddenPin(pin: string): Promise<boolean> {
+    if (!/^\d{4}$/.test(pin)) return false;
+    if (!isTauri()) {
+      return localStorage.getItem("teza.demo.hiddenPin") === pin;
+    }
+    return invoke<boolean>("hidden_pin_verify", { pin });
+  },
+  async changeHiddenPin(currentPin: string, newPin: string): Promise<boolean> {
+    if (!/^\d{4}$/.test(newPin)) {
+      throw new Error("Mã PIN phải gồm đúng 4 chữ số");
+    }
+    if (!isTauri()) {
+      if (localStorage.getItem("teza.demo.hiddenPin") !== currentPin) return false;
+      localStorage.setItem("teza.demo.hiddenPin", newPin);
+      return true;
+    }
+    return invoke<boolean>("hidden_pin_change", { currentPin, newPin });
+  },
+  async resetHiddenPin(): Promise<string[]> {
+    if (!isTauri()) {
+      localStorage.removeItem("teza.demo.hiddenPin");
+      const unhidden: string[] = [];
+      for (const th of DEMO_THREADS) {
+        if (th.is_hidden) {
+          th.is_hidden = false;
+          unhidden.push(th.id);
+        }
+      }
+      return unhidden;
+    }
+    return invoke<string[]>("hidden_pin_reset");
   },
   async deleteThreadHistory(threadId: string): Promise<void> {
     if (!isTauri()) {
@@ -1471,9 +1537,14 @@ export const bridge = {
     if (!isTauri()) {
       const q = query.trim();
       if (!q) return [];
+      const hiddenIds = new Set(DEMO_THREADS.filter((t) => t.is_hidden).map((t) => t.id));
       return Object.values(DEMO_MESSAGES)
         .flat()
-        .filter((m) => matchesSearchQuery(`${m.text}\n${m.sender_name}`, q));
+        .filter(
+          (m) =>
+            !hiddenIds.has(m.thread_id) &&
+            matchesSearchQuery(`${m.text}\n${m.sender_name}`, q),
+        );
     }
     return invoke<MessageDto[]>("search_global", { query, limit: 30 });
   },

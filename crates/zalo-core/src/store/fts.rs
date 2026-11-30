@@ -388,12 +388,25 @@ impl MessageStore {
     }
 
 
+    fn load_hidden_thread_ids_with_conn(conn: &Connection) -> HashSet<String> {
+        let mut hidden = HashSet::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT id FROM threads WHERE is_hidden != 0") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for id in rows.flatten() {
+                    hidden.insert(id);
+                }
+            }
+        }
+        hidden
+    }
+
     fn search_messages_fallback_with_conn(
         conn: &Connection,
         cipher: &DbCipher,
         raw_tokens: &[String],
         has_choseong_token: bool,
         safe_limit: usize,
+        hidden_threads: &HashSet<String>,
     ) -> Result<Vec<MessageDto>> {
         let mut stmt = conn.prepare(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
@@ -406,6 +419,9 @@ impl MessageStore {
         let mut results = Vec::with_capacity(safe_limit.min(64));
         while let Some(row) = rows.next()? {
             let dto = Self::decrypt_raw_message_tuple_with_cipher(cipher, row)?;
+            if hidden_threads.contains(&dto.thread_id) {
+                continue;
+            }
             let sender_norm = strip_vi_accents(&dto.sender_name);
             let text_norm = strip_vi_accents(&dto.text);
             let matched = if !has_choseong_token {
@@ -445,6 +461,12 @@ impl MessageStore {
     ) -> Result<Vec<MessageDto>> {
         let safe_limit = limit.clamp(1, 200);
         let safe_limit_i64 = safe_limit as i64;
+        let hidden_threads = Self::load_hidden_thread_ids_with_conn(conn);
+        let fts_fetch_limit_i64 = if hidden_threads.is_empty() {
+            safe_limit_i64
+        } else {
+            (safe_limit_i64 * 4).min(800)
+        };
         let clean = strip_vi_accents(query);
         let mut raw_tokens: Vec<String> = Vec::new();
         for w in clean.split(|c: char| c.is_whitespace() || c == '"' || c.is_control()) {
@@ -475,6 +497,7 @@ impl MessageStore {
                 &raw_tokens,
                 has_choseong_token,
                 safe_limit,
+                &hidden_threads,
             );
         }
 
@@ -496,7 +519,7 @@ impl MessageStore {
                      ORDER BY CAST(ts AS INTEGER) DESC LIMIT ?2",
                 )?;
                 let rows = stmt
-                    .query_map(params![fts_query, safe_limit_i64], |r| {
+                    .query_map(params![fts_query, fts_fetch_limit_i64], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -505,6 +528,9 @@ impl MessageStore {
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 for (tid, mid, ts) in rows {
+                    if hidden_threads.contains(&tid) {
+                        continue;
+                    }
                     if seen.insert((tid.clone(), mid.clone())) {
                         ranked.push((ts, tid, mid));
                     }
@@ -534,7 +560,7 @@ impl MessageStore {
                         .iter()
                         .map(|t| rusqlite::types::Value::Text(t.clone()))
                         .collect();
-                    sql_params.push(rusqlite::types::Value::Integer(safe_limit_i64));
+                    sql_params.push(rusqlite::types::Value::Integer(fts_fetch_limit_i64));
                     let rows = stmt
                         .query_map(rusqlite::params_from_iter(sql_params), |r| {
                             Ok((
@@ -545,6 +571,9 @@ impl MessageStore {
                         })?
                         .collect::<std::result::Result<Vec<_>, _>>()?;
                     for (tid, mid, ts) in rows {
+                        if hidden_threads.contains(&tid) {
+                            continue;
+                        }
                         if seen.insert((tid.clone(), mid.clone())) {
                             ranked.push((ts, tid, mid));
                         }
@@ -579,6 +608,9 @@ impl MessageStore {
                     let mut matched_scan = 0usize;
                     while let Some(r) = rows.next()? {
                         let tid: String = r.get(0)?;
+                        if hidden_threads.contains(&tid) {
+                            continue;
+                        }
                         let mid: String = r.get(1)?;
                         let ts: i64 = r.get(2)?;
                         let sender_norm: String = r.get(3)?;

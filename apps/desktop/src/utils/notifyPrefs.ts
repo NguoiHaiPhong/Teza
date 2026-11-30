@@ -205,7 +205,7 @@ export function shouldNotifyMessage(params: {
     nowMs,
     blockedStickerRules,
   } = params;
-  if (msg.is_outgoing || thread?.kind === "cloud") {
+  if (msg.is_outgoing || thread?.kind === "cloud" || thread?.is_hidden) {
     return { showPopup: false, playSound: false };
   }
   if (blockedStickerRules && blockedStickerRules.length > 0) {
@@ -268,6 +268,7 @@ export function computeTotalUnreadBadge(
 ): number {
   let total = 0;
   for (const t of threads) {
+    if (t.is_hidden) continue;
     if (t.unread_count <= 0) continue;
     if (!prefs.includeMutedInBadge && isThreadCurrentlyMuted(t, nowMs)) continue;
     total += prefs.badgeMode === "unread_chats" ? 1 : t.unread_count;

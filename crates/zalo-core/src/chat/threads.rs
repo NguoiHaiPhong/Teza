@@ -115,6 +115,8 @@ pub async fn get_friends(session: &Session) -> Result<Vec<ThreadDto>> {
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         });
     }
 
@@ -195,6 +197,8 @@ pub async fn get_groups(session: &Session) -> Result<Vec<ThreadDto>> {
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         });
     }
 
@@ -1541,6 +1545,8 @@ fn materialize_discovered_direct_threads(
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         });
         created.push(uid);
     }
@@ -2659,6 +2665,8 @@ pub fn apply_last_msgs_to_threads_with_read_state(
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         });
     }
 
@@ -5440,6 +5448,8 @@ mod tests {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             },
             ThreadDto {
                 id: "friend-a".into(),
@@ -5455,6 +5465,8 @@ mod tests {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             },
             ThreadDto {
                 id: "888111".into(),
@@ -5470,6 +5482,8 @@ mod tests {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             },
         ];
 
@@ -5537,6 +5551,8 @@ mod tests {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             },
             ThreadDto {
                 id: "999888777".into(),
@@ -5552,6 +5568,8 @@ mod tests {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             },
         ];
 
@@ -5897,6 +5915,8 @@ mod tests {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             },
             ThreadDto {
                 id: "u-seen-bool".into(),
@@ -5912,6 +5932,8 @@ mod tests {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             },
             ThreadDto {
                 id: "u-unknown".into(),
@@ -5927,6 +5949,8 @@ mod tests {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             },
             ThreadDto {
                 id: "u-no-last-msg".into(),
@@ -5942,6 +5966,8 @@ mod tests {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             },
         ];
 
@@ -6946,6 +6972,8 @@ mod tests {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             },
             ThreadDto {
                 id: "888001".into(),
@@ -6961,6 +6989,8 @@ mod tests {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             },
         ];
 

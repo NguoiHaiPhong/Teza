@@ -1752,8 +1752,8 @@ impl MessageStore {
 
             tx.execute(
                 r#"
-                INSERT INTO threads (id, title, title_norm, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived)
-                VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                INSERT INTO threads (id, title, title_norm, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority)
+                VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?17, ?18)
                 ON CONFLICT(id) DO UPDATE SET
                     title = CASE WHEN ?14 = 1 THEN threads.title ELSE excluded.title END,
                     title_norm = '',
@@ -1774,7 +1774,9 @@ impl MessageStore {
                     last_read_in_ts = MAX(threads.last_read_in_ts, excluded.last_read_in_ts),
                     peer_read_ts = MAX(threads.peer_read_ts, excluded.peer_read_ts),
                     muted_until_ts = MAX(threads.muted_until_ts, excluded.muted_until_ts),
-                    is_archived = MAX(threads.is_archived, excluded.is_archived)
+                    is_archived = MAX(threads.is_archived, excluded.is_archived),
+                    is_hidden = MAX(threads.is_hidden, excluded.is_hidden),
+                    is_low_priority = MAX(threads.is_low_priority, excluded.is_low_priority)
                 "#,
                 params![
                     t.id,
@@ -1793,6 +1795,8 @@ impl MessageStore {
                     title_fallback,
                     avatar_empty,
                     preview_empty,
+                    t.is_hidden as i64,
+                    t.is_low_priority as i64,
                 ],
             )?;
         }

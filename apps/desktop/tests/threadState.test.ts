@@ -20,6 +20,7 @@ import {
   findFirstUnreadMsgId,
   getDisplayBodyText,
   isPollVoteActivityQuestion,
+  isValidHiddenPin,
   looksLikePhoneQuery,
   mergePollDto,
   moveArrayItem,
@@ -636,7 +637,7 @@ test("applyOpenThreadSearchState, resolveFolderForOpenedThread, and computeThrea
     },
   );
 
-  // Opening a direct chat from phone search while on "group" clears filterText and switches to "all"
+  // Opening a direct chat from phone search while on "group" clears filterText and switches to "priority"
   assert.deepEqual(
     applyOpenThreadSearchState(
       { filterText: "0912345678", selectedId: "grp-1", folder: "group" },
@@ -647,7 +648,7 @@ test("applyOpenThreadSearchState, resolveFolderForOpenedThread, and computeThrea
     {
       filterText: "",
       selectedId: "phone-new",
-      folder: "all",
+      folder: "priority",
       clearedSearch: true,
       shouldScrollSidebar: true,
     },
@@ -688,7 +689,7 @@ test("applyOpenThreadSearchState, resolveFolderForOpenedThread, and computeThrea
   );
 
   // resolveFolderForOpenedThread falls back cleanly for custom folder mismatch
-  assert.equal(resolveFolderForOpenedThread(threads, "dm-minh", "custom:work", folders), "all");
+  assert.equal(resolveFolderForOpenedThread(threads, "dm-minh", "custom:work", folders), "priority");
   assert.equal(resolveFolderForOpenedThread(threads, "grp-1", "custom:work", folders), "custom:work");
 
   // computeThreadRenderLimitForTarget expands pagination when target is past index 99
@@ -1469,4 +1470,85 @@ test("upsertMsg and reconcileUpdatedMessage preserve rich teza-card metadata acr
   assert.equal(afterReconcile[0].attachment_url, null);
   assert.ok(afterReconcile[0].attachment_name?.includes('"userId":"842918273645123456"'));
   assert.equal(afterReconcile[0].reactions.length, 1);
+});
+
+test("priority, low_priority, hidden threads, and 4-digit PIN rules behave consistently across folders", () => {
+  assert.equal(isValidHiddenPin("2580"), true);
+  assert.equal(isValidHiddenPin("0000"), true);
+  assert.equal(isValidHiddenPin("123"), false);
+  assert.equal(isValidHiddenPin("12345"), false);
+  assert.equal(isValidHiddenPin("12a4"), false);
+  assert.equal(isValidHiddenPin(""), false);
+
+  const threads: ThreadDto[] = [
+    makeThread({ id: "t-pri-1", title: "Sếp", unread_count: 2 }),
+    makeThread({ id: "t-pri-2", title: "Nhóm Core", kind: "group", unread_count: 3 }),
+    makeThread({ id: "t-low-1", title: "Thông báo chung", kind: "group", unread_count: 5, is_low_priority: true }),
+    makeThread({ id: "t-arch-1", title: "Cũ", unread_count: 4, is_archived: true }),
+    makeThread({ id: "t-sec-1", title: "Bí mật", unread_count: 9, is_hidden: true }),
+    makeThread({ id: "t-sec-arch", title: "Bí mật lưu trữ", unread_count: 1, is_hidden: true, is_archived: true }),
+    makeThread({ id: "cloud-me", title: "Cloud của tôi", kind: "cloud", unread_count: 0 }),
+  ];
+  const folders: ChatFolderDto[] = [
+    {
+      id: "work",
+      name: "Work",
+      icon: "briefcase",
+      color: "",
+      thread_ids: ["t-pri-1", "t-sec-1"],
+      include_kinds: [],
+      only_unread: false,
+      exclude_muted: false,
+      position: 0,
+    },
+  ];
+
+  // Default: Priority includes all non-archived, non-hidden, non-low-priority threads (including direct, group, cloud)
+  assert.deepEqual(
+    filterThreadsByFolder(threads, "priority", folders).map((t) => t.id),
+    ["t-pri-1", "t-pri-2", "cloud-me"],
+  );
+  assert.deepEqual(
+    filterThreadsByFolder(threads, "low_priority", folders).map((t) => t.id),
+    ["t-low-1"],
+  );
+  // All excludes archived AND hidden
+  assert.deepEqual(
+    filterThreadsByFolder(threads, "all", folders).map((t) => t.id),
+    ["t-pri-1", "t-pri-2", "t-low-1", "cloud-me"],
+  );
+  // Archived AND custom folders also strictly exclude hidden threads!
+  assert.deepEqual(
+    filterThreadsByFolder(threads, "archived", folders).map((t) => t.id),
+    ["t-arch-1"],
+  );
+  assert.deepEqual(
+    filterThreadsByFolder(threads, "custom:work", folders).map((t) => t.id),
+    ["t-pri-1"],
+  );
+
+  // Unread counts never include hidden threads
+  assert.equal(countFolderUnread(threads, "priority", folders), 5);
+  assert.equal(countFolderUnread(threads, "low_priority", folders), 5);
+  assert.equal(countFolderUnread(threads, "all", folders), 10);
+
+  // Opening a hidden thread via PIN search clears PIN filterText and preserves current folder without leaking
+  assert.deepEqual(
+    applyOpenThreadSearchState(
+      { filterText: "2580", selectedId: "t-pri-1", folder: "priority" },
+      "t-sec-1",
+      threads,
+      folders,
+    ),
+    {
+      filterText: "",
+      selectedId: "t-sec-1",
+      folder: "priority",
+      clearedSearch: true,
+      shouldScrollSidebar: true,
+    },
+  );
+  // Opening a low-priority thread from Priority switches cleanly to low_priority
+  assert.equal(resolveFolderForOpenedThread(threads, "t-low-1", "priority", folders), "low_priority");
+  assert.equal(resolveFolderForOpenedThread(threads, "t-pri-1", "low_priority", folders), "priority");
 });

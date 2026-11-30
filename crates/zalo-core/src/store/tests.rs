@@ -56,6 +56,8 @@ fn stores_encrypted_rows_on_disk_and_rejects_wrong_key() {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             })
             .unwrap();
         store
@@ -325,6 +327,8 @@ fn threads_sort_newest_message_first_and_auto_create_missing_preview() {
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     store
@@ -342,6 +346,8 @@ fn threads_sort_newest_message_first_and_auto_create_missing_preview() {
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     store
@@ -636,6 +642,8 @@ fn upsert_thread_synced_updates_remote_unpin_while_preserves_on_non_synced() {
         peer_read_ts: 0,
         muted_until_ts: 0,
         is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
     };
     store.upsert_thread(&t).unwrap();
     assert!(store.list_threads(FolderFilter::All).unwrap()[0].is_pinned);
@@ -1044,6 +1052,8 @@ fn read_watermarks_and_peer_seen_persist_correctly() {
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
 
@@ -1158,6 +1168,8 @@ fn timed_mute_persists_and_expires_in_list_threads() {
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     store
@@ -1175,6 +1187,8 @@ fn timed_mute_persists_and_expires_in_list_threads() {
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
 
@@ -1219,6 +1233,8 @@ fn archive_and_folder_reorder_and_excluded_ids_persist() {
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     store.set_thread_archived("arch-1", true).unwrap();
@@ -1241,6 +1257,8 @@ fn archive_and_folder_reorder_and_excluded_ids_persist() {
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     let list = store.list_threads(FolderFilter::All).unwrap();
@@ -1553,6 +1571,8 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     store
@@ -1599,6 +1619,8 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     store
@@ -1616,6 +1638,8 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     store
@@ -1633,6 +1657,8 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     let listed = store.list_threads(FolderFilter::All).unwrap();
@@ -1899,6 +1925,8 @@ fn upsert_thread_synced_with_read_state_clears_offline_read_and_protects_newer_w
         peer_read_ts: 0,
         muted_until_ts: 0,
         is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
     };
     store.upsert_thread(&initial).unwrap();
 
@@ -2415,6 +2443,8 @@ fn cloud_storage_manager_queries_breakdown_thread_usage_exclusive_prune_and_clea
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             })
             .unwrap();
     }
@@ -2665,6 +2695,8 @@ fn history_delta_export_and_idempotent_import_preserve_state_and_avoid_regressio
         peer_read_ts: 1_700_000_190_000,
         muted_until_ts: 0,
         is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
     })
     .unwrap();
 
@@ -2964,6 +2996,8 @@ fn delete_thread_cleans_messages_fts_translations_folders_and_orphans_without_to
         peer_read_ts: 0,
         muted_until_ts: 0,
         is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
     };
     store.upsert_thread(&make_thread("grp-del", "Nhóm Rời")).unwrap();
     store.upsert_thread(&make_thread("grp-keep", "Nhóm Giữ")).unwrap();
@@ -3900,6 +3934,8 @@ fn list_unread_messages_for_summary_respects_watermark_and_fallback() {
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     for (id, ts, out, rec) in [
@@ -3939,6 +3975,8 @@ fn list_unread_messages_for_summary_respects_watermark_and_fallback() {
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     for i in 1..=15_i64 {
@@ -4124,6 +4162,8 @@ fn scheduled_messages_encrypted_atomic_claim_recovery_recurrence_and_misfire() {
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
 
@@ -5494,6 +5534,8 @@ fn stranger_thread_fallback_meta_profile_upsert_ensure_and_unresolved_listing() 
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         }
     };
     store
@@ -5639,6 +5681,8 @@ fn suffixed_numeric_uid_title_is_treated_as_placeholder_rejected_as_fallback_and
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     assert_eq!(
@@ -5906,6 +5950,8 @@ fn delete_message_and_delete_thread_tombstones_sync_prevent_resurrection_and_han
         peer_read_ts: 0,
         muted_until_ts: 0,
         is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
     };
     let make_msg = |tid: &str, mid: &str, text: &str, ts: i64| MessageDto {
         msg_id: mid.into(),
@@ -6406,6 +6452,8 @@ fn delete_thread_anchors_to_server_clock_and_step5_blocks_zombie_cloud_media() {
         peer_read_ts: 0,
         muted_until_ts: 0,
         is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
     })
     .unwrap();
     src.upsert_message(&MessageDto {
@@ -6461,6 +6509,8 @@ fn delete_thread_anchors_to_server_clock_and_step5_blocks_zombie_cloud_media() {
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         }],
         messages: vec![MessageDto {
             msg_id: "m_rejoin".into(),
@@ -7500,6 +7550,8 @@ fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_mess
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
 
@@ -7594,6 +7646,8 @@ fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_mess
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     assert!(store.list_threads(FolderFilter::All).unwrap().is_empty());
@@ -7624,6 +7678,8 @@ fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_mess
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     assert_eq!(store.get_thread_row(tid).unwrap().unwrap().last_preview, "");
@@ -7687,6 +7743,8 @@ fn get_image_download_context_resolves_thread_title_ts_and_album_same_second_ind
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
 
@@ -7767,6 +7825,8 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     let sched = store
@@ -7805,6 +7865,8 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     store
@@ -7857,6 +7919,8 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     let batch = HistoryDeltaBatch {
@@ -7927,6 +7991,8 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
     assert!(store.get_thread_row("t-remote-del").unwrap().is_none());
@@ -8225,6 +8291,8 @@ fn wal_reader_pool_reads_concurrently_and_async_fts_warmup_preserves_live_writes
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             })
             .unwrap();
         for i in 0..620i64 {
@@ -8358,6 +8426,8 @@ fn contact_card_upsert_preserves_rich_metadata_across_sparse_ws_echoes() {
         peer_read_ts: 0,
         muted_until_ts: 0,
         is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
     };
     store.upsert_thread(&thread).unwrap();
 
@@ -8432,5 +8502,131 @@ fn contact_card_upsert_preserves_rich_metadata_across_sparse_ws_echoes() {
     );
 
     drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hidden_threads_pin_and_priority_persist_and_exclude_search_leaks() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-hidden-pin-priority-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("hidden_pin.db");
+    let mut store = MessageStore::open(&db_path).expect("open store");
+
+    let make_thread = |id: &str, title: &str| ThreadDto {
+        id: id.into(),
+        title: title.into(),
+        avatar: String::new(),
+        kind: ThreadKind::Direct,
+        last_preview: String::new(),
+        last_ts: 1_700_000_000_000,
+        unread_count: 1,
+        is_pinned: false,
+        is_muted: false,
+        last_read_in_ts: 0,
+        peer_read_ts: 0,
+        muted_until_ts: 0,
+        is_archived: false,
+        is_hidden: false,
+        is_low_priority: false,
+    };
+
+    store.upsert_thread(&make_thread("t-pri", "Lan Anh")).unwrap();
+    store.upsert_thread(&make_thread("t-low", "Thông báo nhóm")).unwrap();
+    store.upsert_thread(&make_thread("t-secret", "Bí mật")).unwrap();
+
+    // Default: all threads start in Priority (is_low_priority == false, is_hidden == false)
+    let pri_initial = store.list_threads(FolderFilter::Priority).unwrap();
+    assert_eq!(pri_initial.len(), 3);
+    assert!(store.list_threads(FolderFilter::LowPriority).unwrap().is_empty());
+
+    // Mark t-low as low priority -> moves out of Priority into LowPriority, preserved across sync upserts
+    store.set_thread_low_priority("t-low", true).unwrap();
+    store.upsert_thread(&make_thread("t-low", "Thông báo nhóm")).unwrap();
+    assert!(store.get_thread_row("t-low").unwrap().unwrap().is_low_priority);
+    let pri_after = store.list_threads(FolderFilter::Priority).unwrap();
+    assert_eq!(pri_after.len(), 2);
+    assert_eq!(store.list_threads(FolderFilter::LowPriority).unwrap().len(), 1);
+
+    // 4-digit PIN validation, PBKDF2 hash/verify, change, and reset
+    assert!(!store.has_hidden_pin().unwrap());
+    assert!(store.set_hidden_pin("123").is_err());
+    assert!(store.set_hidden_pin("12ab").is_err());
+    assert!(store.set_hidden_pin("12345").is_err());
+    store.set_hidden_pin("2580").unwrap();
+    assert!(store.has_hidden_pin().unwrap());
+    assert!(store.verify_hidden_pin("2580").unwrap());
+    assert!(!store.verify_hidden_pin("0000").unwrap());
+    assert!(!store.change_hidden_pin("9999", "1357").unwrap());
+    assert!(store.change_hidden_pin("2580", "1357").unwrap());
+    assert!(!store.verify_hidden_pin("2580").unwrap());
+    assert!(store.verify_hidden_pin("1357").unwrap());
+
+    // Hide t-secret -> excluded from Priority, LowPriority, and search_messages (FTS5 & fallback)
+    store.set_thread_hidden("t-secret", true).unwrap();
+    store.upsert_thread(&make_thread("t-secret", "Bí mật")).unwrap();
+    assert!(store.get_thread_row("t-secret").unwrap().unwrap().is_hidden);
+    assert_eq!(store.list_threads(FolderFilter::Priority).unwrap().len(), 1);
+
+    let secret_msg = MessageDto {
+        msg_id: "m-sec-1".into(),
+        thread_id: "t-secret".into(),
+        sender_id: "u-sec".into(),
+        sender_name: "Bí mật".into(),
+        text: "mật khẩu ngân hàng zxy9911".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_700_000_100_000,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: vec![],
+        attachment_url: None,
+        attachment_name: None,
+        cli_msg_id: None,
+    };
+    let normal_msg = MessageDto {
+        msg_id: "m-pri-1".into(),
+        thread_id: "t-pri".into(),
+        sender_id: "u-pri".into(),
+        sender_name: "Lan Anh".into(),
+        text: "báo cáo tuần zxy9911".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_700_000_101_000,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: vec![],
+        attachment_url: None,
+        attachment_name: None,
+        cli_msg_id: None,
+    };
+    store.upsert_message(&secret_msg).unwrap();
+    store.upsert_message(&normal_msg).unwrap();
+
+    // Ready FTS5 search must only return normal_msg, NEVER secret_msg
+    let hits = store.search_messages("zxy9911", 20).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].msg_id, "m-pri-1");
+
+    // Reopen with deferred FTS (fallback scan) -> still must NOT leak secret_msg!
+    drop(store);
+    let deferred = MessageStore::open_deferred_fts(&db_path).expect("reopen deferred");
+    let hits_fallback = deferred.search_messages("zxy9911", 20).unwrap();
+    assert_eq!(hits_fallback.len(), 1);
+    assert_eq!(hits_fallback[0].msg_id, "m-pri-1");
+
+    // Resetting PIN clears PIN and unhides all hidden threads
+    let unhidden = deferred.reset_hidden_pin_and_unhide_all().unwrap();
+    assert_eq!(unhidden, vec!["t-secret".to_string()]);
+    assert!(!deferred.has_hidden_pin().unwrap());
+    assert!(!deferred.get_thread_row("t-secret").unwrap().unwrap().is_hidden);
+    let hits_after = deferred.search_messages("zxy9911", 20).unwrap();
+    assert_eq!(hits_after.len(), 2);
+
+    drop(deferred);
     let _ = std::fs::remove_dir_all(&dir);
 }

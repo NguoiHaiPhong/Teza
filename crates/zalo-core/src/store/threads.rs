@@ -1,10 +1,92 @@
 use anyhow::{anyhow, bail, Result};
+use base64::Engine as _;
 use chrono::Utc;
+use ring::pbkdf2;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use std::num::NonZeroU32;
 
 use super::{folder_aad, sched_aad, thread_aad, DbCipher, MessageStore};
 use crate::chat::parser::normalize_ts_ms;
 use crate::chat::{ChatFolderDto, FolderFilter, ThreadDto, ThreadKind};
+
+const HIDDEN_CHAT_PIN_META_KEY: &str = "hidden_chat_pin_v1";
+const HIDDEN_CHAT_PIN_AAD: &[u8] = b"meta:hidden_chat_pin_v1";
+const HIDDEN_CHAT_PIN_ITERATIONS: u32 = 120_000;
+
+fn validate_four_digit_pin(pin: &str) -> Result<()> {
+    let bytes = pin.as_bytes();
+    if bytes.len() != 4 || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        bail!("PIN must be exactly 4 digits");
+    }
+    Ok(())
+}
+
+fn hash_hidden_pin(pin: &str) -> Result<String> {
+    validate_four_digit_pin(pin)?;
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(|e| anyhow!("failed to generate PIN salt: {e}"))?;
+    let mut derived = [0u8; 32];
+    let iters = NonZeroU32::new(HIDDEN_CHAT_PIN_ITERATIONS).expect("non-zero iterations");
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        &salt,
+        pin.as_bytes(),
+        &mut derived,
+    );
+    let b64 = base64::engine::general_purpose::STANDARD;
+    Ok(format!(
+        "v1:{HIDDEN_CHAT_PIN_ITERATIONS}:{}:{}",
+        b64.encode(salt),
+        b64.encode(derived)
+    ))
+}
+
+fn verify_hidden_pin_hash(encoded: &str, pin: &str) -> bool {
+    if validate_four_digit_pin(pin).is_err() {
+        return false;
+    }
+    let mut parts = encoded.split(':');
+    let Some(ver) = parts.next() else {
+        return false;
+    };
+    let Some(iters_str) = parts.next() else {
+        return false;
+    };
+    let Some(salt_b64) = parts.next() else {
+        return false;
+    };
+    let Some(hash_b64) = parts.next() else {
+        return false;
+    };
+    if ver != "v1" || parts.next().is_some() {
+        return false;
+    }
+    let Ok(iters_raw) = iters_str.parse::<u32>() else {
+        return false;
+    };
+    let Some(iters) = NonZeroU32::new(iters_raw) else {
+        return false;
+    };
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let Ok(salt) = b64.decode(salt_b64) else {
+        return false;
+    };
+    let Ok(expected) = b64.decode(hash_b64) else {
+        return false;
+    };
+    if salt.len() < 8 || expected.len() != 32 {
+        return false;
+    }
+    pbkdf2::verify(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        &salt,
+        pin.as_bytes(),
+        &expected,
+    )
+    .is_ok()
+}
 
 pub(super) fn is_raw_numeric_uid_like(s: &str) -> bool {
     let t = s.trim();
@@ -81,8 +163,8 @@ impl MessageStore {
         };
         self.conn.execute(
             r#"
-            INSERT INTO threads (id, title, title_norm, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived)
-            VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?15, ?16, ?17, ?18)
+            INSERT INTO threads (id, title, title_norm, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority)
+            VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?15, ?16, ?17, ?18, ?20, ?21)
             ON CONFLICT(id) DO UPDATE SET
                 title = CASE WHEN ?12 = 1 THEN threads.title ELSE excluded.title END,
                 title_norm = '',
@@ -106,7 +188,9 @@ impl MessageStore {
                 END,
                 peer_read_ts = MAX(threads.peer_read_ts, excluded.peer_read_ts),
                 muted_until_ts = MAX(threads.muted_until_ts, excluded.muted_until_ts),
-                is_archived = MAX(threads.is_archived, excluded.is_archived)
+                is_archived = MAX(threads.is_archived, excluded.is_archived),
+                is_hidden = MAX(threads.is_hidden, excluded.is_hidden),
+                is_low_priority = MAX(threads.is_low_priority, excluded.is_low_priority)
             "#,
             params![
                 t.id,
@@ -128,6 +212,8 @@ impl MessageStore {
                 normalize_ts_ms(t.muted_until_ts),
                 t.is_archived as i64,
                 explicit_read_in_ts,
+                t.is_hidden as i64,
+                t.is_low_priority as i64,
             ],
         )?;
         Ok(())
@@ -140,13 +226,15 @@ impl MessageStore {
     ) -> Result<Vec<ThreadDto>> {
         let where_clause = match folder {
             FolderFilter::All => "",
+            FolderFilter::Priority => "WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority = 0",
+            FolderFilter::LowPriority => "WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority != 0",
             FolderFilter::Unread => "WHERE unread_count > 0",
             FolderFilter::Direct => "WHERE kind = 'direct'",
             FolderFilter::Group => "WHERE kind = 'group'",
             FolderFilter::Cloud => "WHERE kind = 'cloud'",
         };
         let sql = format!(
-            "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived
+            "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority
              FROM threads {where_clause} ORDER BY is_pinned DESC, last_ts DESC"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -165,6 +253,8 @@ impl MessageStore {
                 row.get::<_, i64>(10)?,
                 row.get::<_, i64>(11)?,
                 row.get::<_, i64>(12)?,
+                row.get::<_, i64>(13)?,
+                row.get::<_, i64>(14)?,
             ))
         })?;
 
@@ -185,6 +275,8 @@ impl MessageStore {
                 peer_read_ts,
                 raw_muted_until_ts,
                 archived,
+                hidden,
+                low_priority,
             ) = r?;
             let aad = thread_aad(&id);
             let title = cipher.decrypt_str(&aad, &enc_title)?;
@@ -213,6 +305,8 @@ impl MessageStore {
                 peer_read_ts,
                 muted_until_ts,
                 is_archived: archived != 0,
+                is_hidden: hidden != 0,
+                is_low_priority: low_priority != 0,
             });
         }
         Ok(out)
@@ -495,11 +589,13 @@ impl MessageStore {
             peer_read_ts: i64,
             raw_muted_until_ts: i64,
             archived: i64,
+            hidden: i64,
+            low_priority: i64,
         }
         let row: Option<RawThreadRow> = self
             .conn
             .query_row(
-                "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived
+                "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority
                  FROM threads WHERE id = ?1 LIMIT 1",
                 params![thread_id],
                 |row| {
@@ -517,6 +613,8 @@ impl MessageStore {
                         peer_read_ts: row.get(10)?,
                         raw_muted_until_ts: row.get(11)?,
                         archived: row.get(12)?,
+                        hidden: row.get(13)?,
+                        low_priority: row.get(14)?,
                     })
                 },
             )
@@ -535,6 +633,8 @@ impl MessageStore {
             peer_read_ts,
             raw_muted_until_ts,
             archived,
+            hidden,
+            low_priority,
         }) = row
         else {
             return Ok(None);
@@ -566,6 +666,8 @@ impl MessageStore {
             peer_read_ts,
             muted_until_ts,
             is_archived: archived != 0,
+            is_hidden: hidden != 0,
+            is_low_priority: low_priority != 0,
         }))
     }
 
@@ -636,6 +738,8 @@ impl MessageStore {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+                is_hidden: false,
+                is_low_priority: false,
             })?;
             return Ok(true);
         }
@@ -829,6 +933,8 @@ impl MessageStore {
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         };
         self.upsert_thread_inner(&dto, false, false, true)?;
         Ok(dto)
@@ -975,6 +1081,96 @@ impl MessageStore {
             params![thread_id, archived as i64],
         )?;
         Ok(())
+    }
+
+    pub fn set_thread_hidden(&self, thread_id: &str, hidden: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET is_hidden = ?2 WHERE id = ?1",
+            params![thread_id, hidden as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn unhide_all_threads(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM threads WHERE is_hidden != 0")?;
+        let ids: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !ids.is_empty() {
+            self.conn
+                .execute("UPDATE threads SET is_hidden = 0 WHERE is_hidden != 0", [])?;
+        }
+        Ok(ids)
+    }
+
+    pub fn set_thread_low_priority(&self, thread_id: &str, low_priority: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET is_low_priority = ?2 WHERE id = ?1",
+            params![thread_id, low_priority as i64],
+        )?;
+        Ok(())
+    }
+
+    fn load_hidden_pin_record(&self) -> Result<Option<String>> {
+        let enc: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT v FROM store_meta WHERE k = ?1 LIMIT 1",
+                params![HIDDEN_CHAT_PIN_META_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(enc_val) = enc else {
+            return Ok(None);
+        };
+        let dec = self.cipher.decrypt_str(HIDDEN_CHAT_PIN_AAD, &enc_val)?;
+        if dec.trim().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(dec))
+        }
+    }
+
+    pub fn has_hidden_pin(&self) -> Result<bool> {
+        Ok(self.load_hidden_pin_record()?.is_some())
+    }
+
+    pub fn set_hidden_pin(&self, pin: &str) -> Result<()> {
+        let encoded = hash_hidden_pin(pin)?;
+        let enc_val = self.cipher.encrypt_str(HIDDEN_CHAT_PIN_AAD, &encoded)?;
+        self.conn.execute(
+            "INSERT INTO store_meta (k, v) VALUES (?1, ?2)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![HIDDEN_CHAT_PIN_META_KEY, enc_val],
+        )?;
+        Ok(())
+    }
+
+    pub fn verify_hidden_pin(&self, pin: &str) -> Result<bool> {
+        let Some(record) = self.load_hidden_pin_record()? else {
+            return Ok(false);
+        };
+        Ok(verify_hidden_pin_hash(&record, pin))
+    }
+
+    pub fn change_hidden_pin(&self, current_pin: &str, new_pin: &str) -> Result<bool> {
+        validate_four_digit_pin(new_pin)?;
+        if !self.verify_hidden_pin(current_pin)? {
+            return Ok(false);
+        }
+        self.set_hidden_pin(new_pin)?;
+        Ok(true)
+    }
+
+    pub fn reset_hidden_pin_and_unhide_all(&self) -> Result<Vec<String>> {
+        let unhidden = self.unhide_all_threads()?;
+        self.conn.execute(
+            "DELETE FROM store_meta WHERE k = ?1",
+            params![HIDDEN_CHAT_PIN_META_KEY],
+        )?;
+        Ok(unhidden)
     }
 
     pub(super) fn resolve_known_profiles_with_conn(

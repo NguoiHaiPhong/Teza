@@ -4463,6 +4463,8 @@ mod tests {
             peer_read_ts: 0,
             muted_until_ts: 0,
             is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
         })
         .unwrap();
         src.save_chat_folder(&ChatFolderDto {
@@ -5522,6 +5524,8 @@ mod tests {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             })
             .unwrap();
             a.upsert_thread(&ThreadDto {
@@ -5538,6 +5542,8 @@ mod tests {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             })
             .unwrap();
             for (tid, mid, text, ts) in [
@@ -5978,6 +5984,8 @@ mod tests {
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
             }],
             messages: Vec::new(),
             folders: Vec::new(),

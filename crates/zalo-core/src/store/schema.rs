@@ -310,6 +310,8 @@ impl MessageStore {
         self.ensure_column("threads", "peer_read_ts", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("threads", "muted_until_ts", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("threads", "is_archived", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("threads", "is_hidden", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("threads", "is_low_priority", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("media_objects", "cloud_excluded", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column(
             "media_objects",
