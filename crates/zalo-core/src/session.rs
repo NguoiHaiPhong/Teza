@@ -240,6 +240,35 @@ fn should_retry_media_send_error(relay: &RelayConfig, err: &reqwest::Error) -> b
         || chain_lower.contains("incomplete message")
         || chain_lower.contains("broken pipe")
         || chain_lower.contains("aborted")
+        || chain_lower.contains("connection refused")
+        || chain_lower.contains("unexpected eof")
+}
+
+fn should_retry_upload_send_error(relay: &RelayConfig, err: &reqwest::Error) -> bool {
+    if err.is_builder() {
+        return false;
+    }
+    let chain_lower = collect_sanitized_error_chain(err, relay).to_ascii_lowercase();
+    if is_relay_policy_block(&chain_lower) || is_relay_auth_error(&chain_lower) {
+        return false;
+    }
+    err.is_timeout() || should_retry_media_send_error(relay, err)
+}
+
+fn is_retryable_http_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn is_retryable_decoded_error(err: &anyhow::Error) -> bool {
+    match err.downcast_ref::<SessionError>() {
+        Some(SessionError::Expired { .. }) => false,
+        Some(SessionError::Http { status, .. }) => is_retryable_http_status(*status),
+        Some(SessionError::Network(_)) => true,
+        Some(SessionError::Protocol { code: -1, message }) => {
+            message.starts_with("Invalid JSON:")
+        }
+        _ => false,
+    }
 }
 
 fn format_media_network_error(
@@ -1113,6 +1142,71 @@ impl Session {
             .await
     }
 
+    /// Idempotent form POST (e.g. `photo_original/send` / `asyncfile/msg` carrying a `clientId`
+    /// deduplication key) that retries transient keep-alive EOF / connection resets / 5xx errors.
+    pub async fn post_form_idempotent(&self, url: &str, body: String) -> Result<Value> {
+        self.post_form_idempotent_with_validator(url, body, is_allowed_zalo_http_url)
+            .await
+    }
+
+    async fn post_form_idempotent_with_validator<F>(
+        &self,
+        url: &str,
+        body: String,
+        validate_url: F,
+    ) -> Result<Value>
+    where
+        F: Fn(&str) -> bool,
+    {
+        if !validate_url(url) {
+            return Err(SessionError::Protocol {
+                code: -1,
+                message: "Từ chối gửi cookie/yêu cầu tới host không hợp lệ".into(),
+            }
+            .into());
+        }
+        let parsed = reqwest::Url::parse(url).map_err(|e| SessionError::Protocol {
+            code: -1,
+            message: format!("URL không hợp lệ: {e}"),
+        })?;
+        const RETRY_DELAYS_MS: [Option<u64>; 3] = [Some(250), Some(600), None];
+        for retry_delay_ms in RETRY_DELAYS_MS {
+            let req = self
+                .attach_zalo_auth_headers(self.http.post(parsed.clone()), &parsed)
+                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(body.clone());
+            match req.send().await {
+                Ok(resp) => match Self::decode_http_response(resp).await {
+                    Ok(v) => return Ok(v),
+                    Err(err) => {
+                        if let Some(delay_ms) = retry_delay_ms {
+                            if is_retryable_decoded_error(&err) {
+                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
+                                    .await;
+                                continue;
+                            }
+                        }
+                        return Err(err);
+                    }
+                },
+                Err(e) => {
+                    if let Some(delay_ms) = retry_delay_ms {
+                        if should_retry_media_send_error(&self.relay, &e) {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                    }
+                    return Err(if e.is_timeout() {
+                        SessionError::Network(format!("timeout: {e}")).into()
+                    } else {
+                        SessionError::Network(e.to_string()).into()
+                    });
+                }
+            }
+        }
+        unreachable!("retry loop always returns")
+    }
+
     pub async fn post_multipart(
         &self,
         url: &str,
@@ -1121,7 +1215,30 @@ impl Session {
         mime: &str,
         bytes: &[u8],
     ) -> Result<Value> {
-        if !is_allowed_zalo_http_url(url) {
+        self.post_multipart_with_validator(
+            url,
+            field_name,
+            file_name,
+            mime,
+            bytes,
+            is_allowed_zalo_http_url,
+        )
+        .await
+    }
+
+    async fn post_multipart_with_validator<F>(
+        &self,
+        url: &str,
+        field_name: &str,
+        file_name: &str,
+        mime: &str,
+        bytes: &[u8],
+        validate_url: F,
+    ) -> Result<Value>
+    where
+        F: Fn(&str) -> bool,
+    {
+        if !validate_url(url) {
             return Err(SessionError::Protocol {
                 code: -1,
                 message: "Từ chối upload tới host không hợp lệ".into(),
@@ -1132,18 +1249,48 @@ impl Session {
             code: -1,
             message: format!("URL không hợp lệ: {e}"),
         })?;
-        let part = Part::bytes(bytes.to_vec())
-            .file_name(file_name.to_string())
-            .mime_str(mime)
-            .context("Invalid MIME type")?;
-        let form = Form::new().part(field_name.to_string(), part);
-        let req = self.http.post(parsed.clone()).multipart(form);
-        let resp = self
-            .attach_zalo_auth_headers(req, &parsed)
-            .send()
-            .await
-            .map_err(|e| SessionError::Network(e.to_string()))?;
-        Self::decode_http_response(resp).await
+        const RETRY_DELAYS_MS: [Option<u64>; 3] = [Some(250), Some(600), None];
+        const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+        for retry_delay_ms in RETRY_DELAYS_MS {
+            let part = Part::bytes(bytes.to_vec())
+                .file_name(file_name.to_string())
+                .mime_str(mime)
+                .context("Invalid MIME type")?;
+            let form = Form::new().part(field_name.to_string(), part);
+            let req = self
+                .attach_zalo_auth_headers(self.http.post(parsed.clone()).multipart(form), &parsed)
+                .timeout(UPLOAD_TIMEOUT);
+            match req.send().await {
+                Ok(resp) => match Self::decode_http_response(resp).await {
+                    Ok(v) => return Ok(v),
+                    Err(err) => {
+                        if let Some(delay_ms) = retry_delay_ms {
+                            if is_retryable_decoded_error(&err) {
+                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
+                                    .await;
+                                continue;
+                            }
+                        }
+                        return Err(err);
+                    }
+                },
+                Err(e) => {
+                    if let Some(delay_ms) = retry_delay_ms {
+                        if should_retry_upload_send_error(&self.relay, &e) {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                    }
+                    return Err(if e.is_timeout() {
+                        SessionError::Network(format!("timeout: {e}")).into()
+                    } else {
+                        SessionError::Network(e.to_string()).into()
+                    });
+                }
+            }
+        }
+        unreachable!("retry loop always returns")
     }
 
     pub async fn get_endpoint(&self, endpoint: &str, path_and_query: &str) -> Result<Value> {
@@ -2005,12 +2152,18 @@ fn build_http_client(jar: Arc<Jar>, relay: &RelayConfig) -> Result<Client> {
             attempt.stop()
         }
     });
-    let builder = Client::builder()
+    let mut builder = Client::builder()
         .cookie_provider(jar)
         .default_headers(headers)
         .redirect(redirect_policy)
         .user_agent(ZALO_CLIENT_USER_AGENT)
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .pool_idle_timeout(std::time::Duration::from_secs(20))
+        .tcp_keepalive(std::time::Duration::from_secs(20))
         .timeout(std::time::Duration::from_secs(35));
+    if relay.enabled {
+        builder = builder.http1_only().pool_max_idle_per_host(0);
+    }
     relay
         .apply_to_client_builder(builder)?
         .build()
@@ -3111,5 +3264,124 @@ mod tests {
         assert!(!err407.contains("--extra-host"));
         assert!(!err407.contains("LEAKED"));
         assert!(!err407.contains("SuperSecretRelayPw99"));
+    }
+
+    #[tokio::test]
+    async fn post_multipart_and_form_idempotent_retry_transient_eof_and_502_without_retrying_expired()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upload_hits = Arc::new(AtomicUsize::new(0));
+        let send_hits = Arc::new(AtomicUsize::new(0));
+        let expired_hits = Arc::new(AtomicUsize::new(0));
+        let u_srv = upload_hits.clone();
+        let s_srv = send_hits.clone();
+        let e_srv = expired_hits.clone();
+
+        let server = tokio::spawn(async move {
+            // 3 attempts for /upload (EOF -> 502 -> 200),
+            // 2 attempts for /send (503 -> 200),
+            // 1 attempt for /expired (200 with error_code -10, must NOT retry).
+            for _ in 0..6 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/upload" {
+                    let hit = u_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    if hit == 1 {
+                        // Drop immediately to simulate stale keep-alive EOF
+                        continue;
+                    } else if hit == 2 {
+                        let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\nConnection: close\r\n\r\n502";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = r#"{"error_code":0,"data":{"photoId":"123","normalUrl":"https://cdn.zdn.vn/a.jpg"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                } else if path == "/send" {
+                    let hit = s_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    if hit == 1 {
+                        let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 3\r\nConnection: close\r\n\r\n503";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = r#"{"error_code":0,"data":{"msgId":"999"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                } else if path == "/expired" {
+                    e_srv.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"error_code":-102,"error_message":"session expired"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let session = Session::new().unwrap();
+        let allow_local = |u: &str| u.starts_with("http://127.0.0.1:");
+
+        let up = session
+            .post_multipart_with_validator(
+                &format!("http://{addr}/upload"),
+                "chunkContent",
+                "photo.png",
+                "image/png",
+                b"fake-png-bytes",
+                allow_local,
+            )
+            .await
+            .unwrap();
+        assert_eq!(upload_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(up["data"]["photoId"], "123");
+
+        let sent = session
+            .post_form_idempotent_with_validator(
+                &format!("http://{addr}/send"),
+                "params=abc".into(),
+                allow_local,
+            )
+            .await
+            .unwrap();
+        assert_eq!(send_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(sent["data"]["msgId"], "999");
+
+        let exp_err = session
+            .post_multipart_with_validator(
+                &format!("http://{addr}/expired"),
+                "chunkContent",
+                "photo.png",
+                "image/png",
+                b"fake-png-bytes",
+                allow_local,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            exp_err.downcast_ref::<SessionError>(),
+            Some(SessionError::Expired { code: -102 })
+        ));
+        assert_eq!(expired_hits.load(Ordering::SeqCst), 1);
+
+        server.await.unwrap();
     }
 }

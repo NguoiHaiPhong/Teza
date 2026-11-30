@@ -1475,14 +1475,54 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         "/api/message/photo_original/upload"
     };
 
-    let last_up = stream_chunks_upload(session, reader, ctx, upload_ep, true, None).await?;
+    let upload_attempt = stream_chunks_upload(session, reader, ctx, upload_ep, true, None).await;
+    let last_up = match upload_attempt {
+        Ok(v) => v,
+        Err(e) => {
+            if matches!(e.downcast_ref::<SessionError>(), Some(SessionError::Expired { .. })) {
+                return Err(e);
+            }
+            if ctx.total_size <= UPLOAD_CHUNK_SIZE as u64 {
+                Value::Null
+            } else {
+                // Retry multi-chunk upload once from offset 0 on transient upload hiccups.
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                reader.seek(SeekFrom::Start(0)).await?;
+                stream_chunks_upload(session, reader, ctx, upload_ep, true, None).await?
+            }
+        }
+    };
 
-    let data_node = last_up.get("data").unwrap_or(&last_up);
-    let photo_id = pick_str(data_node, &["photoId", "clientFileId"]);
-    let normal_url = pick_str(data_node, &["normalUrl", "hdUrl", "oriUrl", "url"]).unwrap_or_default();
-    let hd_url = pick_str(data_node, &["hdUrl", "normalUrl", "oriUrl"]).unwrap_or_else(|| normal_url.clone());
-    let ori_url = pick_str(data_node, &["oriUrl", "hdUrl", "normalUrl"]).unwrap_or_else(|| normal_url.clone());
-    let thumb_url = pick_str(data_node, &["thumbUrl", "normalUrl", "hdUrl"]).unwrap_or_else(|| normal_url.clone());
+    let extract_upload_meta = |up: &Value| {
+        let data_node = up.get("data").unwrap_or(up);
+        let photo_id = pick_str(data_node, &["photoId", "clientFileId"]);
+        let normal_url =
+            pick_str(data_node, &["normalUrl", "hdUrl", "oriUrl", "url"]).unwrap_or_default();
+        let hd_url = pick_str(data_node, &["hdUrl", "normalUrl", "oriUrl"])
+            .unwrap_or_else(|| normal_url.clone());
+        let ori_url = pick_str(data_node, &["oriUrl", "hdUrl", "normalUrl"])
+            .unwrap_or_else(|| normal_url.clone());
+        let thumb_url = pick_str(data_node, &["thumbUrl", "normalUrl", "hdUrl"])
+            .unwrap_or_else(|| normal_url.clone());
+        (photo_id, normal_url, hd_url, ori_url, thumb_url)
+    };
+
+    let (mut photo_id, mut normal_url, mut hd_url, mut ori_url, mut thumb_url) =
+        extract_upload_meta(&last_up);
+
+    // Some Zalo edge nodes briefly return empty photoId/normalUrl on multi-chunk uploads;
+    // rewind and retry the upload once before failing.
+    if (photo_id.is_none() || normal_url.is_empty()) && ctx.total_size > UPLOAD_CHUNK_SIZE as u64 {
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        reader.seek(SeekFrom::Start(0)).await?;
+        let retry_up = stream_chunks_upload(session, reader, ctx, upload_ep, true, None).await?;
+        let meta = extract_upload_meta(&retry_up);
+        photo_id = meta.0;
+        normal_url = meta.1;
+        hd_url = meta.2;
+        ori_url = meta.3;
+        thumb_url = meta.4;
+    }
 
     let send_dec = if let Some(pid) = photo_id.filter(|_| !normal_url.is_empty()) {
         let send_ep = if ctx.is_group {
@@ -1517,7 +1557,9 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         }
         let params = session.encoded_params(&Value::Object(send_obj))?;
         let url = format!("{}{send_ep}?{}", ctx.file_host, session.common_params());
-        let raw = session.post_form(&url, format!("params={params}")).await?;
+        let raw = session
+            .post_form_idempotent(&url, format!("params={params}"))
+            .await?;
         session.maybe_decrypt(raw, session.session_key_bytes())
     } else if ctx.total_size <= UPLOAD_CHUNK_SIZE as u64 {
         reader.seek(SeekFrom::Start(0)).await?;
@@ -1556,16 +1598,17 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
 
     check_error_code(&send_dec)?;
 
-    let msg_id = send_dec
-        .get("data")
-        .and_then(|d| pick_str(d, &["msgId", "globalMsgId"]))
+    let send_data = send_dec.get("data").unwrap_or(&send_dec);
+    let msg_id = pick_str(send_data, &["msgId", "globalMsgId"])
         .unwrap_or_else(|| ctx.client_id.to_string());
     let raw_final_url = if !ori_url.is_empty() {
         ori_url
     } else if !hd_url.is_empty() {
         hd_url
-    } else {
+    } else if !normal_url.is_empty() {
         normal_url
+    } else {
+        pick_str(send_data, &["oriUrl", "hdUrl", "normalUrl", "url", "href"]).unwrap_or_default()
     };
     let final_url = normalize_media_url(&raw_final_url);
 
@@ -1657,7 +1700,9 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
 
     let params = session.encoded_params(&Value::Object(send_obj))?;
     let url = format!("{}{send_ep}?{}", ctx.file_host, session.common_params());
-    let raw = session.post_form(&url, format!("params={params}")).await?;
+    let raw = session
+        .post_form_idempotent(&url, format!("params={params}"))
+        .await?;
     let send_dec = session.maybe_decrypt(raw, session.session_key_bytes());
     check_error_code(&send_dec)?;
 
@@ -1819,6 +1864,34 @@ fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
         let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
         return Some((w, h));
+    }
+    // WebP (RIFF....WEBP with VP8 / VP8L / VP8X chunks)
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        match &bytes[12..16] {
+            b"VP8X" => {
+                let w = 1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+                let h = 1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            b"VP8 " if bytes[23..26] == [0x9D, 0x01, 0x2A] => {
+                let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+                let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            b"VP8L" if bytes[20] == 0x2F => {
+                let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+                let w = (bits & 0x3FFF) + 1;
+                let h = ((bits >> 14) & 0x3FFF) + 1;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            _ => {}
+        }
     }
     // JPEG SOF0/SOF2
     if bytes.len() > 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
@@ -2353,5 +2426,33 @@ mod tests {
             None,
             Some("teza-poll:{\"poll_id\":1}")
         ));
+    }
+
+    #[test]
+    fn detect_image_dimensions_supports_webp_vp8x_and_vp8l() {
+        // VP8X: 1280 x 720 (stored as w-1, h-1 in 24-bit LE at bytes 24..30)
+        let mut vp8x = vec![0u8; 30];
+        vp8x[0..4].copy_from_slice(b"RIFF");
+        vp8x[8..12].copy_from_slice(b"WEBP");
+        vp8x[12..16].copy_from_slice(b"VP8X");
+        let w_m1: u32 = 1280 - 1;
+        let h_m1: u32 = 720 - 1;
+        vp8x[24] = (w_m1 & 0xFF) as u8;
+        vp8x[25] = ((w_m1 >> 8) & 0xFF) as u8;
+        vp8x[26] = ((w_m1 >> 16) & 0xFF) as u8;
+        vp8x[27] = (h_m1 & 0xFF) as u8;
+        vp8x[28] = ((h_m1 >> 8) & 0xFF) as u8;
+        vp8x[29] = ((h_m1 >> 16) & 0xFF) as u8;
+        assert_eq!(detect_image_dimensions(&vp8x), Some((1280, 720)));
+
+        // VP8L: 640 x 480
+        let mut vp8l = vec![0u8; 30];
+        vp8l[0..4].copy_from_slice(b"RIFF");
+        vp8l[8..12].copy_from_slice(b"WEBP");
+        vp8l[12..16].copy_from_slice(b"VP8L");
+        vp8l[20] = 0x2F;
+        let packed: u32 = (640 - 1) | ((480 - 1) << 14);
+        vp8l[21..25].copy_from_slice(&packed.to_le_bytes());
+        assert_eq!(detect_image_dimensions(&vp8l), Some((640, 480)));
     }
 }

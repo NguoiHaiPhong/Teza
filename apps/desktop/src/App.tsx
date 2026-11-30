@@ -822,6 +822,11 @@ export default function App() {
   const stickToBottomRef = useRef<boolean>(false);
   const initialScrollReadyRef = useRef<boolean>(true);
   const lastProgrammaticScrollAtRef = useRef<number>(0);
+  const restoringChatStageScrollRef = useRef<boolean>(false);
+  const chatStageVisibleRef = useRef<boolean>(false);
+  const savedThreadScrollRef = useRef<
+    Map<string, { atBottom: boolean; distFromBottom: number }>
+  >(new Map());
   const pendingJumpRef = useRef<{ threadId: string; msgId: string; ts: number } | null>(null);
   const bootedRef = useRef(false);
   const translationsRef = useRef(translationsByMsg);
@@ -2086,6 +2091,12 @@ export default function App() {
     if (!el) return;
     lastProgrammaticScrollAtRef.current = performance.now();
     el.scrollTop = el.scrollHeight;
+    if (selectedIdRef.current) {
+      savedThreadScrollRef.current.set(selectedIdRef.current, {
+        atBottom: true,
+        distFromBottom: 0,
+      });
+    }
   }, []);
 
   useEffect(() => {
@@ -4781,6 +4792,7 @@ export default function App() {
     let cancelled = false;
     initialScrollReadyRef.current = false;
     stickToBottomRef.current = false;
+    savedThreadScrollRef.current.delete(selectedId);
     let raf1 = 0;
     let raf2 = 0;
     const timers: number[] = [];
@@ -5188,51 +5200,6 @@ export default function App() {
     ],
   );
 
-  useEffect(() => {
-    if (!authed || !selectedId || !hasActiveThread || aiChatOpen) return;
-    const contentEl = messagesContentRef.current;
-    if (!contentEl || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      if (stickToBottomRef.current) {
-        snapScrollToBottom();
-      }
-    });
-    observer.observe(contentEl);
-    return () => observer.disconnect();
-  }, [authed, selectedId, hasActiveThread, aiChatOpen, snapScrollToBottom]);
-
-  const prevAiChatOpenRef = useRef(aiChatOpen);
-  useEffect(() => {
-    const wasAiOpen = prevAiChatOpenRef.current;
-    prevAiChatOpenRef.current = aiChatOpen;
-    if (!wasAiOpen || aiChatOpen || !authed || !selectedId || !hasActiveThread) return;
-    let raf1 = 0;
-    let raf2 = 0;
-    const restoreScrollPosition = () => {
-      if (aiChatOpenRef.current || selectedIdRef.current !== selectedId) return;
-      const el = scrollContainerRef.current;
-      if (!el) return;
-      if (stickToBottomRef.current) {
-        snapScrollToBottom();
-        setShowScrollDown(false);
-        setUnreadBelow(0);
-      } else {
-        const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-        setShowScrollDown(distFromBottom > 220);
-      }
-    };
-    raf1 = window.requestAnimationFrame(() => {
-      restoreScrollPosition();
-      raf2 = window.requestAnimationFrame(() => {
-        restoreScrollPosition();
-      });
-    });
-    return () => {
-      if (raf1) window.cancelAnimationFrame(raf1);
-      if (raf2) window.cancelAnimationFrame(raf2);
-    };
-  }, [authed, selectedId, hasActiveThread, aiChatOpen, snapScrollToBottom]);
-
   const inChatMatches = useMemo(() => {
     const q = inChatSearchQuery.trim();
     if (!inChatSearchOpen || !q) return [];
@@ -5363,6 +5330,77 @@ export default function App() {
     [webAppsCfg, activeWebAppId],
   );
   hasActiveWebAppRef.current = Boolean(activeWebApp);
+
+  const chatStageVisible = Boolean(
+    authed &&
+      selectedId &&
+      hasActiveThread &&
+      !aiChatOpen &&
+      !activeWebApp &&
+      !(webAppsCfg.enabled && webAppHubOpen) &&
+      chatPaneVisible,
+  );
+  chatStageVisibleRef.current = chatStageVisible;
+
+  useEffect(() => {
+    if (!chatStageVisible) return;
+    const contentEl = messagesContentRef.current;
+    if (!contentEl || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (stickToBottomRef.current) {
+        snapScrollToBottom();
+      }
+    });
+    observer.observe(contentEl);
+    return () => observer.disconnect();
+  }, [chatStageVisible, selectedId, snapScrollToBottom]);
+
+  const prevChatStageVisibleRef = useRef(chatStageVisible);
+  useLayoutEffect(() => {
+    const wasVisible = prevChatStageVisibleRef.current;
+    prevChatStageVisibleRef.current = chatStageVisible;
+    if (wasVisible || !chatStageVisible || !selectedId) return;
+
+    restoringChatStageScrollRef.current = true;
+    const targetTid = selectedId;
+    const applyRestore = () => {
+      if (!chatStageVisibleRef.current || selectedIdRef.current !== targetTid) return;
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      const saved = savedThreadScrollRef.current.get(targetTid);
+      if (stickToBottomRef.current || !saved || saved.atBottom) {
+        stickToBottomRef.current = true;
+        snapScrollToBottom();
+        setShowScrollDown(false);
+        setUnreadBelow(0);
+      } else {
+        lastProgrammaticScrollAtRef.current = performance.now();
+        el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - saved.distFromBottom);
+        const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        setShowScrollDown(distFromBottom > 220 || hasNewerHistoryRef.current);
+      }
+    };
+
+    applyRestore();
+    let raf1 = 0;
+    let raf2 = 0;
+    const settleTimer = window.setTimeout(() => {
+      applyRestore();
+      restoringChatStageScrollRef.current = false;
+    }, 120);
+    raf1 = window.requestAnimationFrame(() => {
+      applyRestore();
+      raf2 = window.requestAnimationFrame(() => {
+        applyRestore();
+      });
+    });
+    return () => {
+      if (raf1) window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+      window.clearTimeout(settleTimer);
+      restoringChatStageScrollRef.current = false;
+    };
+  }, [chatStageVisible, selectedId, snapScrollToBottom]);
 
   const webappSuspended = Boolean(
     effectiveLocked ||
@@ -10004,6 +10042,7 @@ export default function App() {
               }}
               onScroll={(e) => {
                 const el = e.currentTarget;
+                if (restoringChatStageScrollRef.current) return;
                 if (initialScrollReadyRef.current && el.scrollTop < 120 && hasMoreHistory && !loadingOlder) {
                   void loadOlderMessages();
                 }
@@ -10017,6 +10056,12 @@ export default function App() {
                     stickToBottomRef.current = false;
                   } else if (distFromBottom < 40) {
                     stickToBottomRef.current = true;
+                  }
+                  if (initialScrollReadyRef.current && selectedId && chatStageVisibleRef.current) {
+                    savedThreadScrollRef.current.set(selectedId, {
+                      atBottom: stickToBottomRef.current,
+                      distFromBottom: Math.max(0, distFromBottom),
+                    });
                   }
                 }
                 const farUp = distFromBottom > 220 || hasNewerHistoryRef.current;
