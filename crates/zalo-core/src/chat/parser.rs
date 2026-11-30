@@ -106,6 +106,10 @@ pub enum WsParsedAction {
         thread_id: String,
         poll_id: Option<i64>,
     },
+    FileUploadDone {
+        file_id: String,
+        file_url: String,
+    },
 }
 
 pub fn pick_str(v: &Value, keys: &[&str]) -> Option<String> {
@@ -2674,6 +2678,9 @@ pub fn parse_ws_event(ev: &WsEvent, my_uid: &str, send2me_id: &str) -> Vec<WsPar
         for voip_ev in extract_voip_controls(&ev.payload) {
             actions.push(WsParsedAction::Voip(voip_ev));
         }
+        for (file_id, file_url) in extract_file_done_controls(&ev.payload) {
+            actions.push(WsParsedAction::FileUploadDone { file_id, file_url });
+        }
     }
     actions
 }
@@ -3615,6 +3622,75 @@ pub fn extract_voip_controls(node: &Value) -> Vec<VoipControlEvent> {
         .collect()
 }
 
+/// Parse a single control entry carrying Zalo's async upload completion event (`act_type == "file_done"`).
+///
+/// Zalo pushes this on WebSocket `cmd=601, sub_cmd=0` after assembling chunks uploaded via
+/// `/api/*/asyncfile/upload`:
+/// `{ "content": { "act_type": "file_done", "fileId": "123...", "data": { "url": "https://..." } } }`
+/// (where `content` and/or `data` may be JSON-stringified strings and `fileId` may be string or numeric).
+pub fn parse_file_done_control_item(item: &Value) -> Option<(String, String)> {
+    let content_obj = item.get("content").and_then(unwrap_json_object);
+    let act_type = content_obj
+        .as_ref()
+        .and_then(|c| pick_str_only(c, &["act_type", "type"]))
+        .or_else(|| pick_str_only(item, &["act_type", "type"]))?;
+    if !act_type.eq_ignore_ascii_case("file_done") {
+        return None;
+    }
+
+    let data_node = content_obj
+        .as_ref()
+        .and_then(|c| c.get("data"))
+        .or_else(|| item.get("data"))
+        .map(unwrap_json_value)
+        .unwrap_or(Value::Null);
+
+    let file_id = content_obj
+        .as_ref()
+        .and_then(|c| pick_str(c, &["fileId", "file_id"]))
+        .or_else(|| pick_str(&data_node, &["fileId", "file_id"]))
+        .or_else(|| pick_str(item, &["fileId", "file_id"]))
+        .filter(|id| !id.is_empty() && id != "-1" && id != "0")?;
+
+    let raw_url = pick_str(&data_node, &["url", "fileUrl", "file_url", "href"])
+        .or_else(|| {
+            content_obj
+                .as_ref()
+                .and_then(|c| pick_str(c, &["url", "fileUrl", "file_url", "href"]))
+        })
+        .or_else(|| pick_str(item, &["url", "fileUrl", "file_url", "href"]))?;
+
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean_url = if trimmed.contains(r"\/") {
+        trimmed.replace(r"\/", "/")
+    } else {
+        trimmed.to_string()
+    };
+    Some((file_id, clean_url))
+}
+
+/// Extract all `act_type == "file_done"` upload completion events from a WebSocket control payload.
+pub fn extract_file_done_controls(node: &Value) -> Vec<(String, String)> {
+    let mut items: Vec<&Value> = Vec::new();
+    let inner = unwrap_control_container(node);
+    if let Some(arr) = inner.get("controls").and_then(Value::as_array) {
+        items.extend(arr.iter());
+    } else if let Some(arr) = inner.get("actions").and_then(Value::as_array) {
+        items.extend(arr.iter());
+    } else if let Some(arr) = inner.as_array() {
+        items.extend(arr.iter());
+    } else if inner.is_object() {
+        items.push(inner);
+    }
+    items
+        .into_iter()
+        .filter_map(parse_file_done_control_item)
+        .collect()
+}
+
 fn is_non_empty_json_container(v: &Value) -> bool {
     match v {
         Value::Object(m) => !m.is_empty(),
@@ -4070,6 +4146,10 @@ fn collect_controls_from_node(
     for item in items {
         if let Some(voip_ev) = parse_voip_control_item(item) {
             out.push(WsParsedAction::Voip(voip_ev));
+            continue;
+        }
+        if let Some((file_id, file_url)) = parse_file_done_control_item(item) {
+            out.push(WsParsedAction::FileUploadDone { file_id, file_url });
             continue;
         }
         let (act_type, sub_act, data_node) = extract_control_act_and_data(item);
@@ -6768,6 +6848,54 @@ mod tests {
             &a_unknown[1],
             WsParsedAction::Message(m)
                 if m.thread_id == "444333222" && m.text == "Alo shop ơi"
+        ));
+    }
+
+    #[test]
+    fn parse_ws_event_extracts_file_done_control_for_object_and_stringified_payloads() {
+        let ev = WsEvent {
+            cmd: CMD_CTRL_PUSH_CTRL,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "controls": [
+                        {
+                            "content": {
+                                "act_type": "file_done",
+                                "fileId": "312285930828",
+                                "data": {
+                                    "url": "https://f64-zpg-r.zdn.vn/abc/slides.ppt?sig=1"
+                                }
+                            }
+                        },
+                        {
+                            "content": "{\"act_type\":\"file_done\",\"fileId\":9988776655,\"data\":\"{\\\"url\\\":\\\"https:\\\\/\\\\/f65-zpg-r.zdn.vn\\\\/xyz\\\\/report.pptx\\\"}\"}"
+                        },
+                        {
+                            "content": {
+                                "act_type": "file_done",
+                                "fileId": "-1",
+                                "data": { "url": "https://f64-zpg-r.zdn.vn/ignored" }
+                            }
+                        }
+                    ]
+                }
+            }),
+        };
+        let actions = parse_ws_event(&ev, "456", "");
+        assert_eq!(actions.len(), 2);
+        assert!(matches!(
+            &actions[0],
+            WsParsedAction::FileUploadDone { file_id, file_url }
+                if file_id == "312285930828"
+                    && file_url == "https://f64-zpg-r.zdn.vn/abc/slides.ppt?sig=1"
+        ));
+        assert!(matches!(
+            &actions[1],
+            WsParsedAction::FileUploadDone { file_id, file_url }
+                if file_id == "9988776655"
+                    && file_url == "https://f65-zpg-r.zdn.vn/xyz/report.pptx"
         ));
     }
 }

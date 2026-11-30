@@ -45,7 +45,7 @@ use crate::runtime::{
 
 #[tauri::command]
 pub(crate) async fn auth_get_status(app: AppHandle, state: State<'_, AppState>) -> Result<AuthStatusDto, String> {
-    let (authed, mut profile, mut sess_snapshot) = {
+    let (authed, profile, mut sess_snapshot) = {
         let sess = state.session.lock().await;
         (sess.is_authenticated(), sess.profile.clone(), sess.clone_shallow())
     };
@@ -53,81 +53,101 @@ pub(crate) async fn auth_get_status(app: AppHandle, state: State<'_, AppState>) 
         return Ok(AuthStatusDto::NeedsQr);
     }
 
-    match sess_snapshot.verify_and_refresh_profile().await {
-        SessionStatus::Valid => {
-            if sess_snapshot.profile.uid != profile.uid
-                || sess_snapshot.profile.display_name != profile.display_name
-                || sess_snapshot.profile.avatar != profile.avatar
-            {
-                let uid_changed = sess_snapshot.profile.uid != profile.uid;
-                profile = sess_snapshot.profile.clone();
-                let mut sess = state.session.lock().await;
-                sess.profile = profile.clone();
-                let _ = sess.save_to_file(&state.paths.session_file());
-                drop(sess);
-                if uid_changed && !profile.uid.is_empty() {
-                    state
-                        .gdrive
-                        .rebind_for_uid_and_emit(
-                            &app,
-                            Some(&profile.uid),
-                            &state.relay_cfg,
-                            &state.store,
-                        )
-                        .await;
+    // Local-first startup: return the cached authenticated profile immediately (< 1ms) so
+    // the UI renders local SQLite threads & history without blocking on a Zalo HTTPS roundtrip,
+    // while verifying the session and launching WS / Call services asynchronously in the background.
+    let app_bg = app.clone();
+    let auth_epoch = state.account.current_epoch();
+    let sess_arc = state.session.clone();
+    let store_arc = state.store.clone();
+    let media_vault_arc = state.media_vault.clone();
+    let ws_task_arc = state.ws_task.clone();
+    let active_thread_arc = state.active_thread_id.clone();
+    let call_mgr_arc = state.call_mgr.clone();
+    let gdrive_arc = state.gdrive.clone();
+    let relay_cfg_arc = state.relay_cfg.clone();
+    let paths_bg = state.paths.clone();
+    let initial_profile = profile.clone();
+    tauri::async_runtime::spawn(async move {
+        let is_same_epoch = || {
+            app_bg
+                .try_state::<AppState>()
+                .is_some_and(|st| st.account.current_epoch() == auth_epoch)
+        };
+        if !is_same_epoch() {
+            return;
+        }
+        ensure_ws_worker(
+            app_bg.clone(),
+            sess_arc.clone(),
+            store_arc.clone(),
+            media_vault_arc,
+            ws_task_arc.clone(),
+            active_thread_arc,
+            call_mgr_arc.clone(),
+            paths_bg.clone(),
+        )
+        .await;
+        if !is_same_epoch() {
+            return;
+        }
+        let _ = call_mgr_arc
+            .ensure_started_from_session(&app_bg, &sess_arc, &store_arc)
+            .await;
+
+        match sess_snapshot.verify_and_refresh_profile().await {
+            SessionStatus::Valid => {
+                if !is_same_epoch() {
+                    return;
+                }
+                if sess_snapshot.profile.uid != initial_profile.uid
+                    || sess_snapshot.profile.display_name != initial_profile.display_name
+                    || sess_snapshot.profile.avatar != initial_profile.avatar
+                {
+                    let uid_changed = sess_snapshot.profile.uid != initial_profile.uid;
+                    let updated_profile = sess_snapshot.profile.clone();
+                    {
+                        let mut sess = sess_arc.lock().await;
+                        if !is_same_epoch() {
+                            return;
+                        }
+                        sess.profile = updated_profile.clone();
+                        let _ = sess.save_to_file(&paths_bg.session_file());
+                    }
+                    if uid_changed && !updated_profile.uid.is_empty() && is_same_epoch() {
+                        gdrive_arc
+                            .rebind_for_uid_and_emit(
+                                &app_bg,
+                                Some(&updated_profile.uid),
+                                &relay_cfg_arc,
+                                &store_arc,
+                            )
+                            .await;
+                    }
                 }
             }
-            ensure_ws_worker(
-                app.clone(),
-                state.session.clone(),
-                state.store.clone(),
-                state.media_vault.clone(),
-                state.ws_task.clone(),
-                state.active_thread_id.clone(),
-                state.call_mgr.clone(),
-                state.paths.clone(),
-            )
-            .await;
-            let _ = state
-                .call_mgr
-                .ensure_started_from_session(&app, &state.session, &state.store)
+            SessionStatus::Unreachable => {}
+            SessionStatus::Expired { code } => {
+                if !is_same_epoch() {
+                    return;
+                }
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    &app_bg,
+                    &sess_arc,
+                    Some(&ws_task_arc),
+                    &paths_bg,
+                    reason,
+                    true,
+                )
                 .await;
-            Ok(AuthStatusDto::Authenticated { profile })
+            }
         }
-        SessionStatus::Unreachable => {
-            ensure_ws_worker(
-                app.clone(),
-                state.session.clone(),
-                state.store.clone(),
-                state.media_vault.clone(),
-                state.ws_task.clone(),
-                state.active_thread_id.clone(),
-                state.call_mgr.clone(),
-                state.paths.clone(),
-            )
-            .await;
-            let _ = state
-                .call_mgr
-                .ensure_started_from_session(&app, &state.session, &state.store)
-                .await;
-            Ok(AuthStatusDto::Authenticated { profile })
-        }
-        SessionStatus::Expired { code } => {
-            let reason = format!(
-                "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
-            );
-            clear_expired_session(
-                &app,
-                &state.session,
-                Some(&state.ws_task),
-                &state.paths,
-                reason.clone(),
-                false,
-            )
-            .await;
-            Ok(AuthStatusDto::Expired { reason })
-        }
-    }
+    });
+
+    Ok(AuthStatusDto::Authenticated { profile })
 }
 
 #[tauri::command]
@@ -346,15 +366,13 @@ pub(crate) async fn threads_sync(
         }
     };
     let unresolved = {
-        let store = state.store.lock().await;
-        for t in &remote.threads {
-            let remote_read_authoritative = remote.is_remote_read_authoritative(&t.id);
-            let _ = store.upsert_thread_synced_with_read_state(
-                t,
-                remote.pinned_synced,
-                remote_read_authoritative,
-            );
-        }
+        let mut store = state.store.lock().await;
+        let batch: Vec<(&ThreadDto, bool, bool)> = remote
+            .threads
+            .iter()
+            .map(|t| (t, remote.pinned_synced, remote.is_remote_read_authoritative(&t.id)))
+            .collect();
+        let _ = store.upsert_threads_synced_batch(&batch);
         store
             .list_unresolved_direct_thread_ids(60)
             .unwrap_or_default()
@@ -363,21 +381,27 @@ pub(crate) async fn threads_sync(
         let resolved =
             threads::hydrate_unresolved_direct_threads(&sess_snapshot, &unresolved).await;
         if !resolved.is_empty() {
-            let store = state.store.lock().await;
-            for uid in &unresolved {
-                let found = resolved.get(uid).or_else(|| {
-                    uid.split('_')
-                        .next()
-                        .and_then(|bare| resolved.get(bare))
-                });
-                if let Some((name, avatar)) = found {
-                    let _ = store.upsert_thread_profile_meta(uid, name, avatar);
-                }
+            let profile_batch: Vec<(String, String, String)> = unresolved
+                .iter()
+                .filter_map(|uid| {
+                    let found = resolved.get(uid).or_else(|| {
+                        uid.split('_')
+                            .next()
+                            .and_then(|bare| resolved.get(bare))
+                    });
+                    found.map(|(name, avatar)| (uid.clone(), name.clone(), avatar.clone()))
+                })
+                .collect();
+            if !profile_batch.is_empty() {
+                let mut store = state.store.lock().await;
+                let _ = store.upsert_thread_profiles_batch(&profile_batch);
             }
         }
     }
-    let store = state.store.lock().await;
-    store.list_threads(folder).map_err(|e| e.to_string())
+    let reader = state.store_reader.read().await.clone();
+    tokio::task::spawn_blocking(move || reader.list_threads(folder).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1651,7 +1675,12 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
     remote_msgs: &mut [MessageDto],
     update_preview: bool,
 ) {
-    let mut known_titles = {
+    let mut known_titles = if let Some(st) = app.try_state::<AppState>() {
+        let reader = st.store_reader.read().await.clone();
+        tokio::task::spawn_blocking(move || reader.resolve_known_titles().unwrap_or_default())
+            .await
+            .unwrap_or_default()
+    } else {
         let store = store_arc.lock().await;
         store.resolve_known_titles().unwrap_or_default()
     };
@@ -1680,17 +1709,26 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
         }
     }
 
+    for m in remote_msgs.iter_mut() {
+        if !m.is_outgoing && (m.sender_name == m.sender_id || is_raw_numeric_id(&m.sender_name)) {
+            if let Some(name) = known_titles.get(&m.sender_id) {
+                m.sender_name = name.clone();
+            }
+        }
+    }
+
     let mut orphaned_media_paths: Vec<String> = Vec::new();
     let mut newly_recalled = false;
     {
         let mut store = store_arc.lock().await;
-        for m in remote_msgs.iter_mut() {
-            if !m.is_outgoing && (m.sender_name == m.sender_id || is_raw_numeric_id(&m.sender_name))
-            {
-                if let Some(name) = known_titles.get(&m.sender_id) {
-                    m.sender_name = name.clone();
-                }
-            }
+        let cleared_before_ts = store.get_thread_cleared_before_ts(thread_id);
+        let is_not_cleared = |ts: i64| -> bool {
+            cleared_before_ts <= 0
+                || zalo_core::chat::parser::normalize_ts_ms(ts) > cleared_before_ts
+        };
+        let mut non_poll_batch: Vec<MessageDto> = Vec::with_capacity(remote_msgs.len());
+        let mut poll_indices: Vec<usize> = Vec::new();
+        for (idx, m) in remote_msgs.iter().enumerate() {
             if m.is_recalled
                 && !m.msg_id.is_empty()
                 && store
@@ -1701,18 +1739,34 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
             {
                 newly_recalled = true;
             }
-            if let Ok((_, orphans)) = upsert_incoming_message_with_orphans(&mut store, m) {
+            if real_poll_id_for_dedupe(m).is_some() {
+                poll_indices.push(idx);
+            } else {
+                non_poll_batch.push(m.clone());
+            }
+        }
+        if !non_poll_batch.is_empty() {
+            if let Ok(orphans) = store.upsert_messages_batch(&non_poll_batch) {
                 if !orphans.is_empty() {
                     orphaned_media_paths.extend(orphans);
                 }
             }
         }
-        if kind == ThreadKind::Group || thread_id.starts_with('g') {
+        for idx in poll_indices {
+            if let Ok((_, orphans)) = upsert_incoming_message_with_orphans(&mut store, &mut remote_msgs[idx]) {
+                if !orphans.is_empty() {
+                    orphaned_media_paths.extend(orphans);
+                }
+            }
+        }
+        if (kind == ThreadKind::Group || thread_id.starts_with('g'))
+            && store.has_duplicate_poll_messages(thread_id).unwrap_or(false)
+        {
             let _ = store.dedupe_duplicate_poll_messages_in_thread(thread_id);
         }
         if let Some(max_out_ts) = remote_msgs
             .iter()
-            .filter(|m| m.is_outgoing && !store.is_ts_cleared(thread_id, m.ts))
+            .filter(|m| m.is_outgoing && is_not_cleared(m.ts))
             .map(|m| m.ts)
             .max()
         {
@@ -1723,7 +1777,7 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
         if update_preview {
             if let Some(newest) = remote_msgs
                 .iter()
-                .filter(|m| !store.is_ts_cleared(thread_id, m.ts))
+                .filter(|m| is_not_cleared(m.ts))
                 .max_by_key(|m| m.ts)
             {
                 let raw_text = if newest.text.is_empty() {
@@ -1843,7 +1897,7 @@ pub(crate) async fn messages_load(
                 .unwrap_or(ThreadKind::Direct);
             let needs_dedupe = before_ts.is_none()
                 && (tid.starts_with('g') || kind == ThreadKind::Group)
-                && r.count_poll_candidates(&tid).unwrap_or(0) >= 2;
+                && r.has_duplicate_poll_messages(&tid).unwrap_or(false);
             let msgs = r
                 .load_messages_before(&tid, before_ts, b_mid.as_deref(), limit + 1)
                 .map_err(|e| e.to_string())?;
@@ -2080,7 +2134,7 @@ pub(crate) async fn messages_load_around(
         let tid = thread_id.clone();
         tokio::task::spawn_blocking(move || {
             (tid.starts_with('g') || r.get_thread_kind(&tid).ok().flatten() == Some(ThreadKind::Group))
-                && r.count_poll_candidates(&tid).unwrap_or(0) >= 2
+                && r.has_duplicate_poll_messages(&tid).unwrap_or(false)
         })
         .await
         .unwrap_or(false)
@@ -2127,7 +2181,15 @@ pub(crate) async fn messages_list_pinned(
                 .ok()
                 .flatten()
                 .unwrap_or(ThreadKind::Direct);
-            let titles = r.resolve_known_titles().unwrap_or_default();
+            let titles = if kind == ThreadKind::Group {
+                r.resolve_known_titles().unwrap_or_default()
+            } else {
+                let mut map = std::collections::HashMap::new();
+                if let Ok(Some(title)) = r.get_thread_title(&tid) {
+                    map.insert(tid.clone(), title);
+                }
+                map
+            };
             (kind, titles)
         })
         .await
@@ -2184,17 +2246,48 @@ pub(crate) async fn message_get_by_id(
     .map_err(|e| e.to_string())?
 }
 
+fn shift_mentions_for_trimmed_start(
+    raw_text: &str,
+    mentions: Option<Vec<messaging::OutgoingMention>>,
+) -> Vec<messaging::OutgoingMention> {
+    let Some(mut list) = mentions else {
+        return Vec::new();
+    };
+    if list.is_empty() {
+        return list;
+    }
+    let stripped_bytes = raw_text.len().saturating_sub(raw_text.trim_start().len());
+    if stripped_bytes == 0 {
+        return list;
+    }
+    let stripped_utf16 = raw_text[..stripped_bytes].encode_utf16().count();
+    if stripped_utf16 == 0 {
+        return list;
+    }
+    list.retain_mut(|m| {
+        if let Some(shifted) = m.pos.checked_sub(stripped_utf16) {
+            m.pos = shifted;
+            true
+        } else {
+            false
+        }
+    });
+    list
+}
+
 #[tauri::command]
 pub(crate) async fn message_send_text(
     app: AppHandle,
     state: State<'_, AppState>,
     thread_id: String,
     text: String,
+    mentions: Option<Vec<messaging::OutgoingMention>>,
 ) -> Result<MessageDto, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("Tin nhắn không được để trống".into());
     }
+    let shifted_mentions = shift_mentions_for_trimmed_start(&text, mentions);
     let kind = {
         let store = state.store.lock().await;
         store
@@ -2209,7 +2302,15 @@ pub(crate) async fn message_send_text(
     };
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_text(&sess_snapshot, &thread_id, kind, trimmed).await {
+        match messaging::send_text_with_mentions(
+            &sess_snapshot,
+            &thread_id,
+            kind,
+            trimmed,
+            &shifted_mentions,
+        )
+        .await
+        {
             Ok(m) => m,
             Err(e) => {
                 if let Some(code) = expired_code(&e) {
@@ -2251,11 +2352,13 @@ pub(crate) async fn message_send_quote(
     thread_id: String,
     text: String,
     quoted_msg_id: String,
+    mentions: Option<Vec<messaging::OutgoingMention>>,
 ) -> Result<MessageDto, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("Tin nhắn không được để trống".into());
     }
+    let shifted_mentions = shift_mentions_for_trimmed_start(&text, mentions);
     let (kind, quoted) = {
         let store = state.store.lock().await;
         let kind = store
@@ -2275,7 +2378,16 @@ pub(crate) async fn message_send_quote(
     };
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_quote(&sess_snapshot, &thread_id, kind, trimmed, &quoted).await {
+        match messaging::send_quote_with_mentions(
+            &sess_snapshot,
+            &thread_id,
+            kind,
+            trimmed,
+            &quoted,
+            &shifted_mentions,
+        )
+        .await
+        {
             Ok(m) => m,
             Err(e) => {
                 if let Some(code) = expired_code(&e) {
@@ -2814,6 +2926,16 @@ pub(crate) async fn message_forward(
         if obj.cloud_file_id.is_none() {
             state.gdrive.notify_sync();
         }
+        super::media::dispatch_file_companion_caption(
+            &app,
+            &state,
+            &sess_snapshot,
+            &target_tid,
+            target_kind,
+            &saved.msg_type,
+            &real_caption,
+        )
+        .await?;
         return Ok(saved);
     }
 

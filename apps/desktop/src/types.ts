@@ -187,6 +187,13 @@ export interface UserProfileDto {
   last_interaction_ts?: number;
 }
 
+export interface OutgoingMention {
+  pos: number;
+  len: number;
+  uid: string;
+  type: 0 | 1;
+}
+
 export interface QuoteRef {
   msg_id: string;
   sender_name: string;
@@ -215,6 +222,7 @@ export interface MessageDto {
   attachment_url: string | null;
   attachment_name: string | null;
   is_live?: boolean;
+  suppress_unread?: boolean;
   send_status?: "sending" | "failed";
   send_error?: string;
   send_retry_attempt?: number;

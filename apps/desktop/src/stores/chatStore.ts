@@ -186,6 +186,8 @@ export function createChatStore(): ChatStore {
       ...(patch.is_muted !== undefined ? { is_muted: patch.is_muted } : {}),
       ...(patch.muted_until_ts !== undefined ? { muted_until_ts: patch.muted_until_ts } : {}),
       ...(patch.is_archived !== undefined ? { is_archived: patch.is_archived } : {}),
+      ...(patch.is_hidden !== undefined ? { is_hidden: patch.is_hidden } : {}),
+      ...(patch.is_low_priority !== undefined ? { is_low_priority: patch.is_low_priority } : {}),
       ...(patch.last_read_in_ts !== undefined
         ? { last_read_in_ts: Math.max(existing.last_read_in_ts ?? 0, patch.last_read_in_ts) }
         : {}),

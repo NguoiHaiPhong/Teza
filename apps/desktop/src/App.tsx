@@ -309,6 +309,7 @@ import type {
   MonitorInfoDto,
   NotificationPrefs,
   NotifyToastPayload,
+  OutgoingMention,
   PasscodeConfig,
   PendingAttachment,
   RailDisplayMode,
@@ -840,6 +841,10 @@ export default function App() {
   const folderMenuRef = useRef<HTMLDivElement | null>(null);
   const pendingFriendRequestsCountRef = useRef<number>(pendingFriendRequestsCount);
   const silentSyncInFlightRef = useRef<boolean>(false);
+  const threadsListTimerRef = useRef<number | null>(null);
+  const threadsListInFlightRef = useRef<boolean>(false);
+  const threadsListQueuedRef = useRef<boolean>(false);
+  const threadsListGenRef = useRef<number>(0);
   const recentlyLeftGroupIdsRef = useRef<Set<string>>(new Set());
   const recentlyLeftTimersRef = useRef<Map<string, number>>(new Map());
   const activeCallRef = useRef<CallSnapshotDto | null>(null);
@@ -2256,6 +2261,10 @@ export default function App() {
         window.clearTimeout(jumpRetryTimerRef.current);
         jumpRetryTimerRef.current = null;
       }
+      if (threadsListTimerRef.current !== null) {
+        window.clearTimeout(threadsListTimerRef.current);
+        threadsListTimerRef.current = null;
+      }
       if (scheduleAlertTimerRef.current !== null) {
         window.clearTimeout(scheduleAlertTimerRef.current);
         scheduleAlertTimerRef.current = null;
@@ -3354,6 +3363,55 @@ export default function App() {
     }
   }, [selectedId, threadAutoTranslate, translateCode, messages]);
 
+  const scheduleRefreshLocalThreads = useCallback((immediate = false) => {
+    const run = () => {
+      if (threadsListInFlightRef.current) {
+        threadsListQueuedRef.current = true;
+        return;
+      }
+      threadsListInFlightRef.current = true;
+      threadsListQueuedRef.current = false;
+      const gen = ++threadsListGenRef.current;
+      void bridge
+        .listThreads("all")
+        .then((list) => {
+          if (gen === threadsListGenRef.current) {
+            setThreads(list);
+            if (!selectedIdRef.current && list.length > 0) {
+              const firstVisible =
+                list.find((t) => !t.is_hidden && !t.is_archived && !t.is_low_priority) ??
+                list.find((t) => !t.is_hidden && !t.is_archived) ??
+                list.find((t) => !t.is_hidden);
+              if (firstVisible) {
+                setSelectedId(firstVisible.id);
+              }
+            }
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          threadsListInFlightRef.current = false;
+          if (threadsListQueuedRef.current) {
+            threadsListQueuedRef.current = false;
+            scheduleRefreshLocalThreads(false);
+          }
+        });
+    };
+    if (immediate) {
+      if (threadsListTimerRef.current !== null) {
+        window.clearTimeout(threadsListTimerRef.current);
+        threadsListTimerRef.current = null;
+      }
+      run();
+      return;
+    }
+    if (threadsListTimerRef.current !== null) return;
+    threadsListTimerRef.current = window.setTimeout(() => {
+      threadsListTimerRef.current = null;
+      run();
+    }, 80);
+  }, []);
+
   const syncRemoteThreads = useCallback(async (notify = false) => {
     setSyncing(true);
     if (notify) {
@@ -3361,6 +3419,7 @@ export default function App() {
     }
     try {
       const list = await bridge.syncThreads("all");
+      threadsListGenRef.current += 1;
       setThreads(list);
       const curTid = selectedIdRef.current;
       if (curTid && pendingMarkReadRef.current === curTid) {
@@ -3395,6 +3454,7 @@ export default function App() {
     silentSyncInFlightRef.current = true;
     try {
       const list = await bridge.syncThreads("all");
+      threadsListGenRef.current += 1;
       setThreads(list);
       const curTid = selectedIdRef.current;
       if (curTid && pendingMarkReadRef.current === curTid) {
@@ -3954,7 +4014,8 @@ export default function App() {
         }),
         listen<MessageDto>("core://message-new", (ev) => {
           const msg = ev.payload;
-          const hasThread = threadsRef.current.some((t) => t.id === msg.thread_id);
+          const matchedThread = threadsRef.current.find((t) => t.id === msg.thread_id);
+          const hasThread = Boolean(matchedThread);
           const isActiveThread = msg.thread_id === selectedIdRef.current;
           const chatVisible =
             !isLockedRef.current &&
@@ -3978,15 +4039,24 @@ export default function App() {
             document.hasFocus() &&
             document.visibilityState === "visible" &&
             !wasPendingMarkRead;
-          const incUnread = !msg.is_outgoing && !readingLive && !isBlockedSticker;
+          const alreadyReadByWatermark =
+            msg.is_live === false &&
+            (matchedThread?.last_read_in_ts ?? 0) > 0 &&
+            msg.ts <= (matchedThread?.last_read_in_ts ?? 0);
+          const duplicateInActive =
+            isActiveThread && messagesRef.current.some((m) => m.msg_id === msg.msg_id);
+          const incUnread =
+            !msg.is_outgoing &&
+            !readingLive &&
+            !isBlockedSticker &&
+            !msg.suppress_unread &&
+            !alreadyReadByWatermark &&
+            !duplicateInActive;
           if (!isBlockedSticker || !hasThread) {
             setThreads((prev) => bumpThreadList(prev, msg, incUnread));
           }
           if (!hasThread) {
-            void bridge
-              .listThreads("all")
-              .then(setThreads)
-              .catch(() => undefined);
+            scheduleRefreshLocalThreads();
           }
           if (isActiveThread) {
             if (hasNewerHistoryRef.current) {
@@ -4062,7 +4132,6 @@ export default function App() {
               }
             }
           }
-          const matchedThread = threadsRef.current.find((t) => t.id === msg.thread_id);
           if (msg.is_live === true && msg.ts > 1_000_000_000_000) {
             serverClockOffsetMsRef.current = msg.ts - Date.now();
           }
@@ -4243,7 +4312,7 @@ export default function App() {
           }
         }),
         listen("core://threads-updated", () => {
-          void bridge.listThreads("all").then(setThreads);
+          scheduleRefreshLocalThreads();
         }),
         bridge.onCoreDelta((envelope) => {
           const report = chatStore.applyCoreDelta(envelope);
@@ -4253,7 +4322,7 @@ export default function App() {
             removeThreadLocallyRef.current(deletedId);
           }
           if (report.invalidatedThreads && authedRef.current) {
-            void bridge.listThreads("all").then(setThreads);
+            scheduleRefreshLocalThreads();
           }
         }),
         listen<{ thread_id: string }>("core://thread-deleted", (ev) => {
@@ -4497,6 +4566,7 @@ export default function App() {
     };
   }, [
     syncRemoteThreads,
+    scheduleRefreshLocalThreads,
     refreshQr,
     applyRelaySummary,
     refreshPinnedMessages,
@@ -4512,7 +4582,9 @@ export default function App() {
 
   useEffect(() => {
     if (!authed) return;
+    const initGen = ++threadsListGenRef.current;
     void bridge.listThreads("all").then((list) => {
+      if (initGen !== threadsListGenRef.current) return;
       setThreads(list);
       if (!selectedIdRef.current && list.length > 0) {
         const firstVisible =
@@ -6395,7 +6467,12 @@ export default function App() {
   }, []);
 
   const sendTextInternal = useCallback(
-    async (targetThreadId: string, text: string, quoteTarget: MessageDto | null): Promise<boolean> => {
+    async (
+      targetThreadId: string,
+      text: string,
+      quoteTarget: MessageDto | null,
+      mentions?: OutgoingMention[],
+    ): Promise<boolean> => {
       const tempId = `opt-${Date.now()}-${++outboxSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
       const quoteSnap = quoteTarget
         ? {
@@ -6425,6 +6502,7 @@ export default function App() {
         upsertOutboxEntry(outboxByThreadRef.current, {
           msg: optimistic,
           quoteTarget,
+          mentions,
         }),
       );
       if (selectedIdRef.current === targetThreadId) {
@@ -6434,8 +6512,8 @@ export default function App() {
       void (async () => {
         try {
           const msg = quoteTarget
-            ? await bridge.sendQuote(targetThreadId, text, quoteTarget)
-            : await bridge.sendText(targetThreadId, text);
+            ? await bridge.sendQuote(targetThreadId, text, quoteTarget, mentions)
+            : await bridge.sendText(targetThreadId, text, mentions);
           if (!authedRef.current) return;
           commitOutbox(removeOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId).next);
           if (selectedIdRef.current === targetThreadId) {
@@ -6490,20 +6568,27 @@ export default function App() {
     [commitOutbox, myProfile?.uid, nextOptimisticTs, showError],
   );
 
-  const handleSendText = async (text: string): Promise<boolean> => {
+  const handleSendText = async (
+    text: string,
+    mentions?: OutgoingMention[],
+  ): Promise<boolean> => {
     if (!selectedId) return false;
     const q = replyTo;
     setReplyTo(null);
     setUnreadDividerCount(0);
     setUnreadWatermarkTs(0);
     completeMarkReadForThread(selectedId);
-    return await sendTextInternal(selectedId, text, q);
+    return await sendTextInternal(selectedId, text, q, mentions);
   };
 
   const handleSendThreadReply = useCallback(
-    async (text: string, quoteTarget: MessageDto): Promise<boolean> => {
+    async (
+      text: string,
+      quoteTarget: MessageDto,
+      mentions?: OutgoingMention[],
+    ): Promise<boolean> => {
       if (!selectedId) return false;
-      return await sendTextInternal(selectedId, text, quoteTarget);
+      return await sendTextInternal(selectedId, text, quoteTarget, mentions);
     },
     [selectedId, sendTextInternal],
   );
@@ -6566,7 +6651,7 @@ export default function App() {
               text: failedMsg.quote.snippet,
             }
           : null);
-      void sendTextInternal(failedMsg.thread_id, failedMsg.text, quoteTarget);
+      void sendTextInternal(failedMsg.thread_id, failedMsg.text, quoteTarget, removed?.mentions);
     },
     [commitOutbox, removeLocalThreadLink, sendTextInternal],
   );

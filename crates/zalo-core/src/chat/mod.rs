@@ -247,7 +247,7 @@ pub struct PollDto {
     pub closed: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuoteRef {
     pub msg_id: String,
     pub sender_name: String,

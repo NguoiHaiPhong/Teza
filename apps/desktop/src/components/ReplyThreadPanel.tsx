@@ -1,7 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Info, LocateFixed, MessagesSquare } from "lucide-react";
 import { useI18n } from "../i18n";
-import type { GifItem, MessageDto, PendingAttachment, StickerItem, ThreadKind, ThreadMemberDto } from "../types";
+import type {
+  GifItem,
+  MessageDto,
+  OutgoingMention,
+  PendingAttachment,
+  StickerItem,
+  ThreadKind,
+  ThreadMemberDto,
+} from "../types";
 import {
   matchBlockedStickerRule,
   type BlockedStickerDisplayMode,
@@ -41,7 +49,11 @@ interface Props {
   onToggleDrawer: () => void;
   onClose: () => void;
   onJumpToMsgInMainChat: (msgId: string) => void;
-  onSendThreadReply: (text: string, quoteTarget: MessageDto) => Promise<boolean | void>;
+  onSendThreadReply: (
+    text: string,
+    quoteTarget: MessageDto,
+    mentions?: OutgoingMention[],
+  ) => Promise<boolean | void>;
   onSendThreadAttachment: (att: PendingAttachment, caption: string, rootMsgId: string) => Promise<boolean>;
   onBuzz: () => Promise<void>;
   buzzCooldownSec: number;
@@ -492,8 +504,8 @@ export function ReplyThreadPanel({
             : undefined
         }
         onCancelReply={() => setReplyTarget(rootMessage)}
-        onSendText={async (text) => {
-          const ok = await onSendThreadReply(text, effectiveReplyTarget);
+        onSendText={async (text, mentions) => {
+          const ok = await onSendThreadReply(text, effectiveReplyTarget, mentions);
           if (ok !== false) {
             setReplyTarget(rootMessage);
           }

@@ -708,7 +708,9 @@ export function bumpThreadList(list: ThreadDto[], msg: MessageDto, incUnread: bo
       ? Math.max(target.peer_read_ts ?? 0, msg.ts)
       : (target.peer_read_ts ?? 0),
     unread_count: msg.is_outgoing
-      ? 0
+      ? msg.ts >= target.last_ts
+        ? 0
+        : target.unread_count
       : incUnread
         ? target.unread_count + 1
         : target.unread_count,

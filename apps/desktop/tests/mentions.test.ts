@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildComposerMentionMembers,
+  buildOutgoingMentions,
   extractCompletedMentionSpans,
   filterMentionCandidates,
   findActiveMentionQuery,
@@ -546,5 +547,80 @@ test("extractCompletedMentionSpans seeds already-complete @Name spans on restore
   const nfdDraft = "@Đa\u0300o Nu\u0323 ";
   assert.deepEqual(extractCompletedMentionSpans(nfdDraft, members), [
     { start: 0, text: nfdDraft },
+  ]);
+});
+
+test("buildOutgoingMentions resolves exact UTF-16 pos/len/uid/type for Vietnamese names, emoji, @All, and duplicate names", () => {
+  const members = [
+    { id: MENTION_ALL_ID, name: "All" },
+    { id: "842918273645123456", name: "Luân Đoàn Thành" },
+    { id: "100001", name: "Minh" },
+    { id: "100002", name: "Minh" },
+  ];
+
+  // Surrogate-pair emoji (UTF-16 length 2) + leading spaces trimmed -> exact UTF-16 pos/len
+  const res1 = buildOutgoingMentions(
+    "   😊 @Luân Đoàn Thành check giúp @All nhé ",
+    members,
+    [{ start: 6, text: "@Luân Đoàn Thành ", userId: "842918273645123456" }],
+    { allowAll: true },
+  );
+  assert.equal(res1.text, "😊 @Luân Đoàn Thành check giúp @All nhé");
+  assert.deepEqual(res1.mentions, [
+    { pos: 3, len: 16, uid: "842918273645123456", type: 0 },
+    { pos: 31, len: 4, uid: "-1", type: 1 },
+  ]);
+  assert.equal(res1.text.slice(3, 3 + 16), "@Luân Đoàn Thành");
+  assert.equal(res1.text.slice(31, 31 + 4), "@All");
+
+  // Duplicate display names preserve exact clicked userId order from dropdown spans
+  const resDup = buildOutgoingMentions(
+    "@Minh và @Minh ơi @Unknown",
+    members,
+    [
+      { start: 0, text: "@Minh ", userId: "100002" },
+      { start: 9, text: "@Minh ", userId: "100001" },
+    ],
+    { allowAll: true },
+  );
+  assert.deepEqual(resDup.mentions, [
+    { pos: 0, len: 5, uid: "100002", type: 0 },
+    { pos: 9, len: 5, uid: "100001", type: 0 },
+  ]);
+
+  // Duplicate display names inserted OUT OF ORDER still bind each span by exact position
+  const resOutOfOrder = buildOutgoingMentions(
+    "@Minh và @Minh ơi",
+    members,
+    [
+      // User picked the second @Minh (pos 9) first, then moved cursor back and picked @Minh (pos 0)
+      { start: 9, text: "@Minh ", userId: "100001" },
+      { start: 0, text: "@Minh ", userId: "100002" },
+    ],
+    { allowAll: true },
+  );
+  assert.deepEqual(resOutOfOrder.mentions, [
+    { pos: 0, len: 5, uid: "100002", type: 0 },
+    { pos: 9, len: 5, uid: "100001", type: 0 },
+  ]);
+
+  // Manually typed @Minh before a dropdown-picked @Minh does NOT steal the picked UID
+  const resMixed = buildOutgoingMentions(
+    "@Minh và @Minh ơi",
+    members,
+    [{ start: 9, text: "@Minh ", userId: "100002" }],
+    { allowAll: true },
+  );
+  assert.deepEqual(resMixed.mentions, [
+    { pos: 0, len: 5, uid: "100001", type: 0 },
+    { pos: 9, len: 5, uid: "100002", type: 0 },
+  ]);
+
+  // allowAll: false suppresses @All
+  const resNoAll = buildOutgoingMentions("@All chào @Luân Đoàn Thành", members, [], {
+    allowAll: false,
+  });
+  assert.deepEqual(resNoAll.mentions, [
+    { pos: 10, len: 16, uid: "842918273645123456", type: 0 },
   ]);
 });

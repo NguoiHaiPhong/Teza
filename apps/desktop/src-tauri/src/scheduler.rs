@@ -571,6 +571,39 @@ async fn process_claimed_schedule(
             let _ = app.emit("core://threads-updated", ());
             emit_schedule_updated(app, updated_sched.as_ref());
 
+            // Non-image Zalo `asyncfile/msg` does not carry `desc`; dispatch companion caption text
+            // separately and persist/emit it so SQLite, GDrive, and the UI stay consistent.
+            if !att_trimmed.is_empty() && msg.msg_type == "chat.file" && !text_trimmed.is_empty() {
+                if let Ok(caption_msg) =
+                    messaging::send_text(&sess_snapshot, &item.thread_id, kind, text_trimmed).await
+                {
+                    let still_same_caption = {
+                        let sess = sess_arc.lock().await;
+                        sess.is_authenticated() && sess.profile.uid == expected_uid
+                    };
+                    if still_same_caption {
+                        {
+                            let mut store = store_arc.lock().await;
+                            let _ = store.upsert_message(&caption_msg);
+                            let cap_preview =
+                                format_thread_preview(&caption_msg.text, true, "", false);
+                            let _ = store.update_thread_preview_with_fallback_kind_and_meta(
+                                &caption_msg.thread_id,
+                                &cap_preview,
+                                caption_msg.ts,
+                                false,
+                                true,
+                                Some(kind),
+                                fallback_title,
+                                None,
+                            );
+                        }
+                        let _ = app.emit("core://message-new", &caption_msg);
+                        let _ = app.emit("core://threads-updated", ());
+                    }
+                }
+            }
+
             // #31: Ingest sent attachment into MediaVault and notify Google Drive sync.
             if !att_trimmed.is_empty() {
                 let src_path = PathBuf::from(att_trimmed);

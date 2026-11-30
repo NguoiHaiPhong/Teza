@@ -63,6 +63,7 @@ const WS_HANDSHAKE_TIMEOUT_SECS: u64 = 15;
 const WS_AUTH_TIMEOUT_SECS: u64 = 20;
 const WS_IDLE_READ_TIMEOUT_SECS: u64 = 55;
 const MAX_WS_INFLATE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WS_PULL_PAGES_PER_QUEUE: usize = 25;
 const BROWSER_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.10.11 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36";
 
@@ -416,6 +417,64 @@ fn pull_next_frame(cmd: u16, sub_cmd: u8, req_id: &str, last_id: Value, pre_ids:
     encode_frame(cmd, sub_cmd, 1, Some(&data))
 }
 
+fn is_valid_advancing_pull_cursor(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => n
+            .as_i64()
+            .is_some_and(|i| i > 1)
+            || n.as_u64().is_some_and(|u| u > 1),
+        Value::String(s) => {
+            let t = s.trim();
+            !t.is_empty() && !matches!(t, "0" | "1" | "-1")
+        }
+        _ => false,
+    }
+}
+
+fn extract_pull_next_cursor(cmd: u16, sub_cmd: u8, payload: &Value) -> Option<(Value, Value)> {
+    let qkey = format!("{cmd}_{sub_cmd}");
+    let cmd_key = cmd.to_string();
+    let qstatus_qkey_last = format!("/data/queueStatus/{qkey}/lastId");
+    let qstatus_cmd_last = format!("/data/queueStatus/{cmd_key}/lastId");
+
+    let mut last_id = [
+        "/data/lastActionId",
+        "/data/lastId",
+        "/data/lastMsgId",
+        qstatus_qkey_last.as_str(),
+        qstatus_cmd_last.as_str(),
+    ]
+    .into_iter()
+    .filter_map(|ptr| payload.pointer(ptr))
+    .find(|v| is_valid_advancing_pull_cursor(v))
+    .cloned();
+
+    let mut fallback_ids: Option<Value> = None;
+    if last_id.is_none() {
+        if let Some(qs) = payload.pointer("/data/queueStatus").and_then(Value::as_object) {
+            let mut valid_entries = qs.values().filter_map(|entry| {
+                let lid = entry.get("lastId").filter(|v| is_valid_advancing_pull_cursor(v))?;
+                Some((lid, entry.get("ids")))
+            });
+            if let Some((first_lid, first_ids)) = valid_entries.next() {
+                if valid_entries.next().is_none() {
+                    last_id = Some(first_lid.clone());
+                    fallback_ids = first_ids.cloned();
+                }
+            }
+        }
+    }
+
+    let last_id = last_id?;
+    let pre_ids = payload
+        .pointer(&format!("/data/queueStatus/{qkey}/ids"))
+        .or_else(|| payload.pointer(&format!("/data/queueStatus/{cmd_key}/ids")))
+        .cloned()
+        .or(fallback_ids)
+        .unwrap_or_else(|| json!([]));
+    Some((last_id, pre_ids))
+}
+
 fn compute_backoff_after_run(
     current_backoff: u64,
     is_clean_disconnect: bool,
@@ -592,6 +651,8 @@ where
     let mut cipher_key: Option<Vec<u8>> = None;
     let mut authed = false;
     let mut req_id = 0u64;
+    let mut pull_pages: std::collections::HashMap<(u16, u8), (String, usize)> =
+        std::collections::HashMap::new();
     let connected_at = tokio::time::Instant::now();
     let mut last_rx_at = connected_at;
 
@@ -738,24 +799,37 @@ where
                 }
 
                 if payload.pointer("/data/more").and_then(Value::as_i64) == Some(1) {
-                    let qkey = format!("{cmd}_{sub_cmd}");
-                    let last_id = payload
-                        .pointer("/data/lastActionId")
-                        .or_else(|| payload.pointer(&format!("/data/queueStatus/{qkey}/lastId")))
-                        .cloned()
-                        .unwrap_or(json!(1));
-                    let pre_ids = payload
-                        .pointer(&format!("/data/queueStatus/{qkey}/ids"))
-                        .cloned()
-                        .unwrap_or_else(|| json!([]));
-                    let id = format!("req_{req_id}");
-                    req_id += 1;
-                    send_ws_with_timeout(
-                        &mut ws,
-                        Message::Binary(pull_next_frame(cmd, sub_cmd, &id, last_id, pre_ids)),
-                        "pull_next",
-                    )
-                    .await?;
+                    if let Some((last_id, pre_ids)) =
+                        extract_pull_next_cursor(cmd, sub_cmd, &payload)
+                    {
+                        let cursor_sig = format!("{last_id}|{pre_ids}");
+                        let entry = pull_pages
+                            .entry((cmd, sub_cmd))
+                            .or_insert_with(|| (String::new(), 0));
+                        let cursor_advanced = entry.0 != cursor_sig;
+                        if cursor_advanced && entry.1 < MAX_WS_PULL_PAGES_PER_QUEUE {
+                            entry.0 = cursor_sig;
+                            entry.1 += 1;
+                            let id = format!("req_{req_id}");
+                            req_id += 1;
+                            send_ws_with_timeout(
+                                &mut ws,
+                                Message::Binary(pull_next_frame(
+                                    cmd, sub_cmd, &id, last_id, pre_ids,
+                                )),
+                                "pull_next",
+                            )
+                            .await?;
+                        }
+                    }
+                } else {
+                    pull_pages.remove(&(cmd, sub_cmd));
+                }
+
+                for (file_id, file_url) in
+                    crate::chat::parser::extract_file_done_controls(&payload)
+                {
+                    crate::chat::messaging::notify_async_file_done(&file_id, &file_url);
                 }
 
                 if tx.send(WsSignal::Event(WsEvent { cmd, sub_cmd, version, payload })).is_err() {
@@ -1187,5 +1261,134 @@ mod tests {
                 Some(WsSignal::Status(WsStatus::Connected))
             ));
         }
+    }
+
+    #[test]
+    fn extract_pull_next_cursor_rejects_missing_or_sentinel_one_and_accepts_advancing_cursors() {
+        assert!(extract_pull_next_cursor(511, 0, &json!({ "data": { "more": 1 } })).is_none());
+        assert!(
+            extract_pull_next_cursor(511, 0, &json!({ "data": { "more": 1, "lastActionId": 1 } }))
+                .is_none()
+        );
+        assert!(
+            extract_pull_next_cursor(
+                511,
+                0,
+                &json!({ "data": { "more": 1, "lastActionId": "1" } })
+            )
+            .is_none()
+        );
+        assert!(
+            extract_pull_next_cursor(
+                511,
+                0,
+                &json!({ "data": { "more": 1, "lastId": "-1" } })
+            )
+            .is_none()
+        );
+
+        let (last_id, pre_ids) = extract_pull_next_cursor(
+            511,
+            0,
+            &json!({
+                "data": {
+                    "more": 1,
+                    "queueStatus": {
+                        "511_0": { "lastId": "987654321", "ids": ["a", "b"] }
+                    }
+                }
+            }),
+        )
+        .expect("queueStatus cursor must be extracted");
+        assert_eq!(last_id, json!("987654321"));
+        assert_eq!(pre_ids, json!(["a", "b"]));
+
+        let (last_id2, _) = extract_pull_next_cursor(
+            510,
+            1,
+            &json!({ "data": { "more": 1, "lastId": 555123 } }),
+        )
+        .expect("data.lastId cursor must be extracted");
+        assert_eq!(last_id2, json!(555123));
+    }
+
+    #[tokio::test]
+    async fn ws_loop_halts_pull_next_when_more_has_missing_or_repeated_cursor() {
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let srv = tokio::spawn(async move {
+            let mut server_ws = tokio_tungstenite::accept_async(server_io).await.unwrap();
+            let auth_body = json!({ "error_code": 0, "data": { "qCmds": [] } });
+            let auth_env = json!({ "encrypt": 0, "data": auth_body.to_string() });
+            server_ws
+                .send(Message::Binary(encode_frame(CMD_AUTHEN, 0, 1, Some(&auth_env))))
+                .await
+                .unwrap();
+
+            // 1. Frame with more=1 and NO cursor -> client MUST NOT send pull_next.
+            let no_cursor = json!({ "encrypt": 0, "data": { "more": 1, "groupMsgs": [] } });
+            server_ws
+                .send(Message::Binary(encode_frame(
+                    CMD_PULL_MSG_GROUP,
+                    0,
+                    1,
+                    Some(&no_cursor),
+                )))
+                .await
+                .unwrap();
+
+            // 2. Two consecutive frames with the EXACT same cursor -> client sends pull_next ONCE.
+            let same_cursor = json!({
+                "encrypt": 0,
+                "data": { "more": 1, "lastActionId": "424242", "groupMsgs": [] }
+            });
+            server_ws
+                .send(Message::Binary(encode_frame(
+                    CMD_PULL_MSG_GROUP,
+                    0,
+                    1,
+                    Some(&same_cursor),
+                )))
+                .await
+                .unwrap();
+            server_ws
+                .send(Message::Binary(encode_frame(
+                    CMD_PULL_MSG_GROUP,
+                    0,
+                    1,
+                    Some(&same_cursor),
+                )))
+                .await
+                .unwrap();
+
+            let mut pull_next_frames = Vec::new();
+            while let Ok(Some(Ok(Message::Binary(frame)))) =
+                tokio::time::timeout(Duration::from_millis(120), server_ws.next()).await
+            {
+                if let Some((_, cmd, _, body)) = decode_frame(&frame) {
+                    if cmd == CMD_PULL_MSG_GROUP {
+                        pull_next_frames.push(body);
+                    }
+                }
+            }
+            pull_next_frames
+        });
+
+        let (client_ws, _) = tokio_tungstenite::client_async("ws://localhost/", client_io)
+            .await
+            .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut reached_authed = false;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            ws_loop(client_ws, &tx, &mut reached_authed),
+        )
+        .await;
+        let frames = srv.await.unwrap();
+        assert_eq!(
+            frames.len(),
+            1,
+            "missing cursor must be skipped and duplicate cursor must halt pagination after 1 pull_next: {frames:?}"
+        );
+        assert_eq!(frames[0].get("lastId"), Some(&json!("424242")));
     }
 }

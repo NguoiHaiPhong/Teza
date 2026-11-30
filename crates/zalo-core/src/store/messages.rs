@@ -267,8 +267,40 @@ impl MessageStore {
         m: &MessageDto,
         force_updated_ts: bool,
     ) -> Result<Option<UpsertMessageRowOutput>> {
-        let ts = normalize_ts_ms(m.ts);
         let cleared_before_ts = Self::get_thread_cleared_before_ts_in_tx(tx, &m.thread_id);
+        let last_history_sync_ts: i64 = tx
+            .prepare_cached(
+                "SELECT v FROM store_meta WHERE k = 'gdrive_last_history_sync_ts' LIMIT 1",
+            )?
+            .query_row([], |r| r.get::<_, String>(0))
+            .optional()?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let keep_recalled = Self::get_keep_recalled_in_tx(tx);
+        Self::upsert_message_row_in_tx_with_meta(
+            cipher,
+            tx,
+            m,
+            force_updated_ts,
+            cleared_before_ts,
+            last_history_sync_ts,
+            keep_recalled,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_message_row_in_tx_with_meta(
+        cipher: &DbCipher,
+        tx: &rusqlite::Transaction<'_>,
+        m: &MessageDto,
+        force_updated_ts: bool,
+        cleared_before_ts: i64,
+        last_history_sync_ts: i64,
+        keep_recalled: bool,
+        update_peer_read_ts: bool,
+    ) -> Result<Option<UpsertMessageRowOutput>> {
+        let ts = normalize_ts_ms(m.ts);
         if cleared_before_ts > 0 && ts <= cleared_before_ts {
             return Ok(None);
         }
@@ -292,23 +324,22 @@ impl MessageStore {
             enc_att_name: Option<String>,
         }
         let existing_row: Option<ExistingUpsertMsg> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT is_recalled, is_pinned, msg_type, text, attachment_url, attachment_name
                  FROM messages
                  WHERE thread_id = ?1 AND msg_id = ?2
                  LIMIT 1",
-                params![&m.thread_id, &m.msg_id],
-                |r| {
-                    Ok(ExistingUpsertMsg {
-                        is_recalled: r.get(0)?,
-                        is_pinned: r.get(1)?,
-                        msg_type: r.get(2)?,
-                        enc_text: r.get(3)?,
-                        enc_att_url: r.get(4)?,
-                        enc_att_name: r.get(5)?,
-                    })
-                },
-            )
+            )?
+            .query_row(params![&m.thread_id, &m.msg_id], |r| {
+                Ok(ExistingUpsertMsg {
+                    is_recalled: r.get(0)?,
+                    is_pinned: r.get(1)?,
+                    msg_type: r.get(2)?,
+                    enc_text: r.get(3)?,
+                    enc_att_url: r.get(4)?,
+                    enc_att_name: r.get(5)?,
+                })
+            })
             .optional()?;
 
         let mut effective_force_updated = force_updated_ts;
@@ -327,17 +358,6 @@ impl MessageStore {
             }
         }
 
-        let last_history_sync_ts: i64 = tx
-            .query_row(
-                "SELECT v FROM store_meta WHERE k = 'gdrive_last_history_sync_ts' LIMIT 1",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-
-        let keep_recalled = Self::get_keep_recalled_in_tx(tx);
         let incoming_is_recall_tombstone = m.is_recalled
             && (m.text.trim().is_empty() || m.text.trim() == "[Tin nhắn đã thu hồi]")
             && m.attachment_url.is_none()
@@ -535,7 +555,7 @@ impl MessageStore {
         let keep_existing_on_recall_flag = preserve_existing_content_on_recall as i64;
         let keep_recalled_flag = keep_recalled as i64;
 
-        tx.execute(
+        let mut upsert_stmt = tx.prepare_cached(
             r#"
             INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, text_norm, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, updated_ts, index_mask)
             VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19, ?22)
@@ -583,37 +603,38 @@ impl MessageStore {
                 END,
                 index_mask = ?23
             "#,
-            params![
-                m.msg_id,
-                m.thread_id,
-                enc_sender_id,
-                enc_sender_name,
-                enc_text,
-                effective_msg_type,
-                ts,
-                m.is_outgoing as i64,
-                m.is_recalled as i64,
-                m.is_pinned as i64,
-                enc_quote,
-                enc_reactions,
-                enc_att_url,
-                enc_att_name,
-                cli_msg_id,
-                reactions_empty,
-                mut_ts,
-                effective_force_updated as i64,
-                insert_updated_ts,
-                keep_existing_on_recall_flag,
-                keep_recalled_flag,
-                insert_index_mask,
-                merged_index_mask,
-            ],
         )?;
-        if !m.is_outgoing {
-            tx.execute(
+        upsert_stmt.execute(params![
+            m.msg_id,
+            m.thread_id,
+            enc_sender_id,
+            enc_sender_name,
+            enc_text,
+            effective_msg_type,
+            ts,
+            m.is_outgoing as i64,
+            m.is_recalled as i64,
+            m.is_pinned as i64,
+            enc_quote,
+            enc_reactions,
+            enc_att_url,
+            enc_att_name,
+            cli_msg_id,
+            reactions_empty,
+            mut_ts,
+            effective_force_updated as i64,
+            insert_updated_ts,
+            keep_existing_on_recall_flag,
+            keep_recalled_flag,
+            insert_index_mask,
+            merged_index_mask,
+        ])?;
+        drop(upsert_stmt);
+        if update_peer_read_ts && !m.is_outgoing {
+            tx.prepare_cached(
                 "UPDATE threads SET peer_read_ts = MAX(peer_read_ts, ?2) WHERE id = ?1",
-                params![m.thread_id, ts],
-            )?;
+            )?
+            .execute(params![m.thread_id, ts])?;
         }
         let mut orphaned_paths = Vec::new();
         if m.is_recalled && !keep_recalled {
@@ -653,6 +674,85 @@ impl MessageStore {
 
     pub fn upsert_message_returning_orphans(&mut self, m: &MessageDto) -> Result<Vec<String>> {
         self.upsert_message_inner(m, false)
+    }
+
+    /// Upsert a slice of non-poll messages inside a single SQLite transaction + single FTS5
+    /// batch update, pre-reading `store_meta` and per-thread clear watermarks once per batch.
+    /// Returns orphaned media relative paths produced by recalled messages.
+    pub fn upsert_messages_batch(&mut self, messages: &[MessageDto]) -> Result<Vec<String>> {
+        if messages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.transaction()?;
+        let last_history_sync_ts: i64 = tx
+            .prepare_cached(
+                "SELECT v FROM store_meta WHERE k = 'gdrive_last_history_sync_ts' LIMIT 1",
+            )?
+            .query_row([], |r| r.get::<_, String>(0))
+            .optional()?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let keep_recalled = Self::get_keep_recalled_in_tx(&tx);
+
+        let mut cleared_cache: HashMap<String, i64> = HashMap::new();
+        let mut max_incoming_ts: HashMap<String, i64> = HashMap::new();
+        let mut fts_upserts: Vec<(String, String, i64, String, String)> =
+            Vec::with_capacity(messages.len());
+        let mut orphaned_paths: Vec<String> = Vec::new();
+
+        for m in messages {
+            let cleared_before_ts = if let Some(&cached) = cleared_cache.get(&m.thread_id) {
+                cached
+            } else {
+                let wm = Self::get_thread_cleared_before_ts_in_tx(&tx, &m.thread_id);
+                cleared_cache.insert(m.thread_id.clone(), wm);
+                wm
+            };
+            if let Some((ts, sender_norm, text_norm, orphans)) =
+                Self::upsert_message_row_in_tx_with_meta(
+                    &self.cipher,
+                    &tx,
+                    m,
+                    false,
+                    cleared_before_ts,
+                    last_history_sync_ts,
+                    keep_recalled,
+                    false,
+                )?
+            {
+                if !m.is_outgoing {
+                    max_incoming_ts
+                        .entry(m.thread_id.clone())
+                        .and_modify(|cur| *cur = (*cur).max(ts))
+                        .or_insert(ts);
+                }
+                if !orphans.is_empty() {
+                    orphaned_paths.extend(orphans);
+                }
+                fts_upserts.push((
+                    m.msg_id.clone(),
+                    m.thread_id.clone(),
+                    ts,
+                    sender_norm,
+                    text_norm,
+                ));
+            }
+        }
+
+        if !max_incoming_ts.is_empty() {
+            let mut peer_stmt = tx.prepare_cached(
+                "UPDATE threads SET peer_read_ts = MAX(peer_read_ts, ?2) WHERE id = ?1",
+            )?;
+            for (tid, max_ts) in max_incoming_ts {
+                peer_stmt.execute(params![tid, max_ts])?;
+            }
+        }
+        tx.commit()?;
+
+        if !fts_upserts.is_empty() {
+            self.fts.apply_batch(&[], &fts_upserts)?;
+        }
+        Ok(orphaned_paths)
     }
 
     fn query_poll_candidates_in_tx(
@@ -1079,7 +1179,7 @@ impl MessageStore {
         sql: &str,
         params: P,
     ) -> Result<Vec<MessageDto>> {
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let mut rows = stmt.query(params)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
@@ -1115,7 +1215,7 @@ impl MessageStore {
     pub(super) fn count_poll_candidates_with_conn(conn: &Connection, thread_id: &str) -> Result<usize> {
         let tid_candidates = poll_thread_id_candidates(thread_id, None);
         let mut total = 0usize;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND (index_mask & 64) != 0",
         )?;
         for tid in &tid_candidates {
@@ -1123,6 +1223,62 @@ impl MessageStore {
             total = total.saturating_add(count.max(0) as usize);
         }
         Ok(total)
+    }
+
+    /// Read-only check returning `true` iff `thread_id` actually contains two or more rows
+    /// sharing the same `poll_id` so UI reads never acquire the writer lock unnecessarily.
+    pub(super) fn has_duplicate_poll_messages_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        thread_id: &str,
+    ) -> Result<bool> {
+        let tid_candidates = poll_thread_id_candidates(thread_id, None);
+        if tid_candidates.is_empty() {
+            return Ok(false);
+        }
+        let mut seen_msg_keys: HashSet<(String, String)> = HashSet::new();
+        let mut seen_poll_ids: HashSet<i64> = HashSet::new();
+        let mut stmt = conn.prepare_cached(
+            "SELECT msg_id, thread_id, attachment_name
+             FROM messages
+             WHERE thread_id = ?1
+               AND (index_mask & 64) != 0",
+        )?;
+        for tid in &tid_candidates {
+            let mut rows = stmt.query(params![tid])?;
+            while let Some(row) = rows.next()? {
+                let msg_id: String = row.get(0)?;
+                let row_tid: String = row.get(1)?;
+                if !seen_msg_keys.insert((row_tid.clone(), msg_id.clone())) {
+                    continue;
+                }
+                let enc_att_name: Option<String> = row.get(2)?;
+                let aad = msg_aad(&row_tid, &msg_id);
+                let plain_att = enc_att_name
+                    .as_deref()
+                    .and_then(|s| cipher.decrypt_or_legacy(&aad, s).ok());
+                let pid = parse_poll_dto_from_attachment_name(plain_att.as_deref())
+                    .map(|d| d.poll_id)
+                    .filter(|&id| id > 0)
+                    .or_else(|| {
+                        msg_id
+                            .strip_prefix("poll-")
+                            .or_else(|| msg_id.strip_prefix("local-poll-"))
+                            .and_then(|rest| rest.trim().parse::<i64>().ok())
+                            .filter(|&id| id > 0)
+                    });
+                if let Some(pid) = pid {
+                    if !seen_poll_ids.insert(pid) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn has_duplicate_poll_messages(&self, thread_id: &str) -> Result<bool> {
+        Self::has_duplicate_poll_messages_with_conn(&self.conn, &self.cipher, thread_id)
     }
 
     /// Resolves thread title, message timestamp, same-second album index, and stored
@@ -2146,7 +2302,7 @@ impl MessageStore {
                 cipher,
                 "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
                  FROM messages
-                 WHERE thread_id = ?1 AND (ts < ?2 OR (ts = ?2 AND msg_id < ?3))
+                 WHERE thread_id = ?1 AND (ts, msg_id) < (?2, ?3)
                  ORDER BY ts DESC, msg_id DESC
                  LIMIT ?4",
                 params![thread_id, cutoff_ts, cutoff_id, limit as i64],
@@ -2196,7 +2352,7 @@ impl MessageStore {
         conn: &Connection,
         thread_id: &str,
     ) -> Result<Option<(i64, String)>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT ts, msg_id FROM messages
              WHERE thread_id = ?1
                AND msg_id NOT LIKE 'local-%'

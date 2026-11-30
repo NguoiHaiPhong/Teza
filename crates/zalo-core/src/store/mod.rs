@@ -116,7 +116,7 @@ pub(super) fn generate_prefixed_id(prefix: &str) -> Result<String> {
 }
 
 
-const WAL_READER_POOL_SIZE: usize = 3;
+const WAL_READER_POOL_SIZE: usize = 4;
 
 fn is_in_memory_db_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
@@ -131,6 +131,8 @@ pub(super) fn open_readonly_wal_connection(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "query_only", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
+    let _ = conn.pragma_update(None, "cache_size", -16384i64);
+    let _ = conn.pragma_update(None, "mmap_size", 134_217_728i64);
     Ok(conn)
 }
 
@@ -189,6 +191,12 @@ impl MessageStoreReader {
 
     pub fn get_thread_kind(&self, thread_id: &str) -> Result<Option<ThreadKind>> {
         self.with_conn(|conn| MessageStore::get_thread_kind_with_conn(conn, thread_id))
+    }
+
+    pub fn get_thread_title(&self, thread_id: &str) -> Result<Option<String>> {
+        self.with_conn(|conn| {
+            MessageStore::get_thread_title_with_conn(conn, &self.cipher, thread_id)
+        })
     }
 
     pub fn resolve_known_profiles(
@@ -295,6 +303,12 @@ impl MessageStoreReader {
         self.with_conn(|conn| MessageStore::count_poll_candidates_with_conn(conn, thread_id))
     }
 
+    pub fn has_duplicate_poll_messages(&self, thread_id: &str) -> Result<bool> {
+        self.with_conn(|conn| {
+            MessageStore::has_duplicate_poll_messages_with_conn(conn, &self.cipher, thread_id)
+        })
+    }
+
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
         self.with_conn(|conn| {
             MessageStore::search_messages_with_conn(conn, &self.cipher, &self.fts, query, limit)
@@ -333,6 +347,9 @@ impl MessageStore {
         if !in_memory {
             conn.pragma_update(None, "journal_mode", "WAL")?;
             conn.pragma_update(None, "synchronous", "NORMAL")?;
+            let _ = conn.pragma_update(None, "cache_size", -16384i64);
+            let _ = conn.pragma_update(None, "mmap_size", 134_217_728i64);
+            let _ = conn.pragma_update(None, "wal_autocheckpoint", 2000i64);
         }
         conn.pragma_update(None, "temp_store", "MEMORY")?;
 

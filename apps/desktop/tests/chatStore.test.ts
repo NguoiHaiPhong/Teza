@@ -68,7 +68,7 @@ test("chatStore applies O(1) core://delta patches, enforces monotonic (epoch, se
     epoch: 1,
     seq: 1,
     ops: [
-      { op: "thread_patch", thread_id: "t1", patch: { is_pinned: true, unread_count: 3 } },
+      { op: "thread_patch", thread_id: "t1", patch: { is_pinned: true, unread_count: 3, is_hidden: true, is_low_priority: true } },
       { op: "unread_changed", thread_id: "t1", peer_read_ts: 1500 },
     ],
   });
@@ -76,6 +76,8 @@ test("chatStore applies O(1) core://delta patches, enforces monotonic (epoch, se
   assert.equal(store.getThreads()[0].id, "t1");
   assert.equal(store.getThreadById("t1")?.is_pinned, true);
   assert.equal(store.getThreadById("t1")?.unread_count, 3);
+  assert.equal(store.getThreadById("t1")?.is_hidden, true);
+  assert.equal(store.getThreadById("t1")?.is_low_priority, true);
   assert.equal(store.getThreadById("t1")?.peer_read_ts, 1500);
   assert.equal(t1Notifies, 1);
   assert.equal(t2Notifies, 0);

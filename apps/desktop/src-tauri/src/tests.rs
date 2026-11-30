@@ -2657,3 +2657,82 @@ fn read_raster_image_file_as_data_url_validates_raster_and_rejects_svg() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ws_duplicate_replay_and_unread_watermark_suppress_inflation_and_flicker() {
+    let base = zalo_core::chat::MessageDto {
+        msg_id: "m-100".into(),
+        cli_msg_id: None,
+        thread_id: "g-1".into(),
+        sender_id: "555111".into(),
+        sender_name: "Lan".into(),
+        text: "Xin chào".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_700_000_050_000,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: None,
+        attachment_name: None,
+    };
+
+    // Unchanged replay (or replay with raw numeric sender_name fallback) -> duplicate skip
+    assert!(super::is_duplicate_ws_message_replay(&base, &base));
+    let mut raw_sender = base.clone();
+    raw_sender.sender_name = "555111".into();
+    assert!(super::is_duplicate_ws_message_replay(&base, &raw_sender));
+
+    // Recall transition or changed poll payload -> NOT a duplicate replay
+    let mut recalled = base.clone();
+    recalled.is_recalled = true;
+    assert!(!super::is_duplicate_ws_message_replay(&base, &recalled));
+
+    let mut edited_poll = base.clone();
+    edited_poll.attachment_name = Some("teza-poll:{\"poll_id\":9,\"options\":[{\"votes\":2}]}".into());
+    assert!(!super::is_duplicate_ws_message_replay(&base, &edited_poll));
+
+    // Already in store -> never increments or clears unread
+    assert_eq!(
+        super::classify_ws_message_unread_with_state(
+            false,
+            None,
+            "g-1",
+            false,
+            true,
+            false,
+            1_700_000_060_000,
+            0,
+        ),
+        (false, false)
+    );
+    // Already read by thread watermark (`msg_ts <= last_read_in_ts`) -> never increments unread
+    assert_eq!(
+        super::classify_ws_message_unread_with_state(
+            false,
+            None,
+            "g-1",
+            false,
+            false,
+            false,
+            1_700_000_050_000,
+            1_700_000_050_000,
+        ),
+        (false, false)
+    );
+    // Genuinely new incoming message strictly newer than watermark -> increments unread
+    assert_eq!(
+        super::classify_ws_message_unread_with_state(
+            false,
+            None,
+            "g-1",
+            false,
+            false,
+            false,
+            1_700_000_055_000,
+            1_700_000_050_000,
+        ),
+        (true, false)
+    );
+}

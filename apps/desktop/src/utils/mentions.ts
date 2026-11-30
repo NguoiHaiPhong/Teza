@@ -1,3 +1,5 @@
+import type { OutgoingMention } from "../types.ts";
+
 export const MENTION_ALL_ID = "__all__";
 
 export interface MentionCandidate {
@@ -110,6 +112,8 @@ function stripAccents(input: string): string {
 export interface CompletedMentionSpan {
   start: number;
   text: string;
+  userId?: string;
+  isAll?: boolean;
 }
 
 /**
@@ -160,7 +164,12 @@ export function reconcileCompletedMentions(
       nextStart + entry.text.length <= nextDraft.length &&
       nextDraft.slice(nextStart, nextStart + entry.text.length) === entry.text
     ) {
-      nextList.push({ start: nextStart, text: entry.text });
+      nextList.push({
+        start: nextStart,
+        text: entry.text,
+        ...(entry.userId ? { userId: entry.userId } : {}),
+        ...(entry.isAll ? { isAll: true } : {}),
+      });
     }
   }
 
@@ -822,4 +831,112 @@ export function tokenizeMentions(
   }
 
   return out;
+}
+
+/**
+ * Resolve structured Zalo `mentionInfo` spans (`pos`, `len`, `uid`, `type`) in UTF-16 code units
+ * against the exact trimmed NFC message string that will be transmitted to Zalo.
+ *
+ * Uses explicitly selected dropdown spans first (preserving exact `userId` even when two group
+ * members share identical display names) and falls back to `tokenizeMentions` for manually typed
+ * `@Name` or `@All` mentions.
+ */
+export function buildOutgoingMentions(
+  rawText: string,
+  members: ReadonlyArray<MentionCandidate> = [],
+  selectedSpans: ReadonlyArray<CompletedMentionSpan> = [],
+  options?: TokenizeMentionsOptions,
+): { text: string; mentions: OutgoingMention[] } {
+  const leadingTrimLen = rawText.length - rawText.trimStart().length;
+  const trimmedRaw = rawText.trim();
+  const normalizedText = trimmedRaw.normalize("NFC");
+  if (!normalizedText) {
+    return { text: "", mentions: [] };
+  }
+
+  const allowAll = options?.allowAll ?? true;
+  type ExplicitEntry = {
+    adjustedPos: number;
+    tokenKey: string;
+    uid: string;
+    isAll: boolean;
+    used: boolean;
+  };
+  const explicitEntries: ExplicitEntry[] = [];
+  for (const span of selectedSpans) {
+    const tokenKey = span.text.trim().normalize("NFC").toLowerCase();
+    if (!tokenKey.startsWith("@")) continue;
+    const rawRelStart = span.start - leadingTrimLen;
+    const adjustedPos =
+      rawRelStart >= 0 && rawRelStart <= trimmedRaw.length
+        ? trimmedRaw.slice(0, rawRelStart).normalize("NFC").length
+        : -1;
+    if (span.isAll) {
+      if (!allowAll) continue;
+      explicitEntries.push({
+        adjustedPos,
+        tokenKey,
+        uid: "-1",
+        isAll: true,
+        used: false,
+      });
+      continue;
+    }
+    const cleanUid = (span.userId ?? "").trim();
+    if (cleanUid && cleanUid !== "0" && /^\d+$/.test(cleanUid)) {
+      explicitEntries.push({
+        adjustedPos,
+        tokenKey,
+        uid: cleanUid,
+        isAll: false,
+        used: false,
+      });
+    }
+  }
+  explicitEntries.sort((a, b) => a.adjustedPos - b.adjustedPos);
+
+  const tokens = tokenizeMentions(normalizedText, [...members], { allowAll });
+  const mentions: OutgoingMention[] = [];
+  let utf16Cursor = 0;
+
+  for (const tok of tokens) {
+    const tokLen = tok.text.length;
+    if (tok.kind === "mention" && tokLen > 0) {
+      const key = tok.text.normalize("NFC").toLowerCase();
+      // Prefer exact UTF-16 position match so duplicate display names inserted out of order
+      // or mixed with manually-typed `@Name` never swap or misassign UIDs.
+      const exactMatch = explicitEntries.find(
+        (e) => !e.used && e.adjustedPos === utf16Cursor && e.tokenKey === key,
+      );
+      const picked =
+        exactMatch ??
+        explicitEntries.find((e) => !e.used && e.adjustedPos < 0 && e.tokenKey === key);
+      if (picked) {
+        picked.used = true;
+        mentions.push({
+          pos: utf16Cursor,
+          len: tokLen,
+          uid: picked.uid,
+          type: picked.isAll ? 1 : 0,
+        });
+      } else if (tok.isAll && allowAll) {
+        mentions.push({
+          pos: utf16Cursor,
+          len: tokLen,
+          uid: "-1",
+          type: 1,
+        });
+      } else if (tok.userId && tok.userId.trim() !== "0" && /^\d+$/.test(tok.userId.trim())) {
+        mentions.push({
+          pos: utf16Cursor,
+          len: tokLen,
+          uid: tok.userId.trim(),
+          type: 0,
+        });
+      }
+    }
+    utf16Cursor += tokLen;
+  }
+
+  return { text: normalizedText, mentions };
 }

@@ -1,4 +1,4 @@
-import type { GifItem, MessageDto, PendingAttachment } from "../types.ts";
+import type { GifItem, MessageDto, OutgoingMention, PendingAttachment } from "../types.ts";
 
 export const MAX_STAGED_ATTACHMENTS = 20;
 export const ATTACHMENT_AUTO_RETRY_MAX = 2;
@@ -105,6 +105,7 @@ export interface OutboxGifPayload {
 export interface OutboxEntry {
   msg: MessageDto;
   quoteTarget?: MessageDto | null;
+  mentions?: OutgoingMention[];
   attachment?: OutboxAttachmentPayload;
   gif?: OutboxGifPayload;
 }

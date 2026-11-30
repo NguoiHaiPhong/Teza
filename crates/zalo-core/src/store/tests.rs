@@ -8630,3 +8630,199 @@ fn hidden_threads_pin_and_priority_persist_and_exclude_search_leaks() {
     drop(deferred);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn schema_version_fast_path_reopen_skips_full_migration_and_verifies_key_check() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-schema-fast-path-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("fast_path.db");
+
+    {
+        let store = MessageStore::open_deferred_fts(&db_path).expect("open fresh store");
+        let schema_ver: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT v FROM store_meta WHERE k = 'schema_version' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(schema_ver.as_deref(), Some("4"));
+    }
+
+    // Reopening hits the fast path, preserves key verification, and opens cleanly with deferred FTS
+    {
+        let reopened = MessageStore::open_deferred_fts(&db_path).expect("fast-path reopen");
+        assert!(reopened.spawn_background_fts_warmup_delayed(std::time::Duration::from_millis(20)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.fts_warmup_status() != FtsWarmupStatus::Ready {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn schema_v4_repairs_inflated_unread_batch_upserts_poll_dedupe_and_cursor_pagination() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-v4-perf-repair-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("v4_perf.db");
+    let t0 = 1_700_800_000_000i64;
+
+    let make_thread = |id: &str, title: &str, unread: u32, last_ts: i64, read_ts: i64| ThreadDto {
+        id: id.into(),
+        title: title.into(),
+        avatar: String::new(),
+        kind: ThreadKind::Group,
+        last_preview: "Hi".into(),
+        last_ts,
+        unread_count: unread,
+        is_pinned: false,
+        is_muted: false,
+        last_read_in_ts: read_ts,
+        peer_read_ts: 0,
+        muted_until_ts: 0,
+        is_archived: false,
+        is_hidden: false,
+        is_low_priority: false,
+    };
+
+    let make_msg = |tid: &str, mid: &str, ts: i64, is_outgoing: bool, text: &str| MessageDto {
+        msg_id: mid.into(),
+        cli_msg_id: None,
+        thread_id: tid.into(),
+        sender_id: if is_outgoing { "me" } else { "peer" }.into(),
+        sender_name: if is_outgoing { "Bạn" } else { "Peer" }.into(),
+        text: text.into(),
+        msg_type: "chat.text".into(),
+        ts,
+        is_outgoing,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: None,
+        attachment_name: None,
+    };
+
+    {
+        let mut store = MessageStore::open(&db_path).expect("open v4 store");
+        let t_inflated = make_thread("g-inflated", "Nhóm bị lặp", 2392, t0 + 3_000, 0);
+        let t_already_read = make_thread("g-read", "Nhóm đã đọc", 35, t0 + 2_000, t0 + 2_000);
+        let t_manual_one = make_thread("g-manual", "Đánh dấu chưa đọc", 1, t0 + 1_000, t0 + 1_000);
+        // Thread with newer offline activity (`last_ts = t0 + 50_000`) than its stale local cache (`t0 + 1_000`)
+        let t_stale_cache = make_thread("g-stale", "Nhóm chưa sync mới", 4, t0 + 50_000, t0 + 1_000);
+        store
+            .upsert_threads_synced_batch(&[
+                (&t_inflated, false, false),
+                (&t_already_read, false, false),
+                (&t_manual_one, false, false),
+                (&t_stale_cache, false, false),
+            ])
+            .unwrap();
+
+        // Batch-upsert messages including same-ts ties for row-value cursor pagination
+        let batch_msgs = vec![
+            make_msg("g-inflated", "m1", t0 + 1_000, false, "Một"),
+            make_msg("g-inflated", "m2", t0 + 2_000, true, "Đã trả lời"),
+            make_msg("g-inflated", "m3", t0 + 3_000, false, "Sau trả lời A"),
+            make_msg("g-inflated", "m4", t0 + 3_000, false, "Sau trả lời B"),
+            make_msg("g-read", "r1", t0 + 1_000, false, "Cũ 1"),
+            make_msg("g-read", "r2", t0 + 2_000, false, "Cũ 2"),
+            make_msg("g-manual", "x1", t0 + 1_000, true, "Outgoing"),
+            make_msg("g-stale", "s1", t0 + 1_000, false, "Tin cũ đã cache"),
+        ];
+        store.upsert_messages_batch(&batch_msgs).unwrap();
+
+        // Verify row-value cursor handles identical timestamps (`m4`, `m3` both at t0+3000) cleanly
+        let page1 = store
+            .load_messages_before("g-inflated", None, None, 1)
+            .unwrap();
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0].msg_id, "m4");
+        let page2 = store
+            .load_messages_before("g-inflated", Some(page1[0].ts), Some(&page1[0].msg_id), 2)
+            .unwrap();
+        let ids2: Vec<&str> = page2.iter().map(|m| m.msg_id.as_str()).collect();
+        assert_eq!(ids2, vec!["m2", "m3"]);
+
+        // Verify out-of-order older outgoing message does NOT clobber newer preview or clear unread
+        store
+            .update_thread_preview_with_unread(
+                "g-inflated",
+                "Bạn: tin cũ hơn",
+                t0 + 500,
+                false,
+                true,
+            )
+            .unwrap();
+        let after_old = store.get_thread_row("g-inflated").unwrap().unwrap();
+        assert_eq!(after_old.last_preview, "Hi");
+        assert_eq!(after_old.unread_count, 2392);
+
+        // Verify has_duplicate_poll_messages distinguishes 2 distinct polls vs duplicate poll_id
+        let mut p1 = make_msg("g-inflated", "pm-1", t0 + 4_000, false, "Bình chọn 1");
+        p1.msg_type = "chat.poll".into();
+        p1.attachment_name = Some("teza-poll:{\"poll_id\":101,\"question\":\"Q1\",\"options\":[]}".into());
+        let mut p2 = make_msg("g-inflated", "pm-2", t0 + 5_000, false, "Bình chọn 2");
+        p2.msg_type = "chat.poll".into();
+        p2.attachment_name = Some("teza-poll:{\"poll_id\":202,\"question\":\"Q2\",\"options\":[]}".into());
+        store.upsert_messages_batch(&[p1, p2]).unwrap();
+        assert!(!store.has_duplicate_poll_messages("g-inflated").unwrap());
+
+        let mut p2_dup = make_msg("g-inflated", "poll-202", t0 + 5_100, false, "Bình chọn 2 dup");
+        p2_dup.msg_type = "chat.poll".into();
+        p2_dup.attachment_name = Some("teza-poll:{\"poll_id\":202,\"question\":\"Q2\",\"options\":[]}".into());
+        store.upsert_message(&p2_dup).unwrap();
+        assert!(store.has_duplicate_poll_messages("g-inflated").unwrap());
+
+        // Simulate pre-v4 DB state to exercise the one-time unread repair migration on reopen
+        store
+            .conn
+            .execute(
+                "DELETE FROM store_meta WHERE k IN ('schema_version', 'repaired_inflated_unread_v1')",
+                [],
+            )
+            .unwrap();
+    }
+
+    {
+        let reopened = MessageStore::open_deferred_fts(&db_path).expect("reopen triggering v4 repair");
+        // g-inflated had 2 incoming text + 3 incoming poll rows after outgoing m2 (t0+2000) = 5, clamped from 2392 -> 5
+        assert_eq!(
+            reopened.get_thread_row("g-inflated").unwrap().unwrap().unread_count,
+            5
+        );
+        // g-read had 35 inflated unread but 0 messages after last_read_in_ts -> repaired to 0
+        assert_eq!(
+            reopened.get_thread_row("g-read").unwrap().unwrap().unread_count,
+            0
+        );
+        // g-manual had manual unread_count == 1 -> preserved untouched
+        assert_eq!(
+            reopened.get_thread_row("g-manual").unwrap().unwrap().unread_count,
+            1
+        );
+        // g-stale had stale local cache (`max_local_ts < threads.last_ts`) -> legitimate unread preserved untouched
+        assert_eq!(
+            reopened.get_thread_row("g-stale").unwrap().unwrap().unread_count,
+            4
+        );
+        let reader = reopened.create_reader().unwrap();
+        assert_eq!(
+            reader.get_thread_title("g-stale").unwrap().as_deref(),
+            Some("Nhóm chưa sync mới")
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

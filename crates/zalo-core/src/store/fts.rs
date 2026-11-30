@@ -224,6 +224,13 @@ impl MessageStore {
     /// using an independent WAL read-only connection so neither the writer lock nor
     /// UI startup is blocked. Returns `true` if a new warm-up job was launched.
     pub fn spawn_background_fts_warmup(&self) -> bool {
+        self.spawn_background_fts_warmup_delayed(std::time::Duration::ZERO)
+    }
+
+    /// Same as [`Self::spawn_background_fts_warmup`], but waits `initial_delay` (cancellable
+    /// in 100ms increments) before scanning SQLite so the initial UI thread/history load gets
+    /// uncontested CPU and disk I/O during cold startup.
+    pub fn spawn_background_fts_warmup_delayed(&self, initial_delay: std::time::Duration) -> bool {
         if self
             .fts
             .status
@@ -247,6 +254,21 @@ impl MessageStore {
         let spawn_res = std::thread::Builder::new()
             .name("teza-fts-warmup".into())
             .spawn(move || {
+                if !initial_delay.is_zero() {
+                    let step = std::time::Duration::from_millis(100);
+                    let mut remaining = initial_delay;
+                    while !remaining.is_zero() {
+                        if fts.is_cancelled() {
+                            return;
+                        }
+                        let nap = remaining.min(step);
+                        std::thread::sleep(nap);
+                        remaining = remaining.saturating_sub(nap);
+                    }
+                    if fts.is_cancelled() {
+                        return;
+                    }
+                }
                 if let Err(err) = Self::run_background_fts_warmup_loop(&db_path, &cipher, &fts) {
                     eprintln!("[teza][fts] Background FTS5 warm-up failed: {err}");
                     // Reset back to Pending only if not cancelled so a fallback or retry remains safe.

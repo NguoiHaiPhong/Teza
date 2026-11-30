@@ -12,3 +12,30 @@ members = [
 version = "0.9.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
+
+# Keep cryptographic primitives and SQLite optimized in `tauri dev` so encrypted history
+# decryption and WAL queries run at near-release speed without slowing incremental builds.
+[profile.dev.package.aes]
+opt-level = 2
+[profile.dev.package.aes-gcm]
+opt-level = 2
+[profile.dev.package.cbc]
+opt-level = 2
+[profile.dev.package.cipher]
+opt-level = 2
+[profile.dev.package.ctr]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.ghash]
+opt-level = 2
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+[profile.dev.package.md-5]
+opt-level = 2
+[profile.dev.package.polyval]
+opt-level = 2
+[profile.dev.package.ring]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2

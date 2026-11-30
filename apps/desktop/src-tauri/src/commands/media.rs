@@ -873,6 +873,52 @@ pub(crate) async fn inspect_attachment_path(
     Ok(meta)
 }
 
+/// Non-image Zalo `asyncfile/msg` does not accept a `desc` caption field; when the user attached
+/// text alongside a file, send that companion text message separately and persist/emit it so
+/// SQLite, Google Drive sync, and the live UI stay completely consistent (and never silently
+/// swallow session expiration or fake delivery inside the file bubble).
+pub(crate) async fn dispatch_file_companion_caption(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    sess_snapshot: &zalo_core::session::Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    msg_type: &str,
+    caption: &str,
+) -> Result<(), String> {
+    let clean = caption.trim();
+    if msg_type != "chat.file" || clean.is_empty() || !sess_snapshot.is_authenticated() {
+        return Ok(());
+    }
+    match messaging::send_text(sess_snapshot, thread_id, kind, clean).await {
+        Ok(caption_msg) => {
+            let _ = persist_and_emit_sent_message(app, state, caption_msg).await;
+            Ok(())
+        }
+        Err(e) => {
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            eprintln!(
+                "[litechat][file] companion caption send failed (thread={thread_id}): {e}"
+            );
+            Ok(())
+        }
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn message_send_attachment_path(
     app: AppHandle,
@@ -982,7 +1028,18 @@ pub(crate) async fn message_send_attachment_path(
                 state.gdrive.notify_sync();
             }
         }
-        return persist_and_emit_sent_message(&app, &state, msg).await;
+        let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
+        dispatch_file_companion_caption(
+            &app,
+            &state,
+            &sess_snapshot,
+            &thread_id,
+            kind,
+            &saved.msg_type,
+            &caption,
+        )
+        .await?;
+        return Ok(saved);
     }
 
     let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
@@ -1007,6 +1064,16 @@ pub(crate) async fn message_send_attachment_path(
             }
         }
     });
+    dispatch_file_companion_caption(
+        &app,
+        &state,
+        &sess_snapshot,
+        &thread_id,
+        kind,
+        &saved.msg_type,
+        &caption,
+    )
+    .await?;
 
     Ok(saved)
 }
@@ -1175,7 +1242,18 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
                 state.gdrive.notify_sync();
             }
         }
-        return persist_and_emit_sent_message(app, state, msg).await;
+        let saved = persist_and_emit_sent_message(app, state, msg).await?;
+        dispatch_file_companion_caption(
+            app,
+            state,
+            &sess_snapshot,
+            &tid_trimmed,
+            kind,
+            &saved.msg_type,
+            &caption,
+        )
+        .await?;
+        return Ok(saved);
     }
 
     let saved = persist_and_emit_sent_message(app, state, msg).await?;
@@ -1199,6 +1277,16 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
             }
         }
     });
+    dispatch_file_companion_caption(
+        app,
+        state,
+        &sess_snapshot,
+        &tid_trimmed,
+        kind,
+        &saved.msg_type,
+        &caption,
+    )
+    .await?;
 
     Ok(saved)
 }
@@ -1533,6 +1621,17 @@ pub(crate) async fn raw_attachment_stage_send(
 
     let _ = tokio::fs::remove_file(tmp_guard.path()).await;
     drop(tmp_guard);
+
+    dispatch_file_companion_caption(
+        &app,
+        &state,
+        &sess_snapshot,
+        &tid_trimmed,
+        kind,
+        &saved.msg_type,
+        &caption,
+    )
+    .await?;
 
     Ok(saved)
 }

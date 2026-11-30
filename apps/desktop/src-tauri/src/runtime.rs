@@ -28,8 +28,8 @@ use zalo_core::translate::TranslateConfig;
 
 use crate::commands::ai::{bump_all_ai_session_epochs, cancel_all_ai_tokens};
 use crate::commands::chat::{
-    is_server_msg_id, parse_message_poll_dto, update_local_poll_message, upsert_incoming_message,
-    upsert_incoming_message_with_orphans,
+    is_server_msg_id, parse_message_poll_dto, real_poll_id_for_dedupe, update_local_poll_message,
+    upsert_incoming_message, upsert_incoming_message_with_orphans,
 };
 use crate::commands::media::{
     classify_ws_auto_cache_kind, rebind_media_vault_unlocked, should_auto_cache_kind,
@@ -218,6 +218,7 @@ pub(crate) fn compute_notify_position(
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum AuthStatusDto {
     NeedsQr,
+    #[allow(dead_code)] // Retained for IPC schema parity with frontend `AuthStatus`
     Expired { reason: String },
     Authenticated { profile: AccountProfile },
 }
@@ -286,7 +287,7 @@ pub(crate) async fn rebind_store_and_reader(
                 let _ = store.recover_stuck_sending_schedules(chrono_now_ms());
             }
             let reader = store.create_reader()?;
-            store.spawn_background_fts_warmup();
+            store.spawn_background_fts_warmup_delayed(std::time::Duration::from_millis(1200));
             Ok((store, reader))
         },
     )
@@ -389,6 +390,53 @@ pub(crate) fn classify_ws_message_unread(
     } else {
         (true, false)
     }
+}
+
+/// Returns `true` when an incoming WS message is an unchanged replay of a row already stored in
+/// SQLite (e.g. from `CMD_PULL_MSG_*` offline queue replay), allowing `ws_worker` to skip
+/// redundant AES-GCM writes, FTS5 rewrites, unread counter inflation, and UI event storms.
+pub(crate) fn is_duplicate_ws_message_replay(
+    existing: &MessageDto,
+    incoming: &MessageDto,
+) -> bool {
+    existing.is_recalled == incoming.is_recalled
+        && existing.is_pinned == incoming.is_pinned
+        && existing.text == incoming.text
+        && existing.msg_type == incoming.msg_type
+        && existing.attachment_url == incoming.attachment_url
+        && existing.attachment_name == incoming.attachment_name
+        && (incoming.quote.is_none() || existing.quote == incoming.quote)
+        && (incoming.reactions.is_empty() || existing.reactions == incoming.reactions)
+        && (existing.sender_name == incoming.sender_name
+            || incoming.sender_name.is_empty()
+            || incoming.sender_name == incoming.sender_id
+            || is_raw_numeric_uid_like(&incoming.sender_name))
+}
+
+/// Extends [`classify_ws_message_unread`] with persistence & read-watermark guards so already-stored
+/// or already-read historical messages never inflate `unread_count` or cause badge flickering.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_ws_message_unread_with_state(
+    is_outgoing: bool,
+    active_thread_id: Option<&str>,
+    msg_thread_id: &str,
+    main_focused: bool,
+    already_in_store: bool,
+    already_cleared: bool,
+    msg_ts: i64,
+    thread_last_read_in_ts: i64,
+) -> (bool, bool) {
+    if already_in_store || already_cleared {
+        return (false, false);
+    }
+    if !is_outgoing
+        && msg_ts > 0
+        && thread_last_read_in_ts > 0
+        && msg_ts <= thread_last_read_in_ts
+    {
+        return (false, false);
+    }
+    classify_ws_message_unread(is_outgoing, active_thread_id, msg_thread_id, main_focused)
 }
 
 pub(crate) fn build_thread_read_synced_payload(thread_id: &str, is_unread: bool) -> serde_json::Value {
@@ -611,11 +659,18 @@ pub(crate) async fn restart_ws_worker(
 
     let handle = tokio::spawn(async move {
         let mut rx = socket::spawn(sess_clone.clone_shallow());
-        let initial_titles = store_arc
-            .lock()
-            .await
-            .resolve_known_titles()
-            .unwrap_or_default();
+        let initial_titles = if let Some(st) = app.try_state::<AppState>() {
+            let reader = st.store_reader.read().await.clone();
+            tokio::task::spawn_blocking(move || reader.resolve_known_titles().unwrap_or_default())
+                .await
+                .unwrap_or_default()
+        } else {
+            store_arc
+                .lock()
+                .await
+                .resolve_known_titles()
+                .unwrap_or_default()
+        };
         let ws_name_cache = Arc::new(Mutex::new(initial_titles));
         let in_flight_uids = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
         let in_flight_thread_uids =
@@ -650,6 +705,32 @@ pub(crate) async fn restart_ws_worker(
                     let mut actions = parse_ws_event(&ev, &my_uid, &send2me_id);
                     if actions.is_empty() {
                         continue;
+                    }
+
+                    // Notify async file-upload waiters immediately (before acquiring any store locks)
+                    // AND pre-record read-sync watermarks from this frame BEFORE processing messages
+                    // in the same frame so `clearUnreads` + `msgs` never flicker unread `0 -> 1 -> 0`.
+                    for act in &actions {
+                        match act {
+                            WsParsedAction::FileUploadDone { file_id, file_url } => {
+                                zalo_core::chat::messaging::notify_async_file_done(
+                                    file_id, file_url,
+                                );
+                            }
+                            WsParsedAction::Read {
+                                thread_id,
+                                is_unread,
+                                last_msg_id,
+                            } => {
+                                record_read_sync_watermark(
+                                    &mut cleared_up_to_msg_id,
+                                    thread_id,
+                                    *is_unread,
+                                    last_msg_id.as_deref(),
+                                );
+                            }
+                            _ => {}
+                        }
                     }
 
                     let mut missing_uids: Vec<String> = Vec::new();
@@ -695,10 +776,42 @@ pub(crate) async fn restart_ws_worker(
                         let mut unresolved_direct_cache: Option<
                             std::collections::HashSet<String>,
                         > = None;
+                        let mut cleared_ts_cache: HashMap<String, i64> = HashMap::new();
+                        let mut thread_kind_cache: HashMap<String, Option<ThreadKind>> =
+                            HashMap::new();
+                        let mut thread_read_ts_cache: HashMap<String, i64> = HashMap::new();
+
+                        // Collect non-poll, non-duplicate messages so multi-message WS pull frames
+                        // commit in ONE SQLite transaction + ONE FTS5 batch instead of N autocommits.
+                        struct StagedWsMessage {
+                            msg: MessageDto,
+                            already_in_store: bool,
+                            transitioned_to_recalled: bool,
+                            is_group: bool,
+                            was_updated_existing_poll: bool,
+                            incoming_poll_sparse: bool,
+                        }
+                        let mut staged_msgs: Vec<StagedWsMessage> = Vec::new();
+                        let mut non_poll_batch: Vec<MessageDto> = Vec::new();
+                        // Map `(thread_id, msg_id) -> (non_poll_batch idx, staged_msgs idx)` so
+                        // later updates/recalls for the same message within one WS frame supersede
+                        // the earlier row while identical replays are skipped.
+                        let mut seen_non_poll_in_frame: HashMap<(String, String), (usize, usize)> =
+                            HashMap::new();
+                        let mut other_actions: Vec<WsParsedAction> = Vec::new();
+
                         for act in actions {
                             match act {
                                 WsParsedAction::Message(mut msg) => {
-                                    if store.is_ts_cleared(&msg.thread_id, msg.ts) {
+                                    let cleared_before = *cleared_ts_cache
+                                        .entry(msg.thread_id.clone())
+                                        .or_insert_with(|| {
+                                            store.get_thread_cleared_before_ts(&msg.thread_id)
+                                        });
+                                    if cleared_before > 0
+                                        && zalo_core::chat::parser::normalize_ts_ms(msg.ts)
+                                            <= cleared_before
+                                    {
                                         continue;
                                     }
                                     let existing_msg = if !msg.msg_id.is_empty() {
@@ -709,15 +822,21 @@ pub(crate) async fn restart_ws_worker(
                                     } else {
                                         None
                                     };
+                                    if existing_msg.as_ref().is_some_and(|cur| {
+                                        is_duplicate_ws_message_replay(cur, &msg)
+                                    }) {
+                                        continue;
+                                    }
                                     let already_in_store = existing_msg.is_some();
                                     let transitioned_to_recalled = msg.is_recalled
                                         && existing_msg
                                             .as_ref()
                                             .is_some_and(|prev| !prev.is_recalled);
-                                    let is_group = store
-                                        .get_thread_kind(&msg.thread_id)
-                                        .ok()
-                                        .flatten()
+                                    let is_group = *thread_kind_cache
+                                        .entry(msg.thread_id.clone())
+                                        .or_insert_with(|| {
+                                            store.get_thread_kind(&msg.thread_id).ok().flatten()
+                                        })
                                         == Some(ThreadKind::Group);
                                     let incoming_poll_sparse = parse_message_poll_dto(&msg)
                                         .is_some_and(|p| {
@@ -728,153 +847,281 @@ pub(crate) async fn restart_ws_worker(
                                                     &p.question,
                                                 )
                                         });
-                                    let (was_updated_existing_poll, msg_orphans) =
-                                        upsert_incoming_message_with_orphans(&mut store, &mut msg)
-                                            .unwrap_or((false, Vec::new()));
-                                    if !msg_orphans.is_empty() {
-                                        orphaned_media_paths.extend(msg_orphans);
-                                        gdrive_mutation_touched = true;
-                                    } else if transitioned_to_recalled {
-                                        gdrive_mutation_touched = true;
-                                    }
-                                    if was_updated_existing_poll {
-                                        let _ = app.emit("core://message-updated", &*msg);
-                                        if let Some(poll) = parse_message_poll_dto(&msg)
-                                            .filter(|p| p.poll_id > 0)
-                                        {
-                                            if poll.options.is_empty() || incoming_poll_sparse {
-                                                poll_detail_refresh_jobs
-                                                    .push((msg.thread_id.clone(), poll.poll_id));
-                                            }
+                                    if real_poll_id_for_dedupe(&msg).is_some() {
+                                        let (was_updated_existing_poll, msg_orphans) =
+                                            upsert_incoming_message_with_orphans(&mut store, &mut msg)
+                                                .unwrap_or((false, Vec::new()));
+                                        if !msg_orphans.is_empty() {
+                                            orphaned_media_paths.extend(msg_orphans);
+                                            gdrive_mutation_touched = true;
+                                        } else if transitioned_to_recalled {
+                                            gdrive_mutation_touched = true;
                                         }
-                                        continue;
-                                    }
-                                    let preview = format_thread_preview(
-                                        &msg.text,
-                                        msg.is_outgoing,
-                                        &msg.sender_name,
-                                        is_group,
-                                    );
-                                    let already_cleared = !msg.is_outgoing
-                                        && is_msg_cleared_by_read_sync(
-                                            &cleared_up_to_msg_id,
-                                            &msg.thread_id,
-                                            &msg.msg_id,
-                                        );
-                                    let (inc_unread, clear_unread) = if already_cleared {
-                                        (false, false)
+                                        staged_msgs.push(StagedWsMessage {
+                                            msg: *msg,
+                                            already_in_store,
+                                            transitioned_to_recalled,
+                                            is_group,
+                                            was_updated_existing_poll,
+                                            incoming_poll_sparse,
+                                        });
                                     } else {
-                                        classify_ws_message_unread(
-                                            msg.is_outgoing,
-                                            active_id.as_deref(),
-                                            &msg.thread_id,
-                                            main_focused,
-                                        )
-                                    };
-                                    let fallback_title = ws_message_fallback_title(&msg);
-                                    let created = store
-                                        .update_thread_preview_with_fallback_meta(
-                                            &msg.thread_id,
-                                            &preview,
-                                            msg.ts,
-                                            inc_unread,
-                                            clear_unread,
-                                            fallback_title,
-                                            None,
-                                        )
-                                        .unwrap_or(false);
-                                    if !is_group
-                                        && is_direct_peer_thread_id(
-                                            &msg.thread_id,
-                                            &my_uid,
-                                            &send2me_id,
-                                        )
-                                    {
-                                        let needs_profile = created || {
-                                            let set = unresolved_direct_cache.get_or_insert_with(
-                                                || {
-                                                    store
-                                                        .list_unresolved_direct_thread_ids(500)
-                                                        .unwrap_or_default()
-                                                        .into_iter()
-                                                        .collect()
-                                                },
-                                            );
-                                            set.contains(&msg.thread_id)
-                                        };
-                                        if needs_profile
-                                            && !missing_direct_thread_uids
-                                                .iter()
-                                                .any(|u| u == &msg.thread_id)
-                                        {
-                                            missing_direct_thread_uids.push(msg.thread_id.clone());
-                                        }
-                                    }
-                                    if already_cleared {
-                                        let _ = store.advance_last_read_in_ts(
-                                            &msg.thread_id,
-                                            msg.ts,
-                                        );
-                                        threads_touched = true;
-                                    } else if created {
-                                        threads_touched = true;
-                                    }
-                                    if let Some(ref att_url) = msg.attachment_url {
-                                        if let Some(kind) =
-                                            classify_ws_auto_cache_kind(&msg.msg_type)
-                                        {
-                                            if validate_teza_media_remote_url(att_url).is_ok() {
-                                                auto_cache_jobs.push((
-                                                    att_url.clone(),
-                                                    kind,
-                                                    msg.thread_id.clone(),
-                                                    msg.msg_id.clone(),
-                                                ));
+                                        if !msg.msg_id.is_empty() {
+                                            let key = (msg.thread_id.clone(), msg.msg_id.clone());
+                                            if let Some(&(batch_idx, staged_idx)) =
+                                                seen_non_poll_in_frame.get(&key)
+                                            {
+                                                if is_duplicate_ws_message_replay(
+                                                    &non_poll_batch[batch_idx],
+                                                    &msg,
+                                                ) {
+                                                    continue;
+                                                }
+                                                let prev_recalled =
+                                                    staged_msgs[staged_idx].msg.is_recalled;
+                                                let now_transitioned =
+                                                    transitioned_to_recalled
+                                                        || (msg.is_recalled && !prev_recalled);
+                                                if now_transitioned {
+                                                    gdrive_mutation_touched = true;
+                                                }
+                                                non_poll_batch[batch_idx] = (*msg).clone();
+                                                staged_msgs[staged_idx].msg = *msg;
+                                                staged_msgs[staged_idx].transitioned_to_recalled |=
+                                                    now_transitioned;
+                                                staged_msgs[staged_idx].incoming_poll_sparse =
+                                                    incoming_poll_sparse;
+                                                continue;
                                             }
+                                            let batch_idx = non_poll_batch.len();
+                                            let staged_idx = staged_msgs.len();
+                                            seen_non_poll_in_frame
+                                                .insert(key, (batch_idx, staged_idx));
                                         }
-                                    }
-                                    let is_live_flag = classify_ws_message_is_live(
-                                        ev.cmd,
-                                        already_in_store,
-                                        already_cleared,
-                                        msg.is_recalled,
-                                    );
-                                    if let Ok(mut emitted) = serde_json::to_value(&*msg) {
-                                        if let (Some(obj), Some(flag)) =
-                                            (emitted.as_object_mut(), is_live_flag)
-                                        {
-                                            obj.insert(
-                                                "is_live".into(),
-                                                serde_json::Value::Bool(flag),
-                                            );
+                                        if transitioned_to_recalled {
+                                            gdrive_mutation_touched = true;
                                         }
-                                        let _ = app.emit("core://message-new", emitted);
-                                    } else {
-                                        let _ = app.emit("core://message-new", &*msg);
-                                    }
-                                    if !missing_uids.is_empty()
-                                        && missing_uids.iter().any(|u| u == &msg.sender_id)
-                                    {
-                                        pending_resolve_msgs.push(*msg);
+                                        non_poll_batch.push((*msg).clone());
+                                        staged_msgs.push(StagedWsMessage {
+                                            msg: *msg,
+                                            already_in_store,
+                                            transitioned_to_recalled,
+                                            is_group,
+                                            was_updated_existing_poll: false,
+                                            incoming_poll_sparse,
+                                        });
                                     }
                                 }
+                                other => other_actions.push(other),
+                            }
+                        }
+
+                        if !non_poll_batch.is_empty() {
+                            if let Ok(batch_orphans) = store.upsert_messages_batch(&non_poll_batch) {
+                                if !batch_orphans.is_empty() {
+                                    orphaned_media_paths.extend(batch_orphans);
+                                    gdrive_mutation_touched = true;
+                                }
+                            }
+                        }
+
+                        let mut unread_incremented_threads: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
+
+                        for staged in staged_msgs {
+                            let StagedWsMessage {
+                                msg,
+                                already_in_store,
+                                transitioned_to_recalled,
+                                is_group,
+                                was_updated_existing_poll,
+                                incoming_poll_sparse,
+                            } = staged;
+                            if was_updated_existing_poll {
+                                let _ = app.emit("core://message-updated", &msg);
+                                if let Some(poll) = parse_message_poll_dto(&msg)
+                                    .filter(|p| p.poll_id > 0)
+                                {
+                                    if poll.options.is_empty() || incoming_poll_sparse {
+                                        poll_detail_refresh_jobs
+                                            .push((msg.thread_id.clone(), poll.poll_id));
+                                    }
+                                }
+                                continue;
+                            }
+                            if already_in_store {
+                                // Emit the persisted SQLite row so `keep_recalled_messages` keeps
+                                // original text/media intact in the live UI, and refresh sidebar
+                                // preview when a recall hides content (`keep_recalled == false`).
+                                let emitted = if msg.is_recalled && transitioned_to_recalled {
+                                    let keep_rec = store.get_keep_recalled_messages();
+                                    if !keep_rec {
+                                        threads_touched = true;
+                                    }
+                                    store
+                                        .mark_recalled(&msg.thread_id, &msg.msg_id)
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or(msg)
+                                } else {
+                                    store
+                                        .get_message(&msg.thread_id, &msg.msg_id)
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or(msg)
+                                };
+                                let _ = app.emit("core://message-updated", &emitted);
+                                continue;
+                            }
+                            let preview = format_thread_preview(
+                                &msg.text,
+                                msg.is_outgoing,
+                                &msg.sender_name,
+                                is_group,
+                            );
+                            let already_cleared = !msg.is_outgoing
+                                && is_msg_cleared_by_read_sync(
+                                    &cleared_up_to_msg_id,
+                                    &msg.thread_id,
+                                    &msg.msg_id,
+                                );
+                            let thread_last_read_in_ts = *thread_read_ts_cache
+                                .entry(msg.thread_id.clone())
+                                .or_insert_with(|| {
+                                    store
+                                        .get_thread_last_read_in_ts(&msg.thread_id)
+                                        .unwrap_or(0)
+                                });
+                            let msg_ts_norm = zalo_core::chat::parser::normalize_ts_ms(msg.ts);
+                            let msg_already_read = !msg.is_outgoing
+                                && msg_ts_norm > 0
+                                && thread_last_read_in_ts > 0
+                                && msg_ts_norm <= thread_last_read_in_ts;
+                            let (inc_unread, clear_unread) =
+                                classify_ws_message_unread_with_state(
+                                    msg.is_outgoing,
+                                    active_id.as_deref(),
+                                    &msg.thread_id,
+                                    main_focused,
+                                    already_in_store,
+                                    already_cleared,
+                                    msg_ts_norm,
+                                    thread_last_read_in_ts,
+                                );
+                            if inc_unread {
+                                unread_incremented_threads.insert(msg.thread_id.clone());
+                            }
+                            if clear_unread && msg_ts_norm > thread_last_read_in_ts {
+                                thread_read_ts_cache.insert(msg.thread_id.clone(), msg_ts_norm);
+                            }
+                            let fallback_title = ws_message_fallback_title(&msg);
+                            let created = store
+                                .update_thread_preview_with_fallback_meta(
+                                    &msg.thread_id,
+                                    &preview,
+                                    msg.ts,
+                                    inc_unread,
+                                    clear_unread,
+                                    fallback_title,
+                                    None,
+                                )
+                                .unwrap_or(false);
+                            if !is_group
+                                && is_direct_peer_thread_id(
+                                    &msg.thread_id,
+                                    &my_uid,
+                                    &send2me_id,
+                                )
+                            {
+                                let needs_profile = created || {
+                                    let set = unresolved_direct_cache.get_or_insert_with(|| {
+                                        store
+                                            .list_unresolved_direct_thread_ids(500)
+                                            .unwrap_or_default()
+                                            .into_iter()
+                                            .collect()
+                                    });
+                                    set.contains(&msg.thread_id)
+                                };
+                                if needs_profile
+                                    && !missing_direct_thread_uids
+                                        .iter()
+                                        .any(|u| u == &msg.thread_id)
+                                {
+                                    missing_direct_thread_uids.push(msg.thread_id.clone());
+                                }
+                            }
+                            if already_cleared {
+                                let _ = store.advance_last_read_in_ts(&msg.thread_id, msg.ts);
+                                if msg_ts_norm > thread_last_read_in_ts {
+                                    thread_read_ts_cache.insert(msg.thread_id.clone(), msg_ts_norm);
+                                }
+                            } else if created {
+                                threads_touched = true;
+                            }
+                            if let Some(ref att_url) = msg.attachment_url {
+                                if let Some(kind) = classify_ws_auto_cache_kind(&msg.msg_type) {
+                                    if validate_teza_media_remote_url(att_url).is_ok() {
+                                        auto_cache_jobs.push((
+                                            att_url.clone(),
+                                            kind,
+                                            msg.thread_id.clone(),
+                                            msg.msg_id.clone(),
+                                        ));
+                                    }
+                                }
+                            }
+                            let is_live_flag = classify_ws_message_is_live(
+                                ev.cmd,
+                                already_in_store,
+                                already_cleared || msg_already_read,
+                                msg.is_recalled,
+                            );
+                            // Suppress frontend unread increments ONLY for historical/already-read/
+                            // replayed rows — NOT merely because Rust thought the thread was
+                            // active/focused (the user may be scrolled up in the active thread).
+                            let suppress_unread = !msg.is_outgoing
+                                && (already_in_store || already_cleared || msg_already_read);
+                            if let Ok(mut emitted) = serde_json::to_value(&msg) {
+                                if let Some(obj) = emitted.as_object_mut() {
+                                    if let Some(flag) = is_live_flag {
+                                        obj.insert("is_live".into(), serde_json::Value::Bool(flag));
+                                    }
+                                    if suppress_unread {
+                                        obj.insert(
+                                            "suppress_unread".into(),
+                                            serde_json::Value::Bool(true),
+                                        );
+                                    }
+                                }
+                                let _ = app.emit("core://message-new", emitted);
+                            } else {
+                                let _ = app.emit("core://message-new", &msg);
+                            }
+                            if !missing_uids.is_empty()
+                                && missing_uids.iter().any(|u| u == &msg.sender_id)
+                            {
+                                pending_resolve_msgs.push(msg);
+                            }
+                        }
+
+                        for act in other_actions {
+                            match act {
+                                WsParsedAction::Message(_) => {}
                                 WsParsedAction::Read {
                                     thread_id,
                                     is_unread,
-                                    last_msg_id,
+                                    last_msg_id: _,
                                 } => {
-                                    record_read_sync_watermark(
-                                        &mut cleared_up_to_msg_id,
-                                        &thread_id,
-                                        is_unread,
-                                        last_msg_id.as_deref(),
-                                    );
+                                    if !is_unread && unread_incremented_threads.contains(&thread_id)
+                                    {
+                                        continue;
+                                    }
                                     let _ = store.set_thread_unread(
                                         &thread_id,
                                         if is_unread { 1 } else { 0 },
                                     );
                                     read_synced_events.push((thread_id, is_unread));
-                                    threads_touched = true;
                                 }
                                 WsParsedAction::PeerSeen {
                                     thread_id,
@@ -965,6 +1212,7 @@ pub(crate) async fn restart_ws_worker(
                                 WsParsedAction::PollUpdated { thread_id, poll_id } => {
                                     poll_updated_events.push((thread_id, poll_id));
                                 }
+                                WsParsedAction::FileUploadDone { .. } => {}
                             }
                         }
                     }

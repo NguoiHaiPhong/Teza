@@ -88,7 +88,7 @@ pub fn run() {
     let store_reader = store
         .create_reader()
         .expect("Failed to open SQLite WAL read-only pool");
-    store.spawn_background_fts_warmup();
+    store.spawn_background_fts_warmup_delayed(std::time::Duration::from_millis(1800));
     let gdrive_last_sync_ts = store.get_gdrive_last_sync_ts().ok().flatten();
     let gdrive_last_history_sync_ts = store.get_gdrive_last_history_sync_ts().ok().flatten();
     let media_cfg = MediaVaultConfig::load_from_file(&paths.media_config_file());

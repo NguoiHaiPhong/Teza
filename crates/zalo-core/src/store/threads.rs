@@ -129,39 +129,76 @@ impl MessageStore {
         self.upsert_thread_inner(t, overwrite_pinned, remote_read_authoritative, false)
     }
 
-    fn upsert_thread_inner(
-        &self,
+    /// Upsert a batch of synced threads in a single SQLite transaction with a single
+    /// watermark preload and prepared statement cache (100× faster than per-row autocommit).
+    pub fn upsert_threads_synced_batch(
+        &mut self,
+        items: &[(&ThreadDto, bool, bool)],
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        let mut watermarks: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        {
+            let mut wm_stmt = tx.prepare_cached(
+                "SELECT thread_id, cleared_before_ts FROM thread_clear_watermarks WHERE cleared_before_ts > 0",
+            )?;
+            let mut rows = wm_stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                watermarks.insert(r.get::<_, String>(0)?, r.get::<_, i64>(1)?);
+            }
+        }
+        for &(t, overwrite_pinned, remote_read_authoritative) in items {
+            let cleared_before_ts = watermarks.get(t.id.trim()).copied().unwrap_or(0);
+            Self::upsert_thread_on_conn(
+                &tx,
+                &self.cipher,
+                t,
+                overwrite_pinned,
+                remote_read_authoritative,
+                cleared_before_ts,
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn upsert_thread_on_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
         t: &ThreadDto,
         overwrite_pinned: bool,
         remote_read_authoritative: bool,
-        ignore_clear_watermark: bool,
+        cleared_before_ts: i64,
     ) -> Result<()> {
+        let last_ts = normalize_ts_ms(t.last_ts);
+        if cleared_before_ts > 0 && last_ts <= cleared_before_ts {
+            return Ok(());
+        }
         let kind_str = match t.kind {
             ThreadKind::Direct => "direct",
             ThreadKind::Group => "group",
             ThreadKind::Cloud => "cloud",
         };
         let aad = thread_aad(&t.id);
-        let enc_title = self.cipher.encrypt_str(&aad, &t.title)?;
-        let enc_avatar = self.cipher.encrypt_str(&aad, &t.avatar)?;
-        let enc_preview = self.cipher.encrypt_str(&aad, &t.last_preview)?;
+        let enc_title = cipher.encrypt_str(&aad, &t.title)?;
+        let enc_avatar = cipher.encrypt_str(&aad, &t.avatar)?;
+        let enc_preview = cipher.encrypt_str(&aad, &t.last_preview)?;
         let preview_empty = t.last_preview.is_empty() as i64;
         let avatar_empty = t.avatar.is_empty() as i64;
         let title_fallback = (t.title == t.id) as i64;
         let clear_unread = (t.unread_count == 0
             && (t.last_preview.starts_with("Bạn:") || remote_read_authoritative))
             as i64;
-        let last_ts = normalize_ts_ms(t.last_ts);
-        if !ignore_clear_watermark && self.is_ts_cleared(&t.id, last_ts) {
-            return Ok(());
-        }
         let explicit_read_in_ts = normalize_ts_ms(t.last_read_in_ts);
         let read_in_ts = if clear_unread == 1 {
             last_ts.max(explicit_read_in_ts)
         } else {
             explicit_read_in_ts
         };
-        self.conn.execute(
+        let mut stmt = conn.prepare_cached(
             r#"
             INSERT INTO threads (id, title, title_norm, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority)
             VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?15, ?16, ?17, ?18, ?20, ?21)
@@ -192,31 +229,53 @@ impl MessageStore {
                 is_hidden = MAX(threads.is_hidden, excluded.is_hidden),
                 is_low_priority = MAX(threads.is_low_priority, excluded.is_low_priority)
             "#,
-            params![
-                t.id,
-                enc_title,
-                enc_avatar,
-                kind_str,
-                enc_preview,
-                last_ts,
-                t.unread_count,
-                t.is_pinned as i64,
-                t.is_muted as i64,
-                preview_empty,
-                avatar_empty,
-                title_fallback,
-                clear_unread,
-                overwrite_pinned as i64,
-                read_in_ts,
-                normalize_ts_ms(t.peer_read_ts),
-                normalize_ts_ms(t.muted_until_ts),
-                t.is_archived as i64,
-                explicit_read_in_ts,
-                t.is_hidden as i64,
-                t.is_low_priority as i64,
-            ],
         )?;
+        stmt.execute(params![
+            t.id,
+            enc_title,
+            enc_avatar,
+            kind_str,
+            enc_preview,
+            last_ts,
+            t.unread_count,
+            t.is_pinned as i64,
+            t.is_muted as i64,
+            preview_empty,
+            avatar_empty,
+            title_fallback,
+            clear_unread,
+            overwrite_pinned as i64,
+            read_in_ts,
+            normalize_ts_ms(t.peer_read_ts),
+            normalize_ts_ms(t.muted_until_ts),
+            t.is_archived as i64,
+            explicit_read_in_ts,
+            t.is_hidden as i64,
+            t.is_low_priority as i64,
+        ])?;
         Ok(())
+    }
+
+    fn upsert_thread_inner(
+        &self,
+        t: &ThreadDto,
+        overwrite_pinned: bool,
+        remote_read_authoritative: bool,
+        ignore_clear_watermark: bool,
+    ) -> Result<()> {
+        let cleared_before_ts = if ignore_clear_watermark {
+            0
+        } else {
+            self.get_thread_cleared_before_ts(&t.id)
+        };
+        Self::upsert_thread_on_conn(
+            &self.conn,
+            &self.cipher,
+            t,
+            overwrite_pinned,
+            remote_read_authoritative,
+            cleared_before_ts,
+        )
     }
 
     pub(super) fn list_threads_with_conn(
@@ -224,20 +283,16 @@ impl MessageStore {
         cipher: &DbCipher,
         folder: FolderFilter,
     ) -> Result<Vec<ThreadDto>> {
-        let where_clause = match folder {
-            FolderFilter::All => "",
-            FolderFilter::Priority => "WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority = 0",
-            FolderFilter::LowPriority => "WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority != 0",
-            FolderFilter::Unread => "WHERE unread_count > 0",
-            FolderFilter::Direct => "WHERE kind = 'direct'",
-            FolderFilter::Group => "WHERE kind = 'group'",
-            FolderFilter::Cloud => "WHERE kind = 'cloud'",
+        let sql = match folder {
+            FolderFilter::All => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads ORDER BY is_pinned DESC, last_ts DESC",
+            FolderFilter::Priority => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority = 0 ORDER BY is_pinned DESC, last_ts DESC",
+            FolderFilter::LowPriority => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority != 0 ORDER BY is_pinned DESC, last_ts DESC",
+            FolderFilter::Unread => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE unread_count > 0 ORDER BY is_pinned DESC, last_ts DESC",
+            FolderFilter::Direct => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'direct' ORDER BY is_pinned DESC, last_ts DESC",
+            FolderFilter::Group => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'group' ORDER BY is_pinned DESC, last_ts DESC",
+            FolderFilter::Cloud => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'cloud' ORDER BY is_pinned DESC, last_ts DESC",
         };
-        let sql = format!(
-            "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority
-             FROM threads {where_clause} ORDER BY is_pinned DESC, last_ts DESC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -704,14 +759,17 @@ impl MessageStore {
 
         let updated = self.conn.execute(
             "UPDATE threads
-             SET last_preview = ?2,
+             SET last_preview = CASE
+                     WHEN ?3 >= last_ts THEN ?2
+                     ELSE last_preview
+                 END,
                  last_ts = MAX(last_ts, ?3),
                  last_read_in_ts = CASE
                      WHEN ?5 = 1 THEN MAX(last_read_in_ts, ?3)
                      ELSE last_read_in_ts
                  END,
                  unread_count = CASE
-                     WHEN ?5 = 1 THEN 0
+                     WHEN ?5 = 1 AND ?3 >= last_ts THEN 0
                      ELSE unread_count + ?4
                  END
              WHERE id = ?1",
@@ -825,11 +883,9 @@ impl MessageStore {
         )
     }
 
-    /// Updates `title` and/or `avatar` on an existing thread row without clobbering `last_preview`,
-    /// `last_ts`, `unread_count`, `is_pinned`, `is_muted`, `is_archived`, or `kind`.
-    /// Returns `true` if the existing row was modified.
-    pub fn upsert_thread_profile_meta(
-        &self,
+    fn upsert_thread_profile_meta_on_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
         thread_id: &str,
         title: &str,
         avatar: &str,
@@ -838,21 +894,17 @@ impl MessageStore {
         if tid.is_empty() {
             return Ok(false);
         }
-        let existing: Option<(String, String)> = self
-            .conn
-            .query_row(
-                "SELECT title, avatar FROM threads WHERE id = ?1 LIMIT 1",
-                params![tid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+        let existing: Option<(String, String)> = conn
+            .prepare_cached("SELECT title, avatar FROM threads WHERE id = ?1 LIMIT 1")?
+            .query_row(params![tid], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         let Some((enc_title, enc_avatar)) = existing else {
             return Ok(false);
         };
 
         let aad = thread_aad(tid);
-        let curr_title = self.cipher.decrypt_str(&aad, &enc_title)?;
-        let curr_avatar = self.cipher.decrypt_str(&aad, &enc_avatar)?;
+        let curr_title = cipher.decrypt_str(&aad, &enc_title)?;
+        let curr_avatar = cipher.decrypt_str(&aad, &enc_avatar)?;
 
         let clean_title = title.trim();
         let clean_avatar = avatar.trim();
@@ -878,20 +930,50 @@ impl MessageStore {
         }
 
         let next_enc_title = if next_title != curr_title {
-            self.cipher.encrypt_str(&aad, next_title)?
+            cipher.encrypt_str(&aad, next_title)?
         } else {
             enc_title
         };
         let next_enc_avatar = if next_avatar != curr_avatar {
-            self.cipher.encrypt_str(&aad, next_avatar)?
+            cipher.encrypt_str(&aad, next_avatar)?
         } else {
             enc_avatar
         };
-        let affected = self.conn.execute(
-            "UPDATE threads SET title = ?2, avatar = ?3, title_norm = '' WHERE id = ?1",
-            params![tid, next_enc_title, next_enc_avatar],
-        )?;
+        let affected = conn
+            .prepare_cached("UPDATE threads SET title = ?2, avatar = ?3, title_norm = '' WHERE id = ?1")?
+            .execute(params![tid, next_enc_title, next_enc_avatar])?;
         Ok(affected > 0)
+    }
+
+    /// Updates `title` and/or `avatar` on an existing thread row without clobbering `last_preview`,
+    /// `last_ts`, `unread_count`, `is_pinned`, `is_muted`, `is_archived`, or `kind`.
+    /// Returns `true` if the existing row was modified.
+    pub fn upsert_thread_profile_meta(
+        &self,
+        thread_id: &str,
+        title: &str,
+        avatar: &str,
+    ) -> Result<bool> {
+        Self::upsert_thread_profile_meta_on_conn(&self.conn, &self.cipher, thread_id, title, avatar)
+    }
+
+    /// Batch variant of [`Self::upsert_thread_profile_meta`] inside a single SQLite transaction.
+    pub fn upsert_thread_profiles_batch(
+        &mut self,
+        items: &[(String, String, String)],
+    ) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut modified = 0usize;
+        for (tid, title, avatar) in items {
+            if Self::upsert_thread_profile_meta_on_conn(&tx, &self.cipher, tid, title, avatar)? {
+                modified += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(modified)
     }
 
     /// Ensures a `ThreadKind::Direct` row exists for `thread_id`: inserts a new row (with
@@ -1213,7 +1295,7 @@ impl MessageStore {
 
 
     pub(super) fn get_thread_kind_with_conn(conn: &Connection, thread_id: &str) -> Result<Option<ThreadKind>> {
-        let mut stmt = conn.prepare("SELECT kind FROM threads WHERE id = ?1 LIMIT 1")?;
+        let mut stmt = conn.prepare_cached("SELECT kind FROM threads WHERE id = ?1 LIMIT 1")?;
         let kind_str: Option<String> = stmt
             .query_map(params![thread_id], |r| r.get(0))?
             .next()
@@ -1227,6 +1309,40 @@ impl MessageStore {
 
     pub fn get_thread_kind(&self, thread_id: &str) -> Result<Option<ThreadKind>> {
         Self::get_thread_kind_with_conn(&self.conn, thread_id)
+    }
+
+    pub(super) fn get_thread_title_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        thread_id: &str,
+    ) -> Result<Option<String>> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(None);
+        }
+        let enc_title: Option<String> = conn
+            .prepare_cached("SELECT title FROM threads WHERE id = ?1 LIMIT 1")?
+            .query_row(params![tid], |r| r.get(0))
+            .optional()?;
+        let Some(enc) = enc_title else {
+            return Ok(None);
+        };
+        let dec = cipher.decrypt_str(&thread_aad(tid), &enc)?;
+        let trimmed = dec.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+
+    pub fn get_thread_last_read_in_ts(&self, thread_id: &str) -> Result<i64> {
+        let val: Option<i64> = self
+            .conn
+            .prepare_cached("SELECT last_read_in_ts FROM threads WHERE id = ?1 LIMIT 1")?
+            .query_row(params![thread_id], |r| r.get(0))
+            .optional()?;
+        Ok(val.unwrap_or(0))
     }
 
 

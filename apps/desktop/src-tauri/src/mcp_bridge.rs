@@ -3572,6 +3572,24 @@ async fn tool_send_attachment(
         .await
         .map_err(|e| (decision.audit_str().into(), summary.clone(), e))?;
 
+    if saved.msg_type == "chat.file" && !caption.trim().is_empty() {
+        match messaging::send_text(&sess_snapshot, &thread_id, kind, caption.trim()).await {
+            Ok(cap_msg) => {
+                let _ = persist_sent_message(ctx, cap_msg).await;
+            }
+            Err(e) => {
+                if matches!(
+                    e.downcast_ref::<zalo_core::session::SessionError>(),
+                    Some(zalo_core::session::SessionError::Expired { .. })
+                ) {
+                    let err = handle_session_error(ctx, e, "Gửi chú thích tệp thất bại").await;
+                    return Err((decision.audit_str().into(), summary, err));
+                }
+                eprintln!("[litechat][mcp] file companion caption failed (thread={thread_id}): {e}");
+            }
+        }
+    }
+
     // Best-effort ingest into MediaVault matching `message_send_attachment_path`.
     let vault = ctx.deps.media_vault.read().await.clone();
     let media_kind = if messaging::is_image_extension(&file_name) {

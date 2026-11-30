@@ -1,13 +1,17 @@
 //! Sending text, quote replies, reactions, recalls, local deletes, and image/file attachments.
 
+use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use md5::{Digest, Md5};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
+use tokio::sync::oneshot;
 
 use crate::chat::parser::{clean_group_id, normalize_media_url, pick_str, sticker_image_url};
 use crate::chat::{MessageDto, QuoteRef, ThreadKind};
@@ -1480,34 +1484,162 @@ fn check_error_code(resp: &Value) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct OutgoingMention {
+    pub pos: usize,
+    pub len: usize,
+    pub uid: String,
+    #[serde(rename = "type", default)]
+    pub mention_type: u8,
+}
+
+const MAX_OUTGOING_MENTIONS: usize = 50;
+
+/// Sanitize and validate UTF-16 mention spans against `text` for Zalo's `mentionInfo` wire format.
+///
+/// - `pos` and `len` are UTF-16 code-unit offsets into `text`.
+/// - `uid == "-1"` denotes `@All` (`type = 1`); individual members must be numeric UIDs (`type = 0`).
+/// - Drops empty, out-of-bounds, malformed, or overlapping spans and caps at 50 entries.
+pub fn sanitize_outgoing_mentions(text: &str, mentions: &[OutgoingMention]) -> Vec<OutgoingMention> {
+    if mentions.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let utf16_len = text.encode_utf16().count();
+    let mut valid: Vec<OutgoingMention> = Vec::with_capacity(mentions.len().min(MAX_OUTGOING_MENTIONS));
+    for m in mentions {
+        let uid = m.uid.trim();
+        let is_all = uid == "-1" || uid == "__all__" || uid.eq_ignore_ascii_case("all");
+        let clean_uid = if is_all {
+            "-1".to_string()
+        } else if !uid.is_empty() && uid != "0" && uid.chars().all(|c| c.is_ascii_digit()) {
+            uid.to_string()
+        } else {
+            continue;
+        };
+        if m.len == 0 || m.pos.saturating_add(m.len) > utf16_len {
+            continue;
+        }
+        valid.push(OutgoingMention {
+            pos: m.pos,
+            len: m.len,
+            uid: clean_uid,
+            mention_type: if is_all { 1 } else { 0 },
+        });
+    }
+    valid.sort_by_key(|m| (m.pos, std::cmp::Reverse(m.len)));
+    let mut out: Vec<OutgoingMention> = Vec::with_capacity(valid.len().min(MAX_OUTGOING_MENTIONS));
+    let mut cursor_end = 0usize;
+    for m in valid {
+        if m.pos < cursor_end {
+            continue;
+        }
+        cursor_end = m.pos + m.len;
+        out.push(m);
+        if out.len() >= MAX_OUTGOING_MENTIONS {
+            break;
+        }
+    }
+    out
+}
+
 pub async fn send_text(
     session: &Session,
     thread_id: &str,
     kind: ThreadKind,
     text: &str,
 ) -> Result<MessageDto> {
+    send_text_with_mentions(session, thread_id, kind, text, &[]).await
+}
+
+fn should_fallback_group_mention_endpoint(err: &anyhow::Error) -> bool {
+    // Only fall back from `/api/group/mention` to `/api/group/sendmsg` on an explicit
+    // server protocol/HTTP rejection — never mask session expiry (`SessionError::Expired`)
+    // and never double-send after an ambiguous network/timeout error (`SessionError::Network`
+    // or `reqwest::Error`) where the first request may have already landed.
+    matches!(
+        err.downcast_ref::<SessionError>(),
+        Some(SessionError::Protocol { .. } | SessionError::Http { .. })
+    )
+}
+
+pub async fn send_text_with_mentions(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    text: &str,
+    mentions: &[OutgoingMention],
+) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
     let client_id = next_client_id();
     let is_group = kind == ThreadKind::Group;
+    let clean_mentions = if is_group {
+        sanitize_outgoing_mentions(text, mentions)
+    } else {
+        Vec::new()
+    };
+    let mention_info_json = if !clean_mentions.is_empty() {
+        Some(serde_json::to_string(&clean_mentions)?)
+    } else {
+        None
+    };
 
-    let (url, body) = if is_group {
+    let send_once = |url: String, body: Value| async move {
+        let params = session.encoded_params(&body)?;
+        let raw = session.post_form(&url, format!("params={params}")).await?;
+        let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+        check_error_code(&dec)?;
+        Ok::<Value, anyhow::Error>(dec)
+    };
+
+    let (dec, used_client_id) = if is_group {
         let grid = clean_group_id(thread_id);
-        let body = obj(&[
-            ("grid", json!(grid)),
-            ("message", json!(text)),
-            ("clientId", json!(client_id)),
-            ("visibility", json!(0)),
-            ("ttl", json!(0)),
-            ("imei", json!(session.imei)),
-        ]);
-        let url = format!(
-            "{}/api/group/sendmsg?{}",
-            session.domains.group.trim_end_matches('/'),
-            session.common_params()
-        );
-        (url, body)
+        let group_host = session.domains.group.trim_end_matches('/');
+        if let Some(ref mention_info) = mention_info_json {
+            let mention_body = obj(&[
+                ("grid", json!(grid)),
+                ("message", json!(text)),
+                ("mentionInfo", json!(mention_info)),
+                ("clientId", json!(client_id)),
+                ("visibility", json!(0)),
+                ("ttl", json!(0)),
+                ("imei", json!(session.imei)),
+            ]);
+            let mention_url = format!("{group_host}/api/group/mention?{}", session.common_params());
+            match send_once(mention_url, mention_body).await {
+                Ok(ok) => (ok, client_id),
+                Err(first_err) => {
+                    if !should_fallback_group_mention_endpoint(&first_err) {
+                        return Err(first_err);
+                    }
+                    // Reuse `client_id` so Zalo server-side deduplication prevents duplicate pings.
+                    let fallback_body = obj(&[
+                        ("grid", json!(grid)),
+                        ("message", json!(text)),
+                        ("mentionInfo", json!(mention_info)),
+                        ("clientId", json!(client_id)),
+                        ("visibility", json!(0)),
+                        ("ttl", json!(0)),
+                        ("imei", json!(session.imei)),
+                    ]);
+                    let fallback_url =
+                        format!("{group_host}/api/group/sendmsg?{}", session.common_params());
+                    (send_once(fallback_url, fallback_body).await?, client_id)
+                }
+            }
+        } else {
+            let body = obj(&[
+                ("grid", json!(grid)),
+                ("message", json!(text)),
+                ("clientId", json!(client_id)),
+                ("visibility", json!(0)),
+                ("ttl", json!(0)),
+                ("imei", json!(session.imei)),
+            ]);
+            let url = format!("{group_host}/api/group/sendmsg?{}", session.common_params());
+            (send_once(url, body).await?, client_id)
+        }
     } else {
         let host = resolve_chat_host(session);
         let body = obj(&[
@@ -1518,28 +1650,23 @@ pub async fn send_text(
             ("ttl", json!(0)),
         ]);
         let url = format!("{host}/api/message/sms?{}", session.common_params());
-        (url, body)
+        (send_once(url, body).await?, client_id)
     };
-
-    let params = session.encoded_params(&body)?;
-    let raw = session.post_form(&url, format!("params={params}")).await?;
-    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-    check_error_code(&dec)?;
 
     let msg_id = dec
         .get("data")
         .and_then(|d| pick_str(d, &["msgId", "globalMsgId"]))
-        .unwrap_or_else(|| client_id.to_string());
+        .unwrap_or_else(|| used_client_id.to_string());
 
     Ok(MessageDto {
         msg_id,
-        cli_msg_id: Some(client_id.to_string()),
+        cli_msg_id: Some(used_client_id.to_string()),
         thread_id: thread_id.to_string(),
         sender_id: session.profile.uid.clone(),
         sender_name: "Bạn".into(),
         text: text.to_string(),
         msg_type: "chat.text".into(),
-        ts: client_id as i64,
+        ts: used_client_id as i64,
         is_outgoing: true,
         is_recalled: false,
         is_pinned: false,
@@ -1557,11 +1684,32 @@ pub async fn send_quote(
     text: &str,
     quoted: &MessageDto,
 ) -> Result<MessageDto> {
+    send_quote_with_mentions(session, thread_id, kind, text, quoted, &[]).await
+}
+
+pub async fn send_quote_with_mentions(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    text: &str,
+    quoted: &MessageDto,
+    mentions: &[OutgoingMention],
+) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
     let client_id = next_client_id();
     let is_group = kind == ThreadKind::Group;
+    let clean_mentions = if is_group {
+        sanitize_outgoing_mentions(text, mentions)
+    } else {
+        Vec::new()
+    };
+    let mention_info_json = if !clean_mentions.is_empty() {
+        Some(serde_json::to_string(&clean_mentions)?)
+    } else {
+        None
+    };
 
     let qmsg_owner = if quoted.is_outgoing {
         session.profile.uid.as_str()
@@ -1590,7 +1738,7 @@ pub async fn send_quote(
 
     let (url, body) = if is_group {
         let grid = clean_group_id(thread_id);
-        let body = obj(&[
+        let mut fields: Vec<(&str, Value)> = vec![
             ("grid", json!(grid)),
             ("message", json!(text)),
             ("clientId", json!(client_id)),
@@ -1605,7 +1753,11 @@ pub async fn send_quote(
             ("ttl", json!(0)),
             ("imei", json!(session.imei)),
             ("zsource", json!(101)),
-        ]);
+        ];
+        if let Some(ref mention_info) = mention_info_json {
+            fields.push(("mentionInfo", json!(mention_info)));
+        }
+        let body = obj(&fields);
         let url = format!(
             "{}/api/group/quote?{}",
             session.domains.group.trim_end_matches('/'),
@@ -2093,16 +2245,180 @@ impl<'a> UploadTarget<'a> {
     }
 }
 
+const ASYNC_FILE_DONE_TIMEOUT: Duration = Duration::from_secs(20);
+const ASYNC_FILE_DONE_CACHE_TTL: Duration = Duration::from_secs(90);
+const ASYNC_FILE_DONE_CACHE_MAX: usize = 128;
+
+static NEXT_FILE_WAITER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct AsyncFileDoneRegistry {
+    pending: HashMap<String, Vec<(u64, oneshot::Sender<String>)>>,
+    recent: HashMap<String, (String, Instant)>,
+}
+
+impl AsyncFileDoneRegistry {
+    fn prune_expired(&mut self, now: Instant) {
+        self.recent.retain(|_, (_, ts)| {
+            now.saturating_duration_since(*ts) <= ASYNC_FILE_DONE_CACHE_TTL
+        });
+        while self.recent.len() > ASYNC_FILE_DONE_CACHE_MAX {
+            if let Some(oldest_key) = self
+                .recent
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.recent.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn notify(&mut self, file_id: &str, file_url: &str) {
+        let fid = file_id.trim();
+        let url = file_url.trim();
+        if fid.is_empty() || fid == "-1" || fid == "0" || url.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        self.prune_expired(now);
+        let mut delivered = false;
+        if let Some(waiters) = self.pending.remove(fid) {
+            for (_, tx) in waiters {
+                if tx.send(url.to_string()).is_ok() {
+                    delivered = true;
+                }
+            }
+        }
+        if !delivered {
+            self.recent.insert(fid.to_string(), (url.to_string(), now));
+        }
+    }
+
+    fn take_or_register(
+        &mut self,
+        file_id: &str,
+    ) -> std::result::Result<String, (u64, oneshot::Receiver<String>)> {
+        let fid = file_id.trim();
+        let now = Instant::now();
+        self.prune_expired(now);
+        if let Some((url, _)) = self.recent.remove(fid) {
+            return Ok(url);
+        }
+        let token = NEXT_FILE_WAITER_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.entry(fid.to_string()).or_default().push((token, tx));
+        Err((token, rx))
+    }
+
+    fn cancel(&mut self, file_id: &str, token: u64) {
+        let fid = file_id.trim();
+        if let Some(waiters) = self.pending.get_mut(fid) {
+            waiters.retain(|(t, _)| *t != token);
+            if waiters.is_empty() {
+                self.pending.remove(fid);
+            }
+        }
+    }
+}
+
+fn async_file_done_registry() -> &'static Mutex<AsyncFileDoneRegistry> {
+    static REGISTRY: OnceLock<Mutex<AsyncFileDoneRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(AsyncFileDoneRegistry::default()))
+}
+
+struct PendingFileWaiterGuard {
+    file_id: String,
+    token: u64,
+    active: bool,
+}
+
+impl PendingFileWaiterGuard {
+    fn new(file_id: String, token: u64) -> Self {
+        Self {
+            file_id,
+            token,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingFileWaiterGuard {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut reg) = async_file_done_registry().lock() {
+                reg.cancel(&self.file_id, self.token);
+            }
+        }
+    }
+}
+
+/// Record a `cmd=601 act_type="file_done"` WebSocket upload completion so an active
+/// `asyncfile/upload` -> `asyncfile/msg` flow receives its assembled CDN `fileUrl`.
+pub fn notify_async_file_done(file_id: &str, file_url: &str) {
+    if let Ok(mut reg) = async_file_done_registry().lock() {
+        reg.notify(file_id, file_url);
+    }
+}
+
+async fn wait_for_async_file_done(file_id: &str, timeout: Duration) -> Result<String> {
+    let fid = file_id.trim();
+    if fid.is_empty() || fid == "-1" || fid == "0" {
+        anyhow::bail!("fileId không hợp lệ khi chờ máy chủ hoàn tất tải tệp");
+    }
+    let (token, rx) = {
+        let mut reg = async_file_done_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match reg.take_or_register(fid) {
+            Ok(url) => return Ok(url),
+            Err(pair) => pair,
+        }
+    };
+    let mut guard = PendingFileWaiterGuard::new(fid.to_string(), token);
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(url)) if !url.trim().is_empty() => {
+            guard.disarm();
+            Ok(url)
+        }
+        Ok(Ok(_)) | Ok(Err(_)) => {
+            anyhow::bail!("Không nhận được fileUrl từ máy chủ sau khi tải tệp lên")
+        }
+        Err(_) => {
+            anyhow::bail!(
+                "Hết thời gian chờ máy chủ xử lý tệp tải lên (file_done, fileId={fid}). Vui lòng thử lại."
+            )
+        }
+    }
+}
+
+fn is_valid_upload_id(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|s| !s.is_empty() && s != "-1" && s != "0")
+}
+
 async fn stream_chunks_upload<R: AsyncRead + Unpin>(
     session: &Session,
     reader: &mut R,
     ctx: &UploadTarget<'_>,
     upload_ep: &str,
-    extra_photo_fields: bool,
+    is_photo: bool,
     mut hasher: Option<&mut Md5>,
 ) -> Result<Value> {
     let total_chunks = (ctx.total_size as usize).div_ceil(UPLOAD_CHUNK_SIZE).max(1);
     let mut last_up = Value::Null;
+    let mut resolved_up: Option<Value> = None;
+    let part_mime = if is_photo {
+        ctx.mime
+    } else {
+        "application/octet-stream"
+    };
 
     for idx in 0..total_chunks {
         let chunk = read_chunk_exact(reader, UPLOAD_CHUNK_SIZE).await?;
@@ -2120,9 +2436,7 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
         m.insert("totalSize".into(), json!(ctx.total_size));
         m.insert("imei".into(), json!(session.imei));
         m.insert("isE2EE".into(), json!(0));
-        if extra_photo_fields {
-            m.insert("jxl".into(), json!(0));
-        }
+        m.insert("jxl".into(), json!(0));
         m.insert("chunkId".into(), json!(idx + 1));
         if ctx.is_group {
             m.insert("grid".into(), json!(ctx.target));
@@ -2137,13 +2451,20 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
             ctx.target_type,
         );
         let raw = session
-            .post_multipart(&url, "chunkContent", ctx.file_name, ctx.mime, &chunk)
+            .post_multipart(&url, "chunkContent", ctx.file_name, part_mime, &chunk)
             .await?;
-        last_up = session.maybe_decrypt(raw, session.session_key_bytes());
-        check_error_code(&last_up)?;
+        let up = session.maybe_decrypt(raw, session.session_key_bytes());
+        check_error_code(&up)?;
+        let data_node = up.get("data").unwrap_or(&up);
+        let has_resolved_id = is_valid_upload_id(pick_str(data_node, &["fileId"]).as_deref())
+            || is_valid_upload_id(pick_str(data_node, &["photoId"]).as_deref());
+        if has_resolved_id {
+            resolved_up = Some(up.clone());
+        }
+        last_up = up;
     }
 
-    Ok(last_up)
+    Ok(resolved_up.unwrap_or(last_up))
 }
 
 async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
@@ -2336,6 +2657,37 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     })
 }
 
+fn build_asyncfile_msg_payload(
+    ctx: &UploadTarget<'_>,
+    file_id: &str,
+    client_file_id: u64,
+    checksum: &str,
+    extension: &str,
+    file_url: &str,
+) -> Value {
+    let mut send_obj = Map::new();
+    send_obj.insert("fileId".into(), json!(file_id));
+    send_obj.insert("checksum".into(), json!(checksum));
+    send_obj.insert("checksumSha".into(), json!(""));
+    // Zalo's asyncfile/msg wire schema literally spells this key "extention".
+    send_obj.insert("extention".into(), json!(extension));
+    send_obj.insert("totalSize".into(), json!(ctx.total_size));
+    send_obj.insert("fileName".into(), json!(ctx.file_name));
+    send_obj.insert("clientId".into(), json!(client_file_id));
+    send_obj.insert("fType".into(), json!(1));
+    send_obj.insert("fileCount".into(), json!(0));
+    send_obj.insert("fdata".into(), json!("{}"));
+    if ctx.is_group {
+        send_obj.insert("grid".into(), json!(ctx.target));
+    } else {
+        send_obj.insert("toid".into(), json!(ctx.target));
+    }
+    send_obj.insert("fileUrl".into(), json!(file_url));
+    send_obj.insert("zsource".into(), json!(-1));
+    send_obj.insert("ttl".into(), json!(0));
+    Value::Object(send_obj)
+}
+
 async fn send_file_reader<R: AsyncRead + Unpin>(
     session: &Session,
     thread_id: &str,
@@ -2361,9 +2713,20 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
 
     let checksum = format!("{:x}", hasher.finalize());
     let data_node = last_up.get("data").unwrap_or(&last_up);
-    let file_id = pick_str(data_node, &["fileId", "clientFileId"])
-        .ok_or_else(|| anyhow::anyhow!("Máy chủ không trả về fileId sau khi tải tệp lên"))?;
-    let file_url = pick_str(data_node, &["fileUrl", "url", "href"]).unwrap_or_default();
+    let file_id = pick_str(data_node, &["fileId", "file_id"])
+        .filter(|id| is_valid_upload_id(Some(id.as_str())))
+        .ok_or_else(|| {
+            anyhow::anyhow!("Máy chủ không trả về fileId hợp lệ sau khi tải tệp lên")
+        })?;
+    let client_file_id = pick_str(data_node, &["clientFileId", "clientId"])
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(ctx.client_id);
+    let http_file_url = pick_str(data_node, &["fileUrl", "url", "href"]).unwrap_or_default();
+    let file_url = if !http_file_url.is_empty() {
+        http_file_url
+    } else {
+        wait_for_async_file_done(&file_id, ASYNC_FILE_DONE_TIMEOUT).await?
+    };
     let extension = Path::new(ctx.file_name)
         .extension()
         .and_then(|e| e.to_str())
@@ -2375,32 +2738,21 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
     } else {
         "/api/message/asyncfile/msg"
     };
-    let fid_val = file_id.parse::<u64>().map(|n| json!(n)).unwrap_or_else(|_| json!(file_id));
-    let mut send_obj = Map::new();
-    send_obj.insert("fileId".into(), fid_val);
-    send_obj.insert("fileName".into(), json!(ctx.file_name));
-    send_obj.insert("fileSize".into(), json!(ctx.total_size));
-    send_obj.insert("checksum".into(), json!(checksum));
-    send_obj.insert("extension".into(), json!(extension));
-    send_obj.insert("clientId".into(), json!(ctx.client_id));
-    send_obj.insert("ttl".into(), json!(0));
-    send_obj.insert("zsource".into(), json!(400));
-    send_obj.insert("imei".into(), json!(session.imei));
-    if !file_url.is_empty() {
-        send_obj.insert("fileUrl".into(), json!(file_url));
-    }
-    if !ctx.caption.trim().is_empty() {
-        send_obj.insert("desc".into(), json!(ctx.caption.trim()));
-    }
-    if ctx.is_group {
-        send_obj.insert("grid".into(), json!(ctx.target));
-        send_obj.insert("visibility".into(), json!(0));
-    } else {
-        send_obj.insert("toid".into(), json!(ctx.target));
-    }
+    let send_payload = build_asyncfile_msg_payload(
+        ctx,
+        &file_id,
+        client_file_id,
+        &checksum,
+        &extension,
+        &file_url,
+    );
 
-    let params = session.encoded_params(&Value::Object(send_obj))?;
-    let url = format!("{}{send_ep}?{}", ctx.file_host, session.common_params());
+    let params = session.encoded_params(&send_payload)?;
+    let url = format!(
+        "{}{send_ep}?{}&nretry=0",
+        ctx.file_host,
+        session.common_params()
+    );
     let form_body = format!("params={params}");
     let raw = session
         .post_form_idempotent(&url, form_body.clone())
@@ -2411,9 +2763,9 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
         Err(err) if !is_non_retryable_attachment_error(&err) => {
             eprintln!(
                 "[litechat][file] asyncfile/msg transient error (host={}, client_id={}): {err}; retrying send once",
-                ctx.file_host, ctx.client_id
+                ctx.file_host, client_file_id
             );
-            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
             let raw2 = session.post_form_idempotent(&url, form_body).await?;
             let dec2 = session.maybe_decrypt(raw2, session.session_key_bytes());
             check_error_code(&dec2)?;
@@ -2425,22 +2777,18 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
     let msg_id = send_dec
         .get("data")
         .and_then(|d| pick_str(d, &["msgId", "globalMsgId"]))
-        .unwrap_or_else(|| ctx.client_id.to_string());
+        .unwrap_or_else(|| client_file_id.to_string());
     let raw_final_url = send_dec
         .get("data")
         .and_then(|d| pick_str(d, &["fileUrl", "url", "href"]))
         .unwrap_or(file_url);
     let final_url = normalize_media_url(&raw_final_url);
 
-    let text = if ctx.caption.trim().is_empty() {
-        format!("[Tập tin] {}", ctx.file_name)
-    } else {
-        format!("[Tập tin] {}\n{}", ctx.file_name, ctx.caption.trim())
-    };
+    let text = format!("[Tập tin] {}", ctx.file_name);
 
     Ok(MessageDto {
         msg_id,
-        cli_msg_id: Some(ctx.client_id.to_string()),
+        cli_msg_id: Some(client_file_id.to_string()),
         thread_id: thread_id.to_string(),
         sender_id: session.profile.uid.clone(),
         sender_name: "Bạn".into(),
@@ -3437,5 +3785,210 @@ mod tests {
             None,
             Some("teza-card:{\"userId\":\"12345\"}")
         ));
+    }
+
+    #[test]
+    fn sanitize_outgoing_mentions_validates_utf16_bounds_all_and_overlap() {
+        // Leading emoji "😊" is 2 UTF-16 code units, space is 1 -> "@Luân Đoàn Thành" starts at 3, len 16
+        let text = "😊 @Luân Đoàn Thành xem nhé @All";
+        let utf16_len = text.encode_utf16().count();
+        assert_eq!(utf16_len, 32);
+
+        let raw = vec![
+            OutgoingMention {
+                pos: 3,
+                len: 16,
+                uid: "842918273645123456".into(),
+                mention_type: 0,
+            },
+            // Overlapping duplicate must be dropped
+            OutgoingMention {
+                pos: 5,
+                len: 4,
+                uid: "999999".into(),
+                mention_type: 0,
+            },
+            // Out-of-bounds must be dropped
+            OutgoingMention {
+                pos: 28,
+                len: 10,
+                uid: "111111".into(),
+                mention_type: 0,
+            },
+            // Non-numeric UID must be dropped
+            OutgoingMention {
+                pos: 0,
+                len: 2,
+                uid: "not-a-uid".into(),
+                mention_type: 0,
+            },
+            // @All normalized to uid "-1" and type 1
+            OutgoingMention {
+                pos: 28,
+                len: 4,
+                uid: "__all__".into(),
+                mention_type: 0,
+            },
+        ];
+
+        let clean = sanitize_outgoing_mentions(text, &raw);
+        assert_eq!(
+            clean,
+            vec![
+                OutgoingMention {
+                    pos: 3,
+                    len: 16,
+                    uid: "842918273645123456".into(),
+                    mention_type: 0,
+                },
+                OutgoingMention {
+                    pos: 28,
+                    len: 4,
+                    uid: "-1".into(),
+                    mention_type: 1,
+                },
+            ]
+        );
+        let wire = serde_json::to_value(&clean).unwrap();
+        assert_eq!(wire[0]["type"], 0);
+        assert_eq!(wire[1]["uid"], "-1");
+        assert_eq!(wire[1]["type"], 1);
+    }
+
+    #[test]
+    fn build_asyncfile_msg_payload_matches_zalo_wire_schema_for_direct_and_group() {
+        let direct_ctx = UploadTarget {
+            file_host: "https://tt-files-wpa.chat.zalo.me",
+            target: "842918273645",
+            target_type: 2,
+            is_group: false,
+            client_id: 1_796_033_635_873,
+            file_name: "BaoCao_Q4.ppt",
+            mime: "application/vnd.ms-powerpoint",
+            total_size: 5_982_426,
+            caption: "",
+        };
+        let direct = build_asyncfile_msg_payload(
+            &direct_ctx,
+            "312285930828",
+            1_796_033_635_873,
+            "d41d8cd98f00b204e9800998ecf8427e",
+            "ppt",
+            "https://f64-zpg-r.zdn.vn/abc/BaoCao_Q4.ppt",
+        );
+        assert_eq!(direct["fileId"], "312285930828");
+        assert_eq!(direct["checksum"], "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(direct["checksumSha"], "");
+        assert_eq!(direct["extention"], "ppt");
+        assert_eq!(direct["totalSize"], 5_982_426);
+        assert_eq!(direct["fileName"], "BaoCao_Q4.ppt");
+        assert_eq!(direct["clientId"], 1_796_033_635_873_u64);
+        assert_eq!(direct["fType"], 1);
+        assert_eq!(direct["fileCount"], 0);
+        assert_eq!(direct["fdata"], "{}");
+        assert_eq!(direct["toid"], "842918273645");
+        assert_eq!(direct["fileUrl"], "https://f64-zpg-r.zdn.vn/abc/BaoCao_Q4.ppt");
+        assert_eq!(direct["zsource"], -1);
+        assert_eq!(direct["ttl"], 0);
+        assert!(direct.get("grid").is_none());
+        assert!(direct.get("fileSize").is_none());
+        assert!(direct.get("extension").is_none());
+        assert!(direct.get("visibility").is_none());
+        assert!(direct.get("desc").is_none());
+
+        let group_ctx = UploadTarget {
+            file_host: "https://tt-files-wpa.chat.zalo.me",
+            target: "918273645546",
+            target_type: 11,
+            is_group: true,
+            client_id: 1_796_033_635_900,
+            file_name: "Deck.pptx",
+            mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            total_size: 2_097_152,
+            caption: "Xem slide nhé",
+        };
+        let group = build_asyncfile_msg_payload(
+            &group_ctx,
+            "9988776655",
+            1_796_033_635_900,
+            "0123456789abcdef0123456789abcdef",
+            "pptx",
+            "https://f64-zpg-r.zdn.vn/xyz/Deck.pptx",
+        );
+        assert_eq!(group["grid"], "918273645546");
+        assert!(group.get("toid").is_none());
+        assert!(group.get("visibility").is_none());
+        assert_eq!(group["extention"], "pptx");
+        assert_eq!(group["totalSize"], 2_097_152);
+    }
+
+    #[tokio::test]
+    async fn async_file_done_registry_resolves_both_arrival_orders_and_cleans_up_on_timeout() {
+        // 1. Multiple concurrent waiters registered BEFORE WS file_done arrives (fan-out + isolated cancel)
+        let mut reg = AsyncFileDoneRegistry::default();
+        let (tok_a, rx_a) = reg.take_or_register("fid-wait-first").unwrap_err();
+        let (tok_b, rx_b) = reg.take_or_register("fid-wait-first").unwrap_err();
+        let (tok_c, _rx_c) = reg.take_or_register("fid-wait-first").unwrap_err();
+        // Cancelling waiter C must NOT cancel waiters A or B
+        reg.cancel("fid-wait-first", tok_c);
+        assert_ne!(tok_a, tok_b);
+        reg.notify("fid-wait-first", "https://f64-zpg-r.zdn.vn/1/a.ppt");
+        assert_eq!(rx_a.await.unwrap(), "https://f64-zpg-r.zdn.vn/1/a.ppt");
+        assert_eq!(rx_b.await.unwrap(), "https://f64-zpg-r.zdn.vn/1/a.ppt");
+        assert!(reg.pending.is_empty());
+
+        // 2. WS file_done arrives BEFORE HTTP chunk response returns (race condition)
+        reg.notify("fid-notify-first", "https://f64-zpg-r.zdn.vn/2/b.ppt");
+        let immediate = reg.take_or_register("fid-notify-first").unwrap();
+        assert_eq!(immediate, "https://f64-zpg-r.zdn.vn/2/b.ppt");
+
+        // 3. Invalid "-1" / "0" fileIds are ignored
+        reg.notify("-1", "https://f64-zpg-r.zdn.vn/bad");
+        assert!(reg.recent.is_empty());
+
+        // 4. Global wait_for_async_file_done times out cleanly and removes stale waiter via Drop guard
+        let err = wait_for_async_file_done("fid-timeout-test-only", Duration::from_millis(25))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("file_done"));
+        assert!(
+            !async_file_done_registry()
+                .lock()
+                .unwrap()
+                .pending
+                .contains_key("fid-timeout-test-only")
+        );
+
+        // 5. Group mention fallback only triggers on Protocol/Http errors, NEVER on Expired or Network
+        assert!(should_fallback_group_mention_endpoint(&anyhow::Error::new(
+            SessionError::Protocol {
+                code: 114,
+                message: "invalid".into(),
+            }
+        )));
+        assert!(should_fallback_group_mention_endpoint(&anyhow::Error::new(
+            SessionError::Http {
+                status: 404,
+                body: "not found".into(),
+            }
+        )));
+        assert!(!should_fallback_group_mention_endpoint(&anyhow::Error::new(
+            SessionError::Expired { code: -102 }
+        )));
+        assert!(!should_fallback_group_mention_endpoint(&anyhow::Error::new(
+            SessionError::Network("timeout".into())
+        )));
+        assert!(
+            sanitize_outgoing_mentions(
+                "@Zero",
+                &[OutgoingMention {
+                    pos: 0,
+                    len: 5,
+                    uid: "0".into(),
+                    mention_type: 0,
+                }]
+            )
+            .is_empty()
+        );
     }
 }

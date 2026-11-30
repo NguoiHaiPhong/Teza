@@ -53,6 +53,7 @@ import type {
   MessageDto,
   MessagesAroundResult,
   NotifyToastPayload,
+  OutgoingMention,
   PollDto,
   RelayConfigSummary,
   RelayConfigUpdate,
@@ -1219,7 +1220,11 @@ export const bridge = {
     }
     return invoke<MessageDto | null>("message_get_by_id", { threadId, msgId });
   },
-  async sendText(threadId: string, text: string): Promise<MessageDto> {
+  async sendText(
+    threadId: string,
+    text: string,
+    mentions?: OutgoingMention[],
+  ): Promise<MessageDto> {
     if (!isTauri()) {
       const msg: MessageDto = {
         msg_id: `preview-${Date.now()}`,
@@ -1241,9 +1246,18 @@ export const bridge = {
       touchDemoThread(threadId, msg.text, msg.ts);
       return msg;
     }
-    return invoke<MessageDto>("message_send_text", { threadId, text });
+    return invoke<MessageDto>("message_send_text", {
+      threadId,
+      text,
+      mentions: mentions && mentions.length > 0 ? mentions : null,
+    });
   },
-  async sendQuote(threadId: string, text: string, quoted: MessageDto): Promise<MessageDto> {
+  async sendQuote(
+    threadId: string,
+    text: string,
+    quoted: MessageDto,
+    mentions?: OutgoingMention[],
+  ): Promise<MessageDto> {
     if (!isTauri()) {
       const msg: MessageDto = {
         msg_id: `preview-${Date.now()}`,
@@ -1273,6 +1287,7 @@ export const bridge = {
       threadId,
       text,
       quotedMsgId: quoted.msg_id,
+      mentions: mentions && mentions.length > 0 ? mentions : null,
     });
   },
   async forwardMessage(

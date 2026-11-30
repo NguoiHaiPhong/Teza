@@ -2,12 +2,13 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "re
 import { BarChart3, CalendarClock, Clock, Contact, CornerUpLeft, FileText, Image as ImageIcon, Loader2, Paperclip, Pencil, Plus, Scissors, Search, Send, Smile, Sparkles, Upload, Users, X, Zap } from "lucide-react";
 import { bridge, isTauri, MAX_ATTACHMENT_BYTES } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
-import type { GifItem, MessageDto, PendingAttachment, StickerItem, ThreadMemberDto } from "../types";
+import type { GifItem, MessageDto, OutgoingMention, PendingAttachment, StickerItem, ThreadMemberDto } from "../types";
 import { extFromMime, extractAttachmentsFromClipboard } from "../utils/clipboardParse";
 import { shouldFocusComposerOnReply } from "../utils/downloadState";
 import { EMOJI_CATEGORIES, searchEmojis } from "../utils/emojiCatalog";
 import { useEmojiStyle } from "../utils/emojiStyleContext";
 import {
+  buildOutgoingMentions,
   extractCompletedMentionSpans,
   filterMentionCandidates,
   findActiveMentionQuery,
@@ -104,7 +105,7 @@ interface Props {
   onSendSticker?: (sticker: StickerItem) => Promise<unknown>;
   onSendGif?: (gif: GifItem) => Promise<unknown>;
   onCancelReply: () => void;
-  onSendText: (text: string) => Promise<boolean | void>;
+  onSendText: (text: string, mentions?: OutgoingMention[]) => Promise<boolean | void>;
   onSendAttachment?: (att: PendingAttachment, caption: string) => Promise<boolean | void | unknown>;
   onBuzz?: () => Promise<void>;
   onOpenReminder?: () => void;
@@ -923,7 +924,12 @@ export function Composer({
     setMentionDismissedAt(null);
     setCompletedMentions((prev) => [
       ...prev.filter((span) => span.start !== mentionMatch.start),
-      { start: mentionMatch.start, text: `@${member.name} ` },
+      {
+        start: mentionMatch.start,
+        text: `@${member.name} `,
+        userId: member.id,
+        isAll: isMentionAllMember(member),
+      },
     ]);
     requestAnimationFrame(() => {
       const el = textareaRef.current;
@@ -1139,13 +1145,22 @@ export function Composer({
     emojiHoverSuppressedUntilRef.current = Date.now() + 450;
     setSending(true);
     const rawText = draft;
-    const text = emojiStyle === "retro" ? convertRetroShortcutsToEmoji(rawText) : rawText;
+    const convertedText = emojiStyle === "retro" ? convertRetroShortcutsToEmoji(rawText) : rawText;
+    const { text: finalText, mentions: outgoingMentions } = buildOutgoingMentions(
+      convertedText,
+      mentionMembers,
+      completedMentions,
+      { allowAll: mentionMembers.some(isMentionAllMember) },
+    );
     setDraft("");
     setCursorPos(0);
     setMentionDismissedAt(null);
     setCompletedMentions([]);
     try {
-      const ok = await onSendText(text);
+      const ok = await onSendText(
+        finalText || convertedText,
+        outgoingMentions.length > 0 ? outgoingMentions : undefined,
+      );
       if (ok === false && threadKeyRef.current === submitThreadKey) {
         setDraft((cur) => (cur ? cur : rawText));
       }
