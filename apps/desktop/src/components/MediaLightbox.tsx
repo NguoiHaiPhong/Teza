@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronLeft,
   ChevronRight,
   Copy,
   Download,
+  PictureInPicture2,
+  Play,
   RotateCw,
   X,
   ZoomIn,
@@ -16,6 +18,7 @@ import { copyImageReliable } from "../utils/clipboard";
 import {
   clampLightboxPan,
   clampLightboxZoom,
+  computeFilmstripWindow,
   LIGHTBOX_MAX_ZOOM,
   LIGHTBOX_MIN_ZOOM,
   zoomAroundPoint,
@@ -23,11 +26,12 @@ import {
 import {
   isBlobUrl,
   isDataImageUrl,
+  isDataUrl,
   isRemoteMediaUrl,
   normalizeMediaRequestUrl,
 } from "../utils/mediaCache";
 import { isImeComposingEvent } from "../utils/searchNormalize";
-import { RelayImage } from "./RelayImage";
+import { RelayImage, RelayVideo } from "./RelayImage";
 
 async function blobUrlToDataUrl(blobUrl: string): Promise<string> {
   try {
@@ -75,8 +79,10 @@ async function blobUrlToDataUrl(blobUrl: string): Promise<string> {
 export interface LightboxItem {
   url: string;
   title: string;
+  kind?: "image" | "video";
   threadId?: string;
   msgId?: string;
+  initialTime?: number;
 }
 
 interface Props {
@@ -86,6 +92,7 @@ interface Props {
   onIndexChange: (index: number) => void;
   onClose: () => void;
   onNotify?: (msg: string) => void;
+  onOpenVideoPip?: (item: LightboxItem, currentTime: number, autoPlay: boolean) => void;
 }
 
 export function MediaLightbox({
@@ -95,6 +102,7 @@ export function MediaLightbox({
   onIndexChange,
   onClose,
   onNotify,
+  onOpenVideoPip,
 }: Props) {
   const { t } = useI18n();
   const [zoom, setZoom] = useState(1);
@@ -106,6 +114,9 @@ export function MediaLightbox({
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const filmstripRef = useRef<HTMLDivElement | null>(null);
+  const activeThumbRef = useRef<HTMLButtonElement | null>(null);
   const zoomRef = useRef(zoom);
   const panRef = useRef(pan);
   const rotationRef = useRef(rotation);
@@ -304,16 +315,37 @@ export function MediaLightbox({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [valid, isLocked, contextMenu, onClose, goPrev, goNext, applyZoom]);
 
+  const filmstripWindow = useMemo(
+    () => computeFilmstripWindow(items.length, activeIndex ?? 0),
+    [items.length, activeIndex],
+  );
+
+  useEffect(() => {
+    if (!valid || items.length <= 1) return;
+    activeThumbRef.current?.scrollIntoView({
+      behavior: "smooth",
+      inline: "center",
+      block: "nearest",
+    });
+  }, [valid, activeIndex, items.length]);
+
   if (!current) return null;
 
+  const isVideoItem = current.kind === "video";
   const normalizedUrl = normalizeMediaRequestUrl(current.url);
   const canExport =
     isRemoteMediaUrl(normalizedUrl) ||
     isDataImageUrl(normalizedUrl) ||
+    isDataUrl(normalizedUrl) ||
     isBlobUrl(normalizedUrl);
+  const canCopyImage =
+    !isVideoItem &&
+    (isRemoteMediaUrl(normalizedUrl) ||
+      isDataImageUrl(normalizedUrl) ||
+      isBlobUrl(normalizedUrl));
 
   const handleCopyImage = async () => {
-    if (!canExport || copied) return;
+    if (!canCopyImage || copied) return;
     try {
       await copyImageReliable(normalizedUrl);
       setCopied(true);
@@ -327,18 +359,35 @@ export function MediaLightbox({
     if (!canExport || saving) return;
     setSaving(true);
     try {
-      const targetUrl = isBlobUrl(normalizedUrl)
-        ? await blobUrlToDataUrl(normalizedUrl)
-        : normalizedUrl;
-      await bridge.saveRemoteFile(targetUrl, current.title || "teza-image", undefined, {
-        threadId: current.threadId,
-        msgId: current.msgId,
-      });
+      const targetUrl =
+        !isVideoItem && isBlobUrl(normalizedUrl)
+          ? await blobUrlToDataUrl(normalizedUrl)
+          : normalizedUrl;
+      await bridge.saveRemoteFile(
+        targetUrl,
+        current.title || (isVideoItem ? "teza-video" : "teza-image"),
+        undefined,
+        {
+          threadId: current.threadId,
+          msgId: current.msgId,
+        },
+      );
     } catch (err) {
       onNotify?.(String(err));
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleFloatVideoPip = () => {
+    if (!isVideoItem || !onOpenVideoPip) return;
+    const videoEl = videoRef.current;
+    const currentTime = videoEl?.currentTime ?? current.initialTime ?? 0;
+    const autoPlay = videoEl ? !videoEl.paused : true;
+    if (videoEl && !videoEl.paused) {
+      videoEl.pause();
+    }
+    onOpenVideoPip(current, currentTime, autoPlay);
   };
 
   return (
@@ -373,64 +422,81 @@ export function MediaLightbox({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
-            disabled={zoom <= LIGHTBOX_MIN_ZOOM}
-            onClick={() => applyZoom(zoom - 0.25)}
-            title={t("zoomOutTitle")}
-            className="rounded-lg p-2 hover:bg-white/10 disabled:opacity-40"
-          >
-            <ZoomOut className="h-5 w-5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => applyZoom(1)}
-            title="100%"
-            className="w-12 rounded-md py-1 text-center text-xs font-mono text-white/75 hover:bg-white/10"
-          >
-            {Math.round(zoom * 100)}%
-          </button>
-          <button
-            type="button"
-            disabled={zoom >= LIGHTBOX_MAX_ZOOM}
-            onClick={() => applyZoom(zoom + 0.25)}
-            title={t("zoomInTitle")}
-            className="rounded-lg p-2 hover:bg-white/10 disabled:opacity-40"
-          >
-            <ZoomIn className="h-5 w-5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setRotation((r) => (r + 90) % 360)}
-            title={t("rotateTitle")}
-            className="rounded-lg p-2 hover:bg-white/10"
-          >
-            <RotateCw className="h-5 w-5" />
-          </button>
-          {canExport && (
+          {isVideoItem ? (
+            onOpenVideoPip && (
+              <button
+                type="button"
+                data-testid="lightbox-video-pip-btn"
+                onClick={handleFloatVideoPip}
+                title={t("videoPipFloatBtn")}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-white/12 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-white/20"
+              >
+                <PictureInPicture2 className="h-4 w-4" />
+                <span>{t("videoPipFloatBtn")}</span>
+              </button>
+            )
+          ) : (
             <>
               <button
                 type="button"
-                onClick={() => void handleCopyImage()}
-                title={t("copyImageClipboardTitle")}
-                className="rounded-lg p-2 hover:bg-white/10"
+                disabled={zoom <= LIGHTBOX_MIN_ZOOM}
+                onClick={() => applyZoom(zoom - 0.25)}
+                title={t("zoomOutTitle")}
+                className="rounded-lg p-2 hover:bg-white/10 disabled:opacity-40"
               >
-                {copied ? (
-                  <Check className="h-5 w-5 text-emerald-400" />
-                ) : (
-                  <Copy className="h-5 w-5" />
-                )}
+                <ZoomOut className="h-5 w-5" />
               </button>
               <button
                 type="button"
-                disabled={saving}
-                onClick={() => void handleSaveAs()}
-                title={t("saveImageLocalTitle")}
-                className="rounded-lg p-2 hover:bg-white/10 disabled:opacity-50"
+                onClick={() => applyZoom(1)}
+                title="100%"
+                className="w-12 rounded-md py-1 text-center text-xs font-mono text-white/75 hover:bg-white/10"
               >
-                <Download className="h-5 w-5" />
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                disabled={zoom >= LIGHTBOX_MAX_ZOOM}
+                onClick={() => applyZoom(zoom + 0.25)}
+                title={t("zoomInTitle")}
+                className="rounded-lg p-2 hover:bg-white/10 disabled:opacity-40"
+              >
+                <ZoomIn className="h-5 w-5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setRotation((r) => (r + 90) % 360)}
+                title={t("rotateTitle")}
+                className="rounded-lg p-2 hover:bg-white/10"
+              >
+                <RotateCw className="h-5 w-5" />
               </button>
             </>
+          )}
+          {canCopyImage && (
+            <button
+              type="button"
+              onClick={() => void handleCopyImage()}
+              title={t("copyImageClipboardTitle")}
+              className="rounded-lg p-2 hover:bg-white/10"
+            >
+              {copied ? (
+                <Check className="h-5 w-5 text-emerald-400" />
+              ) : (
+                <Copy className="h-5 w-5" />
+              )}
+            </button>
+          )}
+          {canExport && (
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleSaveAs()}
+              title={isVideoItem ? t("saveVideoMenu") : t("saveImageLocalTitle")}
+              className="rounded-lg p-2 hover:bg-white/10 disabled:opacity-50"
+            >
+              <Download className="h-5 w-5" />
+            </button>
           )}
           <button onClick={onClose} title={t("close")} className="rounded-lg p-2 hover:bg-white/10">
             <X className="h-5 w-5" />
@@ -440,13 +506,14 @@ export function MediaLightbox({
 
       <div
         ref={stageRef}
-        className="relative flex flex-1 items-center justify-center overflow-hidden p-6 select-none"
+        className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-6 select-none"
         onWheel={(e) => {
+          if (isVideoItem) return;
           e.stopPropagation();
           applyZoom(e.deltaY < 0 ? zoom + 0.2 : zoom - 0.2, e.clientX, e.clientY);
         }}
         onPointerDown={(e) => {
-          if (zoom <= 1 || e.button !== 0) return;
+          if (isVideoItem || zoom <= 1 || e.button !== 0) return;
           if ((e.target as HTMLElement | null)?.closest("button")) return;
           e.preventDefault();
           suppressClickRef.current = false;
@@ -476,47 +543,83 @@ export function MediaLightbox({
           </button>
         )}
 
-        <RelayImage
-          src={normalizedUrl}
-          threadId={current.threadId}
-          msgId={current.msgId}
-          alt={current.title}
-          referrerPolicy="no-referrer"
-          draggable={false}
-          onContextMenu={(e) => {
-            if (!canExport) return;
-            e.preventDefault();
-            e.stopPropagation();
-            setContextMenu({
-              x: Math.max(8, Math.min(e.clientX, window.innerWidth - 210)),
-              y: Math.max(8, Math.min(e.clientY, window.innerHeight - 108)),
-            });
-          }}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (contextMenu) {
-              setContextMenu(null);
-              return;
-            }
-            if (suppressClickRef.current) {
-              suppressClickRef.current = false;
-              return;
-            }
-            if (zoom > 1) {
-              applyZoom(1);
-            } else {
-              applyZoom(2, e.clientX, e.clientY);
-            }
-          }}
-          style={{
-            transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom}) rotate(${rotation}deg)`,
-          }}
-          className={`max-h-full max-w-full rounded-lg shadow-2xl select-none ${
-            dragging ? "" : "transition-transform duration-150"
-          } ${zoom > 1 ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"}`}
-        />
+        {isVideoItem ? (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex max-h-full max-w-full items-center justify-center"
+          >
+            <RelayVideo
+              key={`${normalizedUrl}:${current.msgId ?? ""}`}
+              controls
+              autoPlay
+              playsInline
+              preload="metadata"
+              src={normalizedUrl}
+              threadId={current.threadId}
+              msgId={current.msgId}
+              onLoadedMetadata={(e) => {
+                videoRef.current = e.currentTarget;
+                if (
+                  typeof current.initialTime === "number" &&
+                  Number.isFinite(current.initialTime) &&
+                  current.initialTime > 0
+                ) {
+                  try {
+                    e.currentTarget.currentTime = current.initialTime;
+                  } catch {
+                    // Ignore seek failure
+                  }
+                }
+              }}
+              onPlay={(e) => {
+                videoRef.current = e.currentTarget;
+              }}
+              className="max-h-[calc(100vh-11rem)] max-w-[90vw] rounded-xl bg-black shadow-2xl"
+            />
+          </div>
+        ) : (
+          <RelayImage
+            src={normalizedUrl}
+            threadId={current.threadId}
+            msgId={current.msgId}
+            alt={current.title}
+            referrerPolicy="no-referrer"
+            draggable={false}
+            onContextMenu={(e) => {
+              if (!canExport) return;
+              e.preventDefault();
+              e.stopPropagation();
+              setContextMenu({
+                x: Math.max(8, Math.min(e.clientX, window.innerWidth - 210)),
+                y: Math.max(8, Math.min(e.clientY, window.innerHeight - 108)),
+              });
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (contextMenu) {
+                setContextMenu(null);
+                return;
+              }
+              if (suppressClickRef.current) {
+                suppressClickRef.current = false;
+                return;
+              }
+              if (zoom > 1) {
+                applyZoom(1);
+              } else {
+                applyZoom(2, e.clientX, e.clientY);
+              }
+            }}
+            style={{
+              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom}) rotate(${rotation}deg)`,
+            }}
+            className={`max-h-full max-w-full rounded-lg shadow-2xl select-none ${
+              dragging ? "" : "transition-transform duration-150"
+            } ${zoom > 1 ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"}`}
+          />
+        )}
 
-        {contextMenu && canExport && (
+        {contextMenu && canExport && !isVideoItem && (
           <div
             data-teza-floating-popup="true"
             onClick={(e) => e.stopPropagation()}
@@ -570,6 +673,72 @@ export function MediaLightbox({
           </button>
         )}
       </div>
+
+      {/* Bottom Thumbnail Filmstrip */}
+      {items.length > 1 && (
+        <div
+          data-testid="lightbox-filmstrip"
+          aria-label={t("lightboxFilmstripAria")}
+          onClick={(e) => e.stopPropagation()}
+          onWheel={(e) => {
+            if (!filmstripRef.current) return;
+            if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+              e.stopPropagation();
+              filmstripRef.current.scrollLeft += e.deltaY;
+            }
+          }}
+          className="shrink-0 border-t border-white/10 bg-black/55 px-4 py-2.5 backdrop-blur-md"
+        >
+          <div
+            ref={filmstripRef}
+            className="mx-auto flex max-w-4xl items-center gap-2 overflow-x-auto px-1 py-0.5"
+          >
+            {items.slice(filmstripWindow.start, filmstripWindow.end).map((item, offset) => {
+              const idx = filmstripWindow.start + offset;
+              const isActive = idx === activeIndex;
+              const thumbUrl = normalizeMediaRequestUrl(item.url);
+              const isThumbVideo = item.kind === "video";
+              return (
+                <button
+                  key={`${item.msgId ?? idx}-${idx}`}
+                  ref={isActive ? activeThumbRef : undefined}
+                  type="button"
+                  data-testid={`lightbox-thumb-${idx}`}
+                  aria-current={isActive ? "true" : undefined}
+                  title={item.title || t("lightboxFilmstripItemTitle", { index: idx + 1 })}
+                  onClick={() => onIndexChange(idx)}
+                  className={`relative h-12 w-12 shrink-0 overflow-hidden rounded-lg transition-all duration-150 ${
+                    isActive
+                      ? "scale-105 opacity-100 ring-2 shadow-lg"
+                      : "opacity-55 hover:opacity-90"
+                  }`}
+                  style={
+                    isActive
+                      ? { ["--tw-ring-color" as string]: "var(--accent)" }
+                      : undefined
+                  }
+                >
+                  {isThumbVideo ? (
+                    <div className="flex h-full w-full items-center justify-center bg-slate-900 text-white">
+                      <Play className="h-4 w-4 fill-white" />
+                    </div>
+                  ) : (
+                    <RelayImage
+                      src={thumbUrl}
+                      threadId={item.threadId}
+                      msgId={item.msgId}
+                      alt={item.title}
+                      referrerPolicy="no-referrer"
+                      loading="lazy"
+                      className="h-full w-full object-cover"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

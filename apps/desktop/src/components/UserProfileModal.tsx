@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  ArrowLeft,
   Ban,
   Calendar,
   Check,
+  ChevronRight,
   Clock,
   Copy,
   Image as ImageIcon,
@@ -22,7 +24,7 @@ import {
 } from "lucide-react";
 import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
-import type { UserProfileDto } from "../types";
+import type { MutualGroupDto, UserProfileDto } from "../types";
 import { copyTextReliable } from "../utils/clipboard";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import { formatThreadTime } from "../utils/threadState";
@@ -33,6 +35,12 @@ export interface UserProfileModalProps {
   userId: string | null;
   isLocked?: boolean;
   initialProfile?: UserProfileDto | null;
+  /** Render inside the Right Info Drawer slide-in stack instead of a backdrop modal. */
+  variant?: "modal" | "drawer";
+  /** Optional handler to close the outer drawer when in `variant="drawer"`. */
+  onCloseDrawer?: () => void;
+  /** Optional handler to push the full mutual groups view onto the drawer stack. */
+  onOpenMutualGroups?: (userId: string, displayName: string, groups: MutualGroupDto[]) => void;
   onClose: () => void;
   onStartChat: (profile: UserProfileDto) => void;
   onOpenGroup?: (group: { id: string; title: string; avatar: string }) => void;
@@ -52,6 +60,9 @@ export function UserProfileModal({
   userId,
   isLocked = false,
   initialProfile = null,
+  variant = "modal",
+  onCloseDrawer,
+  onOpenMutualGroups,
   onClose,
   onStartChat,
   onOpenGroup,
@@ -99,6 +110,9 @@ export function UserProfileModal({
     const onKeyDown = (e: KeyboardEvent) => {
       if (isLocked || isImeComposingEvent(e)) return;
       if (e.key === "Escape") {
+        if (e.defaultPrevented) return;
+        if (document.querySelector("[data-teza-lightbox]")) return;
+        if (variant === "drawer" && document.querySelector("[data-teza-floating-popup]")) return;
         e.preventDefault();
         e.stopPropagation();
         if (actionBusy) return;
@@ -113,7 +127,7 @@ export function UserProfileModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [userId, isLocked, actionBusy, confirmAction, addFormOpen, onClose]);
+  }, [userId, isLocked, variant, actionBusy, confirmAction, addFormOpen, onClose]);
 
   useEffect(() => {
     if (!userId) {
@@ -451,33 +465,16 @@ export function UserProfileModal({
     onClose();
   };
 
-  return (
-    <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
-      onClick={handleRequestClose}
-    >
-      <div
-        className="relative flex max-h-[86vh] w-full max-w-md flex-col overflow-hidden rounded-2xl shadow-2xl"
-        style={{ background: "var(--bg-panel-solid)", border: "1px solid var(--border-subtle)" }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <button
-          type="button"
-          disabled={actionBusy}
-          onClick={handleRequestClose}
-          title={t("close")}
-          className="absolute right-3 top-3 z-30 rounded-full bg-black/45 p-1.5 text-white transition hover:bg-black/65 disabled:cursor-not-allowed disabled:opacity-45"
-        >
-          <X className="h-4 w-4" />
-        </button>
+  const isDrawer = variant === "drawer";
 
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <div
-            className="relative z-0 h-32 w-full overflow-hidden"
-            style={{
-              background: "linear-gradient(135deg, rgba(56,189,248,0.35), rgba(99,102,241,0.35))",
-            }}
-          >
+  const bodyContent = (
+    <div className="min-h-0 flex-1 overflow-y-auto">
+      <div
+        className={`relative z-0 w-full overflow-hidden ${isDrawer ? "h-24 rounded-xl" : "h-32"}`}
+        style={{
+          background: "linear-gradient(135deg, rgba(56,189,248,0.35), rgba(99,102,241,0.35))",
+        }}
+      >
             {profile?.cover && /^https?:\/\//i.test(profile.cover) && (
               <button
                 type="button"
@@ -495,7 +492,7 @@ export function UserProfileModal({
             )}
           </div>
 
-          <div className="px-5 pb-5">
+          <div className={isDrawer ? "px-1 pb-4" : "px-5 pb-5"}>
             <div className="relative z-10 -mt-10 flex items-end justify-between">
             <button
               type="button"
@@ -709,11 +706,31 @@ export function UserProfileModal({
                     style={{ background: "var(--bg-surface)" }}
                   >
                     <div
-                      className="mb-2 flex items-center gap-1.5 text-xs font-semibold"
+                      className="mb-2 flex items-center justify-between gap-1.5 text-xs font-semibold"
                       style={{ color: "var(--text-secondary)" }}
                     >
-                      <Users className="h-3.5 w-3.5" />
-                      <span>{t("mutualGroupsLabel", { count: mutualGroups.length })}</span>
+                      <span className="flex items-center gap-1.5">
+                        <Users className="h-3.5 w-3.5" />
+                        <span>{t("mutualGroupsLabel", { count: mutualGroups.length })}</span>
+                      </span>
+                      {onOpenMutualGroups && mutualGroups.length > 0 && (
+                        <button
+                          type="button"
+                          data-testid="drawer-open-mutual-groups-btn"
+                          onClick={() =>
+                            onOpenMutualGroups(
+                              profile.uid,
+                              profile.display_name || userId,
+                              mutualGroups,
+                            )
+                          }
+                          className="inline-flex items-center gap-0.5 text-[11px] font-medium hover:underline"
+                          style={{ color: "var(--accent)" }}
+                        >
+                          <span>{t("drawerViewAllMutualGroups")}</span>
+                          <ChevronRight className="h-3 w-3" />
+                        </button>
+                      )}
                     </div>
                     {mutualGroups.length === 0 ? (
                       <div className="text-xs opacity-65">{t("noMutualGroups")}</div>
@@ -1061,6 +1078,75 @@ export function UserProfileModal({
           )}
           </div>
         </div>
+  );
+
+  if (isDrawer) {
+    return (
+      <div
+        data-testid="drawer-profile-view"
+        className="teza-anim-slide-right flex min-h-0 flex-1 flex-col overflow-hidden"
+      >
+        <div
+          className="mb-3 flex shrink-0 items-center justify-between gap-2 pb-2.5"
+          style={{ borderBottom: "1px solid var(--border-subtle)" }}
+        >
+          <button
+            type="button"
+            data-testid="drawer-stack-back-btn"
+            disabled={actionBusy}
+            onClick={handleRequestClose}
+            className="hover-menu inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-semibold transition disabled:opacity-45"
+            style={{ color: "var(--text-primary)" }}
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>{t("drawerBackBtn")}</span>
+          </button>
+          <span
+            className="truncate text-[12px] font-semibold uppercase tracking-wider"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            {t("drawerProfileHeader")}
+          </span>
+          {onCloseDrawer ? (
+            <button
+              type="button"
+              onClick={onCloseDrawer}
+              className="rounded-lg p-1 hover:bg-white/10"
+              style={{ color: "var(--text-secondary)" }}
+              title={t("close")}
+            >
+              <X className="h-4 w-4" />
+            </button>
+          ) : (
+            <span className="w-6" />
+          )}
+        </div>
+        {bodyContent}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+      onClick={handleRequestClose}
+    >
+      <div
+        className="relative flex max-h-[86vh] w-full max-w-md flex-col overflow-hidden rounded-2xl shadow-2xl"
+        style={{ background: "var(--bg-panel-solid)", border: "1px solid var(--border-subtle)" }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <button
+          type="button"
+          disabled={actionBusy}
+          onClick={handleRequestClose}
+          title={t("close")}
+          className="absolute right-3 top-3 z-30 rounded-full bg-black/45 p-1.5 text-white transition hover:bg-black/65 disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          <X className="h-4 w-4" />
+        </button>
+
+        {bodyContent}
       </div>
     </div>
   );

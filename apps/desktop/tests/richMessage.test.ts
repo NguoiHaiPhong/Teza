@@ -4,9 +4,11 @@ import type { MessageDto } from "../src/types.ts";
 import {
   formatReminderCountdown,
   isCallMessage,
+  isContactCardMessage,
   isPollMessage,
   isReminderMessage,
   parseCallPayload,
+  parseContactCardPayload,
   parsePollPayload,
   parseReminderPayload,
 } from "../src/utils/richMessage.ts";
@@ -150,4 +152,68 @@ test("parseCallPayload parses structured teza-call metadata and legacy text fall
   const normalText = makeMsg({ msg_id: "t1", msg_type: "chat.text", text: "Xin chào" });
   assert.equal(isCallMessage(normalText), false);
   assert.equal(parseCallPayload(normalText), null);
+});
+
+test("parseContactCardPayload parses structured teza-card, rescues legacy Zalo cards, and never hijacks web links", () => {
+  const structured = makeMsg({
+    msg_id: "cc1",
+    msg_type: "chat.card",
+    text: "Danh thiếp: Nguyễn Văn A",
+    attachment_url: null,
+    attachment_name:
+      'teza-card:{"userId":"4291827364512345678","displayName":"Nguyễn Văn A","avatar":"https://ava.zdn.vn/a.jpg","phone":"0901234567","qrCodeUrl":"https://qr-talk.zdn.vn/qr.png"}',
+  });
+  assert.equal(isContactCardMessage(structured), true);
+  assert.deepEqual(parseContactCardPayload(structured), {
+    userId: "4291827364512345678",
+    displayName: "Nguyễn Văn A",
+    avatar: "https://ava.zdn.vn/a.jpg",
+    phone: "0901234567",
+    qrCodeUrl: "https://qr-talk.zdn.vn/qr.png",
+  });
+
+  // Legacy already-cached SQLite `chat.recommended` contact card with QR URL
+  const legacyQr = makeMsg({
+    msg_id: "cc2",
+    msg_type: "chat.recommended",
+    text: "Trần Minh\n4291827364512345678\nhttps://qr-talk.zdn.vn/1/2/qr.png",
+    attachment_url: null,
+    attachment_name: null,
+  });
+  assert.equal(isContactCardMessage(legacyQr), true);
+  assert.deepEqual(parseContactCardPayload(legacyQr), {
+    userId: "4291827364512345678",
+    displayName: "Trần Minh",
+    avatar: "",
+    phone: "",
+    qrCodeUrl: "https://qr-talk.zdn.vn/1/2/qr.png",
+  });
+
+  // Legacy `chat.recommended` with zalo.me phone link rescues phone without opening web
+  const legacyZaloMe = makeMsg({
+    msg_id: "cc3",
+    msg_type: "chat.recommended",
+    text: "Lê Hoa\nhttps://zalo.me/0912345678",
+    attachment_url: null,
+    attachment_name: null,
+  });
+  assert.equal(isContactCardMessage(legacyZaloMe), true);
+  assert.deepEqual(parseContactCardPayload(legacyZaloMe), {
+    userId: "",
+    displayName: "Lê Hoa",
+    avatar: "",
+    phone: "0912345678",
+    qrCodeUrl: "",
+  });
+
+  // Forwarded external web link sent via `chat.recommended` must NOT be treated as contact card
+  const forwardedLink = makeMsg({
+    msg_id: "lnk1",
+    msg_type: "chat.recommended",
+    text: "Teza Desktop\nhttps://github.com/NguoiHaiPhong/Teza",
+    attachment_url: null,
+    attachment_name: null,
+  });
+  assert.equal(isContactCardMessage(forwardedLink), false);
+  assert.equal(parseContactCardPayload(forwardedLink), null);
 });

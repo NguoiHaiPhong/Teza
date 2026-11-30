@@ -327,6 +327,169 @@ fn parse_duration_secs_from_text(text: &str) -> Option<u64> {
     None
 }
 
+#[derive(Debug, Clone)]
+struct ContactCardMeta {
+    user_id: String,
+    display_name: String,
+    avatar: String,
+    phone: String,
+    qr_code_url: String,
+}
+
+fn is_zalo_qr_or_contact_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    host == "qr-talk.zdn.vn"
+        || host == "qr.zdn.vn"
+        || host == "qr.zaloapp.com"
+        || host == "zalo.me"
+        || host == "www.zalo.me"
+        || host.ends_with(".qr-talk.zdn.vn")
+}
+
+fn is_zalo_qr_image_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    host == "qr-talk.zdn.vn"
+        || host == "qr.zdn.vn"
+        || host == "qr.zaloapp.com"
+        || host.ends_with(".qr-talk.zdn.vn")
+        || parsed.path().to_ascii_lowercase().contains("qr")
+}
+
+fn clean_contact_uid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let base = trimmed.split('_').next().unwrap_or(trimmed).trim();
+    if base.len() >= 5 && base.len() <= 24 && base.chars().all(|c| c.is_ascii_digit()) {
+        Some(base.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_contact_card_meta(
+    raw: Option<&Value>,
+    msg_type: &str,
+    outer_action: Option<&str>,
+) -> Option<ContactCardMeta> {
+    let lower_type = msg_type.trim().to_ascii_lowercase();
+    let obj = raw.and_then(unwrap_json_object);
+    let inner_params = obj
+        .as_ref()
+        .and_then(|o| o.get("params"))
+        .and_then(unwrap_json_object);
+    let inner_data = inner_params
+        .as_ref()
+        .and_then(|p| p.get("data"))
+        .and_then(unwrap_json_object);
+
+    let content_action = obj
+        .as_ref()
+        .and_then(|o| pick_str(o, &["action", "subType"]))
+        .unwrap_or_default();
+    let combined_action = format!(
+        "{} {}",
+        outer_action.unwrap_or_default().to_ascii_lowercase(),
+        content_action.to_ascii_lowercase()
+    );
+
+    // Forwarded web links (`recommender.link`) must NEVER be misclassified as contact cards.
+    if combined_action.contains("link") {
+        return None;
+    }
+
+    let explicit_card_type = matches!(lower_type.as_str(), "chat.card" | "6");
+    let explicit_card_action = combined_action.contains("userinfo")
+        || combined_action.contains("recommender.user")
+        || combined_action.contains("recommended.user")
+        || combined_action.contains("contact");
+    let is_recommended_type = matches!(lower_type.as_str(), "chat.recommended" | "recommended");
+
+    if !explicit_card_type && !explicit_card_action && !is_recommended_type {
+        return None;
+    }
+
+    let find_str = |keys: &[&str]| -> Option<String> {
+        inner_data
+            .as_ref()
+            .and_then(|d| pick_str(d, keys))
+            .or_else(|| inner_params.as_ref().and_then(|p| pick_str(p, keys)))
+            .or_else(|| obj.as_ref().and_then(|o| pick_str(o, keys)))
+    };
+
+    let explicit_uid = find_str(&["contactUid", "contact_uid", "userId", "user_id", "uid"])
+        .and_then(|s| clean_contact_uid(&s));
+    let desc_uid = obj
+        .as_ref()
+        .and_then(|o| pick_str(o, &["description", "desc"]))
+        .and_then(|s| clean_contact_uid(&s));
+    let user_id = explicit_uid.or(desc_uid).unwrap_or_default();
+
+    let phone = find_str(&["phone", "phoneNumber", "phone_number"]).unwrap_or_default();
+    let raw_qr = find_str(&["qrCodeUrl", "qr_code_url", "qrcodeUrl"]).or_else(|| {
+        obj.as_ref()
+            .and_then(|o| pick_str(o, &["href", "url"]))
+            .filter(|u| is_zalo_qr_image_url(u))
+    });
+    let qr_code_url = raw_qr
+        .as_deref()
+        .map(normalize_media_url)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+
+    let href_looks_like_zalo_card = obj
+        .as_ref()
+        .and_then(|o| pick_str(o, &["href", "url"]))
+        .is_some_and(|u| is_zalo_qr_or_contact_url(&u));
+
+    if !explicit_card_type && !explicit_card_action {
+        let has_card_signals = !user_id.is_empty()
+            || !phone.is_empty()
+            || !qr_code_url.is_empty()
+            || href_looks_like_zalo_card;
+        if !has_card_signals {
+            return None;
+        }
+    }
+
+    let raw_name = obj
+        .as_ref()
+        .and_then(|o| pick_str(o, &["title", "displayName", "zaloName", "name"]))
+        .or_else(|| find_str(&["displayName", "display_name", "zaloName", "name", "title"]))
+        .unwrap_or_default();
+    let display_name = if raw_name.trim().is_empty()
+        || raw_name.trim() == "[Danh thiếp]"
+        || is_raw_numeric_id(&raw_name)
+    {
+        String::new()
+    } else {
+        raw_name.trim().to_string()
+    };
+
+    let raw_avatar = obj
+        .as_ref()
+        .and_then(|o| pick_str(o, &["thumb", "avatar", "avatarUrl"]))
+        .or_else(|| find_str(&["avatar", "avatarUrl", "thumb"]))
+        .unwrap_or_default();
+    let avatar = normalize_avatar_url(&raw_avatar);
+
+    Some(ContactCardMeta {
+        user_id,
+        display_name,
+        avatar,
+        phone: phone.trim().to_string(),
+        qr_code_url,
+    })
+}
+
 fn extract_call_meta(
     raw: Option<&Value>,
     msg_type: &str,
@@ -1854,15 +2017,24 @@ pub fn parse_chat_message(
     } else {
         None
     };
-
-    let (mut attachment_url, mut attachment_name) =
-        if reminder_meta.is_some() || poll_meta.is_some() || call_meta.is_some() {
-            (None, None)
+    let contact_card_meta =
+        if !is_undo && reminder_meta.is_none() && poll_meta.is_none() && call_meta.is_none() {
+            extract_contact_card_meta(raw_content, &msg_type, outer_action.as_deref())
         } else {
-            raw_content
-                .map(|rv| extract_attachment(rv, &msg_type))
-                .unwrap_or((None, None))
+            None
         };
+
+    let (mut attachment_url, mut attachment_name) = if reminder_meta.is_some()
+        || poll_meta.is_some()
+        || call_meta.is_some()
+        || contact_card_meta.is_some()
+    {
+        (None, None)
+    } else {
+        raw_content
+            .map(|rv| extract_attachment(rv, &msg_type))
+            .unwrap_or((None, None))
+    };
 
     if is_undo {
         sticker_meta = None;
@@ -1897,6 +2069,18 @@ pub fn parse_chat_message(
             "durationSecs": call.duration_secs,
         });
         attachment_name = Some(format!("teza-call:{meta_obj}"));
+    } else if let Some(ref card) = contact_card_meta {
+        msg_type = "chat.card".to_string();
+        sticker_meta = None;
+        attachment_url = None;
+        let meta_obj = serde_json::json!({
+            "userId": card.user_id,
+            "displayName": card.display_name,
+            "avatar": card.avatar,
+            "phone": card.phone,
+            "qrCodeUrl": card.qr_code_url,
+        });
+        attachment_name = Some(format!("teza-card:{meta_obj}"));
     } else if let Some((sid, cid, _)) = sticker_meta {
         msg_type = "chat.sticker".to_string();
         if attachment_url.is_none() {
@@ -1938,6 +2122,12 @@ pub fn parse_chat_message(
                 _ => noun.to_string(),
             }
         }
+    } else if let Some(ref card) = contact_card_meta {
+        if card.display_name.is_empty() {
+            "[Danh thiếp]".to_string()
+        } else {
+            format!("Danh thiếp: {}", card.display_name)
+        }
     } else if sticker_meta.is_some() {
         "[Nhãn dán]".to_string()
     } else if is_file_type {
@@ -1974,7 +2164,7 @@ pub fn parse_chat_message(
             .is_some_and(|a| a.to_ascii_lowercase().contains("link"));
     let is_link_capable = is_link_or_card_msg_type(&mt_lower) || action_looks_like_link;
 
-    if !is_undo && is_link_capable {
+    if !is_undo && contact_card_meta.is_none() && is_link_capable {
         if let Some(link_url) = extract_link_href(raw_content, Some(it)) {
             let is_ecard_placeholder = mt_lower == "chat.ecard"
                 && matches!(
@@ -4324,6 +4514,66 @@ mod tests {
         });
         let p5 = parse_chat_message(&ecard, None, "999", "", false).unwrap();
         assert_eq!(p5.text, "Chúc mừng sinh nhật");
+    }
+
+    #[test]
+    fn contact_card_recommended_parses_to_rich_chat_card_without_external_url() {
+        let card = json!({
+            "msgId": "card-rich-1",
+            "uidFrom": "100",
+            "idTo": "200",
+            "msgType": "chat.recommended",
+            "ts": 1_700_000_030_000_i64,
+            "content": {
+                "action": "recommender.userinfo",
+                "title": "Nguyễn Văn A",
+                "description": "4291827364512345678",
+                "thumb": "https://s120-ava-talk.zadn.vn/a/b/c.jpg",
+                "href": "https://qr-talk.zdn.vn/1/2/qr.png",
+                "params": "{\"contactUid\":\"4291827364512345678\",\"phone\":\"0901234567\",\"qrCodeUrl\":\"https://qr-talk.zdn.vn/1/2/qr.png\"}"
+            }
+        });
+        let parsed = parse_chat_message(&card, None, "999", "", false).unwrap();
+        assert_eq!(parsed.msg_type, "chat.card");
+        assert_eq!(parsed.text, "Danh thiếp: Nguyễn Văn A");
+        assert!(parsed.attachment_url.is_none());
+        let name = parsed.attachment_name.expect("teza-card metadata");
+        let meta: Value =
+            serde_json::from_str(name.strip_prefix("teza-card:").expect("prefix")).unwrap();
+        assert_eq!(meta["userId"], "4291827364512345678");
+        assert_eq!(meta["displayName"], "Nguyễn Văn A");
+        assert_eq!(meta["phone"], "0901234567");
+        assert_eq!(meta["avatar"], "https://s120-ava-talk.zadn.vn/a/b/c.jpg");
+        assert_eq!(meta["qrCodeUrl"], "https://qr-talk.zdn.vn/1/2/qr.png");
+
+        // Description-only UID fallback when `params` omits `contactUid`
+        let card_desc_uid = json!({
+            "msgId": "card-rich-2",
+            "uidFrom": "100",
+            "idTo": "200",
+            "msgType": "chat.recommended",
+            "ts": 1_700_000_031_000_i64,
+            "content": {
+                "action": "recommender.userinfo",
+                "title": "Trần Minh",
+                "description": "7788990011",
+                "href": "https://zalo.me/0912345678"
+            }
+        });
+        let parsed2 = parse_chat_message(&card_desc_uid, None, "999", "", false).unwrap();
+        assert_eq!(parsed2.msg_type, "chat.card");
+        assert_eq!(parsed2.text, "Danh thiếp: Trần Minh");
+        assert!(!parsed2.text.contains("https://zalo.me"));
+        let meta2: Value = serde_json::from_str(
+            parsed2
+                .attachment_name
+                .as_deref()
+                .unwrap()
+                .strip_prefix("teza-card:")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta2["userId"], "7788990011");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { BarChart3, CalendarClock, Clock, CornerUpLeft, FileText, Image as ImageIcon, Loader2, Paperclip, Pencil, Plus, Scissors, Search, Send, Smile, Sparkles, Upload, Users, X, Zap } from "lucide-react";
+import { BarChart3, CalendarClock, Clock, Contact, CornerUpLeft, FileText, Image as ImageIcon, Loader2, Paperclip, Pencil, Plus, Scissors, Search, Send, Smile, Sparkles, Upload, Users, X, Zap } from "lucide-react";
 import { bridge, isTauri, MAX_ATTACHMENT_BYTES } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
 import type { GifItem, MessageDto, PendingAttachment, StickerItem, ThreadMemberDto } from "../types";
@@ -108,6 +108,7 @@ interface Props {
   onSendAttachment?: (att: PendingAttachment, caption: string) => Promise<boolean | void | unknown>;
   onBuzz?: () => Promise<void>;
   onOpenReminder?: () => void;
+  onOpenContactCard?: () => void;
   onOpenPoll?: () => void;
   onOpenSchedule?: () => void;
   onCaptureScreen?: () => void;
@@ -148,6 +149,7 @@ export function Composer({
   onSendAttachment,
   onBuzz,
   onOpenReminder,
+  onOpenContactCard,
   onOpenPoll,
   onOpenSchedule,
   onCaptureScreen,
@@ -1157,10 +1159,10 @@ export function Composer({
   };
 
   const utilityItems: Array<{
-    key: "reminder" | "poll" | "schedule";
+    key: "reminder" | "contactCard" | "poll" | "schedule";
     label: string;
     onClick: () => void;
-    icon: "reminder" | "poll" | "schedule";
+    icon: "reminder" | "contactCard" | "poll" | "schedule";
   }> = [];
   if (onOpenReminder) {
     utilityItems.push({
@@ -1168,6 +1170,14 @@ export function Composer({
       label: t("composerReminderTitle"),
       onClick: onOpenReminder,
       icon: "reminder",
+    });
+  }
+  if (onOpenContactCard) {
+    utilityItems.push({
+      key: "contactCard",
+      label: t("composerContactCardTitle"),
+      onClick: onOpenContactCard,
+      icon: "contactCard",
     });
   }
   if (onOpenPoll) {
@@ -2102,6 +2112,7 @@ export function Composer({
                 key={item.key}
                 type="button"
                 role="menuitem"
+                data-testid={`composer-utility-${item.key}`}
                 onClick={() => {
                   setActionsMenuOpen(false);
                   item.onClick();
@@ -2110,6 +2121,8 @@ export function Composer({
               >
                 {item.icon === "reminder" ? (
                   <CalendarClock className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                ) : item.icon === "contactCard" ? (
+                  <Contact className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
                 ) : item.icon === "poll" ? (
                   <BarChart3 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
                 ) : (
@@ -2200,6 +2213,8 @@ export function Composer({
             >
               {utilityItems[0].icon === "reminder" ? (
                 <CalendarClock className="h-5 w-5" />
+              ) : utilityItems[0].icon === "contactCard" ? (
+                <Contact className="h-5 w-5" />
               ) : utilityItems[0].icon === "poll" ? (
                 <BarChart3 className="h-5 w-5" />
               ) : (
@@ -2212,6 +2227,7 @@ export function Composer({
             <button
               ref={actionsButtonRef}
               type="button"
+              data-testid="composer-utilities-btn"
               aria-haspopup="menu"
               aria-expanded={actionsMenuOpen}
               onClick={() => {

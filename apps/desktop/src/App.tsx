@@ -172,7 +172,10 @@ import {
 } from "./utils/translateFilter";
 import { Composer } from "./components/Composer";
 import type { LightboxItem } from "./components/MediaLightbox";
+import type { FloatingMediaVideoState } from "./components/MediaVideoPip";
+import type { ContactCardCandidate } from "./components/SendContactCardModal";
 import { MessageBubble, type MessageTranslationState } from "./components/MessageBubble";
+import { PhotoAlbumBubble } from "./components/PhotoAlbumBubble";
 import {
   PasscodeLockScreen,
   type PasscodeActiveCallBanner,
@@ -184,6 +187,13 @@ import { ThreadAvatar } from "./components/ThreadAvatar";
 import { TriforceEffects } from "./components/TriforceEffects";
 import { UpdateBanner } from "./components/UpdateBanner";
 import type { UpdateInstallProgress } from "./components/UpdateModal";
+import { groupTimelineEntries } from "./utils/albumLayout";
+import {
+  popDrawerFrame,
+  pushDrawerFrame,
+  topDrawerFrame,
+  type DrawerStackFrame,
+} from "./utils/drawerStack";
 import { useI18n, type TranslationKey } from "./i18n";
 import {
   formatUpdateVersionTag,
@@ -316,6 +326,11 @@ const CreatePollModal = lazy(() =>
 const CreateReminderModal = lazy(() =>
   import("./components/CreateReminderModal").then((m) => ({ default: m.CreateReminderModal })),
 );
+const SendContactCardModal = lazy(() =>
+  import("./components/SendContactCardModal").then((m) => ({
+    default: m.SendContactCardModal,
+  })),
+);
 const DownloadOverlay = lazy(() =>
   import("./components/DownloadOverlay").then((m) => ({ default: m.DownloadOverlay })),
 );
@@ -334,6 +349,9 @@ const IncomingCallModal = lazy(() =>
 );
 const MediaLightbox = lazy(() =>
   import("./components/MediaLightbox").then((m) => ({ default: m.MediaLightbox })),
+);
+const MediaVideoPip = lazy(() =>
+  import("./components/MediaVideoPip").then((m) => ({ default: m.MediaVideoPip })),
 );
 const NavDrawer = lazy(() =>
   import("./components/NavDrawer").then((m) => ({ default: m.NavDrawer })),
@@ -475,7 +493,10 @@ export default function App() {
     items: LightboxItem[];
     index: number;
   } | null>(null);
+  const [floatingMediaVideo, setFloatingMediaVideo] = useState<FloatingMediaVideoState | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(true);
+  const [drawerStack, setDrawerStack] = useState<DrawerStackFrame[]>([]);
+  const activeDrawerFrame = topDrawerFrame(drawerStack);
   const [quickSearchOpen, setQuickSearchOpen] = useState(false);
   const [threadDetails, setThreadDetails] = useState<ThreadDetailsDto | null>(null);
   const [groupMembersCache, setGroupMembersCache] = useState<Record<string, ThreadMemberDto[]>>(
@@ -519,6 +540,7 @@ export default function App() {
   const [kickError, setKickError] = useState<string | null>(null);
   const [addMembersOpen, setAddMembersOpen] = useState(false);
   const [createReminderOpen, setCreateReminderOpen] = useState(false);
+  const [sendContactCardOpen, setSendContactCardOpen] = useState(false);
   const [createPollOpen, setCreatePollOpen] = useState(false);
   const [capturingScreen, setCapturingScreen] = useState(false);
   const [hideWindowOnCapture, setHideWindowOnCapture] = useState(
@@ -812,6 +834,7 @@ export default function App() {
   const outboxSeqRef = useRef(0);
   const lastOptimisticTsRef = useRef(0);
   const aiChatOpenRef = useRef(aiChatOpen);
+  const drawerOpenRef = useRef(drawerOpen);
   const aiConfigRef = useRef<AiConfigDto | null>(aiConfig);
   const aiEmergencyStoppingRef = useRef(false);
   const effectiveLockedRef = useRef(false);
@@ -887,6 +910,7 @@ export default function App() {
   const progressiveEscStateRef = useRef({
     hasOverlay: false,
     hasMenu: false,
+    hasDrawerStack: false,
     hasCompactDrawer: false,
     inChatSearch: false,
     hasThreadPanel: false,
@@ -920,6 +944,7 @@ export default function App() {
   groupMembersCacheRef.current = groupMembersCache;
   pendingAttachmentsRef.current = pendingAttachments;
   aiChatOpenRef.current = aiChatOpen;
+  drawerOpenRef.current = drawerOpen;
   aiConfigRef.current = aiConfig;
   hasNewerHistoryRef.current = hasNewerHistory;
   updateInstallingRef.current = updateInstalling;
@@ -952,6 +977,7 @@ export default function App() {
       Boolean(deleteThreadTarget) ||
       addMembersOpen ||
       createReminderOpen ||
+      sendContactCardOpen ||
       createPollOpen ||
       scheduledModalOpen ||
       screenshotEditor ||
@@ -969,6 +995,7 @@ export default function App() {
   progressiveEscStateRef.current = {
     hasOverlay: Boolean(hasBlockingOverlay || selectMode),
     hasMenu: Boolean(threadMenu || folderMenu || drawerMuteOpen || pinnedListOpen),
+    hasDrawerStack: Boolean(drawerOpen && !aiChatOpen && drawerStack.length > 0),
     hasCompactDrawer: false,
     inChatSearch: inChatSearchOpen,
     hasThreadPanel: Boolean(activeThreadRootId),
@@ -978,7 +1005,14 @@ export default function App() {
   useEffect(() => {
     setDrawerLimits({ media: 18, files: 20, links: 25 });
     setDrawerMemberQuery("");
+    setDrawerStack([]);
   }, [selectedId]);
+
+  useEffect(() => {
+    if (!drawerOpen || aiChatOpen) {
+      setDrawerStack([]);
+    }
+  }, [drawerOpen, aiChatOpen]);
 
   useEffect(() => {
     setFolderMenuConfirmDelete(false);
@@ -1470,6 +1504,9 @@ export default function App() {
           e.preventDefault();
           setInChatSearchOpen(false);
           setInChatSearchQuery("");
+        } else if (esc.hasDrawerStack) {
+          e.preventDefault();
+          setDrawerStack((prev) => popDrawerFrame(prev));
         } else if (esc.hasCompactDrawer) {
           e.preventDefault();
           setDrawerOpen(false);
@@ -3451,6 +3488,7 @@ export default function App() {
       setAddMembersOpen(false);
       setCreatePollOpen(false);
       setCreateReminderOpen(false);
+      setSendContactCardOpen(false);
       setActiveThreadRootId(null);
       setReplyTo(null);
       setPinnedMessages([]);
@@ -4881,6 +4919,8 @@ export default function App() {
     setReplyTo(null);
     setActiveThreadRootId(null);
     replacePendingAttachments([]);
+    detailsFetchKeyRef.current = null;
+    detailsInFlightRef.current = null;
     setThreadDetails(null);
     setMessages([]);
     setHasMoreHistory(false);
@@ -5620,6 +5660,7 @@ export default function App() {
       forwardMessages.length > 0 ||
       addMembersOpen ||
       createReminderOpen ||
+      sendContactCardOpen ||
       createPollOpen ||
       scheduledModalOpen ||
       screenshotEditor ||
@@ -5991,9 +6032,78 @@ export default function App() {
     [jumpToMsg],
   );
 
-  const handleOpenProfileModal = useCallback((uid: string) => {
-    setProfileUid(uid);
+  const pushDrawerProfile = useCallback(
+    (userId: string, initialProfile?: UserProfileDto | null) => {
+      setDrawerOpen(true);
+      setDrawerStack((prev) =>
+        pushDrawerFrame(prev, {
+          kind: "profile",
+          userId,
+          initialProfile: initialProfile ?? null,
+        }),
+      );
+    },
+    [],
+  );
+
+  const handleOpenProfileModal = useCallback(
+    (uid: string) => {
+      if (drawerOpenRef.current && !aiChatOpenRef.current) {
+        pushDrawerProfile(uid);
+        return;
+      }
+      setProfileUid(uid);
+    },
+    [pushDrawerProfile],
+  );
+
+  const handleLookupContactCardPhone = useCallback((phone: string) => {
+    const clean = phone.trim();
+    if (!clean) return;
+    setFindUserInitialPhone(clean);
+    setFindUserOpen(true);
   }, []);
+
+  const contactCardCandidates = useMemo<ContactCardCandidate[]>(() => {
+    const out: ContactCardCandidate[] = [];
+    const seen = new Set<string>();
+    if (myProfile?.uid) {
+      const myUid = myProfile.uid.trim();
+      if (myUid && myUid !== "cloud-me") {
+        seen.add(myUid);
+        out.push({
+          userId: myUid,
+          displayName: myProfile.display_name || myUid,
+          avatar: myProfile.avatar || "",
+          isSelf: true,
+        });
+      }
+    }
+    for (const th of threads) {
+      if (th.kind !== "direct") continue;
+      const uid = th.id.trim();
+      if (!uid || seen.has(uid)) continue;
+      seen.add(uid);
+      out.push({
+        userId: uid,
+        displayName: th.title || uid,
+        avatar: th.avatar || "",
+      });
+    }
+    for (const members of Object.values(groupMembersCache)) {
+      for (const mem of members) {
+        const uid = mem.id.trim();
+        if (!uid || seen.has(uid)) continue;
+        seen.add(uid);
+        out.push({
+          userId: uid,
+          displayName: mem.name || uid,
+          avatar: mem.avatar || "",
+        });
+      }
+    }
+    return out;
+  }, [myProfile, threads, groupMembersCache]);
 
   const handleForwardSingle = useCallback((target: MessageDto) => {
     setForwardMessages([target]);
@@ -6267,36 +6377,56 @@ export default function App() {
     [showError],
   );
 
+  const buildThreadLightboxGallery = useCallback((): LightboxItem[] => {
+    const blockedRules = blockedStickersCfgRef.current.rules;
+    const out: LightboxItem[] = [];
+    for (const m of messagesRef.current) {
+      if (m.is_recalled) continue;
+      const norm = normalizeMediaRequestUrl(m.attachment_url);
+      if (!norm) continue;
+      if (isStickerMsgType(m.msg_type) || matchBlockedStickerRule(m, blockedRules) !== null) {
+        continue;
+      }
+      const msgTypeLower = m.msg_type.toLowerCase();
+      if (msgTypeLower.includes("voice") || m.msg_type === "3") continue;
+      const isVid =
+        msgTypeLower.includes("video") ||
+        m.msg_type === "4" ||
+        m.msg_type === "44" ||
+        /^data:video\//i.test(norm);
+      if (isVid) {
+        out.push({
+          url: norm,
+          title: m.attachment_name || "Video",
+          kind: "video",
+          threadId: m.thread_id,
+          msgId: m.msg_id,
+        });
+        continue;
+      }
+      if (
+        msgTypeLower.includes("photo") ||
+        msgTypeLower.includes("gif") ||
+        m.msg_type === "2" ||
+        isDataImageUrl(norm) ||
+        /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(norm)
+      ) {
+        out.push({
+          url: norm,
+          title: m.attachment_name || "Hình ảnh",
+          kind: "image",
+          threadId: m.thread_id,
+          msgId: m.msg_id,
+        });
+      }
+    }
+    return out;
+  }, []);
+
   const openLightboxForUrl = useCallback(
     (url: string, title: string, opts?: { threadId?: string; msgId?: string }) => {
       const targetUrl = normalizeMediaRequestUrl(url) || url;
-      const blockedRules = blockedStickersCfgRef.current.rules;
-      const gallery: LightboxItem[] = messagesRef.current
-        .filter((m) => {
-          const norm = normalizeMediaRequestUrl(m.attachment_url);
-          const msgTypeLower = m.msg_type.toLowerCase();
-          return (
-            !!norm &&
-            !isStickerMsgType(m.msg_type) &&
-            matchBlockedStickerRule(m, blockedRules) === null &&
-            !msgTypeLower.includes("voice") &&
-            m.msg_type !== "3" &&
-            !msgTypeLower.includes("video") &&
-            m.msg_type !== "4" &&
-            m.msg_type !== "44" &&
-            (msgTypeLower.includes("photo") ||
-              msgTypeLower.includes("gif") ||
-              m.msg_type === "2" ||
-              isDataImageUrl(norm) ||
-              /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(norm))
-          );
-        })
-        .map((m) => ({
-          url: normalizeMediaRequestUrl(m.attachment_url),
-          title: m.attachment_name || "Hình ảnh",
-          threadId: m.thread_id,
-          msgId: m.msg_id,
-        }));
+      const gallery = buildThreadLightboxGallery();
       const foundIdx = opts?.msgId
         ? gallery.findIndex((item) => item.msgId === opts.msgId)
         : gallery.findIndex((item) => item.url === targetUrl);
@@ -6310,6 +6440,7 @@ export default function App() {
             {
               url: targetUrl,
               title,
+              kind: "image",
               threadId: opts?.threadId,
               msgId: opts?.msgId,
             },
@@ -6318,7 +6449,89 @@ export default function App() {
         });
       }
     },
+    [buildThreadLightboxGallery],
+  );
+
+  const openLightboxForVideo = useCallback(
+    (
+      url: string,
+      title: string,
+      opts?: { threadId?: string; msgId?: string; initialTime?: number },
+    ) => {
+      const targetUrl = normalizeMediaRequestUrl(url) || url;
+      const gallery = buildThreadLightboxGallery();
+      const foundIdx = opts?.msgId
+        ? gallery.findIndex((item) => item.msgId === opts.msgId)
+        : gallery.findIndex((item) => item.url === targetUrl);
+      const resolvedIdx =
+        foundIdx >= 0 ? foundIdx : gallery.findIndex((item) => item.url === targetUrl);
+      if (resolvedIdx >= 0) {
+        const itemsWithSeek =
+          typeof opts?.initialTime === "number" && opts.initialTime > 0
+            ? gallery.map((item, idx) =>
+                idx === resolvedIdx ? { ...item, initialTime: opts.initialTime } : item,
+              )
+            : gallery;
+        setLightboxState({ items: itemsWithSeek, index: resolvedIdx });
+      } else {
+        setLightboxState({
+          items: [
+            {
+              url: targetUrl,
+              title,
+              kind: "video",
+              threadId: opts?.threadId,
+              msgId: opts?.msgId,
+              initialTime: opts?.initialTime,
+            },
+          ],
+          index: 0,
+        });
+      }
+    },
+    [buildThreadLightboxGallery],
+  );
+
+  const handleOpenMediaVideoPip = useCallback(
+    (opts: {
+      url: string;
+      title: string;
+      threadId?: string;
+      msgId?: string;
+      initialTime?: number;
+      autoPlay?: boolean;
+    }) => {
+      const threadTitle = opts.threadId
+        ? threadsRef.current.find((th) => th.id === opts.threadId)?.title
+        : undefined;
+      setLightboxState(null);
+      setFloatingMediaVideo({
+        url: normalizeMediaRequestUrl(opts.url) || opts.url,
+        title: opts.title,
+        threadId: opts.threadId,
+        threadTitle,
+        msgId: opts.msgId,
+        initialTime: opts.initialTime,
+        autoPlay: opts.autoPlay ?? true,
+      });
+    },
     [],
+  );
+
+  const handleJumpToPipMessage = useCallback(
+    (threadId: string, msgId: string) => {
+      if (selectedIdRef.current !== threadId) {
+        setAiChatOpen(false);
+        setActiveWebAppId(null);
+        setWebAppHubOpen(false);
+        setSelectedId(threadId);
+        setMobilePane("chat");
+        window.setTimeout(() => void jumpToMsg(msgId), 160);
+      } else {
+        void jumpToMsg(msgId);
+      }
+    },
+    [jumpToMsg],
   );
 
   const handleReactMessage = useCallback(
@@ -6549,6 +6762,16 @@ export default function App() {
       setFriendRequestsOpen(false);
       leaveWebApps();
       openDirectChatThread(uid, name || uid, avatar || "");
+    },
+    [leaveWebApps, openDirectChatThread],
+  );
+
+  const handleOpenContactCardChat = useCallback(
+    (contact: { userId: string; displayName: string; avatar?: string }) => {
+      const uid = contact.userId.trim();
+      if (!uid) return;
+      leaveWebApps();
+      openDirectChatThread(uid, contact.displayName || uid, contact.avatar || "");
     },
     [leaveWebApps, openDirectChatThread],
   );
@@ -6841,6 +7064,19 @@ export default function App() {
     }
     return { byId, resolveRoot, repliesByRoot };
   }, [messages, localThreadLinks]);
+
+  const timelineEntries = useMemo(() => {
+    const replyCountByMsg: Record<string, number> = {};
+    for (const [rootId, replies] of Object.entries(replyGraph.repliesByRoot)) {
+      if (replies.length > 0) replyCountByMsg[rootId] = replies.length;
+    }
+    return groupTimelineEntries(visibleMessages, {
+      firstUnreadMsgId,
+      unreadDividerCount,
+      replyCountByMsg,
+      dayKeyFn: dayKey,
+    });
+  }, [visibleMessages, firstUnreadMsgId, unreadDividerCount, replyGraph.repliesByRoot]);
 
   const activeThreadRootMsg = useMemo(() => {
     if (!activeThreadRootId) return null;
@@ -9351,7 +9587,7 @@ export default function App() {
                     setFolderMenu(null);
                     setThreadMenu({ thread, x: e.clientX, y: e.clientY });
                   }}
-                  className={`tf-row thread-row-perf mb-0.5 flex w-full cursor-pointer items-center gap-3 rounded-xl px-2.5 text-left transition ${
+                  className={`tf-row thread-row-perf mb-0.5 flex w-full cursor-pointer items-center gap-3 rounded-xl px-2.5 text-left ${
                     active ? "" : "hover-surface"
                   }`}
                   style={{
@@ -10642,19 +10878,28 @@ export default function App() {
                 </div>
               )}
               <div ref={messagesContentRef}>
-                {visibleMessages.map((m, idx) => {
-                  const prev = idx > 0 ? visibleMessages[idx - 1] : null;
-                  const next = idx < visibleMessages.length - 1 ? visibleMessages[idx + 1] : null;
-                  const showDate = !prev || dayKey(prev.ts) !== dayKey(m.ts);
-                  const showUnread = firstUnreadMsgId === m.msg_id && unreadDividerCount > 0;
+                {timelineEntries.map((entry) => {
+                  const firstMsg = entry.kind === "album" ? entry.messages[0] : entry.msg;
+                  const lastMsg =
+                    entry.kind === "album"
+                      ? entry.messages[entry.messages.length - 1]
+                      : entry.msg;
+                  const firstIdx = entry.kind === "album" ? entry.firstIndex : entry.index;
+                  const lastIdx = entry.kind === "album" ? entry.lastIndex : entry.index;
+                  const prev = firstIdx > 0 ? visibleMessages[firstIdx - 1] : null;
+                  const next =
+                    lastIdx < visibleMessages.length - 1 ? visibleMessages[lastIdx + 1] : null;
+                  const showDate = !prev || dayKey(prev.ts) !== dayKey(firstMsg.ts);
+                  const showUnread =
+                    firstUnreadMsgId === firstMsg.msg_id && unreadDividerCount > 0;
                   const groupedWithPrev =
                     !!prev &&
                     !showDate &&
                     !showUnread &&
-                    prev.sender_id === m.sender_id &&
-                    prev.is_outgoing === m.is_outgoing &&
-                    m.ts - prev.ts < 300_000;
-                  const nextShowDate = !next || dayKey(m.ts) !== dayKey(next.ts);
+                    prev.sender_id === firstMsg.sender_id &&
+                    prev.is_outgoing === firstMsg.is_outgoing &&
+                    firstMsg.ts - prev.ts < 300_000;
+                  const nextShowDate = !next || dayKey(lastMsg.ts) !== dayKey(next.ts);
                   const nextShowUnread = Boolean(
                     next && firstUnreadMsgId === next.msg_id && unreadDividerCount > 0,
                   );
@@ -10662,64 +10907,117 @@ export default function App() {
                     !!next &&
                     !nextShowDate &&
                     !nextShowUnread &&
-                    next.sender_id === m.sender_id &&
-                    next.is_outgoing === m.is_outgoing &&
-                    next.ts - m.ts < 300_000;
+                    next.sender_id === lastMsg.sender_id &&
+                    next.is_outgoing === lastMsg.is_outgoing &&
+                    next.ts - lastMsg.ts < 300_000;
 
+                  const dateDividerEl = showDate ? (
+                    <div
+                      data-date-anchor={dayKey(firstMsg.ts)}
+                      data-date-ts={String(firstMsg.ts)}
+                      className="my-2.5 flex justify-center"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => openDatePickerForTs(firstMsg.ts)}
+                        title={t("jumpToDateTitle")}
+                        className="rounded-full px-3 py-0.5 text-xs font-medium shadow-xs transition hover:opacity-85"
+                        style={{ background: "var(--pill-bg)", color: "var(--pill-text)" }}
+                      >
+                        {formatDayLabel(firstMsg.ts, lang)}
+                      </button>
+                    </div>
+                  ) : null;
+
+                  const unreadDividerEl = showUnread ? (
+                    <div id="unread-divider" className="my-2 flex items-center gap-3">
+                      <div className="h-px flex-1" style={{ background: "var(--accent)", opacity: 0.35 }} />
+                      <span
+                        className="rounded-full px-3 py-0.5 text-xs font-semibold"
+                        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                      >
+                        {t("unreadDivider", { count: unreadDividerCount })}
+                      </span>
+                      {aiConfig?.enabled && !relayCfg?.enabled && (
+                        <button
+                          type="button"
+                          disabled={Boolean(aiSummaryByThread[activeThread.id]?.loading)}
+                          onClick={() => void handleSummarizeUnread(activeThread.id)}
+                          className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold transition hover:opacity-85 disabled:opacity-60"
+                          style={{
+                            background: "var(--bg-sidebar)",
+                            border: "1px solid var(--border-subtle)",
+                            color: "var(--accent)",
+                          }}
+                        >
+                          {aiSummaryByThread[activeThread.id]?.loading ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-3 w-3" />
+                          )}
+                          <span>{t("aiSummarizeUnreadBtn")}</span>
+                        </button>
+                      )}
+                      <div className="h-px flex-1" style={{ background: "var(--accent)", opacity: 0.35 }} />
+                    </div>
+                  ) : null;
+
+                  if (entry.kind === "album") {
+                    const albumHighlight =
+                      highlightedId && entry.messages.some((m) => m.msg_id === highlightedId)
+                        ? highlightedId
+                        : inChatActiveMatchId &&
+                            entry.messages.some((m) => m.msg_id === inChatActiveMatchId)
+                          ? inChatActiveMatchId
+                          : null;
+                    return (
+                      <div
+                        key={entry.id}
+                        className={lastIdx < visibleMessages.length - 20 ? "msg-row-perf" : undefined}
+                      >
+                        {dateDividerEl}
+                        {unreadDividerEl}
+                        <PhotoAlbumBubble
+                          messages={entry.messages}
+                          threadKind={activeThread.kind}
+                          groupedWithPrev={groupedWithPrev}
+                          groupedWithNext={groupedWithNext}
+                          highlightedMsgId={albumHighlight}
+                          isSeen={
+                            lastMsg.is_outgoing &&
+                            !lastMsg.is_recalled &&
+                            !lastMsg.send_status &&
+                            (activeThread.kind === "cloud" ||
+                              (activeThread.peer_read_ts ?? 0) >= lastMsg.ts)
+                          }
+                          senderAvatar={avatarByUserId.get(firstMsg.sender_id)}
+                          selectMode={selectMode}
+                          selectedMsgIds={selectedMsgIds}
+                          onToggleSelect={handleToggleSelectMsg}
+                          onStartSelect={handleStartSelect}
+                          onTogglePin={handleTogglePinMessage}
+                          onReply={handleReplyMessage}
+                          onReact={handleReactMessage}
+                          onRecall={handleRecallMessage}
+                          onDeleteLocal={handleDeleteLocalMessage}
+                          onOpenImage={openLightboxForUrl}
+                          onOpenProfile={handleOpenProfileModal}
+                          onForward={handleForwardSingle}
+                          onSaveFile={handleSaveRemoteFile}
+                          onCopyError={showError}
+                        />
+                      </div>
+                    );
+                  }
+
+                  const m = entry.msg;
                   return (
                     <div
                       key={m.msg_id}
-                      className={idx < visibleMessages.length - 20 ? "msg-row-perf" : undefined}
+                      className={firstIdx < visibleMessages.length - 20 ? "msg-row-perf" : undefined}
                     >
-                      {showDate && (
-                        <div
-                          data-date-anchor={dayKey(m.ts)}
-                          data-date-ts={String(m.ts)}
-                          className="my-2.5 flex justify-center"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => openDatePickerForTs(m.ts)}
-                            title={t("jumpToDateTitle")}
-                            className="rounded-full px-3 py-0.5 text-xs font-medium shadow-xs transition hover:opacity-85"
-                            style={{ background: "var(--pill-bg)", color: "var(--pill-text)" }}
-                          >
-                            {formatDayLabel(m.ts, lang)}
-                          </button>
-                        </div>
-                      )}
-                      {showUnread && (
-                        <div id="unread-divider" className="my-2 flex items-center gap-3">
-                          <div className="h-px flex-1" style={{ background: "var(--accent)", opacity: 0.35 }} />
-                          <span
-                            className="rounded-full px-3 py-0.5 text-xs font-semibold"
-                            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                          >
-                            {t("unreadDivider", { count: unreadDividerCount })}
-                          </span>
-                          {aiConfig?.enabled && !relayCfg?.enabled && (
-                            <button
-                              type="button"
-                              disabled={Boolean(aiSummaryByThread[activeThread.id]?.loading)}
-                              onClick={() => void handleSummarizeUnread(activeThread.id)}
-                              className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold transition hover:opacity-85 disabled:opacity-60"
-                              style={{
-                                background: "var(--bg-sidebar)",
-                                border: "1px solid var(--border-subtle)",
-                                color: "var(--accent)",
-                              }}
-                            >
-                              {aiSummaryByThread[activeThread.id]?.loading ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : (
-                                <Sparkles className="h-3 w-3" />
-                              )}
-                              <span>{t("aiSummarizeUnreadBtn")}</span>
-                            </button>
-                          )}
-                          <div className="h-px flex-1" style={{ background: "var(--accent)", opacity: 0.35 }} />
-                        </div>
-                      )}
+                      {dateDividerEl}
+                      {unreadDividerEl}
                       <MessageBubble
                         msg={m}
                         threadKind={activeThread.kind}
@@ -10748,7 +11046,10 @@ export default function App() {
                         onDeleteLocal={handleDeleteLocalMessage}
                         onJumpToMsg={handleJumpToMsgVoid}
                         onOpenImage={openLightboxForUrl}
+                        onOpenVideoPip={handleOpenMediaVideoPip}
                         onOpenProfile={handleOpenProfileModal}
+                        onOpenContactCardChat={handleOpenContactCardChat}
+                        onLookupPhone={handleLookupContactCardPhone}
                         mentionMembers={messageMentionCandidates}
                         onForward={handleForwardSingle}
                         onTranslate={handleTranslateSingle}
@@ -10932,6 +11233,9 @@ export default function App() {
                 onOpenReminder={
                   activeThread.kind !== "cloud" ? () => setCreateReminderOpen(true) : undefined
                 }
+                onOpenContactCard={
+                  activeThread.kind !== "cloud" ? () => setSendContactCardOpen(true) : undefined
+                }
                 onOpenPoll={
                   activeThread.kind === "group" || /^g\d+/i.test(activeThread.id)
                     ? () => setCreatePollOpen(true)
@@ -10984,6 +11288,7 @@ export default function App() {
             />
           )}
           <aside
+            data-testid="right-info-drawer"
             className={
               layout.autoCompactDrawer
                 ? "teza-anim-slide-right fixed inset-y-0 right-0 z-30 flex w-80 max-w-[90vw] shrink-0 flex-col overflow-hidden p-4 shadow-2xl"
@@ -10994,6 +11299,112 @@ export default function App() {
               borderLeft: "1px solid var(--border-subtle)",
             }}
           >
+          {activeDrawerFrame?.kind === "profile" ? (
+            <Suspense
+              fallback={
+                <div
+                  className="flex flex-1 items-center justify-center text-xs"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                </div>
+              }
+            >
+              <UserProfileModal
+                variant="drawer"
+                userId={activeDrawerFrame.userId}
+                isLocked={effectiveLocked}
+                initialProfile={activeDrawerFrame.initialProfile ?? null}
+                onClose={() => setDrawerStack((prev) => popDrawerFrame(prev))}
+                onCloseDrawer={() => setDrawerOpen(false)}
+                onOpenMutualGroups={(uid, displayName, groups) =>
+                  setDrawerStack((prev) =>
+                    pushDrawerFrame(prev, {
+                      kind: "mutual_groups",
+                      userId: uid,
+                      displayName,
+                      groups,
+                    }),
+                  )
+                }
+                onOpenImage={openLightboxForUrl}
+                onOpenGroup={handleOpenMutualGroup}
+                onStartChat={handleStartChatFromProfile}
+                onRelationshipChanged={handleRelationshipChanged}
+              />
+            </Suspense>
+          ) : activeDrawerFrame?.kind === "mutual_groups" ? (
+            <div
+              data-testid="drawer-mutual-groups-view"
+              className="teza-anim-slide-right flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
+              <div
+                className="mb-3 flex shrink-0 items-center justify-between gap-2 pb-2.5"
+                style={{ borderBottom: "1px solid var(--border-subtle)" }}
+              >
+                <button
+                  type="button"
+                  data-testid="drawer-stack-back-btn"
+                  onClick={() => setDrawerStack((prev) => popDrawerFrame(prev))}
+                  className="hover-menu inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-semibold transition"
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  <span>{t("drawerBackBtn")}</span>
+                </button>
+                <span
+                  className="truncate text-[12px] font-semibold uppercase tracking-wider"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {t("drawerMutualGroupsHeader", {
+                    count: activeDrawerFrame.groups.length,
+                  })}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setDrawerOpen(false)}
+                  className="rounded-lg p-1 hover:bg-white/10"
+                  style={{ color: "var(--text-secondary)" }}
+                  title={t("close")}
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="mb-2 flex items-center gap-1.5 px-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+                <Users className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate font-medium">{activeDrawerFrame.displayName}</span>
+              </div>
+              <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
+                {activeDrawerFrame.groups.length === 0 ? (
+                  <div className="py-6 text-center text-xs opacity-65">{t("noMutualGroups")}</div>
+                ) : (
+                  activeDrawerFrame.groups.map((g) => (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() => {
+                        handleOpenMutualGroup({ id: g.id, title: g.title, avatar: g.avatar });
+                        setDrawerStack([]);
+                      }}
+                      className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition"
+                      style={{ background: "var(--bg-surface)" }}
+                    >
+                      <ThreadAvatar avatar={g.avatar} title={g.title} kind="group" size="sm" />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[13px] font-medium">{g.title}</div>
+                        {g.total_members !== null && (
+                          <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                            {t("groupMembersCount", { count: g.total_members })}
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
           <div className="flex items-center justify-between">
             <h3
               className="text-[13px] font-semibold uppercase tracking-wider"
@@ -11016,8 +11427,8 @@ export default function App() {
             {activeThread.kind === "direct" ? (
               <button
                 type="button"
-                onClick={() => setProfileUid(activeThread.id)}
-                title="Tra cứu thông tin tài khoản"
+                onClick={() => pushDrawerProfile(activeThread.id)}
+                title={t("lookupProfile")}
                 className="rounded-full transition hover:opacity-85"
               >
                 <ThreadAvatar
@@ -11048,7 +11459,7 @@ export default function App() {
             {activeThread.kind === "direct" && (
               <button
                 type="button"
-                onClick={() => setProfileUid(activeThread.id)}
+                onClick={() => pushDrawerProfile(activeThread.id)}
                 className="mt-1 text-xs hover:underline"
                 style={{ color: "var(--accent)" }}
               >
@@ -11303,7 +11714,8 @@ export default function App() {
                             >
                               <button
                                 type="button"
-                                onClick={() => setProfileUid(mem.id)}
+                                data-testid={`drawer-member-${mem.id}`}
+                                onClick={() => pushDrawerProfile(mem.id)}
                                 title={t("lookupProfile")}
                                 className="flex min-w-0 flex-1 items-center gap-2 text-left"
                               >
@@ -11405,7 +11817,13 @@ export default function App() {
                           key={item.msg_id}
                           type="button"
                           onClick={() => {
-                            if (isVid) {
+                            if (isVid && item.attachment_url) {
+                              openLightboxForVideo(
+                                item.attachment_url,
+                                item.attachment_name || t("videoBadgeLabel"),
+                                { threadId: item.thread_id, msgId: item.msg_id },
+                              );
+                            } else if (isVid) {
                               void jumpToMsg(item.msg_id);
                             } else if (item.attachment_url) {
                               openLightboxForUrl(
@@ -11598,10 +12016,7 @@ export default function App() {
               {activeThread.kind === "direct" && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setProfileInitial(null);
-                    setProfileUid(activeThread.id);
-                  }}
+                  onClick={() => pushDrawerProfile(activeThread.id)}
                   className="hover-menu flex w-full items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition"
                   style={{
                     background: "var(--bg-surface)",
@@ -11642,6 +12057,8 @@ export default function App() {
                 </button>
               )}
             </div>
+          )}
+            </>
           )}
         </aside>
         </>
@@ -11997,6 +12414,29 @@ export default function App() {
         </Suspense>
       )}
 
+      {activeThread && sendContactCardOpen && (
+        <Suspense fallback={null}>
+          <SendContactCardModal
+            open={sendContactCardOpen}
+            isLocked={effectiveLocked}
+            threadTitle={activeThread.title}
+            candidates={contactCardCandidates}
+            onClose={() => setSendContactCardOpen(false)}
+            onSubmit={async (contact, phoneNumber) => {
+              const msg = await bridge.sendContactCard(activeThread.id, {
+                userId: contact.userId,
+                displayName: contact.displayName,
+                avatar: contact.avatar,
+                phoneNumber,
+              });
+              setMessages((prev) => upsertMsg(prev, msg));
+              setThreads((prev) => bumpThreadList(prev, msg, false));
+              setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
+            }}
+          />
+        </Suspense>
+      )}
+
       {activeThread && activeThread.kind === "group" && createPollOpen && (
         <Suspense fallback={null}>
           <CreatePollModal
@@ -12110,6 +12550,35 @@ export default function App() {
             }
             onClose={() => setLightboxState(null)}
             onNotify={showError}
+            onOpenVideoPip={(item, currentTime, autoPlay) =>
+              handleOpenMediaVideoPip({
+                url: item.url,
+                title: item.title,
+                threadId: item.threadId,
+                msgId: item.msgId,
+                initialTime: currentTime,
+                autoPlay,
+              })
+            }
+          />
+        </Suspense>
+      )}
+
+      {floatingMediaVideo && (
+        <Suspense fallback={null}>
+          <MediaVideoPip
+            video={floatingMediaVideo}
+            isLocked={effectiveLocked}
+            onClose={() => setFloatingMediaVideo(null)}
+            onExpandToLightbox={(video, currentTime) => {
+              setFloatingMediaVideo(null);
+              openLightboxForVideo(video.url, video.title, {
+                threadId: video.threadId,
+                msgId: video.msgId,
+                initialTime: currentTime,
+              });
+            }}
+            onJumpToMessage={handleJumpToPipMessage}
           />
         </Suspense>
       )}

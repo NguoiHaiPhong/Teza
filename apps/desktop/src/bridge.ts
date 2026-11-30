@@ -419,6 +419,17 @@ const DEMO_FOLDERS: ChatFolderDto[] = [
   },
 ];
 
+function makeDemoPhotoDataUrl(title: string, subtitle: string, bg1: string, bg2: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480" viewBox="0 0 640 480"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${bg1}"/><stop offset="100%" stop-color="${bg2}"/></linearGradient></defs><rect width="640" height="480" fill="url(#g)"/><circle cx="520" cy="110" r="88" fill="rgba(255,255,255,0.14)"/><circle cx="130" cy="390" r="120" fill="rgba(255,255,255,0.09)"/><text x="50%" y="48%" dominant-baseline="middle" text-anchor="middle" fill="#ffffff" font-family="Segoe UI,sans-serif" font-size="42" font-weight="700">${title}</text><text x="50%" y="61%" dominant-baseline="middle" text-anchor="middle" fill="rgba(255,255,255,0.85)" font-family="Segoe UI,sans-serif" font-size="22">${subtitle}</text></svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+const DEMO_VIDEO_MP4_DATA_URL =
+  "data:video/mp4;base64," +
+  "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAQibW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAB9AAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAA010cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAB9AAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAKAAAABaAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAfQAAAIAAABAAAAAALFbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAAoAAAAUABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAACcG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAjBzdGJsAAAAwHN0c2QAAAAAAAAAAQAAALBhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAKAAWgBIAAAASAAAAAAAAAABFUxhdmM2MS4xOS4xMDEgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAANmF2Y0MBZAAK/+EAGWdkAAqs2UKN+TARAAADAAEAAAMAFA8SJZYBAAZo6+PLIsD9+PgAAAAAEHBhc3AAAAABAAAAAQAAABRidHJ0AAAAAAAAEDwAAAAAAAAAGHN0dHMAAAAAAAAAAQAAABQAAAQAAAAAFHN0c3MAAAAAAAAAAQAAAAEAAACoY3R0cwAAAAAAAAATAAAAAQAACAAAAAABAAAUAAAAAAEAAAgAAAAAAQAAAAAAAAABAAAEAAAAAAEAABQAAAAAAQAACAAAAAABAAAAAAAAAAEAAAQAAAAAAQAAFAAAAAABAAAIAAAAAAEAAAAAAAAAAQAABAAAAAABAAAUAAAAAAEAAAgAAAAAAQAAAAAAAAABAAAEAAAAAAEAABAAAAAAAgAABAAAAAAcc3RzYwAAAAAAAAABAAAAAQAAABQAAAABAAAAZHN0c3oAAAAAAAAAAAAAABQAAALqAAAAEAAAAA0AAAANAAAADQAAABYAAAAPAAAADQAAAA0AAAAWAAAADwAAAA0AAAANAAAAFgAAAA8AAAANAAAADQAAABUAAAAPAAAADQAAABRzdGNvAAAAAAAAAAEAAARSAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2MS43LjEwMAAAAAhmcmVlAAAEF21kYXQAAAKuBgX//6rcRem95tlIt5Ys2CDZI+7veDI2NCAtIGNvcmUgMTY0IHIzMjA0IDM3MzY5N2IgLSBILjI2NC9NUEVHLTQgQVZDIGNvZGVjIC0gQ29weWxlZnQgMjAwMy0yMDI1IC0gaHR0cDovL3d3dy52aWRlb2xhbi5vcmcveDI2NC5odG1sIC0gb3B0aW9uczogY2FiYWM9MSByZWY9MyBkZWJsb2NrPTE6MDowIGFuYWx5c2U9MHgzOjB4MTEzIG1lPWhleCBzdWJtZT03IHBzeT0xIHBzeV9yZD0xLjAwOjAuMDAgbWl4ZWRfcmVmPTEgbWVfcmFuZ2U9MTYgY2hyb21hX21lPTEgdHJlbGxpcz0xIDh4OGRjdD0xIGNxbT0wIGRlYWR6b25lPTIxLDExIGZhc3RfcHNraXA9MSBjaHJvbWFfcXBfb2Zmc2V0PS0yIHRocmVhZHM9MyBsb29rYWhlYWRfdGhyZWFkcz0xIHNsaWNlZF90aHJlYWRzPTAgbnI9MCBkZWNpbWF0ZT0xIGludGVybGFjZWQ9MCBibHVyYXlfY29tcGF0PTAgY29uc3RyYWluZWRfaW50cmE9MCBiZnJhbWVzPTMgYl9weXJhbWlkPTIgYl9hZGFwdD0xIGJfYmlhcz0wIGRpcmVjdD0xIHdlaWdodGI9MSBvcGVuX2dvcD0wIHdlaWdodHA9MiBrZXlpbnQ9MjUwIGtleWludF9taW49MTAgc2NlbmVjdXQ9NDAgaW50cmFfcmVmcmVzaD0wIHJjX2xvb2thaGVhZD00MCByYz1jcmYgbWJ0cmVlPTEgY3JmPTIzLjAgcWNvbXA9MC42MCBxcG1pbj0wIHFwbWF4PTY5IHFwc3RlcD00IGlwX3JhdGlvPTEuNDAgYXE9MToxLjAwAIAAAAA0ZYiEABH//ufj/ApsJZHEwC2Pr31tdyoujXh1cYhTyC6u2OqN+Hdwy1OBQfXYESAAXsGvrwAAAAxBmiRsQR/+tSqAHjAAAAAJQZ5CeId/AGhBAAAACQGeYXRDfwCUgAAAAAkBnmNqQ38AlIEAAAASQZpoSahBaJlMCCP//rUqgB4xAAAAC0GehkURLDv/AGhBAAAACQGepXRDfwCUgQAAAAkBnqdqQ38AlIAAAAASQZqsSahBbJlMCCH//qpVADxgAAAAC0GeykUVLDv/AGhBAAAACQGe6XRDfwCUgAAAAAkBnutqQ38AlIAAAAASQZrwSahBbJlMCH///qmWAOaBAAAAC0GfDkUVLDv/AGhBAAAACQGfLXRDfwCUgQAAAAkBny9qQ38AlIAAAAARQZszSahBbJlMCG///qeEAccAAAALQZ9RRRUsN/8AlIEAAAAJAZ9yakN/AJSA";
+
+const DEMO_ALBUM_BASE_TS = Date.now() - 180_000;
+
 const DEMO_MESSAGES: Record<string, MessageDto[]> = {
   "grp-rust-vn": [
     {
@@ -456,6 +467,70 @@ const DEMO_MESSAGES: Record<string, MessageDto[]> = {
       reactions: [],
       attachment_url: null,
       attachment_name: null,
+    },
+    {
+      msg_id: "d3",
+      thread_id: "grp-rust-vn",
+      sender_id: "u2",
+      sender_name: "An",
+      text: "[Hình ảnh]",
+      msg_type: "chat.photo",
+      ts: DEMO_ALBUM_BASE_TS,
+      is_outgoing: false,
+      is_recalled: false,
+      is_pinned: false,
+      quote: null,
+      reactions: [{ emoji: "❤️", count: 2, me: false }],
+      attachment_url: makeDemoPhotoDataUrl("Teza UI v2", "Album 1 / 3 · Mosaic Hero", "#1e3a8a", "#0f766e"),
+      attachment_name: "teza-mosaic-1.png",
+    },
+    {
+      msg_id: "d4",
+      thread_id: "grp-rust-vn",
+      sender_id: "u2",
+      sender_name: "An",
+      text: "[Hình ảnh]",
+      msg_type: "chat.photo",
+      ts: DEMO_ALBUM_BASE_TS + 2_000,
+      is_outgoing: false,
+      is_recalled: false,
+      is_pinned: false,
+      quote: null,
+      reactions: [],
+      attachment_url: makeDemoPhotoDataUrl("Filmstrip", "Album 2 / 3 · Lightbox", "#7c2d12", "#d97706"),
+      attachment_name: "teza-mosaic-2.png",
+    },
+    {
+      msg_id: "d5",
+      thread_id: "grp-rust-vn",
+      sender_id: "u2",
+      sender_name: "An",
+      text: "[Hình ảnh]",
+      msg_type: "chat.photo",
+      ts: DEMO_ALBUM_BASE_TS + 4_000,
+      is_outgoing: false,
+      is_recalled: false,
+      is_pinned: false,
+      quote: null,
+      reactions: [],
+      attachment_url: makeDemoPhotoDataUrl("Drawer Stack", "Album 3 / 3 · Slide-in", "#4c1d95", "#be185d"),
+      attachment_name: "teza-mosaic-3.png",
+    },
+    {
+      msg_id: "d6",
+      thread_id: "grp-rust-vn",
+      sender_id: "me",
+      sender_name: "Bạn",
+      text: "[Video]",
+      msg_type: "chat.video",
+      ts: DEMO_ALBUM_BASE_TS + 20_000,
+      is_outgoing: true,
+      is_recalled: false,
+      is_pinned: false,
+      quote: null,
+      reactions: [],
+      attachment_url: DEMO_VIDEO_MP4_DATA_URL,
+      attachment_name: "teza-pip-demo.mp4",
     },
   ],
 };
@@ -886,8 +961,17 @@ export const bridge = {
         creator_id: group?.creator_id ?? "",
         admin_ids: group ? [...group.admin_ids] : [],
         members: group ? group.members.map((m) => ({ ...m })) : [],
-        media_items: msgs.filter((m) => !!m.attachment_url && m.msg_type.includes("photo")),
-        file_items: msgs.filter((m) => !!m.attachment_url && !m.msg_type.includes("photo")),
+        media_items: msgs.filter(
+          (m) =>
+            !!m.attachment_url &&
+            (m.msg_type.includes("photo") || m.msg_type.includes("video")),
+        ),
+        file_items: msgs.filter(
+          (m) =>
+            !!m.attachment_url &&
+            !m.msg_type.includes("photo") &&
+            !m.msg_type.includes("video"),
+        ),
         link_items: msgs.filter((m) => /https?:\/\//i.test(m.text)),
       };
     }
@@ -933,10 +1017,13 @@ export const bridge = {
   async getUserProfile(userId: string): Promise<UserProfileDto> {
     if (!isTauri()) {
       const t = DEMO_THREADS.find((x) => x.id === userId);
+      const groupMember = Object.values(DEMO_GROUP_MEMBERS)
+        .flatMap((g) => g.members)
+        .find((m) => m.id === userId);
       const req =
         DEMO_FRIEND_REQUESTS_RECEIVED.find((x) => x.user_id === userId) ??
         DEMO_FRIEND_REQUESTS_SENT.find((x) => x.user_id === userId);
-      const name = t?.title ?? req?.display_name ?? `Người dùng ${userId}`;
+      const name = t?.title ?? groupMember?.name ?? req?.display_name ?? `Người dùng ${userId}`;
       return {
         uid: userId,
         display_name: name,
@@ -1638,6 +1725,53 @@ export const bridge = {
       title: gif.title ?? "",
       caption,
       attempt,
+    });
+  },
+  async sendContactCard(
+    threadId: string,
+    contact: {
+      userId: string;
+      displayName?: string;
+      avatar?: string;
+      phoneNumber?: string;
+    },
+  ): Promise<MessageDto> {
+    if (!isTauri()) {
+      const cleanName = (contact.displayName || "").trim();
+      const cleanPhone = (contact.phoneNumber || "").trim();
+      const meta = JSON.stringify({
+        userId: contact.userId.trim(),
+        displayName: cleanName,
+        avatar: (contact.avatar || "").trim(),
+        phone: cleanPhone,
+        qrCodeUrl: "",
+      });
+      const msg: MessageDto = {
+        msg_id: `preview-card-${Date.now()}`,
+        thread_id: threadId,
+        sender_id: "me",
+        sender_name: "Bạn",
+        text: cleanName ? `Danh thiếp: ${cleanName}` : "[Danh thiếp]",
+        msg_type: "chat.card",
+        ts: Date.now(),
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: null,
+        reactions: [],
+        attachment_url: null,
+        attachment_name: `teza-card:${meta}`,
+      };
+      DEMO_MESSAGES[threadId] = [...(DEMO_MESSAGES[threadId] ?? []), msg];
+      touchDemoThread(threadId, msg.text, msg.ts);
+      return msg;
+    }
+    return invoke<MessageDto>("message_send_contact_card", {
+      threadId,
+      contactUserId: contact.userId,
+      displayName: contact.displayName ?? null,
+      avatar: contact.avatar ?? null,
+      phoneNumber: contact.phoneNumber?.trim() || null,
     });
   },
   async getRelayConfig(): Promise<RelayConfigSummary> {

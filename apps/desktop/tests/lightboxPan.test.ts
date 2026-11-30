@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   clampLightboxPan,
   clampLightboxZoom,
+  computeFilmstripWindow,
+  LIGHTBOX_FILMSTRIP_MAX_VISIBLE,
   LIGHTBOX_MAX_ZOOM,
   LIGHTBOX_MIN_ZOOM,
   zoomAroundPoint,
@@ -43,4 +45,17 @@ test("zoomAroundPoint keeps cursor anchor point stationary across zoom steps", (
 
   // Reset to origin when zooming back to <=1x
   assert.deepEqual(zoomAroundPoint(nextPan, 2, 1, 120, -60), { x: 0, y: 0 });
+});
+
+test("computeFilmstripWindow returns full range for small galleries and centers sliding slice for large galleries", () => {
+  assert.equal(LIGHTBOX_FILMSTRIP_MAX_VISIBLE, 60);
+  assert.deepEqual(computeFilmstripWindow(0, 0), { start: 0, end: 0 });
+  assert.deepEqual(computeFilmstripWindow(12, 5), { start: 0, end: 12 });
+
+  // Near start of 200-item gallery
+  assert.deepEqual(computeFilmstripWindow(200, 3, 20), { start: 0, end: 20 });
+  // Centered in middle of 200-item gallery
+  assert.deepEqual(computeFilmstripWindow(200, 100, 20), { start: 90, end: 110 });
+  // Clamped at end of 200-item gallery
+  assert.deepEqual(computeFilmstripWindow(200, 198, 20), { start: 180, end: 200 });
 });

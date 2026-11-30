@@ -4862,6 +4862,107 @@ async fn message_send_gif(
     persist_and_emit_sent_message(&app, &state, sent.message).await
 }
 
+#[tauri::command]
+async fn message_send_contact_card(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    contact_user_id: String,
+    display_name: Option<String>,
+    avatar: Option<String>,
+    phone_number: Option<String>,
+) -> Result<MessageDto, String> {
+    let clean_uid = contact_user_id.trim();
+    if clean_uid.is_empty() {
+        return Err("Thiếu thông tin người dùng cho danh thiếp".into());
+    }
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+
+    let msg = if sess_snapshot.is_authenticated() {
+        match messaging::send_contact_card(
+            &sess_snapshot,
+            &thread_id,
+            kind,
+            clean_uid,
+            display_name.as_deref().unwrap_or(""),
+            avatar.as_deref().unwrap_or(""),
+            phone_number.as_deref(),
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("[litechat][card] message_send_contact_card failed: {e}");
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Gửi danh thiếp thất bại: {e}"));
+            }
+        }
+    } else {
+        let name_str = display_name.unwrap_or_default().trim().to_string();
+        let avatar_str = avatar.unwrap_or_default().trim().to_string();
+        let phone_str = phone_number.unwrap_or_default().trim().to_string();
+        let meta = serde_json::json!({
+            "userId": clean_uid,
+            "displayName": name_str,
+            "avatar": avatar_str,
+            "phone": phone_str,
+            "qrCodeUrl": "",
+        });
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        MessageDto {
+            msg_id: format!("local-card-{ts}"),
+            cli_msg_id: None,
+            thread_id: thread_id.clone(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: if name_str.is_empty() {
+                "[Danh thiếp]".into()
+            } else {
+                format!("Danh thiếp: {name_str}")
+            },
+            msg_type: "chat.card".into(),
+            ts,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: Some(format!("teza-card:{meta}")),
+        }
+    };
+
+    persist_and_emit_sent_message(&app, &state, msg).await
+}
+
 fn attachment_meta_from_path(path: &std::path::Path) -> Result<AttachmentMetaDto, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("Không đọc được tệp: {e}"))?;
     if !meta.is_file() {
@@ -12214,6 +12315,7 @@ pub fn run() {
             gifs_list,
             gifs_search,
             message_send_gif,
+            message_send_contact_card,
             pick_attachment_file,
             pick_attachment_files,
             save_remote_file,

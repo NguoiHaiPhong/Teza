@@ -498,6 +498,14 @@ export interface CallCardPayload {
   durationSecs: number;
 }
 
+export interface ContactCardPayload {
+  userId: string;
+  displayName: string;
+  avatar: string;
+  phone: string;
+  qrCodeUrl: string;
+}
+
 export interface WebAppAccountDto {
   id: string;
   app_id: string;

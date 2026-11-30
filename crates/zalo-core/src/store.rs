@@ -2298,7 +2298,7 @@ impl MessageStore {
                 END,
                 cli_msg_id = CASE WHEN excluded.cli_msg_id != '' THEN excluded.cli_msg_id ELSE messages.cli_msg_id END,
                 attachment_url = CASE
-                    WHEN (?21 = 0 AND (messages.is_recalled = 1 OR excluded.is_recalled = 1)) OR LOWER(excluded.msg_type) IN ('chat.reminder', 'chat.poll') THEN NULL
+                    WHEN (?21 = 0 AND (messages.is_recalled = 1 OR excluded.is_recalled = 1)) OR LOWER(excluded.msg_type) IN ('chat.reminder', 'chat.poll', 'chat.card') THEN NULL
                     WHEN ?20 = 1 OR (messages.is_recalled = 1 AND excluded.is_recalled = 0) THEN messages.attachment_url
                     WHEN LOWER(excluded.msg_type) IN ('chat.link', 'link', 'chat.location', 'chat.location.new', 'chat.recommended', 'chat.ecard') THEN excluded.attachment_url
                     ELSE COALESCE(excluded.attachment_url, messages.attachment_url)
@@ -4380,6 +4380,7 @@ impl MessageStore {
             if mt_lower.contains("sticker")
                 || mt_lower.contains("reminder")
                 || mt_lower.contains("poll")
+                || mt_lower == "chat.card"
                 || mt_lower.contains("recommended")
                 || mt_lower.contains("ecard")
                 || mt_lower.ends_with(".link")

@@ -62,3 +62,38 @@ export function zoomAroundPoint(
     y: cursorOffsetY - (cursorOffsetY - pan.y) * ratio,
   };
 }
+
+export const LIGHTBOX_FILMSTRIP_MAX_VISIBLE = 60;
+
+export interface FilmstripWindow {
+  start: number;
+  end: number;
+}
+
+/**
+ * Compute a centered sliding slice `[start, end)` for the Lightbox thumbnail
+ * filmstrip so threads with hundreds of photos stay buttery smooth.
+ */
+export function computeFilmstripWindow(
+  total: number,
+  activeIndex: number,
+  maxVisible = LIGHTBOX_FILMSTRIP_MAX_VISIBLE,
+): FilmstripWindow {
+  const safeTotal = Math.max(0, Math.floor(total));
+  const safeMax = Math.max(1, Math.floor(maxVisible));
+  if (safeTotal <= safeMax) {
+    return { start: 0, end: safeTotal };
+  }
+  const clampedActive = Math.max(0, Math.min(safeTotal - 1, Math.floor(activeIndex)));
+  const half = Math.floor(safeMax / 2);
+  let start = clampedActive - half;
+  let end = start + safeMax;
+  if (start < 0) {
+    start = 0;
+    end = safeMax;
+  } else if (end > safeTotal) {
+    end = safeTotal;
+    start = Math.max(0, end - safeMax);
+  }
+  return { start, end };
+}

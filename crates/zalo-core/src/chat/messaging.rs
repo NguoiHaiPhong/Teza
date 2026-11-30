@@ -570,6 +570,222 @@ pub async fn send_sticker(
     })
 }
 
+fn parse_qr_url_from_response(resp: &Value, user_id: &str) -> String {
+    let data = resp.get("data").unwrap_or(resp);
+    let data_obj = match data {
+        Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+        other => Some(other.clone()),
+    };
+    let Some(obj) = data_obj.as_ref().and_then(Value::as_object) else {
+        return String::new();
+    };
+    if let Some(raw) = obj.get(user_id).and_then(Value::as_str) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    for val in obj.values() {
+        if let Some(raw) = val.as_str() {
+            let trimmed = raw.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn build_contact_card_msg_info(
+    contact_uid: &str,
+    qr_code_url: &str,
+    phone_number: Option<&str>,
+) -> Value {
+    let mut info = Map::new();
+    info.insert("contactUid".into(), json!(contact_uid));
+    info.insert("qrCodeUrl".into(), json!(qr_code_url));
+    if let Some(phone) = phone_number.map(str::trim).filter(|s| !s.is_empty()) {
+        info.insert("phone".into(), json!(phone));
+    }
+    Value::Object(info)
+}
+
+async fn fetch_user_qr_url(session: &Session, contact_uid: &str) -> Result<String> {
+    let body = obj(&[("fids", json!([contact_uid]))]);
+    let params = session.encoded_params(&body)?;
+    let mut hosts = session.domains.candidates("friend");
+    if hosts.is_empty() && !session.domains.friend.is_empty() {
+        hosts.push(session.domains.friend.clone());
+    }
+    let mut last_err: Option<anyhow::Error> = None;
+    for host in hosts {
+        let url = format!(
+            "{}/api/friend/mget-qr?{}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.post_form(&url, format!("params={params}")).await {
+            Ok(raw) => {
+                let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                check_error_code(&dec)?;
+                return Ok(parse_qr_url_from_response(&dec, contact_uid));
+            }
+            Err(e) => {
+                if e.downcast_ref::<SessionError>().is_some() {
+                    return Err(e);
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        return Err(err);
+    }
+    Ok(String::new())
+}
+
+/// Send a native Zalo Contact Card ("Danh thiếp", `msgType = 6`) via `mget-qr` + `/api/{message,group}/forward`.
+pub async fn send_contact_card(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    contact_user_id: &str,
+    display_name: &str,
+    avatar: &str,
+    phone_number: Option<&str>,
+) -> Result<MessageDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_contact_uid = contact_user_id
+        .trim()
+        .split('_')
+        .next()
+        .unwrap_or(contact_user_id.trim())
+        .trim();
+    if clean_contact_uid.is_empty() {
+        anyhow::bail!("UID danh thiếp không hợp lệ");
+    }
+
+    let qr_code_url = match fetch_user_qr_url(session, clean_contact_uid).await {
+        Ok(url) => url,
+        Err(e) if e.downcast_ref::<SessionError>().is_some() => return Err(e),
+        Err(e) => {
+            eprintln!("[litechat][card] mget-qr warning for {clean_contact_uid}: {e}");
+            String::new()
+        }
+    };
+
+    let client_id = next_client_id();
+    let clean_phone = phone_number.map(str::trim).filter(|s| !s.is_empty());
+    let msg_info = build_contact_card_msg_info(clean_contact_uid, &qr_code_url, clean_phone);
+    let msg_info_str = serde_json::to_string(&msg_info)?;
+
+    let is_group = kind == ThreadKind::Group;
+    let mut body_map = Map::new();
+    body_map.insert("ttl".into(), json!(0));
+    body_map.insert("msgType".into(), json!(6));
+    body_map.insert("clientId".into(), json!(client_id.to_string()));
+    body_map.insert("msgInfo".into(), json!(msg_info_str));
+    if is_group {
+        body_map.insert("visibility".into(), json!(0));
+        body_map.insert("grid".into(), json!(clean_group_id(thread_id)));
+    } else {
+        body_map.insert("toId".into(), json!(thread_id));
+        body_map.insert("imei".into(), json!(session.imei));
+    }
+    let body = Value::Object(body_map);
+    let params = session.encoded_params(&body)?;
+
+    let hosts = file_candidate_hosts(session);
+    if hosts.is_empty() {
+        anyhow::bail!("Không có máy chủ gửi danh thiếp khả dụng");
+    }
+    let endpoint_path = if is_group {
+        "api/group/forward"
+    } else {
+        "api/message/forward"
+    };
+
+    let mut dec_opt: Option<Value> = None;
+    let mut last_err: Option<anyhow::Error> = None;
+    for host in hosts {
+        let url = format!(
+            "{}/{endpoint_path}?{}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.post_form(&url, format!("params={params}")).await {
+            Ok(raw) => {
+                let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                match check_error_code(&dec) {
+                    Ok(()) => {
+                        dec_opt = Some(dec);
+                        break;
+                    }
+                    Err(e) => {
+                        if e.downcast_ref::<SessionError>().is_some() {
+                            return Err(e);
+                        }
+                        last_err = Some(e);
+                    }
+                }
+            }
+            Err(e) => {
+                if e.downcast_ref::<SessionError>().is_some() {
+                    return Err(e);
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    let dec = match dec_opt {
+        Some(v) => v,
+        None => {
+            return Err(
+                last_err.unwrap_or_else(|| anyhow::anyhow!("Không thể gửi danh thiếp qua Zalo"))
+            );
+        }
+    };
+
+    let msg_id = dec
+        .get("data")
+        .and_then(|d| pick_str(d, &["msgId", "globalMsgId"]))
+        .unwrap_or_else(|| client_id.to_string());
+
+    let clean_name = display_name.trim();
+    let meta = json!({
+        "userId": clean_contact_uid,
+        "displayName": clean_name,
+        "avatar": avatar.trim(),
+        "phone": clean_phone.unwrap_or(""),
+        "qrCodeUrl": qr_code_url,
+    });
+    let text = if clean_name.is_empty() {
+        "[Danh thiếp]".to_string()
+    } else {
+        format!("Danh thiếp: {clean_name}")
+    };
+
+    Ok(MessageDto {
+        msg_id,
+        cli_msg_id: Some(client_id.to_string()),
+        thread_id: thread_id.to_string(),
+        sender_id: session.profile.uid.clone(),
+        sender_name: "Bạn".into(),
+        text,
+        msg_type: "chat.card".into(),
+        ts: client_id as i64,
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: None,
+        attachment_name: Some(format!("teza-card:{meta}")),
+    })
+}
+
 fn json_u32(v: &Value) -> Option<u32> {
     v.as_u64()
         .and_then(|n| u32::try_from(n).ok())
@@ -1122,6 +1338,7 @@ pub fn is_forwardable_media_message(
         if name.starts_with("teza-poll:")
             || name.starts_with("teza-reminder:")
             || name.starts_with("teza-call:")
+            || name.starts_with("teza-card:")
         {
             return false;
         }
@@ -1142,6 +1359,7 @@ pub fn is_forwardable_media_message(
                 | "chat.location.new"
                 | "43"
                 | "chat.recommended"
+                | "chat.card"
                 | "chat.ecard"
                 | "chat.poll"
                 | "group.poll"
@@ -3188,5 +3406,36 @@ mod tests {
         assert_eq!(items[2].url, "https://media0.giphy.com/media/p1/200.gif");
         assert_eq!(items[2].preview_url, "https://media0.giphy.com/media/p1/100.gif");
         assert_eq!((items[2].width, items[2].height), (200, 200));
+    }
+
+    #[test]
+    fn contact_card_helpers_parse_qr_and_build_msg_info() {
+        let qr_resp = json!({
+            "error_code": 0,
+            "data": {
+                "4291827364512345678": "https://qr-talk.zdn.vn/1/2/qr.png"
+            }
+        });
+        assert_eq!(
+            parse_qr_url_from_response(&qr_resp, "4291827364512345678"),
+            "https://qr-talk.zdn.vn/1/2/qr.png"
+        );
+
+        let info_with_phone = build_contact_card_msg_info(
+            "4291827364512345678",
+            "https://qr-talk.zdn.vn/1/2/qr.png",
+            Some(" 0901234567 "),
+        );
+        assert_eq!(info_with_phone["contactUid"], "4291827364512345678");
+        assert_eq!(info_with_phone["qrCodeUrl"], "https://qr-talk.zdn.vn/1/2/qr.png");
+        assert_eq!(info_with_phone["phone"], "0901234567");
+
+        let info_no_phone = build_contact_card_msg_info("4291827364512345678", "", Some("   "));
+        assert!(info_no_phone.get("phone").is_none());
+        assert!(!is_forwardable_media_message(
+            "chat.card",
+            None,
+            Some("teza-card:{\"userId\":\"12345\"}")
+        ));
     }
 }

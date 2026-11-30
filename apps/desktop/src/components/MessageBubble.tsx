@@ -15,6 +15,7 @@ import {
   CheckCheck,
   CheckSquare,
   ChevronDown,
+  Contact,
   Copy,
   CornerUpLeft,
   Download,
@@ -27,18 +28,22 @@ import {
   Languages,
   Loader2,
   Lock,
+  MessageSquare,
   MessagesSquare,
   Phone,
   PhoneIncoming,
   PhoneMissed,
   PhoneOutgoing,
+  PictureInPicture2,
   Pin,
   Plus,
+  QrCode,
   RefreshCw,
   Repeat,
   RotateCcw,
   Search,
   Trash2,
+  User,
   Video,
   X,
   Zap,
@@ -75,6 +80,7 @@ import {
 import {
   formatReminderCountdown,
   parseCallPayload,
+  parseContactCardPayload,
   parsePollPayload,
   parseReminderPayload,
 } from "../utils/richMessage";
@@ -141,7 +147,21 @@ interface Props {
   onDeleteLocal: (msg: MessageDto) => void;
   onJumpToMsg: (msgId: string) => void;
   onOpenImage: (url: string, title: string, opts?: { threadId?: string; msgId?: string }) => void;
+  onOpenVideoPip?: (opts: {
+    url: string;
+    title: string;
+    threadId?: string;
+    msgId?: string;
+    initialTime?: number;
+    autoPlay?: boolean;
+  }) => void;
   onOpenProfile?: (userId: string) => void;
+  onOpenContactCardChat?: (contact: {
+    userId: string;
+    displayName: string;
+    avatar?: string;
+  }) => void;
+  onLookupPhone?: (phone: string) => void;
   mentionMembers?: MentionCandidate[];
   onForward?: (msg: MessageDto) => void;
   onTranslate?: (msg: MessageDto) => void;
@@ -478,7 +498,10 @@ export const MessageBubble = memo(function MessageBubble({
   onDeleteLocal,
   onJumpToMsg,
   onOpenImage,
+  onOpenVideoPip,
   onOpenProfile,
+  onOpenContactCardChat,
+  onLookupPhone,
   mentionMembers = [],
   onForward,
   onTranslate,
@@ -619,7 +642,11 @@ export const MessageBubble = memo(function MessageBubble({
   }, [pollClosedFlag, pollData?.poll_id]);
   const callData =
     !isRecalledTombstoneOnly && !reminderData && !pollData ? parseCallPayload(msg) : null;
-  const isRichCard = Boolean(reminderData || pollData || callData);
+  const contactCardData =
+    !isRecalledTombstoneOnly && !reminderData && !pollData && !callData
+      ? parseContactCardPayload(msg)
+      : null;
+  const isRichCard = Boolean(reminderData || pollData || callData || contactCardData);
   const isBuzz = !isRichCard && isBuzzMessage(msg);
   const isStickerKind =
     !isRecalledTombstoneOnly && !isRichCard && isStickerMessage(msg, normalizedAttachmentUrl);
@@ -1761,16 +1788,48 @@ export const MessageBubble = memo(function MessageBubble({
         )}
 
         {isVideo && normalizedAttachmentUrl && (
-          <RelayVideo
-            key={mediaRetryKey}
-            controls
-            preload="metadata"
-            src={normalizedAttachmentUrl}
-            threadId={msg.thread_id}
-            msgId={msg.msg_id}
-            onFallbackFail={() => setMediaError(true)}
-            className="mb-1 max-h-72 w-full rounded-xl bg-black/40"
-          />
+          <div className="group/video relative mb-1 overflow-hidden rounded-xl bg-black/40">
+            <RelayVideo
+              key={mediaRetryKey}
+              controls
+              preload="metadata"
+              src={normalizedAttachmentUrl}
+              threadId={msg.thread_id}
+              msgId={msg.msg_id}
+              onFallbackFail={() => setMediaError(true)}
+              className="max-h-72 w-full rounded-xl bg-black/40"
+            />
+            {onOpenVideoPip && !selectMode && (
+              <button
+                type="button"
+                data-testid="video-pip-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const container = e.currentTarget.parentElement;
+                  const videoEl = container?.querySelector("video") ?? null;
+                  const currentTime = videoEl?.currentTime ?? 0;
+                  const wasPlaying = videoEl ? !videoEl.paused : true;
+                  if (videoEl && !videoEl.paused) {
+                    videoEl.pause();
+                  }
+                  onOpenVideoPip({
+                    url: normalizedAttachmentUrl,
+                    title: msg.attachment_name || t("videoBadgeLabel"),
+                    threadId: msg.thread_id,
+                    msgId: msg.msg_id,
+                    initialTime: currentTime,
+                    autoPlay: wasPlaying,
+                  });
+                }}
+                title={t("videoPipFloatBtn")}
+                aria-label={t("videoPipFloatBtn")}
+                className="absolute right-2 top-2 z-10 inline-flex items-center gap-1 rounded-full bg-black/70 px-2.5 py-1 text-[11px] font-medium text-white shadow backdrop-blur-xs transition hover:bg-black/90 focus:opacity-100 sm:opacity-0 sm:group-hover/video:opacity-100"
+              >
+                <PictureInPicture2 className="h-3.5 w-3.5" />
+                <span>PiP</span>
+              </button>
+            )}
+          </div>
         )}
 
         {isImage && normalizedAttachmentUrl && (
@@ -2532,6 +2591,167 @@ export const MessageBubble = memo(function MessageBubble({
                 <span>{t("callCardCallBack")}</span>
               </button>
             )}
+          </div>
+        ) : contactCardData ? (
+          <div
+            data-testid="contact-card-bubble"
+            data-no-dblclick-reply="true"
+            onClick={(e) => {
+              if (selectMode) return;
+              if ((e.target as HTMLElement | null)?.closest("button")) return;
+              e.stopPropagation();
+              if (contactCardData.userId && onOpenProfile) {
+                onOpenProfile(contactCardData.userId);
+              } else if (contactCardData.phone && onLookupPhone) {
+                onLookupPhone(contactCardData.phone);
+              }
+            }}
+            className={`my-0.5 w-[264px] max-w-full overflow-hidden rounded-xl shadow-xs transition ${
+              !selectMode &&
+              ((contactCardData.userId && onOpenProfile) ||
+                (contactCardData.phone && onLookupPhone))
+                ? "cursor-pointer hover:brightness-[1.03]"
+                : ""
+            }`}
+            style={{
+              background: msg.is_outgoing ? "rgba(0,0,0,0.18)" : "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div
+              className="flex items-center justify-between gap-2 px-3 py-1.5"
+              style={{
+                background: "var(--accent-soft)",
+                borderBottom: "1px solid var(--border-subtle)",
+              }}
+            >
+              <span
+                className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide"
+                style={{ color: "var(--accent)" }}
+              >
+                <Contact className="h-3.5 w-3.5 shrink-0" />
+                <span>{t("contactCardBadge")}</span>
+              </span>
+              {contactCardData.qrCodeUrl && !selectMode && (
+                <button
+                  type="button"
+                  data-testid="contact-card-qr-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenImage(
+                      contactCardData.qrCodeUrl,
+                      `${t("contactCardBadge")} - ${contactCardData.displayName}`,
+                      { threadId: msg.thread_id, msgId: msg.msg_id },
+                    );
+                  }}
+                  title={t("contactCardViewQrTitle")}
+                  aria-label={t("contactCardViewQrTitle")}
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md transition hover:bg-black/15"
+                  style={{ color: "var(--accent)" }}
+                >
+                  <QrCode className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-3 px-3 py-2.5">
+              <ThreadAvatar
+                avatar={contactCardData.avatar}
+                title={contactCardData.displayName}
+                kind="direct"
+                size="md"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[14px] font-semibold">
+                  {contactCardData.displayName}
+                </div>
+                {contactCardData.phone ? (
+                  <div
+                    className="mt-0.5 flex items-center gap-1 truncate text-xs"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <Phone className="h-3 w-3 shrink-0 opacity-75" />
+                    <span className="truncate tabular-nums">{contactCardData.phone}</span>
+                  </div>
+                ) : contactCardData.userId ? (
+                  <div
+                    className="mt-0.5 truncate font-mono text-[11px] opacity-75"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    ID: {contactCardData.userId}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+
+            {!selectMode &&
+              ((contactCardData.userId && (onOpenProfile || onOpenContactCardChat)) ||
+                (contactCardData.phone && onLookupPhone)) && (
+                <div
+                  className="grid grid-cols-2 divide-x border-t text-xs font-semibold"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  {contactCardData.userId ? (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="contact-card-profile-btn"
+                        disabled={!onOpenProfile}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenProfile?.(contactCardData.userId);
+                        }}
+                        className="hover-menu flex items-center justify-center gap-1.5 py-2 transition disabled:opacity-45"
+                        style={{
+                          color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
+                          borderColor: "var(--border-subtle)",
+                        }}
+                      >
+                        <User className="h-3.5 w-3.5" />
+                        <span>{t("contactCardViewProfileBtn")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="contact-card-chat-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (onOpenContactCardChat) {
+                            onOpenContactCardChat({
+                              userId: contactCardData.userId,
+                              displayName: contactCardData.displayName,
+                              avatar: contactCardData.avatar,
+                            });
+                          } else {
+                            onOpenProfile?.(contactCardData.userId);
+                          }
+                        }}
+                        className="hover-menu flex items-center justify-center gap-1.5 py-2 transition"
+                        style={{
+                          color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
+                          borderColor: "var(--border-subtle)",
+                        }}
+                      >
+                        <MessageSquare className="h-3.5 w-3.5" />
+                        <span>{t("contactCardChatBtn")}</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="contact-card-lookup-phone-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onLookupPhone?.(contactCardData.phone);
+                      }}
+                      className="hover-menu col-span-2 flex items-center justify-center gap-1.5 py-2 transition"
+                      style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
+                    >
+                      <Phone className="h-3.5 w-3.5" />
+                      <span>{t("contactCardLookupPhoneBtn")}</span>
+                    </button>
+                  )}
+                </div>
+              )}
           </div>
         ) : isBuzz ? (
           <div className="my-0.5 inline-flex items-center gap-2 rounded-xl bg-amber-500/20 px-3 py-1.5 font-extrabold tracking-wider text-amber-400 ring-1 ring-amber-400/40">
