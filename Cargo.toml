@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/teza-sqlite3mc",
     "crates/zalo-core",
     "crates/litechat-relay",
     "crates/teza-call",
@@ -9,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -36,6 +37,8 @@ opt-level = 2
 [profile.dev.package.polyval]
 opt-level = 2
 [profile.dev.package.ring]
+opt-level = 2
+[profile.dev.package.teza-sqlite3mc]
 opt-level = 2
 [profile.dev.package.sha2]
 opt-level = 2

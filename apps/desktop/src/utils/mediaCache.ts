@@ -223,9 +223,16 @@ export function isExternalLinkMessageType(msgType?: string | null): boolean {
   const t = (msgType ?? "").trim().toLowerCase();
   return (
     t === "chat.link" ||
+    t === "chat.link.new" ||
     t === "link" ||
+    t === "link.preview" ||
     t === "38" ||
     t.endsWith(".link") ||
+    t === "chat.url" ||
+    t === "share.url" ||
+    t === "url" ||
+    t.endsWith(".url") ||
+    t === "chat.web" ||
     t === "chat.location" ||
     t === "chat.location.new" ||
     t === "location" ||
@@ -235,6 +242,58 @@ export function isExternalLinkMessageType(msgType?: string | null): boolean {
     t === "chat.ecard" ||
     t === "ecard"
   );
+}
+
+const ZALO_MEDIA_CDN_HOST_RE =
+  /(?:^|\.)(?:zdn\.vn|zadn\.vn|dlfl\.vn|zalo\.cloud|zbox\.vn|zaloapp\.com)$/i;
+const DIRECT_MEDIA_EXT_RE =
+  /\.(?:png|jpe?g|webp|gif|bmp|avif|mp4|mov|webm|mkv|aac|m4a|mp3|ogg|opus|wav|amr)$/i;
+
+/**
+ * Returns true iff `raw` is a standalone external `http(s)://` webpage URL (not a Zalo media
+ * CDN asset and not a direct image/video/audio file URL).
+ */
+export function isExternalWebPageUrl(raw?: string | null): boolean {
+  const normalized = normalizeMediaRequestUrl(raw);
+  if (!normalized || !isRemoteMediaUrl(normalized) || /\s/.test(normalized)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host.includes(".") || ZALO_MEDIA_CDN_HOST_RE.test(host)) {
+      return false;
+    }
+    return !DIRECT_MEDIA_EXT_RE.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns true for explicit link/recommended/location/ecard messages AND for mislabeled
+ * messages (e.g. legacy cached `chat.recommended`/`webchat`/`chat.photo` rows) whose
+ * `attachment_name` or non-file `attachment_url` is an external web page URL.
+ */
+export function isExternalLinkMessage(msg: {
+  msg_type?: string | null;
+  attachment_url?: string | null;
+  attachment_name?: string | null;
+}): boolean {
+  if (isExternalLinkMessageType(msg.msg_type)) {
+    return true;
+  }
+  if (isExplicitFileMessageType(msg.msg_type)) {
+    return false;
+  }
+  if (isExternalWebPageUrl(msg.attachment_name)) {
+    return true;
+  }
+  if (isExternalWebPageUrl(msg.attachment_url)) {
+    return true;
+  }
+  return false;
 }
 
 export type NonMediaAttachmentAction = "save_file" | "file_no_url" | "open_external" | "none";
@@ -248,10 +307,13 @@ export type NonMediaAttachmentAction = "save_file" | "file_no_url" | "open_exter
 export function classifyNonMediaAttachment(msg: {
   msg_type?: string | null;
   attachment_url?: string | null;
+  attachment_name?: string | null;
 }): NonMediaAttachmentAction {
   const url = normalizeMediaRequestUrl(msg.attachment_url);
-  if (isExternalLinkMessageType(msg.msg_type)) {
-    return isRemoteMediaUrl(url) ? "open_external" : "none";
+  if (isExternalLinkMessage(msg)) {
+    return isRemoteMediaUrl(url) || isExternalWebPageUrl(msg.attachment_name)
+      ? "open_external"
+      : "none";
   }
   if (isExplicitFileMessageType(msg.msg_type)) {
     if (isRemoteMediaUrl(url) || isDataUrl(url)) {
@@ -273,10 +335,11 @@ export type DrawerFileAction = "save_file" | "open_external" | "jump";
 export function classifyDrawerFileAction(msg: {
   msg_type?: string | null;
   attachment_url?: string | null;
+  attachment_name?: string | null;
 }): DrawerFileAction {
   const url = normalizeMediaRequestUrl(msg.attachment_url);
   if (!url) return "jump";
-  if (isExternalLinkMessageType(msg.msg_type)) {
+  if (isExternalLinkMessage(msg)) {
     return isRemoteMediaUrl(url) ? "open_external" : "jump";
   }
   const t = (msg.msg_type ?? "").trim().toLowerCase();

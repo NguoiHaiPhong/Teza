@@ -74,7 +74,6 @@ use runtime::*;
 
 pub fn run() {
     let paths = StoragePaths::resolve_default(None).expect("Failed to resolve storage directory");
-    scrub_stale_zeroclaw_ephemeral_and_secrets(&paths.root);
     let loaded_relay_cfg = RelayConfig::load_from_file(&paths.relay_file());
     let session_path = paths.session_file();
     let (session, relay_cfg) = init_session_with_relay_fallback(&session_path, loaded_relay_cfg);
@@ -126,6 +125,7 @@ pub fn run() {
     ));
     let webapp_accounts =
         webapp_accounts::WebAppAccountStore::load(paths.root.join("webapp_accounts.json"));
+    let paths_for_scrub = paths.root.clone();
     let gdrive_for_setup = gdrive.clone();
     let gdrive_for_sched = gdrive.clone();
     let gdrive_for_mcp = gdrive.clone();
@@ -180,6 +180,7 @@ pub fn run() {
         recent_saved_files: Arc::new(Mutex::new(VecDeque::new())),
         approved_attachment_paths: Arc::new(std::sync::Mutex::new(VecDeque::new())),
         staged_raw_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        upload_cancel_flags: Arc::new(Mutex::new(HashMap::new())),
         ai_config: ai_cfg_arc,
         zeroclaw_acp: ZeroClawAcpManager::new(),
         zeroclaw_install_lock: Arc::new(Mutex::new(())),
@@ -205,6 +206,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("teza-media", handle_teza_media_protocol)
         .manage(state)
         .invoke_handler(tauri::generate_handler![
+            commands::chat::app_bootstrap_snapshot,
             commands::chat::auth_get_status,
             commands::chat::auth_start_qr,
             commands::chat::auth_logout,
@@ -271,6 +273,8 @@ pub fn run() {
             commands::chat::message_send_contact_card,
             commands::media::pick_attachment_file,
             commands::media::pick_attachment_files,
+            commands::media::attachment_get_limits,
+            commands::media::attachment_cancel_upload,
             commands::media::save_remote_file,
             commands::media::open_saved_file,
             commands::media::reveal_saved_file,
@@ -278,6 +282,7 @@ pub fn run() {
             commands::media::read_attachment_image_data_url,
             commands::media::inspect_attachment_path,
             commands::media::message_send_attachment_path,
+            commands::media::message_send_voice,
             commands::media::message_send_raw_attachment,
             commands::media::message_send_base64_attachment,
             commands::media::raw_attachment_stage_begin,
@@ -288,6 +293,7 @@ pub fn run() {
             commands::settings::translate_get_config,
             commands::settings::translate_save_config,
             commands::settings::translate_messages,
+            commands::settings::translate_draft_text,
             commands::settings::translate_clear_cache,
             commands::settings::relay_get_config,
             commands::settings::relay_save_config,
@@ -391,6 +397,14 @@ pub fn run() {
         ])
         .setup(move |app| {
             let _ = app.get_window("main");
+            // Defer non-critical startup disk scrub & secondary servers off the first-paint critical path.
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    scrub_stale_zeroclaw_ephemeral_and_secrets(&paths_for_scrub);
+                })
+                .await;
+            });
             spawn_gdrive_background_sync_loop(
                 app.handle().clone(),
                 gdrive_for_setup,
@@ -404,6 +418,7 @@ pub fn run() {
                 let store_sched = store_for_automation.clone();
                 let notify_sched = scheduler_for_setup.notify_arc();
                 tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
                     std::mem::drop(scheduler::spawn_scheduler(
                         app_sched,
                         sess_sched,
@@ -417,6 +432,7 @@ pub fn run() {
             {
                 let app_local_api = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
                     if let Err(err) = local_api_for_setup
                         .start_if_enabled(
                             app_local_api,
@@ -433,6 +449,7 @@ pub fn run() {
             {
                 let app_mcp = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     let gdrive_notify = Arc::new(move || {
                         gdrive_for_mcp.notify_sync();
                     });

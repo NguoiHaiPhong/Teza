@@ -32,6 +32,8 @@ import type {
   CreateApiClientInput,
   CreateScheduledMessageInput,
   CreatedApiClientDto,
+  DraftTranslateTone,
+  DraftTranslationResult,
   FolderFilter,
   FriendActionResultDto,
   FriendRequestItemDto,
@@ -61,6 +63,7 @@ import type {
   SavedFileResultDto,
   ScheduledMessageDto,
   ScreenCaptureDto,
+  ShareFileLimitsDto,
   SocialWsEventDto,
   StickerItem,
   ThreadDetailsDto,
@@ -72,11 +75,16 @@ import type {
   TranslationResult,
   UpdateApiClientInput,
   UpdateScheduledMessageInput,
+  UploadProgressPayload,
   UserProfileDto,
   WebAppAccountDto,
   WebAppAccountInput,
   ZeroClawInstallProgressDto,
 } from "./types";
+import {
+  DEFAULT_SHARE_FILE_LIMITS,
+  normalizeShareFileLimits,
+} from "./utils/uploadLimits.ts";
 import {
   DEFAULT_AI_SYSTEM_PROMPT,
   DEFAULT_CLOUD_API_BASE_URL,
@@ -345,6 +353,17 @@ export type AuthStatusResponse =
   | { status: "needs_qr" }
   | { status: "expired"; reason: string }
   | { status: "authenticated"; profile: AccountProfile };
+
+export interface AppBootstrapSnapshotResponse {
+  auth: AuthStatusResponse;
+  threads: ThreadDto[];
+  has_more_threads: boolean;
+  selected_thread_id: string | null;
+  initial_messages: MessageDto[];
+  has_more_messages: boolean;
+  folders: ChatFolderDto[];
+  has_hidden_pin: boolean;
+}
 
 export interface QrStartResponse {
   token_id: string;
@@ -793,6 +812,27 @@ function touchDemoThread(threadId: string, preview: string, ts: number) {
 }
 
 export const bridge = {
+  async appBootstrapSnapshot(
+    initialThreadsLimit = 60,
+    initialMessagesLimit = 50,
+  ): Promise<AppBootstrapSnapshotResponse> {
+    if (!isTauri()) {
+      return {
+        auth: { status: "needs_qr" },
+        threads: [],
+        has_more_threads: false,
+        selected_thread_id: null,
+        initial_messages: [],
+        has_more_messages: false,
+        folders: [],
+        has_hidden_pin: false,
+      };
+    }
+    return invoke<AppBootstrapSnapshotResponse>("app_bootstrap_snapshot", {
+      initialThreadsLimit,
+      initialMessagesLimit,
+    });
+  },
   async authStatus(): Promise<AuthStatusResponse> {
     if (!isTauri()) return { status: "needs_qr" };
     return invoke<AuthStatusResponse>("auth_get_status");
@@ -1434,11 +1474,36 @@ export const bridge = {
     }
     return invoke<string>("read_attachment_image_data_url", { filePath: trimmed });
   },
+  async getAttachmentLimits(): Promise<ShareFileLimitsDto> {
+    if (!isTauri()) {
+      return {
+        ...DEFAULT_SHARE_FILE_LIMITS,
+        restricted_ext: [...DEFAULT_SHARE_FILE_LIMITS.restricted_ext],
+      };
+    }
+    const raw = await invoke<ShareFileLimitsDto>("attachment_get_limits");
+    return normalizeShareFileLimits(raw);
+  },
+  async cancelAttachmentUpload(uploadId: string): Promise<boolean> {
+    if (!isTauri()) {
+      return false;
+    }
+    return invoke<boolean>("attachment_cancel_upload", { uploadId });
+  },
+  async onUploadProgress(cb: (payload: UploadProgressPayload) => void): Promise<() => void> {
+    if (!isTauri()) {
+      return () => {};
+    }
+    return listen<UploadProgressPayload>("core://upload-progress", (event) => {
+      cb(event.payload);
+    });
+  },
   async sendAttachmentPath(
     threadId: string,
     filePath: string,
     caption: string,
     attempt = 0,
+    uploadId?: string,
   ): Promise<MessageDto> {
     if (!isTauri()) {
       const fileName = filePath.split(/[\\/]/).pop() || "attachment.bin";
@@ -1472,6 +1537,42 @@ export const bridge = {
       filePath,
       caption,
       attempt,
+      uploadId: uploadId ?? null,
+    });
+  },
+  async sendVoiceMessage(
+    threadId: string,
+    audioBase64: string,
+    mimeType: string,
+    durationMs?: number,
+  ): Promise<MessageDto> {
+    if (!isTauri()) {
+      const safeMime = (mimeType || "audio/mp4").split(";")[0].trim() || "audio/mp4";
+      const msg: MessageDto = {
+        msg_id: `preview-voice-${Date.now()}`,
+        thread_id: threadId,
+        sender_id: "me",
+        sender_name: "Bạn",
+        text: "[Tin nhắn thoại]",
+        msg_type: "chat.voice",
+        ts: Date.now(),
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: null,
+        reactions: [],
+        attachment_url: audioBase64 ? `data:${safeMime};base64,${audioBase64}` : null,
+        attachment_name: "voice.m4a",
+      };
+      DEMO_MESSAGES[threadId] = [...(DEMO_MESSAGES[threadId] ?? []), msg];
+      touchDemoThread(threadId, msg.text, msg.ts);
+      return msg;
+    }
+    return invoke<MessageDto>("message_send_voice", {
+      threadId,
+      audioBase64,
+      mimeType,
+      durationMs: durationMs ?? null,
     });
   },
   async sendRawAttachment(
@@ -1608,6 +1709,25 @@ export const bridge = {
       targetLang: targetLang ?? null,
       provider: provider ?? null,
       forceRefresh,
+    });
+  },
+  async translateDraftText(
+    text: string,
+    targetLang: string,
+    provider?: TranslateProvider,
+  ): Promise<DraftTranslationResult> {
+    if (!isTauri()) {
+      const lang = (targetLang || DEMO_TRANSLATE_CONFIG.target_lang || "EN").trim().toUpperCase();
+      return {
+        translated_text: `[Demo -> ${lang}] ${text}`,
+        detected_source_lang: "AUTO",
+        provider: provider ?? DEMO_TRANSLATE_CONFIG.provider,
+      };
+    }
+    return invoke<DraftTranslationResult>("translate_draft_text", {
+      text,
+      targetLang,
+      provider: provider ?? null,
     });
   },
   async clearTranslateCache(msgIds?: string[], targetLang?: string): Promise<number> {
@@ -3475,11 +3595,19 @@ export const bridge = {
     }
     return invoke<AiSummaryDto>("ai_summarize_unread", { threadId });
   },
-  async aiTranslateText(text: string, targetLang: string): Promise<string> {
+  async aiTranslateText(
+    text: string,
+    targetLang: string,
+    tone?: DraftTranslateTone,
+  ): Promise<string> {
     if (!isTauri()) {
-      return `[AI Demo -> ${targetLang}] ${text}`;
+      return `[AI Demo${tone === "polite" ? " (Polite)" : ""} -> ${targetLang}] ${text}`;
     }
-    return invoke<string>("ai_translate_text", { text, targetLang });
+    return invoke<string>("ai_translate_text", {
+      text,
+      targetLang,
+      tone: tone ?? null,
+    });
   },
   async onAiStreamDelta(handler: (ev: AiStreamDeltaEvent) => void): Promise<() => void> {
     if (!isTauri()) {

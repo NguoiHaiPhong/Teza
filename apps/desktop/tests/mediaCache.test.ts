@@ -11,7 +11,9 @@ import {
   isDataMediaUrl,
   isDataUrl,
   isExplicitFileMessageType,
+  isExternalLinkMessage,
   isExternalLinkMessageType,
+  isExternalWebPageUrl,
   isRemoteMediaUrl,
   isTezaMediaUrl,
   normalizeMediaRequestUrl,
@@ -327,4 +329,66 @@ test("buildTezaMediaUrl passes data:/blob:/existing teza-media unchanged and blo
 test("getMediaProtocolToken returns null outside Tauri runtime", async () => {
   const token = await getMediaProtocolToken();
   assert.equal(token, null);
+});
+
+test("isExternalWebPageUrl and isExternalLinkMessage prevent Zalo links from rendering as images", () => {
+  assert.equal(isExternalWebPageUrl("https://openrouter.ai/workspaces/default/activity"), true);
+  assert.equal(isExternalWebPageUrl("https://caffeine.ai/"), true);
+  assert.equal(
+    isExternalWebPageUrl("https://photo-stal-19.zdn.vn/no/abc/2HGb6FObx.jpg"),
+    false,
+  );
+  assert.equal(isExternalWebPageUrl("https://example.com/photo.jpg"), false);
+  assert.equal(isExternalWebPageUrl("image.jpg"), false);
+
+  // Mislabeled webchat / chat.photo carrying external link in attachment_name
+  assert.equal(
+    isExternalLinkMessage({
+      msg_type: "webchat",
+      attachment_url: "https://photo-stal-19.zdn.vn/no/abc/2HGb6FOpenRouter.jpg",
+      attachment_name: "https://openrouter.ai/workspaces/default/activity",
+    }),
+    true,
+  );
+  assert.equal(
+    isExternalLinkMessage({
+      msg_type: "chat.photo",
+      attachment_url: "https://openrouter.ai/workspaces/default/activity",
+      attachment_name: "image.jpg",
+    }),
+    true,
+  );
+  assert.equal(
+    isExternalLinkMessage({
+      msg_type: "chat.url",
+      attachment_url: "https://photo-stal-19.zdn.vn/no/abc/thumb.jpg",
+      attachment_name: "OpenRouter",
+    }),
+    true,
+  );
+  // Real Zalo photo stays a photo
+  assert.equal(
+    isExternalLinkMessage({
+      msg_type: "chat.photo",
+      attachment_url: "https://photo-stal-17.zdn.vn/no/jpg/5c88eb5a/2aOboREX.jpg",
+      attachment_name: "image.jpg",
+    }),
+    false,
+  );
+  // Cached chat.recommended link without thumbnail still yields open_external action
+  assert.equal(
+    classifyNonMediaAttachment({
+      msg_type: "chat.recommended",
+      attachment_url: null,
+      attachment_name: "https://caffeine.ai/",
+    }),
+    "open_external",
+  );
+  // Zalo CDN birthday ecard graphic URL is NOT an external web page URL
+  assert.equal(
+    isExternalWebPageUrl(
+      "https://res-zalo.zadn.vn/upload/media/2020/2/7/2x_ecardsn_1581058405234_716426.png",
+    ),
+    false,
+  );
 });

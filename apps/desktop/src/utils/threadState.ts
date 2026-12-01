@@ -487,9 +487,16 @@ export function getDisplayBodyText(
   const isFile = t.includes("file") || t === "19" || t === "share.file";
   const isExternalLinkOrCard =
     t === "chat.link" ||
+    t === "chat.link.new" ||
     t === "link" ||
+    t === "link.preview" ||
     t === "38" ||
     t.endsWith(".link") ||
+    t === "chat.url" ||
+    t === "share.url" ||
+    t === "url" ||
+    t.endsWith(".url") ||
+    t === "chat.web" ||
     t === "chat.location" ||
     t === "chat.location.new" ||
     t === "location" ||
@@ -502,6 +509,17 @@ export function getDisplayBodyText(
   if (hasAtt && isPhoto && raw === "[Hình ảnh]") return "";
   if (hasAtt && isVideo && raw === "[Video]") return "";
   if (hasAtt && isVoice && raw === "[Tin nhắn thoại]") return "";
+
+  if (t === "chat.ecard" || t === "ecard") {
+    const ZALO_ECARD_ASSET_LINE_RE =
+      /^https?:\/\/[^/\s]+\.(?:zdn\.vn|zadn\.vn)\/[^\s]*\.(?:png|jpe?g|webp|gif|bmp|avif)(?:[?#][^\s]*)?$/i;
+    const cleaned = raw
+      .split(/\r?\n/)
+      .filter((line) => !ZALO_ECARD_ASSET_LINE_RE.test(line.trim()))
+      .join("\n")
+      .trim();
+    return cleaned;
+  }
 
   if (isExternalLinkOrCard) {
     return raw;

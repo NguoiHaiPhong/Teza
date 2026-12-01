@@ -140,6 +140,7 @@ export const en: Record<TranslationKey, string> = {
 
   stickerAlt: "Sticker",
   photoAlt: "Image",
+  ecardAlt: "E-card",
   clickToDownloadFile: "Click to save file",
   attachedFileTitle: "Attachment",
   attachedFileHint: "Attachment · Click to save",
@@ -1388,4 +1389,88 @@ export const en: Record<TranslationKey, string> = {
   hiddenChatPinChangeBtn: "Change PIN",
   hiddenChatPinResetBtn: "Reset PIN & unhide all",
   hiddenChatPinResetConfirmPrompt: "Unhide all conversations and clear the PIN?",
+
+  // Dynamic large file upload & progress (Gói 3)
+  composerAttachTitleDynamic: "Attach files or images (up to {limit})",
+  composerAttachmentTooLargeDynamicError: "File \"{name}\" is too large ({size}, max {limit})",
+  composerAttachmentRestrictedExtError:
+    "File type .{ext} cannot be sent directly. Please compress it into a .zip archive and try again.",
+  uploadProgressUploading: "Uploading",
+  uploadProgressFinalizing: "Finalizing...",
+  uploadProgressCancelTitle: "Cancel upload",
+  uploadProgressCancelled: "Upload cancelled",
+
+  // Voice recorder (Gói 4)
+  composerVoiceRecordTitle: "Record voice message",
+  voiceRecorderRecording: "Recording",
+  voiceRecorderPaused: "Paused",
+  voiceRecorderPreview: "Preview before sending",
+  voiceRecorderSending: "Sending voice message...",
+  voiceRecorderInitializing: "Connecting microphone...",
+  voiceRecorderMaxDurationHint: "Maximum duration 05:00 reached",
+  voiceRecorderTooShort: "Recording is too short (minimum 0.4s)",
+  voiceRecorderTooLarge: "Voice message exceeds the 25 MB limit.",
+  voiceRecorderEmpty: "No audio data was captured. Please try again.",
+  voiceRecorderCancelTitle: "Cancel and discard recording (Esc)",
+  voiceRecorderPauseTitle: "Pause recording",
+  voiceRecorderResumeTitle: "Resume recording",
+  voiceRecorderStopTitle: "Stop to preview",
+  voiceRecorderSendTitle: "Send voice message",
+  voiceRecorderRetry: "Retry",
+  voiceRecorderClose: "Close",
+  voiceRecorderAudioPreview: "Play back recorded voice message",
+  voiceRecorderErrDeniedTitle: "Microphone permission denied",
+  voiceRecorderErrDeniedHint:
+    "Allow Teza to access your microphone in Windows Settings > Privacy & security > Microphone, then click Retry.",
+  voiceRecorderErrNotFoundTitle: "No microphone found",
+  voiceRecorderErrNotFoundHint:
+    "Check that a microphone is connected and selected as the default input device on your PC.",
+  voiceRecorderErrBusyTitle: "Microphone is in use by another app",
+  voiceRecorderErrBusyHint:
+    "Close other apps or calls using the microphone, then click Retry.",
+  voiceRecorderErrUnsupportedTitle: "Direct voice recording is not supported",
+  voiceRecorderErrUnsupportedHint:
+    "This WebView does not support MediaRecorder or getUserMedia.",
+  voiceRecorderErrGenericTitle: "Unable to start recording",
+  voiceRecorderErrGenericHint:
+    "An error occurred while initializing the microphone. Check your audio device and try again.",
+
+  // Pre-send draft translation
+  composerDraftTranslateTitle: "Translate draft before sending (Ctrl+Shift+T)",
+  draftTranslateRegionLabel: "Translate message before sending",
+  draftTranslateTitle: "Pre-send translate",
+  draftTranslateTargetLang: "Target language",
+  draftTranslateEngineAriaLabel: "Translation engine",
+  draftTranslateToneAriaLabel: "AI translation tone",
+  draftTranslateEngineDeepl: "DeepL",
+  draftTranslateEngineAi: "AI",
+  draftTranslateAiBlockedRelay:
+    "AI translation is blocked while Corporate Relay is enabled (use DeepL)",
+  draftTranslateAiNotConfigured: "AI Assistant is off — open Settings to enable",
+  draftTranslateDeeplNotConfigured: "DeepL API key not configured — open Translation settings",
+  draftTranslateToneNatural: "Natural",
+  draftTranslateTonePolite: "Polite",
+  draftTranslateBtn: "Translate",
+  draftTranslateRetranslate: "Retranslate",
+  draftTranslateRetranslateOutdated: "Draft changed · Retranslate",
+  draftTranslateOutdatedHint: "Original text changed since the last translation",
+  draftTranslateClose: "Close translation bar",
+  draftTranslateLoading: "Translating...",
+  draftTranslatePlaceholder:
+    "Translation appears here — you can edit before sending...",
+  draftTranslateEmptyHint: "Type a message to translate before sending.",
+  draftTranslateDeeplMissing: "DeepL API key is not configured for message translation.",
+  draftTranslateAiMissing:
+    "AI Assistant is disabled. Enable AI Assistant in Settings to use AI translation.",
+  draftTranslateAiBlockedRelayError:
+    "AI translation is unavailable while Corporate Relay is active. Please switch to DeepL.",
+  draftTranslateOpenSettings: "Open Settings",
+  draftTranslateSendBtn: "Send translation",
+  draftTranslateSendBilingualBtn: "Send bilingual",
+  draftTranslateSendBilingualTooltip:
+    "Send both the translation and the original text below in parentheses",
+  draftTranslateReplaceBtn: "Replace draft",
+  draftTranslateReplaceTooltip: "Insert the translation into the composer (undoable)",
+  draftTranslateUndoNotice: "Draft replaced with translation",
+  draftTranslateUndoBtn: "Undo",
 };

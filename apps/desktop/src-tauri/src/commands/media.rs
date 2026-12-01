@@ -2,8 +2,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ use zalo_core::chat::messaging;
 use zalo_core::chat::{MessageDto, ThreadKind};
 use zalo_core::data_dir::StoragePaths;
 use zalo_core::media_vault::{constant_time_eq, MediaVault, MediaVaultConfig};
-use zalo_core::session::{is_forbidden_svg_mime, MediaDownloadError};
+use zalo_core::session::{is_forbidden_svg_mime, MediaDownloadError, ShareFileLimits};
 use zalo_core::store::{MediaObjectRecord, MediaVaultStatsDto};
 
 use crate::commands::chat::persist_and_emit_sent_message;
@@ -23,23 +24,58 @@ use crate::file_dialog;
 use crate::runtime::{
     chrono_now_ms, clear_expired_session, expired_code, extract_invoke_body_bytes,
     main_window_hwnd, AppState, AttachmentMetaDto, StagedRawUpload, TempFileGuard,
-    MAX_STAGED_RAW_UPLOADS, STAGED_RAW_UPLOAD_TTL_MS,
+    UploadProgressPayload, MAX_STAGED_RAW_UPLOADS, STAGED_RAW_UPLOAD_TTL_MS,
 };
 use crate::webapp_accounts;
 
-pub(crate) fn attachment_meta_from_path(path: &std::path::Path) -> Result<AttachmentMetaDto, String> {
+/// Outgoing attachments larger than 100 MiB skip MediaVault auto-ingest so sending
+/// e.g. an 800 MB archive never duplicates 800 MB into local vault storage.
+pub(crate) const MEDIA_VAULT_AUTO_INGEST_MAX_BYTES: u64 = 100 * 1024 * 1024;
+
+pub(crate) fn should_auto_ingest_outgoing_attachment(size_bytes: u64) -> bool {
+    size_bytes > 0 && size_bytes <= MEDIA_VAULT_AUTO_INGEST_MAX_BYTES
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShareFileLimitsDto {
+    pub max_size_mb: u64,
+    pub max_bytes: u64,
+    pub chunk_size_bytes: usize,
+    pub max_file: usize,
+    pub restricted_ext: Vec<String>,
+}
+
+impl From<ShareFileLimits> for ShareFileLimitsDto {
+    fn from(limits: ShareFileLimits) -> Self {
+        let norm = limits.normalized();
+        Self {
+            max_size_mb: norm.max_size_mb,
+            max_bytes: norm.max_bytes(),
+            chunk_size_bytes: norm.chunk_size_bytes,
+            max_file: norm.max_file,
+            restricted_ext: norm.restricted_ext,
+        }
+    }
+}
+
+pub(crate) fn attachment_meta_from_path_with_limits(
+    path: &std::path::Path,
+    limits: &ShareFileLimits,
+) -> Result<AttachmentMetaDto, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("Không đọc được tệp: {e}"))?;
     if !meta.is_file() {
         return Err("Đường dẫn không phải tệp hợp lệ".into());
     }
     let size_bytes = meta.len();
-    messaging::validate_attachment_size(size_bytes).map_err(|e| e.to_string())?;
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.trim().is_empty())
         .unwrap_or("attachment.bin")
         .to_string();
+    messaging::validate_attachment_extension(&file_name, limits).map_err(|e| e.to_string())?;
+    messaging::validate_attachment_size_with_limits(size_bytes, limits)
+        .map_err(|e| e.to_string())?;
     let is_image = messaging::is_image_extension(&file_name);
     Ok(AttachmentMetaDto {
         path: path.to_string_lossy().into_owned(),
@@ -128,7 +164,11 @@ pub(crate) async fn pick_attachment_file(
     let Some(path) = selected else {
         return Ok(None);
     };
-    let meta = attachment_meta_from_path(&path)?;
+    let limits = {
+        let sess = state.session.lock().await;
+        sess.sharefile_limits()
+    };
+    let meta = attachment_meta_from_path_with_limits(&path, &limits)?;
     {
         let mut approved = state
             .approved_attachment_paths
@@ -151,9 +191,13 @@ pub(crate) async fn pick_attachment_files(
     if paths.is_empty() {
         return Ok(Vec::new());
     }
+    let limits = {
+        let sess = state.session.lock().await;
+        sess.sharefile_limits()
+    };
     let mut out = Vec::with_capacity(paths.len());
     for path in paths {
-        let meta = attachment_meta_from_path(&path)?;
+        let meta = attachment_meta_from_path_with_limits(&path, &limits)?;
         {
             let mut approved = state
                 .approved_attachment_paths
@@ -865,12 +909,125 @@ pub(crate) async fn inspect_attachment_path(
             .unwrap_or_else(|e| e.into_inner());
         validate_approved_attachment_path(&approved, Path::new(&file_path))?
     };
-    let mut meta = attachment_meta_from_path(&canonical)?;
+    let limits = {
+        let sess = state.session.lock().await;
+        sess.sharefile_limits()
+    };
+    let mut meta = attachment_meta_from_path_with_limits(&canonical, &limits)?;
     let display = file_dialog::normalize_os_display_path(&canonical);
     if display.to_string_lossy().len() < 240 {
         meta.path = display.to_string_lossy().into_owned();
     }
     Ok(meta)
+}
+
+#[tauri::command]
+pub(crate) async fn attachment_get_limits(
+    state: State<'_, AppState>,
+) -> Result<ShareFileLimitsDto, String> {
+    let limits = {
+        let sess = state.session.lock().await;
+        sess.sharefile_limits()
+    };
+    Ok(ShareFileLimitsDto::from(limits))
+}
+
+pub(crate) async fn signal_upload_cancel_flag(
+    flags: &Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    upload_id: &str,
+) -> bool {
+    let clean_id = upload_id.trim();
+    if clean_id.is_empty() {
+        return false;
+    }
+    let map = flags.lock().await;
+    if let Some(flag) = map.get(clean_id) {
+        flag.store(true, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn attachment_cancel_upload(
+    state: State<'_, AppState>,
+    upload_id: String,
+) -> Result<bool, String> {
+    Ok(signal_upload_cancel_flag(&state.upload_cancel_flags, &upload_id).await)
+}
+
+pub(crate) struct UploadCancelGuard {
+    flags: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    upload_id: String,
+    flag: Arc<AtomicBool>,
+    disarmed: bool,
+}
+
+impl UploadCancelGuard {
+    pub(crate) async fn register(
+        flags: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
+        upload_id: String,
+    ) -> (Self, Arc<AtomicBool>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut map = flags.lock().await;
+            if let Some(prev) = map.insert(upload_id.clone(), flag.clone()) {
+                prev.store(true, Ordering::Release);
+            }
+        }
+        (
+            Self {
+                flags,
+                upload_id,
+                flag: flag.clone(),
+                disarmed: false,
+            },
+            flag,
+        )
+    }
+
+    pub(crate) async fn cleanup(mut self) {
+        self.disarmed = true;
+        let mut map = self.flags.lock().await;
+        if map
+            .get(&self.upload_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.flag))
+        {
+            map.remove(&self.upload_id);
+        }
+    }
+}
+
+impl Drop for UploadCancelGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Ok(mut map) = self.flags.try_lock() {
+            if map
+                .get(&self.upload_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.flag))
+            {
+                map.remove(&self.upload_id);
+            }
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let flags = self.flags.clone();
+            let upload_id = self.upload_id.clone();
+            let flag = self.flag.clone();
+            handle.spawn(async move {
+                let mut map = flags.lock().await;
+                if map
+                    .get(&upload_id)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &flag))
+                {
+                    map.remove(&upload_id);
+                }
+            });
+        }
+    }
 }
 
 /// Non-image Zalo `asyncfile/msg` does not accept a `desc` caption field; when the user attached
@@ -912,7 +1069,7 @@ pub(crate) async fn dispatch_file_companion_caption(
                 return Err(reason);
             }
             eprintln!(
-                "[litechat][file] companion caption send failed (thread={thread_id}): {e}"
+                "[teza][file] companion caption send failed (thread={thread_id}): {e}"
             );
             Ok(())
         }
@@ -927,6 +1084,7 @@ pub(crate) async fn message_send_attachment_path(
     file_path: String,
     caption: String,
     attempt: Option<usize>,
+    upload_id: Option<String>,
 ) -> Result<MessageDto, String> {
     if file_path.trim().is_empty() {
         return Err("Đường dẫn tệp trống".into());
@@ -938,7 +1096,27 @@ pub(crate) async fn message_send_attachment_path(
             .unwrap_or_else(|e| e.into_inner());
         validate_approved_attachment_path(&approved, Path::new(&file_path))?
     };
-    let meta = attachment_meta_from_path(&path)?;
+
+    let auth_epoch = state.account.current_epoch();
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    let limits = sess_snapshot.sharefile_limits();
+    let meta = attachment_meta_from_path_with_limits(&path, &limits)?;
+
+    let clean_upload_id = upload_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let (cancel_guard, cancel_flag) = if let Some(ref uid) = clean_upload_id {
+        let (guard, flag) =
+            UploadCancelGuard::register(state.upload_cancel_flags.clone(), uid.clone()).await;
+        (Some(guard), Some(flag))
+    } else {
+        (None, None)
+    };
 
     let kind = {
         let store = state.store.lock().await;
@@ -948,10 +1126,6 @@ pub(crate) async fn message_send_attachment_path(
             .flatten()
             .unwrap_or(ThreadKind::Direct)
     };
-    let sess_snapshot = {
-        let sess = state.session.lock().await;
-        sess.clone_shallow()
-    };
 
     let attempt_idx = attempt.unwrap_or(0);
     let send_opts = messaging::AttachmentSendOptions {
@@ -960,44 +1134,120 @@ pub(crate) async fn message_send_attachment_path(
         allow_single_shot_fallback: attempt_idx >= 2,
     };
 
-    let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_attachment_file_with_options(
+    let app_prog = app.clone();
+    let upload_id_prog = clean_upload_id.clone();
+    let thread_id_prog = thread_id.clone();
+    let file_name_prog = meta.file_name.clone();
+    let throttle_state = Arc::new(std::sync::Mutex::new((None::<Instant>, String::new())));
+
+    let send_result = if sess_snapshot.is_authenticated() {
+        messaging::send_attachment_file_with_progress(
             &sess_snapshot,
             &thread_id,
             kind,
             &path,
             &caption,
             send_opts,
+            cancel_flag,
+            move |bytes_sent, total_bytes, stage| {
+                let Some(ref uid) = upload_id_prog else {
+                    return;
+                };
+                let should_emit = {
+                    let mut guard = throttle_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let stage_changed = guard.1 != stage;
+                    let boundary = bytes_sent == 0 || bytes_sent >= total_bytes;
+                    let interval_elapsed = guard
+                        .0
+                        .is_none_or(|last| last.elapsed() >= Duration::from_millis(100));
+                    if stage_changed || boundary || interval_elapsed {
+                        guard.0 = Some(Instant::now());
+                        if stage_changed {
+                            guard.1.clear();
+                            guard.1.push_str(stage);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_emit {
+                    let _ = app_prog.emit(
+                        "core://upload-progress",
+                        UploadProgressPayload {
+                            upload_id: uid.clone(),
+                            thread_id: thread_id_prog.clone(),
+                            file_name: file_name_prog.clone(),
+                            bytes_sent,
+                            total_bytes,
+                            stage: stage.to_string(),
+                        },
+                    );
+                }
+            },
         )
         .await
-        {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!(
-                    "[litechat][attachment] message_send_attachment_path failed (attempt={}, size={}, is_image={}): {e}",
-                    attempt_idx, meta.size_bytes, meta.is_image
-                );
-                if let Some(code) = expired_code(&e) {
-                    let reason = format!(
-                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
-                    );
-                    clear_expired_session(
-                        &app,
-                        &state.session,
-                        Some(&state.ws_task),
-                        &state.paths,
-                        reason.clone(),
-                        true,
-                    )
-                    .await;
-                    return Err(reason);
-                }
-                return Err(format!("Gửi tệp thất bại: {e}"));
-            }
-        }
     } else {
-        local_demo_attachment_message(&thread_id, &meta.file_name, &caption)
+        Ok(local_demo_attachment_message(
+            &thread_id,
+            &meta.file_name,
+            &caption,
+        ))
     };
+
+    if let Some(guard) = cancel_guard {
+        guard.cleanup().await;
+    }
+
+    let msg = match send_result {
+        Ok(m) => m,
+        Err(e) => {
+            if messaging::is_upload_cancelled_error(&e) {
+                return Err(messaging::UPLOAD_CANCELLED_ERR.to_string());
+            }
+            eprintln!(
+                "[teza][attachment] message_send_attachment_path failed (attempt={}, size={}, is_image={}): {e}",
+                attempt_idx, meta.size_bytes, meta.is_image
+            );
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            return Err(format!("Gửi tệp thất bại: {e}"));
+        }
+    };
+
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Phiên đăng nhập đã thay đổi, hủy lưu tệp đính kèm.".into());
+    }
+
+    // Guard MediaVault auto-ingest with `<= 100 MiB` threshold so sending e.g. an 800 MB file
+    // never duplicates 800 MB into MediaVault local storage.
+    if !should_auto_ingest_outgoing_attachment(meta.size_bytes) {
+        let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
+        dispatch_file_companion_caption(
+            &app,
+            &state,
+            &sess_snapshot,
+            &thread_id,
+            kind,
+            &saved.msg_type,
+            &caption,
+        )
+        .await?;
+        return Ok(saved);
+    }
 
     let vault = state.media_vault.read().await.clone();
     let media_kind = infer_media_kind_for_attachment(&meta.file_name, &msg.msg_type);
@@ -1024,9 +1274,12 @@ pub(crate) async fn message_send_attachment_path(
             )
             .await
         {
-            if obj.cloud_file_id.is_none() {
+            if state.account.current_epoch() == auth_epoch && obj.cloud_file_id.is_none() {
                 state.gdrive.notify_sync();
             }
+        }
+        if state.account.current_epoch() != auth_epoch {
+            return Err("Phiên đăng nhập đã thay đổi, hủy lưu tệp đính kèm.".into());
         }
         let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
         dispatch_file_companion_caption(
@@ -1045,8 +1298,12 @@ pub(crate) async fn message_send_attachment_path(
     let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
     let store_arc = state.store.clone();
     let gdrive_arc = state.gdrive.clone();
+    let account_epoch_arc = state.account.account_epoch.clone();
     let src_path = path;
     tauri::async_runtime::spawn(async move {
+        if account_epoch_arc.load(Ordering::Acquire) != auth_epoch {
+            return;
+        }
         if let Ok(obj) = vault
             .ingest_local_file(
                 &store_arc,
@@ -1059,7 +1316,8 @@ pub(crate) async fn message_send_attachment_path(
             )
             .await
         {
-            if obj.cloud_file_id.is_none() {
+            if account_epoch_arc.load(Ordering::Acquire) == auth_epoch && obj.cloud_file_id.is_none()
+            {
                 gdrive_arc.notify_sync();
             }
         }
@@ -1075,6 +1333,410 @@ pub(crate) async fn message_send_attachment_path(
     )
     .await?;
 
+    Ok(saved)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VoiceAudioContainer {
+    M4aMp4,
+    Webm,
+    Ogg,
+    Wav,
+    Unsupported,
+}
+
+impl VoiceAudioContainer {
+    fn temp_input_ext(self) -> Option<&'static str> {
+        match self {
+            Self::Webm => Some("webm"),
+            Self::Ogg => Some("ogg"),
+            Self::Wav => Some("wav"),
+            Self::M4aMp4 | Self::Unsupported => None,
+        }
+    }
+}
+
+pub(crate) fn is_m4a_mp4_audio_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if !(12..=4096).contains(&box_size) {
+        return false;
+    }
+    let major = &bytes[8..12];
+    !matches!(
+        major,
+        b"avif"
+            | b"avis"
+            | b"heic"
+            | b"heix"
+            | b"hevc"
+            | b"hevx"
+            | b"heim"
+            | b"heis"
+            | b"mif1"
+            | b"msf1"
+    )
+}
+
+pub(crate) fn sniff_voice_audio_container(bytes: &[u8]) -> VoiceAudioContainer {
+    if is_m4a_mp4_audio_bytes(bytes) {
+        return VoiceAudioContainer::M4aMp4;
+    }
+    if bytes.len() >= 4 && bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return VoiceAudioContainer::Webm;
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        return VoiceAudioContainer::Ogg;
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return VoiceAudioContainer::Wav;
+    }
+    VoiceAudioContainer::Unsupported
+}
+
+pub(crate) fn decode_voice_base64(raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Dữ liệu tin nhắn thoại trống".into());
+    }
+    let payload = if trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        let Some((meta, b64)) = trimmed[5..].split_once(',') else {
+            return Err("Dữ liệu tin nhắn thoại base64 không hợp lệ".into());
+        };
+        if !meta.to_ascii_lowercase().ends_with(";base64") {
+            return Err("Chỉ hỗ trợ dữ liệu tin nhắn thoại dạng base64".into());
+        }
+        b64.trim()
+    } else {
+        trimmed
+    };
+    if payload.is_empty() {
+        return Err("Dữ liệu tin nhắn thoại trống".into());
+    }
+    let max_bytes = messaging::MAX_VOICE_BYTES as usize;
+    let max_b64_len = max_bytes.div_ceil(3).saturating_mul(4);
+    if payload.len() > max_b64_len {
+        return Err("Tin nhắn thoại vượt quá giới hạn tối đa 25 MB".into());
+    }
+    let bytes = B64_STANDARD
+        .decode(payload)
+        .map_err(|e| format!("Dữ liệu âm thanh base64 không hợp lệ: {e}"))?;
+    messaging::validate_voice_bytes(&bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+fn resolve_ffmpeg_executable() -> Option<PathBuf> {
+    #[cfg(windows)]
+    const BIN_NAME: &str = "ffmpeg.exe";
+    #[cfg(not(windows))]
+    const BIN_NAME: &str = "ffmpeg";
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(dir) = exe_path.parent() {
+            for rel in [
+                PathBuf::from(BIN_NAME),
+                PathBuf::from("resources").join(BIN_NAME),
+                PathBuf::from("binaries").join(BIN_NAME),
+            ] {
+                let cand = dir.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(BIN_NAME);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+const MAX_FFMPEG_STDERR_BYTES: usize = 16 * 1024;
+
+fn drain_bounded_reader<R: std::io::Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if captured.len() < max_bytes {
+                    let remaining = max_bytes - captured.len();
+                    captured.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+        }
+    }
+    captured
+}
+
+async fn transcode_voice_to_m4a(
+    storage_root: &Path,
+    input_bytes: Vec<u8>,
+    container: VoiceAudioContainer,
+) -> Result<Vec<u8>, String> {
+    let ext = container.temp_input_ext().ok_or_else(|| {
+        "Định dạng âm thanh không được hỗ trợ để chuyển đổi sang .m4a".to_string()
+    })?;
+    let ffmpeg_exe = resolve_ffmpeg_executable().ok_or_else(|| {
+        "Trình duyệt WebView2 hiện tại ghi âm ở định dạng WebM/Ogg cần chuyển đổi sang .m4a, nhưng không tìm thấy FFmpeg trên máy. Vui lòng cập nhật Microsoft Edge WebView2 Runtime hoặc cài đặt FFmpeg vào PATH.".to_string()
+    })?;
+
+    let tmp_dir = storage_root.join("tmp_uploads");
+    zalo_core::data_dir::ensure_private_dir(&tmp_dir)
+        .map_err(|e| format!("Không tạo được thư mục chuyển đổi âm thanh tạm: {e}"))?;
+
+    let now_ms = chrono_now_ms();
+    let seq = STAGED_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let in_path = tmp_dir.join(format!("voice-in-{now_ms}-{pid}-{seq}.{ext}"));
+    let out_path = tmp_dir.join(format!("voice-out-{now_ms}-{pid}-{seq}.m4a"));
+
+    let m4a_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        use std::process::{Command, Stdio};
+
+        // Keep temp guards inside `spawn_blocking` so input/output files are ONLY unlinked
+        // AFTER `ffmpeg` has exited or been killed + reaped (avoiding Windows file-lock leaks).
+        let in_guard = TempFileGuard::new(in_path);
+        let out_guard = TempFileGuard::new(out_path);
+
+        std::fs::write(in_guard.path(), &input_bytes)
+            .map_err(|e| format!("Không ghi được tệp âm thanh tạm: {e}"))?;
+
+        let mut cmd = Command::new(&ffmpeg_exe);
+        cmd.args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+        ])
+        .arg(in_guard.path())
+        .args([
+            "-vn",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-ac",
+            "1",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(out_guard.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Không thể khởi chạy FFmpeg để chuyển đổi âm thanh: {e}"))?;
+
+        // Drain `stderr` concurrently on a helper thread (capped to 16 KiB in RAM) so corrupt
+        // WebM/Ogg inputs producing >4 KiB of decoder diagnostics never deadlock on Windows pipes.
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            std::thread::spawn(move || drain_bounded_reader(stderr, MAX_FFMPEG_STDERR_BYTES))
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(h) = stderr_handle {
+                            let _ = h.join();
+                        }
+                        return Err("Hết thời gian chuyển đổi tin nhắn thoại sang .m4a".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!("Lỗi theo dõi tiến trình FFmpeg: {e}"));
+                }
+            }
+        };
+
+        let err_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            let snippet = err_text.trim();
+            if snippet.is_empty() {
+                return Err(format!(
+                    "Chuyển đổi âm thanh sang .m4a thất bại (mã thoát {status})"
+                ));
+            }
+            let short: String = snippet.chars().take(200).collect();
+            return Err(format!("Chuyển đổi âm thanh sang .m4a thất bại: {short}"));
+        }
+
+        let bytes = std::fs::read(out_guard.path())
+            .map_err(|e| format!("Không đọc được tệp .m4a sau khi chuyển đổi: {e}"))?;
+        drop(in_guard);
+        drop(out_guard);
+        Ok(bytes)
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ chuyển đổi âm thanh: {e}"))??;
+
+    messaging::validate_voice_bytes(&m4a_bytes).map_err(|e| e.to_string())?;
+    if !is_m4a_mp4_audio_bytes(&m4a_bytes) {
+        return Err("Tệp .m4a sau khi chuyển đổi không đúng định dạng MP4/M4A".into());
+    }
+    Ok(m4a_bytes)
+}
+
+#[tauri::command]
+pub(crate) async fn message_send_voice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    audio_base64: String,
+    mime_type: String,
+    duration_ms: Option<u64>,
+) -> Result<MessageDto, String> {
+    let tid_trimmed = thread_id.trim().to_string();
+    if tid_trimmed.is_empty() {
+        return Err("Thiếu mã hội thoại".into());
+    }
+    let _ = (mime_type.trim(), duration_ms);
+    let auth_epoch = state.account.current_epoch();
+
+    let raw_bytes = decode_voice_base64(&audio_base64)?;
+    let container = sniff_voice_audio_container(&raw_bytes);
+    let m4a_bytes = match container {
+        VoiceAudioContainer::M4aMp4 => raw_bytes,
+        VoiceAudioContainer::Webm | VoiceAudioContainer::Ogg | VoiceAudioContainer::Wav => {
+            transcode_voice_to_m4a(&state.paths.root, raw_bytes, container).await?
+        }
+        VoiceAudioContainer::Unsupported => {
+            return Err(
+                "Định dạng âm thanh không được hỗ trợ (chỉ hỗ trợ M4A/MP4, WebM, Ogg hoặc WAV)"
+                    .into(),
+            );
+        }
+    };
+
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Phiên đăng nhập đã thay đổi, hủy gửi tin nhắn thoại.".into());
+    }
+
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .get_thread_kind(&tid_trimmed)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+
+    let msg = if sess_snapshot.is_authenticated() {
+        match messaging::send_voice_bytes(&sess_snapshot, &tid_trimmed, kind, &m4a_bytes).await {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!(
+                    "[teza][voice] message_send_voice failed (thread={tid_trimmed}, size={}): {e}",
+                    m4a_bytes.len()
+                );
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Gửi tin nhắn thoại thất bại: {e}"));
+            }
+        }
+    } else {
+        let now_ms = chrono_now_ms();
+        MessageDto {
+            msg_id: format!("local-{now_ms}"),
+            cli_msg_id: None,
+            thread_id: tid_trimmed.clone(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: "[Tin nhắn thoại]".into(),
+            msg_type: "chat.voice".into(),
+            ts: now_ms,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: Some("voice.m4a".into()),
+        }
+    };
+
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Phiên đăng nhập đã thay đổi, hủy lưu tin nhắn thoại.".into());
+    }
+
+    let vault = state.media_vault.read().await.clone();
+    let url_opt = msg.attachment_url.clone();
+    if let Ok(obj) = vault
+        .ingest_bytes(
+            &state.store,
+            &m4a_bytes,
+            "voice",
+            "audio/mp4",
+            url_opt.as_deref(),
+            Some((msg.thread_id.as_str(), msg.msg_id.as_str())),
+            Some("voice.m4a"),
+        )
+        .await
+    {
+        if state.account.current_epoch() == auth_epoch && obj.cloud_file_id.is_none() {
+            state.gdrive.notify_sync();
+        }
+    }
+
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Phiên đăng nhập đã thay đổi, hủy lưu tin nhắn thoại.".into());
+    }
+
+    let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
+    let _ = app.emit("core://threads-updated", ());
     Ok(saved)
 }
 
@@ -1161,6 +1823,7 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
             .flatten()
             .unwrap_or(ThreadKind::Direct)
     };
+    let auth_epoch = state.account.current_epoch();
     let sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
@@ -1213,6 +1876,10 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
         local_demo_attachment_message(&tid_trimmed, &safe_name, &caption)
     };
 
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Phiên đăng nhập đã thay đổi, hủy lưu tệp đính kèm.".into());
+    }
+
     let vault = state.media_vault.read().await.clone();
     let media_kind = infer_media_kind_for_attachment(&safe_name, &msg.msg_type);
     let mime = infer_mime_from_filename_and_bytes(&safe_name, Some(&bytes));
@@ -1238,9 +1905,12 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
             )
             .await
         {
-            if obj.cloud_file_id.is_none() {
+            if state.account.current_epoch() == auth_epoch && obj.cloud_file_id.is_none() {
                 state.gdrive.notify_sync();
             }
+        }
+        if state.account.current_epoch() != auth_epoch {
+            return Err("Phiên đăng nhập đã thay đổi, hủy lưu tệp đính kèm.".into());
         }
         let saved = persist_and_emit_sent_message(app, state, msg).await?;
         dispatch_file_companion_caption(
@@ -1259,7 +1929,11 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
     let saved = persist_and_emit_sent_message(app, state, msg).await?;
     let store_arc = state.store.clone();
     let gdrive_arc = state.gdrive.clone();
+    let account_epoch_arc = state.account.account_epoch.clone();
     tauri::async_runtime::spawn(async move {
+        if account_epoch_arc.load(Ordering::Acquire) != auth_epoch {
+            return;
+        }
         if let Ok(obj) = vault
             .ingest_bytes(
                 &store_arc,
@@ -1272,7 +1946,8 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
             )
             .await
         {
-            if obj.cloud_file_id.is_none() {
+            if account_epoch_arc.load(Ordering::Acquire) == auth_epoch && obj.cloud_file_id.is_none()
+            {
                 gdrive_arc.notify_sync();
             }
         }
@@ -1525,6 +2200,7 @@ pub(crate) async fn raw_attachment_stage_send(
             .flatten()
             .unwrap_or(ThreadKind::Direct)
     };
+    let auth_epoch = state.account.current_epoch();
     let sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
@@ -1578,6 +2254,12 @@ pub(crate) async fn raw_attachment_stage_send(
         local_demo_attachment_message(&tid_trimmed, &staged.file_name, &caption)
     };
 
+    if state.account.current_epoch() != auth_epoch {
+        let _ = tokio::fs::remove_file(tmp_guard.path()).await;
+        drop(tmp_guard);
+        return Err("Phiên đăng nhập đã thay đổi, hủy lưu tệp đính kèm.".into());
+    }
+
     let head_probe = {
         let mut buf = [0u8; 64];
         match tokio::fs::File::open(tmp_guard.path()).await {
@@ -1612,9 +2294,15 @@ pub(crate) async fn raw_attachment_stage_send(
         )
         .await
     {
-        if obj.cloud_file_id.is_none() {
+        if state.account.current_epoch() == auth_epoch && obj.cloud_file_id.is_none() {
             state.gdrive.notify_sync();
         }
+    }
+
+    if state.account.current_epoch() != auth_epoch {
+        let _ = tokio::fs::remove_file(tmp_guard.path()).await;
+        drop(tmp_guard);
+        return Err("Phiên đăng nhập đã thay đổi, hủy lưu tệp đính kèm.".into());
     }
 
     let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
@@ -2717,4 +3405,184 @@ pub(crate) async fn media_open_vault_dir(state: State<'_, AppState>) -> Result<(
     tokio::task::spawn_blocking(move || file_dialog::open_directory(&dir))
         .await
         .map_err(|e| format!("Không thể mở thư mục kho media: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharefile_limits_dto_normalizes_and_media_vault_ingest_guard_caps_at_100_mib() {
+        let dto = ShareFileLimitsDto::from(ShareFileLimits {
+            max_size_mb: 2048,
+            chunk_size_bytes: 1024,
+            max_file: 0,
+            restricted_ext: vec![".EXE".into(), "bat".into(), "exe".into()],
+        });
+        assert_eq!(dto.max_size_mb, 1024);
+        assert_eq!(dto.max_bytes, 1024 * 1024 * 1024);
+        assert_eq!(dto.chunk_size_bytes, 262_144);
+        assert_eq!(dto.max_file, 10);
+        assert_eq!(dto.restricted_ext, vec!["exe", "bat"]);
+
+        assert!(!should_auto_ingest_outgoing_attachment(0));
+        assert!(should_auto_ingest_outgoing_attachment(1));
+        assert!(should_auto_ingest_outgoing_attachment(
+            MEDIA_VAULT_AUTO_INGEST_MAX_BYTES
+        ));
+        assert!(!should_auto_ingest_outgoing_attachment(
+            MEDIA_VAULT_AUTO_INGEST_MAX_BYTES + 1
+        ));
+        assert!(!should_auto_ingest_outgoing_attachment(800 * 1024 * 1024));
+    }
+
+    #[test]
+    fn attachment_meta_from_path_with_limits_checks_restricted_ext() {
+        let dir = std::env::temp_dir().join(format!(
+            "teza-media-meta-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("installer.EXE");
+        let zip = dir.join("installer.zip");
+        std::fs::write(&exe, b"MZ-test").unwrap();
+        std::fs::write(&zip, b"PK-test").unwrap();
+
+        let limits = ShareFileLimits {
+            max_size_mb: 1024,
+            chunk_size_bytes: 1_048_576,
+            max_file: 10,
+            restricted_ext: vec!["exe".into()],
+        };
+        let err = attachment_meta_from_path_with_limits(&exe, &limits).unwrap_err();
+        assert!(err.contains(".exe"));
+        assert!(err.contains(".zip"));
+
+        let ok = attachment_meta_from_path_with_limits(&zip, &limits).unwrap();
+        assert_eq!(ok.file_name, "installer.zip");
+        assert_eq!(ok.size_bytes, 7);
+        assert!(!ok.is_image);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn upload_cancel_guard_signals_and_cleans_up_on_explicit_and_drop_exits() {
+        let flags = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+
+        // Unknown / empty IDs return false cleanly.
+        assert!(!signal_upload_cancel_flag(&flags, "").await);
+        assert!(!signal_upload_cancel_flag(&flags, "missing-id").await);
+
+        // 1. Register -> signal -> explicit cleanup removes map entry.
+        let (guard, flag) = UploadCancelGuard::register(flags.clone(), "up-1".into()).await;
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(signal_upload_cancel_flag(&flags, "up-1").await);
+        assert!(flag.load(Ordering::Acquire));
+        guard.cleanup().await;
+        assert!(flags.lock().await.is_empty());
+
+        // 2. Drop on early return removes map entry automatically.
+        {
+            let (_drop_guard, flag2) =
+                UploadCancelGuard::register(flags.clone(), "up-drop".into()).await;
+            assert!(flags.lock().await.contains_key("up-drop"));
+            assert!(signal_upload_cancel_flag(&flags, "up-drop").await);
+            assert!(flag2.load(Ordering::Acquire));
+        }
+        assert!(flags.lock().await.is_empty());
+
+        // 3. Re-registering same ID signals previous flag and old guard drop must NOT remove new flag.
+        let (old_guard, old_flag) =
+            UploadCancelGuard::register(flags.clone(), "up-reuse".into()).await;
+        let (new_guard, new_flag) =
+            UploadCancelGuard::register(flags.clone(), "up-reuse".into()).await;
+        assert!(old_flag.load(Ordering::Acquire));
+        assert!(!new_flag.load(Ordering::Acquire));
+        drop(old_guard);
+        assert!(flags.lock().await.contains_key("up-reuse"));
+        assert!(signal_upload_cancel_flag(&flags, "up-reuse").await);
+        assert!(new_flag.load(Ordering::Acquire));
+        new_guard.cleanup().await;
+        assert!(flags.lock().await.is_empty());
+    }
+
+    #[test]
+    fn voice_container_sniff_and_base64_decode_validate_formats_and_limits() {
+        // M4A / MP4 ISO BMFF containers accepted directly.
+        let m4a_hdr = b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00";
+        let mp4_isom = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00";
+        let mp4_iso5 = b"\x00\x00\x00\x1cftypiso5\x00\x00\x00\x01";
+        assert_eq!(
+            sniff_voice_audio_container(m4a_hdr),
+            VoiceAudioContainer::M4aMp4
+        );
+        assert_eq!(
+            sniff_voice_audio_container(mp4_isom),
+            VoiceAudioContainer::M4aMp4
+        );
+        assert_eq!(
+            sniff_voice_audio_container(mp4_iso5),
+            VoiceAudioContainer::M4aMp4
+        );
+
+        // Fallback containers detected accurately for ffmpeg transcode.
+        assert_eq!(
+            sniff_voice_audio_container(&[0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42]),
+            VoiceAudioContainer::Webm
+        );
+        assert_eq!(
+            sniff_voice_audio_container(b"OggS\x00\x02\x00\x00"),
+            VoiceAudioContainer::Ogg
+        );
+        assert_eq!(
+            sniff_voice_audio_container(b"RIFF\x24\x00\x00\x00WAVEfmt "),
+            VoiceAudioContainer::Wav
+        );
+
+        // Non-audio ftyp image brands (HEIC / AVIF) & arbitrary blobs must be rejected.
+        assert_eq!(
+            sniff_voice_audio_container(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00"),
+            VoiceAudioContainer::Unsupported
+        );
+        assert_eq!(
+            sniff_voice_audio_container(b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00"),
+            VoiceAudioContainer::Unsupported
+        );
+        assert_eq!(
+            sniff_voice_audio_container(b"\x89PNG\r\n\x1a\n\x00\x00\x00\r"),
+            VoiceAudioContainer::Unsupported
+        );
+
+        // Base64 decode accepts plain & data-URL payloads and rejects empty / oversized.
+        let b64 = B64_STANDARD.encode(m4a_hdr);
+        assert_eq!(decode_voice_base64(&b64).unwrap(), m4a_hdr);
+        assert_eq!(
+            decode_voice_base64(&format!("data:audio/mp4;base64,{b64}")).unwrap(),
+            m4a_hdr
+        );
+        assert!(decode_voice_base64("   ").is_err());
+        assert!(decode_voice_base64("data:audio/mp4,notbase64").is_err());
+        let oversized = "A".repeat((messaging::MAX_VOICE_BYTES as usize).div_ceil(3) * 4 + 4);
+        assert!(decode_voice_base64(&oversized).is_err());
+    }
+
+    #[test]
+    fn drain_bounded_reader_drains_all_bytes_while_capping_retained_stderr() {
+        let mut payload = vec![b'E'; 64 * 1024];
+        payload[0] = b'S';
+        payload[MAX_FFMPEG_STDERR_BYTES - 1] = b'X';
+        payload[64 * 1024 - 1] = b'Z';
+
+        let mut cursor = std::io::Cursor::new(payload);
+        let retained = drain_bounded_reader(&mut cursor, MAX_FFMPEG_STDERR_BYTES);
+
+        // Must drain the entire stream (preventing pipe buffer deadlocks on Windows)
+        // while keeping memory bounded at `MAX_FFMPEG_STDERR_BYTES`.
+        assert_eq!(cursor.position() as usize, 64 * 1024);
+        assert_eq!(retained.len(), MAX_FFMPEG_STDERR_BYTES);
+        assert_eq!(retained[0], b'S');
+        assert_eq!(retained[MAX_FFMPEG_STDERR_BYTES - 1], b'X');
+    }
 }

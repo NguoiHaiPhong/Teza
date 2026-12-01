@@ -144,6 +144,7 @@ export const vi = {
   // Message Bubble
   stickerAlt: "Nhãn dán",
   photoAlt: "Hình ảnh",
+  ecardAlt: "Thiệp điện tử",
   clickToDownloadFile: "Nhấn để tải tệp về máy",
   attachedFileTitle: "Tập tin đính kèm",
   attachedFileHint: "Tệp đính kèm · Nhấn để lưu",
@@ -1398,6 +1399,90 @@ export const vi = {
   hiddenChatPinChangeBtn: "Đổi mã PIN",
   hiddenChatPinResetBtn: "Đặt lại PIN & bỏ ẩn tất cả",
   hiddenChatPinResetConfirmPrompt: "Bỏ ẩn mọi cuộc trò chuyện và xóa mã PIN?",
+
+  // Dynamic large file upload & progress (Gói 3)
+  composerAttachTitleDynamic: "Đính kèm tệp hoặc hình ảnh (tối đa {limit})",
+  composerAttachmentTooLargeDynamicError: "Tệp \"{name}\" quá lớn ({size}, tối đa {limit})",
+  composerAttachmentRestrictedExtError:
+    "Định dạng .{ext} không được hỗ trợ gửi trực tiếp. Hãy nén thành .zip rồi gửi lại.",
+  uploadProgressUploading: "Đang tải lên",
+  uploadProgressFinalizing: "Đang hoàn tất...",
+  uploadProgressCancelTitle: "Hủy tải tệp lên",
+  uploadProgressCancelled: "Đã hủy tải tệp lên",
+
+  // Voice recorder (Gói 4)
+  composerVoiceRecordTitle: "Ghi âm tin nhắn thoại",
+  voiceRecorderRecording: "Đang ghi âm",
+  voiceRecorderPaused: "Đã tạm dừng",
+  voiceRecorderPreview: "Nghe lại trước khi gửi",
+  voiceRecorderSending: "Đang gửi tin nhắn thoại...",
+  voiceRecorderInitializing: "Đang kết nối micro...",
+  voiceRecorderMaxDurationHint: "Đã đạt giới hạn tối đa 05:00",
+  voiceRecorderTooShort: "Ghi âm quá ngắn (tối thiểu 0,4 giây)",
+  voiceRecorderTooLarge: "Tin nhắn thoại vượt quá giới hạn 25 MB.",
+  voiceRecorderEmpty: "Không ghi nhận được dữ liệu âm thanh. Vui lòng thử lại.",
+  voiceRecorderCancelTitle: "Hủy và xóa bản ghi (Esc)",
+  voiceRecorderPauseTitle: "Tạm dừng ghi âm",
+  voiceRecorderResumeTitle: "Tiếp tục ghi âm",
+  voiceRecorderStopTitle: "Dừng để nghe lại",
+  voiceRecorderSendTitle: "Gửi tin nhắn thoại",
+  voiceRecorderRetry: "Thử lại",
+  voiceRecorderClose: "Đóng",
+  voiceRecorderAudioPreview: "Nghe lại tin nhắn thoại vừa ghi",
+  voiceRecorderErrDeniedTitle: "Chưa được cấp quyền truy cập micro",
+  voiceRecorderErrDeniedHint:
+    "Hãy cho phép Teza sử dụng micro trong Cài đặt Windows > Quyền riêng tư & bảo mật > Micro, rồi bấm Thử lại.",
+  voiceRecorderErrNotFoundTitle: "Không tìm thấy micro",
+  voiceRecorderErrNotFoundHint:
+    "Hãy kiểm tra micro đã được kết nối và chọn làm thiết bị đầu vào mặc định trên máy tính.",
+  voiceRecorderErrBusyTitle: "Micro đang được ứng dụng khác sử dụng",
+  voiceRecorderErrBusyHint:
+    "Hãy đóng ứng dụng hoặc cuộc gọi khác đang chiếm micro rồi bấm Thử lại.",
+  voiceRecorderErrUnsupportedTitle: "Thiết bị chưa hỗ trợ ghi âm trực tiếp",
+  voiceRecorderErrUnsupportedHint:
+    "WebView hiện tại không hỗ trợ MediaRecorder hoặc getUserMedia.",
+  voiceRecorderErrGenericTitle: "Không thể bắt đầu ghi âm",
+  voiceRecorderErrGenericHint:
+    "Đã xảy ra lỗi khi khởi tạo micro. Hãy kiểm tra thiết bị âm thanh và thử lại.",
+
+  // Pre-send draft translation
+  composerDraftTranslateTitle: "Dịch tin nhắn trước khi gửi (Ctrl+Shift+T)",
+  draftTranslateRegionLabel: "Dịch tin nhắn trước khi gửi",
+  draftTranslateTitle: "Dịch trước khi gửi",
+  draftTranslateTargetLang: "Ngôn ngữ đích",
+  draftTranslateEngineAriaLabel: "Công cụ dịch",
+  draftTranslateToneAriaLabel: "Giọng điệu dịch AI",
+  draftTranslateEngineDeepl: "DeepL",
+  draftTranslateEngineAi: "AI",
+  draftTranslateAiBlockedRelay:
+    "Dịch bằng AI bị chặn khi đang bật Corporate Relay (hãy dùng DeepL)",
+  draftTranslateAiNotConfigured: "Trợ lý AI đang tắt — mở Cài đặt để bật",
+  draftTranslateDeeplNotConfigured: "Chưa cấu hình DeepL API key — mở Cài đặt dịch thuật",
+  draftTranslateToneNatural: "Tự nhiên",
+  draftTranslateTonePolite: "Lịch sự",
+  draftTranslateBtn: "Dịch",
+  draftTranslateRetranslate: "Dịch lại",
+  draftTranslateRetranslateOutdated: "Bản nháp đã đổi · Dịch lại",
+  draftTranslateOutdatedHint: "Nội dung gốc đã thay đổi kể từ lần dịch gần nhất",
+  draftTranslateClose: "Đóng khung dịch",
+  draftTranslateLoading: "Đang dịch...",
+  draftTranslatePlaceholder:
+    "Bản dịch sẽ hiển thị ở đây — bạn có thể chỉnh sửa trước khi gửi...",
+  draftTranslateEmptyHint: "Nhập nội dung tin nhắn để dịch trước khi gửi.",
+  draftTranslateDeeplMissing: "Chưa cấu hình khóa API DeepL để dịch tin nhắn.",
+  draftTranslateAiMissing:
+    "Trợ lý AI đang tắt. Hãy bật Trợ lý AI trong Cài đặt để dùng dịch AI.",
+  draftTranslateAiBlockedRelayError:
+    "Corporate Relay đang bật nên dịch bằng AI tạm khóa. Hãy chuyển sang DeepL.",
+  draftTranslateOpenSettings: "Mở Cài đặt",
+  draftTranslateSendBtn: "Gửi bản dịch",
+  draftTranslateSendBilingualBtn: "Gửi song ngữ",
+  draftTranslateSendBilingualTooltip:
+    "Gửi kèm cả bản dịch và câu gốc ở dòng dưới trong dấu ngoặc",
+  draftTranslateReplaceBtn: "Thay bản nháp",
+  draftTranslateReplaceTooltip: "Đưa bản dịch vào ô soạn thảo (có thể hoàn tác)",
+  draftTranslateUndoNotice: "Đã thay bản nháp bằng bản dịch",
+  draftTranslateUndoBtn: "Hoàn tác",
 } as const;
 
 export type TranslationKey = keyof typeof vi;

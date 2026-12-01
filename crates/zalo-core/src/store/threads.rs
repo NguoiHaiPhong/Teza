@@ -5,7 +5,7 @@ use ring::pbkdf2;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::num::NonZeroU32;
 
-use super::{folder_aad, sched_aad, thread_aad, DbCipher, MessageStore};
+use super::{folder_aad, fts_delete_thread_in_tx, sched_aad, thread_aad, DbCipher, MessageStore};
 use crate::chat::parser::normalize_ts_ms;
 use crate::chat::{ChatFolderDto, FolderFilter, ThreadDto, ThreadKind};
 
@@ -278,22 +278,44 @@ impl MessageStore {
         )
     }
 
-    pub(super) fn list_threads_with_conn(
+    pub(super) fn list_threads_window_with_conn(
         conn: &Connection,
         cipher: &DbCipher,
         folder: FolderFilter,
-    ) -> Result<Vec<ThreadDto>> {
-        let sql = match folder {
-            FolderFilter::All => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads ORDER BY is_pinned DESC, last_ts DESC",
-            FolderFilter::Priority => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority = 0 ORDER BY is_pinned DESC, last_ts DESC",
-            FolderFilter::LowPriority => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority != 0 ORDER BY is_pinned DESC, last_ts DESC",
-            FolderFilter::Unread => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE unread_count > 0 ORDER BY is_pinned DESC, last_ts DESC",
-            FolderFilter::Direct => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'direct' ORDER BY is_pinned DESC, last_ts DESC",
-            FolderFilter::Group => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'group' ORDER BY is_pinned DESC, last_ts DESC",
-            FolderFilter::Cloud => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'cloud' ORDER BY is_pinned DESC, last_ts DESC",
+        limit: Option<usize>,
+        offset: usize,
+    ) -> Result<(Vec<ThreadDto>, bool)> {
+        let base_sql = match folder {
+            FolderFilter::All => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Priority => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority = 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::LowPriority => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority != 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Unread => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE unread_count > 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Direct => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'direct' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Group => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'group' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Cloud => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'cloud' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
         };
-        let mut stmt = conn.prepare_cached(sql)?;
-        let rows = stmt.query_map([], |row| {
+        if let Some(0) = limit {
+            return Ok((Vec::new(), false));
+        }
+
+        type RawThreadTuple = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        );
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawThreadTuple> {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -311,28 +333,52 @@ impl MessageStore {
                 row.get::<_, i64>(13)?,
                 row.get::<_, i64>(14)?,
             ))
-        })?;
+        };
+
+        let mut raw_rows: Vec<RawThreadTuple> = match limit {
+            Some(lim) => {
+                let sql = format!("{base_sql} LIMIT ?1 OFFSET ?2");
+                let fetch_limit = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
+                let off = i64::try_from(offset).unwrap_or(i64::MAX);
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let mapped = stmt.query_map(params![fetch_limit, off], map_row)?;
+                mapped.collect::<std::result::Result<Vec<_>, _>>()?
+            }
+            None => {
+                let mut stmt = conn.prepare_cached(base_sql)?;
+                let mapped = stmt.query_map([], map_row)?;
+                mapped.collect::<std::result::Result<Vec<_>, _>>()?
+            }
+        };
+
+        let has_more = match limit {
+            Some(lim) if raw_rows.len() > lim => {
+                raw_rows.truncate(lim);
+                true
+            }
+            _ => false,
+        };
 
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let mut out = Vec::new();
-        for r in rows {
-            let (
-                id,
-                enc_title,
-                enc_avatar,
-                kind_str,
-                enc_preview,
-                last_ts,
-                unread,
-                pinned,
-                muted,
-                last_read_in_ts,
-                peer_read_ts,
-                raw_muted_until_ts,
-                archived,
-                hidden,
-                low_priority,
-            ) = r?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (
+            id,
+            enc_title,
+            enc_avatar,
+            kind_str,
+            enc_preview,
+            last_ts,
+            unread,
+            pinned,
+            muted,
+            last_read_in_ts,
+            peer_read_ts,
+            raw_muted_until_ts,
+            archived,
+            hidden,
+            low_priority,
+        ) in raw_rows
+        {
             let aad = thread_aad(&id);
             let title = cipher.decrypt_str(&aad, &enc_title)?;
             let avatar = cipher.decrypt_str(&aad, &enc_avatar)?;
@@ -364,7 +410,24 @@ impl MessageStore {
                 is_low_priority: low_priority != 0,
             });
         }
-        Ok(out)
+        Ok((out, has_more))
+    }
+
+    pub(super) fn list_threads_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        folder: FolderFilter,
+    ) -> Result<Vec<ThreadDto>> {
+        Ok(Self::list_threads_window_with_conn(conn, cipher, folder, None, 0)?.0)
+    }
+
+    pub fn list_threads_window(
+        &self,
+        folder: FolderFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<ThreadDto>, bool)> {
+        Self::list_threads_window_with_conn(&self.conn, &self.cipher, folder, Some(limit), offset)
     }
 
     pub fn list_threads(&self, folder: FolderFilter) -> Result<Vec<ThreadDto>> {
@@ -530,6 +593,7 @@ impl MessageStore {
             }
         }
 
+        fts_delete_thread_in_tx(&tx, tid)?;
         let del_msgs = tx.execute("DELETE FROM messages WHERE thread_id = ?1", params![tid])?;
         let del_threads = tx.execute("DELETE FROM threads WHERE id = ?1", params![tid])?;
         if del_msgs > 0 || del_threads > 0 {
@@ -550,8 +614,6 @@ impl MessageStore {
             )?;
         }
         tx.commit()?;
-
-        self.fts.delete_thread(tid)?;
 
         Ok(orphaned_paths)
     }
@@ -1195,9 +1257,11 @@ impl MessageStore {
         Ok(())
     }
 
-    fn load_hidden_pin_record(&self) -> Result<Option<String>> {
-        let enc: Option<String> = self
-            .conn
+    pub(super) fn load_hidden_pin_record_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+    ) -> Result<Option<String>> {
+        let enc: Option<String> = conn
             .query_row(
                 "SELECT v FROM store_meta WHERE k = ?1 LIMIT 1",
                 params![HIDDEN_CHAT_PIN_META_KEY],
@@ -1207,12 +1271,20 @@ impl MessageStore {
         let Some(enc_val) = enc else {
             return Ok(None);
         };
-        let dec = self.cipher.decrypt_str(HIDDEN_CHAT_PIN_AAD, &enc_val)?;
+        let dec = cipher.decrypt_str(HIDDEN_CHAT_PIN_AAD, &enc_val)?;
         if dec.trim().is_empty() {
             Ok(None)
         } else {
             Ok(Some(dec))
         }
+    }
+
+    pub(super) fn has_hidden_pin_with_conn(conn: &Connection, cipher: &DbCipher) -> Result<bool> {
+        Ok(Self::load_hidden_pin_record_with_conn(conn, cipher)?.is_some())
+    }
+
+    fn load_hidden_pin_record(&self) -> Result<Option<String>> {
+        Self::load_hidden_pin_record_with_conn(&self.conn, &self.cipher)
     }
 
     pub fn has_hidden_pin(&self) -> Result<bool> {
@@ -1346,8 +1418,11 @@ impl MessageStore {
     }
 
 
-    pub fn list_chat_folders(&self) -> Result<Vec<ChatFolderDto>> {
-        let mut stmt = self.conn.prepare(
+    pub(super) fn list_chat_folders_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+    ) -> Result<Vec<ChatFolderDto>> {
+        let mut stmt = conn.prepare(
             "SELECT id, config_json FROM chat_folders ORDER BY position ASC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -1355,7 +1430,7 @@ impl MessageStore {
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let enc_json: String = row.get(1)?;
-            let raw_json = self.cipher.decrypt_str(&folder_aad(&id), &enc_json)?;
+            let raw_json = cipher.decrypt_str(&folder_aad(&id), &enc_json)?;
             if let Ok(mut dto) = serde_json::from_str::<ChatFolderDto>(&raw_json) {
                 if dto.id.is_empty() {
                     dto.id = id;
@@ -1364,6 +1439,10 @@ impl MessageStore {
             }
         }
         Ok(out)
+    }
+
+    pub fn list_chat_folders(&self) -> Result<Vec<ChatFolderDto>> {
+        Self::list_chat_folders_with_conn(&self.conn, &self.cipher)
     }
 
     pub fn save_chat_folder(&self, folder: &ChatFolderDto) -> Result<()> {

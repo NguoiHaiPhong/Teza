@@ -775,4 +775,13 @@ impl MessageStore {
         Ok(orphaned_paths)
     }
 
+    #[cfg(test)]
+    pub(crate) fn update_media_object_mime(&self, sha256: &str, mime: &str) -> Result<usize> {
+        let affected = self.conn.execute(
+            "UPDATE media_objects SET mime = ?2 WHERE sha256 = ?1",
+            params![sha256, mime],
+        )?;
+        Ok(affected)
+    }
+
 }

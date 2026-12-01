@@ -750,6 +750,223 @@ impl fmt::Debug for AccountProfile {
     }
 }
 
+pub const DEFAULT_SHAREFILE_MAX_SIZE_MB: u64 = 100;
+pub const MIN_SHAREFILE_MAX_SIZE_MB: u64 = 1;
+pub const MAX_SHAREFILE_MAX_SIZE_MB: u64 = 1024;
+pub const DEFAULT_SHAREFILE_CHUNK_SIZE_BYTES: usize = 1_048_576;
+pub const MIN_SHAREFILE_CHUNK_SIZE_BYTES: usize = 262_144;
+pub const MAX_SHAREFILE_CHUNK_SIZE_BYTES: usize = 8_388_608;
+pub const DEFAULT_SHAREFILE_MAX_FILE: usize = 10;
+
+fn default_sharefile_max_size_mb() -> u64 {
+    DEFAULT_SHAREFILE_MAX_SIZE_MB
+}
+
+fn default_sharefile_chunk_size_bytes() -> usize {
+    DEFAULT_SHAREFILE_CHUNK_SIZE_BYTES
+}
+
+fn default_sharefile_max_file() -> usize {
+    DEFAULT_SHAREFILE_MAX_FILE
+}
+
+fn parse_positive_u64(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n.as_u64().filter(|&x| x > 0),
+        Value::String(s) => s.trim().parse::<u64>().ok().filter(|&x| x > 0),
+        _ => None,
+    }
+}
+
+fn parse_json_object_or_str(v: &Value) -> Option<std::borrow::Cow<'_, Value>> {
+    match v {
+        Value::Object(_) => Some(std::borrow::Cow::Borrowed(v)),
+        Value::String(s) => serde_json::from_str::<Value>(s.trim())
+            .ok()
+            .filter(Value::is_object)
+            .map(std::borrow::Cow::Owned),
+        _ => None,
+    }
+}
+
+/// Dynamic Zalo share-file limits parsed from `settings.features.sharefile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareFileLimits {
+    #[serde(default = "default_sharefile_max_size_mb")]
+    pub max_size_mb: u64,
+    #[serde(default = "default_sharefile_chunk_size_bytes")]
+    pub chunk_size_bytes: usize,
+    #[serde(default = "default_sharefile_max_file")]
+    pub max_file: usize,
+    #[serde(default)]
+    pub restricted_ext: Vec<String>,
+}
+
+impl Default for ShareFileLimits {
+    fn default() -> Self {
+        Self {
+            max_size_mb: DEFAULT_SHAREFILE_MAX_SIZE_MB,
+            chunk_size_bytes: DEFAULT_SHAREFILE_CHUNK_SIZE_BYTES,
+            max_file: DEFAULT_SHAREFILE_MAX_FILE,
+            restricted_ext: Vec::new(),
+        }
+    }
+}
+
+impl ShareFileLimits {
+    /// Clamped maximum file size in MiB (`1..=1024`, hard 1 GiB ceiling).
+    pub fn effective_max_size_mb(&self) -> u64 {
+        self.max_size_mb
+            .clamp(MIN_SHAREFILE_MAX_SIZE_MB, MAX_SHAREFILE_MAX_SIZE_MB)
+    }
+
+    /// Maximum upload size in bytes, clamped to `1 MiB..=1 GiB`.
+    pub fn max_bytes(&self) -> u64 {
+        self.effective_max_size_mb().saturating_mul(1024 * 1024)
+    }
+
+    /// Effective upload chunk size in bytes, clamped to `256 KiB..=8 MiB`.
+    pub fn effective_chunk_size(&self) -> usize {
+        self.chunk_size_bytes
+            .clamp(MIN_SHAREFILE_CHUNK_SIZE_BYTES, MAX_SHAREFILE_CHUNK_SIZE_BYTES)
+    }
+
+    /// Normalize a file extension token (trim whitespace, strip leading `.`, ASCII lowercase).
+    pub fn normalize_ext(raw: &str) -> Option<String> {
+        let cleaned = raw
+            .trim()
+            .trim_start_matches('.')
+            .trim()
+            .to_ascii_lowercase();
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        }
+    }
+
+    /// Return a sanitized copy with clamped numeric bounds and deduplicated lowercase extensions.
+    pub fn normalized(&self) -> Self {
+        let mut restricted_ext = Vec::new();
+        for ext in &self.restricted_ext {
+            if let Some(norm) = Self::normalize_ext(ext) {
+                if !restricted_ext.iter().any(|x| x == &norm) {
+                    restricted_ext.push(norm);
+                }
+            }
+        }
+        Self {
+            max_size_mb: self.effective_max_size_mb(),
+            chunk_size_bytes: self.effective_chunk_size(),
+            max_file: if self.max_file == 0 {
+                DEFAULT_SHAREFILE_MAX_FILE
+            } else {
+                self.max_file.clamp(1, 200)
+            },
+            restricted_ext,
+        }
+    }
+
+    fn parse_restricted_ext_value(v: &Value) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        let mut push_piece = |raw: &str| {
+            if let Some(norm) = Self::normalize_ext(raw) {
+                if !out.iter().any(|x| x == &norm) {
+                    out.push(norm);
+                }
+            }
+        };
+        match v {
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        for piece in s.split([',', ';']) {
+                            push_piece(piece);
+                        }
+                    }
+                }
+                Some(out)
+            }
+            Value::String(s) => {
+                for piece in s.split([',', ';']) {
+                    push_piece(piece);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// Parse and merge fields from Zalo `getLoginInfo` / `getServerInfo` payload
+    /// (`settings.features.sharefile`, `features.sharefile`, or `sharefile`).
+    pub fn apply_from_server_json(&mut self, data: &Value) -> bool {
+        let sharefile_val = data
+            .get("settings")
+            .and_then(parse_json_object_or_str)
+            .and_then(|settings| {
+                settings
+                    .get("features")
+                    .and_then(parse_json_object_or_str)
+                    .and_then(|features| {
+                        features
+                            .get("sharefile")
+                            .and_then(parse_json_object_or_str)
+                            .map(|sf| sf.into_owned())
+                    })
+            })
+            .or_else(|| {
+                data.get("features")
+                    .and_then(parse_json_object_or_str)
+                    .and_then(|features| {
+                        features
+                            .get("sharefile")
+                            .and_then(parse_json_object_or_str)
+                            .map(|sf| sf.into_owned())
+                    })
+            })
+            .or_else(|| {
+                data.get("sharefile")
+                    .and_then(parse_json_object_or_str)
+                    .map(|sf| sf.into_owned())
+            });
+
+        let Some(sf) = sharefile_val else {
+            return false;
+        };
+
+        if let Some(max_mb) = sf
+            .get("max_size_share_file_v3")
+            .or_else(|| sf.get("max_size_share_file_v2"))
+            .or_else(|| sf.get("max_size_share_file"))
+            .and_then(parse_positive_u64)
+        {
+            self.max_size_mb =
+                max_mb.clamp(MIN_SHAREFILE_MAX_SIZE_MB, MAX_SHAREFILE_MAX_SIZE_MB);
+        }
+
+        if let Some(chunk_bytes) = sf.get("chunk_size_file").and_then(parse_positive_u64) {
+            self.chunk_size_bytes = usize::try_from(chunk_bytes)
+                .unwrap_or(MAX_SHAREFILE_CHUNK_SIZE_BYTES)
+                .clamp(
+                    MIN_SHAREFILE_CHUNK_SIZE_BYTES,
+                    MAX_SHAREFILE_CHUNK_SIZE_BYTES,
+                );
+        }
+
+        if let Some(max_file) = sf.get("max_file").and_then(parse_positive_u64) {
+            self.max_file = usize::try_from(max_file).unwrap_or(200).clamp(1, 200);
+        }
+
+        if let Some(ext_val) = sf.get("restricted_ext_file") {
+            if let Some(list) = Self::parse_restricted_ext_value(ext_val) {
+                self.restricted_ext = list;
+            }
+        }
+
+        true
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct SavedSession {
     imei: String,
@@ -762,6 +979,8 @@ struct SavedSession {
     sealed_secret_key: String,
     domains: Domains,
     profile: AccountProfile,
+    #[serde(default)]
+    sharefile_limits: ShareFileLimits,
 }
 
 pub struct Session {
@@ -772,6 +991,7 @@ pub struct Session {
     pub secret_key: Option<Vec<u8>>,
     pub domains: Domains,
     pub profile: AccountProfile,
+    pub sharefile_limits: ShareFileLimits,
     pub relay: RelayConfig,
     pub jar: Arc<Jar>,
     pub http: Client,
@@ -810,6 +1030,7 @@ impl Session {
             secret_key: None,
             domains: Domains::default(),
             profile: AccountProfile::default(),
+            sharefile_limits: ShareFileLimits::default(),
             relay,
             jar,
             http,
@@ -885,6 +1106,10 @@ impl Session {
         self.zpw_sek.is_some() && self.secret_key.as_ref().is_some_and(|k| !k.is_empty())
     }
 
+    pub fn sharefile_limits(&self) -> ShareFileLimits {
+        self.sharefile_limits.normalized()
+    }
+
     pub fn clone_shallow(&self) -> Self {
         Self {
             imei: self.imei.clone(),
@@ -894,6 +1119,7 @@ impl Session {
             secret_key: self.secret_key.clone(),
             domains: self.domains.clone(),
             profile: self.profile.clone(),
+            sharefile_limits: self.sharefile_limits.clone(),
             relay: self.relay.clone(),
             jar: self.jar.clone(),
             http: self.http.clone(),
@@ -944,6 +1170,7 @@ impl Session {
             self.domains.apply_service_map(map);
         }
         self.domains.sanitize();
+        self.sharefile_limits.apply_from_server_json(data);
     }
 
     pub fn apply_login_config(&mut self, data: &Value) {
@@ -1029,6 +1256,7 @@ impl Session {
             sealed_secret_key: sealed_key,
             domains: self.domains.clone(),
             profile: self.profile.clone(),
+            sharefile_limits: self.sharefile_limits.normalized(),
         };
         let json = serde_json::to_string_pretty(&saved)?;
         data_dir::write_private_atomic(path, json.as_bytes())
@@ -1084,6 +1312,7 @@ impl Session {
             secret_key,
             domains,
             profile,
+            sharefile_limits: saved.sharefile_limits.normalized(),
             relay,
             jar,
             http,
@@ -3563,5 +3792,122 @@ mod tests {
         assert_eq!(expired_hits.load(Ordering::SeqCst), 1);
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn sharefile_limits_defaults_clamping_and_server_json_parsing() {
+        let def = ShareFileLimits::default();
+        assert_eq!(def.max_size_mb, 100);
+        assert_eq!(def.max_bytes(), 100 * 1024 * 1024);
+        assert_eq!(def.effective_chunk_size(), 1_048_576);
+        assert_eq!(def.max_file, 10);
+        assert!(def.restricted_ext.is_empty());
+
+        // Extreme values clamp cleanly to 1..=1024 MiB and 256 KiB..=8 MiB.
+        let low = ShareFileLimits {
+            max_size_mb: 0,
+            chunk_size_bytes: 1024,
+            max_file: 0,
+            restricted_ext: vec![".EXE".into(), "  .bat ".into(), "exe".into(), ".".into()],
+        };
+        assert_eq!(low.max_bytes(), 1024 * 1024);
+        assert_eq!(low.effective_chunk_size(), 262_144);
+        let low_norm = low.normalized();
+        assert_eq!(low_norm.max_size_mb, 1);
+        assert_eq!(low_norm.chunk_size_bytes, 262_144);
+        assert_eq!(low_norm.max_file, 10);
+        assert_eq!(low_norm.restricted_ext, vec!["exe", "bat"]);
+
+        let high = ShareFileLimits {
+            max_size_mb: 4096,
+            chunk_size_bytes: 32 * 1024 * 1024,
+            max_file: 999,
+            restricted_ext: Vec::new(),
+        };
+        assert_eq!(high.max_bytes(), 1024 * 1024 * 1024);
+        assert_eq!(high.effective_chunk_size(), 8_388_608);
+
+        // Parse array-format restricted_ext_file via apply_login_config.
+        let mut s = Session::new().unwrap();
+        s.apply_login_config(&serde_json::json!({
+            "settings": {
+                "features": {
+                    "sharefile": {
+                        "max_size_share_file_v3": 1024,
+                        "chunk_size_file": 2_097_152,
+                        "max_file": 20,
+                        "restricted_ext_file": [".EXE", "bat", " .MSI ", "exe"]
+                    }
+                }
+            }
+        }));
+        let parsed = s.sharefile_limits();
+        assert_eq!(parsed.max_size_mb, 1024);
+        assert_eq!(parsed.max_bytes(), 1024 * 1024 * 1024);
+        assert_eq!(parsed.effective_chunk_size(), 2_097_152);
+        assert_eq!(parsed.max_file, 20);
+        assert_eq!(parsed.restricted_ext, vec!["exe", "bat", "msi"]);
+
+        // Partial server_info update without `sharefile` must preserve existing limits.
+        s.apply_server_info(&serde_json::json!({
+            "zpw_ws": ["wss://ws2-msg.chat.zalo.me"]
+        }));
+        assert_eq!(s.sharefile_limits().max_size_mb, 1024);
+
+        // Parse comma/semicolon-separated string + stringified numbers & clamp > 1024 MB to 1024.
+        s.apply_server_info(&serde_json::json!({
+            "settings": r#"{"features":{"sharefile":{"max_size_share_file_v3":"2048","chunk_size_file":"100000","max_file":"15","restricted_ext_file":".cmd, PS1 ; .vbs;cmd"}}}"#
+        }));
+        let parsed2 = s.sharefile_limits();
+        assert_eq!(parsed2.max_size_mb, 1024);
+        assert_eq!(parsed2.effective_chunk_size(), 262_144);
+        assert_eq!(parsed2.max_file, 15);
+        assert_eq!(parsed2.restricted_ext, vec!["cmd", "ps1", "vbs"]);
+    }
+
+    #[test]
+    fn session_save_and_load_persists_sharefile_limits_and_reads_legacy_json() {
+        let dir = std::env::temp_dir().join(format!("teza-sf-limits-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = data_dir::StoragePaths::from_dir(&dir).unwrap();
+        let mut s = Session::new().unwrap();
+        s.set_zpw_sek("sek_limits_token".into());
+        s.set_zpw_enk("0123456789abcdef0123456789abcdef");
+        s.apply_server_info(&serde_json::json!({
+            "settings": {
+                "features": {
+                    "sharefile": {
+                        "max_size_share_file_v3": 512,
+                        "chunk_size_file": 4_194_304,
+                        "max_file": 12,
+                        "restricted_ext_file": ["exe", "msi"]
+                    }
+                }
+            }
+        }));
+        s.save_to_file(&paths.session_file()).unwrap();
+
+        let loaded = Session::load_from_file(&paths.session_file()).unwrap();
+        let limits = loaded.sharefile_limits();
+        assert_eq!(limits.max_size_mb, 512);
+        assert_eq!(limits.max_bytes(), 512 * 1024 * 1024);
+        assert_eq!(limits.effective_chunk_size(), 4_194_304);
+        assert_eq!(limits.max_file, 12);
+        assert_eq!(limits.restricted_ext, vec!["exe", "msi"]);
+
+        // Remove `sharefile_limits` from saved JSON to simulate a legacy v0.10 session.json.
+        let raw_text = std::fs::read_to_string(paths.session_file()).unwrap();
+        let mut val: Value = serde_json::from_str(&raw_text).unwrap();
+        val.as_object_mut().unwrap().remove("sharefile_limits");
+        std::fs::write(
+            paths.session_file(),
+            serde_json::to_string_pretty(&val).unwrap(),
+        )
+        .unwrap();
+
+        let legacy_loaded = Session::load_from_file(&paths.session_file()).unwrap();
+        assert_eq!(legacy_loaded.sharefile_limits(), ShareFileLimits::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -582,15 +582,31 @@ export interface TokenizeMentionsOptions {
   allowAll?: boolean;
 }
 
+export interface ExtractCompletedMentionSpansOptions {
+  /**
+   * When true, also recognizes `@Name` at end-of-message or immediately followed
+   * by punctuation (`,`, `.`, `:`, `;`, `!`, `?`, `)`) or newline/tab, instead of
+   * requiring a trailing ASCII space.
+   */
+  allowTrailingPunctuationOrEnd?: boolean;
+}
+
+const MENTION_BOUNDARY_PUNCT_RE = /[,.:;!?)]/;
+
 /**
  * Scans a restored draft for already-complete known `@Name ` tokens (followed by a space)
  * so focusing the end of a restored draft does not spuriously re-open the mention popup.
+ * When `allowTrailingPunctuationOrEnd` is enabled, also recognizes `@Name` at
+ * end-of-message or followed by punctuation (`,`, `.`, `:`, `;`, `!`, `?`, `)`)
+ * for pre-send draft translation protection.
  */
 export function extractCompletedMentionSpans(
   draft: string,
   members: ReadonlyArray<Pick<MentionCandidate, "id" | "name">>,
+  options?: ExtractCompletedMentionSpansOptions,
 ): CompletedMentionSpan[] {
   if (!draft || !Array.isArray(members) || members.length === 0) return [];
+  const allowBoundary = Boolean(options?.allowTrailingPunctuationOrEnd);
 
   const exactLowerSet = new Set<string>();
   const foldedSet = new Set<string>();
@@ -630,7 +646,7 @@ export function extractCompletedMentionSpans(
       continue;
     }
 
-    const spaceAfterWordPositions: number[] = [];
+    const candidateEnds: Array<{ end: number; includeSpace: boolean }> = [];
     let pos = atPos + 1;
     let words = 0;
     while (pos < draft.length && words < maxWords) {
@@ -648,28 +664,38 @@ export function extractCompletedMentionSpans(
       ) {
         wordEnd += 1;
       }
+      if (allowBoundary) {
+        for (let p = pos + 1; p < wordEnd; p += 1) {
+          if (MENTION_BOUNDARY_PUNCT_RE.test(draft[p])) {
+            candidateEnds.push({ end: p, includeSpace: false });
+          }
+        }
+      }
       if (wordEnd < draft.length && draft[wordEnd] === " ") {
-        spaceAfterWordPositions.push(wordEnd);
+        candidateEnds.push({ end: wordEnd, includeSpace: true });
         words += 1;
         pos = wordEnd + 1;
       } else {
+        if (allowBoundary && wordEnd > pos) {
+          candidateEnds.push({ end: wordEnd, includeSpace: false });
+        }
         break;
       }
     }
 
-    let matchedEndSpace = -1;
-    for (let i = spaceAfterWordPositions.length - 1; i >= 0; i -= 1) {
-      const spaceIdx = spaceAfterWordPositions[i];
-      const rawCandidate = draft.slice(atPos + 1, spaceIdx);
+    let matched: { end: number; includeSpace: boolean } | null = null;
+    for (let i = candidateEnds.length - 1; i >= 0; i -= 1) {
+      const cand = candidateEnds[i];
+      const rawCandidate = draft.slice(atPos + 1, cand.end);
       const normLower = rawCandidate.normalize("NFC").toLowerCase();
       if (exactLowerSet.has(normLower) || foldedSet.has(foldVietnameseText(rawCandidate))) {
-        matchedEndSpace = spaceIdx;
+        matched = cand;
         break;
       }
     }
 
-    if (matchedEndSpace >= 0) {
-      const endExclusive = matchedEndSpace + 1;
+    if (matched) {
+      const endExclusive = matched.includeSpace ? matched.end + 1 : matched.end;
       spans.push({
         start: atPos,
         text: draft.slice(atPos, endExclusive),

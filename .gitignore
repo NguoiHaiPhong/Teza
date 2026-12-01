@@ -25,6 +25,8 @@ call_audio.json
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+*.v4.bak
 *.sqlite
 threads_cache.json
 stickers_cache/

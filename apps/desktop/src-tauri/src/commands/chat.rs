@@ -37,26 +37,19 @@ use crate::commands::sync::{
 use crate::delta::{emit_core_delta, emit_core_delta_for_app, CoreDeltaOp, ThreadDeltaPatch};
 use crate::file_dialog;
 use crate::runtime::{
-    chrono_now_ms, clear_expired_session, ensure_ws_worker, expired_code,
-    pick_latest_incoming_meta_for_seen, rebind_store_and_reader, restart_ws_worker, AppState,
-    AuthStatusDto, MessagesAroundResult, MessagesPageDto, QrStartDto, TempFileGuard,
-    ThreadMessagesSyncedPayload,
+    cancel_all_upload_flags, chrono_now_ms, clear_expired_session, ensure_ws_worker, expired_code,
+    pick_latest_incoming_meta_for_seen, rebind_store_and_reader, restart_ws_worker,
+    AppBootstrapSnapshotDto, AppState, AuthStatusDto, MessagesAroundResult, MessagesPageDto,
+    QrStartDto, TempFileGuard, ThreadMessagesSyncedPayload,
 };
 
-#[tauri::command]
-pub(crate) async fn auth_get_status(app: AppHandle, state: State<'_, AppState>) -> Result<AuthStatusDto, String> {
-    let (authed, profile, mut sess_snapshot) = {
-        let sess = state.session.lock().await;
-        (sess.is_authenticated(), sess.profile.clone(), sess.clone_shallow())
-    };
-    if !authed {
-        return Ok(AuthStatusDto::NeedsQr);
-    }
-
-    // Local-first startup: return the cached authenticated profile immediately (< 1ms) so
-    // the UI renders local SQLite threads & history without blocking on a Zalo HTTPS roundtrip,
-    // while verifying the session and launching WS / Call services asynchronously in the background.
-    let app_bg = app.clone();
+fn spawn_authenticated_background_boot(
+    app: AppHandle,
+    state: &State<'_, AppState>,
+    profile: zalo_core::session::AccountProfile,
+    mut sess_snapshot: Session,
+) {
+    let app_bg = app;
     let auth_epoch = state.account.current_epoch();
     let sess_arc = state.session.clone();
     let store_arc = state.store.clone();
@@ -67,7 +60,7 @@ pub(crate) async fn auth_get_status(app: AppHandle, state: State<'_, AppState>) 
     let gdrive_arc = state.gdrive.clone();
     let relay_cfg_arc = state.relay_cfg.clone();
     let paths_bg = state.paths.clone();
-    let initial_profile = profile.clone();
+    let initial_profile = profile;
     tauri::async_runtime::spawn(async move {
         let is_same_epoch = || {
             app_bg
@@ -146,6 +139,102 @@ pub(crate) async fn auth_get_status(app: AppHandle, state: State<'_, AppState>) 
             }
         }
     });
+}
+
+#[tauri::command]
+pub(crate) async fn app_bootstrap_snapshot(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    initial_threads_limit: Option<usize>,
+    initial_messages_limit: Option<usize>,
+) -> Result<AppBootstrapSnapshotDto, String> {
+    let (authed, profile, sess_snapshot) = {
+        let sess = state.session.lock().await;
+        (sess.is_authenticated(), sess.profile.clone(), sess.clone_shallow())
+    };
+    if !authed {
+        return Ok(AppBootstrapSnapshotDto {
+            auth: AuthStatusDto::NeedsQr,
+            threads: Vec::new(),
+            has_more_threads: false,
+            selected_thread_id: None,
+            initial_messages: Vec::new(),
+            has_more_messages: false,
+            folders: Vec::new(),
+            has_hidden_pin: false,
+        });
+    }
+
+    spawn_authenticated_background_boot(app, &state, profile.clone(), sess_snapshot);
+
+    let threads_limit = initial_threads_limit.unwrap_or(60).clamp(10, 500);
+    let messages_limit = initial_messages_limit.unwrap_or(50).clamp(10, 200);
+    let reader = state.store_reader.read().await.clone();
+    let (threads, has_more_threads, selected_thread_id, initial_messages, has_more_messages, folders, has_hidden_pin) =
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let (threads, has_more_threads) = reader
+                .list_threads_window(FolderFilter::All, threads_limit, 0)
+                .map_err(|e| e.to_string())?;
+            let selected_thread_id = threads
+                .iter()
+                .find(|t| !t.is_hidden && !t.is_archived && !t.is_low_priority)
+                .or_else(|| threads.iter().find(|t| !t.is_hidden && !t.is_archived))
+                .or_else(|| threads.iter().find(|t| !t.is_hidden))
+                .map(|t| t.id.clone());
+            let (initial_messages, has_more_messages) = if let Some(ref tid) = selected_thread_id {
+                let mut rows = reader
+                    .load_messages_before(tid, None, None, messages_limit + 1)
+                    .map_err(|e| e.to_string())?;
+                let has_more = rows.len() > messages_limit;
+                if has_more {
+                    let drop_count = rows.len() - messages_limit;
+                    rows.drain(..drop_count);
+                }
+                (rows, has_more)
+            } else {
+                (Vec::new(), false)
+            };
+            let folders = reader.list_chat_folders().unwrap_or_default();
+            let has_hidden_pin = reader.has_hidden_pin().unwrap_or(false);
+            Ok((
+                threads,
+                has_more_threads,
+                selected_thread_id,
+                initial_messages,
+                has_more_messages,
+                folders,
+                has_hidden_pin,
+            ))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+    Ok(AppBootstrapSnapshotDto {
+        auth: AuthStatusDto::Authenticated { profile },
+        threads,
+        has_more_threads,
+        selected_thread_id,
+        initial_messages,
+        has_more_messages,
+        folders,
+        has_hidden_pin,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn auth_get_status(app: AppHandle, state: State<'_, AppState>) -> Result<AuthStatusDto, String> {
+    let (authed, profile, sess_snapshot) = {
+        let sess = state.session.lock().await;
+        (sess.is_authenticated(), sess.profile.clone(), sess.clone_shallow())
+    };
+    if !authed {
+        return Ok(AuthStatusDto::NeedsQr);
+    }
+
+    // Local-first startup: return the cached authenticated profile immediately (< 1ms) so
+    // the UI renders local SQLite threads & history without blocking on a Zalo HTTPS roundtrip,
+    // while verifying the session and launching WS / Call services asynchronously in the background.
+    spawn_authenticated_background_boot(app, &state, profile.clone(), sess_snapshot);
 
     Ok(AuthStatusDto::Authenticated { profile })
 }
@@ -312,8 +401,10 @@ pub(crate) async fn auth_logout(app: AppHandle, state: State<'_, AppState>) -> R
         let mut sess = state.session.lock().await;
         *sess = Session::new_with_relay(sess.relay.clone()).map_err(|e| e.to_string())?;
     }
+    state.account.bump_epoch();
     bump_all_ai_session_epochs(&state.ai_session_epochs).await;
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
+    cancel_all_upload_flags(&state.upload_cancel_flags).await;
     state.mcp_bridge.reset_for_logout().await;
     state.zeroclaw_acp.shutdown_all().await;
     state
@@ -330,7 +421,6 @@ pub(crate) async fn auth_logout(app: AppHandle, state: State<'_, AppState>) -> R
     }
     let fallback_db = state.paths.history_db(None);
     rebind_store_and_reader(&state.store, &state.store_reader, &fallback_db, false).await;
-    state.account.bump_epoch();
     emit_core_delta(&app, &state.account, vec![CoreDeltaOp::ThreadsInvalidate]);
     state.scheduler.notify_changed();
     rebind_media_vault_unlocked(&state.media_vault, &state.paths, None).await;
@@ -365,7 +455,7 @@ pub(crate) async fn threads_sync(
             return Err(format!("Đồng bộ danh bạ lỗi: {e}"));
         }
     };
-    let unresolved = {
+    let (unresolved, inserted_last_msgs) = {
         let mut store = state.store.lock().await;
         let batch: Vec<(&ThreadDto, bool, bool)> = remote
             .threads
@@ -373,10 +463,24 @@ pub(crate) async fn threads_sync(
             .map(|t| (t, remote.pinned_synced, remote.is_remote_read_authoritative(&t.id)))
             .collect();
         let _ = store.upsert_threads_synced_batch(&batch);
-        store
+        let inserted = store
+            .insert_missing_messages_batch(&remote.last_messages)
+            .unwrap_or_default();
+        let unres = store
             .list_unresolved_direct_thread_ids(60)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (unres, inserted)
     };
+    if !inserted_last_msgs.is_empty() {
+        let active_tid = state.active_thread_id.lock().await.clone();
+        if let Some(active) = active_tid.as_deref() {
+            for msg in &inserted_last_msgs {
+                if msg.thread_id == active {
+                    let _ = app.emit("core://message-new", msg);
+                }
+            }
+        }
+    }
     if !unresolved.is_empty() && sess_snapshot.is_authenticated() {
         let resolved =
             threads::hydrate_unresolved_direct_threads(&sess_snapshot, &unresolved).await;

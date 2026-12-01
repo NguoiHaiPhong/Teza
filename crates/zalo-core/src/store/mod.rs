@@ -1,4 +1,6 @@
-//! Encrypted SQLite persistence (AES-256-GCM with DPAPI-sealed key) + in-memory FTS5 search.
+//! Split page-encrypted SQLite persistence (`<uid>_meta.db` + `<uid>_history_v5.db`)
+//! powered by SQLite3MultipleCiphers (ChaCha20-Poly1305 AEAD, DPAPI-sealed key) with
+//! persistent on-disk encrypted FTS5 search (0 ms startup warmup) and concurrent WAL readers.
 
 mod ai;
 mod crypto;
@@ -19,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use crate::chat::{FolderFilter, MessageDto, ThreadDto, ThreadKind};
+use crate::chat::{ChatFolderDto, FolderFilter, MessageDto, ThreadDto, ThreadKind};
 use crate::data_dir;
 
 #[cfg(test)]
@@ -31,11 +33,11 @@ use md5::{Digest, Md5};
 #[cfg(test)]
 use rusqlite::TransactionBehavior;
 #[cfg(test)]
-use crate::chat::{ChatFolderDto, PollDto, QuoteRef, ReactionSummary};
-#[cfg(test)]
-use crate::translate::TranslationResult;
+use crate::chat::{PollDto, QuoteRef, ReactionSummary};
 #[cfg(test)]
 use crate::dpapi;
+#[cfg(test)]
+use crate::translate::TranslationResult;
 
 // Public API re-exports (100% backwards-compatible with monolithic `store.rs`).
 pub use ai::{AiSessionDto, AiStoredMessageDto};
@@ -69,7 +71,9 @@ use crypto::{
     ai_msg_aad, ai_session_aad, api_audit_aad, api_idem_aad, folder_aad, message_media_aad,
     msg_aad, sched_aad, thread_aad, translation_aad, DbCipher, KEY_CHECK_VALUE,
 };
-use fts::SharedFts;
+use fts::{
+    fts_delete_row_in_tx, fts_delete_thread_in_tx, fts_rebuild_on_disk_in_tx, fts_upsert_row_in_tx,
+};
 use local_api::sanitize_allowed_thread_ids;
 use messages::{
     fold_poll_dto, merge_contact_card_attachment_name, parse_poll_dto_from_attachment_name,
@@ -101,6 +105,54 @@ pub struct ImageDownloadContext {
     pub msg_attachment_name: Option<String>,
 }
 
+/// Resolved sibling paths for Teza's split v5 page-encrypted SQLite layout.
+#[derive(Debug, Clone)]
+pub(super) struct SplitDbPaths {
+    pub meta_path: PathBuf,
+    pub history_path: PathBuf,
+    pub legacy_v4_path: PathBuf,
+    pub legacy_v4_backup_path: PathBuf,
+}
+
+impl SplitDbPaths {
+    pub(super) fn from_requested(requested: &Path) -> Self {
+        let parent = requested.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = requested
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("history.db");
+
+        let (meta_name, hist_name) = if let Some(prefix) = file_name.strip_suffix("_history.db") {
+            (format!("{prefix}_meta.db"), format!("{prefix}_history_v5.db"))
+        } else if file_name == "history.db" {
+            ("meta.db".to_string(), "history_v5.db".to_string())
+        } else {
+            let stem = requested
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("history");
+            (format!("{stem}_meta.db"), format!("{stem}_history_v5.db"))
+        };
+
+        let mut backup_os = requested.as_os_str().to_os_string();
+        backup_os.push(".v4.bak");
+
+        Self {
+            meta_path: parent.join(meta_name),
+            history_path: parent.join(hist_name),
+            legacy_v4_path: requested.to_path_buf(),
+            legacy_v4_backup_path: PathBuf::from(backup_os),
+        }
+    }
+}
+
+/// Returns `(meta_db_path, history_v5_db_path)` for a logical history DB path
+/// (used by startup corruption quarantine & diagnostics).
+pub fn split_db_paths_for(requested: &Path) -> (PathBuf, PathBuf) {
+    let split = SplitDbPaths::from_requested(requested);
+    (split.meta_path, split.history_path)
+}
 
 pub(super) fn generate_prefixed_id(prefix: &str) -> Result<String> {
     let mut raw = [0u8; 16];
@@ -115,7 +167,6 @@ pub(super) fn generate_prefixed_id(prefix: &str) -> Result<String> {
     Ok(hex)
 }
 
-
 const WAL_READER_POOL_SIZE: usize = 4;
 
 fn is_in_memory_db_path(path: &Path) -> bool {
@@ -123,48 +174,97 @@ fn is_in_memory_db_path(path: &Path) -> bool {
     raw == ":memory:" || raw.starts_with("file::memory:") || raw.contains("mode=memory")
 }
 
-pub(super) fn open_readonly_wal_connection(path: &Path) -> Result<Connection> {
+fn apply_chacha20_key(conn: &Connection, raw_key: &str) -> Result<()> {
+    conn.pragma_update(None, "cipher", "chacha20")?;
+    conn.pragma_update(None, "legacy", 0i64)?;
+    conn.pragma_update(None, "key", raw_key)?;
+    Ok(())
+}
+
+fn open_encrypted_split_rw(
+    meta_path: &Path,
+    history_path: &Path,
+    cipher: &DbCipher,
+) -> Result<Connection> {
+    let _ = teza_sqlite3mc::sqlite_version();
+    let conn = Connection::open(meta_path)?;
+    apply_chacha20_key(&conn, &cipher.meta_pragma_key())?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    let _ = conn.pragma_update(None, "cache_size", -8192i64);
+    let _ = conn.pragma_update(None, "wal_autocheckpoint", 1000i64);
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+
+    conn.execute(
+        "ATTACH DATABASE ?1 AS hist KEY ?2",
+        params![history_path.to_string_lossy().as_ref(), cipher.hist_pragma_key()],
+    )?;
+    let hist_db = Some(rusqlite::DatabaseName::Attached("hist"));
+    conn.pragma_update(hist_db, "secure_delete", "ON")?;
+    conn.pragma_update(hist_db, "journal_mode", "WAL")?;
+    conn.pragma_update(hist_db, "synchronous", "NORMAL")?;
+    let _ = conn.pragma_update(hist_db, "cache_size", -16384i64);
+    let _ = conn.pragma_update(hist_db, "wal_autocheckpoint", 2000i64);
+    Ok(conn)
+}
+
+fn open_encrypted_split_ro(
+    meta_path: &Path,
+    history_path: &Path,
+    cipher: &DbCipher,
+) -> Result<Connection> {
     let conn = Connection::open_with_flags(
-        path,
+        meta_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    apply_chacha20_key(&conn, &cipher.meta_pragma_key())?;
     conn.pragma_update(None, "query_only", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
-    let _ = conn.pragma_update(None, "cache_size", -16384i64);
-    let _ = conn.pragma_update(None, "mmap_size", 134_217_728i64);
+    let _ = conn.pragma_update(None, "cache_size", -8192i64);
+
+    conn.execute(
+        "ATTACH DATABASE ?1 AS hist KEY ?2",
+        params![history_path.to_string_lossy().as_ref(), cipher.hist_pragma_key()],
+    )?;
+    let _ = conn.pragma_update(Some(rusqlite::DatabaseName::Attached("hist")), "cache_size", -16384i64);
     Ok(conn)
 }
 
 /// Concurrent WAL read-only connection pool decoupled from the writer `MessageStore` mutex.
 ///
-/// Shares the in-memory `DbCipher` and `SharedFts` index so UI read commands (thread listing,
-/// chat pagination, media/links/pinned drawer queries, global search) never block behind
-/// background WebSocket ingest or Google Drive delta sync writes.
+/// Shares the page-encrypted `meta.db` + attached `history_v5.db` (including persistent on-disk
+/// encrypted FTS5) so UI read commands (bootstrap snapshot, thread listing, chat pagination,
+/// media/links/pinned drawer queries, global search) run concurrently with zero warmup and never
+/// block behind background WebSocket ingest or Google Drive delta sync writes.
 pub struct MessageStoreReader {
     pool: Vec<StdMutex<Connection>>,
     next_slot: AtomicUsize,
     cipher: Arc<DbCipher>,
-    fts: Arc<SharedFts>,
 }
 
 impl MessageStoreReader {
     fn open_pool(
-        path: &Path,
+        meta_path: &Path,
+        history_path: &Path,
         pool_size: usize,
         cipher: Arc<DbCipher>,
-        fts: Arc<SharedFts>,
     ) -> Result<Self> {
         let count = pool_size.max(1);
         let mut pool = Vec::with_capacity(count);
         for _ in 0..count {
-            pool.push(StdMutex::new(open_readonly_wal_connection(path)?));
+            pool.push(StdMutex::new(open_encrypted_split_ro(
+                meta_path,
+                history_path,
+                &cipher,
+            )?));
         }
         Ok(Self {
             pool,
             next_slot: AtomicUsize::new(0),
             cipher,
-            fts,
         })
     }
 
@@ -182,11 +282,36 @@ impl MessageStoreReader {
     }
 
     pub fn fts_warmup_status(&self) -> FtsWarmupStatus {
-        self.fts.status()
+        FtsWarmupStatus::Ready
     }
 
     pub fn list_threads(&self, folder: FolderFilter) -> Result<Vec<ThreadDto>> {
         self.with_conn(|conn| MessageStore::list_threads_with_conn(conn, &self.cipher, folder))
+    }
+
+    pub fn list_threads_window(
+        &self,
+        folder: FolderFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<ThreadDto>, bool)> {
+        self.with_conn(|conn| {
+            MessageStore::list_threads_window_with_conn(
+                conn,
+                &self.cipher,
+                folder,
+                Some(limit),
+                offset,
+            )
+        })
+    }
+
+    pub fn list_chat_folders(&self) -> Result<Vec<ChatFolderDto>> {
+        self.with_conn(|conn| MessageStore::list_chat_folders_with_conn(conn, &self.cipher))
+    }
+
+    pub fn has_hidden_pin(&self) -> Result<bool> {
+        self.with_conn(|conn| MessageStore::has_hidden_pin_with_conn(conn, &self.cipher))
     }
 
     pub fn get_thread_kind(&self, thread_id: &str) -> Result<Option<ThreadKind>> {
@@ -310,100 +435,91 @@ impl MessageStoreReader {
     }
 
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
-        self.with_conn(|conn| {
-            MessageStore::search_messages_with_conn(conn, &self.cipher, &self.fts, query, limit)
-        })
+        self.with_conn(|conn| MessageStore::search_messages_with_conn(conn, &self.cipher, query, limit))
     }
 }
 
 pub struct MessageStore {
     conn: Connection,
-    fts: Arc<SharedFts>,
     cipher: Arc<DbCipher>,
-    db_path: Option<PathBuf>,
+    split_paths: Option<SplitDbPaths>,
 }
-
-impl Drop for MessageStore {
-    fn drop(&mut self) {
-        self.fts.cancel();
-    }
-}
-
 
 impl MessageStore {
-    fn open_internal(path: &Path, defer_fts: bool) -> Result<Self> {
+    fn open_internal(path: &Path) -> Result<Self> {
+        let _ = teza_sqlite3mc::sqlite_version();
         let in_memory = is_in_memory_db_path(path);
-        if !in_memory {
-            if let Some(parent) = path.parent() {
-                data_dir::ensure_private_dir(parent)?;
-            }
+        if in_memory {
+            let mut key = [0u8; 32];
+            getrandom::fill(&mut key).context("Không tạo được khóa ngẫu nhiên CSPRNG")?;
+            let cipher = DbCipher::from_raw_key_page_encrypted(&key);
+            let conn = Connection::open_in_memory()?;
+            conn.pragma_update(None, "temp_store", "MEMORY")?;
+            conn.execute("ATTACH DATABASE ':memory:' AS hist", [])?;
+            let store = Self {
+                conn,
+                cipher: Arc::new(cipher),
+                split_paths: None,
+            };
+            store.migrate(false)?;
+            return Ok(store);
         }
-        let db_existed = !in_memory && path.exists();
+
+        if let Some(parent) = path.parent() {
+            data_dir::ensure_private_dir(parent)?;
+        }
+        let split = SplitDbPaths::from_requested(path);
         let (cipher, _had_key_file) = DbCipher::load_or_create(path)?;
 
-        let conn = Connection::open(path)?;
-        conn.pragma_update(None, "busy_timeout", 5000)?;
-        conn.pragma_update(None, "secure_delete", "ON")?;
-        if !in_memory {
-            conn.pragma_update(None, "journal_mode", "WAL")?;
-            conn.pragma_update(None, "synchronous", "NORMAL")?;
-            let _ = conn.pragma_update(None, "cache_size", -16384i64);
-            let _ = conn.pragma_update(None, "mmap_size", 134_217_728i64);
-            let _ = conn.pragma_update(None, "wal_autocheckpoint", 2000i64);
+        // Perform one-time atomic migration from legacy v1-v4 monolithic SQLite DB if present.
+        Self::migrate_legacy_v4_to_v5_if_needed(&split, &cipher)?;
+
+        let db_existed = split.meta_path.exists() && split.history_path.exists();
+        if split.meta_path.exists() != split.history_path.exists() {
+            bail!(
+                "Cơ sở dữ liệu v5 không đồng bộ (thiếu {} hoặc {})",
+                split.meta_path.display(),
+                split.history_path.display()
+            );
         }
-        conn.pragma_update(None, "temp_store", "MEMORY")?;
 
-        let fts = Arc::new(SharedFts::new()?);
-
+        let conn = open_encrypted_split_rw(&split.meta_path, &split.history_path, &cipher)?;
         let store = Self {
             conn,
-            fts,
             cipher: Arc::new(cipher),
-            db_path: if in_memory {
-                None
-            } else {
-                Some(path.to_path_buf())
-            },
+            split_paths: Some(split),
         };
         store.migrate(db_existed)?;
-        if !defer_fts {
-            store.rebuild_in_memory_fts()?;
-        }
         Ok(store)
     }
 
-    /// Open `MessageStore` and synchronously populate the in-memory FTS5 index.
+    /// Open `MessageStore` (v5 page-encrypted split DB with persistent on-disk FTS5).
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_internal(path, false)
+        Self::open_internal(path)
     }
 
-    /// Open `MessageStore` without blocking on `rebuild_in_memory_fts()`.
-    ///
-    /// Call `spawn_background_fts_warmup()` right after opening to hydrate FTS5
-    /// asynchronously in batches over a dedicated WAL read-only connection.
-    /// Searches issued before warm-up completes automatically use the fast
-    /// lightweight WAL fallback scan.
+    /// Open `MessageStore` immediately with 0 ms FTS5 startup (persistent encrypted FTS5 is
+    /// already ready on disk; API retained for callers).
     pub fn open_deferred_fts(path: &Path) -> Result<Self> {
-        Self::open_internal(path, true)
+        Self::open_internal(path)
     }
 
     pub fn fts_warmup_status(&self) -> FtsWarmupStatus {
-        self.fts.status()
+        FtsWarmupStatus::Ready
     }
 
-    /// Create a concurrent WAL read-only reader pool sharing the cipher and FTS5 index.
+    /// Create a concurrent WAL read-only reader pool sharing the page-encrypted split databases.
     pub fn create_reader(&self) -> Result<MessageStoreReader> {
-        let Some(ref path) = self.db_path else {
+        let Some(ref split) = self.split_paths else {
             bail!("Cannot create separate WAL reader pool for an in-memory MessageStore");
         };
         MessageStoreReader::open_pool(
-            path,
+            &split.meta_path,
+            &split.history_path,
             WAL_READER_POOL_SIZE,
             Arc::clone(&self.cipher),
-            Arc::clone(&self.fts),
         )
     }
-
 
     pub(super) fn next_local_mutation_ts_on_conn(conn: &Connection) -> Result<i64> {
         let now_ms = chrono::Utc::now().timestamp_millis().max(1);
@@ -465,5 +581,4 @@ impl MessageStore {
     pub(crate) fn next_local_mutation_ts(&self) -> Result<i64> {
         Self::next_local_mutation_ts_on_conn(&self.conn)
     }
-
 }

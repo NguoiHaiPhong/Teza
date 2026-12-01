@@ -1,10 +1,31 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { BarChart3, CalendarClock, Clock, Contact, CornerUpLeft, FileText, Image as ImageIcon, Loader2, Paperclip, Pencil, Plus, Scissors, Search, Send, Smile, Sparkles, Upload, Users, X, Zap } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { BarChart3, CalendarClock, Clock, Contact, CornerUpLeft, FileText, Image as ImageIcon, Languages, Loader2, Mic, Paperclip, Pencil, Plus, Scissors, Search, Send, Smile, Sparkles, Upload, Users, X, Zap } from "lucide-react";
 import { bridge, isTauri, MAX_ATTACHMENT_BYTES } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
-import type { GifItem, MessageDto, OutgoingMention, PendingAttachment, StickerItem, ThreadMemberDto } from "../types";
+import type {
+  DraftTranslateEngine,
+  DraftTranslateTone,
+  GifItem,
+  MessageDto,
+  OutgoingMention,
+  PendingAttachment,
+  ShareFileLimitsDto,
+  StickerItem,
+  ThreadMemberDto,
+  UploadProgressEntry,
+} from "../types";
 import { extFromMime, extractAttachmentsFromClipboard } from "../utils/clipboardParse";
 import { shouldFocusComposerOnReply } from "../utils/downloadState";
+import {
+  buildBilingualDraftWithMentions,
+  collectDraftMentionSpans,
+  mergeDraftMentionSpans,
+  protectDraftTokens,
+  readOutgoingTranslateLang,
+  resolveDefaultDraftEngine,
+  restoreDraftTokensDetailed,
+  writeOutgoingTranslateLang,
+} from "../utils/draftTranslate";
 import { EMOJI_CATEGORIES, searchEmojis } from "../utils/emojiCatalog";
 import { useEmojiStyle } from "../utils/emojiStyleContext";
 import {
@@ -29,9 +50,27 @@ import {
   STICKER_SUGGEST_LIMIT,
 } from "../utils/stickerSuggest";
 import { buildAttachmentSendBatch } from "../utils/outboxState";
+import {
+  computeUploadPercent,
+  formatFileSizeLimit,
+  normalizeShareFileLimits,
+  validateFileAgainstLimits,
+} from "../utils/uploadLimits";
+import type { DraftTranslateLabels } from "./DraftTranslateBar";
 import { RelayImage } from "./RelayImage";
 import { EmojiGlyph, RetroEmoticon } from "./RetroEmoticon";
 import { ThreadAvatar } from "./ThreadAvatar";
+import type { VoiceRecorderLabels, VoiceRecordingResult } from "./VoiceRecorderBar";
+
+const VoiceRecorderBar = lazy(() =>
+  import("./VoiceRecorderBar").then((m) => ({ default: m.VoiceRecorderBar })),
+);
+const DraftTranslateBar = lazy(() =>
+  import("./DraftTranslateBar").then((m) => ({ default: m.DraftTranslateBar })),
+);
+const DraftTranslateUndoChip = lazy(() =>
+  import("./DraftTranslateBar").then((m) => ({ default: m.DraftTranslateUndoChip })),
+);
 
 const RECENT_EMOJIS_KEY = "teza.recentEmojis";
 const MAX_RECENT_EMOJIS = 24;
@@ -91,6 +130,13 @@ function saveRecentEmoji(emoji: string): string[] {
   return next;
 }
 
+export interface DraftTranslateConfig {
+  hasDeeplKey: boolean;
+  aiEnabled: boolean;
+  relayEnabled: boolean;
+  defaultTargetLang?: string;
+}
+
 interface Props {
   threadKey?: string;
   replyTo: MessageDto | null;
@@ -101,9 +147,13 @@ interface Props {
   onAddPendingAttachments?: (atts: PendingAttachment[]) => void;
   onRemovePendingAttachment?: (index: number) => void;
   onClearPendingAttachments?: () => void;
+  shareFileLimits?: ShareFileLimitsDto;
+  activeUploads?: UploadProgressEntry[];
+  onCancelUpload?: (uploadId: string) => void;
   mentionMembers?: ThreadMemberDto[];
   onSendSticker?: (sticker: StickerItem) => Promise<unknown>;
   onSendGif?: (gif: GifItem) => Promise<unknown>;
+  onSendVoice?: (res: VoiceRecordingResult) => Promise<void>;
   onCancelReply: () => void;
   onSendText: (text: string, mentions?: OutgoingMention[]) => Promise<boolean | void>;
   onSendAttachment?: (att: PendingAttachment, caption: string) => Promise<boolean | void | unknown>;
@@ -115,11 +165,15 @@ interface Props {
   onCaptureScreen?: () => void;
   capturingScreen?: boolean;
   onEditPendingImage?: (attachmentId?: string) => void;
+  draftTranslateConfig?: DraftTranslateConfig;
+  onOpenTranslateSettings?: () => void;
+  onOpenAiSettings?: () => void;
   buzzCooldownSec?: number;
   placeholder?: string;
   sendOnEnter?: boolean;
   stickerSuggestEnabled?: boolean;
   globalPasteFallback?: boolean;
+  hasBlockingOverlay?: boolean;
   isLocked?: boolean;
   onError: (err: unknown) => void;
 }
@@ -129,7 +183,8 @@ const EMPTY_ATTACHMENTS: PendingAttachment[] = [];
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 export function Composer({
@@ -142,9 +197,13 @@ export function Composer({
   onAddPendingAttachments,
   onRemovePendingAttachment,
   onClearPendingAttachments,
+  shareFileLimits,
+  activeUploads,
+  onCancelUpload,
   mentionMembers = [],
   onSendSticker,
   onSendGif,
+  onSendVoice,
   onCancelReply,
   onSendText,
   onSendAttachment,
@@ -156,11 +215,15 @@ export function Composer({
   onCaptureScreen,
   capturingScreen = false,
   onEditPendingImage,
+  draftTranslateConfig,
+  onOpenTranslateSettings,
+  onOpenAiSettings,
   buzzCooldownSec = 0,
   placeholder,
   sendOnEnter = true,
   stickerSuggestEnabled = true,
   globalPasteFallback = false,
+  hasBlockingOverlay = false,
   isLocked = false,
   onError,
 }: Props) {
@@ -392,7 +455,10 @@ export function Composer({
   const [completedMentions, setCompletedMentions] = useState<CompletedMentionSpan[]>(() =>
     extractCompletedMentionSpans(controlledDraft ?? "", mentionMembers),
   );
+  const completedMentionsRef = useRef<CompletedMentionSpan[]>(completedMentions);
+  completedMentionsRef.current = completedMentions;
   const isComposingRef = useRef(false);
+  const footerRef = useRef<HTMLElement | null>(null);
   const mentionListboxRef = useRef<HTMLDivElement | null>(null);
   const emojiPickerRef = useRef<HTMLDivElement | null>(null);
   const emojiButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -401,6 +467,578 @@ export function Composer({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const prevReplyIdRef = useRef<string | null>(replyTo?.msg_id ?? null);
   const prevFocusSignalRef = useRef<number>(focusSignal);
+
+  // Gói 3: Dynamic file upload limits & per-thread active uploads
+  const effectiveLimits = useMemo(
+    () => normalizeShareFileLimits(shareFileLimits),
+    [shareFileLimits],
+  );
+  const rawFileLimits = useMemo<ShareFileLimitsDto>(() => {
+    const maxMb = Math.min(effectiveLimits.max_size_mb, MAX_ATTACHMENT_BYTES / (1024 * 1024));
+    return {
+      ...effectiveLimits,
+      max_size_mb: maxMb,
+      max_bytes: maxMb * 1024 * 1024,
+    };
+  }, [effectiveLimits]);
+  const baseThreadId = threadKey?.split(":thread:")[0] ?? threadKey;
+  const baseThreadIdRef = useRef(baseThreadId);
+  baseThreadIdRef.current = baseThreadId;
+  const threadActiveUploads = useMemo(
+    () =>
+      (activeUploads ?? []).filter(
+        (entry) => !baseThreadId || entry.thread_id === baseThreadId,
+      ),
+    [activeUploads, baseThreadId],
+  );
+
+  // Gói 4: Voice Recorder state & localized labels
+  const [voiceRecorderOpen, setVoiceRecorderOpen] = useState(false);
+  const voiceRecorderLabels = useMemo<VoiceRecorderLabels>(
+    () => ({
+      recordingStatus: t("voiceRecorderRecording"),
+      pausedStatus: t("voiceRecorderPaused"),
+      previewStatus: t("voiceRecorderPreview"),
+      sendingStatus: t("voiceRecorderSending"),
+      initializingStatus: t("voiceRecorderInitializing"),
+      maxDurationHint: t("voiceRecorderMaxDurationHint"),
+      tooShortHint: t("voiceRecorderTooShort"),
+      tooLargeError: t("voiceRecorderTooLarge"),
+      emptyRecordingError: t("voiceRecorderEmpty"),
+      cancelButtonTitle: t("voiceRecorderCancelTitle"),
+      pauseButtonTitle: t("voiceRecorderPauseTitle"),
+      resumeButtonTitle: t("voiceRecorderResumeTitle"),
+      stopButtonTitle: t("voiceRecorderStopTitle"),
+      sendButtonTitle: t("voiceRecorderSendTitle"),
+      retryButtonLabel: t("voiceRecorderRetry"),
+      closeButtonLabel: t("voiceRecorderClose"),
+      audioPreviewLabel: t("voiceRecorderAudioPreview"),
+      errorDeniedTitle: t("voiceRecorderErrDeniedTitle"),
+      errorDeniedHint: t("voiceRecorderErrDeniedHint"),
+      errorNotFoundTitle: t("voiceRecorderErrNotFoundTitle"),
+      errorNotFoundHint: t("voiceRecorderErrNotFoundHint"),
+      errorBusyTitle: t("voiceRecorderErrBusyTitle"),
+      errorBusyHint: t("voiceRecorderErrBusyHint"),
+      errorUnsupportedTitle: t("voiceRecorderErrUnsupportedTitle"),
+      errorUnsupportedHint: t("voiceRecorderErrUnsupportedHint"),
+      errorGenericTitle: t("voiceRecorderErrGenericTitle"),
+      errorGenericHint: t("voiceRecorderErrGenericHint"),
+    }),
+    [t],
+  );
+
+  // Pre-Send Draft Translation state, localized labels & handlers
+  const dtHasDeeplKey = Boolean(draftTranslateConfig?.hasDeeplKey);
+  const dtAiEnabled = Boolean(draftTranslateConfig?.aiEnabled);
+  const dtRelayEnabled = Boolean(draftTranslateConfig?.relayEnabled);
+  const defaultOutgoingLang =
+    (draftTranslateConfig?.defaultTargetLang || "EN").trim().toUpperCase() || "EN";
+
+  const [draftTranslateOpen, setDraftTranslateOpen] = useState(false);
+  const [dtTargetLang, setDtTargetLang] = useState<string>(
+    () => readOutgoingTranslateLang(baseThreadId) ?? defaultOutgoingLang,
+  );
+  const [dtEngine, setDtEngine] = useState<DraftTranslateEngine>(() => {
+    const resolved = resolveDefaultDraftEngine({
+      hasDeeplKey: dtHasDeeplKey,
+      aiEnabled: dtAiEnabled,
+      relayEnabled: dtRelayEnabled,
+    });
+    return resolved === "ai" ? "ai" : "deepl";
+  });
+  const [dtTone, setDtTone] = useState<DraftTranslateTone>("natural");
+  const [dtTranslatedText, setDtTranslatedText] = useState("");
+  const [dtRestoredMentions, setDtRestoredMentions] = useState<CompletedMentionSpan[]>([]);
+  const [dtDetectedLang, setDtDetectedLang] = useState<string | null>(null);
+  const [dtTranslating, setDtTranslating] = useState(false);
+  const [dtError, setDtError] = useState<string | null>(null);
+  const [dtTranslatedSource, setDtTranslatedSource] = useState<string | null>(null);
+  const [dtUndoOriginalDraft, setDtUndoOriginalDraft] = useState<string | null>(null);
+  const [dtUndoOriginalMentions, setDtUndoOriginalMentions] = useState<CompletedMentionSpan[]>([]);
+  const dtRequestSeqRef = useRef(0);
+  const dtPrevThreadKeyRef = useRef(threadKey);
+  const submittingAttachmentsRef = useRef(false);
+
+  const draftTranslateLabels = useMemo<DraftTranslateLabels>(
+    () => ({
+      regionAriaLabel: t("draftTranslateRegionLabel"),
+      title: t("draftTranslateTitle"),
+      targetLangAriaLabel: t("draftTranslateTargetLang"),
+      engineGroupAriaLabel: t("draftTranslateEngineAriaLabel"),
+      toneGroupAriaLabel: t("draftTranslateToneAriaLabel"),
+      engineDeepl: t("draftTranslateEngineDeepl"),
+      engineAi: t("draftTranslateEngineAi"),
+      aiBlockedByRelayTooltip: t("draftTranslateAiBlockedRelay"),
+      aiNotConfiguredTooltip: t("draftTranslateAiNotConfigured"),
+      deeplNotConfiguredTooltip: t("draftTranslateDeeplNotConfigured"),
+      toneNatural: t("draftTranslateToneNatural"),
+      tonePolite: t("draftTranslateTonePolite"),
+      translateBtn: t("draftTranslateBtn"),
+      retranslateBtn: t("draftTranslateRetranslate"),
+      retranslateOutdatedBtn: t("draftTranslateRetranslateOutdated"),
+      outdatedHint: t("draftTranslateOutdatedHint"),
+      closeBtn: t("draftTranslateClose"),
+      translating: t("draftTranslateLoading"),
+      previewPlaceholder: t("draftTranslatePlaceholder"),
+      emptySourceHint: t("draftTranslateEmptyHint"),
+      deeplMissingConfig: t("draftTranslateDeeplMissing"),
+      aiMissingConfig: t("draftTranslateAiMissing"),
+      aiBlockedByRelayError: t("draftTranslateAiBlockedRelayError"),
+      openSettingsBtn: t("draftTranslateOpenSettings"),
+      sendTranslatedBtn: t("draftTranslateSendBtn"),
+      sendBilingualBtn: t("draftTranslateSendBilingualBtn"),
+      sendBilingualTooltip: t("draftTranslateSendBilingualTooltip"),
+      replaceDraftBtn: t("draftTranslateReplaceBtn"),
+      replaceDraftTooltip: t("draftTranslateReplaceTooltip"),
+      undoReplacedNotice: t("draftTranslateUndoNotice"),
+      undoReplaceBtn: t("draftTranslateUndoBtn"),
+    }),
+    [t],
+  );
+
+  const dtIsOutdated = dtTranslatedSource !== null && dtTranslatedSource !== draft;
+
+  const resetDraftTranslateState = useCallback(() => {
+    dtRequestSeqRef.current += 1;
+    setDraftTranslateOpen(false);
+    setDtTranslatedText("");
+    setDtRestoredMentions([]);
+    setDtDetectedLang(null);
+    setDtTranslating(false);
+    setDtError(null);
+    setDtTranslatedSource(null);
+  }, []);
+
+  useEffect(() => {
+    const prevKey = dtPrevThreadKeyRef.current;
+    if (prevKey !== threadKey) {
+      dtPrevThreadKeyRef.current = threadKey;
+      setVoiceRecorderOpen(false);
+      resetDraftTranslateState();
+      setDtUndoOriginalDraft(null);
+      setDtUndoOriginalMentions([]);
+    }
+    const storedLang = readOutgoingTranslateLang(baseThreadId);
+    setDtTargetLang(storedLang ?? defaultOutgoingLang);
+  }, [threadKey, baseThreadId, defaultOutgoingLang, resetDraftTranslateState]);
+
+  useEffect(() => {
+    if (!isLocked) return;
+    setVoiceRecorderOpen(false);
+    resetDraftTranslateState();
+    setDtUndoOriginalDraft(null);
+    setDtUndoOriginalMentions([]);
+    setEmojiOpen(false);
+    emojiPinnedRef.current = false;
+    setActionsMenuOpen(false);
+  }, [isLocked, resetDraftTranslateState]);
+
+  useEffect(() => {
+    if (dtRelayEnabled && dtEngine === "ai") {
+      setDtEngine("deepl");
+    }
+  }, [dtRelayEnabled, dtEngine]);
+
+  useEffect(() => {
+    if (!draft.trim() && dtUndoOriginalDraft !== null) {
+      setDtUndoOriginalDraft(null);
+      setDtUndoOriginalMentions([]);
+    }
+  }, [draft, dtUndoOriginalDraft]);
+
+  const runDraftTranslation = useCallback(
+    async (opts?: {
+      sourceText?: string;
+      targetLang?: string;
+      engine?: DraftTranslateEngine;
+      tone?: DraftTranslateTone;
+    }) => {
+      if (isLocked) return;
+      const seq = ++dtRequestSeqRef.current;
+      const reqThreadKey = threadKeyRef.current;
+      const src = opts?.sourceText ?? draftRef.current;
+      const target = (opts?.targetLang ?? dtTargetLang).trim().toUpperCase() || "EN";
+      const eng = opts?.engine ?? dtEngine;
+      const toneMode = opts?.tone ?? dtTone;
+
+      if (!src.trim()) {
+        setDtTranslatedText("");
+        setDtRestoredMentions([]);
+        setDtDetectedLang(null);
+        setDtError(null);
+        setDtTranslatedSource(null);
+        setDtTranslating(false);
+        return;
+      }
+
+      if (eng === "deepl" && !dtHasDeeplKey) {
+        setDtError(null);
+        setDtTranslating(false);
+        return;
+      }
+      if (eng === "ai" && (dtRelayEnabled || !dtAiEnabled)) {
+        setDtError(null);
+        setDtTranslating(false);
+        return;
+      }
+
+      const activeMentions = collectDraftMentionSpans(
+        src,
+        mentionMembersRef.current,
+        completedMentionsRef.current,
+      );
+      const { protectedText, tokens } = protectDraftTokens(src, activeMentions);
+
+      setDtTranslating(true);
+      setDtError(null);
+
+      try {
+        let rawTranslated = "";
+        let detected: string | null = null;
+        if (eng === "deepl") {
+          const res = await bridge.translateDraftText(protectedText, target, "deepl");
+          rawTranslated = res.translated_text;
+          detected = res.detected_source_lang ?? null;
+        } else {
+          rawTranslated = await bridge.aiTranslateText(protectedText, target, toneMode);
+          detected = null;
+        }
+
+        if (dtRequestSeqRef.current !== seq || threadKeyRef.current !== reqThreadKey) {
+          return;
+        }
+
+        const restored = restoreDraftTokensDetailed(rawTranslated, tokens);
+        setDtTranslatedText(restored.text);
+        setDtRestoredMentions(restored.mentions);
+        setDtDetectedLang(detected);
+        setDtTranslatedSource(src);
+        setDtError(null);
+        setDtTranslating(false);
+      } catch (err) {
+        if (dtRequestSeqRef.current !== seq || threadKeyRef.current !== reqThreadKey) {
+          return;
+        }
+        setDtError(err instanceof Error ? err.message : String(err));
+        setDtTranslating(false);
+      }
+    },
+    [isLocked, dtTargetLang, dtEngine, dtTone, dtHasDeeplKey, dtRelayEnabled, dtAiEnabled],
+  );
+
+  const handleToggleDraftTranslate = useCallback(() => {
+    if (isLocked || voiceRecorderOpen) return;
+    if (draftTranslateOpen) {
+      resetDraftTranslateState();
+      return;
+    }
+    setActionsMenuOpen(false);
+    closeEmojiPicker();
+    const currentReady =
+      (dtEngine === "deepl" && dtHasDeeplKey) ||
+      (dtEngine === "ai" && dtAiEnabled && !dtRelayEnabled);
+    let chosenEngine: DraftTranslateEngine = dtEngine;
+    if (!currentReady) {
+      const resolved = resolveDefaultDraftEngine({
+        hasDeeplKey: dtHasDeeplKey,
+        aiEnabled: dtAiEnabled,
+        relayEnabled: dtRelayEnabled,
+      });
+      chosenEngine = resolved === "ai" ? "ai" : "deepl";
+      setDtEngine(chosenEngine);
+    }
+    setDtError(null);
+    setDraftTranslateOpen(true);
+    if (draftRef.current.trim()) {
+      void runDraftTranslation({
+        sourceText: draftRef.current,
+        targetLang: dtTargetLang,
+        engine: chosenEngine,
+        tone: dtTone,
+      });
+    } else {
+      setDtTranslatedText("");
+      setDtRestoredMentions([]);
+      setDtDetectedLang(null);
+      setDtTranslatedSource(null);
+      requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    }
+  }, [
+    isLocked,
+    voiceRecorderOpen,
+    draftTranslateOpen,
+    resetDraftTranslateState,
+    dtEngine,
+    dtHasDeeplKey,
+    dtAiEnabled,
+    dtRelayEnabled,
+    runDraftTranslation,
+    dtTargetLang,
+    dtTone,
+  ]);
+
+  const handleToggleDraftTranslateRef = useRef(handleToggleDraftTranslate);
+  handleToggleDraftTranslateRef.current = handleToggleDraftTranslate;
+
+  useEffect(() => {
+    if (isLocked || voiceRecorderOpen || !draftTranslateConfig) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isComposingRef.current || isImeComposingEvent(e)) return;
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        !e.altKey &&
+        (e.key === "T" || e.key === "t" || e.code === "KeyT")
+      ) {
+        const active = document.activeElement;
+        const inThisComposer = Boolean(active && footerRef.current?.contains(active));
+        const inOtherInput =
+          !inThisComposer &&
+          active instanceof HTMLElement &&
+          (active.tagName === "INPUT" ||
+            active.tagName === "TEXTAREA" ||
+            active.tagName === "SELECT" ||
+            active.isContentEditable);
+        if (!inThisComposer && (!globalPasteFallback || inOtherInput)) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        handleToggleDraftTranslateRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [isLocked, voiceRecorderOpen, draftTranslateConfig, globalPasteFallback]);
+
+  const handleDtTargetLangChange = (nextLang: string) => {
+    const norm = nextLang.trim().toUpperCase() || "EN";
+    setDtTargetLang(norm);
+    writeOutgoingTranslateLang(baseThreadIdRef.current, norm);
+    if (draftRef.current.trim()) {
+      void runDraftTranslation({ targetLang: norm });
+    }
+  };
+
+  const handleDtTranslatedTextChange = (nextText: string) => {
+    const prevText = dtTranslatedText;
+    setDtTranslatedText(nextText);
+    setDtRestoredMentions((prev) => reconcileCompletedMentions(prev, prevText, nextText));
+  };
+
+  const handleDtEngineChange = (nextEngine: DraftTranslateEngine) => {
+    if (nextEngine === "ai" && dtRelayEnabled) return;
+    setDtEngine(nextEngine);
+    setDtError(null);
+    if (draftRef.current.trim()) {
+      void runDraftTranslation({ engine: nextEngine });
+    }
+  };
+
+  const handleDtToneChange = (nextTone: DraftTranslateTone) => {
+    setDtTone(nextTone);
+    if (dtEngine === "ai" && draftRef.current.trim()) {
+      void runDraftTranslation({ engine: "ai", tone: nextTone });
+    }
+  };
+
+  const sendPendingAttachmentsWithCaption = async (
+    rawCaption: string,
+    submitThreadKey: string | undefined,
+  ): Promise<void> => {
+    if (!onSendAttachment || pendingAttachments.length === 0) return;
+    if (submittingAttachmentsRef.current) return;
+    submittingAttachmentsRef.current = true;
+    buzzGuardUntilRef.current = Date.now() + 700;
+    emojiHoverSuppressedUntilRef.current = Date.now() + 450;
+    setSending(true);
+    const cap = emojiStyle === "retro" ? convertRetroShortcutsToEmoji(rawCaption) : rawCaption;
+    const batch = buildAttachmentSendBatch(pendingAttachments, cap);
+    const enqueuedIndices: number[] = [];
+    try {
+      for (let i = 0; i < batch.length; i++) {
+        const { att, caption } = batch[i];
+        try {
+          const ok = await onSendAttachment(att, caption);
+          if (ok !== false && ok !== null) {
+            enqueuedIndices.push(i);
+          }
+        } catch {
+          // Keep un-enqueued attachments intact if optimistic enqueue fails
+        }
+      }
+      if (threadKeyRef.current === submitThreadKey) {
+        if (enqueuedIndices.length === batch.length) {
+          onClearPendingAttachments?.();
+          setDraft("");
+          setCursorPos(0);
+          setMentionDismissedAt(null);
+          setCompletedMentions([]);
+          setDtUndoOriginalDraft(null);
+          setDtUndoOriginalMentions([]);
+          resetDraftTranslateState();
+        } else if (enqueuedIndices.length > 0) {
+          for (let k = enqueuedIndices.length - 1; k >= 0; k--) {
+            onRemovePendingAttachment?.(enqueuedIndices[k]);
+          }
+          if (enqueuedIndices[0] === 0) {
+            setDraft("");
+            setCursorPos(0);
+            setMentionDismissedAt(null);
+            setCompletedMentions([]);
+            setDtUndoOriginalDraft(null);
+            setDtUndoOriginalMentions([]);
+            resetDraftTranslateState();
+          }
+        }
+      }
+    } finally {
+      submittingAttachmentsRef.current = false;
+      setSending(false);
+    }
+  };
+
+  const sendTranslatedBody = async (
+    bodyText: string,
+    explicitSpans: ReadonlyArray<CompletedMentionSpan> = [],
+  ) => {
+    if (isLocked || sending || dtTranslating) return;
+    const trimmed = bodyText.trim();
+    if (!trimmed) return;
+    const submitThreadKey = threadKeyRef.current;
+
+    if (pendingAttachments.length > 0 && onSendAttachment) {
+      await sendPendingAttachmentsWithCaption(trimmed, submitThreadKey);
+      return;
+    }
+
+    buzzGuardUntilRef.current = Date.now() + 700;
+    emojiHoverSuppressedUntilRef.current = Date.now() + 450;
+    setSending(true);
+    const convertedText = emojiStyle === "retro" ? convertRetroShortcutsToEmoji(bodyText) : bodyText;
+    const reconciledExplicit =
+      convertedText === bodyText
+        ? explicitSpans
+        : reconcileCompletedMentions([...explicitSpans], bodyText, convertedText);
+    const extractedSpans = extractCompletedMentionSpans(convertedText, mentionMembers, {
+      allowTrailingPunctuationOrEnd: true,
+    });
+    const mergedMentions = mergeDraftMentionSpans(
+      reconciledExplicit,
+      extractedSpans,
+      convertedText,
+    );
+    const { text: finalText, mentions: outgoingMentions } = buildOutgoingMentions(
+      convertedText,
+      mentionMembers,
+      mergedMentions,
+      { allowAll: mentionMembers.some(isMentionAllMember) },
+    );
+    try {
+      const ok = await onSendText(
+        finalText || convertedText.trim(),
+        outgoingMentions.length > 0 ? outgoingMentions : undefined,
+      );
+      if (ok !== false && threadKeyRef.current === submitThreadKey) {
+        setDraft("");
+        setCursorPos(0);
+        setMentionDismissedAt(null);
+        setCompletedMentions([]);
+        setDtUndoOriginalDraft(null);
+        setDtUndoOriginalMentions([]);
+        resetDraftTranslateState();
+      }
+    } catch {
+      // Keep DraftTranslateBar open on failure so user can edit or retry
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleSendTranslated = () => {
+    void sendTranslatedBody(dtTranslatedText, dtRestoredMentions);
+  };
+
+  const handleSendBilingual = () => {
+    const bilingual = buildBilingualDraftWithMentions(
+      dtTranslatedText,
+      draft,
+      dtRestoredMentions,
+      completedMentions,
+    );
+    void sendTranslatedBody(bilingual.text, bilingual.mentions);
+  };
+
+  const handleReplaceDraftWithTranslation = () => {
+    if (isLocked || dtTranslating) return;
+    const leadTrim = dtTranslatedText.length - dtTranslatedText.trimStart().length;
+    const nextText = dtTranslatedText.trim();
+    if (!nextText) return;
+    const prevDraft = draftRef.current;
+    const shiftedRestored: CompletedMentionSpan[] = [];
+    for (const span of dtRestoredMentions) {
+      const clean = span.text.replace(/[ \t]+$/g, "");
+      const nextStart = span.start - leadTrim;
+      if (
+        nextStart >= 0 &&
+        nextStart + clean.length <= nextText.length &&
+        nextText.slice(nextStart, nextStart + clean.length) === clean
+      ) {
+        const hasTrailingSpace = nextText[nextStart + clean.length] === " ";
+        shiftedRestored.push({
+          start: nextStart,
+          text: hasTrailingSpace ? `${clean} ` : clean,
+          ...(span.userId ? { userId: span.userId } : {}),
+          ...(span.isAll ? { isAll: true } : {}),
+        });
+      }
+    }
+    setDtUndoOriginalDraft(prevDraft);
+    setDtUndoOriginalMentions(completedMentionsRef.current);
+    setDraft(nextText);
+    setCompletedMentions(
+      mergeDraftMentionSpans(
+        shiftedRestored,
+        extractCompletedMentionSpans(nextText, mentionMembers),
+        nextText,
+      ),
+    );
+    setCursorPos(nextText.length);
+    resetDraftTranslateState();
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextText.length, nextText.length);
+      }
+    });
+  };
+
+  const handleUndoReplaceDraft = () => {
+    if (isLocked || dtUndoOriginalDraft === null) return;
+    const restored = dtUndoOriginalDraft;
+    const restoredMentions = dtUndoOriginalMentions;
+    setDtUndoOriginalDraft(null);
+    setDtUndoOriginalMentions([]);
+    setDraft(restored);
+    setCompletedMentions(
+      mergeDraftMentionSpans(
+        restoredMentions,
+        extractCompletedMentionSpans(restored, mentionMembers),
+        restored,
+      ),
+    );
+    setCursorPos(restored.length);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(restored.length, restored.length);
+      }
+    });
+  };
 
   useEffect(() => {
     const seedDraft = restoredDraftSeedRef.current;
@@ -662,16 +1300,21 @@ export function Composer({
       onError(new Error(t("composerAttachmentEmptyError")));
       return;
     }
-    if (file.size > MAX_ATTACHMENT_BYTES) {
-      onError(
-        new Error(
-          t("composerAttachmentTooLargeError", {
-            name: file.name,
-            size: formatBytes(file.size),
-            maxMb: MAX_ATTACHMENT_BYTES / (1024 * 1024),
-          }),
-        ),
-      );
+    const validation = validateFileAgainstLimits(file.name, file.size, rawFileLimits);
+    if (!validation.ok) {
+      if (validation.reason === "restricted_ext") {
+        onError(new Error(t("composerAttachmentRestrictedExtError", { ext: validation.ext })));
+      } else {
+        onError(
+          new Error(
+            t("composerAttachmentTooLargeDynamicError", {
+              name: file.name,
+              size: formatBytes(file.size),
+              limit: formatFileSizeLimit(validation.maxBytes),
+            }),
+          ),
+        );
+      }
       return;
     }
     const rawName = (file.name || "").trim();
@@ -754,17 +1397,24 @@ export function Composer({
     () => pendingAttachments.reduce((acc, att) => acc + att.sizeBytes, 0),
     [pendingAttachments],
   );
-  const submittingAttachmentsRef = useRef(false);
 
   const activeSuggestQuery = useMemo(
     () =>
       extractStickerSuggestQuery(draft, {
-        enabled: stickerSuggestEnabled && Boolean(onSendSticker),
+        enabled: stickerSuggestEnabled && Boolean(onSendSticker) && !draftTranslateOpen,
         hasPendingAttachment: hasPendingAttachments,
         mentionOpen,
         emojiOpen,
       }),
-    [draft, stickerSuggestEnabled, onSendSticker, hasPendingAttachments, mentionOpen, emojiOpen],
+    [
+      draft,
+      stickerSuggestEnabled,
+      onSendSticker,
+      draftTranslateOpen,
+      hasPendingAttachments,
+      mentionOpen,
+      emojiOpen,
+    ],
   );
 
   useEffect(() => {
@@ -811,6 +1461,7 @@ export function Composer({
 
   const visibleSuggestedStickers = useMemo(() => {
     if (
+      draftTranslateOpen ||
       !activeSuggestQuery ||
       activeSuggestQuery === suggestDismissedFor ||
       suggestedForQuery !== activeSuggestQuery ||
@@ -820,7 +1471,15 @@ export function Composer({
       return [];
     }
     return suggestedStickers;
-  }, [activeSuggestQuery, suggestDismissedFor, suggestedForQuery, mentionOpen, emojiOpen, suggestedStickers]);
+  }, [
+    draftTranslateOpen,
+    activeSuggestQuery,
+    suggestDismissedFor,
+    suggestedForQuery,
+    mentionOpen,
+    emojiOpen,
+    suggestedStickers,
+  ]);
 
   const handleSendSuggestedSticker = (sticker: StickerItem) => {
     setStickers((prev) =>
@@ -996,15 +1655,19 @@ export function Composer({
         }
         continue;
       }
-      if (file.size > MAX_ATTACHMENT_BYTES) {
+      const validation = validateFileAgainstLimits(file.name, file.size, rawFileLimits);
+      if (!validation.ok) {
         if (!firstError) {
-          firstError = new Error(
-            t("composerAttachmentTooLargeError", {
-              name: file.name,
-              size: formatBytes(file.size),
-              maxMb: MAX_ATTACHMENT_BYTES / (1024 * 1024),
-            }),
-          );
+          firstError =
+            validation.reason === "restricted_ext"
+              ? new Error(t("composerAttachmentRestrictedExtError", { ext: validation.ext }))
+              : new Error(
+                  t("composerAttachmentTooLargeDynamicError", {
+                    name: file.name,
+                    size: formatBytes(file.size),
+                    limit: formatFileSizeLimit(validation.maxBytes),
+                  }),
+                );
         }
         continue;
       }
@@ -1073,16 +1736,51 @@ export function Composer({
         const metas = await bridge.pickAttachmentFiles();
         if (!metas || metas.length === 0) return;
         const now = Date.now();
-        onAddPendingAttachments(
-          metas.map((meta, idx) => ({
+        const staged: PendingAttachment[] = [];
+        let firstError: Error | null = null;
+        for (let idx = 0; idx < metas.length; idx += 1) {
+          const meta = metas[idx];
+          if (meta.size_bytes === 0) {
+            if (!firstError) {
+              firstError = new Error(t("composerAttachmentEmptyError"));
+            }
+            continue;
+          }
+          const validation = validateFileAgainstLimits(
+            meta.file_name,
+            meta.size_bytes,
+            effectiveLimits,
+          );
+          if (!validation.ok) {
+            if (!firstError) {
+              firstError =
+                validation.reason === "restricted_ext"
+                  ? new Error(t("composerAttachmentRestrictedExtError", { ext: validation.ext }))
+                  : new Error(
+                      t("composerAttachmentTooLargeDynamicError", {
+                        name: meta.file_name,
+                        size: formatBytes(meta.size_bytes),
+                        limit: formatFileSizeLimit(validation.maxBytes),
+                      }),
+                    );
+            }
+            continue;
+          }
+          staged.push({
             id: `path-${now}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
             kind: "path" as const,
             path: meta.path,
             fileName: meta.file_name,
             sizeBytes: meta.size_bytes,
             isImage: meta.is_image,
-          })),
-        );
+          });
+        }
+        if (staged.length > 0) {
+          onAddPendingAttachments(staged);
+        }
+        if (firstError) {
+          onError(firstError);
+        }
       } catch (err) {
         onError(err);
       }
@@ -1094,48 +1792,7 @@ export function Composer({
   const handleSubmit = async () => {
     const submitThreadKey = threadKeyRef.current;
     if (hasPendingAttachments && onSendAttachment) {
-      if (submittingAttachmentsRef.current) return;
-      submittingAttachmentsRef.current = true;
-      buzzGuardUntilRef.current = Date.now() + 700;
-      emojiHoverSuppressedUntilRef.current = Date.now() + 450;
-      const rawCap = draft;
-      const cap = emojiStyle === "retro" ? convertRetroShortcutsToEmoji(rawCap) : rawCap;
-      const batch = buildAttachmentSendBatch(pendingAttachments, cap);
-      const enqueuedIndices: number[] = [];
-      try {
-        for (let i = 0; i < batch.length; i++) {
-          const { att, caption } = batch[i];
-          try {
-            const ok = await onSendAttachment(att, caption);
-            if (ok !== false && ok !== null) {
-              enqueuedIndices.push(i);
-            }
-          } catch {
-            // Keep un-enqueued attachments intact if optimistic enqueue fails
-          }
-        }
-        if (threadKeyRef.current === submitThreadKey) {
-          if (enqueuedIndices.length === batch.length) {
-            onClearPendingAttachments?.();
-            setDraft("");
-            setCursorPos(0);
-            setMentionDismissedAt(null);
-            setCompletedMentions([]);
-          } else if (enqueuedIndices.length > 0) {
-            for (let k = enqueuedIndices.length - 1; k >= 0; k--) {
-              onRemovePendingAttachment?.(enqueuedIndices[k]);
-            }
-            if (enqueuedIndices[0] === 0) {
-              setDraft("");
-              setCursorPos(0);
-              setMentionDismissedAt(null);
-              setCompletedMentions([]);
-            }
-          }
-        }
-      } finally {
-        submittingAttachmentsRef.current = false;
-      }
+      await sendPendingAttachmentsWithCaption(draft, submitThreadKey);
       return;
     }
 
@@ -1156,6 +1813,9 @@ export function Composer({
     setCursorPos(0);
     setMentionDismissedAt(null);
     setCompletedMentions([]);
+    setDtUndoOriginalDraft(null);
+    setDtUndoOriginalMentions([]);
+    resetDraftTranslateState();
     try {
       const ok = await onSendText(
         finalText || convertedText,
@@ -1219,9 +1879,100 @@ export function Composer({
 
   return (
     <footer
+      ref={footerRef}
+      onKeyDown={(e) => {
+        if (
+          draftTranslateOpen &&
+          !isLocked &&
+          !e.defaultPrevented &&
+          !isComposingRef.current &&
+          !isImeComposingEvent(e) &&
+          e.key === "Escape"
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.nativeEvent.stopPropagation();
+          resetDraftTranslateState();
+        }
+      }}
       className="@container shrink-0"
       style={{ background: "var(--bg-sidebar)", borderTop: "1px solid var(--border-subtle)" }}
     >
+      {threadActiveUploads.length > 0 && (
+        <div
+          data-testid="composer-upload-progress-strip"
+          role="status"
+          aria-live="polite"
+          className="flex flex-col gap-1.5 px-3 py-2 @[540px]:px-4"
+          style={{ borderBottom: "1px solid var(--border-subtle)" }}
+        >
+          {threadActiveUploads.map((entry) => {
+            const pct = computeUploadPercent(entry);
+            const stageLabel =
+              entry.stage === "finalizing"
+                ? t("uploadProgressFinalizing")
+                : t("uploadProgressUploading");
+            return (
+              <div
+                key={entry.upload_id}
+                data-testid={`upload-progress-item-${entry.upload_id}`}
+                className="flex flex-col gap-1 rounded-xl px-2.5 py-1.5"
+                style={{
+                  background: "var(--bg-surface)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <Upload className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                    <span className="truncate font-medium" title={entry.file_name}>
+                      {entry.file_name}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <span className="text-[11px] tabular-nums" style={{ color: "var(--text-secondary)" }}>
+                      {stageLabel} · {pct}%
+                      {entry.total_bytes > 0 ? (
+                        <span className="hidden @[540px]:inline">
+                          {" "}
+                          ({formatBytes(entry.bytes_sent)} / {formatBytes(entry.total_bytes)})
+                        </span>
+                      ) : null}
+                    </span>
+                    {onCancelUpload && (
+                      <button
+                        type="button"
+                        data-testid="upload-progress-cancel-btn"
+                        disabled={isLocked}
+                        onClick={() => onCancelUpload(entry.upload_id)}
+                        title={t("uploadProgressCancelTitle")}
+                        aria-label={t("uploadProgressCancelTitle")}
+                        className="hover-menu rounded-md p-0.5 transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-40"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div
+                  className="h-1.5 w-full overflow-hidden rounded-full"
+                  style={{ background: "var(--bg-hover)" }}
+                >
+                  <div
+                    className="h-full rounded-full transition-[width] duration-150"
+                    style={{
+                      width: `${pct}%`,
+                      background: "var(--accent)",
+                    }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {replyTo && (
         <div
           className="flex items-center justify-between gap-2 px-4 py-2 text-[13px]"
@@ -1426,6 +2177,90 @@ export function Composer({
         </div>
       ) : null}
 
+      {!voiceRecorderOpen && dtUndoOriginalDraft !== null && !draftTranslateOpen && (
+        <Suspense fallback={null}>
+          <DraftTranslateUndoChip
+            visible
+            isLocked={isLocked}
+            onUndo={handleUndoReplaceDraft}
+            onDismiss={() => {
+              setDtUndoOriginalDraft(null);
+              setDtUndoOriginalMentions([]);
+            }}
+            labels={draftTranslateLabels}
+          />
+        </Suspense>
+      )}
+
+      {!voiceRecorderOpen && draftTranslateOpen && (
+        <Suspense fallback={null}>
+          <DraftTranslateBar
+            open={draftTranslateOpen}
+            sourceText={draft}
+            translatedText={dtTranslatedText}
+            onTranslatedTextChange={handleDtTranslatedTextChange}
+            targetLang={dtTargetLang}
+            onTargetLangChange={handleDtTargetLangChange}
+            engine={dtEngine}
+            onEngineChange={handleDtEngineChange}
+            tone={dtTone}
+            onToneChange={handleDtToneChange}
+            detectedSourceLang={dtDetectedLang}
+            translating={dtTranslating}
+            sending={sending}
+            isOutdated={dtIsOutdated}
+            error={dtError}
+            hasDeeplKey={dtHasDeeplKey}
+            aiEnabled={dtAiEnabled}
+            relayEnabled={dtRelayEnabled}
+            isLocked={isLocked}
+            onRetranslate={() => {
+              void runDraftTranslation();
+            }}
+            onSendTranslated={handleSendTranslated}
+            onSendBilingual={handleSendBilingual}
+            onReplaceDraft={handleReplaceDraftWithTranslation}
+            onClose={resetDraftTranslateState}
+            onOpenSettings={
+              onOpenTranslateSettings || onOpenAiSettings
+                ? (target) => {
+                    if (target === "ai") {
+                      onOpenAiSettings?.();
+                    } else {
+                      onOpenTranslateSettings?.();
+                    }
+                  }
+                : undefined
+            }
+            undoOriginalDraft={dtUndoOriginalDraft}
+            onUndoReplaceDraft={handleUndoReplaceDraft}
+            onDismissUndo={() => {
+              setDtUndoOriginalDraft(null);
+              setDtUndoOriginalMentions([]);
+            }}
+            labels={draftTranslateLabels}
+          />
+        </Suspense>
+      )}
+
+      {voiceRecorderOpen && onSendVoice && !isLocked ? (
+        <div className="px-3 py-2.5 @[540px]:px-4 @[540px]:py-3">
+          <Suspense fallback={null}>
+            <VoiceRecorderBar
+              onSendVoice={async (res) => {
+                await onSendVoice(res);
+                setVoiceRecorderOpen(false);
+              }}
+              onCancel={() => setVoiceRecorderOpen(false)}
+              onError={onError}
+              labels={voiceRecorderLabels}
+              disabled={sending}
+              isLocked={isLocked}
+              hasBlockingOverlay={hasBlockingOverlay}
+            />
+          </Suspense>
+        </div>
+      ) : (
       <div className="relative flex flex-col gap-1.5 px-3 py-2.5 @[540px]:flex-row @[540px]:items-end @[540px]:gap-2 @[540px]:px-4 @[540px]:py-3">
         {visibleSuggestedStickers.length > 0 && (
           <div
@@ -2185,7 +3020,9 @@ export function Composer({
                 closeEmojiPicker();
                 void handleAttachClick();
               }}
-              title={t("composerAttachTitle")}
+              title={t("composerAttachTitleDynamic", {
+                limit: formatFileSizeLimit(effectiveLimits.max_bytes),
+              })}
               className="hover-surface rounded-lg p-2 transition"
               style={{ color: "var(--text-secondary)" }}
             >
@@ -2211,6 +3048,45 @@ export function Composer({
               ) : (
                 <Scissors className="h-5 w-5" />
               )}
+            </button>
+          )}
+
+          {onSendVoice && !isLocked && (
+            <button
+              type="button"
+              data-testid="composer-voice-btn"
+              disabled={isLocked || sending || voiceRecorderOpen}
+              onClick={() => {
+                setActionsMenuOpen(false);
+                closeEmojiPicker();
+                resetDraftTranslateState();
+                setVoiceRecorderOpen(true);
+              }}
+              title={t("composerVoiceRecordTitle")}
+              aria-label={t("composerVoiceRecordTitle")}
+              className="hover-surface rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <Mic className="h-5 w-5" />
+            </button>
+          )}
+
+          {draftTranslateConfig && (
+            <button
+              type="button"
+              data-testid="composer-draft-translate-btn"
+              aria-pressed={draftTranslateOpen}
+              disabled={isLocked || voiceRecorderOpen}
+              onClick={handleToggleDraftTranslate}
+              title={t("composerDraftTranslateTitle")}
+              aria-label={t("composerDraftTranslateTitle")}
+              className="hover-surface rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
+              style={{
+                color: draftTranslateOpen ? "var(--accent)" : "var(--text-secondary)",
+                background: draftTranslateOpen ? "var(--accent-soft)" : undefined,
+              }}
+            >
+              <Languages className="h-5 w-5" />
             </button>
           )}
 
@@ -2360,6 +3236,13 @@ export function Composer({
                 setSuggestDismissedFor(activeSuggestQuery);
                 return;
               }
+              if (draftTranslateOpen && e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                e.nativeEvent.stopPropagation();
+                resetDraftTranslateState();
+                return;
+              }
               const shouldSubmit = sendOnEnter
                 ? e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey
                 : e.key === "Enter" && (e.ctrlKey || e.metaKey);
@@ -2451,6 +3334,7 @@ export function Composer({
           ) : null}
         </div>
       </div>
+      )}
     </footer>
   );
 }

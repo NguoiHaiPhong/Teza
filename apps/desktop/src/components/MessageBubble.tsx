@@ -73,7 +73,8 @@ import {
   isBlobUrl,
   isDataImageUrl,
   isDataUrl,
-  isExternalLinkMessageType,
+  isExternalLinkMessage,
+  isExternalWebPageUrl,
   isRemoteMediaUrl,
   normalizeMediaRequestUrl,
 } from "../utils/mediaCache";
@@ -461,7 +462,8 @@ function renderLinkedText(
 function isImageAttachment(msg: MessageDto, normalizedUrl: string): boolean {
   if (!normalizedUrl) return false;
   if (isStickerMessage(msg, normalizedUrl)) return false;
-  if (isExternalLinkMessageType(msg.msg_type)) return false;
+  if (isExternalLinkMessage(msg)) return false;
+  if (isExternalWebPageUrl(normalizedUrl)) return false;
   const t = msg.msg_type.toLowerCase();
   if (t.includes("photo") || t === "2" || t.includes("gif")) {
     return (
@@ -677,14 +679,33 @@ export const MessageBubble = memo(function MessageBubble({
     !isRecalledTombstoneOnly && !isRichCard && !isAnyMediaKind
       ? classifyNonMediaAttachment(msg)
       : "none";
-  const isExternalLinkType = isExternalLinkMessageType(msg.msg_type);
+  const isExternalLinkType = isExternalLinkMessage(msg);
   const rawBodyTextForLink = getDisplayBodyText(msg);
-  const primaryTextLinkUrl = useMemo(() => {
-    if (!isExternalLinkType || !rawBodyTextForLink) return "";
-    const found = splitTextLinks(rawBodyTextForLink).find((p) => Boolean(p.url));
-    return found?.url ? normalizeMediaRequestUrl(found.url) : "";
-  }, [isExternalLinkType, rawBodyTextForLink]);
   const msgTypeLower = (msg.msg_type || "").toLowerCase();
+  const isEcardType = msgTypeLower === "chat.ecard" || msgTypeLower === "ecard";
+  const primaryTextLinkUrl = useMemo(() => {
+    if (!isExternalLinkType) return "";
+    const pickValidLink = (input: string) => {
+      for (const part of splitTextLinks(input)) {
+        if (!part.url) continue;
+        const norm = normalizeMediaRequestUrl(part.url);
+        if (!norm) continue;
+        if (isEcardType && !isExternalWebPageUrl(norm)) continue;
+        return norm;
+      }
+      return "";
+    };
+    if (rawBodyTextForLink) {
+      const found = pickValidLink(rawBodyTextForLink);
+      if (found) return found;
+    }
+    const rawAttName = (msg.attachment_name || "").trim();
+    if (rawAttName) {
+      const foundInName = pickValidLink(rawAttName);
+      if (foundInName) return foundInName;
+    }
+    return "";
+  }, [isExternalLinkType, isEcardType, rawBodyTextForLink, msg.attachment_name]);
   const isImageLikeExternalFallback =
     /\.(?:png|jpe?g|webp|gif|bmp|avif)(?:[?#]|$)/i.test(normalizedAttachmentUrl) ||
     msgTypeLower.includes("ecard") ||
@@ -698,9 +719,9 @@ export const MessageBubble = memo(function MessageBubble({
       : "");
   const externalLinkThumbUrl =
     isExternalLinkType &&
-    Boolean(primaryTextLinkUrl) &&
+    Boolean(externalLinkTargetUrl) &&
     isRemoteMediaUrl(normalizedAttachmentUrl) &&
-    normalizedAttachmentUrl !== primaryTextLinkUrl &&
+    normalizedAttachmentUrl !== externalLinkTargetUrl &&
     !mediaError
       ? normalizedAttachmentUrl
       : "";
@@ -710,6 +731,13 @@ export const MessageBubble = memo(function MessageBubble({
     !isAnyMediaKind &&
     Boolean(externalLinkTargetUrl) &&
     (nonMediaAction === "open_external" || Boolean(externalLinkThumbUrl));
+  const isPlainEcardBanner =
+    !isRecalledTombstoneOnly &&
+    !isRichCard &&
+    !isAnyMediaKind &&
+    !isExternalLinkCard &&
+    isEcardType &&
+    Boolean((msg.attachment_name || "").trim() || (isRemoteMediaUrl(normalizedAttachmentUrl) && !mediaError));
   const isFileAttachment =
     nonMediaAction === "save_file" || nonMediaAction === "file_no_url";
   const displayText = isRecalledTombstoneOnly
@@ -1785,7 +1813,7 @@ export const MessageBubble = memo(function MessageBubble({
           <RelayAudio
             key={mediaRetryKey}
             controls
-            preload="none"
+            preload="metadata"
             src={normalizedAttachmentUrl}
             threadId={msg.thread_id}
             msgId={msg.msg_id}
@@ -1992,6 +2020,32 @@ export const MessageBubble = memo(function MessageBubble({
               <ExternalLink className="h-4 w-4" />
             </span>
           </button>
+        )}
+
+        {isPlainEcardBanner && (
+          <div
+            className="mb-1.5 flex items-center gap-2.5 overflow-hidden rounded-xl px-2.5 py-2"
+            style={{ background: "var(--card-bg)" }}
+          >
+            {isRemoteMediaUrl(normalizedAttachmentUrl) && !mediaError && (
+              <RelayImage
+                key={mediaRetryKey}
+                src={normalizedAttachmentUrl}
+                threadId={msg.thread_id}
+                msgId={msg.msg_id}
+                alt={msg.attachment_name || t("ecardAlt")}
+                referrerPolicy="no-referrer"
+                onFallbackFail={() => setMediaError(true)}
+                className="h-10 w-10 shrink-0 rounded-full object-cover"
+                loading="lazy"
+              />
+            )}
+            {(msg.attachment_name || "").trim() && (
+              <div className="min-w-0 flex-1 text-[13.5px] font-semibold leading-snug">
+                {(msg.attachment_name || "").trim()}
+              </div>
+            )}
+          </div>
         )}
 
         {isFileAttachment &&

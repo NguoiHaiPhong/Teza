@@ -6,9 +6,11 @@ import type {
   MessageDto,
   OutgoingMention,
   PendingAttachment,
+  ShareFileLimitsDto,
   StickerItem,
   ThreadKind,
   ThreadMemberDto,
+  UploadProgressEntry,
 } from "../types";
 import {
   matchBlockedStickerRule,
@@ -19,7 +21,7 @@ import {
 import type { MentionCandidate } from "../utils/mentions";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import { formatDayLabel } from "../utils/threadState";
-import { Composer } from "./Composer";
+import { Composer, type DraftTranslateConfig } from "./Composer";
 import { MessageBubble, type MessageTranslationState } from "./MessageBubble";
 import { RelayImage } from "./RelayImage";
 
@@ -39,6 +41,12 @@ interface Props {
   onRemovePendingAttachment: (index: number) => void;
   onClearPendingAttachments: () => void;
   onEditPendingImage?: (attachmentId?: string) => void;
+  shareFileLimits?: ShareFileLimitsDto;
+  activeUploads?: UploadProgressEntry[];
+  onCancelUpload?: (uploadId: string) => void;
+  draftTranslateConfig?: DraftTranslateConfig;
+  onOpenTranslateSettings?: () => void;
+  onOpenAiSettings?: () => void;
   draft?: string;
   onDraftChange?: (val: string, threadKey?: string) => void;
   globalPasteFallback?: boolean;
@@ -101,6 +109,12 @@ export function ReplyThreadPanel({
   onRemovePendingAttachment,
   onClearPendingAttachments,
   onEditPendingImage,
+  shareFileLimits,
+  activeUploads,
+  onCancelUpload,
+  draftTranslateConfig,
+  onOpenTranslateSettings,
+  onOpenAiSettings,
   draft,
   onDraftChange,
   globalPasteFallback = true,
@@ -486,6 +500,12 @@ export function ReplyThreadPanel({
         onRemovePendingAttachment={onRemovePendingAttachment}
         onClearPendingAttachments={onClearPendingAttachments}
         onEditPendingImage={onEditPendingImage}
+        shareFileLimits={shareFileLimits}
+        activeUploads={activeUploads}
+        onCancelUpload={onCancelUpload}
+        draftTranslateConfig={draftTranslateConfig}
+        onOpenTranslateSettings={onOpenTranslateSettings}
+        onOpenAiSettings={onOpenAiSettings}
         mentionMembers={mentionMembers}
         onSendSticker={
           onSendThreadSticker
@@ -523,6 +543,7 @@ export function ReplyThreadPanel({
         sendOnEnter={sendOnEnter}
         stickerSuggestEnabled={stickerSuggestEnabled}
         globalPasteFallback={globalPasteFallback && !isLocked && !hasBlockingOverlay}
+        hasBlockingOverlay={hasBlockingOverlay}
         isLocked={isLocked}
         placeholder={t("replyInThreadPlaceholder", { name: effectiveReplyTarget.sender_name })}
         onError={onError}

@@ -140,6 +140,7 @@ export const ko: Record<TranslationKey, string> = {
 
   stickerAlt: "스티커",
   photoAlt: "이미지",
+  ecardAlt: "전자 카드",
   clickToDownloadFile: "클릭하여 파일 저장",
   attachedFileTitle: "첨부 파일",
   attachedFileHint: "첨부 파일 · 클릭하여 저장",
@@ -1388,4 +1389,88 @@ export const ko: Record<TranslationKey, string> = {
   hiddenChatPinChangeBtn: "PIN 변경",
   hiddenChatPinResetBtn: "PIN 초기화 및 모두 숨김 해제",
   hiddenChatPinResetConfirmPrompt: "모든 대화의 숨김을 해제하고 PIN을 삭제할까요?",
+
+  // Dynamic large file upload & progress (Gói 3)
+  composerAttachTitleDynamic: "파일 또는 이미지 첨부 (최대 {limit})",
+  composerAttachmentTooLargeDynamicError: "파일 \"{name}\"이(가) 너무 큽니다 ({size}, 최대 {limit})",
+  composerAttachmentRestrictedExtError:
+    ".{ext} 형식은 직접 전송할 수 없습니다. .zip으로 압축한 후 다시 시도하세요.",
+  uploadProgressUploading: "업로드 중",
+  uploadProgressFinalizing: "마무리 중...",
+  uploadProgressCancelTitle: "업로드 취소",
+  uploadProgressCancelled: "업로드가 취소되었습니다",
+
+  // Voice recorder (Gói 4)
+  composerVoiceRecordTitle: "음성 메시지 녹음",
+  voiceRecorderRecording: "녹음 중",
+  voiceRecorderPaused: "일시정지됨",
+  voiceRecorderPreview: "전송 전 미리 듣기",
+  voiceRecorderSending: "음성 메시지 전송 중...",
+  voiceRecorderInitializing: "마이크 연결 중...",
+  voiceRecorderMaxDurationHint: "최대 녹음 시간 05:00에 도달했습니다",
+  voiceRecorderTooShort: "녹음이 너무 짧습니다 (최소 0.4초)",
+  voiceRecorderTooLarge: "음성 메시지가 25 MB 제한을 초과했습니다.",
+  voiceRecorderEmpty: "오디오 데이터가 녹음되지 않았습니다. 다시 시도해 주세요.",
+  voiceRecorderCancelTitle: "녹음 취소 및 삭제 (Esc)",
+  voiceRecorderPauseTitle: "녹음 일시정지",
+  voiceRecorderResumeTitle: "녹음 계속하기",
+  voiceRecorderStopTitle: "정지 후 미리 듣기",
+  voiceRecorderSendTitle: "음성 메시지 보내기",
+  voiceRecorderRetry: "다시 시도",
+  voiceRecorderClose: "닫기",
+  voiceRecorderAudioPreview: "녹음된 음성 메시지 재생",
+  voiceRecorderErrDeniedTitle: "마이크 접근 권한이 없습니다",
+  voiceRecorderErrDeniedHint:
+    "Windows 설정 > 개인 정보 및 보안 > 마이크에서 Teza의 마이크 사용을 허용한 후 다시 시도를 누르세요.",
+  voiceRecorderErrNotFoundTitle: "마이크를 찾을 수 없습니다",
+  voiceRecorderErrNotFoundHint:
+    "마이크가 연결되어 있고 PC의 기본 입력 장치로 선택되어 있는지 확인하세요.",
+  voiceRecorderErrBusyTitle: "다른 앱에서 마이크를 사용 중입니다",
+  voiceRecorderErrBusyHint:
+    "마이크를 사용 중인 다른 앱이나 통화를 종료한 후 다시 시도를 누르세요.",
+  voiceRecorderErrUnsupportedTitle: "직접 음성 녹음이 지원되지 않습니다",
+  voiceRecorderErrUnsupportedHint:
+    "현재 WebView에서 MediaRecorder 또는 getUserMedia를 지원하지 않습니다.",
+  voiceRecorderErrGenericTitle: "녹음을 시작할 수 없습니다",
+  voiceRecorderErrGenericHint:
+    "마이크를 초기화하는 중 오류가 발생했습니다. 오디오 장치를 확인하고 다시 시도하세요.",
+
+  // Pre-send draft translation
+  composerDraftTranslateTitle: "전송 전 메시지 번역 (Ctrl+Shift+T)",
+  draftTranslateRegionLabel: "전송 전 메시지 번역",
+  draftTranslateTitle: "전송 전 번역",
+  draftTranslateTargetLang: "번역 대상 언어",
+  draftTranslateEngineAriaLabel: "번역 엔진",
+  draftTranslateToneAriaLabel: "AI 번역 어조",
+  draftTranslateEngineDeepl: "DeepL",
+  draftTranslateEngineAi: "AI",
+  draftTranslateAiBlockedRelay:
+    "Corporate Relay가 켜져 있으면 AI 번역이 차단됩니다 (DeepL을 사용하세요)",
+  draftTranslateAiNotConfigured: "AI 어시스턴트가 꺼져 있습니다 — 설정에서 켜세요",
+  draftTranslateDeeplNotConfigured: "DeepL API 키가 설정되지 않았습니다 — 번역 설정을 여세요",
+  draftTranslateToneNatural: "자연스럽게",
+  draftTranslateTonePolite: "정중하게",
+  draftTranslateBtn: "번역",
+  draftTranslateRetranslate: "다시 번역",
+  draftTranslateRetranslateOutdated: "초안 변경됨 · 다시 번역",
+  draftTranslateOutdatedHint: "마지막 번역 이후 원본 내용이 변경되었습니다",
+  draftTranslateClose: "번역 창 닫기",
+  draftTranslateLoading: "번역 중...",
+  draftTranslatePlaceholder:
+    "번역 결과가 여기에 표시됩니다 — 전송 전에 수정할 수 있습니다...",
+  draftTranslateEmptyHint: "전송 전에 번역할 메시지를 입력하세요.",
+  draftTranslateDeeplMissing: "메시지 번역을 위한 DeepL API 키가 설정되지 않았습니다.",
+  draftTranslateAiMissing:
+    "AI 어시스턴트가 꺼져 있습니다. AI 번역을 사용하려면 설정에서 AI 어시스턴트를 켜세요.",
+  draftTranslateAiBlockedRelayError:
+    "Corporate Relay가 활성화되어 AI 번역이 일시 제한됩니다. DeepL로 전환해 주세요.",
+  draftTranslateOpenSettings: "설정 열기",
+  draftTranslateSendBtn: "번역본 전송",
+  draftTranslateSendBilingualBtn: "이중 언어 전송",
+  draftTranslateSendBilingualTooltip:
+    "번역문과 아래 괄호 안의 원문을 함께 전송합니다",
+  draftTranslateReplaceBtn: "초안 바꾸기",
+  draftTranslateReplaceTooltip: "번역문을 입력창에 적용합니다 (실행 취소 가능)",
+  draftTranslateUndoNotice: "초안이 번역문으로 변경되었습니다",
+  draftTranslateUndoBtn: "실행 취소",
 };

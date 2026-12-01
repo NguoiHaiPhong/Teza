@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use super::{
-    compute_message_index_mask, fold_poll_dto, folder_aad, merge_contact_card_attachment_name,
+    compute_message_index_mask, fold_poll_dto, folder_aad, fts_delete_row_in_tx,
+    fts_delete_thread_in_tx, fts_upsert_row_in_tx, merge_contact_card_attachment_name,
     message_media_aad, msg_aad, parse_poll_dto_from_attachment_name, sched_aad, thread_aad,
     translation_aad, MediaObjectRecord, MessageStore, MEDIA_LOCAL_STATE_MISSING,
 };
@@ -1509,7 +1510,6 @@ impl MessageStore {
     ) -> Result<HistoryDeltaImportReport> {
         let tx = self.conn.unchecked_transaction()?;
         let mut report = HistoryDeltaImportReport::default();
-        let mut fts_deletes: Vec<(String, Option<String>)> = Vec::new();
 
         // 0A. Apply thread deletion tombstones first (with `local_mutation_ts = 0` to prevent re-export ping-pong).
         for dt in &batch.deleted_threads {
@@ -1565,11 +1565,11 @@ impl MessageStore {
                     "DELETE FROM message_media WHERE thread_id = ?1 AND msg_id = ?2",
                     params![tid, mid],
                 )?;
+                fts_delete_row_in_tx(&tx, tid, mid)?;
                 tx.execute(
                     "DELETE FROM messages WHERE thread_id = ?1 AND msg_id = ?2",
                     params![tid, mid],
                 )?;
-                fts_deletes.push((tid.to_string(), Some(mid.clone())));
             }
             if !shas_to_check.is_empty() {
                 shas_to_check.sort();
@@ -1650,7 +1650,7 @@ impl MessageStore {
                         report.deleted_thread_ids.push(tid.to_string());
                     }
                 }
-                fts_deletes.push((tid.to_string(), None));
+                fts_delete_thread_in_tx(&tx, tid)?;
 
                 // Scrub thread from local chat_folders
                 let folder_rows: Vec<(String, String)> = {
@@ -1706,6 +1706,7 @@ impl MessageStore {
                 Some("remote_msg_deleted"),
             )?;
             report.orphaned_local_paths.extend(orphans);
+            fts_delete_row_in_tx(&tx, tid, mid)?;
             let del_cnt = tx.execute(
                 "DELETE FROM messages WHERE thread_id = ?1 AND msg_id = ?2",
                 params![tid, mid],
@@ -1716,7 +1717,6 @@ impl MessageStore {
             )?;
             if del_cnt > 0 {
                 report.deleted_messages += 1;
-                fts_deletes.push((tid.to_string(), Some(mid.to_string())));
             }
         }
 
@@ -1922,6 +1922,8 @@ impl MessageStore {
             is_recalled: i64,
             is_pinned: i64,
             msg_type: String,
+            sender_name: String,
+            ts: i64,
             text: String,
             quote_json: Option<String>,
             reactions_json: String,
@@ -1931,7 +1933,6 @@ impl MessageStore {
         }
         let keep_recalled = Self::get_keep_recalled_in_tx(&tx);
         let mut applied_count = 0usize;
-        let mut fts_updates: Vec<(String, String, i64, String, String)> = Vec::new();
         let mut msg_text_map: HashMap<&str, &str> = HashMap::new();
 
         for m in &batch.messages {
@@ -1969,7 +1970,7 @@ impl MessageStore {
                 .unwrap_or("");
             let existing: Option<ExistingMsgMeta> = tx
                 .query_row(
-                    "SELECT is_recalled, is_pinned, msg_type, text, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+                    "SELECT is_recalled, is_pinned, msg_type, sender_name, ts, text, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
                      FROM messages
                      WHERE thread_id = ?1 AND msg_id = ?2
                      LIMIT 1",
@@ -1979,12 +1980,14 @@ impl MessageStore {
                             is_recalled: r.get(0)?,
                             is_pinned: r.get(1)?,
                             msg_type: r.get(2)?,
-                            text: r.get(3)?,
-                            quote_json: r.get(4)?,
-                            reactions_json: r.get(5)?,
-                            attachment_url: r.get(6)?,
-                            attachment_name: r.get(7)?,
-                            cli_msg_id: r.get(8).unwrap_or_default(),
+                            sender_name: r.get(3)?,
+                            ts: r.get(4)?,
+                            text: r.get(5)?,
+                            quote_json: r.get(6)?,
+                            reactions_json: r.get(7)?,
+                            attachment_url: r.get(8)?,
+                            attachment_name: r.get(9)?,
+                            cli_msg_id: r.get(10).unwrap_or_default(),
                         })
                     },
                 )
@@ -2067,17 +2070,19 @@ impl MessageStore {
                             params![m.thread_id, ts],
                         )?;
                     }
-                    fts_updates.push((
-                        m.msg_id.clone(),
-                        m.thread_id.clone(),
+                    let fts_text_norm = if wipe_recalled {
+                        String::new()
+                    } else {
+                        strip_vi_accents(&m.text)
+                    };
+                    fts_upsert_row_in_tx(
+                        &tx,
+                        &m.thread_id,
+                        &m.msg_id,
                         ts,
-                        strip_vi_accents(&m.sender_name),
-                        if wipe_recalled {
-                            String::new()
-                        } else {
-                            strip_vi_accents(&m.text)
-                        },
-                    ));
+                        &strip_vi_accents(&m.sender_name),
+                        &fts_text_norm,
+                    )?;
                     applied_count += 1;
                 }
                 Some(cur) => {
@@ -2113,13 +2118,14 @@ impl MessageStore {
                                 Some("remote_msg_recalled"),
                             )?;
                             report.orphaned_local_paths.extend(orphans);
-                            fts_updates.push((
-                                m.msg_id.clone(),
-                                m.thread_id.clone(),
+                            fts_upsert_row_in_tx(
+                                &tx,
+                                &m.thread_id,
+                                &m.msg_id,
                                 ts,
-                                strip_vi_accents(&m.sender_name),
-                                String::new(),
-                            ));
+                                &strip_vi_accents(&m.sender_name),
+                                "",
+                            )?;
                         }
                         applied_count += 1;
                         continue;
@@ -2328,6 +2334,22 @@ impl MessageStore {
                                 new_text,
                             ],
                         )?;
+                        if merged_card_update.is_some() {
+                            let fts_sender_plain = self
+                                .cipher
+                                .decrypt_or_legacy(&aad, &cur.sender_name)
+                                .ok()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| m.sender_name.clone());
+                            fts_upsert_row_in_tx(
+                                &tx,
+                                &m.thread_id,
+                                &m.msg_id,
+                                cur.ts,
+                                &strip_vi_accents(&fts_sender_plain),
+                                &strip_vi_accents(&new_text_plain),
+                            )?;
+                        }
                         applied_count += 1;
                     }
                 }
@@ -2465,10 +2487,6 @@ impl MessageStore {
         }
 
         tx.commit()?;
-
-        if !fts_deletes.is_empty() || !fts_updates.is_empty() {
-            self.fts.apply_batch(&fts_deletes, &fts_updates)?;
-        }
 
         report.applied_messages = applied_count;
         report.orphaned_local_paths.sort();

@@ -547,7 +547,8 @@ fn extract_contact_card_meta(
         .as_ref()
         .and_then(|o| pick_str(o, &["href", "url", "link"]))
         .or_else(|| inner_params.as_ref().and_then(|p| pick_str(p, &["href", "url", "link"])))
-        .or_else(|| outer_item.and_then(|o| pick_str(o, &["href", "url"])));
+        .or_else(|| outer_item.and_then(|o| pick_str(o, &["href", "url"])))
+        .or_else(|| extract_link_href(raw, outer_item));
     let raw_avatar = obj
         .as_ref()
         .and_then(|o| pick_str(o, &["thumb", "avatar", "avatarUrl"]))
@@ -632,7 +633,7 @@ fn extract_contact_card_meta(
     if explicit_web_link_action
         && !explicit_card_type
         && !explicit_card_action
-        && user_id.is_empty()
+        && (has_external_non_zalo_href || user_id.is_empty())
         && qr_code_url.is_empty()
         && !href_is_strict_profile_qr
         && !thumb_looks_like_zalo_avatar
@@ -649,7 +650,12 @@ fn extract_contact_card_meta(
     }
 
     if is_recommended_type && !explicit_card_type && !explicit_card_action {
-        if has_external_non_zalo_href && user_id.is_empty() && qr_code_url.is_empty() {
+        if has_external_non_zalo_href
+            && qr_code_url.is_empty()
+            && !href_is_strict_profile_qr
+            && !thumb_looks_like_zalo_avatar
+            && !href_looks_like_zalo_card
+        {
             return None;
         }
         let has_card_signals = !user_id.is_empty()
@@ -823,6 +829,7 @@ fn extract_call_meta(
 fn extract_reminder_meta(
     raw: Option<&Value>,
     msg_type: &str,
+    outer_action: Option<&str>,
 ) -> Option<(String, i64, i32, String, String)> {
     let lower_type = msg_type.to_ascii_lowercase();
     let explicit = lower_type.contains("reminder");
@@ -833,11 +840,13 @@ fn extract_reminder_meta(
         .and_then(unwrap_json_object);
 
     if !explicit {
-        let action_is_reminder = [obj.as_ref(), inner_params.as_ref()]
-            .into_iter()
-            .flatten()
-            .filter_map(|v| pick_str(v, &["action", "msgAction", "type"]))
-            .any(|s| s.to_ascii_lowercase().contains("reminder"));
+        let action_is_reminder = outer_action
+            .is_some_and(|s| s.to_ascii_lowercase().contains("reminder"))
+            || [obj.as_ref(), inner_params.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter_map(|v| pick_str(v, &["action", "msgAction", "type"]))
+                .any(|s| s.to_ascii_lowercase().contains("reminder"));
         let thumb_is_reminder = [obj.as_ref(), inner_params.as_ref()]
             .into_iter()
             .flatten()
@@ -1693,9 +1702,15 @@ fn is_link_or_card_msg_type(msg_type: &str) -> bool {
     matches!(
         mt.as_str(),
         "chat.link"
+            | "chat.link.new"
             | "link"
+            | "link.preview"
             | "38"
             | "share.link"
+            | "chat.url"
+            | "share.url"
+            | "url"
+            | "chat.web"
             | "chat.location"
             | "chat.location.new"
             | "43"
@@ -1703,6 +1718,76 @@ fn is_link_or_card_msg_type(msg_type: &str) -> bool {
             | "recommended"
             | "chat.ecard"
     ) || mt.ends_with(".link")
+        || mt.ends_with(".url")
+}
+
+fn has_direct_media_extension(url: &str) -> bool {
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".mp4", ".mov", ".webm",
+        ".mkv", ".aac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".amr",
+    ]
+    .iter()
+    .any(|ext| path.ends_with(ext))
+}
+
+fn content_looks_like_external_web_link(
+    raw_content: Option<&Value>,
+    outer_item: Option<&Value>,
+    msg_type: &str,
+) -> bool {
+    let mt = msg_type.trim().to_ascii_lowercase();
+    if mt.contains("sticker")
+        || mt.contains("voice")
+        || mt.contains("video")
+        || mt.contains("file")
+        || mt.contains("gif")
+        || mt.contains("undo")
+        || mt.contains("poll")
+        || mt.contains("reminder")
+        || mt.contains("call")
+        || matches!(
+            mt.as_str(),
+            "3" | "4" | "5" | "19" | "31" | "35" | "36" | "44" | "46" | "49"
+        )
+    {
+        return false;
+    }
+    let Some(obj) = raw_content.and_then(unwrap_json_object) else {
+        return false;
+    };
+    let params_val = obj.get("params").and_then(unwrap_json_object);
+    const EXPLICIT_MEDIA_KEYS: &[&str] = &[
+        "oriUrl",
+        "hdUrl",
+        "normalUrl",
+        "fileUrl",
+        "videoUrl",
+        "voiceUrl",
+        "stickerUrl",
+    ];
+    let has_explicit_media = EXPLICIT_MEDIA_KEYS.iter().any(|key| {
+        pick_str(&obj, &[*key])
+            .or_else(|| params_val.as_ref().and_then(|p| pick_str(p, &[*key])))
+            .is_some()
+    });
+    if has_explicit_media {
+        return false;
+    }
+    let Some(link_url) = extract_link_href(raw_content, outer_item) else {
+        return false;
+    };
+    if crate::session::normalize_allowed_media_url(&link_url).is_ok()
+        || is_zalo_qr_or_contact_url(&link_url)
+    {
+        return false;
+    }
+    let is_photo_hint = mt.contains("photo") || mt == "2" || mt == "32";
+    !(is_photo_hint && has_direct_media_extension(&link_url))
 }
 
 fn normalize_external_link_url(candidate: &str) -> Option<String> {
@@ -1771,6 +1856,10 @@ fn pick_link_url_from_obj(obj: &Value) -> Option<String> {
     None
 }
 
+fn is_zalo_cdn_or_direct_media_asset(url: &str) -> bool {
+    crate::session::normalize_allowed_media_url(url).is_ok() || has_direct_media_extension(url)
+}
+
 fn extract_link_href(raw: Option<&Value>, outer_item: Option<&Value>) -> Option<String> {
     if let Some(obj) = raw.and_then(unwrap_json_object) {
         if let Some(u) = pick_link_url_from_obj(&obj) {
@@ -1779,6 +1868,21 @@ fn extract_link_href(raw: Option<&Value>, outer_item: Option<&Value>) -> Option<
         if let Some(params_val) = obj.get("params").and_then(unwrap_json_object) {
             if let Some(u) = pick_link_url_from_obj(&params_val) {
                 return Some(u);
+            }
+            if let Some(media_val) = params_val.get("media") {
+                if let Some(media_obj) = unwrap_json_object(media_val) {
+                    if let Some(u) = pick_link_url_from_obj(&media_obj) {
+                        if !is_zalo_cdn_or_direct_media_asset(&u) {
+                            return Some(u);
+                        }
+                    }
+                } else if let Some(media_str) = media_val.as_str() {
+                    if let Some(u) = normalize_external_link_url(media_str) {
+                        if !is_zalo_cdn_or_direct_media_asset(&u) {
+                            return Some(u);
+                        }
+                    }
+                }
             }
             if let Some(data_val) = params_val.get("data").and_then(unwrap_json_object) {
                 if let Some(u) = pick_link_url_from_obj(&data_val) {
@@ -1812,6 +1916,29 @@ fn extract_link_href(raw: Option<&Value>, outer_item: Option<&Value>) -> Option<
         if let Some(outer_params) = outer.get("params").and_then(unwrap_json_object) {
             if let Some(u) = pick_link_url_from_obj(&outer_params) {
                 return Some(u);
+            }
+            if let Some(media_obj) = outer_params.get("media").and_then(unwrap_json_object) {
+                if let Some(u) = pick_link_url_from_obj(&media_obj) {
+                    if !is_zalo_cdn_or_direct_media_asset(&u) {
+                        return Some(u);
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: Zalo PC link cards sometimes store the target URL in `content.title`
+    // (e.g. `title: "https://caffeine.ai/"`, `title: "https://openrouter.ai/..."`).
+    if let Some(obj) = raw.and_then(unwrap_json_object) {
+        if let Some(title_raw) = obj.get("title").and_then(|v| v.as_str()).map(str::trim) {
+            let lower = title_raw.to_ascii_lowercase();
+            if (lower.starts_with("http://") || lower.starts_with("https://"))
+                && !title_raw.chars().any(char::is_whitespace)
+            {
+                if let Some(u) = normalize_external_link_url(title_raw) {
+                    if crate::session::normalize_allowed_media_url(&u).is_err() {
+                        return Some(u);
+                    }
+                }
             }
         }
     }
@@ -2202,8 +2329,8 @@ pub fn parse_chat_message(
         || (!my_uid.is_empty() && (uid_from_hint == my_uid || clean_uid_from_hint == my_uid))
         || (!send2me_id.is_empty() && clean_uid_from_hint == send2me_id);
 
-    let reminder_meta = extract_reminder_meta(raw_content, &msg_type);
     let outer_action = pick_str(it, &["action", "msgAction", "subType"]);
+    let reminder_meta = extract_reminder_meta(raw_content, &msg_type, outer_action.as_deref());
     let poll_meta = if reminder_meta.is_none() {
         extract_poll_meta(raw_content, &msg_type, outer_action.as_deref())
     } else {
@@ -2287,6 +2414,29 @@ pub fn parse_chat_message(
                 outer_action, c_act, href_host, thumb_host
             );
         }
+    }
+
+    let content_action = raw_content
+        .and_then(unwrap_json_object)
+        .and_then(|o| pick_str(&o, &["action", "subType"]));
+    let action_looks_like_link = outer_action
+        .as_deref()
+        .is_some_and(|a| a.to_ascii_lowercase().contains("link"))
+        || content_action
+            .as_deref()
+            .is_some_and(|a| a.to_ascii_lowercase().contains("link"));
+
+    let is_detected_external_link = !is_undo
+        && reminder_meta.is_none()
+        && poll_meta.is_none()
+        && call_meta.is_none()
+        && contact_card_meta.is_none()
+        && sticker_meta.is_none()
+        && (action_looks_like_link
+            || content_looks_like_external_web_link(raw_content, Some(it), &msg_type));
+
+    if is_detected_external_link && !is_link_or_card_msg_type(&msg_type) {
+        msg_type = "chat.link".to_string();
     }
 
     let (mut attachment_url, mut attachment_name) = if reminder_meta.is_some()
@@ -2418,25 +2568,20 @@ pub fn parse_chat_message(
     };
 
     let mt_lower = msg_type.trim().to_ascii_lowercase();
-    let content_action = raw_content
-        .and_then(unwrap_json_object)
-        .and_then(|o| pick_str(&o, &["action", "subType"]));
-    let action_looks_like_link = outer_action
-        .as_deref()
-        .is_some_and(|a| a.to_ascii_lowercase().contains("link"))
-        || content_action
-            .as_deref()
-            .is_some_and(|a| a.to_ascii_lowercase().contains("link"));
-    let is_link_capable = is_link_or_card_msg_type(&mt_lower) || action_looks_like_link;
+    let is_link_capable =
+        is_link_or_card_msg_type(&mt_lower) || action_looks_like_link || is_detected_external_link;
 
     if !is_undo && contact_card_meta.is_none() && is_link_capable {
         if let Some(link_url) = extract_link_href(raw_content, Some(it)) {
-            let is_ecard_placeholder = mt_lower == "chat.ecard"
-                && matches!(
+            let is_ecard_non_link = (mt_lower == "chat.ecard" || mt_lower == "ecard")
+                && (matches!(
                     link_url.trim_end_matches('/').to_ascii_lowercase().as_str(),
                     "https://chat.zalo.me" | "http://chat.zalo.me"
-                );
-            if !is_ecard_placeholder {
+                ) || is_zalo_cdn_or_direct_media_asset(&link_url));
+            if !is_ecard_non_link {
+                if attachment_url.is_some() && attachment_name.is_none() {
+                    attachment_name = Some(link_url.clone());
+                }
                 if text.is_empty() {
                     text = link_url;
                 } else if !text.contains(&link_url) {
@@ -6897,5 +7042,123 @@ mod tests {
                 if file_id == "9988776655"
                     && file_url == "https://f65-zpg-r.zdn.vn/xyz/report.pptx"
         ));
+    }
+
+    #[test]
+    fn zalo_link_payloads_never_misparse_as_photo_or_contact_card() {
+        // 1. Link sent as `webchat` with JSON object content + Zalo CDN OG thumb
+        let webchat_link = json!({
+            "msgId": "openrouter-1",
+            "uidFrom": "100",
+            "idTo": "721840249817241679",
+            "msgType": "webchat",
+            "ts": 1_796_090_000_000_i64,
+            "content": {
+                "title": "OpenRouter",
+                "description": "Workspace Activity",
+                "href": "https://openrouter.ai/workspaces/default/activity",
+                "thumb": "https://photo-stal-19.zdn.vn/no/abc123/2HGb6FOpenRouter.jpg"
+            }
+        });
+        let p1 = parse_chat_message(&webchat_link, None, "100", "", false).unwrap();
+        assert_eq!(p1.msg_type, "chat.link");
+        assert!(p1.text.contains("https://openrouter.ai/workspaces/default/activity"));
+        assert_eq!(
+            p1.attachment_url.as_deref(),
+            Some("https://photo-stal-19.zdn.vn/no/abc123/2HGb6FOpenRouter.jpg")
+        );
+        assert_eq!(p1.attachment_name.as_deref(), Some("OpenRouter"));
+
+        // 2. Link payload with numeric `type: 2` (same code as photo) & no `msgType`
+        let type2_link = json!({
+            "msgId": "openrouter-2",
+            "uidFrom": "100",
+            "idTo": "721840249817241679",
+            "type": 2,
+            "ts": 1_796_090_001_000_i64,
+            "content": {
+                "title": "https://openrouter.ai/workspaces/default/activity",
+                "href": "https://openrouter.ai/workspaces/default/activity",
+                "thumb": "https://photo-stal-30.zdn.vn/no/def456/2HGb6FOpenRouter2.jpg"
+            }
+        });
+        let p2 = parse_chat_message(&type2_link, None, "100", "", false).unwrap();
+        assert_eq!(p2.msg_type, "chat.link");
+        assert!(p2.text.contains("https://openrouter.ai/workspaces/default/activity"));
+        assert_ne!(p2.attachment_name.as_deref(), Some("image.jpg"));
+
+        // 3. `chat.recommended` link with URL only in `title` + stray numeric `params.id`
+        let rec_title_url = json!({
+            "msgId": "caffeine-1",
+            "uidFrom": "100",
+            "idTo": "721840249817241679",
+            "msgType": "chat.recommended",
+            "ts": 1_796_090_002_000_i64,
+            "content": {
+                "action": "recommened.link",
+                "title": "https://caffeine.ai/",
+                "description": "Chat to create apps",
+                "thumb": "https://photo-stal-30.zdn.vn/no/1f83f34b/2HGb6FObx.jpg",
+                "params": "{\"id\":\"987654321\",\"media\":\"{\\\"href\\\":\\\"https://caffeine.ai/\\\"}\"}"
+            }
+        });
+        let p3 = parse_chat_message(&rec_title_url, None, "100", "", false).unwrap();
+        assert_eq!(p3.msg_type, "chat.recommended");
+        assert!(p3.text.contains("https://caffeine.ai/"));
+        assert_eq!(
+            p3.attachment_url.as_deref(),
+            Some("https://photo-stal-30.zdn.vn/no/1f83f34b/2HGb6FObx.jpg")
+        );
+
+        // 4. Control: Real Zalo photo whose caption contains an external URL stays `chat.photo`
+        let real_photo_with_url_caption = json!({
+            "msgId": "real-photo-1",
+            "uidFrom": "100",
+            "idTo": "721840249817241679",
+            "msgType": "chat.photo",
+            "ts": 1_796_090_003_000_i64,
+            "content": {
+                "title": "Ảnh chụp từ https://openrouter.ai/workspaces/default/activity",
+                "href": "https://photo-stal-17.zdn.vn/no/jpg/5c88eb5a/2aOboREX.jpg",
+                "thumb": "https://photo-stal-17.zdn.vn/no/jpg/5c88eb5a/2aOboREX_thumb.jpg"
+            }
+        });
+        let p4 = parse_chat_message(&real_photo_with_url_caption, None, "100", "", false).unwrap();
+        assert_eq!(p4.msg_type, "chat.photo");
+        assert_eq!(
+            p4.attachment_url.as_deref(),
+            Some("https://photo-stal-17.zdn.vn/no/jpg/5c88eb5a/2aOboREX.jpg")
+        );
+    }
+
+    #[test]
+    fn birthday_ecard_with_zalo_cdn_media_never_appends_raw_asset_url() {
+        let bday_ecard = json!({
+            "msgId": "8548057061278",
+            "uidFrom": "5589877661239724248",
+            "idTo": "1943001684283423421",
+            "msgType": "chat.ecard",
+            "ts": 1_796_093_267_590_i64,
+            "content": {
+                "title": "01/12 Sinh nhật của Trường Nguyễn",
+                "description": "Hãy gửi lời chúc tốt đẹp!",
+                "thumb": "https://s120.avatar.talk.zdn.vn/c/0/7/7/5/120/f8b7860df153a2acdf959ed14f867068.jpg",
+                "href": "",
+                "params": "{\"media\":\"https://res-zalo.zadn.vn/upload/media/2020/2/7/2x_ecardsn_1581058405234_716426.png\"}"
+            }
+        });
+        let parsed = parse_chat_message(&bday_ecard, None, "1943001684283423421", "", false).unwrap();
+        assert_eq!(parsed.msg_type, "chat.ecard");
+        assert_eq!(parsed.text, "Hãy gửi lời chúc tốt đẹp!");
+        assert!(!parsed.text.contains("res-zalo.zadn.vn"));
+        assert!(!parsed.text.contains("2x_ecardsn"));
+        assert_eq!(
+            parsed.attachment_name.as_deref(),
+            Some("01/12 Sinh nhật của Trường Nguyễn")
+        );
+        assert_eq!(
+            parsed.attachment_url.as_deref(),
+            Some("https://s120.avatar.talk.zdn.vn/c/0/7/7/5/120/f8b7860df153a2acdf959ed14f867068.jpg")
+        );
     }
 }

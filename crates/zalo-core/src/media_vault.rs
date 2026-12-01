@@ -4129,17 +4129,8 @@ mod tests {
         // Manually downgrade mime in SQLite back to application/octet-stream to simulate legacy cache row
         {
             let guard = store.lock().await;
-            let mut stale = obj_webp.clone();
-            stale.mime = "application/octet-stream".to_string();
-            // Direct reset via delete + re-insert with stale mime
-            let db_path = paths.history_db(Some("u_mime"));
-            drop(guard);
-            let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
-            raw_conn
-                .execute(
-                    "UPDATE media_objects SET mime = 'application/octet-stream' WHERE sha256 = ?1",
-                    rusqlite::params![&obj_webp.sha256],
-                )
+            guard
+                .update_media_object_mime(&obj_webp.sha256, "application/octet-stream")
                 .unwrap();
         }
         let url_hash = MediaVault::sha256_url(url_webp);

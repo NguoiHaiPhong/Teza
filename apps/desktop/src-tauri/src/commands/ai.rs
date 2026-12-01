@@ -9,7 +9,7 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 use zalo_core::ai::{
     ai_chat_stream_session_with_acp_and_mcp, ai_config_file, ai_summarize_unread_with_relay,
-    ai_translate_text_with_relay, check_ai_relay_policy, clear_zeroclaw_session_memory,
+    ai_translate_text_with_tone_and_relay, check_ai_relay_policy, clear_zeroclaw_session_memory,
     delete_zeroclaw_session_dir, fetch_cloud_models_with_relay, install_zeroclaw_latest,
     is_same_cloud_api_host, probe_zeroclaw_in_dir, run_zeroclaw_command,
     validate_strict_ai_session_id, AiBackend, AiCancelToken, AiChatTurn, AiCliProbeDto,
@@ -20,6 +20,7 @@ use zalo_core::ai::{
 use zalo_core::chat::{FolderFilter, ThreadKind};
 use zalo_core::store::{AiSessionDto, AiStoredMessageDto, MessageStore};
 
+use crate::commands::settings::validate_draft_translate_len;
 use crate::file_dialog;
 use crate::mcp_bridge;
 use crate::runtime::{chrono_now_ms, main_window_hwnd, AppState};
@@ -689,7 +690,9 @@ pub(crate) async fn ai_translate_text(
     state: State<'_, AppState>,
     text: String,
     target_lang: String,
+    tone: Option<String>,
 ) -> Result<String, String> {
+    validate_draft_translate_len(&text)?;
     let cfg = state.ai_config.lock().await.clone();
     if !cfg.enabled {
         return Err(
@@ -701,9 +704,16 @@ pub(crate) async fn ai_translate_text(
     }
     let relay = state.relay_cfg.lock().await.clone();
     check_ai_relay_policy(&cfg, &relay, AiOperation::Translate).map_err(|e| e.to_string())?;
-    ai_translate_text_with_relay(&cfg, &relay, Some(&state.paths.root), &text, &target_lang)
-        .await
-        .map_err(|e| e.to_string())
+    ai_translate_text_with_tone_and_relay(
+        &cfg,
+        &relay,
+        Some(&state.paths.root),
+        &text,
+        &target_lang,
+        tone.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

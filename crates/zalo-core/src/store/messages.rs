@@ -3,8 +3,8 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
-    is_placeholder_thread_title, msg_aad, thread_aad, translation_aad, DbCipher,
-    ImageDownloadContext, IncomingSeenMeta, MessageStore,
+    fts_delete_row_in_tx, fts_upsert_row_in_tx, is_placeholder_thread_title, msg_aad, thread_aad,
+    translation_aad, DbCipher, ImageDownloadContext, IncomingSeenMeta, MessageStore,
 };
 use crate::chat::parser::{canonicalize_reaction_emoji, clean_group_id, normalize_ts_ms};
 use crate::chat::{strip_vi_accents, MessageDto, PollDto, QuoteRef, ReactionSummary};
@@ -21,6 +21,27 @@ pub const MSG_INDEX_VOICE: i64 = 1 << 3;
 pub const MSG_INDEX_LINK: i64 = 1 << 4;
 pub const MSG_INDEX_PINNED: i64 = 1 << 5;
 pub const MSG_INDEX_POLL: i64 = 1 << 6;
+
+fn is_external_web_page_url(candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return false;
+    }
+    if crate::session::normalize_allowed_media_url(trimmed).is_ok() {
+        return false;
+    }
+    let path = lower.split(['?', '#']).next().unwrap_or(&lower);
+    ![
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".mp4", ".mov", ".webm",
+        ".mkv", ".aac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".amr",
+    ]
+    .iter()
+    .any(|ext| path.ends_with(ext))
+}
 
 /// Compute the SQLite `index_mask` bitmask for a message row.
 ///
@@ -55,8 +76,17 @@ pub fn compute_message_index_mask(
         mask |= MSG_INDEX_PINNED;
     }
 
+    let att_name_is_web_url = attachment_name.is_some_and(is_external_web_page_url);
     let text_lower = text.to_ascii_lowercase();
-    if text_lower.contains("http://") || text_lower.contains("https://") {
+    let att_name_lower = attachment_name
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if text_lower.contains("http://")
+        || text_lower.contains("https://")
+        || att_name_is_web_url
+        || ((mt_lower.contains("recommended") || mt_lower.contains("link") || mt_lower.ends_with(".url"))
+            && (att_name_lower.contains("http://") || att_name_lower.contains("https://")))
+    {
         mask |= MSG_INDEX_LINK;
     }
 
@@ -67,11 +97,19 @@ pub fn compute_message_index_mask(
         || mt_lower.contains("recommended")
         || mt_lower.contains("ecard")
         || mt_lower.ends_with(".link")
+        || mt_lower.ends_with(".url")
+        || att_name_is_web_url
         || matches!(
             mt_lower.as_str(),
             "chat.link"
+                | "chat.link.new"
                 | "share.link"
                 | "link"
+                | "link.preview"
+                | "chat.url"
+                | "share.url"
+                | "url"
+                | "chat.web"
                 | "chat.location"
                 | "chat.location.new"
                 | "chat.recommended"
@@ -630,6 +668,7 @@ impl MessageStore {
             merged_index_mask,
         ])?;
         drop(upsert_stmt);
+        fts_upsert_row_in_tx(tx, &m.thread_id, &m.msg_id, ts, &sender_norm, &fts_text_norm)?;
         if update_peer_read_ts && !m.is_outgoing {
             tx.prepare_cached(
                 "UPDATE threads SET peer_read_ts = MAX(peer_read_ts, ?2) WHERE id = ?1",
@@ -654,16 +693,13 @@ impl MessageStore {
 
     fn upsert_message_inner(&mut self, m: &MessageDto, force_updated_ts: bool) -> Result<Vec<String>> {
         let tx = self.conn.transaction()?;
-        let Some((ts, sender_norm, text_norm, orphaned_paths)) =
+        let Some((_ts, _sender_norm, _text_norm, orphaned_paths)) =
             Self::upsert_message_row_in_tx(&self.cipher, &tx, m, force_updated_ts)?
         else {
             tx.commit()?;
             return Ok(Vec::new());
         };
         tx.commit()?;
-
-        self.fts
-            .upsert_row(&m.thread_id, &m.msg_id, ts, &sender_norm, &text_norm)?;
         Ok(orphaned_paths)
     }
 
@@ -676,8 +712,9 @@ impl MessageStore {
         self.upsert_message_inner(m, false)
     }
 
-    /// Upsert a slice of non-poll messages inside a single SQLite transaction + single FTS5
-    /// batch update, pre-reading `store_meta` and per-thread clear watermarks once per batch.
+    /// Upsert a slice of non-poll messages inside a single SQLite transaction (updating persistent
+    /// on-disk encrypted FTS5 atomically inside the same transaction), pre-reading `store_meta`
+    /// and per-thread clear watermarks once per batch.
     /// Returns orphaned media relative paths produced by recalled messages.
     pub fn upsert_messages_batch(&mut self, messages: &[MessageDto]) -> Result<Vec<String>> {
         if messages.is_empty() {
@@ -696,8 +733,6 @@ impl MessageStore {
 
         let mut cleared_cache: HashMap<String, i64> = HashMap::new();
         let mut max_incoming_ts: HashMap<String, i64> = HashMap::new();
-        let mut fts_upserts: Vec<(String, String, i64, String, String)> =
-            Vec::with_capacity(messages.len());
         let mut orphaned_paths: Vec<String> = Vec::new();
 
         for m in messages {
@@ -708,7 +743,7 @@ impl MessageStore {
                 cleared_cache.insert(m.thread_id.clone(), wm);
                 wm
             };
-            if let Some((ts, sender_norm, text_norm, orphans)) =
+            if let Some((ts, _sender_norm, _text_norm, orphans)) =
                 Self::upsert_message_row_in_tx_with_meta(
                     &self.cipher,
                     &tx,
@@ -729,13 +764,6 @@ impl MessageStore {
                 if !orphans.is_empty() {
                     orphaned_paths.extend(orphans);
                 }
-                fts_upserts.push((
-                    m.msg_id.clone(),
-                    m.thread_id.clone(),
-                    ts,
-                    sender_norm,
-                    text_norm,
-                ));
             }
         }
 
@@ -748,11 +776,113 @@ impl MessageStore {
             }
         }
         tx.commit()?;
-
-        if !fts_upserts.is_empty() {
-            self.fts.apply_batch(&[], &fts_upserts)?;
-        }
         Ok(orphaned_paths)
+    }
+
+    /// Insert any message from `messages` that is NOT already persisted in `hist.messages`
+    /// and NOT suppressed by `thread_clear_watermarks`, `gdrive_deleted_messages`, or
+    /// `gdrive_deleted_threads` tombstones.
+    ///
+    /// Used when persisting `/api/message/lastmsg` snapshots from `threads_sync`: recovers
+    /// offline 1-1 direct messages and reminder notifications (which Zalo's `/api/cm/getrecentv2`
+    /// does not return for direct chats) without ever downgrading richer messages already stored.
+    pub fn insert_missing_messages_batch(&mut self, messages: &[MessageDto]) -> Result<Vec<MessageDto>> {
+        if messages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.transaction()?;
+        let last_history_sync_ts: i64 = tx
+            .prepare_cached(
+                "SELECT v FROM store_meta WHERE k = 'gdrive_last_history_sync_ts' LIMIT 1",
+            )?
+            .query_row([], |r| r.get::<_, String>(0))
+            .optional()?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let keep_recalled = Self::get_keep_recalled_in_tx(&tx);
+
+        let mut cleared_cache: HashMap<String, i64> = HashMap::new();
+        let mut deleted_thread_cache: HashMap<String, Option<i64>> = HashMap::new();
+        let mut inserted: Vec<MessageDto> = Vec::new();
+
+        for m in messages {
+            let tid = m.thread_id.trim();
+            let mid = m.msg_id.trim();
+            if tid.is_empty()
+                || mid.is_empty()
+                || mid == "0"
+                || mid.starts_with("local-")
+                || mid.starts_with("out_")
+            {
+                continue;
+            }
+            let exists: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_id = ?1 AND msg_id = ?2)",
+                )?
+                .query_row(params![tid, mid], |r| r.get(0))?;
+            if exists {
+                continue;
+            }
+            let deleted_tombstone: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM gdrive_deleted_messages WHERE thread_id = ?1 AND msg_id = ?2)",
+                )?
+                .query_row(params![tid, mid], |r| r.get(0))?;
+            if deleted_tombstone {
+                continue;
+            }
+            let msg_ts = normalize_ts_ms(m.ts);
+            let thread_deleted_ts = if let Some(&cached) = deleted_thread_cache.get(tid) {
+                cached
+            } else {
+                let del_ts: Option<i64> = tx
+                    .prepare_cached(
+                        "SELECT deleted_ts FROM gdrive_deleted_threads WHERE thread_id = ?1 LIMIT 1",
+                    )?
+                    .query_row(params![tid], |r| r.get(0))
+                    .optional()?;
+                deleted_thread_cache.insert(tid.to_string(), del_ts);
+                del_ts
+            };
+            if thread_deleted_ts.is_some_and(|del_ts| del_ts >= msg_ts) {
+                continue;
+            }
+            let cleared_before_ts = if let Some(&cached) = cleared_cache.get(tid) {
+                cached
+            } else {
+                let wm = Self::get_thread_cleared_before_ts_in_tx(&tx, tid);
+                cleared_cache.insert(tid.to_string(), wm);
+                wm
+            };
+            let normalized_msg;
+            let msg_ref = if m.thread_id != tid || m.msg_id != mid {
+                normalized_msg = MessageDto {
+                    thread_id: tid.to_string(),
+                    msg_id: mid.to_string(),
+                    ..m.clone()
+                };
+                &normalized_msg
+            } else {
+                m
+            };
+            if Self::upsert_message_row_in_tx_with_meta(
+                &self.cipher,
+                &tx,
+                msg_ref,
+                false,
+                cleared_before_ts,
+                last_history_sync_ts,
+                keep_recalled,
+                false,
+            )?
+            .is_some()
+            {
+                inserted.push(msg_ref.clone());
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
     }
 
     fn query_poll_candidates_in_tx(
@@ -783,6 +913,7 @@ impl MessageStore {
     }
 
     fn delete_message_row_in_tx(tx: &Transaction<'_>, thread_id: &str, msg_id: &str) -> Result<()> {
+        fts_delete_row_in_tx(tx, thread_id, msg_id)?;
         tx.execute(
             "DELETE FROM messages WHERE thread_id = ?1 AND msg_id = ?2",
             params![thread_id, msg_id],
@@ -830,21 +961,13 @@ impl MessageStore {
                 params![&incoming.thread_id, &incoming.msg_id],
                 |r| r.get::<_, i64>(0),
             )? != 0;
-            let Some((ts, sender_norm, text_norm, _)) =
+            let Some((ts, _sender_norm, _text_norm, _)) =
                 Self::upsert_message_row_in_tx(&self.cipher, &tx, incoming, false)?
             else {
                 tx.commit()?;
                 return Ok((incoming.clone(), true));
             };
             tx.commit()?;
-
-            self.fts.upsert_row(
-                &incoming.thread_id,
-                &incoming.msg_id,
-                ts,
-                &sender_norm,
-                &text_norm,
-            )?;
 
             let mut saved = incoming.clone();
             saved.ts = ts;
@@ -956,7 +1079,7 @@ impl MessageStore {
             Self::delete_message_row_in_tx(&tx, del_tid, del_mid)?;
         }
 
-        let Some((ts, sender_norm, text_norm, _)) =
+        let Some((ts, _sender_norm, _text_norm, _)) =
             Self::upsert_message_row_in_tx(&self.cipher, &tx, &saved, was_updated_existing)?
         else {
             tx.commit()?;
@@ -964,21 +1087,6 @@ impl MessageStore {
         };
         saved.ts = ts;
         tx.commit()?;
-
-        let fts_deletes: Vec<(String, Option<String>)> = to_delete
-            .iter()
-            .map(|(del_tid, del_mid)| (del_tid.clone(), Some(del_mid.clone())))
-            .collect();
-        self.fts.apply_batch(
-            &fts_deletes,
-            &[(
-                saved.msg_id.clone(),
-                saved.thread_id.clone(),
-                ts,
-                sender_norm,
-                text_norm,
-            )],
-        )?;
 
         Ok((saved, was_updated_existing))
     }
@@ -1004,7 +1112,6 @@ impl MessageStore {
         }
 
         let mut to_delete: Vec<(String, String)> = Vec::new();
-        let mut fts_updates: Vec<(String, String, i64, String, String)> = Vec::new();
 
         for (_pid, rows) in grouped {
             if rows.len() <= 1 {
@@ -1066,17 +1173,7 @@ impl MessageStore {
                 }
             }
 
-            if let Some((ts, sender_norm, text_norm, _)) =
-                Self::upsert_message_row_in_tx(&self.cipher, &tx, &canonical, true)?
-            {
-                fts_updates.push((
-                    canonical.thread_id,
-                    canonical.msg_id,
-                    ts,
-                    sender_norm,
-                    text_norm,
-                ));
-            }
+            let _ = Self::upsert_message_row_in_tx(&self.cipher, &tx, &canonical, true)?;
         }
 
         if to_delete.is_empty() {
@@ -1087,16 +1184,6 @@ impl MessageStore {
             Self::delete_message_row_in_tx(&tx, del_tid, del_mid)?;
         }
         tx.commit()?;
-
-        let fts_deletes: Vec<(String, Option<String>)> = to_delete
-            .iter()
-            .map(|(del_tid, del_mid)| (del_tid.clone(), Some(del_mid.clone())))
-            .collect();
-        let fts_upserts: Vec<(String, String, i64, String, String)> = fts_updates
-            .into_iter()
-            .map(|(tid, mid, ts, sender_norm, text_norm)| (mid, tid, ts, sender_norm, text_norm))
-            .collect();
-        self.fts.apply_batch(&fts_deletes, &fts_upserts)?;
 
         Ok(to_delete.len())
     }
@@ -1550,6 +1637,7 @@ impl MessageStore {
             msg_id,
             Some("msg_deleted"),
         )?;
+        fts_delete_row_in_tx(&tx, thread_id, msg_id)?;
         let affected = tx.execute(
             "DELETE FROM messages WHERE thread_id = ?1 AND msg_id = ?2",
             params![thread_id, msg_id],
@@ -1572,7 +1660,6 @@ impl MessageStore {
         }
         tx.commit()?;
 
-        self.fts.delete_row(thread_id, msg_id)?;
         Ok(affected > 0)
     }
 
@@ -2136,8 +2223,14 @@ impl MessageStore {
         Ok(rows
             .into_iter()
             .filter(|m| {
-                let lower = m.text.to_ascii_lowercase();
-                lower.contains("http://") || lower.contains("https://")
+                let text_lower = m.text.to_ascii_lowercase();
+                if text_lower.contains("http://") || text_lower.contains("https://") {
+                    return true;
+                }
+                m.attachment_name.as_deref().is_some_and(|name| {
+                    let n = name.to_ascii_lowercase();
+                    n.contains("http://") || n.contains("https://")
+                })
             })
             .collect())
     }

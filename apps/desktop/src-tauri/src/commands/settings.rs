@@ -77,6 +77,14 @@ pub(crate) async fn app_set_keep_recalled_messages(
 }
 
 pub(crate) const MAX_TRANSLATE_BATCH_ITEMS: usize = 100;
+pub(crate) const MAX_DRAFT_TRANSLATE_CHARS: usize = 4000;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct DraftTranslationResult {
+    pub translated_text: String,
+    pub detected_source_lang: Option<String>,
+    pub provider: String,
+}
 
 pub(crate) fn validate_translate_batch_len(len: usize) -> Result<(), String> {
     if len > MAX_TRANSLATE_BATCH_ITEMS {
@@ -85,6 +93,57 @@ pub(crate) fn validate_translate_batch_len(len: usize) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+pub(crate) fn validate_draft_translate_len(text: &str) -> Result<(), String> {
+    if text.chars().count() > MAX_DRAFT_TRANSLATE_CHARS {
+        return Err(format!(
+            "Nội dung cần dịch vượt quá giới hạn tối đa ({MAX_DRAFT_TRANSLATE_CHARS} ký tự)"
+        ));
+    }
+    Ok(())
+}
+
+fn strip_draft_placeholders(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"[[TZ") {
+            let mut j = i + 4;
+            let digit_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > digit_start && bytes[j..].starts_with(b"]]") {
+                out.push(' ');
+                i = j + 2;
+                continue;
+            }
+        }
+        if let Some(ch) = text[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+pub(crate) fn is_draft_non_translatable(text: &str, target_lang: &str) -> bool {
+    if is_static_non_translatable(text) {
+        return true;
+    }
+    let stripped = strip_draft_placeholders(text);
+    if stripped.trim().is_empty() {
+        return true;
+    }
+    if stripped.chars().any(|c| !c.is_ascii() && c.is_alphabetic()) {
+        return false;
+    }
+    classify_skip_reason_for_mode(&stripped, target_lang, TranslateDetectMode::ApiCache)
+        == Some("non_linguistic")
 }
 
 #[tauri::command]
@@ -243,6 +302,72 @@ pub(crate) async fn translate_messages(
 
     results.extend(api_res);
     Ok(results)
+}
+
+#[tauri::command]
+pub(crate) async fn translate_draft_text(
+    state: State<'_, AppState>,
+    text: String,
+    target_lang: String,
+    provider: Option<TranslateProvider>,
+) -> Result<DraftTranslationResult, String> {
+    validate_draft_translate_len(&text)?;
+    let cfg = state.translate_cfg.lock().await.clone();
+    let relay = state.relay_cfg.lock().await.clone();
+    let eff_provider = provider.unwrap_or(cfg.provider);
+    check_translate_relay_policy(eff_provider, &relay).map_err(|e| e.to_string())?;
+
+    let eff_target = {
+        let trimmed = target_lang.trim();
+        if trimmed.is_empty() {
+            cfg.target_lang.trim().to_ascii_uppercase()
+        } else {
+            trimmed.to_ascii_uppercase()
+        }
+    };
+    let provider_label = provider_name(eff_provider).to_string();
+
+    if is_draft_non_translatable(&text, &eff_target) {
+        return Ok(DraftTranslationResult {
+            translated_text: text,
+            detected_source_lang: None,
+            provider: provider_label,
+        });
+    }
+
+    // Ephemeral pre-send draft translation: call provider API directly without reading
+    // or writing SQLite `message_translations`.
+    let item = TranslateInputItem {
+        msg_id: "draft".to_string(),
+        text: text.clone(),
+    };
+    let api_res = translate_api_only_with_relay(
+        &cfg,
+        &relay,
+        &[item],
+        Some(&eff_target),
+        Some(eff_provider),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let (translated_text, detected_source_lang) = match api_res.into_iter().next() {
+        Some(tr) => (
+            if tr.translated_text.trim().is_empty() {
+                text
+            } else {
+                tr.translated_text
+            },
+            tr.detected_source_lang,
+        ),
+        None => (text, None),
+    };
+
+    Ok(DraftTranslationResult {
+        translated_text,
+        detected_source_lang,
+        provider: provider_label,
+    })
 }
 
 #[tauri::command]
@@ -695,4 +820,35 @@ pub(crate) async fn local_api_list_audit_logs(
 pub(crate) async fn local_api_clear_audit_logs(state: State<'_, AppState>) -> Result<usize, String> {
     let store = state.store.lock().await;
     store.clear_api_audit_logs().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_translate_length_guard_enforces_limit() {
+        assert!(validate_draft_translate_len("").is_ok());
+        assert!(validate_draft_translate_len(&"a".repeat(MAX_DRAFT_TRANSLATE_CHARS)).is_ok());
+        assert!(validate_draft_translate_len(&"à".repeat(MAX_DRAFT_TRANSLATE_CHARS)).is_ok());
+        assert!(validate_draft_translate_len(&"a".repeat(MAX_DRAFT_TRANSLATE_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn draft_non_translatable_skips_empty_placeholders_and_keeps_short_words() {
+        assert!(is_draft_non_translatable("", "EN"));
+        assert!(is_draft_non_translatable("   \n\t ", "KO"));
+        assert!(is_draft_non_translatable("[BUZZ!]", "EN"));
+        assert!(is_draft_non_translatable("👍 🎉 12345", "KO"));
+        assert!(is_draft_non_translatable("[[TZ0]]", "KO"));
+        assert!(is_draft_non_translatable("[[TZ0]] [[TZ1]] !", "EN"));
+        assert!(is_draft_non_translatable("https://teza.app/docs", "VI"));
+
+        // Actual linguistic drafts must translate cleanly even with placeholders or 1-char CJK.
+        assert!(!is_draft_non_translatable("[[TZ0]] OK", "KO"));
+        assert!(!is_draft_non_translatable("[[TZ0]] gửi file giúp mình", "KO"));
+        assert!(!is_draft_non_translatable("네", "VI"));
+        assert!(!is_draft_non_translatable("好", "EN"));
+        assert!(!is_draft_non_translatable("Hello world", "VI"));
+    }
 }

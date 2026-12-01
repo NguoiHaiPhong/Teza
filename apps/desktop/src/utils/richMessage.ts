@@ -296,6 +296,10 @@ export function isContactCardMessage(
     if (textUrl) {
       return isZaloContactOrQrUrl(textUrl);
     }
+    const attNameUrl = extractFirstHttpUrl(msg.attachment_name || "");
+    if (attNameUrl) {
+      return isZaloContactOrQrUrl(attNameUrl);
+    }
     if (attUrl) {
       return isZaloContactOrQrUrl(attUrl);
     }

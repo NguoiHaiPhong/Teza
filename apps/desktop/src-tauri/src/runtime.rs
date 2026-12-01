@@ -17,7 +17,7 @@ use zalo_core::chat::parser::{
     format_thread_preview, is_raw_numeric_id, parse_ws_event, WsParsedAction,
 };
 use zalo_core::chat::threads;
-use zalo_core::chat::{MessageDto, ThreadKind};
+use zalo_core::chat::{ChatFolderDto, MessageDto, ThreadDto, ThreadKind};
 use zalo_core::data_dir::StoragePaths;
 use zalo_core::media_vault::MediaVault;
 use zalo_core::relay::RelayConfig;
@@ -108,6 +108,7 @@ pub struct AppState {
     pub recent_saved_files: Arc<Mutex<VecDeque<PathBuf>>>,
     pub approved_attachment_paths: Arc<std::sync::Mutex<VecDeque<PathBuf>>>,
     pub staged_raw_uploads: Arc<std::sync::Mutex<HashMap<String, StagedRawUpload>>>,
+    pub upload_cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub ai_config: Arc<Mutex<AiConfig>>,
     pub zeroclaw_acp: ZeroClawAcpManager,
     pub zeroclaw_install_lock: Arc<Mutex<()>>,
@@ -224,6 +225,18 @@ pub enum AuthStatusDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AppBootstrapSnapshotDto {
+    pub auth: AuthStatusDto,
+    pub threads: Vec<ThreadDto>,
+    pub has_more_threads: bool,
+    pub selected_thread_id: Option<String>,
+    pub initial_messages: Vec<MessageDto>,
+    pub has_more_messages: bool,
+    pub folders: Vec<ChatFolderDto>,
+    pub has_hidden_pin: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct QrStartDto {
     pub token_id: String,
     pub qr_svg: String,
@@ -266,6 +279,25 @@ pub struct AttachmentMetaDto {
     pub is_image: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UploadProgressPayload {
+    pub upload_id: String,
+    pub thread_id: String,
+    pub file_name: String,
+    pub bytes_sent: u64,
+    pub total_bytes: u64,
+    pub stage: String,
+}
+
+pub(crate) async fn cancel_all_upload_flags(
+    flags: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+) {
+    let mut map = flags.lock().await;
+    for (_, flag) in map.drain() {
+        flag.store(true, Ordering::Release);
+    }
+}
+
 pub(crate) fn expired_code(err: &anyhow::Error) -> Option<i64> {
     match err.downcast_ref::<SessionError>() {
         Some(SessionError::Expired { code }) => Some(*code),
@@ -282,21 +314,48 @@ pub(crate) async fn rebind_store_and_reader(
     let db_path_owned = db_path.to_path_buf();
     let opened = tokio::task::spawn_blocking(
         move || -> anyhow::Result<(MessageStore, MessageStoreReader)> {
-            let store = MessageStore::open_deferred_fts(&db_path_owned)?;
+            let store = open_message_store_with_recovery(&db_path_owned);
+            let (store, reader) = match store.create_reader() {
+                Ok(reader) => (store, reader),
+                Err(err) => {
+                    eprintln!(
+                        "[teza][store] Failed to create WAL reader for {} ({err}); quarantining and reopening fresh store",
+                        db_path_owned.display()
+                    );
+                    drop(store);
+                    quarantine_corrupt_store_files(&db_path_owned, chrono_now_ms().max(1));
+                    let fresh = open_message_store_with_recovery(&db_path_owned);
+                    let fresh_reader = fresh.create_reader()?;
+                    (fresh, fresh_reader)
+                }
+            };
             if recover_schedules {
                 let _ = store.recover_stuck_sending_schedules(chrono_now_ms());
             }
-            let reader = store.create_reader()?;
             store.spawn_background_fts_warmup_delayed(std::time::Duration::from_millis(1200));
             Ok((store, reader))
         },
     )
     .await;
-    if let Ok(Ok((new_store, new_reader))) = opened {
-        let mut store_guard = store_arc.lock().await;
-        let mut reader_guard = store_reader_arc.write().await;
-        *store_guard = new_store;
-        *reader_guard = Arc::new(new_reader);
+    match opened {
+        Ok(Ok((new_store, new_reader))) => {
+            let mut store_guard = store_arc.lock().await;
+            let mut reader_guard = store_reader_arc.write().await;
+            *store_guard = new_store;
+            *reader_guard = Arc::new(new_reader);
+        }
+        Ok(Err(err)) => {
+            eprintln!(
+                "[teza][store] rebind_store_and_reader failed for {}: {err}",
+                db_path.display()
+            );
+        }
+        Err(join_err) => {
+            eprintln!(
+                "[teza][store] rebind_store_and_reader task failed for {}: {join_err}",
+                db_path.display()
+            );
+        }
     }
 }
 
@@ -331,6 +390,7 @@ pub(crate) async fn clear_expired_session(
         st.account.bump_epoch();
         bump_all_ai_session_epochs(&st.ai_session_epochs).await;
         cancel_all_ai_tokens(&st.ai_cancel_tokens).await;
+        cancel_all_upload_flags(&st.upload_cancel_flags).await;
         st.mcp_bridge.reset_for_logout().await;
         st.zeroclaw_acp.shutdown_all().await;
         st.call_mgr.teardown_for_session(Some(app), sess_arc).await;
@@ -1465,6 +1525,7 @@ pub(crate) fn main_window_hwnd(app: &AppHandle) -> Option<usize> {
 /// `RunEvent::Exit`, and before Windows updater process termination.
 pub(crate) async fn graceful_shutdown_services(state: &AppState) {
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
+    cancel_all_upload_flags(&state.upload_cancel_flags).await;
     state.mcp_bridge.stop().await;
     state.zeroclaw_acp.shutdown_all().await;
     let _ = state.local_api.stop().await;
@@ -1593,12 +1654,21 @@ pub(crate) fn append_os_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 pub(crate) fn quarantine_corrupt_store_files(db_path: &Path, ts: i64) {
+    let (meta_path, history_path) = zalo_core::store::split_db_paths_for(db_path);
     let candidates = [
         db_path.to_path_buf(),
         append_os_suffix(db_path, ".key"),
         append_os_suffix(db_path, "-wal"),
         append_os_suffix(db_path, "-shm"),
         append_os_suffix(db_path, "-journal"),
+        meta_path.clone(),
+        append_os_suffix(&meta_path, "-wal"),
+        append_os_suffix(&meta_path, "-shm"),
+        append_os_suffix(&meta_path, "-journal"),
+        history_path.clone(),
+        append_os_suffix(&history_path, "-wal"),
+        append_os_suffix(&history_path, "-shm"),
+        append_os_suffix(&history_path, "-journal"),
     ];
     let suffix = format!(".corrupt.{ts}");
     for src in candidates {

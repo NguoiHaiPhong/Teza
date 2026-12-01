@@ -255,6 +255,7 @@ import {
   diffRevocableAttachmentUrls,
   findOutboxEntry,
   getOutboxMessages,
+  isRetryableAttachmentSendError,
   isRevocableBlobUrl,
   markOutboxFailed,
   mergeOutboxIntoMessages,
@@ -267,6 +268,13 @@ import {
   upsertOutboxEntry,
   type OutboxByThread,
 } from "./utils/outboxState";
+import {
+  DEFAULT_SHARE_FILE_LIMITS,
+  normalizeShareFileLimits,
+  removeUploadProgress,
+  upsertUploadProgress,
+} from "./utils/uploadLimits";
+import type { VoiceRecordingResult } from "./components/VoiceRecorderBar";
 import { buildComposerMentionMembers, isPlaceholderMemberName } from "./utils/mentions";
 import {
   extractAvailableMessageDays,
@@ -316,6 +324,7 @@ import type {
   RelayConfigSummary,
   SavedFileResultDto,
   ScheduledMessageDto,
+  ShareFileLimitsDto,
   GifItem,
   StickerItem,
   ThemeMode,
@@ -323,10 +332,26 @@ import type {
   ThreadDto,
   ThreadMemberDto,
   TranslateConfigSummary,
+  UploadProgressEntry,
   UserProfileDto,
 } from "./types";
 
 const AI_AUTO_PROBE_COMPLETED_KEY = "teza.aiAutoProbeCompleted";
+
+function isUploadCancelledError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  return raw.toLowerCase().includes("đã hủy tải tệp lên");
+}
+
+function isRestrictedExtensionError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes("không hỗ trợ gửi trực tiếp") ||
+    lower.includes("không được hỗ trợ gửi trực tiếp") ||
+    lower.includes("định dạng .")
+  );
+}
 
 function hasCompletedAiAutoProbe(): boolean {
   try {
@@ -528,6 +553,12 @@ export default function App() {
   });
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [outboxByThread, setOutboxByThread] = useState<OutboxByThread>({});
+  const [shareFileLimits, setShareFileLimits] = useState<ShareFileLimitsDto>(
+    DEFAULT_SHARE_FILE_LIMITS,
+  );
+  const [activeUploads, setActiveUploads] = useState<UploadProgressEntry[]>([]);
+  const cancelledUploadIdsRef = useRef<Set<string>>(new Set());
+  const uploadSeqRef = useRef(0);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [lightboxState, setLightboxState] = useState<{
     items: LightboxItem[];
@@ -907,6 +938,13 @@ export default function App() {
   >(new Map());
   const pendingJumpRef = useRef<{ threadId: string; msgId: string; ts: number } | null>(null);
   const bootedRef = useRef(false);
+  const bootstrappedAuthRef = useRef(false);
+  const bootstrappedMoreThreadsRef = useRef(false);
+  const bootstrappedMessagesRef = useRef<{
+    threadId: string;
+    messages: MessageDto[];
+    hasMore: boolean;
+  } | null>(null);
   const translationsRef = useRef(translationsByMsg);
   const translateCfgRef = useRef<TranslateConfigSummary | null>(translateCfg);
   const translationCacheRef = useRef<Map<string, MessageTranslationState>>(new Map());
@@ -2383,6 +2421,9 @@ export default function App() {
     aiSessionsReqSeqRef.current += 1;
     activeAttachmentUploadIdsRef.current.clear();
     setActiveAttachmentUploadIds(new Set());
+    setShareFileLimits(DEFAULT_SHARE_FILE_LIMITS);
+    setActiveUploads([]);
+    cancelledUploadIdsRef.current.clear();
     setAiChatOpen(false);
     setAiMessages([]);
     setAiSessions([]);
@@ -2854,8 +2895,49 @@ export default function App() {
     aiStreamStore.deleteSummary(threadId);
   }, []);
 
+  const refreshShareFileLimits = useCallback(() => {
+    void bridge
+      .getAttachmentLimits()
+      .then((limits) => setShareFileLimits(normalizeShareFileLimits(limits)))
+      .catch(() => undefined);
+  }, []);
+
+  const handleCancelUpload = useCallback((uploadId: string) => {
+    if (!uploadId) return;
+    cancelledUploadIdsRef.current.add(uploadId);
+    setActiveUploads((prev) => removeUploadProgress(prev, uploadId));
+    void bridge.cancelAttachmentUpload(uploadId).catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (!authed) {
+      setActiveUploads([]);
+      return;
+    }
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void bridge
+      .onUploadProgress((payload) => {
+        if (cancelled || cancelledUploadIdsRef.current.has(payload.upload_id)) return;
+        setActiveUploads((prev) => upsertUploadProgress(prev, payload));
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [authed]);
+
   useEffect(() => {
     if (!authed) return;
+    refreshShareFileLimits();
     void bridge
       .getTranslateConfig()
       .then(setTranslateCfg)
@@ -2870,7 +2952,7 @@ export default function App() {
       .then(setCallState)
       .catch(() => undefined);
     refreshCallDevices();
-  }, [authed, refreshCallDevices, refreshSchedules]);
+  }, [authed, refreshCallDevices, refreshSchedules, refreshShareFileLimits]);
 
   useEffect(() => {
     if (!authed || !relayCfgLoaded || !aiConfig || aiAutoProbeDoneRef.current) return;
@@ -3727,15 +3809,29 @@ export default function App() {
     if (bootedRef.current) return;
     bootedRef.current = true;
     void bridge
-      .authStatus()
-      .then((res) => {
-        if (res.status === "authenticated") {
-          setMyProfile(res.profile);
+      .appBootstrapSnapshot(60, 50)
+      .then((snap) => {
+        if (snap.auth.status === "authenticated") {
+          bootstrappedAuthRef.current = true;
+          bootstrappedMoreThreadsRef.current = Boolean(snap.has_more_threads);
+          setMyProfile(snap.auth.profile);
+          threadsRef.current = snap.threads;
+          setThreads(snap.threads);
+          setCustomFolders(snap.folders);
+          setHasHiddenPin(Boolean(snap.has_hidden_pin));
+          if (!selectedIdRef.current && snap.selected_thread_id) {
+            bootstrappedMessagesRef.current = {
+              threadId: snap.selected_thread_id,
+              messages: snap.initial_messages,
+              hasMore: Boolean(snap.has_more_messages),
+            };
+            setSelectedId(snap.selected_thread_id);
+          }
           setAuthed(true);
           void syncRemoteThreads();
         } else {
-          if (res.status === "expired") {
-            setQrError(res.reason);
+          if (snap.auth.status === "expired") {
+            setQrError(snap.auth.reason);
           }
           void refreshQr();
         }
@@ -3963,6 +4059,7 @@ export default function App() {
           setMyProfile(ev.payload);
           setAuthed(true);
           setQrError(null);
+          refreshShareFileLimits();
           void syncRemoteThreads();
         }),
         listen<string>("core://auth-error", (ev) => {
@@ -4581,8 +4678,33 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    if (!authed) return;
+    if (!authed) {
+      bootstrappedAuthRef.current = false;
+      bootstrappedMoreThreadsRef.current = false;
+      bootstrappedMessagesRef.current = null;
+      return;
+    }
     const initGen = ++threadsListGenRef.current;
+    if (bootstrappedAuthRef.current) {
+      bootstrappedAuthRef.current = false;
+      const needsRemainingThreads = bootstrappedMoreThreadsRef.current;
+      bootstrappedMoreThreadsRef.current = false;
+      const timer = window.setTimeout(() => {
+        if (needsRemainingThreads && initGen === threadsListGenRef.current) {
+          void bridge
+            .listThreads("all")
+            .then((list) => {
+              if (initGen !== threadsListGenRef.current) return;
+              setThreads(list);
+            })
+            .catch(() => undefined);
+        }
+        void refreshFriendRequestsCount();
+      }, 260);
+      return () => {
+        window.clearTimeout(timer);
+      };
+    }
     void bridge.listThreads("all").then((list) => {
       if (initGen !== threadsListGenRef.current) return;
       setThreads(list);
@@ -5074,12 +5196,34 @@ export default function App() {
     detailsFetchKeyRef.current = null;
     detailsInFlightRef.current = null;
     setThreadDetails(null);
-    setMessages([]);
-    setHasMoreHistory(false);
-    setHasNewerHistory(false);
+    const bootHit =
+      bootstrappedMessagesRef.current?.threadId === selectedId
+        ? bootstrappedMessagesRef.current
+        : null;
+    if (bootHit) {
+      bootstrappedMessagesRef.current = null;
+    }
+    const useBootMessages = Boolean(bootHit && bootHit.messages.length > 0);
+    if (!useBootMessages) {
+      setMessages([]);
+      setHasMoreHistory(false);
+      setHasNewerHistory(false);
+      setLoadingMessages(true);
+    } else {
+      setHasNewerHistory(false);
+      setLoadingMessages(false);
+      // Kick off a quiet background remote history sync after first paint.
+      const bootTid = selectedId;
+      timers.push(
+        window.setTimeout(() => {
+          if (!cancelled && selectedIdRef.current === bootTid) {
+            void bridge.loadMessages(bootTid, undefined, true).catch(() => undefined);
+          }
+        }, 350),
+      );
+    }
     loadingOlderRef.current = false;
     setLoadingOlder(false);
-    setLoadingMessages(true);
     setShowScrollDown(false);
     setUnreadBelow(0);
     floatingDatePillRef.current?.clear();
@@ -5087,8 +5231,13 @@ export default function App() {
     setLiveUnreadMentionIds(new Set());
     setVisitedMentionIds(new Set());
     void refreshPinnedMessages(selectedId);
-    void bridge
-      .loadMessages(selectedId, undefined, true)
+    const initialLoadPromise = useBootMessages
+      ? Promise.resolve({
+          messages: bootHit!.messages,
+          has_more: bootHit!.hasMore,
+        })
+      : bridge.loadMessages(selectedId, undefined, true);
+    void initialLoadPromise
       .then(async (page) => {
         if (cancelled) return;
         const pending = pendingJumpRef.current;
@@ -7660,6 +7809,10 @@ export default function App() {
           ) {
             return;
           }
+          const uploadId =
+            att.kind === "path"
+              ? `up-${Date.now()}-${++uploadSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`
+              : undefined;
           activeAttachmentUploadIdsRef.current.add(tempId);
           setActiveAttachmentUploadIds((prev) => {
             const next = new Set(prev);
@@ -7680,7 +7833,13 @@ export default function App() {
             const msg = await runAttachmentSendWithAutoRetry(
               async (attempt) => {
                 if (att.kind === "path") {
-                  return bridge.sendAttachmentPath(targetThreadId, att.path, caption, attempt);
+                  return bridge.sendAttachmentPath(
+                    targetThreadId,
+                    att.path,
+                    caption,
+                    attempt,
+                    uploadId,
+                  );
                 }
                 return bridge.sendRawAttachment(
                   targetThreadId,
@@ -7693,8 +7852,14 @@ export default function App() {
               },
               {
                 maxRetries: ATTACHMENT_AUTO_RETRY_MAX,
+                isRetryable: (err) =>
+                  !(uploadId && cancelledUploadIdsRef.current.has(uploadId)) &&
+                  !isUploadCancelledError(err) &&
+                  !isRestrictedExtensionError(err) &&
+                  isRetryableAttachmentSendError(err),
                 shouldContinue: () =>
                   authedRef.current &&
+                  !(uploadId && cancelledUploadIdsRef.current.has(uploadId)) &&
                   Boolean(findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)),
                 onBeforeRetry: (retryNumber, retryMax) => {
                   const { next, updated } = updateOutboxRetryState(
@@ -7752,6 +7917,24 @@ export default function App() {
               window.setTimeout(() => URL.revokeObjectURL(ownedPreviewUrl), 800);
             }
           } catch (err) {
+            const wasCancelled =
+              Boolean(uploadId && cancelledUploadIdsRef.current.has(uploadId)) ||
+              isUploadCancelledError(err);
+            if (wasCancelled) {
+              const removedRes = removeOutboxEntry(
+                outboxByThreadRef.current,
+                tempId,
+                targetThreadId,
+              );
+              commitOutbox(removedRes.next);
+              if (selectedIdRef.current === targetThreadId) {
+                setMessages((prev) => prev.filter((m) => m.msg_id !== tempId));
+              }
+              if (ownedPreviewUrl) {
+                window.setTimeout(() => URL.revokeObjectURL(ownedPreviewUrl), 800);
+              }
+              return;
+            }
             const errMsg = String(err);
             const { next, updated } = markOutboxFailed(
               outboxByThreadRef.current,
@@ -7780,6 +7963,10 @@ export default function App() {
               );
             }
           } finally {
+            if (uploadId) {
+              cancelledUploadIdsRef.current.delete(uploadId);
+              setActiveUploads((prev) => removeUploadProgress(prev, uploadId));
+            }
             activeAttachmentUploadIdsRef.current.delete(tempId);
             setActiveAttachmentUploadIds((prev) => {
               if (!prev.has(tempId)) return prev;
@@ -7802,6 +7989,42 @@ export default function App() {
   );
 
   handleSendAttachmentRef.current = handleSendAttachment;
+
+  const handleSendVoice = useCallback(
+    async (res: VoiceRecordingResult) => {
+      const targetThreadId = selectedIdRef.current;
+      if (!targetThreadId) {
+        throw new Error("Thiếu mã hội thoại");
+      }
+      setReplyTo(null);
+      setUnreadDividerCount(0);
+      setUnreadWatermarkTs(0);
+      completeMarkReadForThread(targetThreadId);
+      const sent = await bridge.sendVoiceMessage(
+        targetThreadId,
+        res.audioBase64,
+        res.mimeType,
+        res.durationMs,
+      );
+      if (selectedIdRef.current === targetThreadId) {
+        setMessages((prev) => upsertMsg(prev, sent));
+        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
+      }
+      setThreads((prev) => bumpThreadList(prev, sent, false));
+      setDetailsRefreshTick((n) => n + 1);
+    },
+    [completeMarkReadForThread],
+  );
+
+  const draftTranslateConfig = useMemo(
+    () => ({
+      hasDeeplKey: Boolean(translateCfg?.has_deepl_key),
+      aiEnabled: Boolean(aiConfig?.enabled),
+      relayEnabled: Boolean(relayCfg?.enabled),
+      defaultTargetLang: lang === "en" ? "VI" : "EN",
+    }),
+    [translateCfg?.has_deepl_key, aiConfig?.enabled, relayCfg?.enabled, lang],
+  );
 
   const handleSendGif = useCallback(
     async (
@@ -10728,6 +10951,15 @@ export default function App() {
               onRemovePendingAttachment={removePendingAttachment}
               onClearPendingAttachments={clearPendingAttachments}
               onEditPendingImage={(attId) => void handleEditPendingImage(attId)}
+              shareFileLimits={shareFileLimits}
+              activeUploads={activeUploads}
+              onCancelUpload={handleCancelUpload}
+              draftTranslateConfig={draftTranslateConfig}
+              onOpenTranslateSettings={() => setTranslateModalOpen(true)}
+              onOpenAiSettings={() => {
+                setSettingsInitialTab("ai");
+                setSettingsOpen(true);
+              }}
               translationsByMsg={translationsByMsg}
               replaceWithTranslation={Boolean(activeThreadLang)}
               drawerOpen={drawerOpen}
@@ -11520,9 +11752,13 @@ export default function App() {
                 onAddPendingAttachments={addPendingAttachments}
                 onRemovePendingAttachment={removePendingAttachment}
                 onClearPendingAttachments={clearPendingAttachments}
+                shareFileLimits={shareFileLimits}
+                activeUploads={activeUploads}
+                onCancelUpload={handleCancelUpload}
                 mentionMembers={composerMentionMembers}
                 onSendSticker={handleSendSticker}
                 onSendGif={handleSendGif}
+                onSendVoice={handleSendVoice}
                 onCancelReply={() => setReplyTo(null)}
                 onSendText={handleSendText}
                 onSendAttachment={handleSendAttachment}
@@ -11542,9 +11778,16 @@ export default function App() {
                   setScheduledInitialThreadId(activeThread.id);
                   setScheduledModalOpen(true);
                 }}
+                draftTranslateConfig={draftTranslateConfig}
+                onOpenTranslateSettings={() => setTranslateModalOpen(true)}
+                onOpenAiSettings={() => {
+                  setSettingsInitialTab("ai");
+                  setSettingsOpen(true);
+                }}
                 buzzCooldownSec={buzzCooldownSec}
                 sendOnEnter={sendOnEnter}
                 stickerSuggestEnabled={stickerSuggestEnabled}
+                hasBlockingOverlay={hasBlockingOverlay}
                 isLocked={effectiveLocked}
                 globalPasteFallback={!activeThreadRootId && !effectiveLocked && !hasBlockingOverlay}
                 onCaptureScreen={() => void handleCaptureScreen()}
@@ -12245,7 +12488,7 @@ export default function App() {
               ) : activeThreadDetails && (activeThreadDetails.link_items?.length ?? 0) > 0 ? (
                 <div className="space-y-1.5">
                   {activeThreadDetails.link_items.slice(0, drawerLimits.links).map((item) => {
-                    const url = extractFirstUrl(item.text);
+                    const url = extractFirstUrl(item.text) || extractFirstUrl(item.attachment_name || "");
                     return (
                       <div
                         key={item.msg_id}

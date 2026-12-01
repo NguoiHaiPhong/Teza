@@ -548,6 +548,42 @@ test("extractCompletedMentionSpans seeds already-complete @Name spans on restore
   assert.deepEqual(extractCompletedMentionSpans(nfdDraft, members), [
     { start: 0, text: nfdDraft },
   ]);
+
+  // With allowTrailingPunctuationOrEnd: recognizes @Name at EOL and before punctuation (, . : ; ! ? ))
+  assert.deepEqual(
+    extractCompletedMentionSpans("@Đào Nụ", members, { allowTrailingPunctuationOrEnd: true }),
+    [{ start: 0, text: "@Đào Nụ" }],
+  );
+  assert.deepEqual(
+    extractCompletedMentionSpans(
+      "@An, @Đào Nụ: xem giúp (@Nguyễn Thanh Tùng)! OK @All? @Nguyễn Thanh; @An.",
+      members,
+      { allowTrailingPunctuationOrEnd: true },
+    ),
+    [
+      { start: 0, text: "@An" },
+      { start: 5, text: "@Đào Nụ" },
+      { start: 24, text: "@Nguyễn Thanh Tùng" },
+      { start: 48, text: "@All" },
+      { start: 54, text: "@Nguyễn Thanh" },
+      { start: 69, text: "@An" },
+    ],
+  );
+
+  // Prefix mismatch (@Anh,) and email (user@An.com) are still ignored
+  assert.deepEqual(
+    extractCompletedMentionSpans("@Anh, mail user@An.com và @An\nnext", members, {
+      allowTrailingPunctuationOrEnd: true,
+    }),
+    [{ start: 26, text: "@An" }],
+  );
+
+  // NFD name followed by comma preserves exact slice without trailing comma
+  const nfdComma = "@Đa\u0300o Nu\u0323, xem";
+  assert.deepEqual(
+    extractCompletedMentionSpans(nfdComma, members, { allowTrailingPunctuationOrEnd: true }),
+    [{ start: 0, text: "@Đa\u0300o Nu\u0323" }],
+  );
 });
 
 test("buildOutgoingMentions resolves exact UTF-16 pos/len/uid/type for Vietnamese names, emoji, @All, and duplicate names", () => {

@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 
 use crate::chat::parser::{clean_group_id, normalize_media_url, pick_str, sticker_image_url};
 use crate::chat::{MessageDto, QuoteRef, ThreadKind};
-use crate::session::{Session, SessionError};
+use crate::session::{Session, SessionError, ShareFileLimits};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StickerItem {
@@ -1156,9 +1156,24 @@ pub async fn send_gif_from_url_with_options(
     })
 }
 
-/// Maximum file / image attachment size accepted by Zalo Web (100 MiB).
+/// Safe default / in-memory clipboard & raw attachment ceiling (100 MiB).
 pub const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
+/// Maximum voice message payload size (25 MiB).
+pub const MAX_VOICE_BYTES: u64 = 25 * 1024 * 1024;
+/// Distinct error message returned when a user cancels an active file upload.
+pub const UPLOAD_CANCELLED_ERR: &str = "Đã hủy tải tệp lên";
 const UPLOAD_CHUNK_SIZE: usize = 1_048_576;
+
+pub fn is_upload_cancelled_error(err: &anyhow::Error) -> bool {
+    err.to_string().contains(UPLOAD_CANCELLED_ERR)
+}
+
+/// Dynamic WS `file_done` wait timeout scaled to file size: `(20 + MB / 25).clamp(20, 120)` secs.
+pub fn compute_async_file_done_timeout(total_size_bytes: u64) -> Duration {
+    let total_size_mb = total_size_bytes / (1024 * 1024);
+    let secs = 20u64.saturating_add(total_size_mb / 25).clamp(20, 120);
+    Duration::from_secs(secs)
+}
 
 pub fn is_image_extension(file_name: &str) -> bool {
     let ext = Path::new(file_name)
@@ -1198,6 +1213,7 @@ pub fn mime_from_extension(file_name: &str) -> &'static str {
         "ppt" => "application/vnd.ms-powerpoint",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
         "mp4" => "video/mp4",
         _ => "application/octet-stream",
     }
@@ -1432,6 +1448,67 @@ pub fn validate_attachment_size(total_size: u64) -> Result<()> {
             "Tệp quá lớn ({:.1} MB, tối đa {} MB)",
             total_size as f64 / (1024.0 * 1024.0),
             MAX_ATTACHMENT_BYTES / (1024 * 1024)
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_attachment_size_with_limits(
+    total_size: u64,
+    limits: &ShareFileLimits,
+) -> Result<()> {
+    if total_size == 0 {
+        anyhow::bail!("Tệp đính kèm rỗng (0 byte)");
+    }
+    let max_bytes = limits.max_bytes();
+    if total_size > max_bytes {
+        let max_mb = limits.effective_max_size_mb();
+        let limit_label = if max_mb >= 1024 && max_mb.is_multiple_of(1024) {
+            format!("{} GB", max_mb / 1024)
+        } else {
+            format!("{max_mb} MB")
+        };
+        anyhow::bail!(
+            "Tệp quá lớn ({:.1} MB, tối đa {limit_label})",
+            total_size as f64 / (1024.0 * 1024.0),
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_attachment_extension(file_name: &str, limits: &ShareFileLimits) -> Result<()> {
+    if limits.restricted_ext.is_empty() {
+        return Ok(());
+    }
+    let Some(ext) = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(ShareFileLimits::normalize_ext)
+    else {
+        return Ok(());
+    };
+    let is_restricted = limits
+        .restricted_ext
+        .iter()
+        .filter_map(|raw| ShareFileLimits::normalize_ext(raw))
+        .any(|blocked| blocked == ext);
+    if is_restricted {
+        anyhow::bail!(
+            "Zalo không hỗ trợ gửi trực tiếp tệp định dạng .{ext}. Vui lòng nén tệp thành .zip trước khi gửi."
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_voice_bytes(bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() {
+        anyhow::bail!("Dữ liệu tin nhắn thoại trống");
+    }
+    if (bytes.len() as u64) > MAX_VOICE_BYTES {
+        anyhow::bail!(
+            "Tin nhắn thoại quá lớn ({:.1} MB, tối đa {} MB)",
+            bytes.len() as f64 / (1024.0 * 1024.0),
+            MAX_VOICE_BYTES / (1024 * 1024)
         );
     }
     Ok(())
@@ -2179,7 +2256,10 @@ pub fn is_non_retryable_attachment_error(err: &anyhow::Error) -> bool {
             return true;
         }
     }
-    let lower = err.to_string().to_ascii_lowercase();
+    if is_upload_cancelled_error(err) {
+        return true;
+    }
+    let lower = err.to_string().to_lowercase();
     [
         "chưa đăng nhập",
         "phiên đăng nhập đã hết hạn",
@@ -2190,6 +2270,10 @@ pub fn is_non_retryable_attachment_error(err: &anyhow::Error) -> bool {
         "đường dẫn không phải tệp",
         "đường dẫn tệp trống",
         "không nằm trong danh sách tệp",
+        "không hỗ trợ gửi trực tiếp tệp định dạng",
+        "đã hủy tải tệp lên",
+        "tin nhắn thoại quá lớn",
+        "dữ liệu tin nhắn thoại trống",
         "từ chối upload tới host",
         "từ chối gửi cookie",
         "url không hợp lệ",
@@ -2245,9 +2329,18 @@ impl<'a> UploadTarget<'a> {
     }
 }
 
-const ASYNC_FILE_DONE_TIMEOUT: Duration = Duration::from_secs(20);
 const ASYNC_FILE_DONE_CACHE_TTL: Duration = Duration::from_secs(90);
 const ASYNC_FILE_DONE_CACHE_MAX: usize = 128;
+
+fn is_upload_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+async fn wait_until_upload_cancelled(flag: &AtomicBool) {
+    while !flag.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+}
 
 static NEXT_FILE_WAITER_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -2367,7 +2460,14 @@ pub fn notify_async_file_done(file_id: &str, file_url: &str) {
     }
 }
 
-async fn wait_for_async_file_done(file_id: &str, timeout: Duration) -> Result<String> {
+async fn wait_for_async_file_done_cancellable(
+    file_id: &str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<String> {
+    if is_upload_cancelled(cancel) {
+        anyhow::bail!(UPLOAD_CANCELLED_ERR);
+    }
     let fid = file_id.trim();
     if fid.is_empty() || fid == "-1" || fid == "0" {
         anyhow::bail!("fileId không hợp lệ khi chờ máy chủ hoàn tất tải tệp");
@@ -2382,7 +2482,18 @@ async fn wait_for_async_file_done(file_id: &str, timeout: Duration) -> Result<St
         }
     };
     let mut guard = PendingFileWaiterGuard::new(fid.to_string(), token);
-    match tokio::time::timeout(timeout, rx).await {
+    let wait_res = if let Some(flag) = cancel {
+        tokio::select! {
+            biased;
+            _ = wait_until_upload_cancelled(flag) => {
+                anyhow::bail!(UPLOAD_CANCELLED_ERR);
+            }
+            res = tokio::time::timeout(timeout, rx) => res,
+        }
+    } else {
+        tokio::time::timeout(timeout, rx).await
+    };
+    match wait_res {
         Ok(Ok(url)) if !url.trim().is_empty() => {
             guard.disarm();
             Ok(url)
@@ -2398,20 +2509,35 @@ async fn wait_for_async_file_done(file_id: &str, timeout: Duration) -> Result<St
     }
 }
 
+#[cfg(test)]
+async fn wait_for_async_file_done(file_id: &str, timeout: Duration) -> Result<String> {
+    wait_for_async_file_done_cancellable(file_id, timeout, None).await
+}
+
 fn is_valid_upload_id(raw: Option<&str>) -> bool {
     raw.map(str::trim)
         .is_some_and(|s| !s.is_empty() && s != "-1" && s != "0")
 }
 
+type UploadProgressFn<'a> = &'a (dyn Fn(u64, u64, &str) + Send + Sync);
+
+#[allow(clippy::too_many_arguments)]
 async fn stream_chunks_upload<R: AsyncRead + Unpin>(
     session: &Session,
     reader: &mut R,
     ctx: &UploadTarget<'_>,
     upload_ep: &str,
     is_photo: bool,
+    chunk_size: usize,
     mut hasher: Option<&mut Md5>,
+    cancel: Option<&AtomicBool>,
+    on_progress: Option<UploadProgressFn<'_>>,
 ) -> Result<Value> {
-    let total_chunks = (ctx.total_size as usize).div_ceil(UPLOAD_CHUNK_SIZE).max(1);
+    let eff_chunk = chunk_size.clamp(
+        crate::session::MIN_SHAREFILE_CHUNK_SIZE_BYTES,
+        crate::session::MAX_SHAREFILE_CHUNK_SIZE_BYTES,
+    );
+    let total_chunks = ctx.total_size.div_ceil(eff_chunk as u64).max(1) as usize;
     let mut last_up = Value::Null;
     let mut resolved_up: Option<Value> = None;
     let part_mime = if is_photo {
@@ -2420,10 +2546,24 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
         "application/octet-stream"
     };
 
+    if is_upload_cancelled(cancel) {
+        anyhow::bail!(UPLOAD_CANCELLED_ERR);
+    }
+    if let Some(cb) = on_progress {
+        cb(0, ctx.total_size, "uploading");
+    }
+
+    let mut bytes_sent: u64 = 0;
     for idx in 0..total_chunks {
-        let chunk = read_chunk_exact(reader, UPLOAD_CHUNK_SIZE).await?;
+        if is_upload_cancelled(cancel) {
+            anyhow::bail!(UPLOAD_CANCELLED_ERR);
+        }
+        let chunk = read_chunk_exact(reader, eff_chunk).await?;
         if chunk.is_empty() {
             break;
+        }
+        if is_upload_cancelled(cancel) {
+            anyhow::bail!(UPLOAD_CANCELLED_ERR);
         }
         if let Some(ref mut h) = hasher {
             h.update(&chunk);
@@ -2450,9 +2590,19 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
             session.common_params(),
             ctx.target_type,
         );
-        let raw = session
-            .post_multipart(&url, "chunkContent", ctx.file_name, part_mime, &chunk)
-            .await?;
+        let raw = if let Some(flag) = cancel {
+            tokio::select! {
+                biased;
+                _ = wait_until_upload_cancelled(flag) => {
+                    anyhow::bail!(UPLOAD_CANCELLED_ERR);
+                }
+                res = session.post_multipart(&url, "chunkContent", ctx.file_name, part_mime, &chunk) => res?,
+            }
+        } else {
+            session
+                .post_multipart(&url, "chunkContent", ctx.file_name, part_mime, &chunk)
+                .await?
+        };
         let up = session.maybe_decrypt(raw, session.session_key_bytes());
         check_error_code(&up)?;
         let data_node = up.get("data").unwrap_or(&up);
@@ -2462,18 +2612,31 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
             resolved_up = Some(up.clone());
         }
         last_up = up;
+        bytes_sent = bytes_sent
+            .saturating_add(chunk.len() as u64)
+            .min(ctx.total_size);
+        if let Some(cb) = on_progress {
+            cb(bytes_sent, ctx.total_size, "uploading");
+        }
     }
 
     Ok(resolved_up.unwrap_or(last_up))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     session: &Session,
     thread_id: &str,
     ctx: &UploadTarget<'_>,
+    chunk_size: usize,
     allow_single_shot_fallback: bool,
+    cancel: Option<&AtomicBool>,
+    on_progress: Option<UploadProgressFn<'_>>,
     reader: &mut R,
 ) -> Result<MessageDto> {
+    if is_upload_cancelled(cancel) {
+        anyhow::bail!(UPLOAD_CANCELLED_ERR);
+    }
     let header_len = ctx.total_size.min(65_536) as usize;
     let header = read_chunk_exact(reader, header_len).await?;
     let (width, height) = detect_image_dimensions(&header).unwrap_or((800, 600));
@@ -2485,12 +2648,23 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         "/api/message/photo_original/upload"
     };
 
-    let upload_attempt = stream_chunks_upload(session, reader, ctx, upload_ep, true, None).await;
+    let upload_attempt = stream_chunks_upload(
+        session,
+        reader,
+        ctx,
+        upload_ep,
+        true,
+        chunk_size,
+        None,
+        cancel,
+        on_progress,
+    )
+    .await;
     let last_up = match upload_attempt {
         Ok(v) => v,
         Err(e) => {
             eprintln!(
-                "[litechat][photo] upload failed (host={}, size={}, client_id={}): {e}",
+                "[teza][photo] upload failed (host={}, size={}, client_id={}): {e}",
                 ctx.file_host, ctx.total_size, ctx.client_id
             );
             if is_non_retryable_attachment_error(&e) {
@@ -2503,6 +2677,13 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
             }
         }
     };
+
+    if is_upload_cancelled(cancel) {
+        anyhow::bail!(UPLOAD_CANCELLED_ERR);
+    }
+    if let Some(cb) = on_progress {
+        cb(ctx.total_size, ctx.total_size, "finalizing");
+    }
 
     let data_node = last_up.get("data").unwrap_or(&last_up);
     let photo_id = pick_str(data_node, &["photoId", "clientFileId"]);
@@ -2559,10 +2740,16 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
                 // Edge nodes occasionally lag indexing a freshly uploaded photoId; retry the
                 // idempotent send once after a short pause without re-uploading bytes.
                 eprintln!(
-                    "[litechat][photo] photo_original/send transient error (host={}, client_id={}): {err}; retrying send once",
+                    "[teza][photo] photo_original/send transient error (host={}, client_id={}): {err}; retrying send once",
                     ctx.file_host, ctx.client_id
                 );
+                if is_upload_cancelled(cancel) {
+                    anyhow::bail!(UPLOAD_CANCELLED_ERR);
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                if is_upload_cancelled(cancel) {
+                    anyhow::bail!(UPLOAD_CANCELLED_ERR);
+                }
                 let raw2 = session.post_form_idempotent(&url, form_body).await?;
                 let dec2 = session.maybe_decrypt(raw2, session.session_key_bytes());
                 check_error_code(&dec2)?;
@@ -2572,7 +2759,7 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         }
     } else if allow_single_shot_fallback && ctx.total_size <= UPLOAD_CHUNK_SIZE as u64 {
         eprintln!(
-            "[litechat][photo] falling back to single-shot photo upload (host={}, size={}, client_id={})",
+            "[teza][photo] falling back to single-shot photo upload (host={}, size={}, client_id={})",
             ctx.file_host, ctx.total_size, ctx.client_id
         );
         reader.seek(SeekFrom::Start(0)).await?;
@@ -2688,10 +2875,14 @@ fn build_asyncfile_msg_payload(
     Value::Object(send_obj)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_file_reader<R: AsyncRead + Unpin>(
     session: &Session,
     thread_id: &str,
     ctx: &UploadTarget<'_>,
+    chunk_size: usize,
+    cancel: Option<&AtomicBool>,
+    on_progress: Option<UploadProgressFn<'_>>,
     reader: &mut R,
 ) -> Result<MessageDto> {
     let upload_ep = if ctx.is_group {
@@ -2707,9 +2898,19 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
         ctx,
         upload_ep,
         false,
+        chunk_size,
         Some(&mut hasher),
+        cancel,
+        on_progress,
     )
     .await?;
+
+    if is_upload_cancelled(cancel) {
+        anyhow::bail!(UPLOAD_CANCELLED_ERR);
+    }
+    if let Some(cb) = on_progress {
+        cb(ctx.total_size, ctx.total_size, "finalizing");
+    }
 
     let checksum = format!("{:x}", hasher.finalize());
     let data_node = last_up.get("data").unwrap_or(&last_up);
@@ -2725,8 +2926,14 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
     let file_url = if !http_file_url.is_empty() {
         http_file_url
     } else {
-        wait_for_async_file_done(&file_id, ASYNC_FILE_DONE_TIMEOUT).await?
+        let done_timeout = compute_async_file_done_timeout(ctx.total_size);
+        wait_for_async_file_done_cancellable(&file_id, done_timeout, cancel).await?
     };
+
+    if is_upload_cancelled(cancel) {
+        anyhow::bail!(UPLOAD_CANCELLED_ERR);
+    }
+
     let extension = Path::new(ctx.file_name)
         .extension()
         .and_then(|e| e.to_str())
@@ -2762,10 +2969,16 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
         Ok(()) => send_dec,
         Err(err) if !is_non_retryable_attachment_error(&err) => {
             eprintln!(
-                "[litechat][file] asyncfile/msg transient error (host={}, client_id={}): {err}; retrying send once",
+                "[teza][file] asyncfile/msg transient error (host={}, client_id={}): {err}; retrying send once",
                 ctx.file_host, client_file_id
             );
+            if is_upload_cancelled(cancel) {
+                anyhow::bail!(UPLOAD_CANCELLED_ERR);
+            }
             tokio::time::sleep(Duration::from_millis(350)).await;
+            if is_upload_cancelled(cancel) {
+                anyhow::bail!(UPLOAD_CANCELLED_ERR);
+            }
             let raw2 = session.post_form_idempotent(&url, form_body).await?;
             let dec2 = session.maybe_decrypt(raw2, session.session_key_bytes());
             check_error_code(&dec2)?;
@@ -2815,22 +3028,43 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
     caption: &str,
     force_image: Option<bool>,
     opts: AttachmentSendOptions,
+    limits: &ShareFileLimits,
+    max_size_cap: Option<u64>,
+    cancel: Option<&AtomicBool>,
+    on_progress: Option<UploadProgressFn<'_>>,
     reader: &mut R,
 ) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
-    validate_attachment_size(total_size)?;
+    if is_upload_cancelled(cancel) {
+        anyhow::bail!(UPLOAD_CANCELLED_ERR);
+    }
+    // Pre-check restricted extensions BEFORE reading/uploading any chunks.
+    validate_attachment_extension(file_name, limits)?;
+    if let Some(cap_bytes) = max_size_cap {
+        let mut capped = limits.normalized();
+        let cap_mb = (cap_bytes / (1024 * 1024)).max(1);
+        capped.max_size_mb = capped.max_size_mb.min(cap_mb);
+        validate_attachment_size_with_limits(total_size, &capped)?;
+    } else {
+        validate_attachment_size_with_limits(total_size, limits)?;
+    }
+
     let send_as_image = force_image.unwrap_or_else(|| is_image_extension(file_name));
     let mut mime = mime_from_extension(file_name);
     if send_as_image && !mime.starts_with("image/") {
         mime = "image/jpeg";
     }
+    let chunk_size = limits.effective_chunk_size();
     let is_group = kind == ThreadKind::Group;
     let hosts = file_candidate_hosts(session);
     let total_attempts = opts.max_retries.saturating_add(1);
 
     for attempt in 0..total_attempts {
+        if is_upload_cancelled(cancel) {
+            anyhow::bail!(UPLOAD_CANCELLED_ERR);
+        }
         if attempt > 0 {
             reader.seek(SeekFrom::Start(0)).await?;
         }
@@ -2841,15 +3075,34 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
         let is_final_attempt = attempt + 1 >= total_attempts;
         let allow_fallback = opts.allow_single_shot_fallback && is_final_attempt;
         let res = if send_as_image {
-            send_photo_reader(session, thread_id, &ctx, allow_fallback, reader).await
+            send_photo_reader(
+                session,
+                thread_id,
+                &ctx,
+                chunk_size,
+                allow_fallback,
+                cancel,
+                on_progress,
+                reader,
+            )
+            .await
         } else {
-            send_file_reader(session, thread_id, &ctx, reader).await
+            send_file_reader(
+                session,
+                thread_id,
+                &ctx,
+                chunk_size,
+                cancel,
+                on_progress,
+                reader,
+            )
+            .await
         };
         match res {
             Ok(msg) => {
                 if attempt > 0 {
                     eprintln!(
-                        "[litechat][attachment] recovered on retry {attempt}/{} (image={send_as_image}, host={file_host}, size={total_size})",
+                        "[teza][attachment] recovered on retry {attempt}/{} (image={send_as_image}, host={file_host}, size={total_size})",
                         opts.max_retries
                     );
                 }
@@ -2857,19 +3110,121 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
             }
             Err(err) => {
                 eprintln!(
-                    "[litechat][attachment] attempt {}/{total_attempts} failed (image={send_as_image}, host={file_host}, size={total_size}): {err}",
+                    "[teza][attachment] attempt {}/{total_attempts} failed (image={send_as_image}, host={file_host}, size={total_size}): {err}",
                     attempt + 1
                 );
                 if is_final_attempt || is_non_retryable_attachment_error(&err) {
                     return Err(err);
                 }
                 let backoff_ms = if attempt == 0 { 450 } else { 1100 };
-                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                if let Some(flag) = cancel {
+                    tokio::select! {
+                        biased;
+                        _ = wait_until_upload_cancelled(flag) => {
+                            anyhow::bail!(UPLOAD_CANCELLED_ERR);
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
+                    }
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                }
             }
         }
     }
 
     unreachable!("attachment send retry loop always returns")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_attachment_file_named_with_progress<F>(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    path: &Path,
+    file_name: &str,
+    caption: &str,
+    force_image: Option<bool>,
+    opts: AttachmentSendOptions,
+    cancel: Option<Arc<AtomicBool>>,
+    on_progress: F,
+) -> Result<MessageDto>
+where
+    F: Fn(u64, u64, &str) + Send + Sync,
+{
+    if is_upload_cancelled(cancel.as_deref()) {
+        anyhow::bail!(UPLOAD_CANCELLED_ERR);
+    }
+    let meta = tokio::fs::metadata(path).await?;
+    if !meta.is_file() {
+        anyhow::bail!("Đường dẫn không phải tệp hợp lệ");
+    }
+    let total_size = meta.len();
+    let limits = session.sharefile_limits();
+    let effective_name = Path::new(file_name.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .or_else(|| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+        })
+        .unwrap_or("attachment.bin");
+    validate_attachment_extension(effective_name, &limits)?;
+    validate_attachment_size_with_limits(total_size, &limits)?;
+    let mut file = tokio::fs::File::open(path).await?;
+    send_attachment_reader_with_options(
+        session,
+        thread_id,
+        kind,
+        effective_name,
+        total_size,
+        caption,
+        force_image,
+        opts,
+        &limits,
+        None,
+        cancel.as_deref(),
+        Some(&on_progress),
+        &mut file,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_attachment_file_with_progress<F>(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    path: &Path,
+    caption: &str,
+    opts: AttachmentSendOptions,
+    cancel: Option<Arc<AtomicBool>>,
+    on_progress: F,
+) -> Result<MessageDto>
+where
+    F: Fn(u64, u64, &str) + Send + Sync,
+{
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or("attachment.bin");
+    send_attachment_file_named_with_progress(
+        session,
+        thread_id,
+        kind,
+        path,
+        file_name,
+        caption,
+        None,
+        opts,
+        cancel,
+        on_progress,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2888,7 +3243,7 @@ pub async fn send_attachment_file_named_with_options(
         anyhow::bail!("Đường dẫn không phải tệp hợp lệ");
     }
     let total_size = meta.len();
-    validate_attachment_size(total_size)?;
+    let limits = session.sharefile_limits();
     let effective_name = Path::new(file_name.trim())
         .file_name()
         .and_then(|n| n.to_str())
@@ -2901,6 +3256,8 @@ pub async fn send_attachment_file_named_with_options(
                 .filter(|n| !n.is_empty())
         })
         .unwrap_or("attachment.bin");
+    validate_attachment_extension(effective_name, &limits)?;
+    validate_attachment_size_with_limits(total_size, &limits)?;
     let mut file = tokio::fs::File::open(path).await?;
     send_attachment_reader_with_options(
         session,
@@ -2911,6 +3268,10 @@ pub async fn send_attachment_file_named_with_options(
         caption,
         force_image,
         opts,
+        &limits,
+        None,
+        None,
+        None,
         &mut file,
     )
     .await
@@ -2993,6 +3354,7 @@ pub async fn send_attachment_bytes_with_options(
 ) -> Result<MessageDto> {
     let total_size = bytes.len() as u64;
     validate_attachment_size(total_size)?;
+    let limits = session.sharefile_limits();
     let mut cursor = std::io::Cursor::new(bytes);
     send_attachment_reader_with_options(
         session,
@@ -3003,6 +3365,10 @@ pub async fn send_attachment_bytes_with_options(
         caption,
         None,
         opts,
+        &limits,
+        Some(MAX_ATTACHMENT_BYTES),
+        None,
+        None,
         &mut cursor,
     )
     .await
@@ -3026,6 +3392,249 @@ pub async fn send_attachment_bytes(
         AttachmentSendOptions::default(),
     )
     .await
+}
+
+/// Build `(endpoint_path, body_json)` for Zalo's native voice message forward API
+/// (`msgType = 3`), following `zca-js` `sendVoice.ts`.
+pub fn build_voice_forward_payload(
+    thread_id: &str,
+    kind: ThreadKind,
+    voice_url: &str,
+    file_size: u64,
+    client_id: u64,
+    imei: &str,
+) -> (&'static str, Value) {
+    let msg_info = json!({
+        "voiceUrl": voice_url,
+        "m4aUrl": voice_url,
+        "fileSize": file_size,
+    });
+    let msg_info_str = msg_info.to_string();
+    let is_group = kind == ThreadKind::Group;
+    let mut body_map = Map::new();
+    body_map.insert("ttl".into(), json!(0));
+    body_map.insert("msgType".into(), json!(3));
+    body_map.insert("zsource".into(), json!(-1));
+    body_map.insert("clientId".into(), json!(client_id.to_string()));
+    body_map.insert("imei".into(), json!(imei));
+    body_map.insert("msgInfo".into(), json!(msg_info_str));
+    if is_group {
+        body_map.insert("grid".into(), json!(clean_group_id(thread_id)));
+        body_map.insert("visibility".into(), json!(0));
+        ("/api/group/forward", Value::Object(body_map))
+    } else {
+        body_map.insert("toId".into(), json!(thread_id.trim()));
+        ("/api/message/forward", Value::Object(body_map))
+    }
+}
+
+/// Upload `.m4a` AAC-LC voice bytes via `asyncfile/upload` + WS `file_done`,
+/// then dispatch a native Zalo voice message (`msgType = 3`) via `/api/{message,group}/forward`.
+pub async fn send_voice_bytes(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    audio_bytes: &[u8],
+) -> Result<MessageDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_tid = thread_id.trim();
+    if clean_tid.is_empty() {
+        anyhow::bail!("Thiếu mã hội thoại");
+    }
+    validate_voice_bytes(audio_bytes)?;
+
+    let hosts = file_candidate_hosts(session);
+    if hosts.is_empty() {
+        anyhow::bail!("Không có máy chủ gửi tin nhắn thoại khả dụng");
+    }
+
+    let is_group = kind == ThreadKind::Group;
+    let upload_ep = if is_group {
+        "/api/group/asyncfile/upload"
+    } else {
+        "/api/message/asyncfile/upload"
+    };
+    let total_size = audio_bytes.len() as u64;
+    let chunk_size = session.sharefile_limits().effective_chunk_size();
+
+    let mut uploaded: Option<(String, u64, String)> = None;
+    let mut last_upload_err: Option<anyhow::Error> = None;
+    let upload_attempts = hosts.len().clamp(1, 2);
+    for attempt in 0..upload_attempts {
+        let file_host = &hosts[attempt % hosts.len()];
+        let ctx = UploadTarget::new_with_host(
+            file_host,
+            clean_tid,
+            is_group,
+            "voice.m4a",
+            "audio/mp4",
+            total_size,
+            "",
+        );
+        let mut cursor = std::io::Cursor::new(audio_bytes);
+        match stream_chunks_upload(
+            session,
+            &mut cursor,
+            &ctx,
+            upload_ep,
+            false,
+            chunk_size,
+            None,
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(last_up) => {
+                let data_node = last_up.get("data").unwrap_or(&last_up);
+                let file_id = pick_str(data_node, &["fileId", "file_id"])
+                    .filter(|id| is_valid_upload_id(Some(id.as_str())));
+                let http_file_url =
+                    pick_str(data_node, &["fileUrl", "url", "href"]).unwrap_or_default();
+                let resolved_url = if !http_file_url.is_empty() {
+                    Ok(http_file_url)
+                } else if let Some(fid) = file_id {
+                    let done_timeout = compute_async_file_done_timeout(total_size);
+                    wait_for_async_file_done_cancellable(&fid, done_timeout, None).await
+                } else {
+                    Err(anyhow::anyhow!(
+                        "Máy chủ không trả về fileId hợp lệ sau khi tải tin nhắn thoại lên"
+                    ))
+                };
+                match resolved_url {
+                    Ok(voice_url) if !voice_url.trim().is_empty() => {
+                        uploaded = Some((file_host.clone(), ctx.client_id, voice_url));
+                        break;
+                    }
+                    Ok(_) => {
+                        last_upload_err = Some(anyhow::anyhow!(
+                            "Không nhận được đường dẫn tin nhắn thoại từ máy chủ"
+                        ));
+                    }
+                    Err(e) => {
+                        if is_non_retryable_attachment_error(&e) {
+                            return Err(e);
+                        }
+                        last_upload_err = Some(e);
+                    }
+                }
+            }
+            Err(e) => {
+                if is_non_retryable_attachment_error(&e) {
+                    return Err(e);
+                }
+                last_upload_err = Some(e);
+            }
+        }
+        if attempt + 1 < upload_attempts {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    }
+
+    let (primary_host, client_id, voice_url) = match uploaded {
+        Some(v) => v,
+        None => {
+            return Err(last_upload_err.unwrap_or_else(|| {
+                anyhow::anyhow!("Không thể tải tệp tin nhắn thoại lên máy chủ")
+            }));
+        }
+    };
+
+    let (forward_ep, forward_body) = build_voice_forward_payload(
+        clean_tid,
+        kind,
+        &voice_url,
+        total_size,
+        client_id,
+        &session.imei,
+    );
+    let params = session.encoded_params(&forward_body)?;
+    let form_body = format!("params={params}");
+
+    let mut ordered_hosts = Vec::with_capacity(hosts.len());
+    ordered_hosts.push(primary_host);
+    for h in hosts {
+        if !ordered_hosts.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
+            ordered_hosts.push(h);
+        }
+    }
+
+    let mut dec_opt: Option<Value> = None;
+    let mut last_send_err: Option<anyhow::Error> = None;
+    for host in ordered_hosts {
+        let url = format!(
+            "{}{forward_ep}?{}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.post_form_idempotent(&url, form_body.clone()).await {
+            Ok(raw) => {
+                let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                match check_error_code(&dec) {
+                    Ok(()) => {
+                        dec_opt = Some(dec);
+                        break;
+                    }
+                    Err(e) => {
+                        if matches!(
+                            e.downcast_ref::<SessionError>(),
+                            Some(SessionError::Expired { .. })
+                        ) {
+                            return Err(e);
+                        }
+                        last_send_err = Some(e);
+                    }
+                }
+            }
+            Err(e) => {
+                if matches!(
+                    e.downcast_ref::<SessionError>(),
+                    Some(SessionError::Expired { .. })
+                ) {
+                    return Err(e);
+                }
+                last_send_err = Some(e);
+            }
+        }
+    }
+
+    let dec = match dec_opt {
+        Some(v) => v,
+        None => {
+            return Err(last_send_err
+                .unwrap_or_else(|| anyhow::anyhow!("Không thể gửi tin nhắn thoại qua Zalo")));
+        }
+    };
+
+    let msg_id = dec
+        .get("data")
+        .and_then(|d| pick_str(d, &["msgId", "globalMsgId"]))
+        .unwrap_or_else(|| client_id.to_string());
+    let final_url = normalize_media_url(&voice_url);
+
+    Ok(MessageDto {
+        msg_id,
+        cli_msg_id: Some(client_id.to_string()),
+        thread_id: clean_tid.to_string(),
+        sender_id: session.profile.uid.clone(),
+        sender_name: "Bạn".into(),
+        text: "[Tin nhắn thoại]".into(),
+        msg_type: "chat.voice".into(),
+        ts: client_id as i64,
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: if final_url.is_empty() {
+            None
+        } else {
+            Some(final_url)
+        },
+        attachment_name: Some("voice.m4a".into()),
+    })
 }
 
 fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -3990,5 +4599,170 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn dynamic_sharefile_limits_validate_size_restricted_ext_and_timeout() {
+        let limits = ShareFileLimits {
+            max_size_mb: 1024,
+            chunk_size_bytes: 2_097_152,
+            max_file: 10,
+            restricted_ext: vec![".EXE".into(), "bat".into(), "  .PS1 ".into()],
+        };
+
+        assert!(validate_attachment_size_with_limits(0, &limits).is_err());
+        assert!(validate_attachment_size_with_limits(500 * 1024 * 1024, &limits).is_ok());
+        assert!(validate_attachment_size_with_limits(1024 * 1024 * 1024, &limits).is_ok());
+        let too_big = validate_attachment_size_with_limits(1024 * 1024 * 1024 + 1, &limits)
+            .unwrap_err()
+            .to_string();
+        assert!(too_big.contains("Tệp quá lớn"));
+        assert!(too_big.contains("1 GB"));
+
+        // Restricted extension check is case-insensitive and suggests `.zip`.
+        assert!(validate_attachment_extension("report.pdf", &limits).is_ok());
+        assert!(validate_attachment_extension("archive.zip", &limits).is_ok());
+        assert!(validate_attachment_extension("README", &limits).is_ok());
+        let blocked_exe = validate_attachment_extension("Setup.EXE", &limits)
+            .unwrap_err()
+            .to_string();
+        assert!(blocked_exe.contains(".exe"));
+        assert!(blocked_exe.contains(".zip"));
+        assert!(is_non_retryable_attachment_error(&anyhow::anyhow!(
+            "{blocked_exe}"
+        )));
+        let blocked_ps1 = validate_attachment_extension("deploy.ps1", &limits)
+            .unwrap_err()
+            .to_string();
+        assert!(blocked_ps1.contains(".ps1"));
+        assert!(blocked_ps1.contains(".zip"));
+
+        // Dynamic file_done timeout: (20 + total_size_mb / 25).clamp(20, 120)
+        assert_eq!(compute_async_file_done_timeout(0), Duration::from_secs(20));
+        assert_eq!(
+            compute_async_file_done_timeout(24 * 1024 * 1024),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            compute_async_file_done_timeout(25 * 1024 * 1024),
+            Duration::from_secs(21)
+        );
+        assert_eq!(
+            compute_async_file_done_timeout(300 * 1024 * 1024),
+            Duration::from_secs(32)
+        );
+        assert_eq!(
+            compute_async_file_done_timeout(1024 * 1024 * 1024),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            compute_async_file_done_timeout(5000 * 1024 * 1024),
+            Duration::from_secs(120)
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_cancellation_aborts_file_done_wait_and_cleans_up_waiter() {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let flag_bg = cancel_flag.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            flag_bg.store(true, Ordering::Release);
+        });
+
+        let err = wait_for_async_file_done_cancellable(
+            "fid-cancel-test-only",
+            Duration::from_secs(10),
+            Some(cancel_flag.as_ref()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), UPLOAD_CANCELLED_ERR);
+        assert!(is_upload_cancelled_error(&err));
+        assert!(is_non_retryable_attachment_error(&err));
+        assert!(
+            !async_file_done_registry()
+                .lock()
+                .unwrap()
+                .pending
+                .contains_key("fid-cancel-test-only")
+        );
+
+        // Pre-cancelled flag aborts send_attachment_file_with_progress immediately.
+        let mut sess = Session::new().unwrap();
+        sess.set_zpw_sek("sek_cancel".into());
+        sess.set_zpw_enk("0123456789abcdef0123456789abcdef");
+        let pre_cancelled = Arc::new(AtomicBool::new(true));
+        let err2 = send_attachment_file_with_progress(
+            &sess,
+            "123456",
+            ThreadKind::Direct,
+            Path::new("nonexistent.bin"),
+            "",
+            AttachmentSendOptions::default(),
+            Some(pre_cancelled),
+            |_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err2.to_string(), UPLOAD_CANCELLED_ERR);
+    }
+
+    #[test]
+    fn build_voice_forward_payload_matches_zalo_wire_schema_for_direct_and_group() {
+        let url = "https://f64-zpg-r.zdn.vn/voice/abc123/voice.m4a";
+
+        // 1. Direct message forward payload
+        let (ep_direct, body_direct) = build_voice_forward_payload(
+            "842918273645",
+            ThreadKind::Direct,
+            url,
+            18_432,
+            1_796_033_635_873,
+            "imei-direct-1",
+        );
+        assert_eq!(ep_direct, "/api/message/forward");
+        assert_eq!(body_direct["toId"], "842918273645");
+        assert_eq!(body_direct["msgType"], 3);
+        assert_eq!(body_direct["zsource"], -1);
+        assert_eq!(body_direct["ttl"], 0);
+        assert_eq!(body_direct["clientId"], "1796033635873");
+        assert_eq!(body_direct["imei"], "imei-direct-1");
+        assert!(body_direct.get("grid").is_none());
+        assert!(body_direct.get("visibility").is_none());
+        let direct_info: Value =
+            serde_json::from_str(body_direct["msgInfo"].as_str().unwrap()).unwrap();
+        assert_eq!(direct_info["voiceUrl"], url);
+        assert_eq!(direct_info["m4aUrl"], url);
+        assert_eq!(direct_info["fileSize"], 18_432);
+
+        // 2. Group message forward payload
+        let (ep_group, body_group) = build_voice_forward_payload(
+            "group_918273645546",
+            ThreadKind::Group,
+            url,
+            24_576,
+            1_796_033_635_900,
+            "imei-group-1",
+        );
+        assert_eq!(ep_group, "/api/group/forward");
+        assert_eq!(body_group["grid"], "918273645546");
+        assert_eq!(body_group["visibility"], 0);
+        assert_eq!(body_group["msgType"], 3);
+        assert_eq!(body_group["zsource"], -1);
+        assert_eq!(body_group["ttl"], 0);
+        assert_eq!(body_group["clientId"], "1796033635900");
+        assert_eq!(body_group["imei"], "imei-group-1");
+        assert!(body_group.get("toId").is_none());
+        let group_info: Value =
+            serde_json::from_str(body_group["msgInfo"].as_str().unwrap()).unwrap();
+        assert_eq!(group_info["voiceUrl"], url);
+        assert_eq!(group_info["m4aUrl"], url);
+        assert_eq!(group_info["fileSize"], 24_576);
+
+        // 3. Voice size validation
+        assert!(validate_voice_bytes(&[]).is_err());
+        assert!(validate_voice_bytes(&[0u8; 64]).is_ok());
+        assert_eq!(mime_from_extension("voice.m4a"), "audio/mp4");
     }
 }

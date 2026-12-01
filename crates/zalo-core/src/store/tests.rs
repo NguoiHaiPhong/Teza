@@ -1,5 +1,48 @@
 use super::*;
 
+fn assert_split_v5_encrypted_on_disk(db_path: &Path, forbidden_plaintexts: &[&str]) {
+    let (meta_path, hist_path) = split_db_paths_for(db_path);
+    assert!(meta_path.exists(), "meta db must exist at {meta_path:?}");
+    assert!(hist_path.exists(), "history db must exist at {hist_path:?}");
+
+    for path in [&meta_path, &hist_path] {
+        let bytes = std::fs::read(path).expect("read encrypted sqlite file");
+        assert!(
+            !bytes.starts_with(b"SQLite format 3\0"),
+            "encrypted sqlite file {path:?} must not expose plaintext SQLite header"
+        );
+        let raw = Connection::open(path).expect("raw open handle");
+        assert!(
+            raw.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+                .is_err(),
+            "unkeyed query on {path:?} must fail"
+        );
+    }
+
+    let mut files = vec![meta_path.clone(), hist_path.clone()];
+    for base in [&meta_path, &hist_path] {
+        let mut wal = base.as_os_str().to_os_string();
+        wal.push("-wal");
+        let wal_path = PathBuf::from(wal);
+        if wal_path.exists() {
+            files.push(wal_path);
+        }
+    }
+
+    for path in files {
+        let bytes = std::fs::read(&path).expect("read encrypted db/wal bytes");
+        for needle in forbidden_plaintexts {
+            let nb = needle.as_bytes();
+            assert!(
+                !nb.is_empty() && !bytes.windows(nb.len()).any(|w| w == nb),
+                "plaintext needle {:?} leaked into encrypted file {:?}",
+                needle,
+                path
+            );
+        }
+    }
+}
+
 
 #[test]
 fn fts5_finds_vietnamese_messages_without_accents() {
@@ -81,46 +124,32 @@ fn stores_encrypted_rows_on_disk_and_rejects_wrong_key() {
             .unwrap();
     }
 
-    // Verify raw SQLite file contains zero plaintext message/thread strings and no FTS table.
+    // Verify split v5 page-encrypted SQLite files (meta.db + history_v5.db + WAL)
+    // expose zero plaintext headers/strings and reject unkeyed access.
+    assert_split_v5_encrypted_on_disk(
+        &db_path,
+        &[
+            "987654",
+            "Mật khẩu phòng họp",
+            "Tài Chính",
+            "Chuyển khoản ngay",
+            "Lê Minh",
+        ],
+    );
+
+    // Re-opening with valid DPAPI key succeeds, has persistent encrypted FTS5 ready immediately, and searches cleanly.
     {
-        let raw = Connection::open(&db_path).unwrap();
-        let has_fts: bool = raw
+        let store = MessageStore::open(&db_path).unwrap();
+        assert_eq!(store.fts_warmup_status(), FtsWarmupStatus::Ready);
+        let has_fts: bool = store
+            .conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'messages_fts')",
+                "SELECT EXISTS(SELECT 1 FROM hist.sqlite_master WHERE name = 'messages_fts')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(!has_fts);
-
-        let (raw_text, raw_norm, raw_sender): (String, String, String) = raw
-            .query_row(
-                "SELECT text, text_norm, sender_name FROM messages WHERE msg_id = 'm1'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert!(raw_text.starts_with(ENC_PREFIX));
-        assert!(!raw_text.contains("987654"));
-        assert!(raw_norm.is_empty());
-        assert!(raw_sender.starts_with(ENC_PREFIX));
-
-        let (raw_title, raw_title_norm, raw_preview): (String, String, String) = raw
-            .query_row(
-                "SELECT title, title_norm, last_preview FROM threads WHERE id = 't1'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert!(raw_title.starts_with(ENC_PREFIX));
-        assert!(!raw_title.contains("Tài Chính"));
-        assert!(raw_title_norm.is_empty());
-        assert!(raw_preview.starts_with(ENC_PREFIX));
-    }
-
-    // Re-opening with valid DPAPI key succeeds and searches cleanly.
-    {
-        let store = MessageStore::open(&db_path).unwrap();
+        assert!(has_fts);
         let hits = store.search_messages("mat khau phong hop", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].text, "Mật khẩu phòng họp là 987654");
@@ -182,14 +211,9 @@ fn fts5_backfills_legacy_messages_on_migration() {
     assert_eq!(by_sender[0].msg_id, "old1");
     drop(store);
 
-    // Confirm legacy plaintext row was encrypted on disk during migration.
-    let raw = Connection::open(&db_path).unwrap();
-    let raw_text: String = raw
-        .query_row("SELECT text FROM messages WHERE msg_id = 'old1'", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert!(raw_text.starts_with(ENC_PREFIX));
+    // Confirm legacy plaintext row was migrated into page-encrypted split v5 DBs and backup preserved.
+    assert_split_v5_encrypted_on_disk(&db_path, &["Báo cáo tài chính", "Trần Thị Bình"]);
+    assert!(dir.join("legacy.db.v4.bak").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1716,18 +1740,19 @@ fn cached_translations_encrypt_at_rest_invalidate_on_text_change_and_cleanup_on_
         )
         .unwrap();
 
-    // Raw SQLite column must store ciphertext and keyed per-message MAC (never raw unkeyed MD5)
-    let raw_conn = Connection::open(&db_path).unwrap();
-    let (raw_text, hash1): (String, String) = raw_conn
+    // Keyed per-message MAC (never raw unkeyed MD5) and zero plaintext on encrypted disk pages.
+    let hash1: String = store
+        .conn
         .query_row(
-            "SELECT translated_text, text_hash FROM message_translations WHERE msg_id = 'tr-1' AND target_lang = 'VI'",
+            "SELECT text_hash FROM hist.message_translations WHERE msg_id = 'tr-1' AND target_lang = 'VI'",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .unwrap();
-    let hash_same: String = raw_conn
+    let hash_same: String = store
+        .conn
         .query_row(
-            "SELECT text_hash FROM message_translations WHERE msg_id = 'tr-same' AND target_lang = 'VI'",
+            "SELECT text_hash FROM hist.message_translations WHERE msg_id = 'tr-same' AND target_lang = 'VI'",
             [],
             |r| r.get(0),
         )
@@ -1739,12 +1764,10 @@ fn cached_translations_encrypt_at_rest_invalidate_on_text_change_and_cleanup_on_
         let _ = write!(acc, "{b:02x}");
         acc
     });
-    assert!(raw_text.starts_with(ENC_PREFIX));
-    assert!(!raw_text.contains("Cuộc họp"));
     assert_eq!(hash1.len(), 32);
     assert_ne!(hash1, unkeyed_hex);
     assert_ne!(hash1, hash_same);
-    drop(raw_conn);
+    assert_split_v5_encrypted_on_disk(&db_path, &["Cuộc họp bắt đầu lúc 9 giờ"]);
 
     // Lookup hits matching keyed MAC and recovers both translated and skipped entries
     let hits = store
@@ -2178,11 +2201,11 @@ fn media_vault_schema_has_no_blobs_encrypts_paths_and_handles_crud_orphans_and_r
     let db_path = dir.join("media_idx.db");
     let mut store = MessageStore::open(&db_path).unwrap();
 
-    // Confirm zero BLOB columns in media_objects and message_media
+    // Confirm zero BLOB columns in media_objects and message_media (attached `hist` DB)
     for table in ["media_objects", "message_media"] {
         let mut stmt = store
             .conn
-            .prepare(&format!("PRAGMA table_info({table})"))
+            .prepare(&format!("PRAGMA hist.table_info({table})"))
             .unwrap();
         let types: Vec<String> = stmt
             .query_map([], |r| r.get::<_, String>(2))
@@ -2285,21 +2308,8 @@ fn media_vault_schema_has_no_blobs_encrypts_paths_and_handles_crud_orphans_and_r
         Some("E:\\Exports\\BaoCaoMat.mp4")
     );
 
-    // Verify raw SQLite stores ciphertext (no plaintext filename/user path on disk)
-    {
-        let raw = Connection::open(&db_path).unwrap();
-        let (raw_name, raw_saved): (String, String) = raw
-            .query_row(
-                "SELECT original_name, saved_user_path FROM message_media WHERE thread_id='t1' AND msg_id='m1'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert!(raw_name.starts_with(ENC_PREFIX));
-        assert!(!raw_name.contains("Báo cáo"));
-        assert!(raw_saved.starts_with(ENC_PREFIX));
-        assert!(!raw_saved.contains("BaoCaoMat"));
-    }
+    // Verify split v5 page-encrypted SQLite stores zero plaintext filename/user path on disk
+    assert_split_v5_encrypted_on_disk(&db_path, &["Báo cáo mật 2026.mp4", "BaoCaoMat.mp4"]);
 
     // Lookup by URL hash and by message
     assert_eq!(
@@ -3578,16 +3588,8 @@ fn ai_messages_encrypted_on_disk_chronological_and_clearable() {
     assert_eq!(latest2[1].role, "user");
     assert!(store.list_ai_messages("default", 0).unwrap().is_empty());
 
-    // Raw SQLite row must store encrypted content with zero plaintext leakage.
-    let raw = Connection::open(&db_path).unwrap();
-    let raw_content: String = raw
-        .query_row("SELECT content FROM ai_messages WHERE id = 'ai-1'", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert!(raw_content.starts_with(ENC_PREFIX));
-    assert!(!raw_content.contains("Alpha"));
-    drop(raw);
+    // Split v5 page-encrypted SQLite must store zero plaintext AI message content on disk.
+    assert_split_v5_encrypted_on_disk(&db_path, &["Alpha", "Đã tóm tắt kế hoạch Alpha"]);
 
     // Clearing one session leaves other sessions untouched.
     assert_eq!(store.clear_ai_messages("default").unwrap(), 3);
@@ -3655,9 +3657,7 @@ fn ai_session_legacy_orphan_messages_backfill_on_list() {
     }
 
     // Simulate a pre-upgrade DB where ai_messages existed before ai_sessions rows were written.
-    let raw = Connection::open(&db_path).unwrap();
-    raw.execute("DELETE FROM ai_sessions", []).unwrap();
-    drop(raw);
+    store.conn.execute("DELETE FROM ai_sessions", []).unwrap();
 
     let sessions = store.list_ai_sessions(10).unwrap();
     assert_eq!(sessions.len(), 2);
@@ -3688,18 +3688,8 @@ fn ai_session_legacy_orphan_messages_backfill_on_list() {
         "Xin chào! Tôi có thể giúp gì cho bạn?"
     );
 
-    // Raw SQLite row for backfilled session title must be encrypted on disk.
-    let raw = Connection::open(&db_path).unwrap();
-    let raw_title: String = raw
-        .query_row(
-            "SELECT title FROM ai_sessions WHERE id = 'default'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(raw_title.starts_with(ENC_PREFIX));
-    assert!(!raw_title.contains("Phân tích"));
-    drop(raw);
+    // Split v5 page-encrypted SQLite must store zero plaintext backfilled session title on disk.
+    assert_split_v5_encrypted_on_disk(&db_path, &["Phân tích chi tiết", "Báo cáo tổng hợp"]);
 
     // Calling list_ai_sessions again is idempotent.
     let sessions_again = store.list_ai_sessions(10).unwrap();
@@ -3848,19 +3838,8 @@ fn ai_session_create_auto_title_rename_preview_and_delete() {
     assert_eq!(renamed.message_count, 3);
     assert_eq!(renamed.last_preview, s1_second.last_preview);
 
-    // Raw SQLite title must be encrypted with zero plaintext leakage.
-    let raw = Connection::open(&db_path).unwrap();
-    let raw_title: String = raw
-        .query_row(
-            "SELECT title FROM ai_sessions WHERE id = 'sess-1'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(raw_title.starts_with(ENC_PREFIX));
-    assert!(!raw_title.contains("Phát hành"));
-    assert!(!raw_title.contains("2026"));
-    drop(raw);
+    // Split v5 page-encrypted SQLite must store zero plaintext AI session title on disk.
+    assert_split_v5_encrypted_on_disk(&db_path, &["Bí mật Kế hoạch Phát hành 2026", "Phát hành"]);
 
     // Ordering is updated_ts DESC, id DESC; limit is respected.
     assert!(store.list_ai_sessions(0).unwrap().is_empty());
@@ -4213,21 +4192,8 @@ fn scheduled_messages_encrypted_atomic_claim_recovery_recurrence_and_misfire() {
         })
         .unwrap();
 
-    // Raw SQLite verification: all sensitive fields MUST be encrypted on disk.
-    {
-        let raw = Connection::open(&db_path).unwrap();
-        let (rt, rtxt, ratt, rerr): (String, String, String, String) = raw
-            .query_row(
-                "SELECT thread_title, text, attachment_path, last_error FROM scheduled_messages WHERE id = ?1",
-                params![&s1.id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .unwrap();
-        assert!(rt.starts_with(ENC_PREFIX) && !rt.contains("Vận Hành"));
-        assert!(rtxt.starts_with(ENC_PREFIX) && !rtxt.contains("999"));
-        assert!(ratt.starts_with(ENC_PREFIX) && !ratt.contains("report.pdf"));
-        assert!(rerr.starts_with(ENC_PREFIX));
-    }
+    // Split v5 page-encrypted SQLite verification: all sensitive fields MUST be encrypted on disk.
+    assert_split_v5_encrypted_on_disk(&db_path, &["Nhóm Vận Hành Mật", "doanh thu mật 999", "report.pdf"]);
 
     // Update s1 text before sending.
     let updated = store
@@ -4398,10 +4364,10 @@ fn api_clients_hash_only_verification_audit_cap_and_idempotency_ttl() {
     // Debug redacts raw_token!
     assert!(!format!("{created:?}").contains(&created.raw_token));
 
-    // Raw SQLite stores ONLY SHA-256 hash, never raw_token!
+    // Stores ONLY SHA-256 hash, never raw_token (both in DB table and encrypted disk pages)!
     {
-        let raw = Connection::open(&db_path).unwrap();
-        let (stored_hash, stored_prefix): (String, String) = raw
+        let (stored_hash, stored_prefix): (String, String) = store
+            .conn
             .query_row(
                 "SELECT token_hash, token_prefix FROM api_clients WHERE id = ?1",
                 params![&created.client.id],
@@ -4412,6 +4378,7 @@ fn api_clients_hash_only_verification_audit_cap_and_idempotency_ttl() {
         assert_ne!(stored_hash, created.raw_token);
         assert!(stored_prefix.len() <= 12);
         assert_ne!(stored_prefix, created.raw_token);
+        assert_split_v5_encrypted_on_disk(&db_path, &[&created.raw_token]);
     }
 
     // Verify token updates last_used_at; invalid/disabled tokens return None.
@@ -4469,18 +4436,7 @@ fn api_clients_hash_only_verification_audit_cap_and_idempotency_ttl() {
             t0,
         )
         .unwrap();
-    {
-        let raw = Connection::open(&db_path).unwrap();
-        let enc_resp: String = raw
-            .query_row(
-                "SELECT response_json FROM api_idempotency WHERE idem_key = 'idem-old'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(enc_resp.starts_with(ENC_PREFIX));
-        assert!(!enc_resp.contains("payload-old"));
-    }
+    assert_split_v5_encrypted_on_disk(&db_path, &["payload-old"]);
     assert_eq!(
         store
             .get_api_idempotency(&created.client.id, "idem-old", 60_000, t0 + 30_000)
@@ -4549,18 +4505,7 @@ fn api_clients_hash_only_verification_audit_cap_and_idempotency_ttl() {
     assert_eq!(logs.len(), 500);
     assert_eq!(logs[0].detail, "Chi tiết bí mật #510");
     assert_eq!(logs[499].detail, "Chi tiết bí mật #11");
-    {
-        let raw = Connection::open(&db_path).unwrap();
-        let raw_detail: String = raw
-            .query_row(
-                "SELECT detail FROM api_audit_logs ORDER BY id DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(raw_detail.starts_with(ENC_PREFIX));
-        assert!(!raw_detail.contains("bí mật"));
-    }
+    assert_split_v5_encrypted_on_disk(&db_path, &["Chi tiết bí mật #510", "bí mật"]);
     assert_eq!(store.clear_api_audit_logs().unwrap(), 500);
     assert!(store.list_api_audit_logs(10).unwrap().is_empty());
 
@@ -8324,20 +8269,20 @@ fn wal_reader_pool_reads_concurrently_and_async_fts_warmup_preserves_live_writes
         }
     }
 
-    // 2. Reopen in deferred-FTS mode: instant open, status == Pending
+    // 2. Reopen in deferred-FTS mode: v5 persistent encrypted FTS5 is immediately Ready (0 ms warmup!)
     let mut store = MessageStore::open_deferred_fts(&db_path).unwrap();
-    assert_eq!(store.fts_warmup_status(), FtsWarmupStatus::Pending);
+    assert_eq!(store.fts_warmup_status(), FtsWarmupStatus::Ready);
     let reader = store.create_reader().unwrap();
-    assert_eq!(reader.fts_warmup_status(), FtsWarmupStatus::Pending);
+    assert_eq!(reader.fts_warmup_status(), FtsWarmupStatus::Ready);
 
-    // 3. Fallback search works immediately BEFORE FTS warm-up starts (Vietnamese + Korean Choseong)
+    // 3. Persistent encrypted FTS5 search works immediately on reopen (Vietnamese + Korean Choseong)
     let fb_vi = reader.search_messages("du an alpha", 10).unwrap();
     assert_eq!(fb_vi.len(), 1);
     assert_eq!(fb_vi[0].msg_id, "m-0010");
     let fb_ko = reader.search_messages("ㅎㅇ", 10).unwrap();
     assert!(fb_ko.iter().any(|m| m.msg_id == "m-0615"));
 
-    // 4. Live write + live delete while Pending/Warming must survive background warm-up
+    // 4. Live write + live delete immediately update persistent encrypted FTS5
     store
         .upsert_message(&MessageDto {
             msg_id: "m-live-new".into(),
@@ -8373,17 +8318,9 @@ fn wal_reader_pool_reads_concurrently_and_async_fts_warmup_preserves_live_writes
         tx.rollback().unwrap();
     }
 
-    // 6. Launch background FTS5 warm-up and wait until Ready
-    assert!(store.spawn_background_fts_warmup());
-    assert!(!store.spawn_background_fts_warmup()); // idempotent
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while store.fts_warmup_status() != FtsWarmupStatus::Ready {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Background FTS5 warm-up did not finish within 10s"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(15));
-    }
+    // 6. Background warmup is a zero-cost no-op in v5 because FTS5 is persistent on encrypted disk
+    assert!(!store.spawn_background_fts_warmup());
+    assert_eq!(store.fts_warmup_status(), FtsWarmupStatus::Ready);
     assert_eq!(reader.fts_warmup_status(), FtsWarmupStatus::Ready);
 
     // 7. Full FTS5 finds old rows + live new row, and never resurrects deleted row
@@ -8651,18 +8588,14 @@ fn schema_version_fast_path_reopen_skips_full_migration_and_verifies_key_check()
             )
             .optional()
             .unwrap();
-        assert_eq!(schema_ver.as_deref(), Some("4"));
+        assert_eq!(schema_ver.as_deref(), Some("5"));
     }
 
-    // Reopening hits the fast path, preserves key verification, and opens cleanly with deferred FTS
+    // Reopening hits the fast path, preserves key verification, and persistent FTS5 is immediately Ready
     {
         let reopened = MessageStore::open_deferred_fts(&db_path).expect("fast-path reopen");
-        assert!(reopened.spawn_background_fts_warmup_delayed(std::time::Duration::from_millis(20)));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while reopened.fts_warmup_status() != FtsWarmupStatus::Ready {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
+        assert_eq!(reopened.fts_warmup_status(), FtsWarmupStatus::Ready);
+        assert!(!reopened.spawn_background_fts_warmup_delayed(std::time::Duration::from_millis(20)));
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -8822,6 +8755,956 @@ fn schema_v4_repairs_inflated_unread_batch_upserts_poll_dedupe_and_cursor_pagina
             reader.get_thread_title("g-stale").unwrap().as_deref(),
             Some("Nhóm chưa sync mới")
         );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_threads_window_and_reader_bootstrap_queries_paginate_accurately() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza_bootstrap_window_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let db = dir.join("history.db");
+
+    {
+        let store = MessageStore::open(&db).unwrap();
+        for i in 1..=5 {
+            store
+                .upsert_thread(&ThreadDto {
+                    id: format!("t{i}"),
+                    title: format!("Thread {i}"),
+                    avatar: String::new(),
+                    kind: ThreadKind::Direct,
+                    last_preview: format!("Preview {i}"),
+                    last_ts: 1_760_000_000_000 + (i as i64) * 1000,
+                    unread_count: 0,
+                    is_pinned: i == 2,
+                    is_muted: false,
+                    last_read_in_ts: 0,
+                    peer_read_ts: 0,
+                    muted_until_ts: 0,
+                    is_archived: false,
+                    is_hidden: false,
+                    is_low_priority: false,
+                })
+                .unwrap();
+        }
+        store
+            .save_chat_folder(&ChatFolderDto {
+                id: "f1".into(),
+                name: "Work".into(),
+                icon: "briefcase".into(),
+                color: String::new(),
+                include_kinds: vec![],
+                thread_ids: vec!["t2".into()],
+                excluded_thread_ids: vec![],
+                exclude_muted: false,
+                only_unread: false,
+                position: 1,
+                remote_label_id: None,
+            })
+            .unwrap();
+        store.set_hidden_pin("1234").unwrap();
+
+        let reader = store.create_reader().unwrap();
+        let (page1, more1) = reader.list_threads_window(FolderFilter::All, 2, 0).unwrap();
+        assert!(more1);
+        assert_eq!(
+            page1.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t2", "t5"]
+        );
+        let (page2, more2) = reader.list_threads_window(FolderFilter::All, 2, 2).unwrap();
+        assert!(more2);
+        assert_eq!(
+            page2.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t4", "t3"]
+        );
+        let (page3, more3) = reader.list_threads_window(FolderFilter::All, 2, 4).unwrap();
+        assert!(!more3);
+        assert_eq!(
+            page3.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t1"]
+        );
+        assert_eq!(reader.list_chat_folders().unwrap().len(), 1);
+        assert!(reader.has_hidden_pin().unwrap());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrates_legacy_v4_row_encrypted_db_to_split_page_encrypted_v5_preserving_backup_and_all_data() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza_v4_to_v5_mig_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let legacy_db = dir.join("123456_history.db");
+    let key_path = DbCipher::key_path_for_db(&legacy_db);
+
+    // 1. Seed a realistic legacy v4 plaintext-SQLite + row-level AES-256-GCM (`enc:v1:`) database.
+    let raw_key = [0x42u8; 32];
+    let sealed_good = dpapi::protect_secret(&B64.encode(raw_key)).unwrap();
+    data_dir::write_private_atomic(&key_path, sealed_good.as_bytes()).unwrap();
+    let v4_cipher = DbCipher::from_raw_key_legacy_v4(&raw_key);
+
+    let key_check_enc = v4_cipher.encrypt_row_v4(b"meta:v1", KEY_CHECK_VALUE).unwrap();
+    assert!(key_check_enc.starts_with(ENC_PREFIX));
+
+    // Create a real PBKDF2 hidden PIN hash via a throwaway store so we test exact verify_hidden_pin compatibility.
+    let pin_hash_plain = {
+        let tmp_pin_db = dir.join("pin_helper.db");
+        let helper = MessageStore::open(&tmp_pin_db).unwrap();
+        helper.set_hidden_pin("2580").unwrap();
+        let h: String = helper
+            .conn
+            .query_row(
+                "SELECT v FROM store_meta WHERE k = 'hidden_chat_pin_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(helper);
+        h
+    };
+    let pin_hash_enc = v4_cipher
+        .encrypt_row_v4(b"meta:hidden_chat_pin_v1", &pin_hash_plain)
+        .unwrap();
+
+    let api_raw_token = generate_api_token().unwrap();
+    let api_token_hash = hash_api_token(&api_raw_token);
+    let tr_mac = v4_cipher.keyed_translation_mac("m-vi-1", "Hello legacy world");
+
+    {
+        let conn = Connection::open(&legacy_db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE store_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+            CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                title_norm TEXT NOT NULL DEFAULT '',
+                avatar TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'direct',
+                last_preview TEXT NOT NULL DEFAULT '',
+                last_ts INTEGER NOT NULL DEFAULT 0,
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                is_muted INTEGER NOT NULL DEFAULT 0,
+                last_read_in_ts INTEGER NOT NULL DEFAULT 0,
+                peer_read_ts INTEGER NOT NULL DEFAULT 0,
+                muted_until_ts INTEGER NOT NULL DEFAULT 0,
+                is_archived INTEGER NOT NULL DEFAULT 0,
+                is_hidden INTEGER NOT NULL DEFAULT 0,
+                is_low_priority INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE chat_folders (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                icon TEXT NOT NULL DEFAULT 'folder',
+                config_json TEXT NOT NULL,
+                position INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE messages (
+                msg_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                sender_id TEXT NOT NULL,
+                sender_name TEXT NOT NULL,
+                text TEXT NOT NULL,
+                text_norm TEXT NOT NULL DEFAULT '',
+                msg_type TEXT NOT NULL DEFAULT 'chat.text',
+                ts INTEGER NOT NULL,
+                is_outgoing INTEGER NOT NULL DEFAULT 0,
+                is_recalled INTEGER NOT NULL DEFAULT 0,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                quote_json TEXT,
+                reactions_json TEXT NOT NULL DEFAULT '[]',
+                attachment_url TEXT,
+                attachment_name TEXT,
+                cli_msg_id TEXT NOT NULL DEFAULT '',
+                reaction_actors_json TEXT NOT NULL DEFAULT '',
+                updated_ts INTEGER NOT NULL DEFAULT 0,
+                index_mask INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (thread_id, msg_id)
+            );
+            CREATE TABLE message_translations (
+                msg_id TEXT NOT NULL,
+                target_lang TEXT NOT NULL,
+                text_hash TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                translated_text TEXT NOT NULL,
+                detected_source_lang TEXT,
+                skipped INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (msg_id, target_lang)
+            );
+            CREATE TABLE media_objects (
+                sha256 TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                thumb_sha256 TEXT,
+                width INTEGER,
+                height INTEGER,
+                duration_ms INTEGER,
+                local_state INTEGER NOT NULL DEFAULT 0,
+                local_rel_path TEXT,
+                is_encrypted INTEGER NOT NULL DEFAULT 1,
+                pin_count INTEGER NOT NULL DEFAULT 0,
+                created_ts INTEGER NOT NULL,
+                last_accessed_ts INTEGER NOT NULL,
+                cloud_provider TEXT,
+                cloud_file_id TEXT,
+                cloud_encrypted INTEGER NOT NULL DEFAULT 1,
+                cloud_key_ver INTEGER NOT NULL DEFAULT 1,
+                cloud_synced_ts INTEGER
+            );
+            CREATE TABLE message_media (
+                thread_id TEXT NOT NULL,
+                msg_id TEXT NOT NULL,
+                variant TEXT NOT NULL DEFAULT 'primary',
+                url_hash TEXT NOT NULL,
+                sha256 TEXT,
+                original_name TEXT,
+                saved_user_path TEXT,
+                cdn_status INTEGER NOT NULL DEFAULT 0,
+                updated_ts INTEGER NOT NULL,
+                PRIMARY KEY (thread_id, msg_id, variant)
+            );
+            CREATE TABLE scheduled_messages (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                thread_title TEXT NOT NULL,
+                thread_kind TEXT NOT NULL DEFAULT 'direct',
+                text TEXT NOT NULL,
+                attachment_path TEXT NOT NULL DEFAULT '',
+                send_at_ts INTEGER NOT NULL,
+                next_attempt_ts INTEGER,
+                bypass_misfire INTEGER NOT NULL DEFAULT 0,
+                anchor_day INTEGER,
+                recurrence TEXT NOT NULL DEFAULT 'once',
+                misfire_policy TEXT NOT NULL DEFAULT 'send_on_resume',
+                misfire_grace_secs INTEGER NOT NULL DEFAULT 600,
+                status TEXT NOT NULL DEFAULT 'pending',
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                sent_at_ts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE ai_sessions (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                created_ts INTEGER NOT NULL,
+                updated_ts INTEGER NOT NULL
+            );
+            CREATE TABLE ai_messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL DEFAULT 'default',
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                model TEXT NOT NULL DEFAULT '',
+                backend TEXT NOT NULL DEFAULT '',
+                ts INTEGER NOT NULL
+            );
+            CREATE TABLE api_clients (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                token_prefix TEXT NOT NULL,
+                scopes TEXT NOT NULL,
+                allowed_thread_ids_json TEXT NOT NULL DEFAULT '[]',
+                rate_limit_per_min INTEGER NOT NULL DEFAULT 60,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                last_used_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE api_audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_id TEXT NOT NULL,
+                client_name TEXT NOT NULL,
+                method TEXT NOT NULL,
+                path TEXT NOT NULL,
+                target_thread_id TEXT NOT NULL DEFAULT '',
+                status_code INTEGER NOT NULL,
+                outcome TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE api_idempotency (
+                client_id TEXT NOT NULL,
+                idem_key TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                response_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (client_id, idem_key)
+            );
+            "#,
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO store_meta (k, v) VALUES ('key_check', ?1), ('schema_version', '4'), ('hidden_chat_pin_v1', ?2)",
+            params![key_check_enc, pin_hash_enc],
+        )
+        .unwrap();
+
+        let t_aad = thread_aad("t-minh");
+        conn.execute(
+            "INSERT INTO threads (id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned)
+             VALUES ('t-minh', ?1, ?2, 'direct', ?3, 1760000100000, 2, 1)",
+            params![
+                v4_cipher.encrypt_row_v4(&t_aad, "Minh DV").unwrap(),
+                v4_cipher.encrypt_row_v4(&t_aad, "https://ava.zdn.vn/minh.jpg").unwrap(),
+                v4_cipher.encrypt_row_v4(&t_aad, "Xem link OpenRouter nhé").unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let f_aad = folder_aad("f-work");
+        let folder_dto = ChatFolderDto {
+            id: "f-work".into(),
+            name: "Công việc mật".into(),
+            icon: "briefcase".into(),
+            color: String::new(),
+            include_kinds: vec![],
+            thread_ids: vec!["t-minh".into()],
+            excluded_thread_ids: vec![],
+            exclude_muted: false,
+            only_unread: false,
+            position: 1,
+            remote_label_id: None,
+        };
+        conn.execute(
+            "INSERT INTO chat_folders (id, name, icon, config_json, position)
+             VALUES ('f-work', ?1, 'briefcase', ?2, 1)",
+            params![
+                v4_cipher.encrypt_row_v4(&f_aad, &folder_dto.name).unwrap(),
+                v4_cipher
+                    .encrypt_row_v4(&f_aad, &serde_json::to_string(&folder_dto).unwrap())
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+
+        // Message 1: Vietnamese text + Korean phrase for persistent FTS5 check
+        let m1_aad = msg_aad("t-minh", "m-vi-1");
+        conn.execute(
+            "INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, reactions_json)
+             VALUES ('m-vi-1', 't-minh', ?1, ?2, ?3, 'chat.text', 1760000050000, 0, ?4)",
+            params![
+                v4_cipher.encrypt_row_v4(&m1_aad, "u-minh").unwrap(),
+                v4_cipher.encrypt_row_v4(&m1_aad, "Minh DV").unwrap(),
+                v4_cipher
+                    .encrypt_row_v4(&m1_aad, "Báo cáo doanh số bí mật 안녕하세요")
+                    .unwrap(),
+                v4_cipher.encrypt_row_v4(&m1_aad, "[]").unwrap(),
+            ],
+        )
+        .unwrap();
+
+        // Message 2: Cached legacy `chat.recommended` link where URL was only in `attachment_name`
+        // (and stale `index_mask = 0` or MSG_INDEX_PHOTO) — v5 migration must re-compute index_mask with Gói 0 link rule!
+        let m2_aad = msg_aad("t-minh", "m-link-1");
+        conn.execute(
+            "INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, reactions_json, attachment_url, attachment_name, index_mask)
+             VALUES ('m-link-1', 't-minh', ?1, ?2, ?3, 'chat.recommended', 1760000100000, 1, ?4, ?5, ?6, ?7)",
+            params![
+                v4_cipher.encrypt_row_v4(&m2_aad, "me").unwrap(),
+                v4_cipher.encrypt_row_v4(&m2_aad, "Bạn").unwrap(),
+                v4_cipher.encrypt_row_v4(&m2_aad, "OpenRouter").unwrap(),
+                v4_cipher.encrypt_row_v4(&m2_aad, "[]").unwrap(),
+                v4_cipher
+                    .encrypt_row_v4(&m2_aad, "https://f52-zpg-r.zdn.vn/thumb_openrouter.jpg")
+                    .unwrap(),
+                v4_cipher
+                    .encrypt_row_v4(&m2_aad, "https://openrouter.ai/workspaces/default/activity")
+                    .unwrap(),
+                MSG_INDEX_PHOTO,
+            ],
+        )
+        .unwrap();
+
+        let tr_aad = translation_aad("m-vi-1", "EN");
+        conn.execute(
+            "INSERT INTO message_translations (msg_id, target_lang, text_hash, provider, translated_text, detected_source_lang, skipped, updated_at)
+             VALUES ('m-vi-1', 'EN', ?1, 'deepl', ?2, 'VI', 0, 1760000105000)",
+            params![
+                tr_mac,
+                v4_cipher.encrypt_row_v4(&tr_aad, "Secret revenue report").unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let sha = "c".repeat(64);
+        conn.execute(
+            "INSERT INTO media_objects (sha256, kind, mime, size_bytes, local_state, local_rel_path, is_encrypted, created_ts, last_accessed_ts)
+             VALUES (?1, 'image', 'image/png', 1024, 1, 'blobs/cc/cc/test.enc', 1, 1760000100000, 1760000100000)",
+            params![sha],
+        )
+        .unwrap();
+        let mm_aad = message_media_aad("t-minh", "m-vi-1", "primary");
+        conn.execute(
+            "INSERT INTO message_media (thread_id, msg_id, variant, url_hash, sha256, original_name, saved_user_path, cdn_status, updated_ts)
+             VALUES ('t-minh', 'm-vi-1', 'primary', 'uh-v4', ?1, ?2, ?3, 1, 1760000100000)",
+            params![
+                sha,
+                v4_cipher.encrypt_row_v4(&mm_aad, "TaiLieuMat.png").unwrap(),
+                v4_cipher.encrypt_row_v4(&mm_aad, r"J:\Downloads\TaiLieuMat.png").unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let sc_aad = sched_aad("sched-v4-1");
+        conn.execute(
+            "INSERT INTO scheduled_messages (id, thread_id, thread_title, thread_kind, text, attachment_path, send_at_ts, recurrence, misfire_policy, misfire_grace_secs, status, retry_count, last_error, created_at, updated_at, sent_at_ts)
+             VALUES ('sched-v4-1', 't-minh', ?1, 'direct', ?2, ?3, 1760009000000, 'once', 'ask', 600, 'pending', 0, ?4, 1760000100000, 1760000100000, 0)",
+            params![
+                v4_cipher.encrypt_row_v4(&sc_aad, "Minh DV").unwrap(),
+                v4_cipher.encrypt_row_v4(&sc_aad, "Nhắc họp quý mật").unwrap(),
+                v4_cipher.encrypt_row_v4(&sc_aad, "").unwrap(),
+                v4_cipher.encrypt_row_v4(&sc_aad, "").unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let ais_aad = ai_session_aad("ai-s-1");
+        conn.execute(
+            "INSERT INTO ai_sessions (id, title, created_ts, updated_ts) VALUES ('ai-s-1', ?1, 1760000000000, 1760000100000)",
+            params![v4_cipher.encrypt_row_v4(&ais_aad, "Phân tích nội bộ").unwrap()],
+        )
+        .unwrap();
+        let aim_aad = ai_msg_aad("ai-m-1");
+        conn.execute(
+            "INSERT INTO ai_messages (id, session_id, role, content, model, backend, ts)
+             VALUES ('ai-m-1', 'ai-s-1', 'user', ?1, 'gemini', 'google', 1760000100000)",
+            params![v4_cipher.encrypt_row_v4(&aim_aad, "Tóm tắt ngân sách mật").unwrap()],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO api_clients (id, name, token_hash, token_prefix, scopes, allowed_thread_ids_json, rate_limit_per_min, enabled, created_at, last_used_at)
+             VALUES ('cli-v4', 'n8n', ?1, 'teza_1234', 'send', '[\"t-minh\"]', 30, 1, 1760000000000, 0)",
+            params![api_token_hash],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO api_audit_logs (id, client_id, client_name, method, path, target_thread_id, status_code, outcome, detail, created_at)
+             VALUES (1, 'cli-v4', 'n8n', 'POST', '/v1/messages/send', 't-minh', 200, 'ok', ?1, 1760000100000)",
+            params![v4_cipher.encrypt_row_v4(&api_audit_aad(1), "Chi tiết audit mật").unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO api_idempotency (client_id, idem_key, status_code, response_json, created_at)
+             VALUES ('cli-v4', 'idem-v4', 200, ?1, 1760000100000)",
+            params![
+                v4_cipher
+                    .encrypt_row_v4(&api_idem_aad("cli-v4", "idem-v4"), r#"{"ok":true,"v4":"migrated"}"#)
+                    .unwrap()
+            ],
+        )
+        .unwrap();
+    }
+
+    // 2. Wrong key MUST fail cleanly WITHOUT creating split v5 DBs or deleting/renaming legacy v4 DB!
+    let wrong_sealed = dpapi::protect_secret(&B64.encode([0x99u8; 32])).unwrap();
+    data_dir::write_private_atomic(&key_path, wrong_sealed.as_bytes()).unwrap();
+    assert!(MessageStore::open(&legacy_db).is_err());
+    assert!(legacy_db.exists(), "legacy v4 DB must remain untouched on wrong key");
+    let (meta_path, hist_path) = split_db_paths_for(&legacy_db);
+    assert!(!meta_path.exists());
+    assert!(!hist_path.exists());
+
+    // 3. Restore valid DPAPI key -> opening migrates atomically to split page-encrypted v5!
+    data_dir::write_private_atomic(&key_path, sealed_good.as_bytes()).unwrap();
+    {
+        let store = MessageStore::open_deferred_fts(&legacy_db).expect("v4 -> v5 migration must succeed");
+        assert_eq!(store.fts_warmup_status(), FtsWarmupStatus::Ready);
+
+        // Threads & folders & hidden PIN intact
+        let threads = store.list_threads(FolderFilter::All).unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].title, "Minh DV");
+        assert_eq!(threads[0].last_preview, "Xem link OpenRouter nhé");
+        assert!(threads[0].is_pinned);
+
+        let folders = store.list_chat_folders().unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].name, "Công việc mật");
+
+        assert!(store.has_hidden_pin().unwrap());
+        assert!(store.verify_hidden_pin("2580").unwrap());
+        assert!(!store.verify_hidden_pin("0000").unwrap());
+
+        // Messages + persistent encrypted FTS5 (Vietnamese & Korean Choseong) immediately ready
+        let vi_hits = store.search_messages("doanh so bi mat", 10).unwrap();
+        assert_eq!(vi_hits.len(), 1);
+        assert_eq!(vi_hits[0].msg_id, "m-vi-1");
+        let ko_hits = store.search_messages("ㅇㄴㅎㅅㅇ", 10).unwrap();
+        assert_eq!(ko_hits.len(), 1);
+        assert_eq!(ko_hits[0].msg_id, "m-vi-1");
+
+        // Gói 0 link backfill: cached `chat.recommended` link is now indexed under links, NOT photos!
+        let links = store.list_thread_links("t-minh", 20).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].msg_id, "m-link-1");
+        let (photos, files) = store.list_thread_media("t-minh", 20).unwrap();
+        assert!(photos.is_empty());
+        assert!(files.is_empty());
+
+        // Translations, media vault, schedules, AI sessions/messages, Local API all intact
+        let trs = store
+            .get_cached_translations(&[("m-vi-1".into(), "Hello legacy world".into())], "EN")
+            .unwrap();
+        assert_eq!(trs["m-vi-1"].translated_text, "Secret revenue report");
+
+        assert_eq!(
+            store.get_message_saved_path("t-minh", "m-vi-1").unwrap().as_deref(),
+            Some(r"J:\Downloads\TaiLieuMat.png")
+        );
+        assert_eq!(
+            store.find_media_original_name_by_hash("uh-v4").unwrap().as_deref(),
+            Some("TaiLieuMat.png")
+        );
+
+        let sched = store.get_scheduled_message("sched-v4-1").unwrap().unwrap();
+        assert_eq!(sched.text, "Nhắc họp quý mật");
+
+        let ai_sessions = store.list_ai_sessions(10).unwrap();
+        assert_eq!(ai_sessions.len(), 1);
+        assert_eq!(ai_sessions[0].title, "Phân tích nội bộ");
+        let ai_msgs = store.list_ai_messages("ai-s-1", 10).unwrap();
+        assert_eq!(ai_msgs.len(), 1);
+        assert_eq!(ai_msgs[0].content, "Tóm tắt ngân sách mật");
+
+        assert!(store
+            .verify_api_token(&api_raw_token, 1760000200000)
+            .unwrap()
+            .is_some());
+        let audits = store.list_api_audit_logs(10).unwrap();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].detail, "Chi tiết audit mật");
+        assert_eq!(
+            store
+                .get_api_idempotency("cli-v4", "idem-v4", DAY_MS, 1760000200000)
+                .unwrap(),
+            Some((200, r#"{"ok":true,"v4":"migrated"}"#.to_string()))
+        );
+    }
+
+    // 4. Backup preserved & split v5 DBs have zero plaintext leakage on disk!
+    assert!(!legacy_db.exists());
+    assert!(dir.join("123456_history.db.v4.bak").exists());
+    assert_eq!(meta_path, dir.join("123456_meta.db"));
+    assert_eq!(hist_path, dir.join("123456_history_v5.db"));
+    assert_split_v5_encrypted_on_disk(
+        &legacy_db,
+        &[
+            "Minh DV",
+            "Báo cáo doanh số bí mật",
+            "Secret revenue report",
+            "TaiLieuMat.png",
+            "Nhắc họp quý mật",
+            "Tóm tắt ngân sách mật",
+            "Chi tiết audit mật",
+            "migrated",
+            "openrouter.ai",
+        ],
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn insert_missing_messages_batch_recovers_offline_reminders_without_overwriting_or_resurrecting() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza_insert_missing_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let db = dir.join("history.db");
+
+    {
+        let mut store = MessageStore::open(&db).unwrap();
+        let existing_rich = MessageDto {
+            msg_id: "m-existing".into(),
+            cli_msg_id: None,
+            thread_id: "t-dm".into(),
+            sender_id: "peer".into(),
+            sender_name: "Trang Mary".into(),
+            text: "Full original message".into(),
+            msg_type: "webchat".into(),
+            ts: 1_796_090_000_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: true,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        };
+        let to_delete = MessageDto {
+            msg_id: "m-deleted".into(),
+            cli_msg_id: None,
+            thread_id: "t-dm".into(),
+            sender_id: "peer".into(),
+            sender_name: "Trang Mary".into(),
+            text: "Deleted locally".into(),
+            msg_type: "webchat".into(),
+            ts: 1_796_091_000_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        };
+        store.upsert_message(&existing_rich).unwrap();
+        store.upsert_message(&to_delete).unwrap();
+        assert!(store.delete_message("t-dm", "m-deleted").unwrap());
+
+        let offline_reminder = MessageDto {
+            msg_id: "8548200001030".into(),
+            cli_msg_id: None,
+            thread_id: "t-dm".into(),
+            sender_id: "0".into(),
+            sender_name: "Bạn".into(),
+            text: "Nhắc hẹn: Uống nước lúc 10h30".into(),
+            msg_type: "chat.reminder".into(),
+            ts: 1_796_095_807_287,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: Some(
+                r#"teza-reminder:{"reminderId":"","repeat":0,"scheduleText":"Thứ Ba, 1 tháng 12 lúc 10:30","startTime":0,"title":"Uống nước lúc 10h30"}"#
+                    .into(),
+            ),
+        };
+        let sparser_existing = MessageDto {
+            text: "Sparser preview that must NOT overwrite".into(),
+            is_pinned: false,
+            ..existing_rich.clone()
+        };
+
+        let inserted = store
+            .insert_missing_messages_batch(&[
+                sparser_existing,
+                to_delete.clone(),
+                offline_reminder.clone(),
+            ])
+            .unwrap();
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(inserted[0].msg_id, "8548200001030");
+
+        // Offline reminder is persisted and searchable via persistent FTS5.
+        let loaded = store.load_messages("t-dm", None, 10).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].msg_id, "m-existing");
+        assert_eq!(loaded[0].text, "Full original message");
+        assert!(loaded[0].is_pinned);
+        assert_eq!(loaded[1].msg_id, "8548200001030");
+        assert_eq!(loaded[1].msg_type, "chat.reminder");
+        assert_eq!(store.search_messages("uong nuoc luc 10h30", 10).unwrap().len(), 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v5_page_encrypted_store_handles_literal_enc_v1_prefix_without_dos() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza_v5_enc_prefix_dos_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = dir.join("history.db");
+
+    // 1. Direct DbCipher unit check: v5 falls back to verbatim plaintext on bogus `enc:v1:...`
+    // while still transparently decrypting valid legacy v4 ciphertexts; v4 stays strict.
+    let key = [0x42u8; 32];
+    let aad = msg_aad("t-dos", "m-dos");
+    let v5_cipher = DbCipher::from_raw_key_page_encrypted(&key);
+    let v4_cipher = DbCipher::from_raw_key_legacy_v4(&key);
+
+    assert_eq!(
+        v5_cipher.decrypt_str(&aad, "enc:v1:malicious").unwrap(),
+        "enc:v1:malicious"
+    );
+    assert_eq!(
+        v5_cipher.decrypt_or_legacy(&aad, "enc:v1:x").unwrap(),
+        "enc:v1:x"
+    );
+    let genuine_v4_ct = v4_cipher.encrypt_row_v4(&aad, "legacy secret").unwrap();
+    assert_eq!(
+        v5_cipher.decrypt_str(&aad, &genuine_v4_ct).unwrap(),
+        "legacy secret"
+    );
+    assert_eq!(
+        v5_cipher.decrypt_or_legacy(&aad, &genuine_v4_ct).unwrap(),
+        "legacy secret"
+    );
+    assert!(v4_cipher.decrypt_str(&aad, "enc:v1:malicious").is_err());
+    assert!(v4_cipher.decrypt_or_legacy(&aad, "enc:v1:malicious").is_err());
+
+    // 2. Full v5 store + WAL reader round-trip with malicious `enc:v1:` thread & message payloads.
+    {
+        let mut store = MessageStore::open(&db).unwrap();
+        let thread = ThreadDto {
+            id: "t-dos".into(),
+            title: "enc:v1:malicious-title".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "enc:v1:malicious".into(),
+            last_ts: 1_796_100_000_000,
+            unread_count: 1,
+            is_pinned: false,
+            is_muted: false,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+        };
+        store.upsert_thread(&thread).unwrap();
+
+        let msg = MessageDto {
+            msg_id: "m-dos-1".into(),
+            cli_msg_id: None,
+            thread_id: "t-dos".into(),
+            sender_id: "enc:v1:uid".into(),
+            sender_name: "enc:v1:sender".into(),
+            text: "enc:v1:malicious".into(),
+            msg_type: "webchat".into(),
+            ts: 1_796_100_000_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: Some("enc:v1:file.txt".into()),
+        };
+        store.upsert_message(&msg).unwrap();
+
+        let (threads_rw, _) = store.list_threads_window(FolderFilter::All, 50, 0).unwrap();
+        assert_eq!(threads_rw.len(), 1);
+        assert_eq!(threads_rw[0].title, "enc:v1:malicious-title");
+        assert_eq!(threads_rw[0].last_preview, "enc:v1:malicious");
+
+        let msgs_rw = store.load_messages_before("t-dos", None, None, 20).unwrap();
+        assert_eq!(msgs_rw.len(), 1);
+        assert_eq!(msgs_rw[0].text, "enc:v1:malicious");
+        assert_eq!(msgs_rw[0].sender_name, "enc:v1:sender");
+        assert_eq!(msgs_rw[0].attachment_name.as_deref(), Some("enc:v1:file.txt"));
+
+        let reader = store.create_reader().unwrap();
+        let (threads_ro, _) = reader.list_threads_window(FolderFilter::All, 50, 0).unwrap();
+        assert_eq!(threads_ro.len(), 1);
+        assert_eq!(threads_ro[0].last_preview, "enc:v1:malicious");
+
+        let msgs_ro = reader.load_messages_before("t-dos", None, None, 20).unwrap();
+        assert_eq!(msgs_ro.len(), 1);
+        assert_eq!(msgs_ro[0].text, "enc:v1:malicious");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn insert_missing_messages_batch_respects_gdrive_deleted_threads_tombstone() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza_insert_missing_del_thread_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = dir.join("history.db");
+
+    {
+        let mut store = MessageStore::open(&db).unwrap();
+        let initial_ts = 1_796_200_000_000i64;
+        let thread = ThreadDto {
+            id: "t-del".into(),
+            title: "Deleted Thread".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "Old message".into(),
+            last_ts: initial_ts,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+        };
+        store.upsert_thread(&thread).unwrap();
+        store
+            .upsert_message(&MessageDto {
+                msg_id: "m-old".into(),
+                cli_msg_id: None,
+                thread_id: "t-del".into(),
+                sender_id: "peer".into(),
+                sender_name: "Peer".into(),
+                text: "Old message".into(),
+                msg_type: "webchat".into(),
+                ts: initial_ts,
+                is_outgoing: false,
+                is_recalled: false,
+                is_pinned: false,
+                quote: None,
+                reactions: Vec::new(),
+                attachment_url: None,
+                attachment_name: None,
+            })
+            .unwrap();
+
+        // `delete_thread` writes ONLY `gdrive_deleted_threads` (no `thread_clear_watermarks`).
+        store.delete_thread("t-del").unwrap();
+
+        // 1. Stale messages at or before `deleted_ts` (including seconds-precision ts) must NOT resurrect.
+        let stale_equal = MessageDto {
+            msg_id: "m-stale-eq".into(),
+            cli_msg_id: None,
+            thread_id: "t-del".into(),
+            sender_id: "peer".into(),
+            sender_name: "Peer".into(),
+            text: "Must stay tombstoned".into(),
+            msg_type: "webchat".into(),
+            ts: initial_ts,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        };
+        let stale_secs = MessageDto {
+            msg_id: "m-stale-sec".into(),
+            ts: initial_ts / 1000 - 5,
+            ..stale_equal.clone()
+        };
+        // 2. Genuinely newer message (`ts > deleted_ts`) with padded whitespace IDs IS accepted cleanly.
+        let newer_msg = MessageDto {
+            msg_id: " m-newer ".into(),
+            thread_id: " t-del ".into(),
+            text: "Brand new post-delete message".into(),
+            ts: initial_ts + 5_000,
+            ..stale_equal.clone()
+        };
+
+        let inserted = store
+            .insert_missing_messages_batch(&[stale_equal, stale_secs, newer_msg])
+            .unwrap();
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(inserted[0].thread_id, "t-del");
+        assert_eq!(inserted[0].msg_id, "m-newer");
+
+        let loaded = store.load_messages("t-del", None, 10).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].msg_id, "m-newer");
+        assert_eq!(loaded[0].text, "Brand new post-delete message");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gdrive_merge_card_update_refreshes_fts_index() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza_gdrive_card_fts_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = dir.join("history.db");
+
+    {
+        let mut store = MessageStore::open(&db).unwrap();
+        let legacy_msg = MessageDto {
+            msg_id: "m-card-1".into(),
+            cli_msg_id: None,
+            thread_id: "t-card".into(),
+            sender_id: "peer".into(),
+            sender_name: "Lan Anh".into(),
+            text: "[Thiệp/Danh thiếp]".into(),
+            msg_type: "chat.recommended".into(),
+            ts: 1_796_300_000_000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        };
+        store.upsert_message(&legacy_msg).unwrap();
+        assert!(store.search_messages("Nguyen Van Bao", 10).unwrap().is_empty());
+
+        let upgraded_msg = MessageDto {
+            text: "Danh thiếp: Nguyễn Văn Bảo".into(),
+            msg_type: "chat.card".into(),
+            attachment_name: Some(
+                r#"teza-card:{"userId":"9988","displayName":"Nguyễn Văn Bảo","avatar":""}"#.into(),
+            ),
+            ..legacy_msg.clone()
+        };
+        let batch = HistoryDeltaBatch {
+            version: HistoryDeltaBatch::CURRENT_VERSION,
+            uid: "u-test".into(),
+            device_id: "dev-2".into(),
+            exported_ts: 1_796_300_010_000,
+            threads: Vec::new(),
+            messages: vec![upgraded_msg],
+            folders: Vec::new(),
+            thread_folders: Vec::new(),
+            translations: Vec::new(),
+            cloud_media: Vec::new(),
+            deleted_messages: Vec::new(),
+            deleted_threads: Vec::new(),
+            messages_truncated: false,
+            cloud_media_truncated: false,
+            mutations_truncated: false,
+            max_message_ts_cursor: None,
+            max_cloud_media_cursor_ts: None,
+            max_mutation_ts_cursor: None,
+        };
+        let report = store
+            .import_history_delta_idempotent_detailed(&batch)
+            .unwrap();
+        assert_eq!(report.applied_messages, 1);
+
+        let hits = store.search_messages("nguyen van bao", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].msg_id, "m-card-1");
+        assert_eq!(hits[0].msg_type, "chat.card");
     }
 
     let _ = std::fs::remove_dir_all(&dir);

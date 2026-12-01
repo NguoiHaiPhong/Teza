@@ -768,3 +768,17 @@ export interface AiEmergencyStopResult {
   cancelled_approvals: number;
   killed_processes: number;
 }
+
+export type {
+  ShareFileLimitsDto,
+  UploadProgressEntry,
+  UploadProgressEntry as UploadProgressPayload,
+  UploadProgressStage,
+} from "./utils/uploadLimits";
+
+export type {
+  DraftTranslateEngine,
+  DraftTranslateTone,
+  DraftTranslationResultDto,
+  DraftTranslationResultDto as DraftTranslationResult,
+} from "./utils/draftTranslate";

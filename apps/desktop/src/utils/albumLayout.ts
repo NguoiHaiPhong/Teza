@@ -2,7 +2,7 @@ import type { MessageDto } from "../types.ts";
 import {
   isBlobUrl,
   isDataImageUrl,
-  isExternalLinkMessageType,
+  isExternalLinkMessage,
   isRemoteMediaUrl,
   normalizeMediaRequestUrl,
 } from "./mediaCache.ts";
@@ -90,7 +90,7 @@ export function isAlbumPhotoCandidate(
   }
   const normalizedUrl = normalizeMediaRequestUrl(msg.attachment_url);
   if (!normalizedUrl) return false;
-  if (isExternalLinkMessageType(msg.msg_type)) return false;
+  if (isExternalLinkMessage(msg)) return false;
   if (isStickerOrAnimatedGif(msg, normalizedUrl)) return false;
 
   const t = (msg.msg_type || "").toLowerCase();

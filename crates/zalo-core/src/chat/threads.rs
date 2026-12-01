@@ -1776,14 +1776,17 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
     }
 
     let mut remote_read_known: HashSet<String> = HashSet::new();
+    let mut last_messages: Vec<MessageDto> = Vec::new();
     if let Some(ref last_msgs) = last_msgs_opt {
-        remote_read_known = apply_last_msgs_to_threads_with_read_state(
+        let (rk, collected) = apply_last_msgs_to_threads_collecting(
             &mut threads,
             last_msgs,
             &session.profile.uid,
             &session.profile.send2me_id,
             &name_map,
         );
+        remote_read_known = rk;
+        last_messages = collected;
     }
 
     if let Some(ref unread_ids) = unread_all_ids {
@@ -1885,6 +1888,7 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
                     {
                         threads[idx].title = last_msg.sender_name.clone();
                     }
+                    last_messages.push(last_msg.clone());
                 } else {
                     record_stranger_history_miss(&session.profile.uid, &tid, Instant::now());
                 }
@@ -1912,6 +1916,7 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
         friend_names,
         pinned_synced,
         remote_read_known,
+        last_messages,
     })
 }
 
@@ -1934,6 +1939,7 @@ pub struct SyncedThreads {
     pub friend_names: HashMap<String, String>,
     pub pinned_synced: bool,
     pub remote_read_known: HashSet<String>,
+    pub last_messages: Vec<MessageDto>,
 }
 
 impl SyncedThreads {
@@ -2459,6 +2465,16 @@ pub fn apply_last_msgs_to_threads_with_read_state(
     send2me_id: &str,
     extra_names: &HashMap<String, String>,
 ) -> HashSet<String> {
+    apply_last_msgs_to_threads_collecting(threads, last_msgs, my_uid, send2me_id, extra_names).0
+}
+
+pub fn apply_last_msgs_to_threads_collecting(
+    threads: &mut Vec<ThreadDto>,
+    last_msgs: &Value,
+    my_uid: &str,
+    send2me_id: &str,
+    extra_names: &HashMap<String, String>,
+) -> (HashSet<String>, Vec<MessageDto>) {
     let mut friend_names: HashMap<String, String> = extra_names.clone();
     for t in threads.iter() {
         if t.kind == ThreadKind::Direct && !t.title.is_empty() && t.title != t.id {
@@ -2477,6 +2493,8 @@ pub fn apply_last_msgs_to_threads_with_read_state(
     }
 
     let mut previews: HashMap<String, PreviewInfo> = HashMap::new();
+    let mut collected_msgs: Vec<MessageDto> = Vec::new();
+    let mut seen_msg_keys: HashSet<(String, String)> = HashSet::new();
     let clean_my_uid = clean_uid(my_uid);
     let entries = collect_last_msg_entries(last_msgs);
     for (in_group, item) in &entries {
@@ -2522,11 +2540,15 @@ pub fn apply_last_msgs_to_threads_with_read_state(
             .map(normalize_ts_ms)
             .unwrap_or(0);
         let ts = parsed.as_ref().map(|m| m.ts).filter(|&t| t > 0).unwrap_or(raw_ts);
-        let raw_text = item
-            .get("content")
-            .and_then(extract_content_text)
+        // Prefer structured `parsed.text` first so reminders (`Nhắc hẹn: ...`), calls,
+        // polls, contact cards, stickers, and recalls never fall back to raw `description`
+        // (e.g., `"Thứ Ba, 1 tháng 12 lúc 10:30"` on Zalo reminder ecards).
+        let raw_text = parsed
+            .as_ref()
+            .map(|m| m.text.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| item.get("content").and_then(extract_content_text))
             .or_else(|| pick_str(item, &["msg", "message"]))
-            .or_else(|| parsed.as_ref().map(|m| m.text.clone()))
             .unwrap_or_default();
         let uid_from = pick_str(item, &["uidFrom", "fromUid", "fromId", "senderId"])
             .unwrap_or_default();
@@ -2556,6 +2578,26 @@ pub fn apply_last_msgs_to_threads_with_read_state(
         {
             if let Some(resolved) = friend_names.get(clean_sender) {
                 sender_name = resolved.clone();
+            }
+        }
+        // Persistable snapshot of this last message so offline reminders / 1-1 direct messages
+        // (which Zalo's `/api/cm/getrecentv2` does not serve) are never lost from chat history.
+        if let Some(mut msg) = parsed {
+            let valid_id = !msg.msg_id.is_empty()
+                && msg.msg_id != "0"
+                && !msg.msg_id.starts_with("local-")
+                && !msg.msg_id.starts_with("out_");
+            let is_poll_activity =
+                extract_poll_activity_update(item, is_grp, my_uid, send2me_id).is_some();
+            if valid_id && msg.ts > 0 && !is_poll_activity {
+                msg.thread_id = tid.clone();
+                if !msg.is_outgoing && !sender_name.is_empty() && !is_raw_numeric_id(&sender_name) {
+                    msg.sender_name = sender_name.clone();
+                }
+                let key = (msg.thread_id.clone(), msg.msg_id.clone());
+                if seen_msg_keys.insert(key) {
+                    collected_msgs.push(msg);
+                }
             }
         }
         let preview = format_thread_preview(&raw_text, is_outgoing, &sender_name, is_grp);
@@ -2671,7 +2713,7 @@ pub fn apply_last_msgs_to_threads_with_read_state(
     }
 
     sort_threads_by_recent(threads);
-    remote_read_known
+    (remote_read_known, collected_msgs)
 }
 
 fn fold_reaction_action_into_message(
@@ -7115,5 +7157,75 @@ mod tests {
         assert_eq!(merged["1002"]["displayName"], "Stranger Two");
         assert_eq!(merged["1003"]["displayName"], "Stranger Three");
         assert!(compute_missing_profile_uids(&requested, &merged).is_empty());
+    }
+
+    #[test]
+    fn last_msgs_ecard_reminder_preserves_structured_preview_and_collects_message() {
+        let mut threads = vec![ThreadDto {
+            id: "7450114729552287023".into(),
+            title: "Mẹ BIN".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: String::new(),
+            last_ts: 1_796_035_176_958,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+        }];
+        let last_msgs = json!({
+            "msgs": [
+                {
+                    "msgId": "8548200001030",
+                    "uidFrom": "0",
+                    "idTo": "7450114729552287023",
+                    "msgType": "chat.ecard",
+                    "ts": 1_796_095_807_287_i64,
+                    "content": {
+                        "title": "⏰ 10% của cuộc sống được hình thành từ...",
+                        "description": "Thứ Ba, 1 tháng 12 lúc 10:30",
+                        "thumb": "https://res-zalo.zadn.vn/upload/media/2018/8/3/reminder_2_1533262255293_116971.png",
+                        "href": "https://chat.zalo.me"
+                    }
+                }
+            ]
+        });
+
+        let (_read_known, collected) = apply_last_msgs_to_threads_collecting(
+            &mut threads,
+            &last_msgs,
+            "1943001684283423421",
+            "",
+            &HashMap::new(),
+        );
+
+        let t = &threads[0];
+        assert_eq!(t.last_ts, 1_796_095_807_287);
+        assert!(
+            t.last_preview.contains("Nhắc hẹn: 10% của cuộc sống"),
+            "preview must use structured reminder title, got {:?}",
+            t.last_preview
+        );
+        assert!(
+            !t.last_preview.contains("Thứ Ba, 1 tháng 12 lúc 10:30"),
+            "preview must not fall back to raw description date: {:?}",
+            t.last_preview
+        );
+
+        assert_eq!(collected.len(), 1);
+        let msg = &collected[0];
+        assert_eq!(msg.thread_id, "7450114729552287023");
+        assert_eq!(msg.msg_id, "8548200001030");
+        assert_eq!(msg.msg_type, "chat.reminder");
+        assert!(msg.attachment_url.is_none());
+        assert!(msg
+            .attachment_name
+            .as_deref()
+            .is_some_and(|s| s.starts_with("teza-reminder:") && s.contains("Thứ Ba, 1 tháng 12 lúc 10:30")));
     }
 }

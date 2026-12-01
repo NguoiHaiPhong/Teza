@@ -204,6 +204,7 @@ pub(crate) fn spawn_best_effort_threads_refresh(
     app: AppHandle,
     sess_arc: Arc<Mutex<Session>>,
     store_arc: Arc<Mutex<MessageStore>>,
+    active_thread_arc: Arc<Mutex<Option<String>>>,
 ) {
     tauri::async_runtime::spawn(async move {
         let sess_snapshot = {
@@ -214,8 +215,8 @@ pub(crate) fn spawn_best_effort_threads_refresh(
             sess.clone_shallow()
         };
         if let Ok(remote) = threads::sync_threads_full(&sess_snapshot).await {
-            {
-                let store = store_arc.lock().await;
+            let inserted_last_msgs = {
+                let mut store = store_arc.lock().await;
                 for t in &remote.threads {
                     let remote_read_authoritative = remote.is_remote_read_authoritative(&t.id);
                     let _ = store.upsert_thread_synced_with_read_state(
@@ -223,6 +224,19 @@ pub(crate) fn spawn_best_effort_threads_refresh(
                         remote.pinned_synced,
                         remote_read_authoritative,
                     );
+                }
+                store
+                    .insert_missing_messages_batch(&remote.last_messages)
+                    .unwrap_or_default()
+            };
+            if !inserted_last_msgs.is_empty() {
+                let active_tid = active_thread_arc.lock().await.clone();
+                if let Some(active) = active_tid.as_deref() {
+                    for msg in &inserted_last_msgs {
+                        if msg.thread_id == active {
+                            let _ = app.emit("core://message-new", msg);
+                        }
+                    }
                 }
             }
             let _ = app.emit("core://threads-updated", ());
@@ -282,7 +296,12 @@ pub(crate) async fn friend_send_request(
                 self_removed: false,
             },
         );
-        spawn_best_effort_threads_refresh(app, state.session.clone(), state.store.clone());
+        spawn_best_effort_threads_refresh(
+            app,
+            state.session.clone(),
+            state.store.clone(),
+            state.active_thread_id.clone(),
+        );
     } else if res.ok && !res.already_friends {
         let _ = app.emit(
             "core://social-event",
@@ -319,7 +338,12 @@ pub(crate) async fn friend_accept_request(
                 self_removed: false,
             },
         );
-        spawn_best_effort_threads_refresh(app, state.session.clone(), state.store.clone());
+        spawn_best_effort_threads_refresh(
+            app,
+            state.session.clone(),
+            state.store.clone(),
+            state.active_thread_id.clone(),
+        );
     }
     Ok(res)
 }

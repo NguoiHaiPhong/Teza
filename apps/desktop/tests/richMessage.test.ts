@@ -388,3 +388,24 @@ test("enrichContactCardFromCandidates rescues missing userId via avatar hash or 
     "https://s120-ava-talk.zadn.vn/a/3/33333333333333333333333333333333.jpg",
   );
 });
+
+test("chat.recommended web link with URL in attachment_name is never misclassified as contact card", () => {
+  assert.equal(
+    isContactCardMessage({
+      msg_type: "chat.recommended",
+      text: "Chat to create apps, services, and websites with powerful AI inside",
+      attachment_url: null,
+      attachment_name: "https://caffeine.ai/",
+    }),
+    false,
+  );
+  assert.equal(
+    isContactCardMessage({
+      msg_type: "chat.recommended",
+      text: "Workspace Activity",
+      attachment_url: "https://photo-stal-19.zdn.vn/no/abc/2HGb6FOpenRouter.jpg",
+      attachment_name: "https://openrouter.ai/workspaces/default/activity",
+    }),
+    false,
+  );
+});

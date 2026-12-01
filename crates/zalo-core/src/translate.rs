@@ -227,6 +227,22 @@ pub fn deepl_endpoint_for_key(key: &str) -> &'static str {
     }
 }
 
+/// Normalize target language codes into canonical DeepL API v2 `target_lang` values.
+///
+/// DeepL API v2 deprecates bare `EN`/`PT` and rejects `ZH-CN`/`ZH-TW`/`ZH-HK` with HTTP 400.
+/// Callers can still store/compare short codes (`EN`, `ZH-CN`, ...) for SQLite cache keys and
+/// `is_same_lang_code`, while outbound DeepL requests send the accepted variant code.
+pub fn normalize_deepl_target_lang(code: &str) -> String {
+    let upper = code.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "EN" => "EN-US".to_string(),
+        "PT" => "PT-PT".to_string(),
+        "ZH-CN" => "ZH-HANS".to_string(),
+        "ZH-TW" | "ZH-HK" => "ZH-HANT".to_string(),
+        _ => upper,
+    }
+}
+
 fn normalize_lang_base(code: &str) -> String {
     let upper = code.trim().to_ascii_uppercase();
     match upper.as_str() {
@@ -1470,13 +1486,14 @@ async fn translate_deepl(
         bail!("Chưa cấu hình DeepL API key trong Cài đặt dịch thuật");
     }
     let endpoint = deepl_endpoint_for_key(key);
+    let normalized_target = normalize_deepl_target_lang(target_lang);
     let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
     let resp = client
         .post(endpoint)
         .header("Authorization", format!("DeepL-Auth-Key {key}"))
         .json(&json!({
             "text": texts,
-            "target_lang": target_lang,
+            "target_lang": normalized_target,
         }))
         .send()
         .await
@@ -1529,6 +1546,33 @@ mod tests {
             deepl_endpoint_for_key("abc-123-pro"),
             "https://api.deepl.com/v2/translate"
         );
+    }
+
+    #[test]
+    fn normalize_deepl_target_lang_maps_deprecated_and_regional_codes() {
+        assert_eq!(normalize_deepl_target_lang("EN"), "EN-US");
+        assert_eq!(normalize_deepl_target_lang("  en  "), "EN-US");
+        assert_eq!(normalize_deepl_target_lang("en-gb"), "EN-GB");
+        assert_eq!(normalize_deepl_target_lang("EN-US"), "EN-US");
+        assert_eq!(normalize_deepl_target_lang("PT"), "PT-PT");
+        assert_eq!(normalize_deepl_target_lang(" pt "), "PT-PT");
+        assert_eq!(normalize_deepl_target_lang("pt-br"), "PT-BR");
+        assert_eq!(normalize_deepl_target_lang("ZH-CN"), "ZH-HANS");
+        assert_eq!(normalize_deepl_target_lang("zh-cn"), "ZH-HANS");
+        assert_eq!(normalize_deepl_target_lang("ZH-TW"), "ZH-HANT");
+        assert_eq!(normalize_deepl_target_lang("zh-hk"), "ZH-HANT");
+        assert_eq!(normalize_deepl_target_lang("ZH"), "ZH");
+        assert_eq!(normalize_deepl_target_lang("vi"), "VI");
+        assert_eq!(normalize_deepl_target_lang("ja"), "JA");
+
+        // Cache key / same-language comparisons remain consistent across raw & normalized codes.
+        assert!(is_same_lang_code(Some("EN"), "EN"));
+        assert!(is_same_lang_code(Some("EN"), "EN-US"));
+        assert!(is_same_lang_code(Some("PT"), "PT-PT"));
+        assert!(is_same_lang_code(Some("ZH"), "ZH-CN"));
+        assert!(is_same_lang_code(Some("ZH"), "ZH-HANS"));
+        assert!(is_same_lang_code(Some("ZH-HANT"), "ZH-TW"));
+        assert!(is_same_lang_code(Some("ZH-HANT"), "ZH-HK"));
     }
 
     #[test]

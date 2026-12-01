@@ -1552,3 +1552,25 @@ test("priority, low_priority, hidden threads, and 4-digit PIN rules behave consi
   assert.equal(resolveFolderForOpenedThread(threads, "t-low-1", "priority", folders), "low_priority");
   assert.equal(resolveFolderForOpenedThread(threads, "t-pri-1", "low_priority", folders), "priority");
 });
+
+test("getDisplayBodyText strips Zalo CDN graphic URLs from birthday chat.ecard rows", () => {
+  assert.equal(
+    getDisplayBodyText({
+      msg_type: "chat.ecard",
+      text: "Hãy gửi lời chúc tốt đẹp!\nhttps://res-zalo.zadn.vn/upload/media/2020/2/7/2x_ecardsn_1581058405234_716426.png",
+      attachment_url: "https://s120.avatar.talk.zdn.vn/c/0/7/7/5/120/f8b7860df153a2acdf959ed14f867068.jpg",
+      attachment_name: "01/12 Sinh nhật của Trường Nguyễn",
+    }),
+    "Hãy gửi lời chúc tốt đẹp!",
+  );
+  // Real external web URL inside a chat.ecard is preserved
+  assert.equal(
+    getDisplayBodyText({
+      msg_type: "chat.ecard",
+      text: "Xem thêm tại\nhttps://example.org/event",
+      attachment_url: null,
+      attachment_name: "Thiệp mời",
+    }),
+    "Xem thêm tại\nhttps://example.org/event",
+  );
+});
