@@ -1,5 +1,6 @@
 //! Domain models for Telegram-style folders, threads, messages, and Zalo chat/sync APIs.
 
+pub mod groups;
 pub mod messaging;
 pub mod parser;
 pub mod threads;
@@ -60,6 +61,28 @@ pub struct ThreadMemberDto {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupSettingsDto {
+    #[serde(default)]
+    pub block_name: bool,
+    #[serde(default)]
+    pub sign_admin_msg: bool,
+    #[serde(default)]
+    pub set_topic_only: bool,
+    #[serde(default)]
+    pub enable_msg_history: bool,
+    #[serde(default)]
+    pub join_appr: bool,
+    #[serde(default)]
+    pub lock_create_post: bool,
+    #[serde(default)]
+    pub lock_create_poll: bool,
+    #[serde(default)]
+    pub lock_send_msg: bool,
+    #[serde(default)]
+    pub lock_view_member: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GroupDetailsResult {
     pub total_members: Option<u32>,
     pub members: Vec<ThreadMemberDto>,
@@ -67,6 +90,8 @@ pub struct GroupDetailsResult {
     pub creator_id: String,
     #[serde(default)]
     pub admin_ids: Vec<String>,
+    #[serde(default)]
+    pub settings: Option<GroupSettingsDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +107,8 @@ pub struct ThreadDetailsDto {
     pub creator_id: String,
     #[serde(default)]
     pub admin_ids: Vec<String>,
+    #[serde(default)]
+    pub settings: Option<GroupSettingsDto>,
 }
 
 fn default_folder_icon() -> String {
@@ -217,6 +244,89 @@ pub struct KickGroupMembersResultDto {
     pub failed: Vec<String>,
     #[serde(default)]
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateGroupResultDto {
+    pub group_id: String,
+    #[serde(default)]
+    pub group_type: i64,
+    #[serde(default)]
+    pub success_members: Vec<String>,
+    #[serde(default)]
+    pub error_members: Vec<String>,
+    #[serde(default)]
+    pub avatar_updated: bool,
+    #[serde(default)]
+    pub avatar_warning: Option<String>,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupActionResultDto {
+    pub ok: bool,
+    pub group_id: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupDeputyResultDto {
+    pub ok: bool,
+    pub group_id: String,
+    #[serde(default)]
+    pub member_ids: Vec<String>,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingGroupMemberDto {
+    pub uid: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingGroupMembersResultDto {
+    pub group_id: String,
+    #[serde(default)]
+    pub time: i64,
+    #[serde(default)]
+    pub users: Vec<PendingGroupMemberDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingReviewItemResultDto {
+    pub uid: String,
+    pub status: i64,
+    pub ok: bool,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewPendingMembersResultDto {
+    pub group_id: String,
+    pub approved: bool,
+    #[serde(default)]
+    pub items: Vec<PendingReviewItemResultDto>,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupLinkDetailDto {
+    pub group_id: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub link: String,
+    #[serde(default)]
+    pub expiration_date: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -490,6 +600,50 @@ mod tests {
         let parsed: ThreadDetailsDto = serde_json::from_str(minimal_details).unwrap();
         assert_eq!(parsed.creator_id, "");
         assert!(parsed.admin_ids.is_empty());
+        assert_eq!(parsed.settings, None);
+
+        let settings = GroupSettingsDto {
+            join_appr: true,
+            lock_send_msg: true,
+            ..Default::default()
+        };
+        let encoded_settings = serde_json::to_string(&settings).unwrap();
+        let decoded_settings: GroupSettingsDto = serde_json::from_str(&encoded_settings).unwrap();
+        assert_eq!(decoded_settings, settings);
+
+        let minimal_settings: GroupSettingsDto = serde_json::from_str("{}").unwrap();
+        assert_eq!(minimal_settings, GroupSettingsDto::default());
+
+        let create_res = CreateGroupResultDto {
+            group_id: "9001".into(),
+            group_type: 1,
+            success_members: vec!["111".into()],
+            error_members: vec![],
+            avatar_updated: false,
+            avatar_warning: Some("warning".into()),
+            message: String::new(),
+        };
+        assert_eq!(
+            serde_json::from_str::<CreateGroupResultDto>(
+                &serde_json::to_string(&create_res).unwrap()
+            )
+            .unwrap(),
+            create_res
+        );
+
+        let link_detail = GroupLinkDetailDto {
+            group_id: "9001".into(),
+            enabled: true,
+            link: "https://zalo.me/g/abc123".into(),
+            expiration_date: 1_800_000_000,
+        };
+        assert_eq!(
+            serde_json::from_str::<GroupLinkDetailDto>(
+                &serde_json::to_string(&link_detail).unwrap()
+            )
+            .unwrap(),
+            link_detail
+        );
 
         let action = FriendActionResultDto {
             ok: true,

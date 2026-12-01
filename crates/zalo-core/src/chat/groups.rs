@@ -1,0 +1,1269 @@
+//! Group creation and basic group administration protocol calls (`RFS-ADRENO/zca-js` wire format).
+
+use anyhow::Result;
+use serde_json::{json, Value};
+
+use crate::chat::messaging::detect_image_dimensions;
+use crate::chat::parser::{clean_group_id, normalize_avatar_url, pick_str};
+use crate::chat::threads::{
+    clean_uid, collect_id_list, ensure_not_expired, get_protocol_hosts, is_expired_err, obj,
+    post_form_protocol_hosts, protocol_service_hosts, unwrap_data_str, unwrap_json_field,
+    value_as_bool, value_as_i64,
+};
+use crate::chat::{
+    CreateGroupResultDto, GroupActionResultDto, GroupDeputyResultDto, GroupLinkDetailDto,
+    GroupSettingsDto, PendingGroupMemberDto, PendingGroupMembersResultDto,
+    PendingReviewItemResultDto, ReviewPendingMembersResultDto,
+};
+use crate::session::Session;
+
+/// Maximum group name length enforced before sending to Zalo.
+pub const MAX_GROUP_NAME_CHARS: usize = 100;
+
+/// Maximum group avatar payload size (10 MiB).
+pub const MAX_GROUP_AVATAR_BYTES: usize = 10 * 1024 * 1024;
+
+/// Parse `setting` from a `getmg-v2` group info object into [`GroupSettingsDto`].
+pub fn parse_group_settings_from_info(info: &Value) -> Option<GroupSettingsDto> {
+    let setting_val = info
+        .get("setting")
+        .or_else(|| info.get("settings"))
+        .and_then(unwrap_json_field)?;
+    let map = setting_val.as_object()?;
+    let flag = |key: &str| map.get(key).and_then(value_as_bool).unwrap_or(false);
+    Some(GroupSettingsDto {
+        block_name: flag("blockName"),
+        sign_admin_msg: flag("signAdminMsg"),
+        set_topic_only: flag("setTopicOnly"),
+        enable_msg_history: flag("enableMsgHistory"),
+        join_appr: flag("joinAppr"),
+        lock_create_post: flag("lockCreatePost"),
+        lock_create_poll: flag("lockCreatePoll"),
+        lock_send_msg: flag("lockSendMsg"),
+        lock_view_member: flag("lockViewMember"),
+    })
+}
+
+/// Detect image MIME type strictly from magic bytes (JPEG, PNG, WebP, GIF only).
+pub fn detect_allowed_group_avatar_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("image/png");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    None
+}
+
+/// Validate avatar image size, magic bytes, and return `(mime, origin_width, origin_height)`.
+pub fn validate_group_avatar_bytes(bytes: &[u8]) -> Result<(&'static str, u32, u32)> {
+    if bytes.is_empty() {
+        anyhow::bail!("Ảnh đại diện nhóm trống");
+    }
+    if bytes.len() > MAX_GROUP_AVATAR_BYTES {
+        anyhow::bail!("Ảnh đại diện nhóm vượt quá giới hạn 10 MB");
+    }
+    let Some(mime) = detect_allowed_group_avatar_mime(bytes) else {
+        anyhow::bail!("Chỉ hỗ trợ ảnh định dạng JPEG, PNG, WebP hoặc GIF");
+    };
+    let (w, h) = detect_image_dimensions(bytes)
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or((1080, 1080));
+    Ok((mime, w, h))
+}
+
+/// Trim and validate a group name (non-empty and at most 100 Unicode scalar values).
+pub fn validate_group_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Tên nhóm không được để trống");
+    }
+    if trimmed.chars().count() > MAX_GROUP_NAME_CHARS {
+        anyhow::bail!("Tên nhóm tối đa {MAX_GROUP_NAME_CHARS} ký tự");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Format `clientId` for `api/group/upavatar` matching `zca-js` `getFullTimeFromMillisecond`:
+/// `g{clean_gid}{HH:MM DD/MM/YYYY}`.
+pub fn format_avatar_client_id<Tz: chrono::TimeZone>(
+    clean_gid: &str,
+    dt: &chrono::DateTime<Tz>,
+) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    format!("g{clean_gid}{}", dt.format("%H:%M %d/%m/%Y"))
+}
+
+fn check_group_error(resp: &Value, default_err: &str) -> Result<()> {
+    ensure_not_expired(resp)?;
+    let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
+    if code == 166 {
+        anyhow::bail!("Bạn không có quyền quản trị để thực hiện thao tác này trong nhóm (mã 166).");
+    }
+    if code != 0 {
+        let msg = pick_str(resp, &["error_message", "message"])
+            .unwrap_or_else(|| format!("{default_err} (mã {code})"));
+        anyhow::bail!("{msg}");
+    }
+    Ok(())
+}
+
+fn clean_dedup_member_ids(member_ids: &[String], exclude_self: Option<&str>) -> Vec<String> {
+    let clean_self = exclude_self
+        .map(clean_uid)
+        .filter(|s| !s.is_empty() && s != "0");
+    let mut out = Vec::new();
+    for raw in member_ids {
+        let uid = clean_uid(raw);
+        if uid.is_empty() || uid == "0" {
+            continue;
+        }
+        if clean_self.as_deref() == Some(uid.as_str()) {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == &uid) {
+            out.push(uid);
+        }
+    }
+    out
+}
+
+async fn post_empty_query_protocol_hosts(
+    session: &Session,
+    svc: &str,
+    path: &str,
+    body: &Value,
+) -> Result<Value> {
+    let hosts = protocol_service_hosts(session, svc);
+    let params = session.encoded_params(body)?;
+    let clean_path = path.trim_start_matches('/');
+    let mut last_err = anyhow::anyhow!("Không có máy chủ khả dụng cho {clean_path}");
+    for host in &hosts {
+        let url = format!(
+            "{}/{}?{}&params={params}",
+            host.trim_end_matches('/'),
+            clean_path,
+            session.common_params()
+        );
+        match session.post_form(&url, String::new()).await {
+            Ok(raw) => {
+                let dec = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                ensure_not_expired(&dec)?;
+                if dec.is_object() {
+                    return Ok(dec);
+                }
+                last_err = anyhow::anyhow!("Phản hồi không hợp lệ từ máy chủ cho {clean_path}");
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn post_multipart_protocol_hosts(
+    session: &Session,
+    svc: &str,
+    path: &str,
+    query_body: &Value,
+    field_name: &str,
+    file_name: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<Value> {
+    let hosts = protocol_service_hosts(session, svc);
+    let params = session.encoded_params(query_body)?;
+    let clean_path = path.trim_start_matches('/');
+    let mut last_err = anyhow::anyhow!("Không có máy chủ khả dụng cho {clean_path}");
+    for host in &hosts {
+        let url = format!(
+            "{}/{}?{}&params={params}",
+            host.trim_end_matches('/'),
+            clean_path,
+            session.common_params()
+        );
+        match session
+            .post_multipart(&url, field_name, file_name, mime, bytes)
+            .await
+        {
+            Ok(raw) => {
+                let dec = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                ensure_not_expired(&dec)?;
+                if dec.is_object() {
+                    return Ok(dec);
+                }
+                last_err = anyhow::anyhow!("Phản hồi không hợp lệ từ máy chủ cho {clean_path}");
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+pub fn build_create_group_body(
+    name: Option<&str>,
+    clean_members: &[String],
+    imei: &str,
+    now_ms: i64,
+) -> Value {
+    let trimmed_name = name.map(str::trim).filter(|s| !s.is_empty());
+    let (gname, name_changed) = match trimmed_name {
+        Some(n) => (n.to_string(), 1_i64),
+        None => (now_ms.to_string(), 0_i64),
+    };
+    let member_types = vec![-1_i64; clean_members.len()];
+    obj(&[
+        ("clientId", json!(now_ms)),
+        ("gname", json!(gname)),
+        ("gdesc", Value::Null),
+        ("members", json!(clean_members)),
+        ("membersTypes", json!(member_types)),
+        ("nameChanged", json!(name_changed)),
+        ("createLink", json!(1)),
+        ("clientLang", json!("vi")),
+        ("imei", json!(imei)),
+        ("zsource", json!(601)),
+    ])
+}
+
+pub fn parse_create_group_response(resp: &Value) -> Result<CreateGroupResultDto> {
+    check_group_error(resp, "Không thể tạo nhóm")?;
+    let data_owned = resp.get("data").and_then(unwrap_json_field);
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let group_id = pick_str(data, &["groupId", "group_id", "grid"])
+        .map(|s| clean_group_id(&s).trim().to_string())
+        .unwrap_or_default();
+    let group_type = data
+        .get("groupType")
+        .or_else(|| data.get("group_type"))
+        .and_then(value_as_i64)
+        .unwrap_or(0);
+    // Note: Zalo wire protocol spells this `sucessMembers` (single `c`).
+    let raw_success = collect_id_list(
+        data.get("sucessMembers")
+            .or_else(|| data.get("successMembers"))
+            .or_else(|| data.get("success_members")),
+    );
+    let success_members = clean_dedup_member_ids(&raw_success, None);
+    let raw_error = collect_id_list(
+        data.get("errorMembers")
+            .or_else(|| data.get("error_members")),
+    );
+    let error_members = clean_dedup_member_ids(&raw_error, None);
+    let message = pick_str(resp, &["error_message", "message"]).unwrap_or_default();
+
+    Ok(CreateGroupResultDto {
+        group_id,
+        group_type,
+        success_members,
+        error_members,
+        avatar_updated: false,
+        avatar_warning: None,
+        message,
+    })
+}
+
+pub fn build_rename_group_body(clean_gid: &str, clean_name: &str, imei: &str) -> Value {
+    obj(&[
+        ("grid", json!(clean_gid)),
+        ("gname", json!(clean_name)),
+        ("imei", json!(imei)),
+    ])
+}
+
+pub fn build_change_group_avatar_params(
+    clean_gid: &str,
+    client_id: &str,
+    imei: &str,
+    width: u32,
+    height: u32,
+) -> Value {
+    obj(&[
+        ("grid", json!(clean_gid)),
+        ("avatarSize", json!(120)),
+        ("clientId", json!(client_id)),
+        ("imei", json!(imei)),
+        ("originWidth", json!(width)),
+        ("originHeight", json!(height)),
+    ])
+}
+
+pub fn build_group_deputy_body(clean_gid: &str, clean_members: &[String], imei: &str) -> Value {
+    obj(&[
+        ("grid", json!(clean_gid)),
+        ("members", json!(clean_members)),
+        ("imei", json!(imei)),
+    ])
+}
+
+pub fn parse_group_deputy_response(
+    resp: &Value,
+    clean_gid: &str,
+    clean_members: &[String],
+    default_err: &str,
+) -> Result<GroupDeputyResultDto> {
+    check_group_error(resp, default_err)?;
+    let message = pick_str(resp, &["error_message", "message"]).unwrap_or_default();
+    Ok(GroupDeputyResultDto {
+        ok: true,
+        group_id: clean_gid.to_string(),
+        member_ids: clean_members.to_vec(),
+        message,
+    })
+}
+
+pub fn build_update_group_settings_body(
+    clean_gid: &str,
+    settings: &GroupSettingsDto,
+    imei: &str,
+) -> Value {
+    let b = |v: bool| if v { 1_i64 } else { 0_i64 };
+    obj(&[
+        ("blockName", json!(b(settings.block_name))),
+        ("signAdminMsg", json!(b(settings.sign_admin_msg))),
+        ("setTopicOnly", json!(b(settings.set_topic_only))),
+        ("enableMsgHistory", json!(b(settings.enable_msg_history))),
+        ("joinAppr", json!(b(settings.join_appr))),
+        ("lockCreatePost", json!(b(settings.lock_create_post))),
+        ("lockCreatePoll", json!(b(settings.lock_create_poll))),
+        ("lockSendMsg", json!(b(settings.lock_send_msg))),
+        ("lockViewMember", json!(b(settings.lock_view_member))),
+        ("bannFeature", json!(0)),
+        ("dirtyMedia", json!(0)),
+        ("banDuration", json!(0)),
+        ("blocked_members", json!([])),
+        ("grid", json!(clean_gid)),
+        ("imei", json!(imei)),
+    ])
+}
+
+pub fn build_pending_group_members_body(clean_gid: &str, imei: &str) -> Value {
+    obj(&[("grid", json!(clean_gid)), ("imei", json!(imei))])
+}
+
+pub fn parse_pending_group_members_response(
+    resp: &Value,
+    clean_gid: &str,
+) -> Result<PendingGroupMembersResultDto> {
+    check_group_error(resp, "Không thể tải danh sách thành viên chờ duyệt")?;
+    let data_owned = resp.get("data").and_then(unwrap_json_field);
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let time = data.get("time").and_then(value_as_i64).unwrap_or(0);
+    let users_owned = data.get("users").and_then(unwrap_json_field);
+    let mut users = Vec::new();
+    if let Some(arr) = users_owned.as_ref().and_then(Value::as_array) {
+        for item in arr {
+            let Some(uid) = pick_str(item, &["uid", "userId", "id"])
+                .map(|s| clean_uid(&s))
+                .filter(|s| !s.is_empty() && s != "0")
+            else {
+                continue;
+            };
+            if users.iter().any(|u: &PendingGroupMemberDto| u.uid == uid) {
+                continue;
+            }
+            let display_name =
+                pick_str(item, &["dpn", "displayName", "name", "display_name"])
+                    .unwrap_or_else(|| uid.clone());
+            let avatar = pick_str(item, &["avatar", "avt", "profile_avatar"])
+                .map(|u| normalize_avatar_url(&u))
+                .unwrap_or_default();
+            users.push(PendingGroupMemberDto {
+                uid,
+                display_name,
+                avatar,
+            });
+        }
+    }
+    Ok(PendingGroupMembersResultDto {
+        group_id: clean_gid.to_string(),
+        time,
+        users,
+    })
+}
+
+pub fn build_review_pending_members_body(
+    clean_gid: &str,
+    clean_members: &[String],
+    approve: bool,
+) -> Value {
+    obj(&[
+        ("grid", json!(clean_gid)),
+        ("members", json!(clean_members)),
+        ("isApprove", json!(if approve { 1 } else { 0 })),
+    ])
+}
+
+pub fn map_pending_review_status(status: i64) -> (bool, String) {
+    match status {
+        0 => (true, "OK".to_string()),
+        170 => (false, "Không còn trong danh sách chờ duyệt".to_string()),
+        178 => (false, "Đã là thành viên nhóm".to_string()),
+        166 => (false, "Không có quyền duyệt".to_string()),
+        other => (false, format!("Thất bại (mã {other})")),
+    }
+}
+
+pub fn parse_review_pending_members_response(
+    resp: &Value,
+    clean_gid: &str,
+    requested_ids: &[String],
+    approve: bool,
+) -> Result<ReviewPendingMembersResultDto> {
+    check_group_error(resp, "Không thể duyệt thành viên chờ")?;
+    let status_map_owned = resp.get("data").and_then(unwrap_json_field).and_then(|d| {
+        if let Some(inner) = d.get("data").and_then(unwrap_json_field) {
+            if inner.is_object() {
+                return Some(inner);
+            }
+        }
+        d.is_object().then_some(d)
+    });
+
+    let clean_requested = clean_dedup_member_ids(requested_ids, None);
+    let mut items: Vec<PendingReviewItemResultDto> = Vec::new();
+    if let Some(map) = status_map_owned.as_ref().and_then(Value::as_object) {
+        let mut by_clean_uid: Vec<(String, i64)> = Vec::new();
+        for (raw_uid, raw_status) in map {
+            let uid = clean_uid(raw_uid);
+            if uid.is_empty() || uid == "0" {
+                continue;
+            }
+            let is_valid_uid_key = clean_requested.iter().any(|req| req == &uid)
+                || uid.bytes().all(|b| b.is_ascii_digit());
+            if !is_valid_uid_key {
+                continue;
+            }
+            if let Some(status) = value_as_i64(raw_status) {
+                if !by_clean_uid.iter().any(|(k, _)| k == &uid) {
+                    by_clean_uid.push((uid, status));
+                }
+            }
+        }
+
+        // Preserve requested order first.
+        for req_uid in &clean_requested {
+            if let Some((_, status)) = by_clean_uid.iter().find(|(k, _)| k == req_uid) {
+                if !items.iter().any(|it| it.uid == *req_uid) {
+                    let (ok, message) = map_pending_review_status(*status);
+                    items.push(PendingReviewItemResultDto {
+                        uid: req_uid.clone(),
+                        status: *status,
+                        ok,
+                        message,
+                    });
+                }
+            }
+        }
+
+        // Append any extra UIDs returned by server in deterministic order.
+        let mut extras: Vec<(String, i64)> = by_clean_uid
+            .into_iter()
+            .filter(|(uid, _)| !items.iter().any(|it| it.uid == *uid))
+            .collect();
+        extras.sort_by(|a, b| a.0.cmp(&b.0));
+        for (uid, status) in extras {
+            let (ok, message) = map_pending_review_status(status);
+            items.push(PendingReviewItemResultDto {
+                uid,
+                status,
+                ok,
+                message,
+            });
+        }
+    }
+
+    if items.is_empty() && !clean_requested.is_empty() {
+        for req_uid in clean_requested {
+            let (ok, message) = map_pending_review_status(0);
+            items.push(PendingReviewItemResultDto {
+                uid: req_uid,
+                status: 0,
+                ok,
+                message,
+            });
+        }
+    }
+
+    let message = pick_str(resp, &["error_message", "message"]).unwrap_or_default();
+    Ok(ReviewPendingMembersResultDto {
+        group_id: clean_gid.to_string(),
+        approved: approve,
+        items,
+        message,
+    })
+}
+
+pub fn build_group_link_query_body(clean_gid: &str, imei: &str) -> Value {
+    obj(&[("grid", json!(clean_gid)), ("imei", json!(imei))])
+}
+
+pub fn build_disable_group_link_body(clean_gid: &str) -> Value {
+    obj(&[("grid", json!(clean_gid))])
+}
+
+pub fn parse_group_link_detail_response(
+    resp: &Value,
+    clean_gid: &str,
+    default_err: &str,
+) -> Result<GroupLinkDetailDto> {
+    check_group_error(resp, default_err)?;
+    let data_owned = resp.get("data").and_then(unwrap_json_field);
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let link = pick_str(data, &["link", "url", "groupLink"]).unwrap_or_default();
+    let expiration_date = data
+        .get("expiration_date")
+        .or_else(|| data.get("expirationDate"))
+        .and_then(value_as_i64)
+        .unwrap_or(0);
+    let enabled = data
+        .get("enabled")
+        .and_then(value_as_bool)
+        .unwrap_or(!link.is_empty());
+    Ok(GroupLinkDetailDto {
+        group_id: clean_gid.to_string(),
+        enabled,
+        link,
+        expiration_date,
+    })
+}
+
+pub fn parse_group_action_response(
+    resp: &Value,
+    clean_gid: &str,
+    default_err: &str,
+) -> Result<GroupActionResultDto> {
+    check_group_error(resp, default_err)?;
+    let message = pick_str(resp, &["error_message", "message"]).unwrap_or_default();
+    Ok(GroupActionResultDto {
+        ok: true,
+        group_id: clean_gid.to_string(),
+        message,
+    })
+}
+
+/// Create a new Zalo group (`POST /api/group/create/v2`) and optionally set its avatar.
+pub async fn create_group(
+    session: &Session,
+    name: Option<&str>,
+    member_ids: &[String],
+    avatar_bytes: Option<&[u8]>,
+) -> Result<CreateGroupResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let trimmed_name = match name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(n) => Some(validate_group_name(n)?),
+        None => None,
+    };
+    let my_uid = (!session.profile.uid.trim().is_empty()).then_some(session.profile.uid.as_str());
+    let clean_members = clean_dedup_member_ids(member_ids, my_uid);
+    if clean_members.is_empty() {
+        anyhow::bail!("Vui lòng chọn ít nhất 1 thành viên để tạo nhóm");
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let body = build_create_group_body(
+        trimmed_name.as_deref(),
+        &clean_members,
+        &session.imei,
+        now_ms,
+    );
+    let resp =
+        post_empty_query_protocol_hosts(session, "group", "api/group/create/v2", &body).await?;
+    let mut result = parse_create_group_response(&resp)?;
+
+    if let Some(bytes) = avatar_bytes.filter(|b| !b.is_empty()) {
+        if !result.group_id.is_empty() {
+            match change_group_avatar_bytes(session, &result.group_id, bytes).await {
+                Ok(_) => {
+                    result.avatar_updated = true;
+                }
+                Err(e) => {
+                    result.avatar_updated = false;
+                    result.avatar_warning = Some(e.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+/// Rename a Zalo group (`POST /api/group/updateinfo`).
+pub async fn rename_group(
+    session: &Session,
+    group_id: &str,
+    name: &str,
+) -> Result<GroupActionResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let clean_name = validate_group_name(name)?;
+    let body = build_rename_group_body(clean_gid, &clean_name, &session.imei);
+    let resp = post_form_protocol_hosts(session, "group", "api/group/updateinfo", &body).await?;
+    parse_group_action_response(&resp, clean_gid, "Không thể đổi tên nhóm")
+}
+
+/// Upload and update a group's avatar (`POST {file}/api/group/upavatar` multipart `fileContent`).
+pub async fn change_group_avatar_bytes(
+    session: &Session,
+    group_id: &str,
+    bytes: &[u8],
+) -> Result<GroupActionResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let (mime, width, height) = validate_group_avatar_bytes(bytes)?;
+    let client_id = format_avatar_client_id(clean_gid, &chrono::Local::now());
+    let query_params =
+        build_change_group_avatar_params(clean_gid, &client_id, &session.imei, width, height);
+    let resp = post_multipart_protocol_hosts(
+        session,
+        "file",
+        "api/group/upavatar",
+        &query_params,
+        "fileContent",
+        "blob",
+        mime,
+        bytes,
+    )
+    .await?;
+    parse_group_action_response(&resp, clean_gid, "Không thể cập nhật ảnh đại diện nhóm")
+}
+
+/// Promote members to group deputy (`GET /api/group/admins/add`).
+pub async fn add_group_deputy(
+    session: &Session,
+    group_id: &str,
+    member_ids: &[String],
+) -> Result<GroupDeputyResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let clean_members = clean_dedup_member_ids(member_ids, None);
+    if clean_members.is_empty() {
+        anyhow::bail!("Vui lòng chọn ít nhất 1 thành viên");
+    }
+    let body = build_group_deputy_body(clean_gid, &clean_members, &session.imei);
+    let resp = get_protocol_hosts(session, "group", "api/group/admins/add", &body).await?;
+    parse_group_deputy_response(&resp, clean_gid, &clean_members, "Không thể thêm phó nhóm")
+}
+
+/// Remove group deputy role from members (`GET /api/group/admins/remove`).
+pub async fn remove_group_deputy(
+    session: &Session,
+    group_id: &str,
+    member_ids: &[String],
+) -> Result<GroupDeputyResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let clean_members = clean_dedup_member_ids(member_ids, None);
+    if clean_members.is_empty() {
+        anyhow::bail!("Vui lòng chọn ít nhất 1 thành viên");
+    }
+    let body = build_group_deputy_body(clean_gid, &clean_members, &session.imei);
+    let resp = get_protocol_hosts(session, "group", "api/group/admins/remove", &body).await?;
+    parse_group_deputy_response(&resp, clean_gid, &clean_members, "Không thể gỡ quyền phó nhóm")
+}
+
+/// Update group moderation & permission settings (`GET /api/group/setting/update`).
+pub async fn update_group_settings(
+    session: &Session,
+    group_id: &str,
+    settings: &GroupSettingsDto,
+) -> Result<GroupActionResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let body = build_update_group_settings_body(clean_gid, settings, &session.imei);
+    let resp = get_protocol_hosts(session, "group", "api/group/setting/update", &body).await?;
+    parse_group_action_response(&resp, clean_gid, "Không thể cập nhật cài đặt nhóm")
+}
+
+/// Fetch pending join-approval member list (`GET /api/group/pending-mems/list`).
+pub async fn get_pending_group_members(
+    session: &Session,
+    group_id: &str,
+) -> Result<PendingGroupMembersResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let body = build_pending_group_members_body(clean_gid, &session.imei);
+    let resp = get_protocol_hosts(session, "group", "api/group/pending-mems/list", &body).await?;
+    parse_pending_group_members_response(&resp, clean_gid)
+}
+
+/// Approve or reject pending group join requests (`GET /api/group/pending-mems/review`).
+pub async fn review_pending_members(
+    session: &Session,
+    group_id: &str,
+    member_ids: &[String],
+    approve: bool,
+) -> Result<ReviewPendingMembersResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let clean_members = clean_dedup_member_ids(member_ids, None);
+    if clean_members.is_empty() {
+        anyhow::bail!("Vui lòng chọn ít nhất 1 thành viên");
+    }
+    let body = build_review_pending_members_body(clean_gid, &clean_members, approve);
+    let resp = get_protocol_hosts(session, "group", "api/group/pending-mems/review", &body).await?;
+    parse_review_pending_members_response(&resp, clean_gid, &clean_members, approve)
+}
+
+/// Fetch group invite link status and URL (`GET /api/group/link/detail`).
+pub async fn get_group_link_detail(
+    session: &Session,
+    group_id: &str,
+) -> Result<GroupLinkDetailDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let body = build_group_link_query_body(clean_gid, &session.imei);
+    let resp = get_protocol_hosts(session, "group", "api/group/link/detail", &body).await?;
+    parse_group_link_detail_response(&resp, clean_gid, "Không thể lấy liên kết tham gia nhóm")
+}
+
+/// Enable or regenerate group invite link (`GET /api/group/link/new`).
+pub async fn enable_group_link(session: &Session, group_id: &str) -> Result<GroupLinkDetailDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let body = build_group_link_query_body(clean_gid, &session.imei);
+    let resp = get_protocol_hosts(session, "group", "api/group/link/new", &body).await?;
+    parse_group_link_detail_response(&resp, clean_gid, "Không thể tạo liên kết tham gia nhóm")
+}
+
+/// Disable group invite link (`GET /api/group/link/disable`).
+pub async fn disable_group_link(
+    session: &Session,
+    group_id: &str,
+) -> Result<GroupActionResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let body = build_disable_group_link_body(clean_gid);
+    let resp = get_protocol_hosts(session, "group", "api/group/link/disable", &body).await?;
+    parse_group_action_response(&resp, clean_gid, "Không thể tắt liên kết tham gia nhóm")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::threads::build_group_details_from_info;
+    use crate::session::SessionError;
+    use chrono::TimeZone;
+    use serde_json::Map;
+    use std::collections::HashMap;
+
+    #[test]
+    fn parse_group_settings_handles_booleans_ints_strings_and_missing() {
+        assert_eq!(parse_group_settings_from_info(&json!({})), None);
+        assert_eq!(
+            parse_group_settings_from_info(&json!({ "setting": null })),
+            None
+        );
+
+        let info_ints = json!({
+            "setting": {
+                "blockName": 1,
+                "signAdminMsg": 0,
+                "setTopicOnly": 1,
+                "enableMsgHistory": 1,
+                "joinAppr": 1,
+                "lockCreatePost": 0,
+                "lockCreatePoll": 1,
+                "lockSendMsg": 0,
+                "lockViewMember": 1
+            }
+        });
+        assert_eq!(
+            parse_group_settings_from_info(&info_ints),
+            Some(GroupSettingsDto {
+                block_name: true,
+                sign_admin_msg: false,
+                set_topic_only: true,
+                enable_msg_history: true,
+                join_appr: true,
+                lock_create_post: false,
+                lock_create_poll: true,
+                lock_send_msg: false,
+                lock_view_member: true,
+            })
+        );
+
+        let info_bools = json!({
+            "setting": {
+                "blockName": false,
+                "signAdminMsg": true,
+                "setTopicOnly": "0",
+                "enableMsgHistory": "true",
+                "joinAppr": false,
+                "lockCreatePost": true,
+                "lockCreatePoll": false,
+                "lockSendMsg": true,
+                "lockViewMember": "0"
+            }
+        });
+        assert_eq!(
+            parse_group_settings_from_info(&info_bools),
+            Some(GroupSettingsDto {
+                block_name: false,
+                sign_admin_msg: true,
+                set_topic_only: false,
+                enable_msg_history: true,
+                join_appr: false,
+                lock_create_post: true,
+                lock_create_poll: false,
+                lock_send_msg: true,
+                lock_view_member: false,
+            })
+        );
+
+        // Also verify `build_group_details_from_info` wires `settings` cleanly.
+        let details = build_group_details_from_info(
+            &json!({
+                "creatorId": "100",
+                "adminIds": ["200"],
+                "memVerList": ["100_0", "200_0"],
+                "totalMember": 2,
+                "setting": { "joinAppr": 1, "lockSendMsg": 1 }
+            }),
+            &Map::new(),
+            "100",
+            "Me",
+            "",
+            &HashMap::new(),
+        );
+        assert_eq!(
+            details.settings,
+            Some(GroupSettingsDto {
+                join_appr: true,
+                lock_send_msg: true,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn create_group_payload_and_response_parser_handle_sucess_members_typo() {
+        let members = vec!["111".to_string(), "222".to_string()];
+        let named = build_create_group_body(Some("  Nhóm Dự Án  "), &members, "imei-1", 1_700_000_000_000);
+        assert_eq!(named["clientId"], 1_700_000_000_000_i64);
+        assert_eq!(named["gname"], "Nhóm Dự Án");
+        assert!(named["gdesc"].is_null());
+        assert_eq!(named["members"], json!(["111", "222"]));
+        assert_eq!(named["membersTypes"], json!([-1, -1]));
+        assert_eq!(named["nameChanged"], 1);
+        assert_eq!(named["createLink"], 1);
+        assert_eq!(named["clientLang"], "vi");
+        assert_eq!(named["imei"], "imei-1");
+        assert_eq!(named["zsource"], 601);
+
+        let unnamed = build_create_group_body(Some("   "), &members, "imei-1", 1_700_000_000_123);
+        assert_eq!(unnamed["gname"], "1700000000123");
+        assert_eq!(unnamed["nameChanged"], 0);
+
+        let resp_typo = json!({
+            "error_code": 0,
+            "error_message": "Successful.",
+            "data": {
+                "groupId": "g998877",
+                "groupType": 1,
+                "sucessMembers": ["111_0", "222"],
+                "errorMembers": ["333_0"]
+            }
+        });
+        let parsed = parse_create_group_response(&resp_typo).unwrap();
+        assert_eq!(parsed.group_id, "998877");
+        assert_eq!(parsed.group_type, 1);
+        assert_eq!(parsed.success_members, vec!["111", "222"]);
+        assert_eq!(parsed.error_members, vec!["333"]);
+        assert!(!parsed.avatar_updated);
+        assert_eq!(parsed.avatar_warning, None);
+
+        // Fallback to correctly spelled `successMembers`.
+        let resp_std = json!({
+            "error_code": 0,
+            "data": {
+                "groupId": 554433,
+                "groupType": 2,
+                "successMembers": ["444"],
+                "errorMembers": []
+            }
+        });
+        let parsed_std = parse_create_group_response(&resp_std).unwrap();
+        assert_eq!(parsed_std.group_id, "554433");
+        assert_eq!(parsed_std.group_type, 2);
+        assert_eq!(parsed_std.success_members, vec!["444"]);
+        assert!(parsed_std.error_members.is_empty());
+    }
+
+    #[test]
+    fn rename_group_validation_and_payload() {
+        assert!(validate_group_name("").is_err());
+        assert!(validate_group_name("   \t\n ").is_err());
+        assert!(validate_group_name(&"a".repeat(101)).is_err());
+        assert_eq!(validate_group_name(&"á".repeat(100)).unwrap().chars().count(), 100);
+
+        let body = build_rename_group_body("12345", "Tên Mới", "imei-9");
+        assert_eq!(
+            body,
+            json!({ "grid": "12345", "gname": "Tên Mới", "imei": "imei-9" })
+        );
+    }
+
+    #[test]
+    fn avatar_magic_validation_dimensions_and_client_id_format() {
+        // Minimal valid 1x2 PNG header (24 bytes with IHDR).
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&[0, 0, 0, 13]); // IHDR length
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&320_u32.to_be_bytes());
+        png.extend_from_slice(&240_u32.to_be_bytes());
+        let (mime, w, h) = validate_group_avatar_bytes(&png).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!((w, h), (320, 240));
+
+        // JPEG header without SOF marker falls back to (1080, 1080).
+        let jpeg_min = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let (jmime, jw, jh) = validate_group_avatar_bytes(&jpeg_min).unwrap();
+        assert_eq!(jmime, "image/jpeg");
+        assert_eq!((jw, jh), (1080, 1080));
+
+        // GIF89a 64x48.
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&64_u16.to_le_bytes());
+        gif.extend_from_slice(&48_u16.to_le_bytes());
+        let (gmime, gw, gh) = validate_group_avatar_bytes(&gif).unwrap();
+        assert_eq!(gmime, "image/gif");
+        assert_eq!((gw, gh), (64, 48));
+
+        // WebP header (12 bytes minimum -> fallback dims).
+        let webp_min = b"RIFF\x00\x00\x00\x00WEBP";
+        let (wmime, ww, wh) = validate_group_avatar_bytes(webp_min).unwrap();
+        assert_eq!(wmime, "image/webp");
+        assert_eq!((ww, wh), (1080, 1080));
+
+        // Non-images & empty & oversized rejected.
+        assert!(validate_group_avatar_bytes(&[]).is_err());
+        assert!(validate_group_avatar_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'/>").is_err());
+        assert!(validate_group_avatar_bytes(b"%PDF-1.7").is_err());
+        assert!(validate_group_avatar_bytes(b"hello world").is_err());
+
+        // clientId format `g{clean_gid}{HH:MM DD/MM/YYYY}`.
+        let dt = chrono::Utc.with_ymd_and_hms(2026, 12, 1, 9, 5, 33).unwrap();
+        let client_id = format_avatar_client_id("778899", &dt);
+        assert_eq!(client_id, "g77889909:05 01/12/2026");
+
+        let params = build_change_group_avatar_params("778899", &client_id, "imei-a", 320, 240);
+        assert_eq!(
+            params,
+            json!({
+                "grid": "778899",
+                "avatarSize": 120,
+                "clientId": "g77889909:05 01/12/2026",
+                "imei": "imei-a",
+                "originWidth": 320,
+                "originHeight": 240
+            })
+        );
+    }
+
+    #[test]
+    fn deputy_and_settings_payloads_and_error_codes() {
+        let deputy_body = build_group_deputy_body("555", &["101".into(), "102".into()], "imei-2");
+        assert_eq!(
+            deputy_body,
+            json!({ "grid": "555", "members": ["101", "102"], "imei": "imei-2" })
+        );
+
+        let ok_deputy = parse_group_deputy_response(
+            &json!({ "error_code": 0, "error_message": "OK" }),
+            "555",
+            &["101".into()],
+            "err",
+        )
+        .unwrap();
+        assert!(ok_deputy.ok);
+        assert_eq!(ok_deputy.group_id, "555");
+        assert_eq!(ok_deputy.member_ids, vec!["101"]);
+
+        // Error 166 maps to friendly Vietnamese permission message.
+        let err_166 = parse_group_action_response(
+            &json!({ "error_code": 166, "error_message": "no permission" }),
+            "555",
+            "fallback",
+        )
+        .unwrap_err();
+        assert!(err_166.to_string().contains("không có quyền quản trị"));
+        assert!(err_166.to_string().contains("166"));
+
+        // Session expired code 600 propagates as `SessionError::Expired`.
+        let err_expired = parse_group_action_response(
+            &json!({ "error_code": 600 }),
+            "555",
+            "fallback",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_expired.downcast_ref::<SessionError>(),
+            Some(SessionError::Expired { code: 600 })
+        ));
+
+        // Update settings payload must contain all 15 wire fields.
+        let settings = GroupSettingsDto {
+            block_name: true,
+            sign_admin_msg: false,
+            set_topic_only: true,
+            enable_msg_history: true,
+            join_appr: true,
+            lock_create_post: false,
+            lock_create_poll: true,
+            lock_send_msg: true,
+            lock_view_member: false,
+        };
+        let settings_body = build_update_group_settings_body("888", &settings, "imei-3");
+        let obj_map = settings_body.as_object().unwrap();
+        assert_eq!(obj_map.len(), 15);
+        assert_eq!(settings_body["blockName"], 1);
+        assert_eq!(settings_body["signAdminMsg"], 0);
+        assert_eq!(settings_body["setTopicOnly"], 1);
+        assert_eq!(settings_body["enableMsgHistory"], 1);
+        assert_eq!(settings_body["joinAppr"], 1);
+        assert_eq!(settings_body["lockCreatePost"], 0);
+        assert_eq!(settings_body["lockCreatePoll"], 1);
+        assert_eq!(settings_body["lockSendMsg"], 1);
+        assert_eq!(settings_body["lockViewMember"], 0);
+        assert_eq!(settings_body["bannFeature"], 0);
+        assert_eq!(settings_body["dirtyMedia"], 0);
+        assert_eq!(settings_body["banDuration"], 0);
+        assert_eq!(settings_body["blocked_members"], json!([]));
+        assert_eq!(settings_body["grid"], "888");
+        assert_eq!(settings_body["imei"], "imei-3");
+    }
+
+    #[test]
+    fn pending_members_list_and_review_parsers_handle_status_codes() {
+        let list_body = build_pending_group_members_body("777", "imei-4");
+        assert_eq!(list_body, json!({ "grid": "777", "imei": "imei-4" }));
+
+        let list_resp = json!({
+            "error_code": 0,
+            "data": {
+                "time": 1_765_000_000_i64,
+                "users": [
+                    {
+                        "uid": "1001_0",
+                        "dpn": "Nguyễn An",
+                        "avatar": "https://s120-ava-talk.zadn.vn/a.jpg"
+                    },
+                    {
+                        "uid": "1002",
+                        "displayName": "Trần Bình",
+                        "avatar": "//s120-ava-talk.zadn.vn/default"
+                    },
+                    {
+                        "uid": "1001",
+                        "dpn": "Duplicate ignored"
+                    }
+                ]
+            }
+        });
+        let list = parse_pending_group_members_response(&list_resp, "777").unwrap();
+        assert_eq!(list.group_id, "777");
+        assert_eq!(list.time, 1_765_000_000);
+        assert_eq!(list.users.len(), 2);
+        assert_eq!(list.users[0].uid, "1001");
+        assert_eq!(list.users[0].display_name, "Nguyễn An");
+        assert_eq!(list.users[0].avatar, "https://s120-ava-talk.zadn.vn/a.jpg");
+        assert_eq!(list.users[1].uid, "1002");
+        assert_eq!(list.users[1].display_name, "Trần Bình");
+        assert_eq!(list.users[1].avatar, "");
+
+        let review_body =
+            build_review_pending_members_body("777", &["1001".into(), "1002".into()], true);
+        assert_eq!(
+            review_body,
+            json!({ "grid": "777", "members": ["1001", "1002"], "isApprove": 1 })
+        );
+        let reject_body = build_review_pending_members_body("777", &["1001".into()], false);
+        assert_eq!(reject_body["isApprove"], 0);
+
+        let review_resp = json!({
+            "error_code": 0,
+            "data": {
+                "1001": 0,
+                "1002": 170,
+                "1003": 178,
+                "1004": 166
+            }
+        });
+        let req_ids = vec![
+            "1001".to_string(),
+            "1002".to_string(),
+            "1003".to_string(),
+            "1004".to_string(),
+        ];
+        let reviewed =
+            parse_review_pending_members_response(&review_resp, "777", &req_ids, true).unwrap();
+        assert_eq!(reviewed.group_id, "777");
+        assert!(reviewed.approved);
+        assert_eq!(reviewed.items.len(), 4);
+        assert!(reviewed.items[0].ok);
+        assert_eq!(reviewed.items[0].status, 0);
+        assert_eq!(reviewed.items[0].message, "OK");
+        assert!(!reviewed.items[1].ok);
+        assert_eq!(reviewed.items[1].status, 170);
+        assert!(reviewed.items[1].message.contains("chờ duyệt"));
+        assert!(!reviewed.items[2].ok);
+        assert_eq!(reviewed.items[2].status, 178);
+        assert!(reviewed.items[2].message.contains("thành viên nhóm"));
+        assert!(!reviewed.items[3].ok);
+        assert_eq!(reviewed.items[3].status, 166);
+        assert!(reviewed.items[3].message.contains("quyền duyệt"));
+
+        // Sibling numeric metadata keys (`time`, `error_code`, `ver`) must never bleed into `items`.
+        let review_with_meta = json!({
+            "error_code": 0,
+            "data": {
+                "time": 1_765_000_999_i64,
+                "error_code": 0,
+                "ver": 42,
+                "1001_0": 0,
+                "1002": 170
+            }
+        });
+        let parsed_with_meta = parse_review_pending_members_response(
+            &review_with_meta,
+            "777",
+            &["1001".to_string(), "1002".to_string()],
+            true,
+        )
+        .unwrap();
+        assert_eq!(parsed_with_meta.items.len(), 2);
+        assert_eq!(parsed_with_meta.items[0].uid, "1001");
+        assert!(parsed_with_meta.items[0].ok);
+        assert_eq!(parsed_with_meta.items[1].uid, "1002");
+        assert_eq!(parsed_with_meta.items[1].status, 170);
+
+        // When `data` contains only metadata keys, synthesize OK for requested IDs without leaking metadata.
+        let review_meta_only = json!({
+            "error_code": 0,
+            "data": {
+                "time": 1_765_000_999_i64,
+                "ver": 7
+            }
+        });
+        let parsed_meta_only = parse_review_pending_members_response(
+            &review_meta_only,
+            "777",
+            &["1001".to_string()],
+            true,
+        )
+        .unwrap();
+        assert_eq!(parsed_meta_only.items.len(), 1);
+        assert_eq!(parsed_meta_only.items[0].uid, "1001");
+        assert!(parsed_meta_only.items[0].ok);
+    }
+
+    #[test]
+    fn group_link_payloads_and_response_parser() {
+        assert_eq!(
+            build_group_link_query_body("666", "imei-5"),
+            json!({ "grid": "666", "imei": "imei-5" })
+        );
+        assert_eq!(build_disable_group_link_body("666"), json!({ "grid": "666" }));
+
+        let enabled_resp = json!({
+            "error_code": 0,
+            "data": {
+                "link": "https://zalo.me/g/teza123",
+                "expiration_date": 1_800_000_000_i64,
+                "enabled": 1
+            }
+        });
+        let detail = parse_group_link_detail_response(&enabled_resp, "666", "err").unwrap();
+        assert_eq!(detail.group_id, "666");
+        assert!(detail.enabled);
+        assert_eq!(detail.link, "https://zalo.me/g/teza123");
+        assert_eq!(detail.expiration_date, 1_800_000_000);
+
+        let disabled_resp = json!({
+            "error_code": 0,
+            "data": {
+                "link": "",
+                "expiration_date": 0,
+                "enabled": 0
+            }
+        });
+        let disabled = parse_group_link_detail_response(&disabled_resp, "666", "err").unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.link, "");
+        assert_eq!(disabled.expiration_date, 0);
+
+        let new_link_resp = json!({
+            "error_code": 0,
+            "data": {
+                "link": "https://zalo.me/g/fresh999",
+                "expiration_date": 1_800_001_000_i64
+            }
+        });
+        let fresh = parse_group_link_detail_response(&new_link_resp, "666", "err").unwrap();
+        assert!(fresh.enabled);
+        assert_eq!(fresh.link, "https://zalo.me/g/fresh999");
+    }
+}

@@ -60,6 +60,8 @@ import {
   Search,
   Settings,
   Shield,
+  ShieldMinus,
+  ShieldPlus,
   Sparkles,
   Star,
   Tag,
@@ -70,6 +72,7 @@ import {
   UserMinus,
   UserPlus,
   Users,
+  UsersRound,
   Video,
   X,
   Zap,
@@ -149,6 +152,21 @@ import {
   upsertMsg,
 } from "./utils/threadState";
 import { isImeComposingEvent, matchesSearchQuery } from "./utils/searchNormalize";
+import { copyTextReliable } from "./utils/clipboard";
+import {
+  canDemoteMember,
+  canKickMember,
+  canPromoteMember,
+  computeGroupPermissions,
+  fileToBase64Payload,
+  normalizeGroupMemberUid,
+} from "./utils/groupAdmin";
+import type {
+  CreateGroupCandidate,
+  CreateGroupLabels,
+  CreateGroupSubmitResult,
+} from "./components/CreateGroupModal";
+import type { GroupAdminLabels, GroupAdminSettings } from "./components/GroupAdminPanel";
 import {
   playCallCueTone,
   startIncomingRingtone,
@@ -376,8 +394,14 @@ const AddGroupMembersModal = lazy(() =>
   import("./components/AddGroupMembersModal").then((m) => ({ default: m.AddGroupMembersModal })),
 );
 const AiChatPanel = lazy(() => import("./components/AiChatPanel"));
+const CreateGroupModal = lazy(() =>
+  import("./components/CreateGroupModal").then((m) => ({ default: m.CreateGroupModal })),
+);
 const CreatePollModal = lazy(() =>
   import("./components/CreatePollModal").then((m) => ({ default: m.CreatePollModal })),
+);
+const GroupAdminPanel = lazy(() =>
+  import("./components/GroupAdminPanel").then((m) => ({ default: m.GroupAdminPanel })),
 );
 const CreateReminderModal = lazy(() =>
   import("./components/CreateReminderModal").then((m) => ({ default: m.CreateReminderModal })),
@@ -609,6 +633,9 @@ export default function App() {
   } | null>(null);
   const [kickBusy, setKickBusy] = useState(false);
   const [kickError, setKickError] = useState<string | null>(null);
+  const [deputyBusyUid, setDeputyBusyUid] = useState<string | null>(null);
+  const deputyBusyRef = useRef<string | null>(null);
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [addMembersOpen, setAddMembersOpen] = useState(false);
   const [createReminderOpen, setCreateReminderOpen] = useState(false);
   const [sendContactCardOpen, setSendContactCardOpen] = useState(false);
@@ -1044,6 +1071,7 @@ export default function App() {
       Boolean(leaveGroupTarget) ||
       Boolean(deleteThreadTarget) ||
       Boolean(hiddenPinModal) ||
+      createGroupOpen ||
       addMembersOpen ||
       createReminderOpen ||
       sendContactCardOpen ||
@@ -2353,6 +2381,9 @@ export default function App() {
     setKickTarget(null);
     setKickBusy(false);
     setKickError(null);
+    deputyBusyRef.current = null;
+    setDeputyBusyUid(null);
+    setCreateGroupOpen(false);
     for (const timerId of recentlyLeftTimersRef.current.values()) {
       window.clearTimeout(timerId);
     }
@@ -4942,7 +4973,11 @@ export default function App() {
             prev?.thread_id === res.thread_id &&
             prev.members.length > 0
           ) {
-            return { ...res, members: prev.members };
+            return {
+              ...res,
+              members: prev.members,
+              settings: res.settings ?? prev.settings ?? null,
+            };
           }
           return res;
         });
@@ -6043,6 +6078,7 @@ export default function App() {
       folderMenu ||
       lightboxState ||
       forwardMessages.length > 0 ||
+      createGroupOpen ||
       addMembersOpen ||
       createReminderOpen ||
       sendContactCardOpen ||
@@ -8332,6 +8368,329 @@ export default function App() {
     [leaveWebApps, profileInitial, selectAndRevealThread],
   );
 
+  const createGroupCandidates = useMemo<CreateGroupCandidate[]>(() => {
+    const selfUid = normalizeGroupMemberUid(myProfile?.uid);
+    const seen = new Set<string>();
+    const list: CreateGroupCandidate[] = [];
+    for (const th of nonHiddenThreads) {
+      if (th.kind !== "direct") continue;
+      const cleanId = normalizeGroupMemberUid(th.id);
+      if (!cleanId || (selfUid && cleanId === selfUid) || seen.has(cleanId)) continue;
+      seen.add(cleanId);
+      list.push({
+        id: cleanId,
+        title: th.title || cleanId,
+        avatar: th.avatar || "",
+      });
+    }
+    return list;
+  }, [nonHiddenThreads, myProfile?.uid]);
+
+  const createGroupLabels = useMemo<CreateGroupLabels>(
+    () => ({
+      title: t("createGroupTitle"),
+      closeAria: t("createGroupCloseAria"),
+      avatarPickerAria: t("createGroupAvatarPickerAria"),
+      avatarChangeTitle: t("createGroupAvatarChangeTitle"),
+      avatarRemoveAria: t("createGroupAvatarRemoveAria"),
+      avatarPreviewAlt: t("createGroupAvatarPreviewAlt"),
+      avatarErrorEmpty: t("createGroupAvatarErrorEmpty"),
+      avatarErrorTooLarge: t("createGroupAvatarErrorTooLarge"),
+      avatarErrorUnsupported: t("createGroupAvatarErrorUnsupported"),
+      groupNameLabel: t("createGroupNameLabel"),
+      groupNamePlaceholder: t("createGroupNamePlaceholder"),
+      groupNameTooLongError: t("createGroupNameTooLongError"),
+      defaultGroupTitle: t("createGroupDefaultTitle"),
+      selectedCounter: t("createGroupSelectedCounter"),
+      selectedEmptyHint: t("createGroupSelectedEmptyHint"),
+      removeMemberAria: t("createGroupRemoveMemberAria"),
+      searchPlaceholder: t("createGroupSearchPlaceholder"),
+      clearSearchAria: t("createGroupClearSearchAria"),
+      togglePhoneLookupBtn: t("createGroupTogglePhoneLookupBtn"),
+      countryCodeAria: t("createGroupCountryCodeAria"),
+      countryOverrideTitle: t("createGroupCountryOverrideTitle"),
+      phonePlaceholder: t("createGroupPhonePlaceholder"),
+      findPhoneBtn: t("createGroupFindPhoneBtn"),
+      phoneCannotAddSelf: t("createGroupPhoneCannotAddSelf"),
+      phoneAlreadyPicked: t("createGroupPhoneAlreadyPicked"),
+      quickPhoneHint: t("createGroupQuickPhoneHint"),
+      noCandidatesFound: t("createGroupNoCandidatesFound"),
+      noCandidatesAvailable: t("createGroupNoCandidatesAvailable"),
+      cancelBtn: t("createGroupCancelBtn"),
+      closeBtn: t("createGroupCloseBtn"),
+      createBtn: t("createGroupCreateBtn"),
+      creatingBtn: t("createGroupCreatingBtn"),
+      createdWithAvatarWarning: t("createGroupCreatedWithAvatarWarning"),
+      createdSuccessNotice: t("createGroupCreatedSuccessNotice"),
+    }),
+    [t],
+  );
+
+  const groupAdminLabels = useMemo<GroupAdminLabels>(
+    () => ({
+      panelAriaLabel: t("groupAdminPanelAria"),
+      renameGroupBtn: t("groupAdminRenameBtn"),
+      changeAvatarBtn: t("groupAdminChangeAvatarBtn"),
+      avatarInputAriaLabel: t("groupAdminAvatarInputAria"),
+      renameInputPlaceholder: t("groupAdminRenamePlaceholder"),
+      renameInputAriaLabel: t("groupAdminRenameInputAria"),
+      renameSaveBtn: t("groupAdminRenameSaveBtn"),
+      renameCancelBtn: t("groupAdminRenameCancelBtn"),
+      renameEmptyError: t("groupAdminRenameEmptyError"),
+      renameTooLongError: t("groupAdminRenameTooLongError"),
+      renameSuccess: t("groupAdminRenameSuccess"),
+      avatarUploading: t("groupAdminAvatarUploading"),
+      avatarSuccess: t("groupAdminAvatarSuccess"),
+      avatarEmptyError: t("groupAdminAvatarEmptyError"),
+      avatarTooLargeError: t("groupAdminAvatarTooLargeError"),
+      avatarUnsupportedTypeError: t("groupAdminAvatarUnsupportedTypeError"),
+      settingsSectionTitle: t("groupAdminSettingsTitle"),
+      settingsUnavailableHint: t("groupAdminSettingsUnavailableHint"),
+      settingJoinAppr: t("groupAdminSettingJoinAppr"),
+      settingLockSendMsg: t("groupAdminSettingLockSendMsg"),
+      settingBlockName: t("groupAdminSettingBlockName"),
+      settingEnableMsgHistory: t("groupAdminSettingEnableMsgHistory"),
+      settingSignAdminMsg: t("groupAdminSettingSignAdminMsg"),
+      settingLockCreatePoll: t("groupAdminSettingLockCreatePoll"),
+      settingLockCreatePost: t("groupAdminSettingLockCreatePost"),
+      settingSetTopicOnly: t("groupAdminSettingSetTopicOnly"),
+      settingsSaveError: t("groupAdminSettingsSaveError"),
+      noPermissionError: t("groupAdminNoPermissionError"),
+      pendingSectionTitle: t("groupAdminPendingTitle"),
+      pendingRefreshAriaLabel: t("groupAdminPendingRefreshAria"),
+      pendingLoading: t("groupAdminPendingLoading"),
+      pendingEmpty: t("groupAdminPendingEmpty"),
+      pendingApproveAllBtn: t("groupAdminPendingApproveAllBtn"),
+      pendingRejectAllBtn: t("groupAdminPendingRejectAllBtn"),
+      pendingApproveBtn: t("groupAdminPendingApproveBtn"),
+      pendingRejectBtn: t("groupAdminPendingRejectBtn"),
+      pendingApproveUserAriaLabel: t("groupAdminPendingApproveUserAria"),
+      pendingRejectUserAriaLabel: t("groupAdminPendingRejectUserAria"),
+      pendingApprovedSummary: t("groupAdminPendingApprovedSummary"),
+      pendingRejectedSummary: t("groupAdminPendingRejectedSummary"),
+      pendingAlreadyHandledSummary: t("groupAdminPendingAlreadyHandledSummary"),
+      pendingFailedSummary: t("groupAdminPendingFailedSummary"),
+      pendingLoadError: t("groupAdminPendingLoadError"),
+      linkSectionTitle: t("groupAdminLinkTitle"),
+      linkRefreshAriaLabel: t("groupAdminLinkRefreshAria"),
+      linkLoading: t("groupAdminLinkLoading"),
+      linkDisabledStatus: t("groupAdminLinkDisabledStatus"),
+      linkEnableBtn: t("groupAdminLinkEnableBtn"),
+      linkCopyBtn: t("groupAdminLinkCopyBtn"),
+      linkCopiedBtn: t("groupAdminLinkCopiedBtn"),
+      linkRenewBtn: t("groupAdminLinkRenewBtn"),
+      linkDisableBtn: t("groupAdminLinkDisableBtn"),
+      linkUrlAriaLabel: t("groupAdminLinkUrlAria"),
+      linkCopyError: t("groupAdminLinkCopyError"),
+      linkLoadError: t("groupAdminLinkLoadError"),
+      linkEnabledNotice: t("groupAdminLinkEnabledNotice"),
+      linkRenewedNotice: t("groupAdminLinkRenewedNotice"),
+      linkDisabledNotice: t("groupAdminLinkDisabledNotice"),
+    }),
+    [t],
+  );
+
+  const handleGroupCreated = useCallback(
+    (result: CreateGroupSubmitResult, fallbackTitle: string) => {
+      const gid = result.group_id.trim();
+      const displayTitle = fallbackTitle.trim() || tRef.current("createGroupDefaultTitle");
+      if (gid) {
+        leaveWebApps();
+        const existing = threadsRef.current.find((th) => th.id === gid);
+        let nextList = threadsRef.current;
+        if (!existing) {
+          const stub: ThreadDto = {
+            id: gid,
+            title: displayTitle,
+            avatar: "",
+            kind: "group",
+            last_preview: "",
+            last_ts: Date.now(),
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+          };
+          nextList = [stub, ...threadsRef.current].sort(compareThreads);
+          threadsRef.current = nextList;
+          setThreads((prev) =>
+            prev.some((th) => th.id === gid) ? prev : [stub, ...prev].sort(compareThreads),
+          );
+        }
+        selectAndRevealThread(gid, { forceScroll: true, listOverride: nextList });
+        setMobilePane("chat");
+        setDetailsRefreshTick((n) => n + 1);
+        scheduleRefreshLocalThreads(true);
+      }
+      const warning = result.avatar_warning?.trim();
+      if (warning) {
+        showSocialNotice(
+          tRef.current("groupCreatedAvatarWarn", { name: displayTitle, warning }),
+          "warn",
+        );
+      } else {
+        showSocialNotice(
+          tRef.current("groupCreatedSuccess", { name: displayTitle }),
+          "success",
+        );
+      }
+    },
+    [leaveWebApps, selectAndRevealThread, scheduleRefreshLocalThreads, showSocialNotice],
+  );
+
+  const handleToggleGroupDeputy = useCallback(
+    async (groupId: string, member: ThreadMemberDto, promote: boolean) => {
+      if (deputyBusyRef.current) return;
+      deputyBusyRef.current = member.id;
+      setDeputyBusyUid(member.id);
+      try {
+        const res = promote
+          ? await bridge.groupAddDeputy(groupId, [member.id])
+          : await bridge.groupRemoveDeputy(groupId, [member.id]);
+        if (!res.ok) {
+          showSocialNotice(
+            res.message?.trim() || tRef.current("groupDeputyActionFailed"),
+            "error",
+          );
+          return;
+        }
+        const normTarget = normalizeGroupMemberUid(member.id);
+        setGroupMembersCache((prev) => {
+          if (!(groupId in prev)) return prev;
+          const next = { ...prev };
+          delete next[groupId];
+          return next;
+        });
+        setThreadDetails((prev) => {
+          if (!prev || prev.thread_id !== groupId) return prev;
+          const prevAdmins = prev.admin_ids ?? [];
+          const nextAdmins = promote
+            ? prevAdmins.some((id) => normalizeGroupMemberUid(id) === normTarget)
+              ? prevAdmins
+              : [...prevAdmins, member.id]
+            : prevAdmins.filter((id) => normalizeGroupMemberUid(id) !== normTarget);
+          const nextMembers = prev.members.map((m) =>
+            normalizeGroupMemberUid(m.id) === normTarget
+              ? { ...m, role: promote ? "Phó nhóm" : "Thành viên" }
+              : m,
+          );
+          return {
+            ...prev,
+            admin_ids: nextAdmins,
+            members: nextMembers,
+          };
+        });
+        setDetailsRefreshTick((n) => n + 1);
+        showSocialNotice(
+          tRef.current(
+            promote ? "groupPromoteDeputySuccess" : "groupDemoteDeputySuccess",
+            { name: member.name },
+          ),
+          "success",
+        );
+      } catch (err) {
+        const clean =
+          String(err).replace(/^Error:\s*/i, "").trim() ||
+          tRef.current("groupDeputyActionFailed");
+        showSocialNotice(clean, "error");
+      } finally {
+        deputyBusyRef.current = null;
+        setDeputyBusyUid(null);
+      }
+    },
+    [showSocialNotice],
+  );
+
+  const handleRenameGroup = useCallback(
+    async (groupId: string, nextName: string) => {
+      const res = await bridge.groupRename(groupId, nextName);
+      if (!res.ok) {
+        throw new Error(res.message?.trim() || tRef.current("groupAdminSettingsSaveError"));
+      }
+      const cleanName = nextName.trim();
+      threadsRef.current = threadsRef.current.map((th) =>
+        th.id === groupId ? { ...th, title: cleanName } : th,
+      );
+      setThreads((prev) =>
+        prev.map((th) => (th.id === groupId ? { ...th, title: cleanName } : th)),
+      );
+      setDetailsRefreshTick((n) => n + 1);
+      scheduleRefreshLocalThreads(true);
+      showSocialNotice(tRef.current("groupRenamedSuccess", { name: cleanName }), "success");
+    },
+    [scheduleRefreshLocalThreads, showSocialNotice],
+  );
+
+  const handleChangeGroupAvatar = useCallback(
+    async (groupId: string, file: File) => {
+      const avatarBase64 = await fileToBase64Payload(file);
+      if (!avatarBase64) {
+        throw new Error(tRef.current("groupAdminAvatarEmptyError"));
+      }
+      const res = await bridge.groupChangeAvatar(groupId, avatarBase64);
+      if (!res.ok) {
+        throw new Error(res.message?.trim() || tRef.current("groupAdminSettingsSaveError"));
+      }
+      setDetailsRefreshTick((n) => n + 1);
+      scheduleRefreshLocalThreads(true);
+      showSocialNotice(tRef.current("groupAvatarUpdatedSuccess"), "success");
+    },
+    [scheduleRefreshLocalThreads, showSocialNotice],
+  );
+
+  const handleUpdateGroupSettings = useCallback(
+    async (groupId: string, next: GroupAdminSettings) => {
+      const res = await bridge.groupUpdateSettings(groupId, next);
+      if (!res.ok) {
+        throw new Error(res.message?.trim() || tRef.current("groupAdminSettingsSaveError"));
+      }
+      setThreadDetails((prev) =>
+        prev && prev.thread_id === groupId ? { ...prev, settings: { ...next } } : prev,
+      );
+    },
+    [],
+  );
+
+  const handleLoadPendingMembers = useCallback(
+    (groupId: string) => bridge.groupListPendingMembers(groupId),
+    [],
+  );
+
+  const handleReviewPendingMembers = useCallback(
+    async (groupId: string, memberIds: string[], approve: boolean) => {
+      const res = await bridge.groupReviewPendingMembers(groupId, memberIds, approve);
+      const anyApproved =
+        approve && res.items.some((item) => Boolean(item.ok) || item.status === 0);
+      if (anyApproved) {
+        setGroupMembersCache((prev) => {
+          if (!(groupId in prev)) return prev;
+          const next = { ...prev };
+          delete next[groupId];
+          return next;
+        });
+        setDetailsRefreshTick((n) => n + 1);
+      }
+      return res;
+    },
+    [],
+  );
+
+  const handleGetGroupLinkDetail = useCallback(
+    (groupId: string) => bridge.groupGetLinkDetail(groupId),
+    [],
+  );
+
+  const handleEnableGroupLink = useCallback(
+    (groupId: string) => bridge.groupEnableLink(groupId),
+    [],
+  );
+
+  const handleDisableGroupLink = useCallback(async (groupId: string) => {
+    const res = await bridge.groupDisableLink(groupId);
+    if (!res.ok) {
+      throw new Error(res.message?.trim() || tRef.current("groupAdminLinkLoadError"));
+    }
+  }, []);
+
   handleCaptureScreenRef.current = () => {
     void handleCaptureScreen();
   };
@@ -9053,6 +9412,23 @@ export default function App() {
                 void refreshThreadsSilently();
               }
             }}
+          />
+        </Suspense>
+      )}
+
+      {authed && createGroupOpen && (
+        <Suspense fallback={null}>
+          <CreateGroupModal
+            open={createGroupOpen}
+            isLocked={effectiveLocked}
+            myUid={myProfile?.uid}
+            candidates={createGroupCandidates}
+            defaultCountryCode={lang === "ko" ? "82" : "84"}
+            onFindUserByPhone={(phone, countryCode) => bridge.findUserByPhone(phone, countryCode)}
+            onCreateGroup={(payload) => bridge.groupCreate(payload)}
+            onCreated={handleGroupCreated}
+            onClose={() => setCreateGroupOpen(false)}
+            labels={createGroupLabels}
           />
         </Suspense>
       )}
@@ -9993,6 +10369,16 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => setCreateGroupOpen(true)}
+              title={t("createGroupBtnTitle")}
+              aria-label={t("createGroupBtnTitle")}
+              className="hover-menu flex h-9 w-9 items-center justify-center rounded-xl transition"
+              style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+            >
+              <UsersRound className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
               onClick={() => setFriendRequestsOpen(true)}
               title={t("friendRequestsMenu")}
               className="hover-menu relative flex h-9 w-9 items-center justify-center rounded-xl transition"
@@ -10068,6 +10454,16 @@ export default function App() {
                 style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
               >
                 <UserPlus className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setCreateGroupOpen(true)}
+                title={t("createGroupBtnTitle")}
+                aria-label={t("createGroupBtnTitle")}
+                className="hover-menu shrink-0 rounded-lg p-2 transition"
+                style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+              >
+                <UsersRound className="h-4 w-4" />
               </button>
               <button
                 type="button"
@@ -12204,8 +12600,12 @@ export default function App() {
                     const myUid = myProfile?.uid?.trim() || "";
                     const groupCreatorId = activeThreadDetails.creator_id?.trim() || "";
                     const groupAdminIds = activeThreadDetails.admin_ids ?? [];
-                    const isSelfCreator = Boolean(myUid && groupCreatorId && myUid === groupCreatorId);
-                    const isSelfAdmin = Boolean(myUid && groupAdminIds.includes(myUid));
+                    const groupPerms = computeGroupPermissions(
+                      myUid,
+                      groupCreatorId,
+                      groupAdminIds,
+                      activeThreadDetails.settings ?? null,
+                    );
                     const mq = drawerMemberQuery.trim();
                     const shownMembers = mq
                       ? activeThreadDetails.members.filter((mem) =>
@@ -12240,17 +12640,32 @@ export default function App() {
                         )}
                       <div className="max-h-48 space-y-1.5 overflow-y-auto">
                         {shownMembers.map((mem) => {
-                          const memberIsCreator = Boolean(groupCreatorId && mem.id === groupCreatorId);
-                          const memberIsAdmin = groupAdminIds.includes(mem.id);
-                          const canKick = Boolean(
-                            myUid &&
-                              mem.id !== myUid &&
-                              (isSelfCreator || (isSelfAdmin && !memberIsCreator && !memberIsAdmin)),
+                          const canPromote = canPromoteMember(
+                            groupPerms,
+                            mem.id,
+                            myUid,
+                            groupCreatorId,
+                            groupAdminIds,
                           );
+                          const canDemote = canDemoteMember(
+                            groupPerms,
+                            mem.id,
+                            myUid,
+                            groupCreatorId,
+                            groupAdminIds,
+                          );
+                          const canKick = canKickMember(
+                            groupPerms,
+                            mem.id,
+                            myUid,
+                            groupCreatorId,
+                            groupAdminIds,
+                          );
+                          const isRowDeputyBusy = deputyBusyUid === mem.id;
                           return (
                             <div
                               key={mem.id}
-                              className="hover-menu flex w-full items-center gap-1.5 rounded-lg px-1.5 py-1 transition"
+                              className="hover-menu flex w-full items-center gap-1 rounded-lg px-1.5 py-1 transition"
                             >
                               <button
                                 type="button"
@@ -12274,15 +12689,50 @@ export default function App() {
                                   )}
                                 </div>
                               </button>
+                              {canPromote && (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(deputyBusyUid) || kickBusy || effectiveLocked}
+                                  onClick={() => void handleToggleGroupDeputy(activeThread.id, mem, true)}
+                                  title={t("groupPromoteDeputyTitle")}
+                                  aria-label={t("groupPromoteDeputyTitle")}
+                                  className="hover-menu shrink-0 rounded-md p-1.5 transition disabled:opacity-50"
+                                  style={{ color: "var(--accent)" }}
+                                >
+                                  {isRowDeputyBusy ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <ShieldPlus className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                              )}
+                              {canDemote && (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(deputyBusyUid) || kickBusy || effectiveLocked}
+                                  onClick={() => void handleToggleGroupDeputy(activeThread.id, mem, false)}
+                                  title={t("groupDemoteDeputyTitle")}
+                                  aria-label={t("groupDemoteDeputyTitle")}
+                                  className="hover-menu shrink-0 rounded-md p-1.5 transition disabled:opacity-50"
+                                  style={{ color: "var(--text-secondary)" }}
+                                >
+                                  {isRowDeputyBusy ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <ShieldMinus className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                              )}
                               {canKick && (
                                 <button
                                   type="button"
-                                  disabled={kickBusy}
+                                  disabled={kickBusy || isRowDeputyBusy || effectiveLocked}
                                   onClick={() => {
                                     setKickError(null);
                                     setKickTarget({ groupId: activeThread.id, member: mem });
                                   }}
                                   title={t("groupKickMemberTitle")}
+                                  aria-label={t("groupKickMemberTitle")}
                                   className="shrink-0 rounded-md p-1.5 text-rose-500 transition hover:bg-rose-500/15 disabled:opacity-50"
                                 >
                                   <UserMinus className="h-3.5 w-3.5" />
@@ -12298,6 +12748,39 @@ export default function App() {
                 ) : (
                   <div className="text-[13px] opacity-60">{t("noMembersList")}</div>
                 )}
+                {activeThreadDetails && (() => {
+                  const drawerPerms = computeGroupPermissions(
+                    myProfile?.uid?.trim() || "",
+                    activeThreadDetails.creator_id?.trim() || "",
+                    activeThreadDetails.admin_ids ?? [],
+                    activeThreadDetails.settings ?? null,
+                  );
+                  if (!drawerPerms.canEditInfo && !drawerPerms.isLeaderOrDeputy) return null;
+                  return (
+                    <div className="mt-3">
+                      <Suspense fallback={null}>
+                        <GroupAdminPanel
+                          groupId={activeThread.id}
+                          groupTitle={activeThread.title}
+                          isLocked={effectiveLocked}
+                          canEditInfo={drawerPerms.canEditInfo}
+                          isLeaderOrDeputy={drawerPerms.isLeaderOrDeputy}
+                          settings={activeThreadDetails.settings ?? null}
+                          onRenameGroup={handleRenameGroup}
+                          onChangeAvatar={handleChangeGroupAvatar}
+                          onUpdateSettings={handleUpdateGroupSettings}
+                          onLoadPendingMembers={handleLoadPendingMembers}
+                          onReviewPendingMembers={handleReviewPendingMembers}
+                          onGetLinkDetail={handleGetGroupLinkDetail}
+                          onEnableLink={handleEnableGroupLink}
+                          onDisableLink={handleDisableGroupLink}
+                          onCopyLink={copyTextReliable}
+                          labels={groupAdminLabels}
+                        />
+                      </Suspense>
+                    </div>
+                  );
+                })()}
               </div>
             )}
 

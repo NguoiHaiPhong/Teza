@@ -1,19 +1,28 @@
-//! User profiles, phone lookup, friend requests/blocking, and group membership commands.
+//! User profiles, phone lookup, friend requests/blocking, and group membership/administration commands.
 
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter, State};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex;
+use zalo_core::chat::groups::{
+    self, validate_group_avatar_bytes, validate_group_name, MAX_GROUP_AVATAR_BYTES,
+};
 use zalo_core::chat::parser::clean_group_id;
 use zalo_core::chat::threads;
 use zalo_core::chat::{
-    AddGroupMembersResultDto, FolderFilter, FriendActionResultDto, FriendRequestsListDto,
-    KickGroupMembersResultDto, LeaveGroupResultDto, UserProfileDto,
+    AddGroupMembersResultDto, CreateGroupResultDto, FolderFilter, FriendActionResultDto,
+    FriendRequestsListDto, GroupActionResultDto, GroupDeputyResultDto, GroupLinkDetailDto,
+    GroupSettingsDto, KickGroupMembersResultDto, LeaveGroupResultDto,
+    PendingGroupMembersResultDto, ReviewPendingMembersResultDto, ThreadDto, ThreadKind,
+    UserProfileDto,
 };
 use zalo_core::session::Session;
 use zalo_core::store::MessageStore;
 
-use crate::runtime::{clear_expired_session, expired_code, AppState, SocialWsEventDto};
+use crate::runtime::{
+    chrono_now_ms, clear_expired_session, expired_code, AppState, SocialWsEventDto,
+};
 
 #[tauri::command]
 pub(crate) async fn user_get_profile(
@@ -202,21 +211,35 @@ pub(crate) async fn map_social_call_error(
 
 pub(crate) fn spawn_best_effort_threads_refresh(
     app: AppHandle,
+    auth_epoch: u64,
     sess_arc: Arc<Mutex<Session>>,
     store_arc: Arc<Mutex<MessageStore>>,
     active_thread_arc: Arc<Mutex<Option<String>>>,
 ) {
     tauri::async_runtime::spawn(async move {
+        let is_same_epoch = || {
+            app.try_state::<AppState>()
+                .is_some_and(|st| st.account.current_epoch() == auth_epoch)
+        };
+        if !is_same_epoch() {
+            return;
+        }
         let sess_snapshot = {
             let sess = sess_arc.lock().await;
-            if !sess.is_authenticated() {
+            if !is_same_epoch() || !sess.is_authenticated() {
                 return;
             }
             sess.clone_shallow()
         };
         if let Ok(remote) = threads::sync_threads_full(&sess_snapshot).await {
+            if !is_same_epoch() {
+                return;
+            }
             let inserted_last_msgs = {
                 let mut store = store_arc.lock().await;
+                if !is_same_epoch() {
+                    return;
+                }
                 for t in &remote.threads {
                     let remote_read_authoritative = remote.is_remote_read_authoritative(&t.id);
                     let _ = store.upsert_thread_synced_with_read_state(
@@ -229,8 +252,14 @@ pub(crate) fn spawn_best_effort_threads_refresh(
                     .insert_missing_messages_batch(&remote.last_messages)
                     .unwrap_or_default()
             };
+            if !is_same_epoch() {
+                return;
+            }
             if !inserted_last_msgs.is_empty() {
                 let active_tid = active_thread_arc.lock().await.clone();
+                if !is_same_epoch() {
+                    return;
+                }
                 if let Some(active) = active_tid.as_deref() {
                     for msg in &inserted_last_msgs {
                         if msg.thread_id == active {
@@ -238,6 +267,9 @@ pub(crate) fn spawn_best_effort_threads_refresh(
                         }
                     }
                 }
+            }
+            if !is_same_epoch() {
+                return;
             }
             let _ = app.emit("core://threads-updated", ());
         }
@@ -280,13 +312,14 @@ pub(crate) async fn friend_send_request(
 ) -> Result<FriendActionResultDto, String> {
     let clean_uid = validate_social_user_id(&user_id)?;
     let clean_msg = normalize_friend_request_message(message.as_deref());
+    let account_epoch = state.account.current_epoch();
     let sess_snapshot = require_authenticated_session(&state).await?;
     let res =
         match threads::send_friend_request(&sess_snapshot, &clean_uid, clean_msg.as_deref()).await {
             Ok(r) => r,
             Err(e) => return Err(map_social_call_error(&app, &state, e).await),
         };
-    if res.auto_accepted {
+    if res.auto_accepted && state.account.current_epoch() == account_epoch {
         let _ = app.emit(
             "core://social-event",
             &SocialWsEventDto {
@@ -298,11 +331,12 @@ pub(crate) async fn friend_send_request(
         );
         spawn_best_effort_threads_refresh(
             app,
+            account_epoch,
             state.session.clone(),
             state.store.clone(),
             state.active_thread_id.clone(),
         );
-    } else if res.ok && !res.already_friends {
+    } else if res.ok && !res.already_friends && state.account.current_epoch() == account_epoch {
         let _ = app.emit(
             "core://social-event",
             &SocialWsEventDto {
@@ -323,12 +357,13 @@ pub(crate) async fn friend_accept_request(
     user_id: String,
 ) -> Result<FriendActionResultDto, String> {
     let clean_uid = validate_social_user_id(&user_id)?;
+    let account_epoch = state.account.current_epoch();
     let sess_snapshot = require_authenticated_session(&state).await?;
     let res = match threads::accept_friend_request(&sess_snapshot, &clean_uid).await {
         Ok(r) => r,
         Err(e) => return Err(map_social_call_error(&app, &state, e).await),
     };
-    if res.ok {
+    if res.ok && state.account.current_epoch() == account_epoch {
         let _ = app.emit(
             "core://social-event",
             &SocialWsEventDto {
@@ -340,6 +375,7 @@ pub(crate) async fn friend_accept_request(
         );
         spawn_best_effort_threads_refresh(
             app,
+            account_epoch,
             state.session.clone(),
             state.store.clone(),
             state.active_thread_id.clone(),
@@ -550,4 +586,462 @@ pub(crate) async fn group_kick_members(
         );
     }
     Ok(res)
+}
+
+pub(crate) fn normalize_group_create_member_ids(
+    member_ids: &[String],
+    self_uid: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let clean_self = self_uid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.split('_').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0");
+    let mut out = Vec::new();
+    for raw in member_ids {
+        let uid = raw.trim().split('_').next().unwrap_or("").trim();
+        if uid.is_empty() || uid == "0" {
+            continue;
+        }
+        if clean_self == Some(uid) {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == uid) {
+            out.push(uid.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Err("Vui lòng chọn ít nhất 1 thành viên để tạo nhóm".into());
+    }
+    Ok(out)
+}
+
+pub(crate) fn normalize_group_action_member_ids(
+    member_ids: &[String],
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for raw in member_ids {
+        let uid = raw.trim().split('_').next().unwrap_or("").trim();
+        if uid.is_empty() || uid == "0" {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == uid) {
+            out.push(uid.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Err("Vui lòng chọn ít nhất 1 thành viên".into());
+    }
+    Ok(out)
+}
+
+pub(crate) fn validate_group_name_input(raw: &str) -> Result<String, String> {
+    validate_group_name(raw).map_err(|e| e.to_string())
+}
+
+pub(crate) fn decode_group_avatar_base64(raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Ảnh đại diện nhóm trống".into());
+    }
+    let b64_slice = if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        let (meta, payload) = trimmed[5..]
+            .split_once(',')
+            .ok_or_else(|| "Định dạng ảnh đại diện base64 không hợp lệ".to_string())?;
+        if !meta.trim().to_ascii_lowercase().ends_with(";base64") {
+            return Err("Chỉ hỗ trợ ảnh đại diện dạng base64".into());
+        }
+        payload.trim()
+    } else {
+        trimmed
+    };
+    if b64_slice.is_empty() {
+        return Err("Ảnh đại diện nhóm trống".into());
+    }
+
+    let cleaned: std::borrow::Cow<'_, str> = if b64_slice.bytes().any(|b| b.is_ascii_whitespace()) {
+        std::borrow::Cow::Owned(
+            b64_slice
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(b64_slice)
+    };
+
+    let max_b64_len = MAX_GROUP_AVATAR_BYTES.div_ceil(3).saturating_mul(4);
+    if cleaned.len() > max_b64_len {
+        return Err("Ảnh đại diện nhóm vượt quá giới hạn 10 MB".into());
+    }
+    let bytes = B64
+        .decode(cleaned.as_bytes())
+        .map_err(|_| "Không giải mã được dữ liệu ảnh base64".to_string())?;
+    validate_group_avatar_bytes(&bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+#[tauri::command]
+pub(crate) async fn group_create(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: Option<String>,
+    member_ids: Vec<String>,
+    avatar_base64: Option<String>,
+) -> Result<CreateGroupResultDto, String> {
+    let clean_name = match name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(n) => Some(validate_group_name_input(n)?),
+        None => None,
+    };
+    let avatar_bytes = match avatar_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(decode_group_avatar_base64(raw)?),
+        None => None,
+    };
+    let account_epoch = state.account.current_epoch();
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    let my_uid = (!sess_snapshot.profile.uid.trim().is_empty())
+        .then_some(sess_snapshot.profile.uid.as_str());
+    let clean_members = normalize_group_create_member_ids(&member_ids, my_uid)?;
+
+    let res = match groups::create_group(
+        &sess_snapshot,
+        clean_name.as_deref(),
+        &clean_members,
+        avatar_bytes.as_deref(),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+    };
+
+    if state.account.current_epoch() == account_epoch && !res.group_id.is_empty() {
+        let title = clean_name
+            .clone()
+            .unwrap_or_else(|| format!("Nhóm {}", res.group_id));
+        let now_ms = chrono_now_ms();
+        let initial_thread = ThreadDto {
+            id: res.group_id.clone(),
+            title,
+            avatar: String::new(),
+            kind: ThreadKind::Group,
+            last_preview: String::new(),
+            last_ts: now_ms,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+        };
+        {
+            let store = state.store.lock().await;
+            if state.account.current_epoch() != account_epoch {
+                return Ok(res);
+            }
+            let _ = store.upsert_thread(&initial_thread);
+        }
+        if state.account.current_epoch() != account_epoch {
+            return Ok(res);
+        }
+        let _ = app.emit("core://threads-updated", ());
+        spawn_best_effort_threads_refresh(
+            app,
+            account_epoch,
+            state.session.clone(),
+            state.store.clone(),
+            state.active_thread_id.clone(),
+        );
+    }
+
+    Ok(res)
+}
+
+#[tauri::command]
+pub(crate) async fn group_rename(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    name: String,
+) -> Result<GroupActionResultDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let clean_name = validate_group_name_input(&name)?;
+    let account_epoch = state.account.current_epoch();
+    let sess_snapshot = require_authenticated_session(&state).await?;
+
+    let res = match groups::rename_group(&sess_snapshot, &clean_gid, &clean_name).await {
+        Ok(r) => r,
+        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+    };
+
+    if res.ok && state.account.current_epoch() == account_epoch {
+        {
+            let store = state.store.lock().await;
+            if state.account.current_epoch() != account_epoch {
+                return Ok(res);
+            }
+            let updated = store
+                .upsert_thread_profile_meta(&clean_gid, &clean_name, "")
+                .unwrap_or(false);
+            let raw_trimmed = group_id.trim();
+            if !updated && !raw_trimmed.is_empty() && raw_trimmed != clean_gid {
+                let _ = store.upsert_thread_profile_meta(raw_trimmed, &clean_name, "");
+            }
+        }
+        if state.account.current_epoch() != account_epoch {
+            return Ok(res);
+        }
+        let _ = app.emit("core://threads-updated", ());
+        spawn_best_effort_threads_refresh(
+            app,
+            account_epoch,
+            state.session.clone(),
+            state.store.clone(),
+            state.active_thread_id.clone(),
+        );
+    }
+
+    Ok(res)
+}
+
+#[tauri::command]
+pub(crate) async fn group_change_avatar(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    avatar_base64: String,
+) -> Result<GroupActionResultDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let bytes = decode_group_avatar_base64(&avatar_base64)?;
+    let account_epoch = state.account.current_epoch();
+    let sess_snapshot = require_authenticated_session(&state).await?;
+
+    let res = match groups::change_group_avatar_bytes(&sess_snapshot, &clean_gid, &bytes).await {
+        Ok(r) => r,
+        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+    };
+
+    if res.ok && state.account.current_epoch() == account_epoch {
+        spawn_best_effort_threads_refresh(
+            app,
+            account_epoch,
+            state.session.clone(),
+            state.store.clone(),
+            state.active_thread_id.clone(),
+        );
+    }
+
+    Ok(res)
+}
+
+#[tauri::command]
+pub(crate) async fn group_add_deputy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    member_ids: Vec<String>,
+) -> Result<GroupDeputyResultDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let clean_members = normalize_group_action_member_ids(&member_ids)?;
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    match groups::add_group_deputy(&sess_snapshot, &clean_gid, &clean_members).await {
+        Ok(r) => Ok(r),
+        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn group_remove_deputy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    member_ids: Vec<String>,
+) -> Result<GroupDeputyResultDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let clean_members = normalize_group_action_member_ids(&member_ids)?;
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    match groups::remove_group_deputy(&sess_snapshot, &clean_gid, &clean_members).await {
+        Ok(r) => Ok(r),
+        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn group_update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    settings: GroupSettingsDto,
+) -> Result<GroupActionResultDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    match groups::update_group_settings(&sess_snapshot, &clean_gid, &settings).await {
+        Ok(r) => Ok(r),
+        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn group_list_pending_members(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<PendingGroupMembersResultDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    match groups::get_pending_group_members(&sess_snapshot, &clean_gid).await {
+        Ok(r) => Ok(r),
+        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn group_review_pending_members(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    member_ids: Vec<String>,
+    approve: bool,
+) -> Result<ReviewPendingMembersResultDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let clean_members = normalize_group_action_member_ids(&member_ids)?;
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    match groups::review_pending_members(&sess_snapshot, &clean_gid, &clean_members, approve).await
+    {
+        Ok(r) => Ok(r),
+        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn group_get_link_detail(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<GroupLinkDetailDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    match groups::get_group_link_detail(&sess_snapshot, &clean_gid).await {
+        Ok(r) => Ok(r),
+        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn group_enable_link(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<GroupLinkDetailDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    match groups::enable_group_link(&sess_snapshot, &clean_gid).await {
+        Ok(r) => Ok(r),
+        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn group_disable_link(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<GroupActionResultDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    match groups::disable_group_link(&sess_snapshot, &clean_gid).await {
+        Ok(r) => Ok(r),
+        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_create_member_id_normalization_excludes_self_and_dedups() {
+        let cleaned = normalize_group_create_member_ids(
+            &[
+                " 111_0 ".to_string(),
+                "999_0".to_string(),
+                "222".to_string(),
+                "111".to_string(),
+                "0".to_string(),
+                "".to_string(),
+            ],
+            Some("999_1"),
+        )
+        .unwrap();
+        assert_eq!(cleaned, vec!["111", "222"]);
+
+        assert!(normalize_group_create_member_ids(&["999".to_string()], Some("999")).is_err());
+        assert!(normalize_group_create_member_ids(&[], Some("999")).is_err());
+        assert!(normalize_group_create_member_ids(&["0".to_string(), "  ".to_string()], None).is_err());
+    }
+
+    #[test]
+    fn group_action_member_id_and_name_validation() {
+        let cleaned = normalize_group_action_member_ids(&[
+            " 101_0 ".to_string(),
+            "202".to_string(),
+            "101".to_string(),
+            "0".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(cleaned, vec!["101", "202"]);
+        assert!(normalize_group_action_member_ids(&[]).is_err());
+        assert!(normalize_group_action_member_ids(&["  ".to_string(), "_0".to_string()]).is_err());
+
+        assert_eq!(validate_group_name_input("  Nhóm Dev  ").unwrap(), "Nhóm Dev");
+        assert!(validate_group_name_input("").is_err());
+        assert!(validate_group_name_input("   ").is_err());
+        assert!(validate_group_name_input(&"x".repeat(101)).is_err());
+    }
+
+    #[test]
+    fn decode_group_avatar_base64_validates_prefix_magic_and_size() {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&[0, 0, 0, 13]);
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&128_u32.to_be_bytes());
+        png.extend_from_slice(&128_u32.to_be_bytes());
+        let encoded = B64.encode(&png);
+
+        assert_eq!(decode_group_avatar_base64(&encoded).unwrap(), png);
+        assert_eq!(
+            decode_group_avatar_base64(&format!("data:image/png;base64,{encoded}")).unwrap(),
+            png
+        );
+        assert_eq!(
+            decode_group_avatar_base64(&format!("  DATA:image/png;BASE64, {encoded}\n ")).unwrap(),
+            png
+        );
+
+        // Non-image bytes (SVG) rejected.
+        let svg_b64 = B64.encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>");
+        assert!(decode_group_avatar_base64(&svg_b64).is_err());
+        assert!(decode_group_avatar_base64(&format!("data:image/svg+xml;base64,{svg_b64}")).is_err());
+
+        // Malformed / non-base64 data URLs / empty rejected.
+        assert!(decode_group_avatar_base64("").is_err());
+        assert!(decode_group_avatar_base64("data:image/png,abc").is_err());
+        assert!(decode_group_avatar_base64("not-valid-base64!!!").is_err());
+
+        // Oversized (> 10 MiB) rejected before decoding.
+        let huge = "A".repeat(MAX_GROUP_AVATAR_BYTES.div_ceil(3) * 4 + 4);
+        assert!(decode_group_avatar_base64(&huge).is_err());
+    }
 }

@@ -980,6 +980,7 @@ pub(crate) async fn thread_get_details(
     let mut members = Vec::new();
     let mut creator_id = String::new();
     let mut admin_ids = Vec::new();
+    let mut settings = None;
     if kind == ThreadKind::Group {
         let sess_snapshot = {
             let sess = state.session.lock().await;
@@ -993,6 +994,7 @@ pub(crate) async fn thread_get_details(
                 members = details.members;
                 creator_id = details.creator_id;
                 admin_ids = details.admin_ids;
+                settings = details.settings;
             }
         }
     }
@@ -1003,6 +1005,7 @@ pub(crate) async fn thread_get_details(
         members,
         creator_id,
         admin_ids,
+        settings,
         media_items,
         file_items,
         link_items,

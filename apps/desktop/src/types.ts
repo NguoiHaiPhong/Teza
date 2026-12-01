@@ -127,11 +127,24 @@ export interface ThreadMemberDto {
   role: string;
 }
 
+export interface GroupSettingsDto {
+  block_name: boolean;
+  sign_admin_msg: boolean;
+  set_topic_only: boolean;
+  enable_msg_history: boolean;
+  join_appr: boolean;
+  lock_create_post: boolean;
+  lock_create_poll: boolean;
+  lock_send_msg: boolean;
+  lock_view_member: boolean;
+}
+
 export interface ThreadDetailsDto {
   thread_id: string;
   total_members: number | null;
   creator_id?: string;
   admin_ids?: string[];
+  settings?: GroupSettingsDto | null;
   members: ThreadMemberDto[];
   media_items: MessageDto[];
   file_items: MessageDto[];
@@ -693,6 +706,62 @@ export interface KickGroupMembersResultDto {
   removed: string[];
   failed: string[];
   message: string;
+}
+
+export interface CreateGroupResultDto {
+  group_id: string;
+  group_type: number;
+  success_members: string[];
+  error_members: string[];
+  avatar_updated: boolean;
+  avatar_warning?: string | null;
+  message: string;
+}
+
+export interface GroupActionResultDto {
+  ok: boolean;
+  group_id: string;
+  message: string;
+}
+
+export interface GroupDeputyResultDto {
+  ok: boolean;
+  group_id: string;
+  member_ids: string[];
+  message: string;
+}
+
+export interface PendingGroupMemberDto {
+  uid: string;
+  display_name: string;
+  avatar: string;
+}
+
+export interface PendingGroupMembersResultDto {
+  group_id: string;
+  time: number;
+  users: PendingGroupMemberDto[];
+}
+
+export interface PendingReviewItemResultDto {
+  uid: string;
+  status: number;
+  ok: boolean;
+  message: string;
+}
+
+export interface ReviewPendingMembersResultDto {
+  group_id: string;
+  approved: boolean;
+  items: PendingReviewItemResultDto[];
+  message: string;
+}
+
+export interface GroupLinkDetailDto {
+  group_id: string;
+  enabled: boolean;
+  link: string;
+  expiration_date: number;
 }
 
 export interface SocialWsEventDto {

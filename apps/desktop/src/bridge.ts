@@ -30,6 +30,7 @@ import type {
   CallStateDto,
   ChatFolderDto,
   CreateApiClientInput,
+  CreateGroupResultDto,
   CreateScheduledMessageInput,
   CreatedApiClientDto,
   DraftTranslateTone,
@@ -46,6 +47,10 @@ import type {
   GDriveStorageOverviewDto,
   GDriveThreadUsageDto,
   GifItem,
+  GroupActionResultDto,
+  GroupDeputyResultDto,
+  GroupLinkDetailDto,
+  GroupSettingsDto,
   KickGroupMembersResultDto,
   LeaveGroupResultDto,
   LocalApiConfigDto,
@@ -56,10 +61,14 @@ import type {
   MessagesAroundResult,
   NotifyToastPayload,
   OutgoingMention,
+  PendingGroupMemberDto,
+  PendingGroupMembersResultDto,
+  PendingReviewItemResultDto,
   PollDto,
   RelayConfigSummary,
   RelayConfigUpdate,
   RelayTestResult,
+  ReviewPendingMembersResultDto,
   SavedFileResultDto,
   ScheduledMessageDto,
   ScreenCaptureDto,
@@ -726,6 +735,37 @@ const DEMO_GROUP_MEMBERS: Record<
     ],
   },
 };
+const DEFAULT_DEMO_GROUP_SETTINGS: GroupSettingsDto = {
+  block_name: false,
+  sign_admin_msg: false,
+  set_topic_only: false,
+  enable_msg_history: true,
+  join_appr: false,
+  lock_create_post: false,
+  lock_create_poll: false,
+  lock_send_msg: false,
+  lock_view_member: false,
+};
+const DEMO_GROUP_SETTINGS: Record<string, GroupSettingsDto> = {
+  "grp-rust-vn": { ...DEFAULT_DEMO_GROUP_SETTINGS },
+};
+const DEMO_GROUP_PENDING: Record<string, PendingGroupMemberDto[]> = {
+  "grp-rust-vn": [
+    {
+      uid: "u-pending-1",
+      display_name: "Lê Quỳnh Anh",
+      avatar: "",
+    },
+  ],
+};
+const DEMO_GROUP_LINKS: Record<string, GroupLinkDetailDto> = {
+  "grp-rust-vn": {
+    group_id: "grp-rust-vn",
+    enabled: false,
+    link: "",
+    expiration_date: 0,
+  },
+};
 const DEMO_SOCIAL_LISTENERS = new Set<(ev: SocialWsEventDto) => void>();
 
 function emitDemoSocialEvent(ev: SocialWsEventDto): void {
@@ -1063,11 +1103,15 @@ export const bridge = {
     if (!isTauri()) {
       const msgs = DEMO_MESSAGES[threadId] ?? [];
       const group = DEMO_GROUP_MEMBERS[threadId];
+      const groupSettings = group
+        ? { ...(DEMO_GROUP_SETTINGS[threadId] ?? DEFAULT_DEMO_GROUP_SETTINGS) }
+        : null;
       return {
         thread_id: threadId,
         total_members: group ? group.members.length : null,
         creator_id: group?.creator_id ?? "",
         admin_ids: group ? [...group.admin_ids] : [],
+        settings: groupSettings,
         members: group ? group.members.map((m) => ({ ...m })) : [],
         media_items: msgs.filter(
           (m) =>
@@ -3110,6 +3154,9 @@ export const bridge = {
       const idx = DEMO_THREADS.findIndex((t) => t.id === groupId);
       if (idx >= 0) DEMO_THREADS.splice(idx, 1);
       delete DEMO_GROUP_MEMBERS[groupId];
+      delete DEMO_GROUP_SETTINGS[groupId];
+      delete DEMO_GROUP_PENDING[groupId];
+      delete DEMO_GROUP_LINKS[groupId];
       emitDemoSocialEvent({
         kind: "group_left",
         thread_id: groupId,
@@ -3169,6 +3216,306 @@ export const bridge = {
       groupId,
       memberIds,
     });
+  },
+  async groupCreate(payload: {
+    name?: string | null;
+    memberIds: string[];
+    avatarBase64?: string | null;
+  }): Promise<CreateGroupResultDto> {
+    const cleanName = payload.name?.trim() || null;
+    const cleanAvatar = payload.avatarBase64?.trim() || null;
+    if (!isTauri()) {
+      const uniqueMembers: string[] = [];
+      const seen = new Set<string>(["me"]);
+      for (const rawId of payload.memberIds) {
+        const cleanId = rawId.trim();
+        if (!cleanId || seen.has(cleanId)) continue;
+        seen.add(cleanId);
+        uniqueMembers.push(cleanId);
+      }
+      if (uniqueMembers.length < 2) {
+        throw new Error("Cần chọn ít nhất 2 thành viên để tạo nhóm");
+      }
+      if (cleanName && cleanName.length > 100) {
+        throw new Error("Tên nhóm tối đa 100 ký tự");
+      }
+      const now = Date.now();
+      const groupId = `grp-demo-${now}`;
+      const memberDtos: ThreadMemberDto[] = [
+        { id: "me", name: "Bạn", avatar: "", role: "Trưởng nhóm" },
+        ...uniqueMembers.map((uid) => {
+          const directThread = DEMO_THREADS.find((t) => t.id === uid);
+          const knownMember = Object.values(DEMO_GROUP_MEMBERS)
+            .flatMap((g) => g.members)
+            .find((m) => m.id === uid);
+          return {
+            id: uid,
+            name: directThread?.title || knownMember?.name || `Người dùng ${uid}`,
+            avatar: directThread?.avatar || knownMember?.avatar || "",
+            role: "Thành viên",
+          };
+        }),
+      ];
+      const derivedTitle =
+        cleanName ||
+        memberDtos
+          .slice(1, 4)
+          .map((m) => m.name)
+          .join(", ") ||
+        `Nhóm ${groupId}`;
+      const avatarDataUrl = cleanAvatar
+        ? cleanAvatar.startsWith("data:")
+          ? cleanAvatar
+          : `data:image/png;base64,${cleanAvatar}`
+        : "";
+      DEMO_THREADS.unshift({
+        id: groupId,
+        title: derivedTitle,
+        avatar: avatarDataUrl,
+        kind: "group",
+        last_preview: "",
+        last_ts: now,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false,
+        last_read_in_ts: 0,
+        peer_read_ts: 0,
+        muted_until_ts: 0,
+        is_archived: false,
+      });
+      DEMO_GROUP_MEMBERS[groupId] = {
+        creator_id: "me",
+        admin_ids: [],
+        members: memberDtos,
+      };
+      DEMO_GROUP_SETTINGS[groupId] = { ...DEFAULT_DEMO_GROUP_SETTINGS };
+      DEMO_GROUP_PENDING[groupId] = [];
+      DEMO_GROUP_LINKS[groupId] = {
+        group_id: groupId,
+        enabled: false,
+        link: "",
+        expiration_date: 0,
+      };
+      return {
+        group_id: groupId,
+        group_type: 1,
+        success_members: uniqueMembers,
+        error_members: [],
+        avatar_updated: Boolean(cleanAvatar),
+        avatar_warning: null,
+        message: "",
+      };
+    }
+    return invoke<CreateGroupResultDto>("group_create", {
+      name: cleanName,
+      memberIds: payload.memberIds,
+      avatarBase64: cleanAvatar,
+    });
+  },
+  async groupRename(groupId: string, name: string): Promise<GroupActionResultDto> {
+    if (!isTauri()) {
+      const cleanName = name.trim();
+      if (!cleanName) throw new Error("Tên nhóm không được để trống");
+      if (cleanName.length > 100) throw new Error("Tên nhóm tối đa 100 ký tự");
+      const thread = DEMO_THREADS.find((t) => t.id === groupId);
+      if (thread) {
+        thread.title = cleanName;
+      }
+      return {
+        ok: true,
+        group_id: groupId,
+        message: "",
+      };
+    }
+    return invoke<GroupActionResultDto>("group_rename", { groupId, name });
+  },
+  async groupChangeAvatar(groupId: string, avatarBase64: string): Promise<GroupActionResultDto> {
+    if (!isTauri()) {
+      const clean = avatarBase64.trim();
+      if (!clean) throw new Error("Dữ liệu ảnh đại diện nhóm trống");
+      const thread = DEMO_THREADS.find((t) => t.id === groupId);
+      if (thread) {
+        thread.avatar = clean.startsWith("data:") ? clean : `data:image/png;base64,${clean}`;
+      }
+      return {
+        ok: true,
+        group_id: groupId,
+        message: "",
+      };
+    }
+    return invoke<GroupActionResultDto>("group_change_avatar", { groupId, avatarBase64 });
+  },
+  async groupAddDeputy(groupId: string, memberIds: string[]): Promise<GroupDeputyResultDto> {
+    if (!isTauri()) {
+      const group = DEMO_GROUP_MEMBERS[groupId];
+      const updated: string[] = [];
+      if (group) {
+        for (const rawId of new Set(memberIds)) {
+          const uid = rawId.trim();
+          if (!uid || uid === group.creator_id) continue;
+          if (!group.admin_ids.includes(uid)) {
+            group.admin_ids.push(uid);
+          }
+          const member = group.members.find((m) => m.id === uid);
+          if (member) member.role = "Phó nhóm";
+          updated.push(uid);
+        }
+      } else {
+        updated.push(...new Set(memberIds.map((id) => id.trim()).filter(Boolean)));
+      }
+      return {
+        ok: true,
+        group_id: groupId,
+        member_ids: updated,
+        message: "",
+      };
+    }
+    return invoke<GroupDeputyResultDto>("group_add_deputy", { groupId, memberIds });
+  },
+  async groupRemoveDeputy(groupId: string, memberIds: string[]): Promise<GroupDeputyResultDto> {
+    if (!isTauri()) {
+      const group = DEMO_GROUP_MEMBERS[groupId];
+      const removedSet = new Set(memberIds.map((id) => id.trim()).filter(Boolean));
+      if (group) {
+        group.admin_ids = group.admin_ids.filter((id) => !removedSet.has(id));
+        for (const member of group.members) {
+          if (removedSet.has(member.id) && member.id !== group.creator_id) {
+            member.role = "Thành viên";
+          }
+        }
+      }
+      return {
+        ok: true,
+        group_id: groupId,
+        member_ids: [...removedSet],
+        message: "",
+      };
+    }
+    return invoke<GroupDeputyResultDto>("group_remove_deputy", { groupId, memberIds });
+  },
+  async groupUpdateSettings(
+    groupId: string,
+    settings: GroupSettingsDto,
+  ): Promise<GroupActionResultDto> {
+    if (!isTauri()) {
+      DEMO_GROUP_SETTINGS[groupId] = { ...settings };
+      return {
+        ok: true,
+        group_id: groupId,
+        message: "",
+      };
+    }
+    return invoke<GroupActionResultDto>("group_update_settings", { groupId, settings });
+  },
+  async groupListPendingMembers(groupId: string): Promise<PendingGroupMembersResultDto> {
+    if (!isTauri()) {
+      return {
+        group_id: groupId,
+        time: Date.now(),
+        users: (DEMO_GROUP_PENDING[groupId] ?? []).map((u) => ({ ...u })),
+      };
+    }
+    return invoke<PendingGroupMembersResultDto>("group_list_pending_members", { groupId });
+  },
+  async groupReviewPendingMembers(
+    groupId: string,
+    memberIds: string[],
+    approve: boolean,
+  ): Promise<ReviewPendingMembersResultDto> {
+    if (!isTauri()) {
+      const pendingList = DEMO_GROUP_PENDING[groupId] ?? [];
+      const remaining = [...pendingList];
+      const items: PendingReviewItemResultDto[] = [];
+      for (const rawId of new Set(memberIds)) {
+        const uid = rawId.trim();
+        if (!uid) continue;
+        const idx = remaining.findIndex((u) => u.uid === uid);
+        if (idx < 0) {
+          items.push({
+            uid,
+            status: 170,
+            ok: false,
+            message: "Yêu cầu không còn trong danh sách chờ duyệt.",
+          });
+          continue;
+        }
+        const [user] = remaining.splice(idx, 1);
+        if (approve) {
+          const group = DEMO_GROUP_MEMBERS[groupId];
+          if (group && !group.members.some((m) => m.id === user.uid)) {
+            group.members.push({
+              id: user.uid,
+              name: user.display_name || user.uid,
+              avatar: user.avatar || "",
+              role: "Thành viên",
+            });
+          }
+        }
+        items.push({
+          uid,
+          status: 0,
+          ok: true,
+          message: "",
+        });
+      }
+      DEMO_GROUP_PENDING[groupId] = remaining;
+      return {
+        group_id: groupId,
+        approved: approve,
+        items,
+        message: "",
+      };
+    }
+    return invoke<ReviewPendingMembersResultDto>("group_review_pending_members", {
+      groupId,
+      memberIds,
+      approve,
+    });
+  },
+  async groupGetLinkDetail(groupId: string): Promise<GroupLinkDetailDto> {
+    if (!isTauri()) {
+      const existing = DEMO_GROUP_LINKS[groupId];
+      if (existing) {
+        return { ...existing };
+      }
+      return {
+        group_id: groupId,
+        enabled: false,
+        link: "",
+        expiration_date: 0,
+      };
+    }
+    return invoke<GroupLinkDetailDto>("group_get_link_detail", { groupId });
+  },
+  async groupEnableLink(groupId: string): Promise<GroupLinkDetailDto> {
+    if (!isTauri()) {
+      const token = `${Math.random().toString(36).slice(2, 6)}${Date.now().toString(36).slice(-4)}`;
+      const next: GroupLinkDetailDto = {
+        group_id: groupId,
+        enabled: true,
+        link: `https://zalo.me/g/teza${token}`,
+        expiration_date: 0,
+      };
+      DEMO_GROUP_LINKS[groupId] = next;
+      return { ...next };
+    }
+    return invoke<GroupLinkDetailDto>("group_enable_link", { groupId });
+  },
+  async groupDisableLink(groupId: string): Promise<GroupActionResultDto> {
+    if (!isTauri()) {
+      DEMO_GROUP_LINKS[groupId] = {
+        group_id: groupId,
+        enabled: false,
+        link: "",
+        expiration_date: 0,
+      };
+      return {
+        ok: true,
+        group_id: groupId,
+        message: "",
+      };
+    }
+    return invoke<GroupActionResultDto>("group_disable_link", { groupId });
   },
   async onSocialEvent(handler: (ev: SocialWsEventDto) => void): Promise<() => void> {
     if (!isTauri()) {

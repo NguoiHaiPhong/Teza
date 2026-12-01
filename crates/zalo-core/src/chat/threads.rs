@@ -22,7 +22,7 @@ use crate::chat::{
 };
 use crate::session::{is_session_expired_code, Session, SessionError};
 
-fn ensure_not_expired(resp: &Value) -> Result<()> {
+pub(super) fn ensure_not_expired(resp: &Value) -> Result<()> {
     if let Some(code) = resp.get("error_code").and_then(Value::as_i64) {
         if is_session_expired_code(code) {
             return Err(SessionError::Expired { code }.into());
@@ -31,14 +31,14 @@ fn ensure_not_expired(resp: &Value) -> Result<()> {
     Ok(())
 }
 
-fn is_expired_err(err: &anyhow::Error) -> bool {
+pub(super) fn is_expired_err(err: &anyhow::Error) -> bool {
     matches!(
         err.downcast_ref::<SessionError>(),
         Some(SessionError::Expired { .. })
     )
 }
 
-fn obj(pairs: &[(&str, Value)]) -> Value {
+pub(super) fn obj(pairs: &[(&str, Value)]) -> Value {
     let mut m = Map::new();
     for (k, v) in pairs {
         m.insert((*k).to_string(), v.clone());
@@ -46,7 +46,7 @@ fn obj(pairs: &[(&str, Value)]) -> Value {
     Value::Object(m)
 }
 
-fn unwrap_data_str(mut resp: Value) -> Value {
+pub(super) fn unwrap_data_str(mut resp: Value) -> Value {
     if let Some(d_str) = resp.get("data").and_then(Value::as_str) {
         let trimmed = d_str.trim();
         if (trimmed.starts_with('{') && trimmed.ends_with('}'))
@@ -1956,13 +1956,13 @@ pub struct RemoteHistoryPage {
     pub error_code: i64,
 }
 
-fn value_as_i64(v: &Value) -> Option<i64> {
+pub(super) fn value_as_i64(v: &Value) -> Option<i64> {
     v.as_i64()
         .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
 }
 
-fn value_as_bool(v: &Value) -> Option<bool> {
+pub(super) fn value_as_bool(v: &Value) -> Option<bool> {
     v.as_bool()
         .or_else(|| value_as_i64(v).map(|n| n != 0))
         .or_else(|| match v.as_str().map(str::trim) {
@@ -3094,7 +3094,7 @@ pub async fn fetch_older_thread_history(
     )
 }
 
-fn clean_uid(raw: &str) -> String {
+pub(super) fn clean_uid(raw: &str) -> String {
     raw.trim()
         .split('_')
         .next()
@@ -3223,6 +3223,7 @@ pub fn build_group_details_from_info(
         members,
         creator_id,
         admin_ids,
+        settings: crate::chat::groups::parse_group_settings_from_info(info),
     }
 }
 
@@ -4160,7 +4161,7 @@ async fn get_across_hosts(
         .unwrap_or_else(|| anyhow::anyhow!("Không có máy chủ khả dụng cho {clean_path}")))
 }
 
-fn collect_id_list(v: Option<&Value>) -> Vec<String> {
+pub(super) fn collect_id_list(v: Option<&Value>) -> Vec<String> {
     let Some(val) = v else {
         return Vec::new();
     };
@@ -4259,7 +4260,7 @@ pub async fn add_group_members(
     Ok(parse_add_group_members_response(&resp, &clean_members))
 }
 
-fn protocol_service_hosts(session: &Session, svc: &str) -> Vec<String> {
+pub(super) fn protocol_service_hosts(session: &Session, svc: &str) -> Vec<String> {
     let profile_host = session.domains.profile.trim().trim_end_matches('/');
     let mut hosts = Vec::new();
     for raw in session.domains.candidates(svc) {
@@ -4283,7 +4284,7 @@ fn protocol_service_hosts(session: &Session, svc: &str) -> Vec<String> {
     hosts
 }
 
-async fn post_form_protocol_hosts(
+pub(super) async fn post_form_protocol_hosts(
     session: &Session,
     svc: &str,
     path: &str,
@@ -4316,7 +4317,7 @@ async fn post_form_protocol_hosts(
     Err(last_err)
 }
 
-async fn get_protocol_hosts(
+pub(super) async fn get_protocol_hosts(
     session: &Session,
     svc: &str,
     path: &str,
@@ -4349,7 +4350,7 @@ async fn get_protocol_hosts(
     Err(last_err)
 }
 
-fn unwrap_json_field(val: &Value) -> Option<Value> {
+pub(super) fn unwrap_json_field(val: &Value) -> Option<Value> {
     match val {
         Value::Object(_) | Value::Array(_) => Some(val.clone()),
         Value::String(s) => {

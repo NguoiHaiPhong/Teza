@@ -3637,7 +3637,7 @@ pub async fn send_voice_bytes(
     })
 }
 
-fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     // PNG
     if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);

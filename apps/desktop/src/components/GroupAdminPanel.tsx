@@ -1,0 +1,1815 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type CSSProperties,
+  type FormEvent,
+  type KeyboardEvent,
+  type MutableRefObject,
+} from "react";
+import {
+  AlertCircle,
+  Camera,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Link2,
+  Link2Off,
+  Loader2,
+  Pencil,
+  RefreshCw,
+  SlidersHorizontal,
+  UserCheck,
+  X,
+} from "lucide-react";
+import { isImeComposingEvent } from "../utils/searchNormalize";
+import { ThreadAvatar } from "./ThreadAvatar";
+
+const MAX_GROUP_NAME_LEN = 100;
+const MAX_AVATAR_BYTES = 10 * 1024 * 1024; // 10 MiB
+const COPIED_FEEDBACK_MS = 2000;
+
+const ALLOWED_AVATAR_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+]);
+
+const ALLOWED_AVATAR_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp", "gif"]);
+
+export interface GroupAdminSettings {
+  block_name: boolean;
+  sign_admin_msg: boolean;
+  set_topic_only: boolean;
+  enable_msg_history: boolean;
+  join_appr: boolean;
+  lock_create_post: boolean;
+  lock_create_poll: boolean;
+  lock_send_msg: boolean;
+  lock_view_member: boolean;
+}
+
+export interface GroupAdminPendingUser {
+  uid: string;
+  display_name: string;
+  avatar: string;
+}
+
+export interface GroupAdminReviewItem {
+  uid: string;
+  status: number;
+  ok: boolean;
+  message: string;
+}
+
+export interface GroupAdminLinkDetail {
+  group_id: string;
+  enabled: boolean;
+  link: string;
+  expiration_date: number;
+}
+
+export interface GroupAdminLabels {
+  panelAriaLabel: string;
+  renameGroupBtn: string;
+  changeAvatarBtn: string;
+  avatarInputAriaLabel: string;
+  renameInputPlaceholder: string;
+  renameInputAriaLabel: string;
+  renameSaveBtn: string;
+  renameCancelBtn: string;
+  renameEmptyError: string;
+  renameTooLongError: string;
+  renameSuccess: string;
+  avatarUploading: string;
+  avatarSuccess: string;
+  avatarEmptyError: string;
+  avatarTooLargeError: string;
+  avatarUnsupportedTypeError: string;
+  settingsSectionTitle: string;
+  settingsUnavailableHint: string;
+  settingJoinAppr: string;
+  settingLockSendMsg: string;
+  settingBlockName: string;
+  settingEnableMsgHistory: string;
+  settingSignAdminMsg: string;
+  settingLockCreatePoll: string;
+  settingLockCreatePost: string;
+  settingSetTopicOnly: string;
+  settingsSaveError: string;
+  noPermissionError: string;
+  pendingSectionTitle: string;
+  pendingRefreshAriaLabel: string;
+  pendingLoading: string;
+  pendingEmpty: string;
+  pendingApproveAllBtn: string;
+  pendingRejectAllBtn: string;
+  pendingApproveBtn: string;
+  pendingRejectBtn: string;
+  pendingApproveUserAriaLabel: string;
+  pendingRejectUserAriaLabel: string;
+  pendingApprovedSummary: string;
+  pendingRejectedSummary: string;
+  pendingAlreadyHandledSummary: string;
+  pendingFailedSummary: string;
+  pendingLoadError: string;
+  linkSectionTitle: string;
+  linkRefreshAriaLabel: string;
+  linkLoading: string;
+  linkDisabledStatus: string;
+  linkEnableBtn: string;
+  linkCopyBtn: string;
+  linkCopiedBtn: string;
+  linkRenewBtn: string;
+  linkDisableBtn: string;
+  linkUrlAriaLabel: string;
+  linkCopyError: string;
+  linkLoadError: string;
+  linkEnabledNotice: string;
+  linkRenewedNotice: string;
+  linkDisabledNotice: string;
+}
+
+export const DEFAULT_GROUP_ADMIN_LABELS: GroupAdminLabels = {
+  panelAriaLabel: "Quản trị nhóm",
+  renameGroupBtn: "Đổi tên nhóm",
+  changeAvatarBtn: "Đổi ảnh nhóm",
+  avatarInputAriaLabel: "Chọn ảnh đại diện nhóm",
+  renameInputPlaceholder: "Nhập tên nhóm mới...",
+  renameInputAriaLabel: "Tên nhóm mới",
+  renameSaveBtn: "Lưu",
+  renameCancelBtn: "Hủy",
+  renameEmptyError: "Vui lòng nhập tên nhóm.",
+  renameTooLongError: "Tên nhóm tối đa 100 ký tự.",
+  renameSuccess: "Đã cập nhật tên nhóm.",
+  avatarUploading: "Đang tải ảnh...",
+  avatarSuccess: "Đã cập nhật ảnh đại diện nhóm.",
+  avatarEmptyError: "Tệp ảnh trống, vui lòng chọn tệp khác.",
+  avatarTooLargeError: "Ảnh đại diện nhóm không được vượt quá 10 MB.",
+  avatarUnsupportedTypeError: "Chỉ hỗ trợ định dạng ảnh JPG, PNG, WebP hoặc GIF.",
+  settingsSectionTitle: "Cài đặt nhóm",
+  settingsUnavailableHint: "Đang hiển thị cấu hình mặc định cho đến khi đồng bộ nhóm.",
+  settingJoinAppr: "Duyệt thành viên mới",
+  settingLockSendMsg: "Chỉ trưởng/phó nhóm gửi tin nhắn",
+  settingBlockName: "Khóa đổi tên & ảnh đại diện nhóm",
+  settingEnableMsgHistory: "Cho thành viên mới xem tin nhắn cũ",
+  settingSignAdminMsg: "Đánh dấu tin nhắn trưởng/phó nhóm",
+  settingLockCreatePoll: "Chỉ trưởng/phó nhóm tạo bình chọn",
+  settingLockCreatePost: "Chỉ trưởng/phó nhóm tạo ghi chú/nhắc hẹn",
+  settingSetTopicOnly: "Chỉ trưởng/phó nhóm ghim tin nhắn",
+  settingsSaveError: "Không thể cập nhật cài đặt nhóm.",
+  noPermissionError: "Bạn không có quyền quản trị để thực hiện thao tác này trong nhóm.",
+  pendingSectionTitle: "Chờ duyệt tham gia",
+  pendingRefreshAriaLabel: "Làm mới danh sách chờ duyệt",
+  pendingLoading: "Đang tải danh sách chờ duyệt...",
+  pendingEmpty: "Không có yêu cầu tham gia nào đang chờ duyệt.",
+  pendingApproveAllBtn: "Duyệt tất cả",
+  pendingRejectAllBtn: "Từ chối tất cả",
+  pendingApproveBtn: "Duyệt",
+  pendingRejectBtn: "Từ chối",
+  pendingApproveUserAriaLabel: "Duyệt {name}",
+  pendingRejectUserAriaLabel: "Từ chối {name}",
+  pendingApprovedSummary: "Đã duyệt {count} yêu cầu.",
+  pendingRejectedSummary: "Đã từ chối {count} yêu cầu.",
+  pendingAlreadyHandledSummary: "{count} yêu cầu đã được xử lý trước đó.",
+  pendingFailedSummary: "{count} yêu cầu xử lý thất bại.",
+  pendingLoadError: "Không thể tải danh sách chờ duyệt.",
+  linkSectionTitle: "Link mời tham gia nhóm",
+  linkRefreshAriaLabel: "Làm mới link mời nhóm",
+  linkLoading: "Đang tải link mời nhóm...",
+  linkDisabledStatus: "Link mời tham gia nhóm hiện đang tắt.",
+  linkEnableBtn: "Bật link mời nhóm",
+  linkCopyBtn: "Sao chép link",
+  linkCopiedBtn: "Đã sao chép",
+  linkRenewBtn: "Tạo link mới",
+  linkDisableBtn: "Tắt link",
+  linkUrlAriaLabel: "Đường dẫn link mời tham gia nhóm",
+  linkCopyError: "Không thể sao chép link mời nhóm.",
+  linkLoadError: "Không thể tải thông tin link mời nhóm.",
+  linkEnabledNotice: "Đã bật link mời tham gia nhóm.",
+  linkRenewedNotice: "Đã tạo link mời nhóm mới.",
+  linkDisabledNotice: "Đã tắt link mời tham gia nhóm.",
+};
+
+export interface GroupAdminPanelProps {
+  groupId: string;
+  groupTitle: string;
+  isLocked?: boolean;
+  canEditInfo: boolean;
+  isLeaderOrDeputy: boolean;
+  settings: GroupAdminSettings | null;
+  onRenameGroup: (groupId: string, nextName: string) => Promise<void>;
+  onChangeAvatar: (groupId: string, file: File) => Promise<void>;
+  onUpdateSettings: (groupId: string, next: GroupAdminSettings) => Promise<void>;
+  onLoadPendingMembers: (groupId: string) => Promise<{ users: GroupAdminPendingUser[] }>;
+  onReviewPendingMembers: (
+    groupId: string,
+    memberIds: string[],
+    approve: boolean,
+  ) => Promise<{ items: GroupAdminReviewItem[]; message?: string }>;
+  onGetLinkDetail: (groupId: string) => Promise<GroupAdminLinkDetail>;
+  onEnableLink: (groupId: string) => Promise<GroupAdminLinkDetail>;
+  onDisableLink: (groupId: string) => Promise<void>;
+  onCopyLink?: (link: string) => Promise<void> | void;
+  labels?: Partial<GroupAdminLabels>;
+}
+
+type ToggleableSettingKey = Exclude<keyof GroupAdminSettings, "lock_view_member">;
+type NoticeTone = "success" | "warn" | "error";
+
+interface NoticeState {
+  tone: NoticeTone;
+  text: string;
+}
+
+const SETTING_ITEMS: ReadonlyArray<{
+  key: ToggleableSettingKey;
+  labelKey: keyof GroupAdminLabels;
+}> = [
+  { key: "join_appr", labelKey: "settingJoinAppr" },
+  { key: "lock_send_msg", labelKey: "settingLockSendMsg" },
+  { key: "block_name", labelKey: "settingBlockName" },
+  { key: "enable_msg_history", labelKey: "settingEnableMsgHistory" },
+  { key: "sign_admin_msg", labelKey: "settingSignAdminMsg" },
+  { key: "lock_create_poll", labelKey: "settingLockCreatePoll" },
+  { key: "lock_create_post", labelKey: "settingLockCreatePost" },
+  { key: "set_topic_only", labelKey: "settingSetTopicOnly" },
+];
+
+function normalizeGroupSettings(
+  input: GroupAdminSettings | null | undefined,
+): GroupAdminSettings {
+  return {
+    block_name: Boolean(input?.block_name),
+    sign_admin_msg: Boolean(input?.sign_admin_msg),
+    set_topic_only: Boolean(input?.set_topic_only),
+    enable_msg_history: Boolean(input?.enable_msg_history),
+    join_appr: Boolean(input?.join_appr),
+    lock_create_post: Boolean(input?.lock_create_post),
+    lock_create_poll: Boolean(input?.lock_create_poll),
+    lock_send_msg: Boolean(input?.lock_send_msg),
+    lock_view_member: Boolean(input?.lock_view_member),
+  };
+}
+
+function getSettingsSignature(input: GroupAdminSettings | null | undefined): string {
+  if (!input) return "null";
+  return [
+    input.block_name,
+    input.sign_admin_msg,
+    input.set_topic_only,
+    input.enable_msg_history,
+    input.join_appr,
+    input.lock_create_post,
+    input.lock_create_poll,
+    input.lock_send_msg,
+    input.lock_view_member,
+  ]
+    .map((flag) => (flag ? "1" : "0"))
+    .join("");
+}
+
+function formatTemplate(template: string, vars: Record<string, string | number>): string {
+  let result = template;
+  for (const [k, v] of Object.entries(vars)) {
+    result = result.replaceAll(`{${k}}`, String(v));
+  }
+  return result;
+}
+
+function extractFileExtension(fileName: string): string {
+  const trimmed = fileName.trim();
+  if (!trimmed) return "";
+  const slashIdx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  const base = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed;
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx <= 0 || dotIdx >= base.length - 1) return "";
+  return base.slice(dotIdx + 1).toLowerCase();
+}
+
+function validateAvatarFile(file: File, labels: GroupAdminLabels): string | null {
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    return labels.avatarEmptyError;
+  }
+  if (file.size > MAX_AVATAR_BYTES) {
+    return labels.avatarTooLargeError;
+  }
+  const mime = (file.type || "").trim().toLowerCase();
+  if (mime) {
+    if (!ALLOWED_AVATAR_MIME_TYPES.has(mime)) {
+      return labels.avatarUnsupportedTypeError;
+    }
+    return null;
+  }
+  const ext = extractFileExtension(file.name);
+  if (!ALLOWED_AVATAR_EXTENSIONS.has(ext)) {
+    return labels.avatarUnsupportedTypeError;
+  }
+  return null;
+}
+
+function isPermissionDeniedErrorText(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed === "166") return true;
+  return /(?:mã|code|status|error[_\s]?code)[\s:=#(]*166\b/i.test(trimmed);
+}
+
+function formatErrorMessage(
+  err: unknown,
+  labels: GroupAdminLabels,
+  fallback: string,
+): string {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : err != null
+          ? String(err)
+          : "";
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  if (isPermissionDeniedErrorText(trimmed)) {
+    return labels.noPermissionError;
+  }
+  return trimmed;
+}
+
+function fallbackCopyText(text: string): boolean {
+  if (typeof document === "undefined") return false;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  textarea.style.left = "-9999px";
+  document.body.appendChild(textarea);
+  textarea.focus();
+  textarea.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  } finally {
+    textarea.remove();
+  }
+  return ok;
+}
+
+function getNoticeStyle(tone: NoticeTone): CSSProperties {
+  if (tone === "error") {
+    return {
+      background: "var(--danger-bg)",
+      color: "var(--danger-text)",
+    };
+  }
+  if (tone === "warn") {
+    return {
+      background: "var(--bg-sidebar)",
+      color: "var(--status-warn-text)",
+      border: "1px solid var(--border-subtle)",
+    };
+  }
+  return {
+    background: "var(--accent-soft)",
+    color: "var(--accent)",
+  };
+}
+
+export function GroupAdminPanel({
+  groupId,
+  groupTitle,
+  isLocked = false,
+  canEditInfo,
+  isLeaderOrDeputy,
+  settings,
+  onRenameGroup,
+  onChangeAvatar,
+  onUpdateSettings,
+  onLoadPendingMembers,
+  onReviewPendingMembers,
+  onGetLinkDetail,
+  onEnableLink,
+  onDisableLink,
+  onCopyLink,
+  labels,
+}: GroupAdminPanelProps) {
+  const l = useMemo<GroupAdminLabels>(
+    () => ({
+      ...DEFAULT_GROUP_ADMIN_LABELS,
+      ...(labels ?? {}),
+    }),
+    [labels],
+  );
+
+  // Lifecycle & concurrency refs
+  const mountedRef = useRef(true);
+  const activeGroupIdRef = useRef(groupId);
+  const requestSeqRef = useRef(0);
+  const renameSeqRef = useRef(0);
+  const avatarSeqRef = useRef(0);
+  const settingsSeqRef = useRef(0);
+  const pendingLoadSeqRef = useRef(0);
+  const pendingReviewSeqRef = useRef(0);
+  const linkSeqRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+
+  activeGroupIdRef.current = groupId;
+
+  // Section 1: Quick group info state
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [renameDraft, setRenameDraft] = useState(groupTitle);
+  const [renaming, setRenaming] = useState(false);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [infoNotice, setInfoNotice] = useState<NoticeState | null>(null);
+
+  // Section 2: Group settings state
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [localSettings, setLocalSettings] = useState<GroupAdminSettings>(() =>
+    normalizeGroupSettings(settings),
+  );
+  const localSettingsRef = useRef<GroupAdminSettings>(localSettings);
+  localSettingsRef.current = localSettings;
+  const [savingSettingKey, setSavingSettingKey] = useState<ToggleableSettingKey | null>(null);
+  const savingSettingKeyRef = useRef<ToggleableSettingKey | null>(null);
+  savingSettingKeyRef.current = savingSettingKey;
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+
+  // Section 3: Pending members state
+  const [pendingOpen, setPendingOpen] = useState(false);
+  const [pendingLoaded, setPendingLoaded] = useState(false);
+  const [pendingLoading, setPendingLoading] = useState(false);
+  const [pendingUsers, setPendingUsers] = useState<GroupAdminPendingUser[]>([]);
+  const [reviewingAction, setReviewingAction] = useState<{
+    target: "bulk" | string;
+    approve: boolean;
+  } | null>(null);
+  const [pendingNotice, setPendingNotice] = useState<NoticeState | null>(null);
+
+  // Section 4: Invite link state
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [linkLoaded, setLinkLoaded] = useState(false);
+  const [linkLoading, setLinkLoading] = useState(false);
+  const [linkDetail, setLinkDetail] = useState<GroupAdminLinkDetail | null>(null);
+  const [linkAction, setLinkAction] = useState<"enable" | "renew" | "disable" | null>(null);
+  const [linkCopied, setLinkCopied] = useState(false);
+  const [linkNotice, setLinkNotice] = useState<NoticeState | null>(null);
+
+  const settingsSignature = getSettingsSignature(settings);
+
+  const clearCopyTimer = useCallback(() => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }, []);
+
+  const isStaleRequest = useCallback(
+    (
+      targetGroupId: string,
+      sessionSeq: number,
+      channelRef: MutableRefObject<number>,
+      channelSeq: number,
+    ): boolean => {
+      return (
+        !mountedRef.current ||
+        activeGroupIdRef.current !== targetGroupId ||
+        requestSeqRef.current !== sessionSeq ||
+        channelRef.current !== channelSeq
+      );
+    },
+    [],
+  );
+
+  // Mount/unmount cleanup
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearCopyTimer();
+    };
+  }, [clearCopyTimer]);
+
+  // Reset all state cleanly whenever groupId changes
+  useEffect(() => {
+    requestSeqRef.current += 1;
+    renameSeqRef.current += 1;
+    avatarSeqRef.current += 1;
+    settingsSeqRef.current += 1;
+    pendingLoadSeqRef.current += 1;
+    pendingReviewSeqRef.current += 1;
+    linkSeqRef.current += 1;
+    clearCopyTimer();
+
+    setRenameOpen(false);
+    setRenameDraft(groupTitle);
+    setRenaming(false);
+    setRenameError(null);
+    setUploadingAvatar(false);
+    setInfoNotice(null);
+
+    const nextSettings = normalizeGroupSettings(settings);
+    localSettingsRef.current = nextSettings;
+    savingSettingKeyRef.current = null;
+    setSettingsOpen(false);
+    setLocalSettings(nextSettings);
+    setSavingSettingKey(null);
+    setSettingsError(null);
+
+    setPendingOpen(false);
+    setPendingLoaded(false);
+    setPendingLoading(false);
+    setPendingUsers([]);
+    setReviewingAction(null);
+    setPendingNotice(null);
+
+    setLinkOpen(false);
+    setLinkLoaded(false);
+    setLinkLoading(false);
+    setLinkDetail(null);
+    setLinkAction(null);
+    setLinkCopied(false);
+    setLinkNotice(null);
+    // Intentionally reset on groupId switch; latest groupTitle/settings are captured at switch time.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [groupId, clearCopyTimer]);
+
+  // Sync incoming settings prop changes when not actively saving a switch
+  useEffect(() => {
+    if (savingSettingKeyRef.current !== null) return;
+    const next = normalizeGroupSettings(settings);
+    localSettingsRef.current = next;
+    setLocalSettings(next);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [groupId, settingsSignature]);
+
+  // Close rename editor if permission is revoked
+  useEffect(() => {
+    if (!canEditInfo) {
+      setRenameOpen(false);
+      setRenameError(null);
+    }
+  }, [canEditInfo]);
+
+  // Auto-focus rename input when opened
+  useEffect(() => {
+    if (!renameOpen) return;
+    const el = renameInputRef.current;
+    if (!el) return;
+    el.focus();
+    el.select();
+  }, [renameOpen]);
+
+  // Section 1: Rename handlers
+  const openRenameEditor = () => {
+    if (isLocked || renaming) return;
+    if (renameOpen) {
+      setRenameOpen(false);
+      setRenameError(null);
+      return;
+    }
+    setRenameDraft(groupTitle);
+    setRenameError(null);
+    setInfoNotice(null);
+    setRenameOpen(true);
+  };
+
+  const cancelRename = () => {
+    if (renaming) return;
+    setRenameOpen(false);
+    setRenameError(null);
+    setRenameDraft(groupTitle);
+  };
+
+  const handleSubmitRename = async (e?: FormEvent) => {
+    e?.preventDefault();
+    if (isLocked || renaming) return;
+
+    const trimmed = renameDraft.trim();
+    if (!trimmed) {
+      setRenameError(l.renameEmptyError);
+      return;
+    }
+    if (trimmed.length > MAX_GROUP_NAME_LEN) {
+      setRenameError(l.renameTooLongError);
+      return;
+    }
+    if (groupTitle.length > 0 && trimmed === groupTitle) {
+      setRenameOpen(false);
+      setRenameError(null);
+      return;
+    }
+
+    const targetGroupId = groupId;
+    const sessionSeq = requestSeqRef.current;
+    const seq = ++renameSeqRef.current;
+
+    setRenaming(true);
+    setRenameError(null);
+    setInfoNotice(null);
+
+    try {
+      await onRenameGroup(targetGroupId, trimmed);
+      if (isStaleRequest(targetGroupId, sessionSeq, renameSeqRef, seq)) return;
+      setRenameOpen(false);
+      setRenameError(null);
+      setInfoNotice({ tone: "success", text: l.renameSuccess });
+    } catch (err) {
+      if (isStaleRequest(targetGroupId, sessionSeq, renameSeqRef, seq)) return;
+      setRenameError(formatErrorMessage(err, l, l.settingsSaveError));
+    } finally {
+      if (!isStaleRequest(targetGroupId, sessionSeq, renameSeqRef, seq)) {
+        setRenaming(false);
+      }
+    }
+  };
+
+  const handleRenameKeyDown = (e: KeyboardEvent<HTMLElement>) => {
+    if (isImeComposingEvent(e)) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!renaming) {
+        cancelRename();
+      }
+      return;
+    }
+    if (e.key === "Enter" && e.target === renameInputRef.current) {
+      e.preventDefault();
+      e.stopPropagation();
+      void handleSubmitRename();
+    }
+  };
+
+  // Section 1: Avatar handlers
+  const handleAvatarFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.currentTarget;
+    let startedUpload = false;
+    let targetGroupId = groupId;
+    let sessionSeq = requestSeqRef.current;
+    let seq = avatarSeqRef.current;
+
+    try {
+      const file = inputEl.files?.[0];
+      if (!file || isLocked || uploadingAvatar) {
+        return;
+      }
+
+      const validationError = validateAvatarFile(file, l);
+      if (validationError) {
+        setInfoNotice({ tone: "error", text: validationError });
+        return;
+      }
+
+      targetGroupId = groupId;
+      sessionSeq = requestSeqRef.current;
+      seq = ++avatarSeqRef.current;
+      startedUpload = true;
+
+      setUploadingAvatar(true);
+      setInfoNotice(null);
+
+      await onChangeAvatar(targetGroupId, file);
+      if (isStaleRequest(targetGroupId, sessionSeq, avatarSeqRef, seq)) return;
+      setInfoNotice({ tone: "success", text: l.avatarSuccess });
+    } catch (err) {
+      if (startedUpload && !isStaleRequest(targetGroupId, sessionSeq, avatarSeqRef, seq)) {
+        setInfoNotice({
+          tone: "error",
+          text: formatErrorMessage(err, l, l.settingsSaveError),
+        });
+      }
+    } finally {
+      inputEl.value = "";
+      if (avatarInputRef.current && avatarInputRef.current !== inputEl) {
+        avatarInputRef.current.value = "";
+      }
+      if (startedUpload && !isStaleRequest(targetGroupId, sessionSeq, avatarSeqRef, seq)) {
+        setUploadingAvatar(false);
+      }
+    }
+  };
+
+  // Section 2: Settings toggle handler
+  const handleToggleSetting = async (key: ToggleableSettingKey) => {
+    if (isLocked || savingSettingKeyRef.current !== null) return;
+
+    const targetGroupId = groupId;
+    const sessionSeq = requestSeqRef.current;
+    const seq = ++settingsSeqRef.current;
+
+    const previous = localSettingsRef.current;
+    const next: GroupAdminSettings = {
+      ...previous,
+      [key]: !previous[key],
+    };
+
+    localSettingsRef.current = next;
+    savingSettingKeyRef.current = key;
+    setLocalSettings(next);
+    setSavingSettingKey(key);
+    setSettingsError(null);
+
+    try {
+      await onUpdateSettings(targetGroupId, next);
+    } catch (err) {
+      if (isStaleRequest(targetGroupId, sessionSeq, settingsSeqRef, seq)) return;
+      localSettingsRef.current = previous;
+      setLocalSettings(previous);
+      setSettingsError(formatErrorMessage(err, l, l.settingsSaveError));
+    } finally {
+      if (!isStaleRequest(targetGroupId, sessionSeq, settingsSeqRef, seq)) {
+        savingSettingKeyRef.current = null;
+        setSavingSettingKey(null);
+      }
+    }
+  };
+
+  // Section 3: Pending members handlers
+  const loadPendingMembers = useCallback(async () => {
+    if (isLocked) return;
+    const targetGroupId = groupId;
+    const sessionSeq = requestSeqRef.current;
+    const seq = ++pendingLoadSeqRef.current;
+
+    setPendingLoading(true);
+    setPendingNotice(null);
+
+    try {
+      const res = await onLoadPendingMembers(targetGroupId);
+      if (isStaleRequest(targetGroupId, sessionSeq, pendingLoadSeqRef, seq)) return;
+      setPendingUsers(Array.isArray(res?.users) ? res.users : []);
+      setPendingLoaded(true);
+    } catch (err) {
+      if (isStaleRequest(targetGroupId, sessionSeq, pendingLoadSeqRef, seq)) return;
+      setPendingNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, l.pendingLoadError),
+      });
+    } finally {
+      if (!isStaleRequest(targetGroupId, sessionSeq, pendingLoadSeqRef, seq)) {
+        setPendingLoading(false);
+      }
+    }
+  }, [groupId, isLocked, isStaleRequest, l, onLoadPendingMembers]);
+
+  const handleTogglePendingSection = () => {
+    if (isLocked) return;
+    const nextOpen = !pendingOpen;
+    setPendingOpen(nextOpen);
+    if (nextOpen && !pendingLoaded && !pendingLoading) {
+      void loadPendingMembers();
+    }
+  };
+
+  const handleRefreshPending = () => {
+    if (isLocked || pendingLoading || reviewingAction !== null) return;
+    if (!pendingOpen) {
+      setPendingOpen(true);
+    }
+    void loadPendingMembers();
+  };
+
+  const handleReviewPending = async (
+    memberIds: string[],
+    approve: boolean,
+    target: "bulk" | string,
+  ) => {
+    if (isLocked || pendingLoading || reviewingAction !== null || memberIds.length === 0) {
+      return;
+    }
+
+    const targetGroupId = groupId;
+    const sessionSeq = requestSeqRef.current;
+    const seq = ++pendingReviewSeqRef.current;
+
+    setReviewingAction({ target, approve });
+    setPendingNotice(null);
+
+    try {
+      const res = await onReviewPendingMembers(targetGroupId, memberIds, approve);
+      if (isStaleRequest(targetGroupId, sessionSeq, pendingReviewSeqRef, seq)) return;
+
+      const items = Array.isArray(res?.items) ? res.items : [];
+      const removableUids = new Set<string>();
+      let succeededCount = 0;
+      let staleCount = 0;
+      let noPermCount = 0;
+      const otherFailed: GroupAdminReviewItem[] = [];
+
+      for (const item of items) {
+        const isSuccess = Boolean(item.ok) || item.status === 0;
+        if (isSuccess) {
+          succeededCount += 1;
+          removableUids.add(item.uid);
+        } else if (item.status === 170 || item.status === 178) {
+          staleCount += 1;
+          removableUids.add(item.uid);
+        } else if (item.status === 166) {
+          noPermCount += 1;
+        } else {
+          otherFailed.push(item);
+        }
+      }
+
+      if (removableUids.size > 0) {
+        setPendingUsers((prev) => prev.filter((u) => !removableUids.has(u.uid)));
+      }
+
+      const parts: string[] = [];
+      if (succeededCount > 0) {
+        parts.push(
+          formatTemplate(
+            approve ? l.pendingApprovedSummary : l.pendingRejectedSummary,
+            { count: succeededCount },
+          ),
+        );
+      }
+      if (staleCount > 0) {
+        if (items.length === 1 && items[0].message?.trim()) {
+          parts.push(items[0].message.trim());
+        } else {
+          parts.push(formatTemplate(l.pendingAlreadyHandledSummary, { count: staleCount }));
+        }
+      }
+
+      if (noPermCount > 0) {
+        setPendingNotice({
+          tone: "error",
+          text: parts.length > 0 ? `${parts.join(" ")} ${l.noPermissionError}` : l.noPermissionError,
+        });
+      } else if (otherFailed.length > 0) {
+        const failDetail =
+          otherFailed.length === 1 && otherFailed[0].message?.trim()
+            ? otherFailed[0].message.trim()
+            : formatTemplate(l.pendingFailedSummary, { count: otherFailed.length });
+        setPendingNotice({
+          tone: succeededCount > 0 || staleCount > 0 ? "warn" : "error",
+          text: parts.length > 0 ? `${parts.join(" ")} ${failDetail}` : failDetail,
+        });
+      } else if (parts.length > 0) {
+        setPendingNotice({
+          tone: succeededCount > 0 ? "success" : "warn",
+          text: parts.join(" "),
+        });
+      } else if (res?.message?.trim()) {
+        setPendingNotice({ tone: "success", text: res.message.trim() });
+      }
+    } catch (err) {
+      if (isStaleRequest(targetGroupId, sessionSeq, pendingReviewSeqRef, seq)) return;
+      setPendingNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, l.pendingLoadError),
+      });
+    } finally {
+      if (!isStaleRequest(targetGroupId, sessionSeq, pendingReviewSeqRef, seq)) {
+        setReviewingAction(null);
+      }
+    }
+  };
+
+  // Section 4: Invite link handlers
+  const loadLinkDetail = useCallback(async () => {
+    if (isLocked) return;
+    const targetGroupId = groupId;
+    const sessionSeq = requestSeqRef.current;
+    const seq = ++linkSeqRef.current;
+
+    setLinkLoading(true);
+    setLinkNotice(null);
+
+    try {
+      const detail = await onGetLinkDetail(targetGroupId);
+      if (isStaleRequest(targetGroupId, sessionSeq, linkSeqRef, seq)) return;
+      setLinkDetail(detail);
+      setLinkLoaded(true);
+    } catch (err) {
+      if (isStaleRequest(targetGroupId, sessionSeq, linkSeqRef, seq)) return;
+      setLinkNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, l.linkLoadError),
+      });
+    } finally {
+      if (!isStaleRequest(targetGroupId, sessionSeq, linkSeqRef, seq)) {
+        setLinkLoading(false);
+      }
+    }
+  }, [groupId, isLocked, isStaleRequest, l, onGetLinkDetail]);
+
+  const handleToggleLinkSection = () => {
+    if (isLocked) return;
+    const nextOpen = !linkOpen;
+    setLinkOpen(nextOpen);
+    if (nextOpen && !linkLoaded && !linkLoading) {
+      void loadLinkDetail();
+    }
+  };
+
+  const handleRefreshLink = () => {
+    if (isLocked || linkLoading || linkAction !== null) return;
+    if (!linkOpen) {
+      setLinkOpen(true);
+    }
+    void loadLinkDetail();
+  };
+
+  const handleEnableOrRenewLink = async (mode: "enable" | "renew") => {
+    if (isLocked || linkLoading || linkAction !== null) return;
+    const targetGroupId = groupId;
+    const sessionSeq = requestSeqRef.current;
+    const seq = ++linkSeqRef.current;
+
+    clearCopyTimer();
+    setLinkCopied(false);
+    setLinkAction(mode);
+    setLinkNotice(null);
+
+    try {
+      const detail = await onEnableLink(targetGroupId);
+      if (isStaleRequest(targetGroupId, sessionSeq, linkSeqRef, seq)) return;
+      setLinkDetail(detail);
+      setLinkLoaded(true);
+      setLinkNotice({
+        tone: "success",
+        text: mode === "renew" ? l.linkRenewedNotice : l.linkEnabledNotice,
+      });
+    } catch (err) {
+      if (isStaleRequest(targetGroupId, sessionSeq, linkSeqRef, seq)) return;
+      setLinkNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, l.linkLoadError),
+      });
+    } finally {
+      if (!isStaleRequest(targetGroupId, sessionSeq, linkSeqRef, seq)) {
+        setLinkAction(null);
+      }
+    }
+  };
+
+  const handleDisableLink = async () => {
+    if (isLocked || linkLoading || linkAction !== null) return;
+    const targetGroupId = groupId;
+    const sessionSeq = requestSeqRef.current;
+    const seq = ++linkSeqRef.current;
+
+    clearCopyTimer();
+    setLinkCopied(false);
+    setLinkAction("disable");
+    setLinkNotice(null);
+
+    try {
+      await onDisableLink(targetGroupId);
+      if (isStaleRequest(targetGroupId, sessionSeq, linkSeqRef, seq)) return;
+      setLinkDetail({
+        group_id: targetGroupId,
+        enabled: false,
+        link: "",
+        expiration_date: 0,
+      });
+      setLinkLoaded(true);
+      setLinkNotice({ tone: "warn", text: l.linkDisabledNotice });
+    } catch (err) {
+      if (isStaleRequest(targetGroupId, sessionSeq, linkSeqRef, seq)) return;
+      setLinkNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, l.linkLoadError),
+      });
+    } finally {
+      if (!isStaleRequest(targetGroupId, sessionSeq, linkSeqRef, seq)) {
+        setLinkAction(null);
+      }
+    }
+  };
+
+  const handleCopyInviteLink = async () => {
+    const url = linkDetail?.link?.trim();
+    if (isLocked || !url || linkLoading || linkAction !== null) return;
+
+    const targetGroupId = groupId;
+    const sessionSeq = requestSeqRef.current;
+
+    setLinkNotice(null);
+    try {
+      if (onCopyLink) {
+        await onCopyLink(url);
+      } else if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+      } else if (!fallbackCopyText(url)) {
+        throw new Error(l.linkCopyError);
+      }
+      if (
+        !mountedRef.current ||
+        activeGroupIdRef.current !== targetGroupId ||
+        requestSeqRef.current !== sessionSeq
+      ) {
+        return;
+      }
+      setLinkCopied(true);
+      clearCopyTimer();
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (
+          mountedRef.current &&
+          activeGroupIdRef.current === targetGroupId &&
+          requestSeqRef.current === sessionSeq
+        ) {
+          setLinkCopied(false);
+        }
+      }, COPIED_FEEDBACK_MS);
+    } catch (err) {
+      if (
+        !mountedRef.current ||
+        activeGroupIdRef.current !== targetGroupId ||
+        requestSeqRef.current !== sessionSeq
+      ) {
+        return;
+      }
+      setLinkNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, l.linkCopyError),
+      });
+    }
+  };
+
+  if (!canEditInfo && !isLeaderOrDeputy) {
+    return null;
+  }
+
+  const hasActiveLink = Boolean(linkDetail?.enabled && linkDetail.link?.trim());
+  const isReviewing = reviewingAction !== null;
+  const isLinkBusy = linkLoading || linkAction !== null;
+
+  return (
+    <section
+      data-testid="group-admin-panel"
+      aria-label={l.panelAriaLabel}
+      className="mb-4 space-y-2"
+    >
+      {/* Section 1: Quick Group Info Actions Bar */}
+      {canEditInfo && (
+        <div className="space-y-2">
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              data-testid="group-admin-rename-btn"
+              disabled={isLocked || renaming}
+              onClick={openRenameEditor}
+              className="hover-menu flex min-w-0 items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50"
+              style={{
+                background: renameOpen ? "var(--accent-soft)" : "var(--bg-surface)",
+                color: renameOpen ? "var(--accent)" : "var(--text-primary)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <Pencil className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">{l.renameGroupBtn}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="group-admin-avatar-btn"
+              disabled={isLocked || uploadingAvatar}
+              onClick={() => avatarInputRef.current?.click()}
+              className="hover-menu flex min-w-0 items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50"
+              style={{
+                background: "var(--bg-surface)",
+                color: "var(--text-primary)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              {uploadingAvatar ? (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" style={{ color: "var(--accent)" }} />
+              ) : (
+                <Camera className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span className="truncate">
+                {uploadingAvatar ? l.avatarUploading : l.changeAvatarBtn}
+              </span>
+            </button>
+          </div>
+
+          <input
+            ref={avatarInputRef}
+            data-testid="group-admin-avatar-input"
+            type="file"
+            accept="image/jpeg,image/png,image/webp,image/gif"
+            aria-label={l.avatarInputAriaLabel}
+            disabled={isLocked || uploadingAvatar}
+            onChange={(e) => void handleAvatarFileChange(e)}
+            className="hidden"
+          />
+
+          {renameOpen && (
+            <form
+              data-testid="group-admin-rename-form"
+              onSubmit={(e) => void handleSubmitRename(e)}
+              onKeyDown={handleRenameKeyDown}
+              className="space-y-2 rounded-xl p-2.5"
+              style={{
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div className="space-y-1">
+                <input
+                  ref={renameInputRef}
+                  data-testid="group-admin-rename-input"
+                  type="text"
+                  value={renameDraft}
+                  maxLength={MAX_GROUP_NAME_LEN}
+                  disabled={isLocked || renaming}
+                  placeholder={l.renameInputPlaceholder}
+                  aria-label={l.renameInputAriaLabel}
+                  onChange={(e) => {
+                    setRenameDraft(e.target.value);
+                    if (renameError) setRenameError(null);
+                  }}
+                  className="w-full rounded-lg px-2.5 py-1.5 text-[12.5px] outline-none transition disabled:opacity-50"
+                  style={{
+                    background: "var(--bg-sidebar)",
+                    color: "var(--text-primary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                />
+                {renameDraft.length > 80 && (
+                  <div
+                    className="text-right text-[10.5px]"
+                    style={{
+                      color:
+                        renameDraft.length >= MAX_GROUP_NAME_LEN
+                          ? "var(--status-warn-text)"
+                          : "var(--text-secondary)",
+                    }}
+                  >
+                    {renameDraft.length}/{MAX_GROUP_NAME_LEN}
+                  </div>
+                )}
+              </div>
+
+              {renameError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-1.5 rounded-lg px-2 py-1.5 text-[11.5px] leading-snug"
+                  style={{
+                    background: "var(--danger-bg)",
+                    color: "var(--danger-text)",
+                  }}
+                >
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span className="min-w-0 flex-1 break-words">{renameError}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  data-testid="group-admin-rename-cancel-btn"
+                  disabled={isLocked || renaming}
+                  onClick={cancelRename}
+                  className="hover-menu rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50"
+                  style={{
+                    background: "var(--bg-sidebar)",
+                    color: "var(--text-primary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  {l.renameCancelBtn}
+                </button>
+                <button
+                  type="submit"
+                  data-testid="group-admin-rename-save-btn"
+                  disabled={isLocked || renaming}
+                  className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                  style={{
+                    background: "var(--accent)",
+                    color: "var(--text-on-accent)",
+                  }}
+                >
+                  {renaming && <Loader2 className="h-3 w-3 animate-spin" />}
+                  <span>{l.renameSaveBtn}</span>
+                </button>
+              </div>
+            </form>
+          )}
+
+          {infoNotice && (
+            <div
+              role={infoNotice.tone === "error" ? "alert" : "status"}
+              className="flex items-start gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] leading-snug"
+              style={getNoticeStyle(infoNotice.tone)}
+            >
+              {infoNotice.tone === "error" ? (
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              )}
+              <span className="min-w-0 flex-1 break-words">{infoNotice.text}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Leader / Deputy Administration Sections */}
+      {isLeaderOrDeputy && (
+        <div className="space-y-2">
+          {/* Section 2: Group Settings */}
+          <div
+            data-testid="group-admin-settings-section"
+            className="overflow-hidden rounded-xl"
+            style={{
+              background: "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <button
+              type="button"
+              data-testid="group-admin-settings-toggle"
+              aria-expanded={settingsOpen}
+              disabled={isLocked}
+              onClick={() => setSettingsOpen((prev) => !prev)}
+              className="hover-menu flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <SlidersHorizontal
+                  className="h-3.5 w-3.5 shrink-0"
+                  style={{ color: "var(--accent)" }}
+                />
+                <span
+                  className="truncate text-[12.5px] font-semibold"
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  {l.settingsSectionTitle}
+                </span>
+              </span>
+              {settingsOpen ? (
+                <ChevronDown
+                  className="h-3.5 w-3.5 shrink-0"
+                  style={{ color: "var(--text-secondary)" }}
+                />
+              ) : (
+                <ChevronRight
+                  className="h-3.5 w-3.5 shrink-0"
+                  style={{ color: "var(--text-secondary)" }}
+                />
+              )}
+            </button>
+
+            {settingsOpen && (
+              <div
+                className="space-y-2.5 border-t px-2.5 py-2.5"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                {settings === null && (
+                  <p
+                    className="text-[11px] leading-snug"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {l.settingsUnavailableHint}
+                  </p>
+                )}
+
+                {settingsError && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-1.5 rounded-lg px-2 py-1.5 text-[11.5px] leading-snug"
+                    style={{
+                      background: "var(--danger-bg)",
+                      color: "var(--danger-text)",
+                    }}
+                  >
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span className="min-w-0 flex-1 break-words">{settingsError}</span>
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  {SETTING_ITEMS.map((item) => {
+                    const checked = localSettings[item.key];
+                    const isSavingThis = savingSettingKey === item.key;
+                    const labelText = l[item.labelKey];
+                    return (
+                      <div
+                        key={item.key}
+                        className="flex items-center justify-between gap-2.5"
+                      >
+                        <span
+                          className="min-w-0 flex-1 text-[12px] leading-snug"
+                          style={{ color: "var(--text-primary)" }}
+                        >
+                          {labelText}
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {isSavingThis && (
+                            <Loader2
+                              className="h-3 w-3 animate-spin"
+                              style={{ color: "var(--accent)" }}
+                            />
+                          )}
+                          <button
+                            type="button"
+                            role="switch"
+                            data-testid={`group-admin-setting-${item.key}`}
+                            aria-checked={checked}
+                            aria-label={labelText}
+                            disabled={isLocked || savingSettingKey !== null}
+                            onClick={() => void handleToggleSetting(item.key)}
+                            className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition disabled:cursor-not-allowed disabled:opacity-50"
+                            style={{
+                              background: checked ? "var(--accent)" : "var(--bg-sidebar)",
+                              boxShadow: checked
+                                ? "none"
+                                : "inset 0 0 0 1px var(--border-subtle)",
+                            }}
+                          >
+                            <span
+                              className={`inline-block h-3.5 w-3.5 transform rounded-full shadow transition ${
+                                checked ? "translate-x-[19px]" : "translate-x-[3px]"
+                              }`}
+                              style={{
+                                background: checked
+                                  ? "var(--text-on-accent)"
+                                  : "var(--text-secondary)",
+                              }}
+                            />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Section 3: Pending Members */}
+          <div
+            data-testid="group-admin-pending-section"
+            className="overflow-hidden rounded-xl"
+            style={{
+              background: "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div className="flex items-center gap-1 px-2.5 py-2">
+              <button
+                type="button"
+                data-testid="group-admin-pending-toggle"
+                aria-expanded={pendingOpen}
+                disabled={isLocked}
+                onClick={handleTogglePendingSection}
+                className="hover-menu -my-1 -ml-1 flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg px-1 py-1 text-left transition disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <UserCheck
+                    className="h-3.5 w-3.5 shrink-0"
+                    style={{ color: "var(--accent)" }}
+                  />
+                  <span
+                    className="truncate text-[12.5px] font-semibold"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {l.pendingSectionTitle}
+                  </span>
+                  {pendingLoaded && (
+                    <span
+                      data-testid="group-admin-pending-count"
+                      className="shrink-0 rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold leading-none"
+                      style={{
+                        background:
+                          pendingUsers.length > 0
+                            ? "var(--accent-soft)"
+                            : "var(--bg-sidebar)",
+                        color:
+                          pendingUsers.length > 0
+                            ? "var(--accent)"
+                            : "var(--text-secondary)",
+                      }}
+                    >
+                      {pendingUsers.length}
+                    </span>
+                  )}
+                </span>
+                {pendingOpen ? (
+                  <ChevronDown
+                    className="h-3.5 w-3.5 shrink-0"
+                    style={{ color: "var(--text-secondary)" }}
+                  />
+                ) : (
+                  <ChevronRight
+                    className="h-3.5 w-3.5 shrink-0"
+                    style={{ color: "var(--text-secondary)" }}
+                  />
+                )}
+              </button>
+
+              <button
+                type="button"
+                data-testid="group-admin-pending-refresh-btn"
+                aria-label={l.pendingRefreshAriaLabel}
+                title={l.pendingRefreshAriaLabel}
+                disabled={isLocked || pendingLoading || isReviewing}
+                onClick={handleRefreshPending}
+                className="hover-menu shrink-0 rounded-lg p-1 transition disabled:cursor-not-allowed disabled:opacity-50"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${pendingLoading ? "animate-spin" : ""}`}
+                />
+              </button>
+            </div>
+
+            {pendingOpen && (
+              <div
+                className="space-y-2 border-t px-2.5 py-2.5"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                {pendingNotice && (
+                  <div
+                    role={pendingNotice.tone === "error" ? "alert" : "status"}
+                    className="flex items-start gap-1.5 rounded-lg px-2 py-1.5 text-[11.5px] leading-snug"
+                    style={getNoticeStyle(pendingNotice.tone)}
+                  >
+                    {pendingNotice.tone === "error" ? (
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="min-w-0 flex-1 break-words">{pendingNotice.text}</span>
+                  </div>
+                )}
+
+                {pendingLoading && !pendingLoaded ? (
+                  <div
+                    className="flex items-center justify-center gap-1.5 py-3 text-[11.5px]"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>{l.pendingLoading}</span>
+                  </div>
+                ) : !pendingLoaded ? null : pendingUsers.length === 0 ? (
+                  <div
+                    className="py-2 text-center text-[11.5px] leading-snug"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {l.pendingEmpty}
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {pendingUsers.length > 1 && (
+                      <div
+                        className="grid grid-cols-2 gap-1.5 border-b pb-2"
+                        style={{ borderColor: "var(--border-subtle)" }}
+                      >
+                        <button
+                          type="button"
+                          data-testid="group-admin-pending-approve-all"
+                          disabled={isLocked || pendingLoading || isReviewing}
+                          onClick={() =>
+                            void handleReviewPending(
+                              pendingUsers.map((u) => u.uid),
+                              true,
+                              "bulk",
+                            )
+                          }
+                          className="inline-flex min-w-0 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px] font-semibold transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                          style={{
+                            background: "var(--accent-soft)",
+                            color: "var(--accent)",
+                          }}
+                        >
+                          {reviewingAction?.target === "bulk" && reviewingAction.approve ? (
+                            <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                          ) : (
+                            <Check className="h-3 w-3 shrink-0" />
+                          )}
+                          <span className="truncate">{l.pendingApproveAllBtn}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="group-admin-pending-reject-all"
+                          disabled={isLocked || pendingLoading || isReviewing}
+                          onClick={() =>
+                            void handleReviewPending(
+                              pendingUsers.map((u) => u.uid),
+                              false,
+                              "bulk",
+                            )
+                          }
+                          className="inline-flex min-w-0 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px] font-semibold transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                          style={{
+                            background: "var(--danger-bg)",
+                            color: "var(--danger-text)",
+                          }}
+                        >
+                          {reviewingAction?.target === "bulk" && !reviewingAction.approve ? (
+                            <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                          ) : (
+                            <X className="h-3 w-3 shrink-0" />
+                          )}
+                          <span className="truncate">{l.pendingRejectAllBtn}</span>
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
+                      {pendingUsers.map((user) => {
+                        const displayName = user.display_name?.trim() || user.uid;
+                        const isApprovingRow =
+                          reviewingAction?.target === user.uid && reviewingAction.approve;
+                        const isRejectingRow =
+                          reviewingAction?.target === user.uid && !reviewingAction.approve;
+                        return (
+                          <div
+                            key={user.uid}
+                            data-testid={`group-admin-pending-user-${user.uid}`}
+                            className="flex items-center gap-2 rounded-lg px-2 py-1.5"
+                            style={{ background: "var(--bg-sidebar)" }}
+                          >
+                            <ThreadAvatar
+                              avatar={user.avatar}
+                              title={displayName}
+                              kind="direct"
+                              size="sm"
+                            />
+                            <div
+                              className="min-w-0 flex-1 truncate text-[12px] font-medium"
+                              style={{ color: "var(--text-primary)" }}
+                              title={displayName}
+                            >
+                              {displayName}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                data-testid={`group-admin-pending-approve-${user.uid}`}
+                                disabled={isLocked || pendingLoading || isReviewing}
+                                title={l.pendingApproveBtn}
+                                aria-label={formatTemplate(l.pendingApproveUserAriaLabel, {
+                                  name: displayName,
+                                })}
+                                onClick={() =>
+                                  void handleReviewPending([user.uid], true, user.uid)
+                                }
+                                className="inline-flex h-7 w-7 items-center justify-center rounded-lg transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-50"
+                                style={{
+                                  background: "var(--accent-soft)",
+                                  color: "var(--accent)",
+                                }}
+                              >
+                                {isApprovingRow ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Check className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                data-testid={`group-admin-pending-reject-${user.uid}`}
+                                disabled={isLocked || pendingLoading || isReviewing}
+                                title={l.pendingRejectBtn}
+                                aria-label={formatTemplate(l.pendingRejectUserAriaLabel, {
+                                  name: displayName,
+                                })}
+                                onClick={() =>
+                                  void handleReviewPending([user.uid], false, user.uid)
+                                }
+                                className="inline-flex h-7 w-7 items-center justify-center rounded-lg transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-50"
+                                style={{
+                                  background: "var(--danger-bg)",
+                                  color: "var(--danger-text)",
+                                }}
+                              >
+                                {isRejectingRow ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <X className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Section 4: Invite Link */}
+          <div
+            data-testid="group-admin-link-section"
+            className="overflow-hidden rounded-xl"
+            style={{
+              background: "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div className="flex items-center gap-1 px-2.5 py-2">
+              <button
+                type="button"
+                data-testid="group-admin-link-toggle"
+                aria-expanded={linkOpen}
+                disabled={isLocked}
+                onClick={handleToggleLinkSection}
+                className="hover-menu -my-1 -ml-1 flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg px-1 py-1 text-left transition disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <Link2
+                    className="h-3.5 w-3.5 shrink-0"
+                    style={{ color: "var(--accent)" }}
+                  />
+                  <span
+                    className="truncate text-[12.5px] font-semibold"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {l.linkSectionTitle}
+                  </span>
+                </span>
+                {linkOpen ? (
+                  <ChevronDown
+                    className="h-3.5 w-3.5 shrink-0"
+                    style={{ color: "var(--text-secondary)" }}
+                  />
+                ) : (
+                  <ChevronRight
+                    className="h-3.5 w-3.5 shrink-0"
+                    style={{ color: "var(--text-secondary)" }}
+                  />
+                )}
+              </button>
+
+              <button
+                type="button"
+                data-testid="group-admin-link-refresh-btn"
+                aria-label={l.linkRefreshAriaLabel}
+                title={l.linkRefreshAriaLabel}
+                disabled={isLocked || isLinkBusy}
+                onClick={handleRefreshLink}
+                className="hover-menu shrink-0 rounded-lg p-1 transition disabled:cursor-not-allowed disabled:opacity-50"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${linkLoading ? "animate-spin" : ""}`}
+                />
+              </button>
+            </div>
+
+            {linkOpen && (
+              <div
+                className="space-y-2 border-t px-2.5 py-2.5"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                {linkNotice && (
+                  <div
+                    role={linkNotice.tone === "error" ? "alert" : "status"}
+                    className="flex items-start gap-1.5 rounded-lg px-2 py-1.5 text-[11.5px] leading-snug"
+                    style={getNoticeStyle(linkNotice.tone)}
+                  >
+                    {linkNotice.tone === "error" ? (
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="min-w-0 flex-1 break-words">{linkNotice.text}</span>
+                  </div>
+                )}
+
+                {linkLoading && !linkLoaded ? (
+                  <div
+                    className="flex items-center justify-center gap-1.5 py-3 text-[11.5px]"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>{l.linkLoading}</span>
+                  </div>
+                ) : !linkLoaded ? null : hasActiveLink && linkDetail ? (
+                  <div className="space-y-2">
+                    <input
+                      type="text"
+                      readOnly
+                      data-testid="group-admin-link-url"
+                      value={linkDetail.link}
+                      disabled={isLocked}
+                      aria-label={l.linkUrlAriaLabel}
+                      onFocus={(e) => e.currentTarget.select()}
+                      onClick={(e) => e.currentTarget.select()}
+                      className="selectable-text w-full rounded-lg px-2.5 py-1.5 font-mono text-[11.5px] outline-none disabled:opacity-50"
+                      style={{
+                        background: "var(--bg-sidebar)",
+                        color: "var(--text-primary)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    />
+
+                    <button
+                      type="button"
+                      data-testid="group-admin-link-copy-btn"
+                      disabled={isLocked || isLinkBusy}
+                      onClick={() => void handleCopyInviteLink()}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-semibold transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                      style={{
+                        background: "var(--accent)",
+                        color: "var(--text-on-accent)",
+                      }}
+                    >
+                      {linkCopied ? (
+                        <Check className="h-3.5 w-3.5 shrink-0" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span>{linkCopied ? l.linkCopiedBtn : l.linkCopyBtn}</span>
+                    </button>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="group-admin-link-renew-btn"
+                        disabled={isLocked || isLinkBusy}
+                        onClick={() => void handleEnableOrRenewLink("renew")}
+                        className="hover-menu flex min-w-0 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50"
+                        style={{
+                          background: "var(--bg-sidebar)",
+                          color: "var(--text-primary)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        {linkAction === "renew" ? (
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+                        )}
+                        <span className="truncate">{l.linkRenewBtn}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid="group-admin-link-disable-btn"
+                        disabled={isLocked || isLinkBusy}
+                        onClick={() => void handleDisableLink()}
+                        className="flex min-w-0 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px] font-medium transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                        style={{
+                          background: "var(--danger-bg)",
+                          color: "var(--danger-text)",
+                        }}
+                      >
+                        {linkAction === "disable" ? (
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                        ) : (
+                          <Link2Off className="h-3.5 w-3.5 shrink-0" />
+                        )}
+                        <span className="truncate">{l.linkDisableBtn}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <div
+                      className="text-[11.5px] leading-snug"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {l.linkDisabledStatus}
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="group-admin-link-enable-btn"
+                      disabled={isLocked || isLinkBusy}
+                      onClick={() => void handleEnableOrRenewLink("enable")}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-semibold transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                      style={{
+                        background: "var(--accent)",
+                        color: "var(--text-on-accent)",
+                      }}
+                    >
+                      {linkAction === "enable" ? (
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                      ) : (
+                        <Link2 className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span>{l.linkEnableBtn}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+export default GroupAdminPanel;
