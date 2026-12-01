@@ -771,12 +771,78 @@ export interface SocialWsEventDto {
   self_removed: boolean;
 }
 
+import type {
+  AiConfigDto as AutomationAiConfigDto,
+  AiConfigUpdateDto as AutomationAiConfigUpdateDto,
+  ZeroClawInstallResultDto as AutomationZeroClawInstallResultDto,
+} from "./utils/automationHelpers";
+
+export type AiBackendKind = "zeroclaw" | "cloud_api" | "antigravity";
+
+export interface AiConfigDto extends Omit<AutomationAiConfigDto, "backend"> {
+  backend: AiBackendKind;
+  antigravity_path?: string;
+  antigravity_effort?: string;
+}
+
+export interface AiConfigUpdateDto extends Omit<AutomationAiConfigUpdateDto, "backend"> {
+  backend?: AiBackendKind;
+  antigravity_path?: string;
+  antigravity_effort?: string;
+}
+
+export interface AiInstallZeroClawResponseDto {
+  install: AutomationZeroClawInstallResultDto;
+  config: AiConfigDto;
+}
+
+export interface AntigravityModelOptionDto {
+  value: string;
+  name: string;
+}
+
+export interface AntigravityAuthMethodDto {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export interface AntigravityProbeDto {
+  available: boolean;
+  supports_acp: boolean;
+  needs_update: boolean;
+  authenticated: boolean;
+  version?: string | null;
+  resolved_path?: string | null;
+  tier_name?: string | null;
+  auth_methods: AntigravityAuthMethodDto[];
+  models: AntigravityModelOptionDto[];
+  effort_levels: AntigravityModelOptionDto[];
+  current_model?: string | null;
+  current_effort?: string | null;
+  error?: string | null;
+}
+
+export interface AntigravityInstallProgressDto {
+  stage: "checking" | "downloading" | "verifying" | "installing" | "ready" | string;
+  downloaded_bytes: number;
+  total_bytes?: number | null;
+  version?: string | null;
+}
+
+export interface AntigravityInstallResultDto {
+  installed_path: string;
+  version: string;
+  sha512_verified: boolean;
+}
+
+export interface AiInstallAntigravityResponseDto {
+  install: AntigravityInstallResultDto;
+  config: AiConfigDto;
+}
+
 export type {
-  AiBackendKind,
   AiCliProbeDto,
-  AiConfigDto,
-  AiConfigUpdateDto,
-  AiInstallZeroClawResponseDto,
   AiStoredMessageDto,
   AiSummaryDto,
   ApiAuditLogDto,

@@ -28,6 +28,7 @@ use tokio::sync::{Mutex, RwLock};
 use zalo_core::ai::{
     ai_config_file, scrub_stale_zeroclaw_ephemeral_and_secrets, AiConfig, ZeroClawAcpManager,
 };
+use zalo_core::antigravity_acp::AntigravityAcpManager;
 use zalo_core::data_dir::StoragePaths;
 use zalo_core::media_vault::{generate_protocol_token, MediaVaultConfig};
 use zalo_core::relay::RelayConfig;
@@ -185,6 +186,9 @@ pub fn run() {
         zeroclaw_acp: ZeroClawAcpManager::new(),
         zeroclaw_install_lock: Arc::new(Mutex::new(())),
         zeroclaw_installing: Arc::new(AtomicBool::new(false)),
+        antigravity_acp: AntigravityAcpManager::new(),
+        antigravity_install_lock: Arc::new(Mutex::new(())),
+        antigravity_installing: Arc::new(AtomicBool::new(false)),
         local_api,
         mcp_bridge,
     };
@@ -373,6 +377,10 @@ pub fn run() {
             commands::ai::ai_probe_cli,
             commands::ai::ai_list_models,
             commands::ai::ai_install_zeroclaw,
+            commands::ai::ai_probe_antigravity,
+            commands::ai::ai_install_antigravity,
+            commands::ai::ai_antigravity_login,
+            commands::ai::ai_list_antigravity_models,
             commands::ai::ai_list_sessions,
             commands::ai::ai_create_session,
             commands::ai::ai_rename_session,

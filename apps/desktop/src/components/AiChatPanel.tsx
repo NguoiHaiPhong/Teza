@@ -16,6 +16,7 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  LogIn,
   MessageSquare,
   OctagonX,
   Pencil,
@@ -32,8 +33,28 @@ import {
   X,
 } from "lucide-react";
 import { useI18n, type TranslationKey } from "../i18n";
+import type {
+  AiBackendKind,
+  AiConfigDto,
+  AiConfigUpdateDto,
+  AiInstallAntigravityResponseDto,
+  AiInstallZeroClawResponseDto,
+  AntigravityInstallProgressDto,
+  AntigravityProbeDto,
+} from "../types";
 import { useAiStreamingText, useAiToolActivities } from "../stores/aiStreamStore";
 import { copyTextReliable } from "../utils/clipboard";
+import {
+  deriveAntigravityReadiness,
+  describeAntigravityInstallProgress,
+  isAntigravityAuthRequiredError,
+  mergeAntigravityEffortOptions,
+  mergeAntigravityModelOptions,
+  normalizeAntigravityEffort,
+  pickDefaultAntigravityAuthMethod,
+  stripAntigravityAuthMarker,
+  type AntigravityInstallProgressLabels,
+} from "../utils/antigravity";
 import {
   computeApprovalRemainingSecs,
   extractApprovalDetailView,
@@ -48,8 +69,6 @@ import {
   shouldShowEmergencyStop,
   type AccessBadgeTone,
   type AiApprovalDecision,
-  type AiConfigUpdateWithPermissions,
-  type AiConfigWithPermissions,
   type AiToolActivityEvent,
   type AiToolApprovalRequest,
   type SystemAccessLevel,
@@ -74,10 +93,8 @@ import {
   parseInlineMarkdown,
   parseSimpleMarkdownBlocks,
   resolveQuickSwitchModelBackend,
-  type AiBackendKind,
   type AiCloudProviderId,
   type AiCommandResultDto,
-  type AiInstallZeroClawResponseDto,
   type AiModelInfoDto,
   type AiSessionDto,
   type AiSlashCommandAction,
@@ -149,7 +166,7 @@ function computeClampedPopoverPos(
 }
 
 export interface AiChatPanelProps {
-  config: AiConfigWithPermissions | null;
+  config: AiConfigDto | null;
   relayEnabled?: boolean;
   messages: AiStoredMessageDto[];
   sessions?: AiSessionDto[];
@@ -176,14 +193,19 @@ export interface AiChatPanelProps {
   ) => Promise<AiCommandResultDto>;
   onOpenSettings: () => void;
   onClose?: () => void;
-  onQuickSwitchConfig?: (
-    update: AiConfigUpdateWithPermissions,
-  ) => Promise<AiConfigWithPermissions | void>;
+  onQuickSwitchConfig?: (update: AiConfigUpdateDto) => Promise<AiConfigDto | void>;
   onListModels?: (baseUrl?: string, apiKey?: string) => Promise<AiModelInfoDto[]>;
   onInstallZeroClaw?: () => Promise<AiInstallZeroClawResponseDto>;
   onSubscribeInstallProgress?: (
     handler: (ev: ZeroClawInstallProgressDto) => void,
   ) => Promise<() => void>;
+  onProbeAntigravity?: (cliPath?: string) => Promise<AntigravityProbeDto>;
+  onInstallAntigravity?: () => Promise<AiInstallAntigravityResponseDto>;
+  onAntigravityLogin?: (methodId?: string) => Promise<AntigravityProbeDto>;
+  onSubscribeAntigravityInstallProgress?: (
+    handler: (ev: AntigravityInstallProgressDto) => void,
+  ) => Promise<() => void>;
+  onClearError?: () => void;
   onResolveApproval?: (approvalId: string, decision: AiApprovalDecision) => Promise<void> | void;
   onEmergencyStop?: () => Promise<void> | void;
 }
@@ -442,6 +464,11 @@ export function AiChatPanel({
   onListModels,
   onInstallZeroClaw,
   onSubscribeInstallProgress,
+  onProbeAntigravity,
+  onInstallAntigravity,
+  onAntigravityLogin,
+  onSubscribeAntigravityInstallProgress,
+  onClearError,
   onResolveApproval,
   onEmergencyStop,
 }: AiChatPanelProps) {
@@ -518,6 +545,16 @@ export function AiChatPanel({
   const [pickerBusy, setPickerBusy] = useState(false);
   const [pickerNotice, setPickerNotice] = useState<string | null>(null);
 
+  // Antigravity CLI (agy acp) picker, inline login, and quick-install state
+  const [agyPickerProbe, setAgyPickerProbe] = useState<AntigravityProbeDto | null>(null);
+  const [agyPickerLoading, setAgyPickerLoading] = useState(false);
+  const [agyLoggingIn, setAgyLoggingIn] = useState(false);
+  const [agyLoginError, setAgyLoginError] = useState<string | null>(null);
+  const [quickInstallingAgy, setQuickInstallingAgy] = useState(false);
+  const [quickAgyInstallProgress, setQuickAgyInstallProgress] =
+    useState<AntigravityInstallProgressDto | null>(null);
+  const [quickAgyInstallError, setQuickAgyInstallError] = useState<string | null>(null);
+
   // Instant-start 1-click ZeroClaw install state (welcome card)
   const [quickInstalling, setQuickInstalling] = useState(false);
   const [quickInstallProgress, setQuickInstallProgress] =
@@ -531,15 +568,33 @@ export function AiChatPanel({
   const sessionPickerRef = useRef<HTMLDivElement | null>(null);
   const sessionPickerPopoverRef = useRef<HTMLDivElement | null>(null);
   const pickerReqSeqRef = useRef(0);
+  const agyPickerReqSeqRef = useRef(0);
   const commandReqSeqRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
   const codeCopyTimerRef = useRef<number | null>(null);
 
   const enabled = Boolean(config?.enabled);
   const isZeroClawMode = config?.backend === "zeroclaw";
+  const isAntigravityMode = config?.backend === "antigravity";
+  const isLocalAgentMode = isZeroClawMode || isAntigravityMode;
   const relayBlocksChat = relayEnabled && config?.backend !== "cloud_api";
-  const needsZeroClawKeyBanner = needsZeroClawApiKeyLink(config, relayEnabled);
-  const backendLabel = getAiBackendBadgeLabel(config);
+  const needsZeroClawKeyBanner =
+    Boolean(config) &&
+    config!.backend === "zeroclaw" &&
+    needsZeroClawApiKeyLink(
+      {
+        enabled: config!.enabled,
+        backend: "zeroclaw",
+        has_api_key: config!.has_api_key,
+        zeroclaw_gateway_url: config!.zeroclaw_gateway_url,
+      },
+      relayEnabled,
+    );
+  const backendLabel = isAntigravityMode
+    ? tr("aiAgyBackendShortLabel", "Antigravity")
+    : config?.backend === "cloud_api"
+      ? getAiBackendBadgeLabel({ backend: "cloud_api", api_base_url: config.api_base_url })
+      : "ZeroClaw";
   const shortModelLabel = enabled && config ? formatShortAiModelLabel(config.model) : "";
 
   const effectiveTezaLevel = normalizeTezaAccessLevel(tezaAccessLevel ?? config?.teza_access_level);
@@ -551,7 +606,7 @@ export function AiChatPanel({
     [effectiveTezaLevel, effectiveSystemLevel],
   );
   const showPermissionPills =
-    enabled && isZeroClawMode && !relayBlocksChat && accessBadge.isElevated;
+    enabled && isLocalAgentMode && !relayBlocksChat && accessBadge.isElevated;
   const estopBusy = emergencyStopping || localEstopBusy;
   const showEstopButton =
     Boolean(onEmergencyStop) &&
@@ -842,6 +897,52 @@ export function AiChatPanel({
     };
   }, [onSubscribeInstallProgress]);
 
+  // Subscribe to live Antigravity install progress while installing from onboarding card or popover
+  useEffect(() => {
+    if (!onSubscribeAntigravityInstallProgress) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void onSubscribeAntigravityInstallProgress((ev) => {
+      if (active) setQuickAgyInstallProgress(ev);
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [onSubscribeAntigravityInstallProgress]);
+
+  // Clear stale inline login error whenever error changes
+  useEffect(() => {
+    setAgyLoginError(null);
+  }, [error]);
+
+  const loadAgyPickerProbe = useCallback(
+    async (showError: boolean) => {
+      if (!onProbeAntigravity) return;
+      const seq = ++agyPickerReqSeqRef.current;
+      setAgyPickerLoading(true);
+      if (showError) setPickerNotice(null);
+      try {
+        const res = await onProbeAntigravity(config?.antigravity_path);
+        if (seq !== agyPickerReqSeqRef.current) return;
+        setAgyPickerProbe(res);
+      } catch (err) {
+        if (seq !== agyPickerReqSeqRef.current) return;
+        if (showError) {
+          setPickerNotice(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (seq === agyPickerReqSeqRef.current) {
+          setAgyPickerLoading(false);
+        }
+      }
+    },
+    [onProbeAntigravity, config?.antigravity_path],
+  );
+
   const activePickerPreset = getAiCloudProviderPreset(pickerProviderId) ?? AI_CLOUD_PROVIDERS[0];
   const hasSavedKeyForPickerProvider =
     Boolean(config?.has_api_key) &&
@@ -877,11 +978,13 @@ export function AiChatPanel({
     [onListModels],
   );
 
-  // Auto-scan live free models whenever the picker opens or switches provider
+  // Auto-scan live models whenever the picker opens or switches provider/backend
   useEffect(() => {
     if (!pickerOpen) {
       pickerReqSeqRef.current += 1;
+      agyPickerReqSeqRef.current += 1;
       setPickerModelsLoading(false);
+      setAgyPickerLoading(false);
       return;
     }
     pickerReqSeqRef.current += 1;
@@ -889,9 +992,23 @@ export function AiChatPanel({
     setPickerModels([]);
     setPickerFilter("");
     setPickerNotice(null);
+    if (isAntigravityMode) {
+      if (!relayEnabled) {
+        void loadAgyPickerProbe(false);
+      }
+      return;
+    }
     if (!canScanPickerModels) return;
     void loadPickerModels(activePickerPreset.baseUrl, false);
-  }, [pickerOpen, activePickerPreset.baseUrl, canScanPickerModels, loadPickerModels]);
+  }, [
+    pickerOpen,
+    isAntigravityMode,
+    relayEnabled,
+    activePickerPreset.baseUrl,
+    canScanPickerModels,
+    loadPickerModels,
+    loadAgyPickerProbe,
+  ]);
 
   const pickerDisplayModels = useMemo(() => {
     const baseList: { id: string; label: string; isFree: boolean }[] =
@@ -920,7 +1037,7 @@ export function AiChatPanel({
 
   const handleQuickSelectBackend = async (targetBackend: AiBackendKind) => {
     if (!onQuickSwitchConfig || pickerBusy) return;
-    if (targetBackend === "zeroclaw" && relayEnabled) return;
+    if ((targetBackend === "zeroclaw" || targetBackend === "antigravity") && relayEnabled) return;
     if (targetBackend === "cloud_api" && !config?.has_api_key) {
       setPickerNotice("Để gọi trực tiếp khóa API, hãy dán khóa API trong Cài đặt AI.");
       return;
@@ -929,11 +1046,68 @@ export function AiChatPanel({
     setPickerNotice(null);
     try {
       await onQuickSwitchConfig({ backend: targetBackend, enabled: true });
-      setPickerOpen(false);
+      if (targetBackend !== "antigravity") {
+        setPickerOpen(false);
+      }
     } catch (err) {
       setPickerNotice(err instanceof Error ? err.message : String(err));
     } finally {
       setPickerBusy(false);
+    }
+  };
+
+  const handleQuickSelectAntigravityOption = async (
+    nextModel: string,
+    nextEffort: string,
+    closeAfter: boolean,
+  ) => {
+    if (!onQuickSwitchConfig || pickerBusy || relayEnabled) return;
+    setPickerBusy(true);
+    setPickerNotice(null);
+    try {
+      await onQuickSwitchConfig({
+        backend: "antigravity",
+        model: nextModel,
+        antigravity_effort: normalizeAntigravityEffort(nextEffort),
+        enabled: true,
+      });
+      if (closeAfter) {
+        setPickerOpen(false);
+      }
+    } catch (err) {
+      setPickerNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPickerBusy(false);
+    }
+  };
+
+  const handleInlineAntigravityLogin = async () => {
+    if (!onAntigravityLogin || agyLoggingIn) return;
+    setAgyLoggingIn(true);
+    setAgyLoginError(null);
+    setPickerNotice(null);
+    try {
+      const methodId = pickDefaultAntigravityAuthMethod(agyPickerProbe?.auth_methods);
+      const res = await onAntigravityLogin(methodId);
+      setAgyPickerProbe(res);
+      if (res.authenticated) {
+        onClearError?.();
+      } else {
+        const msg =
+          res.error ||
+          tr(
+            "aiAgyChatPickerNeedsLogin",
+            "Cần đăng nhập Google để lấy danh sách mẫu và trò chuyện.",
+          );
+        setAgyLoginError(msg);
+        setPickerNotice(msg);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAgyLoginError(msg);
+      setPickerNotice(msg);
+    } finally {
+      setAgyLoggingIn(false);
     }
   };
 
@@ -948,7 +1122,10 @@ export function AiChatPanel({
     setPickerBusy(true);
     setPickerNotice(null);
     try {
-      const targetBackend = resolveQuickSwitchModelBackend(config?.backend, relayEnabled);
+      const targetBackend = resolveQuickSwitchModelBackend(
+        config?.backend === "zeroclaw" ? "zeroclaw" : "cloud_api",
+        relayEnabled,
+      );
       await onQuickSwitchConfig({
         backend: targetBackend,
         api_base_url: activePickerPreset.baseUrl,
@@ -963,8 +1140,39 @@ export function AiChatPanel({
     }
   };
 
+  const handleQuickInstallAntigravity = async () => {
+    if (quickInstallingAgy || quickInstalling || relayEnabled) return;
+    if (!onInstallAntigravity) {
+      onOpenSettings();
+      return;
+    }
+    setQuickInstallingAgy(true);
+    setQuickAgyInstallError(null);
+    setQuickAgyInstallProgress({
+      stage: "checking",
+      downloaded_bytes: 0,
+      total_bytes: null,
+      version: null,
+    });
+    try {
+      await onInstallAntigravity();
+      if (onQuickSwitchConfig) {
+        await onQuickSwitchConfig({ enabled: true, backend: "antigravity" });
+      }
+      if (onProbeAntigravity) {
+        const fresh = await onProbeAntigravity();
+        setAgyPickerProbe(fresh);
+      }
+    } catch (err) {
+      setQuickAgyInstallError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setQuickInstallingAgy(false);
+      setQuickAgyInstallProgress(null);
+    }
+  };
+
   const handleQuickInstallZeroClaw = async () => {
-    if (quickInstalling) return;
+    if (quickInstalling || quickInstallingAgy) return;
     if (!onInstallZeroClaw) {
       onOpenSettings();
       return;
@@ -1005,6 +1213,65 @@ export function AiChatPanel({
           : quickInstallProgress?.stage === "ready"
             ? 100
             : null;
+
+  const quickAgyInstallPct =
+    quickAgyInstallProgress?.stage === "downloading" &&
+    quickAgyInstallProgress.total_bytes &&
+    quickAgyInstallProgress.total_bytes > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (quickAgyInstallProgress.downloaded_bytes / quickAgyInstallProgress.total_bytes) * 100,
+          ),
+        )
+      : quickAgyInstallProgress?.stage === "verifying"
+        ? 92
+        : quickAgyInstallProgress?.stage === "installing"
+          ? 96
+          : quickAgyInstallProgress?.stage === "ready"
+            ? 100
+            : null;
+
+  const agyProgressLabels: Partial<AntigravityInstallProgressLabels> = {
+    preparing: tr("aiAgyProgPreparing", "Đang chuẩn bị cài đặt Antigravity CLI..."),
+    checking: tr("aiAgyProgChecking", "Đang tìm phiên bản Antigravity CLI mới nhất..."),
+    downloadingPrefix: tr("aiAgyProgDownloading", "Đang tải Antigravity CLI"),
+    verifying: tr("aiAgyProgVerifying", "Đang kiểm tra chữ ký SHA-512 của tệp tải về..."),
+    installing: tr("aiAgyProgInstalling", "Đang cài đặt Antigravity CLI vào máy..."),
+    ready: tr("aiAgyProgReady", "Cài đặt Antigravity CLI hoàn tất!"),
+    fallback: tr("aiAgyProgFallback", "Đang cài đặt Antigravity CLI..."),
+  };
+
+  const agyReadiness = deriveAntigravityReadiness(agyPickerProbe);
+  const agyPickerModels = mergeAntigravityModelOptions(agyPickerProbe?.models, config?.model);
+  const agyPickerEfforts = mergeAntigravityEffortOptions(agyPickerProbe?.effort_levels);
+  const activeAgyEffort = normalizeAntigravityEffort(config?.antigravity_effort);
+  const formatAgyEffortPillLabel = (value: string, fallbackName: string): string => {
+    switch (value.trim().toLowerCase()) {
+      case "low":
+        return tr("aiAgyEffortLow", "Thấp");
+      case "medium":
+        return tr("aiAgyEffortMedium", "Trung bình");
+      case "high":
+        return tr("aiAgyEffortHigh", "Cao");
+      case "xhigh":
+        return tr("aiAgyEffortExtra", "Rất cao");
+      case "max":
+        return tr("aiAgyEffortMax", "Tối đa");
+      default:
+        return fallbackName || value;
+    }
+  };
+  const isAuthRequiredErr = Boolean(error && isAntigravityAuthRequiredError(error));
+  const displayError = error
+    ? isAuthRequiredErr
+      ? stripAntigravityAuthMarker(error) ||
+        tr(
+          "aiAgyChatLoginErrorFallback",
+          "Phiên đăng nhập Antigravity đã hết hạn hoặc chưa đăng nhập tài khoản Google.",
+        )
+      : error
+    : null;
 
   // Auto-scroll to bottom on new messages, streaming chunks, tool activities, or command results
   useEffect(() => {
@@ -1159,7 +1426,7 @@ export function AiChatPanel({
         setCommandOutput({
           command: "help",
           title: "Lệnh nhanh Trợ lý AI",
-          output: formatAiHelpMarkdown(config?.backend !== "cloud_api"),
+          output: formatAiHelpMarkdown(isZeroClawMode),
           ok: true,
         });
         return;
@@ -1496,7 +1763,7 @@ export function AiChatPanel({
                           color: "var(--text-primary)",
                         }}
                       >
-                      {/* Execution mode toggle: ZeroClaw (local) vs direct Cloud API */}
+                      {/* Execution mode toggle: Antigravity CLI vs ZeroClaw (local) vs direct Cloud API */}
                       <div className="space-y-1.5">
                         <div
                           className="px-1 text-[10.5px] font-semibold uppercase tracking-wider"
@@ -1505,6 +1772,40 @@ export function AiChatPanel({
                           Chế độ chạy
                         </div>
                         <div className="space-y-1">
+                          <button
+                            type="button"
+                            disabled={pickerBusy || relayEnabled}
+                            onClick={() => void handleQuickSelectBackend("antigravity")}
+                            className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50"
+                            style={{
+                              background:
+                                enabled && config?.backend === "antigravity"
+                                  ? "var(--accent-soft)"
+                                  : "var(--bg-surface)",
+                              border:
+                                enabled && config?.backend === "antigravity"
+                                  ? "1px solid var(--accent)"
+                                  : "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            <span className="flex min-w-0 items-center gap-2">
+                              <Terminal
+                                className="h-3.5 w-3.5 shrink-0"
+                                style={{ color: "var(--accent)" }}
+                              />
+                              <span className="truncate">
+                                {tr("aiAgyBackendPickerLabel", "Antigravity CLI (agy acp)")}
+                                {relayEnabled ? ` · ${tr("aiAgyRelayDisabledBadge", "Tạm khóa mạng công ty")}` : ""}
+                              </span>
+                            </span>
+                            {enabled && config?.backend === "antigravity" && (
+                              <Check
+                                className="h-3.5 w-3.5 shrink-0"
+                                style={{ color: "var(--accent)" }}
+                              />
+                            )}
+                          </button>
+
                           <button
                             type="button"
                             disabled={pickerBusy || relayEnabled}
@@ -1521,12 +1822,12 @@ export function AiChatPanel({
                                   : "1px solid var(--border-subtle)",
                             }}
                           >
-                            <span className="flex items-center gap-2">
+                            <span className="flex min-w-0 items-center gap-2">
                               <Cpu
                                 className="h-3.5 w-3.5 shrink-0"
                                 style={{ color: "var(--accent)" }}
                               />
-                              <span>
+                              <span className="truncate">
                                 ZeroClaw (trên máy)
                                 {relayEnabled ? " · tạm khóa mạng công ty" : ""}
                               </span>
@@ -1572,7 +1873,315 @@ export function AiChatPanel({
                         </div>
                       </div>
 
-                      {/* Provider tabs + live/free model selector (works for both ZeroClaw and Cloud API) */}
+                      {isAntigravityMode ? (
+                        <div
+                          className="mt-3 space-y-2.5 border-t pt-2.5"
+                          style={{ borderColor: "var(--border-subtle)" }}
+                        >
+                          <div className="flex items-center justify-between gap-2 px-1">
+                            <span
+                              className="text-[10.5px] font-semibold uppercase tracking-wider"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {tr("aiAgyChatPickerModelsTitle", "Mẫu AI & mức suy luận")}
+                            </span>
+                            {onProbeAntigravity && !relayEnabled && (
+                              <button
+                                type="button"
+                                disabled={agyPickerLoading}
+                                onClick={() => void loadAgyPickerProbe(true)}
+                                className="inline-flex items-center gap-1 text-[11px] font-medium hover:underline disabled:opacity-55"
+                                style={{ color: "var(--accent)" }}
+                              >
+                                {agyPickerLoading ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="h-3 w-3" />
+                                )}
+                                <span>Tải mới</span>
+                              </button>
+                            )}
+                          </div>
+
+                          {agyPickerProbe?.tier_name && (
+                            <div className="px-1">
+                              <span
+                                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                                style={{
+                                  background: "rgba(16, 185, 129, 0.14)",
+                                  color: "var(--status-success-text)",
+                                }}
+                              >
+                                <CheckCircle2 className="h-2.5 w-2.5" />
+                                <span>
+                                  {agyPickerProbe.version
+                                    ? `v${agyPickerProbe.version.replace(/^v/, "")} · `
+                                    : ""}
+                                  {agyPickerProbe.tier_name}
+                                </span>
+                              </span>
+                            </div>
+                          )}
+
+                          {agyPickerLoading && !agyPickerProbe ? (
+                            <div
+                              className="flex items-center gap-1.5 px-2 py-2 text-[11px]"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              <span>
+                                {tr("aiAgyChatPickerLoading", "Đang tải danh sách mẫu từ agy acp...")}
+                              </span>
+                            </div>
+                          ) : agyReadiness === "needs_login" ? (
+                            <div
+                              className="space-y-2 rounded-xl p-2.5 text-[11.5px]"
+                              style={{
+                                background: "rgba(245, 158, 11, 0.10)",
+                                border: "1px solid rgba(245, 158, 11, 0.35)",
+                              }}
+                            >
+                              <p style={{ color: "var(--text-primary)" }}>
+                                {tr(
+                                  "aiAgyChatPickerNeedsLogin",
+                                  "Cần đăng nhập Google để lấy danh sách mẫu và trò chuyện.",
+                                )}
+                              </p>
+                              {onAntigravityLogin && (
+                                <button
+                                  type="button"
+                                  disabled={agyLoggingIn || relayEnabled}
+                                  onClick={() => void handleInlineAntigravityLogin()}
+                                  className="tf-btn inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] font-semibold disabled:opacity-60"
+                                >
+                                  {agyLoggingIn ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <LogIn className="h-3.5 w-3.5" />
+                                  )}
+                                  <span>
+                                    {agyLoggingIn
+                                      ? tr("aiAgyChatLoggingIn", "Đang đăng nhập...")
+                                      : tr("aiAgyChatLoginBtn", "Đăng nhập Antigravity")}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          ) : agyReadiness === "not_installed" || agyReadiness === "needs_update" ? (
+                            <div
+                              className="space-y-2 rounded-xl p-2.5 text-[11.5px]"
+                              style={{
+                                background: "var(--bg-surface)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              <p>
+                                {tr(
+                                  "aiAgyChatPickerNotReady",
+                                  "Antigravity CLI chưa sẵn sàng trên máy. Mở Cài đặt AI để cài đặt hoặc đăng nhập.",
+                                )}
+                              </p>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {onInstallAntigravity && !relayEnabled && (
+                                  <button
+                                    type="button"
+                                    disabled={quickInstallingAgy}
+                                    onClick={() => void handleQuickInstallAntigravity()}
+                                    className="tf-btn inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold disabled:opacity-60"
+                                  >
+                                    {quickInstallingAgy ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <Download className="h-3 w-3" />
+                                    )}
+                                    <span>
+                                      {quickInstallingAgy
+                                        ? tr("aiAgyWelcomeCardInstalling", "Đang cài Antigravity CLI...")
+                                        : tr("aiAgyChatPickerInstallNow", "Cài đặt Antigravity CLI")}
+                                    </span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPickerOpen(false);
+                                    onOpenSettings();
+                                  }}
+                                  className="font-semibold underline"
+                                  style={{ color: "var(--accent)" }}
+                                >
+                                  Mở Cài đặt AI
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <>
+                              {/* Thinking level selector pills */}
+                              <div className="space-y-1">
+                                <div
+                                  className="px-1 text-[10px] font-semibold uppercase tracking-wide"
+                                  style={{ color: "var(--text-secondary)" }}
+                                >
+                                  {tr("aiAgyEffortLabel", "Mức suy luận (Thinking level)")}
+                                </div>
+                                <div className="flex flex-wrap gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={pickerBusy || relayEnabled}
+                                    onClick={() =>
+                                      void handleQuickSelectAntigravityOption(
+                                        config?.model ?? "",
+                                        "",
+                                        false,
+                                      )
+                                    }
+                                    className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold transition disabled:opacity-55"
+                                    style={{
+                                      background:
+                                        activeAgyEffort === "" ? "var(--accent)" : "var(--bg-surface)",
+                                      color:
+                                        activeAgyEffort === ""
+                                          ? "var(--text-on-accent)"
+                                          : "var(--text-primary)",
+                                      border:
+                                        activeAgyEffort === ""
+                                          ? "1px solid var(--accent)"
+                                          : "1px solid var(--border-subtle)",
+                                    }}
+                                  >
+                                    {tr("aiAgyEffortDefault", "Mặc định")}
+                                  </button>
+                                  {agyPickerEfforts.map((eff) => {
+                                    const isSel =
+                                      activeAgyEffort === normalizeAntigravityEffort(eff.value);
+                                    return (
+                                      <button
+                                        key={eff.value}
+                                        type="button"
+                                        disabled={pickerBusy || relayEnabled}
+                                        onClick={() =>
+                                          void handleQuickSelectAntigravityOption(
+                                            config?.model ?? "",
+                                            eff.value,
+                                            false,
+                                          )
+                                        }
+                                        className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold transition disabled:opacity-55"
+                                        style={{
+                                          background: isSel ? "var(--accent)" : "var(--bg-surface)",
+                                          color: isSel
+                                            ? "var(--text-on-accent)"
+                                            : "var(--text-primary)",
+                                          border: isSel
+                                            ? "1px solid var(--accent)"
+                                            : "1px solid var(--border-subtle)",
+                                        }}
+                                      >
+                                        {formatAgyEffortPillLabel(eff.value, eff.name)}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+
+                              {/* Live Antigravity model list */}
+                              <div className="max-h-48 space-y-1 overflow-y-auto pr-0.5">
+                                {(() => {
+                                  const currentAgyModel = (config?.model || "").trim();
+                                  const isDefaultSelected =
+                                    enabled &&
+                                    (!currentAgyModel || currentAgyModel === "default");
+                                  return (
+                                    <button
+                                      type="button"
+                                      disabled={pickerBusy || relayEnabled}
+                                      onClick={() =>
+                                        void handleQuickSelectAntigravityOption(
+                                          "",
+                                          activeAgyEffort,
+                                          true,
+                                        )
+                                      }
+                                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition hover:opacity-95 disabled:opacity-55"
+                                      style={{
+                                        background: isDefaultSelected
+                                          ? "var(--accent-soft)"
+                                          : "var(--bg-surface)",
+                                        border: isDefaultSelected
+                                          ? "1px solid var(--accent)"
+                                          : "1px solid transparent",
+                                      }}
+                                    >
+                                      <span className="min-w-0 flex-1 truncate font-medium">
+                                        {tr("aiAgyModelDefaultOption", "Mặc định tài khoản")}
+                                        {agyPickerProbe?.current_model
+                                          ? ` (${agyPickerProbe.current_model})`
+                                          : ""}
+                                      </span>
+                                      {isDefaultSelected && (
+                                        <Check
+                                          className="h-3.5 w-3.5 shrink-0"
+                                          style={{ color: "var(--accent)" }}
+                                        />
+                                      )}
+                                    </button>
+                                  );
+                                })()}
+
+                                {agyPickerModels.map((item) => {
+                                  const isCurrent =
+                                    enabled && (config?.model || "").trim() === item.value;
+                                  return (
+                                    <button
+                                      key={item.value}
+                                      type="button"
+                                      disabled={pickerBusy || relayEnabled}
+                                      onClick={() =>
+                                        void handleQuickSelectAntigravityOption(
+                                          item.value,
+                                          activeAgyEffort,
+                                          true,
+                                        )
+                                      }
+                                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition hover:opacity-95 disabled:opacity-55"
+                                      style={{
+                                        background: isCurrent
+                                          ? "var(--accent-soft)"
+                                          : "var(--bg-surface)",
+                                        border: isCurrent
+                                          ? "1px solid var(--accent)"
+                                          : "1px solid transparent",
+                                      }}
+                                      title={item.value}
+                                    >
+                                      <span className="min-w-0 flex-1 truncate font-medium">
+                                        {item.name}
+                                      </span>
+                                      {isCurrent && (
+                                        <Check
+                                          className="h-3.5 w-3.5 shrink-0"
+                                          style={{ color: "var(--accent)" }}
+                                        />
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </>
+                          )}
+
+                          {pickerNotice && (
+                            <p
+                              className="px-1 text-[11px] leading-relaxed"
+                              style={{ color: "var(--danger-text)" }}
+                            >
+                              {pickerNotice}
+                            </p>
+                          )}
+                        </div>
+                      ) : (
+                      /* Provider tabs + live/free model selector (works for both ZeroClaw and Cloud API) */
                       <div
                         className="mt-3 space-y-2 border-t pt-2.5"
                         style={{ borderColor: "var(--border-subtle)" }}
@@ -1741,6 +2350,7 @@ export function AiChatPanel({
                           </p>
                         )}
                       </div>
+                      )}
                     </div>,
                       document.body,
                     )}
@@ -2078,10 +2688,17 @@ export function AiChatPanel({
                   onClick={onOpenSettings}
                   className="inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold transition hover:opacity-90"
                   style={accessPillStyle(accessBadge.tone)}
-                  title={tr(
-                    "aiPermPillTooltip",
-                    "Bấm để mở Cài đặt phân quyền 2 trục cho ZeroClaw",
-                  )}
+                  title={
+                    isAntigravityMode
+                      ? tr(
+                          "aiPermPillTooltipAntigravity",
+                          "Bấm để mở Cài đặt phân quyền 2 trục cho Antigravity CLI",
+                        )
+                      : tr(
+                          "aiPermPillTooltip",
+                          "Bấm để mở Cài đặt phân quyền 2 trục cho ZeroClaw",
+                        )
+                  }
                 >
                   {accessBadge.isHighRisk ? (
                     <ShieldAlert className="h-3 w-3 shrink-0" />
@@ -2099,7 +2716,7 @@ export function AiChatPanel({
               )}
 
               {/* Connected Obsidian Vault pill */}
-              {enabled && isZeroClawMode && !relayBlocksChat && Boolean(config?.obsidian_vault_path?.trim()) && (
+              {enabled && isLocalAgentMode && !relayBlocksChat && Boolean(config?.obsidian_vault_path?.trim()) && (
                 <button
                   type="button"
                   onClick={onOpenSettings}
@@ -2170,8 +2787,18 @@ export function AiChatPanel({
           <span className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0 text-rose-500" />
             <span>
-              Trợ lý AI ZeroClaw tạm khóa khi máy đang dùng <strong>mạng nội bộ công ty</strong>{" "}
-              để đảm bảo bảo mật dữ liệu. Bạn có thể chuyển sang dùng khóa API trong Cài đặt AI.
+              {isAntigravityMode ? (
+                tr(
+                  "aiAgyRelayBlockedChatNotice",
+                  "Trợ lý AI Antigravity CLI tạm khóa khi máy đang dùng mạng nội bộ công ty để đảm bảo bảo mật dữ liệu. Bạn có thể chuyển sang dùng khóa API trong Cài đặt AI.",
+                )
+              ) : (
+                <>
+                  Trợ lý AI ZeroClaw tạm khóa khi máy đang dùng{" "}
+                  <strong>mạng nội bộ công ty</strong> để đảm bảo bảo mật dữ liệu. Bạn có thể chuyển
+                  sang dùng khóa API trong Cài đặt AI.
+                </>
+              )}
             </span>
           </span>
         </div>
@@ -2204,7 +2831,7 @@ export function AiChatPanel({
       {!enabled ? (
         <div className="flex flex-1 items-center justify-center overflow-y-auto p-6">
           <div
-            className="w-full max-w-lg space-y-4 rounded-2xl p-6 text-center shadow-lg"
+            className="w-full max-w-2xl space-y-4 rounded-2xl p-6 text-center shadow-lg"
             style={{
               background: "var(--bg-surface)",
               border: "1px solid var(--border-subtle)",
@@ -2219,15 +2846,53 @@ export function AiChatPanel({
             <div className="space-y-1.5">
               <h3 className="text-[16px] font-semibold">Bắt đầu với Trợ lý AI Teza</h3>
               <p className="text-[13px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                Trợ lý AI được <strong>tắt mặc định</strong> để giữ riêng tư. Chọn một trong hai
+                Trợ lý AI được <strong>tắt mặc định</strong> để giữ riêng tư. Chọn một trong các
                 cách dưới đây để dùng ngay:
               </p>
             </div>
 
-            <div className="grid grid-cols-1 gap-2.5 text-left @md:grid-cols-2">
+            <div className="grid grid-cols-1 gap-2.5 text-left @lg:grid-cols-3">
               <button
                 type="button"
-                disabled={quickInstalling}
+                disabled={quickInstalling || quickInstallingAgy || relayEnabled}
+                onClick={() => void handleQuickInstallAntigravity()}
+                className="hover-surface flex flex-col items-start gap-1.5 rounded-xl p-3.5 transition disabled:cursor-not-allowed disabled:opacity-55"
+                style={{
+                  background: "var(--card-bg)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <span
+                  className="inline-flex items-center gap-1.5 text-[13px] font-semibold"
+                  style={{ color: "var(--accent)" }}
+                >
+                  {quickInstallingAgy ? (
+                    <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                  ) : (
+                    <Terminal className="h-4 w-4 shrink-0" />
+                  )}
+                  <span>
+                    {quickInstallingAgy
+                      ? tr("aiAgyWelcomeCardInstalling", "Đang cài Antigravity CLI...")
+                      : tr("aiAgyWelcomeCardTitle", "Antigravity CLI (Tài khoản Google)")}
+                  </span>
+                </span>
+                <span className="text-[12px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                  {relayEnabled
+                    ? tr(
+                        "aiAgyWelcomeCardRelayBlocked",
+                        "Tạm khóa khi dùng mạng nội bộ công ty. Hãy dùng khóa API bên cạnh.",
+                      )
+                    : tr(
+                        "aiAgyWelcomeCardDesc",
+                        "Cài 1 chạm & đăng nhập Google — không cần khóa API, dùng trực tiếp qua agy acp.",
+                      )}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={quickInstalling || quickInstallingAgy}
                 onClick={onOpenSettings}
                 className="hover-surface flex flex-col items-start gap-1.5 rounded-xl p-3.5 transition disabled:opacity-60"
                 style={{
@@ -2249,7 +2914,7 @@ export function AiChatPanel({
 
               <button
                 type="button"
-                disabled={quickInstalling || relayEnabled}
+                disabled={quickInstalling || quickInstallingAgy || relayEnabled}
                 onClick={() => void handleQuickInstallZeroClaw()}
                 className="hover-surface flex flex-col items-start gap-1.5 rounded-xl p-3.5 transition disabled:cursor-not-allowed disabled:opacity-55"
                 style={{
@@ -2277,6 +2942,46 @@ export function AiChatPanel({
                 </span>
               </button>
             </div>
+
+            {quickInstallingAgy && (
+              <div className="space-y-1.5 text-left">
+                <div
+                  className="flex items-center justify-between text-[11.5px]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <span>
+                    {describeAntigravityInstallProgress(quickAgyInstallProgress, agyProgressLabels)}
+                  </span>
+                  {quickAgyInstallPct !== null && (
+                    <span className="font-semibold tabular-nums">{quickAgyInstallPct}%</span>
+                  )}
+                </div>
+                <div
+                  className="h-2 w-full overflow-hidden rounded-full"
+                  style={{ background: "var(--bg-sidebar)" }}
+                >
+                  <div
+                    className="h-full rounded-full transition-all duration-200"
+                    style={{
+                      width: `${quickAgyInstallPct ?? 18}%`,
+                      background: "var(--accent)",
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {quickAgyInstallError && (
+              <div
+                className="rounded-xl px-3 py-2 text-left text-xs"
+                style={{
+                  background: "var(--danger-bg)",
+                  color: "var(--danger-text)",
+                }}
+              >
+                {quickAgyInstallError}
+              </div>
+            )}
 
             {quickInstalling && (
               <div className="space-y-1.5 text-left">
@@ -2613,28 +3318,70 @@ export function AiChatPanel({
               )}
 
               {/* Error banner */}
-              {error && (
+              {displayError && (
                 <div
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-xs"
+                  className="space-y-2 rounded-xl px-3.5 py-2.5 text-xs"
                   style={{
-                    background: "var(--danger-bg)",
-                    color: "var(--danger-text)",
-                    border: "1px solid var(--border-subtle)",
+                    background: isAuthRequiredErr
+                      ? "rgba(245, 158, 11, 0.12)"
+                      : "var(--danger-bg)",
+                    color: isAuthRequiredErr ? "var(--text-primary)" : "var(--danger-text)",
+                    border: isAuthRequiredErr
+                      ? "1px solid rgba(245, 158, 11, 0.4)"
+                      : "1px solid var(--border-subtle)",
                   }}
                 >
-                  <div className="flex min-w-0 flex-1 items-start gap-2">
-                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <span className="selectable-text wrap-anywhere font-medium leading-relaxed">
-                      {error}
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-start gap-2">
+                      <AlertTriangle
+                        className={`mt-0.5 h-4 w-4 shrink-0 ${
+                          isAuthRequiredErr ? "text-amber-500" : ""
+                        }`}
+                      />
+                      <span className="selectable-text wrap-anywhere font-medium leading-relaxed">
+                        {displayError}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {isAuthRequiredErr && onAntigravityLogin && !relayEnabled && (
+                        <button
+                          type="button"
+                          disabled={agyLoggingIn}
+                          onClick={() => void handleInlineAntigravityLogin()}
+                          className="tf-btn inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          {agyLoggingIn ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <LogIn className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {agyLoggingIn
+                              ? tr("aiAgyChatLoggingIn", "Đang đăng nhập...")
+                              : tr("aiAgyChatLoginBtn", "Đăng nhập Antigravity")}
+                          </span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={onOpenSettings}
+                        className="shrink-0 rounded-lg px-2.5 py-1 font-semibold underline hover:opacity-85"
+                      >
+                        Kiểm tra Cài đặt AI
+                      </button>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={onOpenSettings}
-                    className="shrink-0 rounded-lg px-2.5 py-1 font-semibold underline hover:opacity-85"
-                  >
-                    Kiểm tra Cài đặt AI
-                  </button>
+                  {agyLoginError && (
+                    <div
+                      className="rounded-lg px-2.5 py-1.5 text-[11.5px]"
+                      style={{
+                        background: "var(--danger-bg)",
+                        color: "var(--danger-text)",
+                      }}
+                    >
+                      {agyLoginError}
+                    </div>
+                  )}
                 </div>
               )}
 

@@ -39,6 +39,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
+use crate::antigravity_acp::{
+    build_antigravity_mcp_system_context_note, parse_antigravity_summary_output,
+    run_antigravity_headless, sanitize_antigravity_effort, validate_antigravity_effort,
+    validate_antigravity_path, AcpPermissionCallback, AntigravityAcpManager,
+    ANTIGRAVITY_SUMMARY_JSON_SCHEMA,
+};
+pub use crate::antigravity_acp::DEFAULT_ANTIGRAVITY_PATH;
 use crate::chat::MessageDto;
 use crate::relay::RelayConfig;
 use crate::{data_dir, dpapi};
@@ -87,11 +94,11 @@ const MAX_URL_LEN: usize = 256;
 const MAX_CLI_PATH_LEN: usize = 260;
 const MAX_SYSTEM_PROMPT_CHARS: usize = 4000;
 const MAX_SUMMARY_MSG_CHARS: usize = 1500;
-const MAX_STREAM_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_STREAM_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLI_STDERR_BYTES: usize = 8 * 1024;
 const MAX_CLI_UTILITY_OUTPUT_BYTES: usize = 64 * 1024;
-const MAX_CLI_PROMPT_CHARS: usize = 24_000;
-const MAX_ERROR_EXCERPT_CHARS: usize = 320;
+pub(crate) const MAX_CLI_PROMPT_CHARS: usize = 24_000;
+pub(crate) const MAX_ERROR_EXCERPT_CHARS: usize = 320;
 const MAX_SESSION_SLUG_LEN: usize = 48;
 const MAX_ZEROCLAW_ARCHIVE_BYTES: u64 = 150 * 1024 * 1024;
 const MAX_ZEROCLAW_BINARY_BYTES: u64 = 150 * 1024 * 1024;
@@ -129,6 +136,7 @@ pub enum AiBackend {
     #[serde(alias = "opencode_api", alias = "gemini_api", alias = "gemini_cli")]
     Zeroclaw,
     CloudApi,
+    Antigravity,
 }
 
 impl AiBackend {
@@ -136,6 +144,7 @@ impl AiBackend {
         match self {
             AiBackend::Zeroclaw => "zeroclaw",
             AiBackend::CloudApi => "cloud_api",
+            AiBackend::Antigravity => "antigravity",
         }
     }
 }
@@ -412,6 +421,8 @@ pub struct AiConfig {
     pub zeroclaw_gateway_url: String,
     pub zeroclaw_token: String,
     pub zeroclaw_safe_tools: bool,
+    pub antigravity_path: String,
+    pub antigravity_effort: String,
     pub teza_access_level: TezaAccessLevel,
     pub system_access_level: SystemAccessLevel,
     pub zeroclaw_allowed_roots: Vec<String>,
@@ -441,6 +452,8 @@ impl fmt::Debug for AiConfig {
             .field("zeroclaw_gateway_url", &self.zeroclaw_gateway_url)
             .field("zeroclaw_token", &redact(&self.zeroclaw_token))
             .field("zeroclaw_safe_tools", &self.zeroclaw_safe_tools)
+            .field("antigravity_path", &self.antigravity_path)
+            .field("antigravity_effort", &self.antigravity_effort)
             .field("teza_access_level", &self.teza_access_level)
             .field("system_access_level", &self.system_access_level)
             .field("zeroclaw_allowed_roots", &self.zeroclaw_allowed_roots)
@@ -468,6 +481,8 @@ impl Default for AiConfig {
             zeroclaw_gateway_url: String::new(),
             zeroclaw_token: String::new(),
             zeroclaw_safe_tools: false,
+            antigravity_path: DEFAULT_ANTIGRAVITY_PATH.into(),
+            antigravity_effort: String::new(),
             teza_access_level: TezaAccessLevel::Isolated,
             system_access_level: SystemAccessLevel::Safe,
             zeroclaw_allowed_roots: Vec::new(),
@@ -494,6 +509,10 @@ pub struct AiConfigPublic {
     pub has_zeroclaw_token: bool,
     pub zeroclaw_token_preview: String,
     pub zeroclaw_safe_tools: bool,
+    #[serde(default = "default_antigravity_path")]
+    pub antigravity_path: String,
+    #[serde(default)]
+    pub antigravity_effort: String,
     pub teza_access_level: TezaAccessLevel,
     pub system_access_level: SystemAccessLevel,
     pub zeroclaw_allowed_roots: Vec<String>,
@@ -520,6 +539,10 @@ pub struct AiConfigUpdate {
     #[serde(default)]
     pub clear_zeroclaw_token: bool,
     pub zeroclaw_safe_tools: Option<bool>,
+    #[serde(default)]
+    pub antigravity_path: Option<String>,
+    #[serde(default)]
+    pub antigravity_effort: Option<String>,
     #[serde(default)]
     pub teza_access_level: Option<TezaAccessLevel>,
     #[serde(default)]
@@ -558,6 +581,8 @@ impl fmt::Debug for AiConfigUpdate {
             .field("zeroclaw_token", &redact_opt(&self.zeroclaw_token))
             .field("clear_zeroclaw_token", &self.clear_zeroclaw_token)
             .field("zeroclaw_safe_tools", &self.zeroclaw_safe_tools)
+            .field("antigravity_path", &self.antigravity_path)
+            .field("antigravity_effort", &self.antigravity_effort)
             .field("teza_access_level", &self.teza_access_level)
             .field("system_access_level", &self.system_access_level)
             .field("zeroclaw_allowed_roots", &self.zeroclaw_allowed_roots)
@@ -733,6 +758,10 @@ struct SealedAiConfigFile {
     sealed_zeroclaw_token: String,
     #[serde(default)]
     zeroclaw_safe_tools: bool,
+    #[serde(default = "default_antigravity_path")]
+    antigravity_path: String,
+    #[serde(default)]
+    antigravity_effort: String,
     #[serde(default)]
     teza_access_level: TezaAccessLevel,
     #[serde(default)]
@@ -767,6 +796,10 @@ fn default_zeroclaw_path() -> String {
     DEFAULT_ZEROCLAW_PATH.into()
 }
 
+fn default_antigravity_path() -> String {
+    DEFAULT_ANTIGRAVITY_PATH.into()
+}
+
 fn default_system_prompt() -> String {
     DEFAULT_SYSTEM_PROMPT.into()
 }
@@ -797,7 +830,7 @@ fn mask_secret(raw: &str) -> String {
     format!("{prefix}...{suffix}")
 }
 
-fn scrub_secret(text: &str, secret: &str) -> String {
+pub(crate) fn scrub_secret(text: &str, secret: &str) -> String {
     let trimmed = secret.trim();
     if trimmed.is_empty() || trimmed.len() < 6 {
         return text.to_string();
@@ -805,7 +838,7 @@ fn scrub_secret(text: &str, secret: &str) -> String {
     text.replace(trimmed, "[REDACTED]")
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut iter = text.chars();
     let taken: String = iter.by_ref().take(max_chars).collect();
     if iter.next().is_some() {
@@ -1175,6 +1208,11 @@ pub fn check_ai_relay_policy(
                 "Trợ lý AI ZeroClaw tạm khóa khi đang bật chế độ kết nối qua mạng nội bộ công ty để bảo vệ dữ liệu."
             );
         }
+        AiBackend::Antigravity => {
+            bail!(
+                "Trợ lý AI Antigravity tạm khóa khi đang bật chế độ kết nối qua mạng nội bộ công ty để bảo vệ dữ liệu."
+            );
+        }
         AiBackend::CloudApi => match op {
             AiOperation::SummarizeUnread | AiOperation::Translate => {
                 bail!(
@@ -1187,16 +1225,24 @@ pub fn check_ai_relay_policy(
 }
 
 fn sanitize_model_for_backend(raw: &str, backend: AiBackend, api_base_url: &str) -> String {
-    let sanitized = sanitize_ai_model(raw);
     match backend {
         AiBackend::CloudApi => {
+            let sanitized = sanitize_ai_model(raw);
             if sanitized.is_empty() || sanitized == DEFAULT_ZEROCLAW_MODEL {
                 default_model_for_cloud_url(api_base_url).to_string()
             } else {
                 sanitized
             }
         }
-        AiBackend::Zeroclaw => sanitized,
+        AiBackend::Zeroclaw => sanitize_ai_model(raw),
+        AiBackend::Antigravity => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_ZEROCLAW_MODEL) {
+                String::new()
+            } else {
+                validate_ai_model(trimmed).unwrap_or_default()
+            }
+        }
     }
 }
 
@@ -1219,6 +1265,8 @@ impl AiConfig {
             AiBackend::Zeroclaw
         } else if backend_raw == "cloud_api" {
             AiBackend::CloudApi
+        } else if backend_raw == "antigravity" {
+            AiBackend::Antigravity
         } else {
             AiBackend::Zeroclaw
         };
@@ -1238,6 +1286,9 @@ impl AiConfig {
             dpapi::unprotect_secret(&file.sealed_zeroclaw_token).unwrap_or_default();
         let zeroclaw_path = validate_cli_path(&file.zeroclaw_path)
             .unwrap_or_else(|_| DEFAULT_ZEROCLAW_PATH.to_string());
+        let antigravity_path = validate_antigravity_path(&file.antigravity_path)
+            .unwrap_or_else(|_| DEFAULT_ANTIGRAVITY_PATH.to_string());
+        let antigravity_effort = sanitize_antigravity_effort(&file.antigravity_effort);
 
         let model_lower = file.model.trim().to_ascii_lowercase();
         let is_legacy_model = model_lower.is_empty() || model_lower == "big-pickle";
@@ -1245,6 +1296,7 @@ impl AiConfig {
             match backend {
                 AiBackend::CloudApi => default_model_for_cloud_url(&api_base_url).to_string(),
                 AiBackend::Zeroclaw => DEFAULT_ZEROCLAW_MODEL.to_string(),
+                AiBackend::Antigravity => String::new(),
             }
         } else {
             sanitize_model_for_backend(&file.model, backend, &api_base_url)
@@ -1265,6 +1317,8 @@ impl AiConfig {
             } else {
                 file.zeroclaw_safe_tools
             },
+            antigravity_path,
+            antigravity_effort,
             teza_access_level: if is_legacy_backend {
                 TezaAccessLevel::Isolated
             } else {
@@ -1309,6 +1363,9 @@ impl AiConfig {
             zeroclaw_gateway_url: sanitize_zeroclaw_gateway_url(&self.zeroclaw_gateway_url),
             sealed_zeroclaw_token: dpapi::protect_secret(self.zeroclaw_token.trim())?,
             zeroclaw_safe_tools: self.zeroclaw_safe_tools,
+            antigravity_path: validate_antigravity_path(&self.antigravity_path)
+                .unwrap_or_else(|_| DEFAULT_ANTIGRAVITY_PATH.to_string()),
+            antigravity_effort: sanitize_antigravity_effort(&self.antigravity_effort),
             teza_access_level: self.teza_access_level,
             system_access_level: self.system_access_level,
             zeroclaw_allowed_roots: sanitize_zeroclaw_allowed_roots(&self.zeroclaw_allowed_roots),
@@ -1353,13 +1410,15 @@ impl AiConfig {
         if let Some(model) = upd.model {
             let trimmed = model.trim();
             if trimmed.is_empty()
-                || (next.backend == AiBackend::CloudApi && trimmed == DEFAULT_ZEROCLAW_MODEL)
+                || (next.backend != AiBackend::Zeroclaw
+                    && trimmed.eq_ignore_ascii_case(DEFAULT_ZEROCLAW_MODEL))
             {
                 next.model = match next.backend {
                     AiBackend::CloudApi => {
                         default_model_for_cloud_url(&next.api_base_url).to_string()
                     }
                     AiBackend::Zeroclaw => DEFAULT_ZEROCLAW_MODEL.to_string(),
+                    AiBackend::Antigravity => String::new(),
                 };
             } else {
                 next.model = validate_ai_model(trimmed)?;
@@ -1368,6 +1427,13 @@ impl AiConfig {
             && (next.model.trim().is_empty() || next.model.trim() == DEFAULT_ZEROCLAW_MODEL)
         {
             next.model = default_model_for_cloud_url(&next.api_base_url).to_string();
+        } else if next.backend == AiBackend::Antigravity
+            && (self.backend != AiBackend::Antigravity
+                || next.model.trim().eq_ignore_ascii_case(DEFAULT_ZEROCLAW_MODEL))
+        {
+            // Never carry over a Cloud API or ZeroClaw model name (e.g. llama-3.3-70b-versatile)
+            // when switching to Antigravity without an explicit model update.
+            next.model.clear();
         }
         if let Some(path) = upd.zeroclaw_path {
             next.zeroclaw_path = validate_cli_path(&path)?;
@@ -1385,6 +1451,12 @@ impl AiConfig {
         }
         if let Some(safe_tools) = upd.zeroclaw_safe_tools {
             next.zeroclaw_safe_tools = safe_tools;
+        }
+        if let Some(path) = upd.antigravity_path {
+            next.antigravity_path = validate_antigravity_path(&path)?;
+        }
+        if let Some(effort) = upd.antigravity_effort {
+            next.antigravity_effort = validate_antigravity_effort(&effort)?;
         }
         if let Some(level) = upd.teza_access_level {
             next.teza_access_level = level;
@@ -1432,6 +1504,18 @@ impl AiConfig {
                     "ZeroClaw".to_string()
                 }
             }
+            AiBackend::Antigravity => {
+                let m = sanitize_model_for_backend(
+                    &self.model,
+                    AiBackend::Antigravity,
+                    &self.api_base_url,
+                );
+                if m.is_empty() {
+                    "Antigravity".to_string()
+                } else {
+                    format!("Antigravity · {m}")
+                }
+            }
         }
     }
 
@@ -1449,6 +1533,8 @@ impl AiConfig {
             has_zeroclaw_token: !self.zeroclaw_token.trim().is_empty(),
             zeroclaw_token_preview: mask_secret(&self.zeroclaw_token),
             zeroclaw_safe_tools: self.zeroclaw_safe_tools,
+            antigravity_path: self.antigravity_path.clone(),
+            antigravity_effort: sanitize_antigravity_effort(&self.antigravity_effort),
             teza_access_level: self.teza_access_level,
             system_access_level: self.system_access_level,
             zeroclaw_allowed_roots: sanitize_zeroclaw_allowed_roots(&self.zeroclaw_allowed_roots),
@@ -1775,7 +1861,7 @@ pub struct ParsedSummaryOutput {
     pub action_items: Vec<String>,
 }
 
-fn is_placeholder_none(item: &str) -> bool {
+pub(crate) fn is_placeholder_none(item: &str) -> bool {
     let norm = item
         .trim()
         .trim_matches(|c: char| matches!(c, '.' | '!' | ':' | '-' | '—' | '–' | '*' | '"'))
@@ -3694,7 +3780,7 @@ fn find_executable_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
     }
 }
 
-fn configure_background_command(cmd: &mut Command) {
+pub(crate) fn configure_background_command(cmd: &mut Command) {
     cmd.kill_on_drop(true);
     #[cfg(target_os = "windows")]
     {
@@ -3878,7 +3964,7 @@ pub async fn probe_zeroclaw_in_dir(
     }
 }
 
-fn truncate_preserving_closing_fence(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_preserving_closing_fence(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
     }
@@ -3909,7 +3995,7 @@ fn truncate_preserving_closing_fence(text: &str, max_chars: usize) -> String {
     format!("{taken}...")
 }
 
-fn build_zeroclaw_cli_prompt(
+pub(crate) fn build_zeroclaw_cli_prompt(
     system_prompt: &str,
     history: &[AiChatTurn],
     user_prompt: &str,
@@ -5167,7 +5253,7 @@ fn strip_acp_cancel_marker(raw: &str) -> String {
     }
 }
 
-fn extract_acp_content_text(val: &Value) -> String {
+pub(crate) fn extract_acp_content_text(val: &Value) -> String {
     if let Some(s) = val.as_str() {
         return s.to_string();
     }
@@ -5198,7 +5284,7 @@ fn extract_acp_content_text(val: &Value) -> String {
     String::new()
 }
 
-fn format_acp_tool_summary(raw: &str) -> String {
+pub(crate) fn format_acp_tool_summary(raw: &str) -> String {
     let cleaned = strip_ansi_escapes(raw);
     let collapsed: String = cleaned
         .split_whitespace()
@@ -5207,7 +5293,7 @@ fn format_acp_tool_summary(raw: &str) -> String {
     truncate_chars(collapsed.trim(), MAX_TOOL_SUMMARY_CHARS)
 }
 
-fn extract_acp_json_summary(val: &Value) -> String {
+pub(crate) fn extract_acp_json_summary(val: &Value) -> String {
     if val.is_null() {
         return String::new();
     }
@@ -5236,7 +5322,7 @@ fn extract_acp_json_summary(val: &Value) -> String {
     String::new()
 }
 
-fn extract_acp_first_non_empty_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
+pub(crate) fn extract_acp_first_non_empty_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
     for key in keys {
         if let Some(s) = obj
             .get(*key)
@@ -5979,7 +6065,7 @@ fn win32_terminate_and_wait_pid(pid: u32, wait_ms: u32) {
     }
 }
 
-async fn force_kill_process_tree(pid: u32) {
+pub(crate) async fn force_kill_process_tree(pid: u32) {
     if pid == 0 {
         return;
     }
@@ -6010,7 +6096,7 @@ async fn force_kill_process_tree(pid: u32) {
     }
 }
 
-async fn kill_and_reap_acp_child(child: &mut Child, child_pid: Option<u32>) {
+pub(crate) async fn kill_and_reap_acp_child(child: &mut Child, child_pid: Option<u32>) {
     let _ = child.kill().await;
     let wait_ok = tokio::time::timeout(Duration::from_secs(2), child.wait())
         .await
@@ -7133,7 +7219,7 @@ async fn run_ai_completion<F>(
     data_dir_hint: Option<&Path>,
     op: AiOperation,
     req: &CompletionRequest<'_>,
-    on_delta: F,
+    mut on_delta: F,
 ) -> Result<AiReplyDto>
 where
     F: FnMut(&str),
@@ -7188,6 +7274,20 @@ where
                 )
                 .await
             }
+        }
+        AiBackend::Antigravity => {
+            let prompt = build_zeroclaw_cli_prompt(req.system_prompt, req.history, req.user_prompt);
+            let out = run_antigravity_headless(cfg, data_dir_hint, &prompt, None, None).await?;
+            let text = out.response.trim().to_string();
+            if text.is_empty() {
+                bail!("Antigravity CLI trả về nội dung trống");
+            }
+            on_delta(&text);
+            Ok(AiReplyDto {
+                text,
+                backend: AiBackend::Antigravity,
+                model: cfg.effective_model(),
+            })
         }
     }
 }
@@ -7286,6 +7386,44 @@ pub async fn ai_chat_stream_session_with_acp_and_mcp<F>(
     user_prompt: &str,
     cancel: Option<&AiCancelToken>,
     mcp_bridge: Option<&ZeroClawMcpBridgeConfig>,
+    on_event: F,
+) -> Result<AiReplyDto>
+where
+    F: FnMut(AiStreamEvent),
+{
+    ai_chat_stream_session_with_backends(
+        cfg,
+        relay,
+        data_dir_hint,
+        acp_manager,
+        None,
+        session_id,
+        history,
+        user_prompt,
+        cancel,
+        mcp_bridge,
+        None,
+        on_event,
+    )
+    .await
+}
+
+/// Multi-turn per-session AI chat supporting all backends (Cloud API, ZeroClaw ACP/Gateway/CLI,
+/// and Antigravity CLI ACP with bidirectional `session/request_permission` callbacks), built-in
+/// Teza MCP bridge, cooperative cancellation, and strict Relay policy.
+#[allow(clippy::too_many_arguments)]
+pub async fn ai_chat_stream_session_with_backends<F>(
+    cfg: &AiConfig,
+    relay: &RelayConfig,
+    data_dir_hint: Option<&Path>,
+    acp_manager: Option<&ZeroClawAcpManager>,
+    antigravity_acp: Option<&AntigravityAcpManager>,
+    session_id: &str,
+    history: &[AiChatTurn],
+    user_prompt: &str,
+    cancel: Option<&AiCancelToken>,
+    mcp_bridge: Option<&ZeroClawMcpBridgeConfig>,
+    permission_cb: Option<AcpPermissionCallback>,
     mut on_event: F,
 ) -> Result<AiReplyDto>
 where
@@ -7305,6 +7443,14 @@ where
     if cfg.backend == AiBackend::Zeroclaw {
         if let Some(mcp) = mcp_bridge {
             let ctx_note = build_zeroclaw_mcp_system_context_note(cfg, mcp);
+            if !ctx_note.is_empty() {
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(&ctx_note);
+            }
+        }
+    } else if cfg.backend == AiBackend::Antigravity {
+        if let Some(mcp) = mcp_bridge {
+            let ctx_note = build_antigravity_mcp_system_context_note(cfg, mcp);
             if !ctx_note.is_empty() {
                 system_prompt.push_str("\n\n");
                 system_prompt.push_str(&ctx_note);
@@ -7405,6 +7551,50 @@ where
                 .await
             }
         }
+        AiBackend::Antigravity => {
+            let fallback_token;
+            let tok = match cancel {
+                Some(t) => t,
+                None => {
+                    fallback_token = AiCancelToken::new();
+                    &fallback_token
+                }
+            };
+            if let Some(agy_mgr) = antigravity_acp {
+                agy_mgr
+                    .chat_stream_with_mcp(
+                        cfg,
+                        data_dir_hint,
+                        session_id,
+                        &system_prompt,
+                        history,
+                        prompt_clean,
+                        tok,
+                        mcp_bridge,
+                        permission_cb,
+                        on_event,
+                    )
+                    .await
+            } else {
+                let ephemeral_mgr = AntigravityAcpManager::new();
+                let res = ephemeral_mgr
+                    .chat_stream_with_mcp(
+                        cfg,
+                        data_dir_hint,
+                        session_id,
+                        &system_prompt,
+                        history,
+                        prompt_clean,
+                        tok,
+                        mcp_bridge,
+                        permission_cb,
+                        on_event,
+                    )
+                    .await;
+                ephemeral_mgr.shutdown_all().await;
+                res
+            }
+        }
     }
 }
 
@@ -7439,7 +7629,7 @@ pub async fn ai_summarize_unread_with_relay<F>(
     thread_title: &str,
     is_group: bool,
     messages: &[AiSummaryInputMsg],
-    on_delta: F,
+    mut on_delta: F,
 ) -> Result<AiSummaryDto>
 where
     F: FnMut(&str),
@@ -7478,6 +7668,39 @@ where
         obsidian_vault_path: String::new(),
         ..cfg.clone()
     };
+
+    if locked_cfg.backend == AiBackend::Antigravity {
+        let schema_system = format!(
+            "{system_prompt}\n- Populate the requested JSON schema fields (`summary`, `bullet_points`, `action_items`) directly."
+        );
+        let combined_prompt = build_zeroclaw_cli_prompt(&schema_system, &[], &user_prompt);
+        let out = run_antigravity_headless(
+            &locked_cfg,
+            data_dir_hint,
+            &combined_prompt,
+            Some(ANTIGRAVITY_SUMMARY_JSON_SCHEMA),
+            None,
+        )
+        .await?;
+        let parsed = parse_antigravity_summary_output(out.structured_output.as_ref(), &out.response);
+        let delta_preview = if !out.response.trim().is_empty() {
+            out.response.trim()
+        } else {
+            parsed.summary.trim()
+        };
+        if !delta_preview.is_empty() {
+            on_delta(delta_preview);
+        }
+        return Ok(AiSummaryDto {
+            summary: parsed.summary,
+            bullet_points: parsed.bullet_points,
+            action_items: parsed.action_items,
+            message_count: count,
+            backend: AiBackend::Antigravity,
+            model: locked_cfg.effective_model(),
+        });
+    }
+
     let req = CompletionRequest {
         system_prompt: &system_prompt,
         history: &[],
@@ -7565,6 +7788,23 @@ pub async fn ai_translate_text_with_tone_and_relay(
         ..cfg.clone()
     };
     let (system_prompt, user_prompt) = build_translate_prompts_with_tone(text, effective_lang, tone);
+    if locked_cfg.backend == AiBackend::Antigravity {
+        let combined_prompt = build_zeroclaw_cli_prompt(&system_prompt, &[], &user_prompt);
+        let out = run_antigravity_headless(
+            &locked_cfg,
+            data_dir_hint,
+            &combined_prompt,
+            None,
+            None,
+        )
+        .await?;
+        let cleaned = clean_translated_output(&out.response);
+        if cleaned.is_empty() {
+            bail!("Antigravity CLI trả về bản dịch trống");
+        }
+        return Ok(cleaned);
+    }
+
     let req = CompletionRequest {
         system_prompt: &system_prompt,
         history: &[],
@@ -7682,6 +7922,8 @@ mod tests {
             zeroclaw_gateway_url: "http://127.0.0.1:42617".into(),
             zeroclaw_token: "zc_local_secret_token_7777".into(),
             zeroclaw_safe_tools: false,
+            antigravity_path: DEFAULT_ANTIGRAVITY_PATH.into(),
+            antigravity_effort: String::new(),
             teza_access_level: TezaAccessLevel::Isolated,
             system_access_level: SystemAccessLevel::Safe,
             zeroclaw_allowed_roots: Vec::new(),
@@ -10247,6 +10489,243 @@ model_provider = "openrouter.default"
             )
             .await
             .is_err());
+        });
+    }
+
+    #[test]
+    fn antigravity_backend_relay_policy_blocks_all_operations_when_relay_enabled() {
+        let agy_cfg = AiConfig {
+            enabled: true,
+            backend: AiBackend::Antigravity,
+            ..AiConfig::default()
+        };
+        let relay_on = RelayConfig {
+            enabled: true,
+            ..RelayConfig::default()
+        };
+        let relay_off = RelayConfig::default();
+
+        for op in [
+            AiOperation::Chat,
+            AiOperation::SummarizeUnread,
+            AiOperation::Translate,
+            AiOperation::ListModels,
+        ] {
+            assert!(check_ai_relay_policy(&agy_cfg, &relay_off, op).is_ok());
+            let err = check_ai_relay_policy(&agy_cfg, &relay_on, op).unwrap_err();
+            assert!(
+                err.to_string().contains("Antigravity"),
+                "expected Antigravity relay block message, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_config_persistence_update_migration_and_public_dto() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "teza-agy-cfg-test-{}-{}",
+            std::process::id(),
+            ZEROCLAW_EPHEMERAL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = ai_config_file(&tmp_dir);
+
+        // Legacy file missing `antigravity_path` and `antigravity_effort` migrates cleanly with defaults.
+        let legacy_json = json!({
+            "enabled": true,
+            "backend": "zeroclaw",
+            "model": "default",
+            "api_base_url": DEFAULT_CLOUD_API_BASE_URL
+        });
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
+        let migrated = AiConfig::load_from_file(&cfg_path);
+        assert_eq!(migrated.backend, AiBackend::Zeroclaw);
+        assert_eq!(migrated.antigravity_path, DEFAULT_ANTIGRAVITY_PATH);
+        assert_eq!(migrated.antigravity_effort, "");
+
+        // Switch from ZeroClaw ("default") to Antigravity clears sentinel "default" model cleanly.
+        let as_agy_default = migrated
+            .with_update(AiConfigUpdate {
+                backend: Some(AiBackend::Antigravity),
+                ..AiConfigUpdate::default()
+            })
+            .unwrap();
+        assert_eq!(as_agy_default.backend, AiBackend::Antigravity);
+        assert_eq!(as_agy_default.model, "");
+        assert_eq!(as_agy_default.effective_model(), "Antigravity");
+
+        // Configure explicit Antigravity model, path, and effort, persist, and reload.
+        let updated = as_agy_default
+            .with_update(AiConfigUpdate {
+                model: Some("gemini-3.1-pro".into()),
+                antigravity_path: Some(r"C:\Users\Demo\AppData\Local\agy\bin\agy.exe".into()),
+                antigravity_effort: Some("HIGH".into()),
+                ..AiConfigUpdate::default()
+            })
+            .unwrap();
+        assert_eq!(updated.model, "gemini-3.1-pro");
+        assert_eq!(
+            updated.antigravity_path,
+            r"C:\Users\Demo\AppData\Local\agy\bin\agy.exe"
+        );
+        assert_eq!(updated.antigravity_effort, "high");
+        assert_eq!(updated.effective_model(), "Antigravity · gemini-3.1-pro");
+
+        let pub_dto = updated.to_public();
+        assert_eq!(pub_dto.backend, AiBackend::Antigravity);
+        assert_eq!(pub_dto.model, "gemini-3.1-pro");
+        assert_eq!(
+            pub_dto.antigravity_path,
+            r"C:\Users\Demo\AppData\Local\agy\bin\agy.exe"
+        );
+        assert_eq!(pub_dto.antigravity_effort, "high");
+
+        updated.save_to_file(&cfg_path).unwrap();
+        let reloaded = AiConfig::load_from_file(&cfg_path);
+        assert_eq!(reloaded.backend, AiBackend::Antigravity);
+        assert_eq!(reloaded.model, "gemini-3.1-pro");
+        assert_eq!(
+            reloaded.antigravity_path,
+            r"C:\Users\Demo\AppData\Local\agy\bin\agy.exe"
+        );
+        assert_eq!(reloaded.antigravity_effort, "high");
+
+        // Reject invalid path / effort updates without mutating valid config.
+        assert!(updated
+            .with_update(AiConfigUpdate {
+                antigravity_path: Some("powershell.exe".into()),
+                ..AiConfigUpdate::default()
+            })
+            .is_err());
+        assert!(updated
+            .with_update(AiConfigUpdate {
+                antigravity_effort: Some("high;calc".into()),
+                ..AiConfigUpdate::default()
+            })
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn switching_from_cloud_or_zeroclaw_to_antigravity_clears_stale_model() {
+        let cloud_cfg = AiConfig::default()
+            .with_update(AiConfigUpdate {
+                enabled: Some(true),
+                backend: Some(AiBackend::CloudApi),
+                model: Some("llama-3.3-70b-versatile".into()),
+                ..AiConfigUpdate::default()
+            })
+            .unwrap();
+        assert_eq!(cloud_cfg.model, "llama-3.3-70b-versatile");
+
+        // Switching CloudApi -> Antigravity without explicit model MUST clear stale Cloud model.
+        let switched_from_cloud = cloud_cfg
+            .with_update(AiConfigUpdate {
+                backend: Some(AiBackend::Antigravity),
+                ..AiConfigUpdate::default()
+            })
+            .unwrap();
+        assert_eq!(switched_from_cloud.backend, AiBackend::Antigravity);
+        assert_eq!(switched_from_cloud.model, "");
+        assert_eq!(switched_from_cloud.effective_model(), "Antigravity");
+
+        // Switching Zeroclaw (with non-default model) -> Antigravity without explicit model also clears.
+        let zc_cfg = AiConfig::default()
+            .with_update(AiConfigUpdate {
+                backend: Some(AiBackend::Zeroclaw),
+                model: Some("deepseek/deepseek-r1-0528:free".into()),
+                ..AiConfigUpdate::default()
+            })
+            .unwrap();
+        let switched_from_zc = zc_cfg
+            .with_update(AiConfigUpdate {
+                backend: Some(AiBackend::Antigravity),
+                ..AiConfigUpdate::default()
+            })
+            .unwrap();
+        assert_eq!(switched_from_zc.model, "");
+
+        // Staying on Antigravity and changing effort without `model` preserves chosen Antigravity model.
+        let with_agy_model = switched_from_cloud
+            .with_update(AiConfigUpdate {
+                model: Some("gemini-3.1-pro".into()),
+                ..AiConfigUpdate::default()
+            })
+            .unwrap();
+        let updated_effort = with_agy_model
+            .with_update(AiConfigUpdate {
+                antigravity_effort: Some("high".into()),
+                ..AiConfigUpdate::default()
+            })
+            .unwrap();
+        assert_eq!(updated_effort.model, "gemini-3.1-pro");
+        assert_eq!(updated_effort.antigravity_effort, "high");
+    }
+
+    #[test]
+    fn antigravity_chat_summary_translate_enforce_relay_lockdown() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let agy_cfg = AiConfig {
+                enabled: true,
+                backend: AiBackend::Antigravity,
+                antigravity_path: "nonexistent-agy-test-bin".into(),
+                ..AiConfig::default()
+            };
+            let relay_on = RelayConfig {
+                enabled: true,
+                ..RelayConfig::default()
+            };
+            let agy_mgr = AntigravityAcpManager::new();
+
+            let chat_err = ai_chat_stream_session_with_backends(
+                &agy_cfg,
+                &relay_on,
+                None,
+                None,
+                Some(&agy_mgr),
+                "s1",
+                &[],
+                "Xin chào",
+                None,
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+            assert!(chat_err.to_string().contains("Antigravity"));
+
+            let sum_err = ai_summarize_unread_with_relay(
+                &agy_cfg,
+                &relay_on,
+                None,
+                "Nhóm Dev",
+                true,
+                &[AiSummaryInputMsg {
+                    sender_name: "An".into(),
+                    text: "Họp lúc 15h nhé".into(),
+                    ts: 1_700_000_000_000,
+                    is_outgoing: false,
+                }],
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+            assert!(sum_err.to_string().contains("Antigravity"));
+
+            let tr_err = ai_translate_text_with_tone_and_relay(
+                &agy_cfg,
+                &relay_on,
+                None,
+                "Hello world",
+                "VI",
+                Some("natural"),
+            )
+            .await
+            .unwrap_err();
+            assert!(tr_err.to_string().contains("Antigravity"));
         });
     }
 }

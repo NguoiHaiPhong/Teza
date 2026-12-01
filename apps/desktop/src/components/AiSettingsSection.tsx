@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   Cpu,
   Download,
   Eye,
@@ -14,6 +16,7 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  LogIn,
   MessageSquare,
   OctagonX,
   Plus,
@@ -28,7 +31,29 @@ import {
   X,
 } from "lucide-react";
 import { useI18n, type TranslationKey } from "../i18n";
-import type { ThreadDto } from "../types";
+import type {
+  AiBackendKind,
+  AiConfigDto,
+  AiConfigUpdateDto,
+  AiInstallAntigravityResponseDto,
+  AiInstallZeroClawResponseDto,
+  AntigravityInstallProgressDto,
+  AntigravityProbeDto,
+  ThreadDto,
+} from "../types";
+import { copyTextReliable } from "../utils/clipboard";
+import {
+  ANTIGRAVITY_INSTALL_PS1_CMD,
+  DEFAULT_ANTIGRAVITY_PATH,
+  deriveAntigravityReadiness,
+  describeAntigravityInstallProgress,
+  mergeAntigravityEffortOptions,
+  mergeAntigravityModelOptions,
+  normalizeAntigravityEffort,
+  pickDefaultAntigravityAuthMethod,
+  type AntigravityEffortLevel,
+  type AntigravityInstallProgressLabels,
+} from "../utils/antigravity";
 import {
   DEFAULT_FORBIDDEN_PATHS_SUMMARY,
   DEFAULT_SYSTEM_ACCESS_LEVEL,
@@ -42,8 +67,6 @@ import {
   normalizeAllowedThreadIds,
   normalizeSystemAccessLevel,
   normalizeTezaAccessLevel,
-  type AiConfigUpdateWithPermissions,
-  type AiConfigWithPermissions,
   type AiMcpStatusDto,
   type AiToolAuditEntry,
   type SystemAccessLevel,
@@ -67,29 +90,33 @@ import {
   isSameCloudApiHost,
   isValidAiModelName,
   isValidHttpsApiBaseUrl,
-  type AiBackendKind,
   type AiCliProbeDto,
   type AiCloudProviderPreset,
-  type AiInstallZeroClawResponseDto,
   type AiModelInfoDto,
   type BadgeTone,
   type ZeroClawInstallProgressDto,
 } from "../utils/automationHelpers";
 
 export interface AiSettingsSectionProps {
-  config: AiConfigWithPermissions | null;
+  config: AiConfigDto | null;
   loading?: boolean;
   relayEnabled?: boolean;
   threads?: ThreadDto[];
   mcpStatus?: AiMcpStatusDto | null;
   auditLogs?: AiToolAuditEntry[];
   emergencyStopping?: boolean;
-  onSave: (update: AiConfigUpdateWithPermissions) => Promise<AiConfigWithPermissions | void>;
+  onSave: (update: AiConfigUpdateDto) => Promise<AiConfigDto | void>;
   onProbeCli: (cliPath: string, gatewayUrl: string) => Promise<AiCliProbeDto>;
   onInstallZeroClaw: () => Promise<AiInstallZeroClawResponseDto>;
   onListModels?: (baseUrl?: string, apiKey?: string) => Promise<AiModelInfoDto[]>;
   onSubscribeInstallProgress?: (
     handler: (ev: ZeroClawInstallProgressDto) => void,
+  ) => Promise<() => void>;
+  onProbeAntigravity?: (cliPath?: string) => Promise<AntigravityProbeDto>;
+  onInstallAntigravity?: () => Promise<AiInstallAntigravityResponseDto>;
+  onAntigravityLogin?: (methodId?: string) => Promise<AntigravityProbeDto>;
+  onSubscribeAntigravityInstallProgress?: (
+    handler: (ev: AntigravityInstallProgressDto) => void,
   ) => Promise<() => void>;
   onOpenAiChat?: () => void;
   onPickAllowedRootDir?: (title?: string) => Promise<string | null>;
@@ -152,6 +179,10 @@ export function AiSettingsSection({
   onInstallZeroClaw,
   onListModels,
   onSubscribeInstallProgress,
+  onProbeAntigravity,
+  onInstallAntigravity,
+  onAntigravityLogin,
+  onSubscribeAntigravityInstallProgress,
   onOpenAiChat,
   onPickAllowedRootDir,
   onRefreshMcpAudit,
@@ -216,6 +247,21 @@ export function AiSettingsSection({
   const [refreshingAudit, setRefreshingAudit] = useState(false);
   const [localEstopBusy, setLocalEstopBusy] = useState(false);
 
+  // Antigravity CLI (agy acp) state
+  const [antigravityPath, setAntigravityPath] = useState(DEFAULT_ANTIGRAVITY_PATH);
+  const [antigravityModel, setAntigravityModel] = useState("");
+  const [antigravityEffort, setAntigravityEffort] = useState<AntigravityEffortLevel>("");
+  const [probingAgy, setProbingAgy] = useState(false);
+  const [agyProbe, setAgyProbe] = useState<AntigravityProbeDto | null>(null);
+  const [installingAgy, setInstallingAgy] = useState(false);
+  const [agyInstallProgress, setAgyInstallProgress] =
+    useState<AntigravityInstallProgressDto | null>(null);
+  const [loggingInAgy, setLoggingInAgy] = useState(false);
+  const [showAgyManualInstall, setShowAgyManualInstall] = useState(false);
+  const [copiedAgyManualCmd, setCopiedAgyManualCmd] = useState(false);
+  const agyProbeReqSeqRef = useRef(0);
+  const agyCopyTimerRef = useRef<number | null>(null);
+
   // Shared preferences
   const [systemPrompt, setSystemPrompt] = useState(DEFAULT_AI_SYSTEM_PROMPT);
   const [summaryLanguage, setSummaryLanguage] = useState("vi");
@@ -240,30 +286,51 @@ export function AiSettingsSection({
   const hasSavedKeyForCurrentHostRef = useRef(false);
 
   useEffect(() => {
+    return () => {
+      if (agyCopyTimerRef.current !== null) window.clearTimeout(agyCopyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!config) return;
     if (hydratedConfigRef.current && !shouldHydrateNextConfigRef.current) {
-      // Preserve unsaved form edits across non-save config refreshes (e.g. 1-click ZeroClaw install).
+      // Preserve unsaved form edits across non-save config refreshes (e.g. 1-click CLI installs).
       setZeroclawPath(config.zeroclaw_path || DEFAULT_ZEROCLAW_PATH);
+      setAntigravityPath(config.antigravity_path || DEFAULT_ANTIGRAVITY_PATH);
       return;
     }
     hydratedConfigRef.current = true;
     shouldHydrateNextConfigRef.current = false;
     setEnabled(config.enabled);
-    setBackend(config.backend === "cloud_api" ? "cloud_api" : "zeroclaw");
+    setBackend(
+      config.backend === "cloud_api"
+        ? "cloud_api"
+        : config.backend === "antigravity"
+          ? "antigravity"
+          : "zeroclaw",
+    );
 
     const baseUrl = config.api_base_url || DEFAULT_CLOUD_API_BASE_URL;
     setApiBaseUrl(baseUrl);
     const matchedPreset = getAiCloudProviderPreset(detectAiCloudProvider(baseUrl));
     const hasConcreteModel = Boolean(config.model && config.model !== DEFAULT_ZEROCLAW_MODEL);
     setCloudModel(
-      hasConcreteModel
-        ? config.model
-        : config.backend === "zeroclaw" && config.zeroclaw_gateway_url
-          ? DEFAULT_ZEROCLAW_MODEL
-          : matchedPreset?.defaultModel || DEFAULT_CLOUD_API_MODEL,
+      config.backend === "antigravity"
+        ? matchedPreset?.defaultModel || DEFAULT_CLOUD_API_MODEL
+        : hasConcreteModel
+          ? config.model
+          : config.backend === "zeroclaw" && config.zeroclaw_gateway_url
+            ? DEFAULT_ZEROCLAW_MODEL
+            : matchedPreset?.defaultModel || DEFAULT_CLOUD_API_MODEL,
     );
     setApiKeyInput("");
     setClearApiKey(false);
+
+    setAntigravityPath(config.antigravity_path || DEFAULT_ANTIGRAVITY_PATH);
+    setAntigravityEffort(normalizeAntigravityEffort(config.antigravity_effort));
+    setAntigravityModel(
+      config.backend === "antigravity" && hasConcreteModel ? config.model.trim() : "",
+    );
 
     setZeroclawPath(config.zeroclaw_path || DEFAULT_ZEROCLAW_PATH);
     setZeroclawGatewayUrl(config.zeroclaw_gateway_url || "");
@@ -326,19 +393,32 @@ export function AiSettingsSection({
   onDirtyChangeRef.current = onDirtyChange;
   const hydratedBaseline = useMemo(() => {
     if (!config) return null;
-    const baseBackend: AiBackendKind = config.backend === "cloud_api" ? "cloud_api" : "zeroclaw";
+    const baseBackend: AiBackendKind =
+      config.backend === "cloud_api"
+        ? "cloud_api"
+        : config.backend === "antigravity"
+          ? "antigravity"
+          : "zeroclaw";
     const baseUrl = config.api_base_url || DEFAULT_CLOUD_API_BASE_URL;
     const matchedPreset = getAiCloudProviderPreset(detectAiCloudProvider(baseUrl));
     const hasConcreteModel = Boolean(config.model && config.model !== DEFAULT_ZEROCLAW_MODEL);
-    const baseModel = hasConcreteModel
-      ? config.model
-      : config.backend === "zeroclaw" && config.zeroclaw_gateway_url
-        ? DEFAULT_ZEROCLAW_MODEL
-        : matchedPreset?.defaultModel || DEFAULT_CLOUD_API_MODEL;
+    const baseModel =
+      config.backend === "antigravity"
+        ? matchedPreset?.defaultModel || DEFAULT_CLOUD_API_MODEL
+        : hasConcreteModel
+          ? config.model
+          : config.backend === "zeroclaw" && config.zeroclaw_gateway_url
+            ? DEFAULT_ZEROCLAW_MODEL
+            : matchedPreset?.defaultModel || DEFAULT_CLOUD_API_MODEL;
+    const baseAgyModel =
+      config.backend === "antigravity" && hasConcreteModel ? config.model.trim() : "";
     return {
       enabled: Boolean(config.enabled),
       backend: baseBackend,
       cloudModel: baseModel.trim(),
+      antigravityModel: baseAgyModel,
+      antigravityPath: (config.antigravity_path || DEFAULT_ANTIGRAVITY_PATH).trim(),
+      antigravityEffort: normalizeAntigravityEffort(config.antigravity_effort),
       apiBaseUrl: baseUrl.trim(),
       zeroclawPath: (config.zeroclaw_path || DEFAULT_ZEROCLAW_PATH).trim(),
       zeroclawGatewayUrl: (config.zeroclaw_gateway_url || "").trim(),
@@ -361,6 +441,9 @@ export function AiSettingsSection({
       (enabled !== hydratedBaseline.enabled ||
         backend !== hydratedBaseline.backend ||
         cloudModel.trim() !== hydratedBaseline.cloudModel ||
+        antigravityModel.trim() !== hydratedBaseline.antigravityModel ||
+        antigravityPath.trim() !== hydratedBaseline.antigravityPath ||
+        antigravityEffort !== hydratedBaseline.antigravityEffort ||
         apiBaseUrl.trim() !== hydratedBaseline.apiBaseUrl ||
         apiKeyInput.trim().length > 0 ||
         clearApiKey ||
@@ -492,6 +575,68 @@ export function AiSettingsSection({
     };
   }, [onSubscribeInstallProgress]);
 
+  const runAgyProbe = useCallback(
+    async (cliPath?: string) => {
+      if (!onProbeAntigravity || relayEnabled) return null;
+      const seq = ++agyProbeReqSeqRef.current;
+      setProbingAgy(true);
+      try {
+        const result = await onProbeAntigravity(cliPath?.trim() || DEFAULT_ANTIGRAVITY_PATH);
+        if (seq === agyProbeReqSeqRef.current) {
+          setAgyProbe(result);
+        }
+        return result;
+      } catch (err) {
+        const fallbackProbe: AntigravityProbeDto = {
+          available: false,
+          supports_acp: false,
+          needs_update: false,
+          authenticated: false,
+          version: null,
+          resolved_path: null,
+          tier_name: null,
+          auth_methods: [],
+          models: [],
+          effort_levels: [],
+          current_model: null,
+          current_effort: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+        if (seq === agyProbeReqSeqRef.current) {
+          setAgyProbe(fallbackProbe);
+        }
+        return fallbackProbe;
+      } finally {
+        if (seq === agyProbeReqSeqRef.current) {
+          setProbingAgy(false);
+        }
+      }
+    },
+    [onProbeAntigravity, relayEnabled],
+  );
+
+  // Auto-probe Antigravity CLI when Antigravity backend is selected (skipped under intranet relay).
+  useEffect(() => {
+    if (!config || backend !== "antigravity" || relayEnabled || !onProbeAntigravity) return;
+    void runAgyProbe(config.antigravity_path || DEFAULT_ANTIGRAVITY_PATH);
+  }, [backend, config?.antigravity_path, relayEnabled, onProbeAntigravity, runAgyProbe]);
+
+  useEffect(() => {
+    if (!onSubscribeAntigravityInstallProgress) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void onSubscribeAntigravityInstallProgress((ev) => {
+      if (active) setAgyInstallProgress(ev);
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [onSubscribeAntigravityInstallProgress]);
+
   const activeProviderId = detectAiCloudProvider(apiBaseUrl);
   const activeProviderPreset = getAiCloudProviderPreset(activeProviderId);
   const hasApiKey = Boolean(config?.has_api_key) && !clearApiKey;
@@ -550,7 +695,7 @@ export function AiSettingsSection({
   // Auto-scan live models in BOTH Cloud API and ZeroClaw modes when OpenRouter (keyless) is
   // selected or when a key is saved / typed for Groq or xAI Grok (debounced 450ms while typing).
   useEffect(() => {
-    if (!onListModels) return;
+    if (!onListModels || backend === "antigravity") return;
     const targetUrl = apiBaseUrl.trim() || DEFAULT_CLOUD_API_BASE_URL;
     if (!isValidHttpsApiBaseUrl(targetUrl)) {
       modelsReqSeqRef.current += 1;
@@ -676,9 +821,178 @@ export function AiSettingsSection({
     }
   };
 
+  const handleInstallAntigravity = async () => {
+    if (!onInstallAntigravity || installingAgy || loggingInAgy) return;
+    setInstallingAgy(true);
+    setFeedback(null);
+    setAgyInstallProgress({
+      stage: "checking",
+      downloaded_bytes: 0,
+      total_bytes: null,
+      version: null,
+    });
+    try {
+      const res = await onInstallAntigravity();
+      const installedPath =
+        res.install.installed_path || res.config.antigravity_path || DEFAULT_ANTIGRAVITY_PATH;
+      setAntigravityPath(installedPath);
+      setBackend("antigravity");
+      const freshProbe = await runAgyProbe(installedPath);
+      const versionLabel = res.install.version || freshProbe?.version || "latest";
+      setFeedback({
+        tone: "ok",
+        text: freshProbe?.authenticated
+          ? tr(
+              "aiAgyInstallSuccessReady",
+              "Đã cài đặt Antigravity CLI ({version}) thành công và đã sẵn sàng dùng ngay!",
+              { version: versionLabel },
+            )
+          : tr(
+              "aiAgyInstallSuccessNeedLogin",
+              'Đã cài đặt Antigravity CLI ({version}) thành công! Tiếp theo, hãy bấm "Đăng nhập bằng Google" để hoàn tất.',
+              { version: versionLabel },
+            ),
+      });
+    } catch (err) {
+      setFeedback({
+        tone: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setInstallingAgy(false);
+      setAgyInstallProgress(null);
+    }
+  };
+
+  const handleAntigravityLogin = async () => {
+    if (!onAntigravityLogin || loggingInAgy || installingAgy) return;
+    setLoggingInAgy(true);
+    setFeedback(null);
+    try {
+      const methodId = pickDefaultAntigravityAuthMethod(agyProbe?.auth_methods);
+      const result = await onAntigravityLogin(methodId);
+      setAgyProbe(result);
+      if (result.authenticated) {
+        setFeedback({
+          tone: "ok",
+          text: tr(
+            "aiAgyLoginSuccess",
+            "Đã đăng nhập Antigravity CLI bằng tài khoản Google thành công!",
+          ),
+        });
+      } else {
+        setFeedback({
+          tone: "warn",
+          text:
+            result.error ||
+            tr(
+              "aiAgyNeedsLoginDesc",
+              "Bấm nút bên dưới để mở trình duyệt và đăng nhập bằng tài khoản Google của bạn.",
+            ),
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        tone: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setLoggingInAgy(false);
+    }
+  };
+
+  const handleCopyAgyManualCmd = () => {
+    void copyTextReliable(ANTIGRAVITY_INSTALL_PS1_CMD)
+      .then(() => {
+        setCopiedAgyManualCmd(true);
+        if (agyCopyTimerRef.current !== null) window.clearTimeout(agyCopyTimerRef.current);
+        agyCopyTimerRef.current = window.setTimeout(() => setCopiedAgyManualCmd(false), 1800);
+      })
+      .catch(() => {
+        // Ignore clipboard failures silently
+      });
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (saving) return;
+
+    if (backend === "antigravity") {
+      const cleanModel = antigravityModel.trim();
+      if (cleanModel && !isValidAiModelName(cleanModel)) {
+        setFeedback({
+          tone: "error",
+          text: "Tên mẫu AI chứa ký tự không hợp lệ. Hãy chọn một mẫu có sẵn bên dưới.",
+        });
+        return;
+      }
+
+      setSaving(true);
+      setFeedback(null);
+      try {
+        const pendingRoot = allowedRootInput.trim();
+        const mergedRoots = pendingRoot ? [...allowedRoots, pendingRoot] : allowedRoots;
+        const pendingThreadIds = [selectedThreadIdToAdd.trim(), manualThreadIdInput.trim()].filter(
+          Boolean,
+        );
+        const mergedThreadIds =
+          pendingThreadIds.length > 0
+            ? [...allowedThreadIds, ...pendingThreadIds]
+            : allowedThreadIds;
+        const normalizedRoots = normalizeAllowedRoots(mergedRoots);
+        const normalizedThreadIds = normalizeAllowedThreadIds(mergedThreadIds);
+        const payload: AiConfigUpdateDto = {
+          enabled,
+          backend: "antigravity",
+          model: cleanModel,
+          antigravity_path: antigravityPath.trim() || DEFAULT_ANTIGRAVITY_PATH,
+          antigravity_effort: normalizeAntigravityEffort(antigravityEffort),
+          teza_access_level: tezaAccessLevel,
+          system_access_level: systemAccessLevel,
+          zeroclaw_allowed_roots: normalizedRoots,
+          zeroclaw_allowed_thread_ids: normalizedThreadIds,
+          obsidian_vault_path: obsidianVaultPath.trim(),
+          system_prompt: systemPrompt.trim() || DEFAULT_AI_SYSTEM_PROMPT,
+          summary_language: summaryLanguage || "vi",
+          max_summary_messages: clampSummaryMessageCount(maxSummaryMessages),
+        };
+
+        shouldHydrateNextConfigRef.current = true;
+        await onSave(payload);
+        setAllowedRootInput("");
+        setSelectedThreadIdToAdd("");
+        setManualThreadIdInput("");
+        const agyState = deriveAntigravityReadiness(agyProbe);
+        if (!enabled) {
+          setFeedback({
+            tone: "ok",
+            text: tr("aiAgySavedDisabled", "Đã lưu cài đặt (Trợ lý AI hiện đang tắt)."),
+          });
+        } else if (agyState === "ready") {
+          setFeedback({
+            tone: "ok",
+            text: tr("aiAgySavedReady", "Đã lưu cài đặt. Antigravity CLI đã sẵn sàng trò chuyện ngay!"),
+          });
+        } else {
+          setFeedback({
+            tone: "warn",
+            text: tr(
+              "aiAgySavedNeedsSetup",
+              "Đã lưu cài đặt Antigravity CLI. Hãy cài đặt và đăng nhập Google ở trên để bắt đầu trò chuyện.",
+            ),
+          });
+        }
+      } catch (err) {
+        shouldHydrateNextConfigRef.current = false;
+        setFeedback({
+          tone: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
 
     const cleanUrl = apiBaseUrl.trim() || DEFAULT_CLOUD_API_BASE_URL;
     if (!isValidHttpsApiBaseUrl(cleanUrl)) {
@@ -716,7 +1030,7 @@ export function AiSettingsSection({
       setSaving(true);
       setFeedback(null);
       try {
-        const payload: AiConfigUpdateWithPermissions = {
+        const payload: AiConfigUpdateDto = {
           enabled,
           backend: "cloud_api",
           api_base_url: cleanUrl,
@@ -780,7 +1094,7 @@ export function AiSettingsSection({
         pendingThreadIds.length > 0 ? [...allowedThreadIds, ...pendingThreadIds] : allowedThreadIds;
       const normalizedRoots = normalizeAllowedRoots(mergedRoots);
       const normalizedThreadIds = normalizeAllowedThreadIds(mergedThreadIds);
-      const payload: AiConfigUpdateWithPermissions = {
+      const payload: AiConfigUpdateDto = {
         enabled,
         backend: "zeroclaw",
         api_base_url: cleanUrl,
@@ -871,6 +1185,53 @@ export function AiSettingsSection({
             ? 100
             : null;
 
+  const agyDownloadPct =
+    agyInstallProgress?.stage === "downloading" &&
+    agyInstallProgress.total_bytes &&
+    agyInstallProgress.total_bytes > 0
+      ? Math.min(
+          100,
+          Math.round((agyInstallProgress.downloaded_bytes / agyInstallProgress.total_bytes) * 100),
+        )
+      : agyInstallProgress?.stage === "verifying"
+        ? 92
+        : agyInstallProgress?.stage === "installing"
+          ? 96
+          : agyInstallProgress?.stage === "ready"
+            ? 100
+            : null;
+
+  const agyReadiness = deriveAntigravityReadiness(agyProbe);
+  const agyModelOptions = mergeAntigravityModelOptions(agyProbe?.models, antigravityModel);
+  const agyEffortOptions = mergeAntigravityEffortOptions(agyProbe?.effort_levels);
+  const agyProgressLabels: Partial<AntigravityInstallProgressLabels> = {
+    preparing: tr("aiAgyProgPreparing", "Đang chuẩn bị cài đặt Antigravity CLI..."),
+    checking: tr("aiAgyProgChecking", "Đang tìm phiên bản Antigravity CLI mới nhất..."),
+    downloadingPrefix: tr("aiAgyProgDownloading", "Đang tải Antigravity CLI"),
+    verifying: tr("aiAgyProgVerifying", "Đang kiểm tra chữ ký SHA-512 của tệp tải về..."),
+    installing: tr("aiAgyProgInstalling", "Đang cài đặt Antigravity CLI vào máy..."),
+    ready: tr("aiAgyProgReady", "Cài đặt Antigravity CLI hoàn tất!"),
+    fallback: tr("aiAgyProgFallback", "Đang cài đặt Antigravity CLI..."),
+  };
+  const formatAgyEffortLabel = (value: string, fallbackName: string): string => {
+    switch (value.trim().toLowerCase()) {
+      case "low":
+        return tr("aiAgyEffortLow", "Thấp");
+      case "medium":
+        return tr("aiAgyEffortMedium", "Trung bình");
+      case "high":
+        return tr("aiAgyEffortHigh", "Cao");
+      case "xhigh":
+        return tr("aiAgyEffortExtra", "Rất cao");
+      case "max":
+        return tr("aiAgyEffortMax", "Tối đa");
+      default:
+        return fallbackName || value;
+    }
+  };
+  const isAntigravityBackend = backend === "antigravity";
+  const isLocalAgentBackend = backend === "zeroclaw" || backend === "antigravity";
+
   const canOpenChatNow = enabled && (!relayEnabled || backend === "cloud_api") && Boolean(onOpenAiChat);
   const highRiskCombo = isHighRiskCombination(tezaAccessLevel, systemAccessLevel);
   const estopBusy = emergencyStopping || localEstopBusy;
@@ -895,10 +1256,15 @@ export function AiSettingsSection({
     {
       id: "isolated",
       title: tr("aiPermTezaT0Title", "T0 — Cô lập"),
-      desc: tr(
-        "aiPermTezaT0Desc",
-        "Không gắn công cụ Teza MCP nào. ZeroClaw chỉ trò chuyện độc lập.",
-      ),
+      desc: isAntigravityBackend
+        ? tr(
+            "aiPermTezaT0DescAntigravity",
+            "Không gắn công cụ Teza MCP nào. Antigravity chỉ trò chuyện độc lập.",
+          )
+        : tr(
+            "aiPermTezaT0Desc",
+            "Không gắn công cụ Teza MCP nào. ZeroClaw chỉ trò chuyện độc lập.",
+          ),
       badge: { text: tr("aiPermBadgeDefault", "Mặc định"), tone: "neutral" },
     },
     {
@@ -959,10 +1325,15 @@ export function AiSettingsSection({
     {
       id: "full",
       title: tr("aiPermSysS2Title", "S2 — Toàn quyền Windows"),
-      desc: tr(
-        "aiPermSysS2Desc",
-        "Mở 100% công cụ gốc ZeroClaw (powershell, python, node, git…) không giới hạn thư mục và tự duyệt lệnh win_* (vẫn chặn thư mục lõi OS & khóa Teza).",
-      ),
+      desc: isAntigravityBackend
+        ? tr(
+            "aiPermSysS2DescAntigravity",
+            "Mở 100% công cụ hệ thống của Antigravity và tự duyệt lệnh win_* trong phạm vi an toàn (vẫn chặn thư mục lõi OS & khóa Teza).",
+          )
+        : tr(
+            "aiPermSysS2Desc",
+            "Mở 100% công cụ gốc ZeroClaw (powershell, python, node, git…) không giới hạn thư mục và tự duyệt lệnh win_* (vẫn chặn thư mục lõi OS & khóa Teza).",
+          ),
       badge: { text: tr("aiPermBadgeAdvancedRisk", "Nâng cao · Rủi ro cao"), tone: "danger" },
     },
   ];
@@ -1048,6 +1419,25 @@ export function AiSettingsSection({
           </label>
         </div>
 
+        {relayEnabled && backend === "antigravity" && (
+          <div
+            className="flex items-start gap-2.5 rounded-xl p-3 text-xs leading-relaxed"
+            style={{
+              background: "rgba(245, 158, 11, 0.10)",
+              border: "1px solid rgba(245, 158, 11, 0.35)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+            <div>
+              {tr(
+                "aiAgyRelayBlockedSettingsNotice",
+                "Máy tính đang kết nối qua mạng nội bộ công ty, nên Antigravity CLI tạm thời được khóa. Bạn có thể chuyển sang mục Dùng khóa API bên dưới để trò chuyện với Trợ lý AI nếu mạng công ty cho phép.",
+              )}
+            </div>
+          </div>
+        )}
+
         {relayEnabled && backend === "zeroclaw" && (
           <div
             className="flex items-start gap-2.5 rounded-xl p-3 text-xs leading-relaxed"
@@ -1085,7 +1475,7 @@ export function AiSettingsSection({
         )}
       </section>
 
-      {/* 2. Chọn cách sử dụng Trợ lý AI (2 thẻ rõ ràng) */}
+      {/* 2. Chọn cách sử dụng Trợ lý AI (3 thẻ rõ ràng) */}
       <section className="space-y-2">
         <div
           className="text-xs font-semibold uppercase tracking-wider"
@@ -1093,7 +1483,114 @@ export function AiSettingsSection({
         >
           Chọn cách kết nối Trợ lý AI
         </div>
-        <div className="grid grid-cols-1 gap-2.5 @md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-2.5 @lg:grid-cols-3">
+          <button
+            type="button"
+            disabled={relayEnabled && backend !== "antigravity"}
+            onClick={() => {
+              setBackend("antigravity");
+              setFeedback(null);
+            }}
+            className="flex flex-col items-start gap-1.5 rounded-xl p-3.5 text-left transition disabled:cursor-not-allowed disabled:opacity-55"
+            style={{
+              background: backend === "antigravity" ? "var(--accent-soft)" : "var(--bg-surface)",
+              border:
+                backend === "antigravity"
+                  ? "1.5px solid var(--accent)"
+                  : "1px solid var(--border-subtle)",
+            }}
+          >
+            <div className="flex w-full items-center justify-between gap-2">
+              <span className="inline-flex min-w-0 items-center gap-1.5 text-[13px] font-semibold">
+                <Terminal
+                  className="h-4 w-4 shrink-0"
+                  style={{
+                    color: backend === "antigravity" ? "var(--accent)" : "var(--text-secondary)",
+                  }}
+                />
+                <span className="truncate">
+                  {tr("aiAgyCardTitle", "Antigravity CLI (agy acp)")}
+                </span>
+              </span>
+              {backend === "antigravity" && (
+                <CheckCircle2 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1">
+              {relayEnabled ? (
+                <span
+                  className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                  style={{
+                    background: "rgba(245, 158, 11, 0.16)",
+                    color: "var(--status-warn-text)",
+                  }}
+                >
+                  {tr("aiAgyRelayDisabledBadge", "Tạm khóa mạng công ty")}
+                </span>
+              ) : (
+                <span
+                  className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                  style={{
+                    background: "rgba(16, 185, 129, 0.15)",
+                    color: "var(--status-success-text)",
+                  }}
+                >
+                  {tr("aiAgyCardBadgeNoKey", "Không cần API key")}
+                </span>
+              )}
+            </div>
+            <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              {tr(
+                "aiAgyCardDesc",
+                "Dùng trực tiếp tài khoản Google qua agy acp — không cần khóa API, cài 1 chạm và hỗ trợ phân quyền 2 trục.",
+              )}
+            </p>
+          </button>
+
+          <button
+            type="button"
+            disabled={relayEnabled && backend !== "zeroclaw"}
+            onClick={() => {
+              setBackend("zeroclaw");
+              setFeedback(null);
+            }}
+            className="flex flex-col items-start gap-1.5 rounded-xl p-3.5 text-left transition disabled:cursor-not-allowed disabled:opacity-55"
+            style={{
+              background: backend === "zeroclaw" ? "var(--accent-soft)" : "var(--bg-surface)",
+              border:
+                backend === "zeroclaw"
+                  ? "1.5px solid var(--accent)"
+                  : "1px solid var(--border-subtle)",
+            }}
+          >
+            <div className="flex w-full items-center justify-between gap-2">
+              <span className="inline-flex min-w-0 items-center gap-1.5 text-[13px] font-semibold">
+                <Cpu
+                  className="h-4 w-4 shrink-0"
+                  style={{ color: backend === "zeroclaw" ? "var(--accent)" : "var(--text-secondary)" }}
+                />
+                <span className="truncate">ZeroClaw (Cài trên máy)</span>
+              </span>
+              {backend === "zeroclaw" && (
+                <CheckCircle2 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              )}
+            </div>
+            {relayEnabled && (
+              <span
+                className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                style={{
+                  background: "rgba(245, 158, 11, 0.16)",
+                  color: "var(--status-warn-text)",
+                }}
+              >
+                {tr("aiAgyRelayDisabledBadge", "Tạm khóa mạng công ty")}
+              </span>
+            )}
+            <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              Cài đặt 1 chạm trên máy tính, có bộ nhớ trợ lý riêng và liên kết với khóa API.
+            </p>
+          </button>
+
           <button
             type="button"
             onClick={() => {
@@ -1113,12 +1610,12 @@ export function AiSettingsSection({
             }}
           >
             <div className="flex w-full items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold">
+              <span className="inline-flex min-w-0 items-center gap-1.5 text-[13px] font-semibold">
                 <KeyRound
                   className="h-4 w-4 shrink-0"
                   style={{ color: backend === "cloud_api" ? "var(--accent)" : "var(--text-secondary)" }}
                 />
-                <span>Dùng khóa API (Groq · OpenRouter · Grok)</span>
+                <span className="truncate">Dùng khóa API (Groq · OpenRouter · Grok)</span>
               </span>
               {backend === "cloud_api" && (
                 <CheckCircle2 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
@@ -1128,40 +1625,458 @@ export function AiSettingsSection({
               Chỉ cần dán khóa API là dùng ngay, không cần cài thêm phần mềm.
             </p>
           </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setBackend("zeroclaw");
-              setFeedback(null);
-            }}
-            className="flex flex-col items-start gap-1.5 rounded-xl p-3.5 text-left transition"
-            style={{
-              background: backend === "zeroclaw" ? "var(--accent-soft)" : "var(--bg-surface)",
-              border:
-                backend === "zeroclaw"
-                  ? "1.5px solid var(--accent)"
-                  : "1px solid var(--border-subtle)",
-            }}
-          >
-            <div className="flex w-full items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold">
-                <Cpu
-                  className="h-4 w-4 shrink-0"
-                  style={{ color: backend === "zeroclaw" ? "var(--accent)" : "var(--text-secondary)" }}
-                />
-                <span>ZeroClaw (Cài trên máy)</span>
-              </span>
-              {backend === "zeroclaw" && (
-                <CheckCircle2 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-              )}
-            </div>
-            <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              Cài đặt 1 chạm trên máy tính, có bộ nhớ trợ lý riêng và liên kết với khóa API.
-            </p>
-          </button>
         </div>
       </section>
+
+      {/* 3-AGY. Antigravity CLI (agy acp) */}
+      {backend === "antigravity" && (
+        <section
+          className="space-y-3.5 rounded-xl p-4"
+          style={{
+            background: "var(--bg-surface)",
+            border: "1px solid var(--border-subtle)",
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-[13.5px] font-semibold">
+                {tr("aiAgySectionTitle", "Antigravity CLI (agy acp) trên máy")}
+              </div>
+              <p className="mt-0.5 text-xs" style={{ color: "var(--text-secondary)" }}>
+                {tr(
+                  "aiAgySectionSubtitle",
+                  "Kết nối trực tiếp tài khoản Google của bạn qua ACP — không cần khóa API riêng.",
+                )}
+              </p>
+            </div>
+            {probingAgy ? (
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium"
+                style={{ background: "var(--bg-sidebar)", color: "var(--text-secondary)" }}
+              >
+                <Loader2 className="h-3 w-3 animate-spin" />
+                {tr("aiAgyStatusChecking", "Đang kiểm tra...")}
+              </span>
+            ) : agyReadiness === "ready" ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-500">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>
+                  {agyProbe?.version
+                    ? agyProbe.version.startsWith("v")
+                      ? agyProbe.version
+                      : `v${agyProbe.version}`
+                    : tr("aiAgyStatusReady", "Sẵn sàng")}
+                  {agyProbe?.tier_name ? ` · ${agyProbe.tier_name}` : ""}
+                </span>
+              </span>
+            ) : agyReadiness === "needs_login" ? (
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+                style={{
+                  background: "rgba(245, 158, 11, 0.16)",
+                  color: "var(--status-warn-text)",
+                }}
+              >
+                <AlertTriangle className="h-3.5 w-3.5" />
+                {tr("aiAgyStatusNeedsLogin", "Cần đăng nhập Google")}
+              </span>
+            ) : agyReadiness === "needs_update" ? (
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+                style={{
+                  background: "rgba(245, 158, 11, 0.16)",
+                  color: "var(--status-warn-text)",
+                }}
+              >
+                <AlertTriangle className="h-3.5 w-3.5" />
+                {tr("aiAgyStatusNeedsUpdate", "Cần cập nhật CLI")}
+              </span>
+            ) : (
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium"
+                style={{ background: "var(--bg-sidebar)", color: "var(--text-secondary)" }}
+              >
+                {tr("aiAgyStatusNotInstalled", "Chưa cài đặt")}
+              </span>
+            )}
+          </div>
+
+          {/* Readiness-specific status card */}
+          {agyReadiness === "ready" && (
+            <div
+              className="space-y-2.5 rounded-xl p-3"
+              style={{
+                background: "rgba(34, 197, 94, 0.08)",
+                border: "1px solid rgba(34, 197, 94, 0.30)",
+              }}
+            >
+              <div className="flex items-start gap-2 text-xs leading-relaxed">
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+                <div className="min-w-0 space-y-1">
+                  <div className="font-semibold" style={{ color: "var(--status-success-text)" }}>
+                    {tr(
+                      "aiAgyReadySignedInText",
+                      "Đã đăng nhập tài khoản Google (không cần API key).",
+                    )}
+                  </div>
+                  {agyProbe?.resolved_path && (
+                    <div
+                      className="flex flex-wrap items-baseline gap-1.5 text-[11px]"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <span className="font-semibold">
+                        {tr("aiAgyResolvedPathLabel", "Đường dẫn:")}
+                      </span>
+                      <code className="break-all font-mono">{agyProbe.resolved_path}</code>
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {onInstallAntigravity && (
+                  <button
+                    type="button"
+                    disabled={installingAgy || loggingInAgy || relayEnabled}
+                    onClick={() => void handleInstallAntigravity()}
+                    className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-55"
+                    style={{
+                      background: "var(--bg-sidebar)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    {installingAgy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5" />
+                    )}
+                    <span>
+                      {installingAgy
+                        ? tr("aiAgyInstallingBtn", "Đang tải & cài đặt...")
+                        : tr("aiAgyUpdateBtn", "Cập nhật Antigravity CLI")}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={probingAgy || installingAgy || loggingInAgy || relayEnabled}
+                  onClick={() => void runAgyProbe(antigravityPath)}
+                  className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-55"
+                  style={{
+                    background: "var(--bg-sidebar)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {probingAgy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  <span>{tr("aiAgyReprobeBtn", "Kiểm tra lại")}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {agyReadiness === "needs_login" && (
+            <div
+              className="space-y-2.5 rounded-xl p-3"
+              style={{
+                background: "rgba(245, 158, 11, 0.10)",
+                border: "1px solid rgba(245, 158, 11, 0.35)",
+              }}
+            >
+              <div className="flex items-start gap-2 text-xs leading-relaxed">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-semibold">
+                    {tr("aiAgyNeedsLoginTitle", "Chưa đăng nhập Antigravity CLI")}
+                  </div>
+                  <p style={{ color: "var(--text-secondary)" }}>
+                    {tr(
+                      "aiAgyNeedsLoginDesc",
+                      "Bấm nút bên dưới để mở trình duyệt và đăng nhập bằng tài khoản Google của bạn.",
+                    )}
+                  </p>
+                  {agyProbe?.resolved_path && (
+                    <div
+                      className="pt-0.5 font-mono text-[10.5px]"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {agyProbe.version ? `v${agyProbe.version.replace(/^v/, "")} · ` : ""}
+                      {agyProbe.resolved_path}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {onAntigravityLogin && (
+                  <button
+                    type="button"
+                    disabled={loggingInAgy || installingAgy || relayEnabled}
+                    onClick={() => void handleAntigravityLogin()}
+                    className="tf-btn inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {loggingInAgy ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <LogIn className="h-4 w-4" />
+                    )}
+                    <span>
+                      {loggingInAgy
+                        ? tr("aiAgyLoginBusy", "Đang chờ đăng nhập trên trình duyệt...")
+                        : tr("aiAgyLoginBtn", "Đăng nhập bằng Google")}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={probingAgy || installingAgy || loggingInAgy || relayEnabled}
+                  onClick={() => void runAgyProbe(antigravityPath)}
+                  className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-55"
+                  style={{
+                    background: "var(--bg-sidebar)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {probingAgy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  <span>{tr("aiAgyReprobeBtn", "Kiểm tra lại")}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {(agyReadiness === "not_installed" ||
+            agyReadiness === "needs_update" ||
+            agyReadiness === "unknown") && (
+            <div
+              className="space-y-2.5 rounded-xl p-3"
+              style={{
+                background: "var(--bg-sidebar)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div className="space-y-0.5 text-xs leading-relaxed">
+                <div className="font-semibold">
+                  {agyReadiness === "needs_update"
+                    ? tr("aiAgyNeedsUpdateTitle", "Antigravity CLI trên máy cần cập nhật")
+                    : tr("aiAgyNotInstalledTitle", "Chưa cài đặt Antigravity CLI")}
+                </div>
+                <p style={{ color: "var(--text-secondary)" }}>
+                  {agyReadiness === "needs_update"
+                    ? tr(
+                        "aiAgyNeedsUpdateDesc",
+                        "Phiên bản hiện tại chưa hỗ trợ đầy đủ chế độ ACP (agy acp). Hãy cập nhật lên bản mới nhất.",
+                      )
+                    : tr(
+                        "aiAgyNotInstalledDesc",
+                        "Teza có thể tự tải bản chính thức từ Google, xác thực SHA-512 và cài đặt chỉ với 1 chạm.",
+                      )}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {onInstallAntigravity && (
+                  <button
+                    type="button"
+                    disabled={installingAgy || loggingInAgy || relayEnabled}
+                    onClick={() => void handleInstallAntigravity()}
+                    className="tf-btn inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {installingAgy ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Download className="h-4 w-4" />
+                    )}
+                    <span>
+                      {installingAgy
+                        ? tr("aiAgyInstallingBtn", "Đang tải & cài đặt...")
+                        : agyReadiness === "needs_update"
+                          ? tr("aiAgyUpdateBtn", "Cập nhật Antigravity CLI")
+                          : tr("aiAgyInstallBtn", "Tải & Cài đặt Antigravity CLI")}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={probingAgy || installingAgy || loggingInAgy || relayEnabled}
+                  onClick={() => void runAgyProbe(antigravityPath)}
+                  className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-55"
+                  style={{
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {probingAgy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  <span>{tr("aiAgyReprobeBtn", "Kiểm tra lại")}</span>
+                </button>
+              </div>
+
+              {!installingAgy && agyProbe?.error && (
+                <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                  {agyProbe.error}
+                </p>
+              )}
+
+              {/* Secondary collapsible manual PowerShell install snippet */}
+              <div className="pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setShowAgyManualInstall((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11.5px] font-medium hover:underline"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {showAgyManualInstall ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {tr("aiAgyManualInstallToggle", "Hoặc cài thủ công bằng PowerShell")}
+                  </span>
+                </button>
+                {showAgyManualInstall && (
+                  <div
+                    className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <code className="selectable-text break-all font-mono text-[11.5px]">
+                      {ANTIGRAVITY_INSTALL_PS1_CMD}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={handleCopyAgyManualCmd}
+                      className="hover-menu inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium"
+                      style={{
+                        background: "var(--bg-sidebar)",
+                        border: "1px solid var(--border-subtle)",
+                        color: copiedAgyManualCmd
+                          ? "var(--status-success-text)"
+                          : "var(--text-secondary)",
+                      }}
+                    >
+                      {copiedAgyManualCmd ? (
+                        <Check className="h-3 w-3" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      <span>
+                        {copiedAgyManualCmd
+                          ? tr("aiAgyManualInstallCopied", "Đã chép")
+                          : tr("aiAgyManualInstallCopy", "Sao chép lệnh")}
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Live 1-click installer progress bar */}
+          {installingAgy && (
+            <div className="space-y-1.5 pt-0.5">
+              <div
+                className="flex items-center justify-between text-[11.5px]"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <span>
+                  {describeAntigravityInstallProgress(agyInstallProgress, agyProgressLabels)}
+                </span>
+                {agyDownloadPct !== null && (
+                  <span className="font-semibold tabular-nums">{agyDownloadPct}%</span>
+                )}
+              </div>
+              <div
+                className="h-2 w-full overflow-hidden rounded-full"
+                style={{ background: "var(--bg-sidebar)" }}
+              >
+                <div
+                  className="h-full rounded-full transition-all duration-200"
+                  style={{
+                    width: `${agyDownloadPct ?? 18}%`,
+                    background: "var(--accent)",
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Model & Thinking Level pickers */}
+          <div
+            className="grid grid-cols-1 gap-3 border-t pt-3.5 @md:grid-cols-2"
+            style={{ borderColor: "var(--border-subtle)" }}
+          >
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold">
+                {tr("aiAgyModelLabel", "Mẫu AI (Antigravity)")}
+              </label>
+              <select
+                value={antigravityModel}
+                onChange={(e) => setAntigravityModel(e.target.value)}
+                className="w-full rounded-xl px-3 py-2 text-xs outline-none"
+                style={{
+                  background: "var(--bg-input)",
+                  border: "1px solid var(--border-subtle)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <option value="">
+                  {tr("aiAgyModelDefaultOption", "Mặc định tài khoản")}
+                  {agyProbe?.current_model ? ` (${agyProbe.current_model})` : ""}
+                </option>
+                {agyModelOptions.map((item) => (
+                  <option key={item.value} value={item.value}>
+                    {item.name}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                {tr(
+                  "aiAgyModelHint",
+                  "Danh sách mẫu được cập nhật trực tiếp từ agy acp theo gói tài khoản Google của bạn.",
+                )}
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold">
+                {tr("aiAgyEffortLabel", "Mức suy luận (Thinking level)")}
+              </label>
+              <select
+                value={antigravityEffort}
+                onChange={(e) => setAntigravityEffort(normalizeAntigravityEffort(e.target.value))}
+                className="w-full rounded-xl px-3 py-2 text-xs outline-none"
+                style={{
+                  background: "var(--bg-input)",
+                  border: "1px solid var(--border-subtle)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <option value="">{tr("aiAgyEffortDefault", "Mặc định")}</option>
+                {agyEffortOptions.map((item) => (
+                  <option key={item.value} value={item.value}>
+                    {formatAgyEffortLabel(item.value, item.name)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* 3B. Bộ xử lý ZeroClaw trên máy (chỉ hiện khi chọn ZeroClaw) */}
       {backend === "zeroclaw" && (
@@ -1323,31 +2238,42 @@ export function AiSettingsSection({
               />
             </label>
           </div>
+        </section>
+      )}
 
-          {/* 3C. Phân quyền 2 trục cho ZeroClaw (Teza MCP & Hệ thống Windows) */}
-          <div
-            className="space-y-4 border-t pt-4"
-            style={{ borderColor: "var(--border-subtle)" }}
-          >
-            <div className="flex items-start gap-2.5">
-              <span
-                className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
-                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-              >
-                <Shield className="h-3.5 w-3.5" />
-              </span>
-              <div className="min-w-0">
-                <div className="text-[13.5px] font-semibold">
-                  {tr("aiPermSectionTitle", "Phân quyền 2 trục cho ZeroClaw (Teza MCP)")}
-                </div>
-                <p className="mt-0.5 text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                  {tr(
-                    "aiPermSectionSubtitle",
-                    "Tách riêng quyền thao tác với dữ liệu Teza và quyền chạy công cụ trên Windows. Luôn lưu cài đặt để áp dụng.",
-                  )}
-                </p>
+      {/* 3C. Phân quyền 2 trục cho ZeroClaw & Antigravity CLI (Teza MCP & Hệ thống Windows) */}
+      {isLocalAgentBackend && (
+        <section
+          className="space-y-4 rounded-xl p-4"
+          style={{
+            background: "var(--bg-surface)",
+            border: "1px solid var(--border-subtle)",
+          }}
+        >
+          <div className="flex items-start gap-2.5">
+            <span
+              className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
+              style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+            >
+              <Shield className="h-3.5 w-3.5" />
+            </span>
+            <div className="min-w-0">
+              <div className="text-[13.5px] font-semibold">
+                {isAntigravityBackend
+                  ? tr(
+                      "aiPermSectionTitleAntigravity",
+                      "Phân quyền 2 trục cho Antigravity CLI (Teza MCP)",
+                    )
+                  : tr("aiPermSectionTitle", "Phân quyền 2 trục cho ZeroClaw (Teza MCP)")}
               </div>
+              <p className="mt-0.5 text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                {tr(
+                  "aiPermSectionSubtitle",
+                  "Tách riêng quyền thao tác với dữ liệu Teza và quyền chạy công cụ trên Windows. Luôn lưu cài đặt để áp dụng.",
+                )}
+              </p>
             </div>
+          </div>
 
             {/* Trục 1 — Quyền với Teza */}
             <div className="space-y-2">
@@ -1410,7 +2336,12 @@ export function AiSettingsSection({
               <div className="flex items-center gap-1.5 text-xs font-semibold">
                 <Terminal className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
                 <span>
-                  {tr("aiPermSystemAxisLabel", "Trục 2 — Quyền Hệ thống Windows & ZeroClaw")}
+                  {isAntigravityBackend
+                    ? tr(
+                        "aiPermSystemAxisLabelAntigravity",
+                        "Trục 2 — Quyền Hệ thống Windows & Antigravity",
+                      )
+                    : tr("aiPermSystemAxisLabel", "Trục 2 — Quyền Hệ thống Windows & ZeroClaw")}
                 </span>
               </div>
               <div className="grid grid-cols-1 gap-2">
@@ -1681,10 +2612,15 @@ export function AiSettingsSection({
                 })()}
               </div>
               <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                {tr(
-                  "aiObsidianVaultDesc",
-                  "Chọn thư mục Vault chứa các tệp Markdown (.md) của Obsidian để ZeroClaw tìm kiếm, đọc ghi chú, tạo ghi chú mới và ghi nối Daily Note trực tiếp (chặn truy cập ra ngoài Vault; lệnh ghi yêu cầu duyệt trừ khi ở S2/T3).",
-                )}
+                {isAntigravityBackend
+                  ? tr(
+                      "aiObsidianVaultDescAntigravity",
+                      "Chọn thư mục Vault chứa các tệp Markdown (.md) của Obsidian để Antigravity tìm kiếm, đọc ghi chú, tạo ghi chú mới và ghi nối Daily Note trực tiếp (chặn truy cập ra ngoài Vault; lệnh ghi yêu cầu duyệt trừ khi ở S2/T3).",
+                    )
+                  : tr(
+                      "aiObsidianVaultDesc",
+                      "Chọn thư mục Vault chứa các tệp Markdown (.md) của Obsidian để ZeroClaw tìm kiếm, đọc ghi chú, tạo ghi chú mới và ghi nối Daily Note trực tiếp (chặn truy cập ra ngoài Vault; lệnh ghi yêu cầu duyệt trừ khi ở S2/T3).",
+                    )}
               </p>
               <div className="flex flex-wrap items-center gap-2">
                 <input
@@ -1768,10 +2704,15 @@ export function AiSettingsSection({
                   )}
                 </div>
                 <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                  {tr(
-                    "aiPermAllowedThreadsHint",
-                    "Để trống = áp dụng cho tất cả hội thoại. Thêm hội thoại cụ thể để chỉ cho phép ZeroClaw tự động thao tác trong các đoạn chat đó.",
-                  )}
+                  {isAntigravityBackend
+                    ? tr(
+                        "aiPermAllowedThreadsHintAntigravity",
+                        "Để trống = áp dụng cho tất cả hội thoại. Thêm hội thoại cụ thể để chỉ cho phép AI tự động thao tác trong các đoạn chat đó.",
+                      )
+                    : tr(
+                        "aiPermAllowedThreadsHint",
+                        "Để trống = áp dụng cho tất cả hội thoại. Thêm hội thoại cụ thể để chỉ cho phép ZeroClaw tự động thao tác trong các đoạn chat đó.",
+                      )}
                 </p>
 
                 {allowedThreadIds.length > 0 && (
@@ -2109,11 +3050,11 @@ export function AiSettingsSection({
                 )}
               </div>
             </div>
-          </div>
         </section>
       )}
 
       {/* 3A. Thiết lập dịch vụ AI, khóa API & mẫu AI (dùng chung cho cả Cloud API và ZeroClaw) */}
+      {backend !== "antigravity" && (
       <section
         className="space-y-4 rounded-xl p-4"
         style={{
@@ -2392,6 +3333,7 @@ export function AiSettingsSection({
           )}
         </div>
       </section>
+      )}
 
       {/* 4. Tùy chỉnh cách trả lời & tóm tắt */}
       <section
@@ -2492,33 +3434,59 @@ export function AiSettingsSection({
             className="space-y-3 border-t px-4 pb-4 pt-3"
             style={{ borderColor: "var(--border-subtle)" }}
           >
-            <div className="space-y-1">
-              <label className="text-xs font-medium">
-                Địa chỉ máy chủ AI tùy chỉnh (chỉ hỗ trợ HTTPS)
-              </label>
-              <input
-                type="text"
-                value={apiBaseUrl}
-                onChange={(e) => {
-                  modelsReqSeqRef.current += 1;
-                  setLoadingModels(false);
-                  setApiBaseUrl(e.target.value);
-                  setRemoteModels([]);
-                  setModelsFeedback(null);
-                }}
-                placeholder={DEFAULT_CLOUD_API_BASE_URL}
-                className="w-full rounded-xl px-3 py-2 font-mono text-xs outline-none"
-                style={{
-                  background: "var(--bg-input)",
-                  border: "1px solid var(--border-subtle)",
-                  color: "var(--text-primary)",
-                }}
-              />
-              <p className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                Mục này đã được tự điền sẵn khi bạn chọn Groq, OpenRouter hoặc xAI Grok. Chỉ cần
-                thay đổi nếu bạn dùng địa chỉ máy chủ riêng hỗ trợ https://.
-              </p>
-            </div>
+            {backend === "antigravity" ? (
+              <div className="space-y-1">
+                <label className="text-xs font-medium">
+                  {tr("aiAgyPathLabel", "Vị trí tệp Antigravity CLI (agy)")}
+                </label>
+                <input
+                  type="text"
+                  value={antigravityPath}
+                  onChange={(e) => setAntigravityPath(e.target.value)}
+                  placeholder={tr("aiAgyPathPlaceholder", "Để mặc định là agy")}
+                  className="w-full rounded-xl px-3 py-2 font-mono text-xs outline-none"
+                  style={{
+                    background: "var(--bg-input)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                />
+                <p className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  {tr(
+                    "aiAgyPathHint",
+                    'Nếu bạn dùng nút "Tải & Cài đặt Antigravity CLI" ở trên, đường dẫn sẽ tự động được điền sẵn.',
+                  )}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-1">
+                <label className="text-xs font-medium">
+                  Địa chỉ máy chủ AI tùy chỉnh (chỉ hỗ trợ HTTPS)
+                </label>
+                <input
+                  type="text"
+                  value={apiBaseUrl}
+                  onChange={(e) => {
+                    modelsReqSeqRef.current += 1;
+                    setLoadingModels(false);
+                    setApiBaseUrl(e.target.value);
+                    setRemoteModels([]);
+                    setModelsFeedback(null);
+                  }}
+                  placeholder={DEFAULT_CLOUD_API_BASE_URL}
+                  className="w-full rounded-xl px-3 py-2 font-mono text-xs outline-none"
+                  style={{
+                    background: "var(--bg-input)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                />
+                <p className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  Mục này đã được tự điền sẵn khi bạn chọn Groq, OpenRouter hoặc xAI Grok. Chỉ cần
+                  thay đổi nếu bạn dùng địa chỉ máy chủ riêng hỗ trợ https://.
+                </p>
+              </div>
+            )}
 
             {backend === "zeroclaw" && (
               <>
@@ -2659,7 +3627,7 @@ export function AiSettingsSection({
       <div className="flex items-center justify-end gap-2 pt-1">
         <button
           type="submit"
-          disabled={saving || installing}
+          disabled={saving || installing || installingAgy || loggingInAgy}
           className="tf-btn inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
         >
           {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}

@@ -55,8 +55,11 @@ import { RetroEmoticon } from "./RetroEmoticon";
 import type {
   AccountProfile,
   AiConfigDto,
+  AiInstallAntigravityResponseDto,
   AiMcpStatusDto,
   AiToolAuditEntry,
+  AntigravityInstallProgressDto,
+  AntigravityProbeDto,
   ApiAuditLogDto,
   ApiClientDto,
   AppUpdateInfo,
@@ -174,6 +177,12 @@ interface Props {
   aiConfig?: AiConfigDto | null;
   onAiConfigChange?: (cfg: AiConfigDto) => void;
   onOpenAiChat?: () => void;
+  onProbeAntigravity?: (cliPath?: string) => Promise<AntigravityProbeDto>;
+  onInstallAntigravity?: () => Promise<AiInstallAntigravityResponseDto>;
+  onAntigravityLogin?: (methodId?: string) => Promise<AntigravityProbeDto>;
+  onSubscribeAntigravityInstallProgress?: (
+    handler: (ev: AntigravityInstallProgressDto) => void,
+  ) => Promise<() => void>;
   emergencyStopping?: boolean;
   onEmergencyStop?: () => Promise<void> | void;
   showTezaAiCard?: boolean;
@@ -341,6 +350,10 @@ export function SettingsModal({
   aiConfig = null,
   onAiConfigChange,
   onOpenAiChat,
+  onProbeAntigravity,
+  onInstallAntigravity,
+  onAntigravityLogin,
+  onSubscribeAntigravityInstallProgress,
   emergencyStopping = false,
   onEmergencyStop,
   showTezaAiCard,
@@ -2675,6 +2688,29 @@ export function SettingsModal({
                     }}
                     onSubscribeInstallProgress={(handler) =>
                       bridge.onZeroClawInstallProgress(handler)
+                    }
+                    onProbeAntigravity={(cliPath) =>
+                      onProbeAntigravity
+                        ? onProbeAntigravity(cliPath)
+                        : bridge.aiProbeAntigravity(cliPath)
+                    }
+                    onInstallAntigravity={async () => {
+                      const res = await (onInstallAntigravity
+                        ? onInstallAntigravity()
+                        : bridge.aiInstallAntigravity());
+                      setAiLocalConfig(res.config);
+                      onAiConfigChange?.(res.config);
+                      return res;
+                    }}
+                    onAntigravityLogin={(methodId) =>
+                      onAntigravityLogin
+                        ? onAntigravityLogin(methodId)
+                        : bridge.aiAntigravityLogin(methodId)
+                    }
+                    onSubscribeAntigravityInstallProgress={(handler) =>
+                      onSubscribeAntigravityInstallProgress
+                        ? onSubscribeAntigravityInstallProgress(handler)
+                        : bridge.onAntigravityInstallProgress(handler)
                     }
                     onOpenAiChat={
                       onOpenAiChat

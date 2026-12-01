@@ -1583,4 +1583,103 @@ export const ko: Record<TranslationKey, string> = {
     "\"{name}\" 그룹을 만들었지만 프로필 사진 설정에 실패했습니다: {warning}",
   groupRenamedSuccess: "그룹 이름을 \"{name}\"(으)로 변경했습니다.",
   groupAvatarUpdatedSuccess: "그룹 프로필 사진을 변경했습니다.",
+
+  // Antigravity CLI (agy acp)
+  aiAgyCardTitle: "Antigravity CLI (agy acp)",
+  aiAgyCardDesc:
+    "API 키 없이 Google 계정으로 agy acp를 바로 사용합니다. 원클릭 설치와 2축 권한을 지원합니다.",
+  aiAgyCardBadgeNoKey: "API 키 불필요",
+  aiAgyRelayDisabledBadge: "사내망에서 제한됨",
+  aiAgyRelayBlockedSettingsNotice:
+    "현재 사내망 중계를 통해 연결되어 있어 Antigravity CLI가 일시 제한됩니다. 사내망이 허용하는 경우 아래 API 키 모드로 전환해 AI 어시스턴트를 사용할 수 있습니다.",
+  aiAgyRelayBlockedChatNotice:
+    "데이터 보호를 위해 사내망 중계 사용 중에는 Antigravity CLI가 일시 제한됩니다. AI 설정에서 API 키 모드로 전환할 수 있습니다.",
+  aiAgyBackendShortLabel: "Antigravity",
+  aiAgyBackendPickerLabel: "Antigravity CLI (agy acp)",
+  aiAgySectionTitle: "로컬 Antigravity CLI (agy acp)",
+  aiAgySectionSubtitle:
+    "별도 API 키 없이 ACP를 통해 Google 계정으로 직접 연결합니다.",
+  aiAgyStatusChecking: "확인 중...",
+  aiAgyStatusReady: "준비 완료",
+  aiAgyStatusNeedsLogin: "Google 로그인 필요",
+  aiAgyStatusNeedsUpdate: "CLI 업데이트 필요",
+  aiAgyStatusNotInstalled: "설치되지 않음",
+  aiAgyReadySignedInText: "Google 계정에 로그인되었습니다 (API 키 불필요).",
+  aiAgyResolvedPathLabel: "경로:",
+  aiAgyNeedsLoginTitle: "Antigravity CLI에 로그인되지 않음",
+  aiAgyNeedsLoginDesc:
+    "아래 버튼을 눌러 브라우저를 열고 Google 계정으로 로그인하세요.",
+  aiAgyLoginBtn: "Google로 로그인",
+  aiAgyLoginBusy: "브라우저 로그인 대기 중...",
+  aiAgyLoginSuccess: "Google 계정으로 Antigravity CLI 로그인을 완료했습니다!",
+  aiAgyNotInstalledTitle: "Antigravity CLI가 설치되지 않음",
+  aiAgyNotInstalledDesc:
+    "Teza가 Google 공식 바이너리를 다운로드하고 SHA-512 검증 후 원클릭으로 설치합니다.",
+  aiAgyNeedsUpdateTitle: "Antigravity CLI 업데이트 필요",
+  aiAgyNeedsUpdateDesc:
+    "현재 설치된 버전은 ACP 모드(agy acp)를 완전히 지원하지 않습니다. 최신 버전으로 업데이트하세요.",
+  aiAgyInstallBtn: "Antigravity CLI 다운로드 및 설치",
+  aiAgyUpdateBtn: "Antigravity CLI 업데이트",
+  aiAgyInstallingBtn: "다운로드 및 설치 중...",
+  aiAgyReprobeBtn: "다시 확인",
+  aiAgyInstallSuccessReady:
+    "Antigravity CLI({version}) 설치 완료! 바로 사용할 수 있습니다.",
+  aiAgyInstallSuccessNeedLogin:
+    "Antigravity CLI({version}) 설치 완료! 이어서 \"Google로 로그인\"을 눌러 설정을 완료하세요.",
+  aiAgyManualInstallToggle: "또는 PowerShell로 수동 설치",
+  aiAgyManualInstallCopy: "명령 복사",
+  aiAgyManualInstallCopied: "복사됨",
+  aiAgyProgPreparing: "Antigravity CLI 설치 준비 중...",
+  aiAgyProgChecking: "최신 Antigravity CLI 버전 확인 중...",
+  aiAgyProgDownloading: "Antigravity CLI 다운로드 중",
+  aiAgyProgVerifying: "SHA-512 무결성 검증 중...",
+  aiAgyProgInstalling: "Antigravity CLI 설치 중...",
+  aiAgyProgReady: "Antigravity CLI 설치 완료!",
+  aiAgyProgFallback: "Antigravity CLI 설치 중...",
+  aiAgyModelLabel: "AI 모델 (Antigravity)",
+  aiAgyModelDefaultOption: "계정 기본값",
+  aiAgyModelHint:
+    "사용 가능한 모델 목록은 Google 계정 등급에 따라 agy acp에서 실시간으로 불러옵니다.",
+  aiAgyEffortLabel: "사고 수준 (Thinking level)",
+  aiAgyEffortDefault: "기본값",
+  aiAgyEffortLow: "낮음",
+  aiAgyEffortMedium: "보통",
+  aiAgyEffortHigh: "높음",
+  aiAgyEffortExtra: "매우 높음",
+  aiAgyEffortMax: "최대",
+  aiAgyPathLabel: "Antigravity CLI 실행 파일 경로 (agy)",
+  aiAgyPathPlaceholder: "기본값: agy",
+  aiAgyPathHint:
+    "위 \"Antigravity CLI 다운로드 및 설치\"를 사용하면 경로가 자동으로 입력됩니다.",
+  aiAgySavedReady: "설정이 저장되었습니다. Antigravity CLI를 바로 사용할 수 있습니다!",
+  aiAgySavedNeedsSetup:
+    "Antigravity CLI 설정이 저장되었습니다. 위에서 설치 및 Google 로그인을 완료하면 대화를 시작할 수 있습니다.",
+  aiAgySavedDisabled: "설정이 저장되었습니다 (AI 어시스턴트가 현재 꺼져 있습니다).",
+  aiPermSectionTitleAntigravity: "Antigravity CLI 2축 권한 설정 (Teza MCP)",
+  aiPermSystemAxisLabelAntigravity: "축 2 — Windows 및 Antigravity 시스템 권한",
+  aiPermTezaT0DescAntigravity:
+    "Teza MCP 도구를 연결하지 않습니다. Antigravity가 독립적으로만 대화합니다.",
+  aiPermSysS2DescAntigravity:
+    "Antigravity 시스템 도구와 win_* 자동 승인을 허용합니다 (OS 핵심 폴더 및 Teza 키는 항상 차단).",
+  aiPermAllowedThreadsHintAntigravity:
+    "비워 두면 모든 대화에 적용됩니다. 특정 대화를 추가하면 해당 대화에서만 자동 작업을 허용합니다.",
+  aiObsidianVaultDescAntigravity:
+    "Antigravity가 Obsidian Markdown(.md) 노트를 검색·읽기·생성·Daily Note 추가할 수 있도록 Vault 폴더를 선택하세요 (Vault 외부 접근 차단, S2/T3 외에는 쓰기 승인 필요).",
+  aiPermPillTooltipAntigravity: "클릭하여 Antigravity CLI 2축 권한을 설정합니다",
+  aiAgyChatLoginBtn: "Antigravity 로그인",
+  aiAgyChatLoggingIn: "로그인 중...",
+  aiAgyChatLoginErrorFallback:
+    "Antigravity 세션이 만료되었거나 Google 계정에 로그인되지 않았습니다.",
+  aiAgyChatPickerModelsTitle: "모델 및 사고 수준",
+  aiAgyChatPickerLoading: "agy acp에서 모델 목록 불러오는 중...",
+  aiAgyChatPickerNotReady:
+    "이 기기에서 Antigravity CLI가 아직 준비되지 않았습니다. AI 설정에서 설치하거나 로그인하세요.",
+  aiAgyChatPickerNeedsLogin: "모델 목록을 불러오고 대화하려면 Google로 로그인하세요.",
+  aiAgyChatPickerInstallNow: "Antigravity CLI 설치",
+  aiAgyWelcomeCardTitle: "Antigravity CLI (Google 계정)",
+  aiAgyWelcomeCardDesc:
+    "원클릭 설치 및 Google 로그인 — API 키 없이 agy acp로 바로 시작하세요.",
+  aiAgyWelcomeCardInstalling: "Antigravity CLI 설치 중...",
+  aiAgyWelcomeCardRelayBlocked:
+    "사내망 중계 사용 중에는 제한됩니다. 옆의 API 키를 사용해 주세요.",
 };

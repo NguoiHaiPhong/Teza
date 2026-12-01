@@ -13,6 +13,7 @@ use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 
 use zalo_core::ai::{AiCancelToken, AiConfig, ZeroClawAcpManager};
+use zalo_core::antigravity_acp::AntigravityAcpManager;
 use zalo_core::chat::parser::{
     format_thread_preview, is_raw_numeric_id, parse_ws_event, WsParsedAction,
 };
@@ -113,6 +114,9 @@ pub struct AppState {
     pub zeroclaw_acp: ZeroClawAcpManager,
     pub zeroclaw_install_lock: Arc<Mutex<()>>,
     pub zeroclaw_installing: Arc<AtomicBool>,
+    pub antigravity_acp: AntigravityAcpManager,
+    pub antigravity_install_lock: Arc<Mutex<()>>,
+    pub antigravity_installing: Arc<AtomicBool>,
     pub local_api: Arc<local_api::LocalApiManager>,
     pub mcp_bridge: Arc<mcp_bridge::TezaMcpBridge>,
 }
@@ -393,6 +397,7 @@ pub(crate) async fn clear_expired_session(
         cancel_all_upload_flags(&st.upload_cancel_flags).await;
         st.mcp_bridge.reset_for_logout().await;
         st.zeroclaw_acp.shutdown_all().await;
+        st.antigravity_acp.shutdown_all().await;
         st.call_mgr.teardown_for_session(Some(app), sess_arc).await;
         {
             let prev_vault = st.media_vault.read().await.clone();
@@ -1528,6 +1533,7 @@ pub(crate) async fn graceful_shutdown_services(state: &AppState) {
     cancel_all_upload_flags(&state.upload_cancel_flags).await;
     state.mcp_bridge.stop().await;
     state.zeroclaw_acp.shutdown_all().await;
+    state.antigravity_acp.shutdown_all().await;
     let _ = state.local_api.stop().await;
     state.gdrive.shutdown().await;
     let vault = state.media_vault.read().await.clone();

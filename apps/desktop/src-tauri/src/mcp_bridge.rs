@@ -187,6 +187,15 @@ pub struct AiEmergencyStopResult {
     pub killed_processes: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalApprovalDecision {
+    AllowOnce,
+    AllowSession,
+    Deny,
+    Cancelled,
+    Timeout,
+}
+
 // ============================================================================
 // Event Sink & Dependency Bundle (Zero `AppState` / `wry` coupling in tests)
 // ============================================================================
@@ -369,6 +378,40 @@ impl McpApprovalManager {
         let approval_id = format!("apr-{created_ts}-{seq}");
         let (tx, rx) = oneshot::channel::<ApprovalOutcome>();
 
+        struct PendingApprovalCleanupGuard<'a> {
+            pending: &'a std::sync::Mutex<HashMap<String, PendingApproval>>,
+            sink: &'a McpEventSink,
+            approval_id: Option<String>,
+        }
+
+        impl PendingApprovalCleanupGuard<'_> {
+            fn disarm(&mut self) {
+                self.approval_id = None;
+            }
+        }
+
+        impl Drop for PendingApprovalCleanupGuard<'_> {
+            fn drop(&mut self) {
+                let Some(approval_id) = self.approval_id.take() else {
+                    return;
+                };
+                let removed = {
+                    let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    map.remove(&approval_id)
+                };
+                if let Some(entry) = removed {
+                    self.sink.emit_json(
+                        "core://ai-tool-approval-resolved",
+                        &AiToolApprovalResolvedEvent {
+                            approval_id,
+                            session_id: entry.session_id,
+                            decision: "cancelled".to_string(),
+                        },
+                    );
+                }
+            }
+        }
+
         {
             let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(
@@ -381,6 +424,12 @@ impl McpApprovalManager {
                 },
             );
         }
+
+        let mut cleanup_guard = PendingApprovalCleanupGuard {
+            pending: &self.pending,
+            sink,
+            approval_id: Some(approval_id.clone()),
+        };
 
         let payload = AiToolApprovalRequest {
             approval_id: approval_id.clone(),
@@ -396,7 +445,9 @@ impl McpApprovalManager {
         };
         sink.emit_json("core://ai-tool-approval", &payload);
 
-        match tokio::time::timeout(Duration::from_secs(self.timeout_secs), rx).await {
+        let wait_res = tokio::time::timeout(Duration::from_secs(self.timeout_secs), rx).await;
+        cleanup_guard.disarm();
+        match wait_res {
             Ok(Ok(decision)) => decision,
             Ok(Err(_)) => ApprovalOutcome::Cancelled,
             Err(_) => {
@@ -863,6 +914,144 @@ impl TezaMcpBridge {
             .resolve_approval(sink.as_ref(), approval_id, decision)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_external_approval(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        grant_key: &str,
+        category: &str,
+        risk: &str,
+        title: String,
+        summary: String,
+        details: Value,
+    ) -> ExternalApprovalDecision {
+        let clean_sid = {
+            let trimmed = session_id.trim();
+            if trimmed.is_empty() {
+                self.active_session_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let clean_tool = {
+            let trimmed = tool_name.trim();
+            if trimmed.is_empty() {
+                "external_tool"
+            } else {
+                trimmed
+            }
+        };
+        let clean_grant_key = {
+            let trimmed = grant_key.trim();
+            if trimmed.is_empty() {
+                clean_tool
+            } else {
+                trimmed
+            }
+        };
+        let clean_category = if category.trim().eq_ignore_ascii_case("teza") {
+            "teza"
+        } else {
+            "system"
+        };
+        let clean_risk = if risk.trim().eq_ignore_ascii_case("high") {
+            "high"
+        } else {
+            "medium"
+        };
+        let normalized_details = match details {
+            Value::Object(_) => details,
+            Value::Null => json!({}),
+            other => json!({ "value": other }),
+        };
+
+        let sink = {
+            let rt = self.runtime.lock().await;
+            rt.as_ref().map(|r| r.sink.clone())
+        };
+        let Some(sink) = sink else {
+            push_audit_entry(
+                &self.audit_log,
+                &clean_sid,
+                clean_tool,
+                clean_category,
+                "deny",
+                false,
+                summary,
+                Some("Teza MCP Bridge chưa sẵn sàng để hiển thị hộp thoại duyệt.".to_string()),
+            );
+            return ExternalApprovalDecision::Cancelled;
+        };
+
+        let outcome = self
+            .approvals
+            .request_approval(
+                &sink,
+                &clean_sid,
+                clean_tool,
+                clean_grant_key,
+                clean_category,
+                clean_risk,
+                title,
+                summary.clone(),
+                normalized_details,
+            )
+            .await;
+
+        let (decision, audit_decision, ok, error) = match outcome {
+            ApprovalOutcome::Auto | ApprovalOutcome::AllowOnce => (
+                ExternalApprovalDecision::AllowOnce,
+                "allow_once",
+                true,
+                None,
+            ),
+            ApprovalOutcome::AllowSession => (
+                ExternalApprovalDecision::AllowSession,
+                "allow_session",
+                true,
+                None,
+            ),
+            ApprovalOutcome::Deny => (
+                ExternalApprovalDecision::Deny,
+                "deny",
+                false,
+                Some("Người dùng đã từ chối hành động này.".to_string()),
+            ),
+            ApprovalOutcome::Cancelled => (
+                ExternalApprovalDecision::Cancelled,
+                "deny",
+                false,
+                Some("Hành động đã bị hủy bởi E-Stop, hủy phiên hoặc đăng xuất.".to_string()),
+            ),
+            ApprovalOutcome::Timeout => (
+                ExternalApprovalDecision::Timeout,
+                "timeout",
+                false,
+                Some(format!(
+                    "Hết thời gian chờ duyệt ({}s), hành động đã bị hủy.",
+                    self.approvals.timeout_secs
+                )),
+            ),
+        };
+
+        push_audit_entry(
+            &self.audit_log,
+            &clean_sid,
+            clean_tool,
+            clean_category,
+            audit_decision,
+            ok,
+            summary,
+            error,
+        );
+
+        decision
+    }
+
     pub async fn emergency_stop(&self) -> AiEmergencyStopResult {
         let sink = {
             let rt = self.runtime.lock().await;
@@ -942,6 +1131,37 @@ impl TezaMcpBridge {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_audit_entry(
+    audit_log: &std::sync::Mutex<VecDeque<AiToolAuditEntry>>,
+    session_id: &str,
+    tool_name: &str,
+    category: &str,
+    decision: &str,
+    ok: bool,
+    summary: String,
+    error: Option<String>,
+) {
+    let ts = now_ms();
+    let seq = MCP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let entry = AiToolAuditEntry {
+        id: format!("aud-{ts}-{seq}"),
+        ts,
+        session_id: session_id.to_string(),
+        tool_name: tool_name.to_string(),
+        category: category.to_string(),
+        decision: decision.to_string(),
+        ok,
+        summary: truncate_chars(&summary, 280),
+        error: error.map(|e| truncate_chars(&e, 320)),
+    };
+    let mut guard = audit_log.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_AUDIT_ENTRIES {
+        guard.pop_front();
+    }
+    guard.push_back(entry);
+}
+
 struct McpServerContext {
     bound_port: u16,
     bearer_token: String,
@@ -974,24 +1194,16 @@ impl McpServerContext {
         summary: String,
         error: Option<String>,
     ) {
-        let ts = now_ms();
-        let seq = MCP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let entry = AiToolAuditEntry {
-            id: format!("aud-{ts}-{seq}"),
-            ts,
-            session_id: session_id.to_string(),
-            tool_name: tool_name.to_string(),
-            category: category.to_string(),
-            decision: decision.to_string(),
+        push_audit_entry(
+            &self.audit_log,
+            session_id,
+            tool_name,
+            category,
+            decision,
             ok,
-            summary: truncate_chars(&summary, 280),
-            error: error.map(|e| truncate_chars(&e, 320)),
-        };
-        let mut guard = self.audit_log.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_AUDIT_ENTRIES {
-            guard.pop_front();
-        }
-        guard.push_back(entry);
+            summary,
+            error,
+        );
     }
 }
 
@@ -7298,5 +7510,443 @@ mod tests {
         bridge.stop().await;
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&vault_parent);
+    }
+
+    async fn wait_for_approval_event(
+        events: &Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        session_id: &str,
+    ) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let found = events.lock().unwrap().iter().find_map(|(ev, payload)| {
+                (ev == "core://ai-tool-approval"
+                    && payload["session_id"].as_str() == Some(session_id))
+                .then(|| payload.clone())
+            });
+            if let Some(payload) = found {
+                return payload;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for core://ai-tool-approval for session {session_id}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_external_approval_allow_once_and_audit_log() {
+        let (root, bridge, _, _, _, events) =
+            spawn_test_bridge("ext_allow_once", AiConfig::default()).await;
+
+        let bridge_req = bridge.clone();
+        let req_task = tokio::spawn(async move {
+            bridge_req
+                .request_external_approval(
+                    "sess-ext-once",
+                    "agy_run_command",
+                    "agy:run_command:git_status",
+                    "system",
+                    "medium",
+                    "Chạy lệnh hệ thống".to_string(),
+                    "Antigravity muốn chạy `git status`".to_string(),
+                    json!({ "command": "git status", "cwd": "J:\\litechat" }),
+                )
+                .await
+        });
+
+        let payload = wait_for_approval_event(&events, "sess-ext-once").await;
+        let approval_id = payload["approval_id"].as_str().expect("approval_id").to_string();
+        assert_eq!(payload["tool_name"], "agy_run_command");
+        assert_eq!(payload["category"], "system");
+        assert_eq!(payload["risk"], "medium");
+        assert_eq!(payload["title"], "Chạy lệnh hệ thống");
+        assert_eq!(payload["details"]["command"], "git status");
+
+        assert!(bridge.resolve_approval(&approval_id, "allow_once").await);
+        let decision = req_task.await.expect("join external approval");
+        assert_eq!(decision, ExternalApprovalDecision::AllowOnce);
+
+        assert!(events.lock().unwrap().iter().any(|(ev, p)| {
+            ev == "core://ai-tool-approval-resolved"
+                && p["approval_id"] == approval_id
+                && p["session_id"] == "sess-ext-once"
+                && p["decision"] == "allow_once"
+        }));
+
+        let logs = bridge.list_audit_logs(Some(10));
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].session_id, "sess-ext-once");
+        assert_eq!(logs[0].tool_name, "agy_run_command");
+        assert_eq!(logs[0].category, "system");
+        assert_eq!(logs[0].decision, "allow_once");
+        assert!(logs[0].ok);
+        assert!(logs[0].error.is_none());
+
+        bridge.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn mcp_external_approval_allow_session_reuses_grant_and_blocks_high_risk_escalation() {
+        let (root, bridge, _, _, _, events) =
+            spawn_test_bridge("ext_allow_session", AiConfig::default()).await;
+
+        // 1. Medium-risk external tool approved with `allow_session`
+        let bridge_req1 = bridge.clone();
+        let req1 = tokio::spawn(async move {
+            bridge_req1
+                .request_external_approval(
+                    "sess-ext-grant",
+                    "agy_write_file",
+                    "agy:write_file:workspace",
+                    "system",
+                    "medium",
+                    "Ghi tệp".to_string(),
+                    "Ghi tệp trong ai_workspace".to_string(),
+                    json!({ "path": "report.md" }),
+                )
+                .await
+        });
+
+        let payload1 = wait_for_approval_event(&events, "sess-ext-grant").await;
+        let apr1 = payload1["approval_id"].as_str().unwrap().to_string();
+        assert!(bridge.resolve_approval(&apr1, "allow_session").await);
+        assert_eq!(
+            req1.await.expect("join req1"),
+            ExternalApprovalDecision::AllowSession
+        );
+
+        // 2. Identical (session_id, grant_key) auto-resolves without prompting UI again
+        events.lock().unwrap().clear();
+        let second = bridge
+            .request_external_approval(
+                "sess-ext-grant",
+                "agy_write_file",
+                "agy:write_file:workspace",
+                "system",
+                "medium",
+                "Ghi tệp lần 2".to_string(),
+                "Ghi thêm tệp trong ai_workspace".to_string(),
+                json!({ "path": "report2.md" }),
+            )
+            .await;
+        assert_eq!(second, ExternalApprovalDecision::AllowSession);
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(ev, _)| ev == "core://ai-tool-approval"),
+            "session grant must bypass new approval prompt"
+        );
+
+        // 3. Different session with same grant_key still requires approval
+        let bridge_other = bridge.clone();
+        let req_other = tokio::spawn(async move {
+            bridge_other
+                .request_external_approval(
+                    "sess-ext-other",
+                    "agy_write_file",
+                    "agy:write_file:workspace",
+                    "system",
+                    "medium",
+                    "Ghi tệp phiên khác".to_string(),
+                    "Phiên khác không dùng chung grant".to_string(),
+                    json!({}),
+                )
+                .await
+        });
+        let payload_other = wait_for_approval_event(&events, "sess-ext-other").await;
+        let apr_other = payload_other["approval_id"].as_str().unwrap().to_string();
+        assert!(bridge.resolve_approval(&apr_other, "allow_once").await);
+        assert_eq!(
+            req_other.await.expect("join req_other"),
+            ExternalApprovalDecision::AllowOnce
+        );
+
+        // 4. High-risk external request downgrades `allow_session` -> `AllowOnce` (never persisted)
+        events.lock().unwrap().clear();
+        let bridge_high = bridge.clone();
+        let req_high = tokio::spawn(async move {
+            bridge_high
+                .request_external_approval(
+                    "sess-ext-grant",
+                    "agy_run_command",
+                    "agy:destructive_rm",
+                    "system",
+                    "HIGH",
+                    "Xóa tệp nguy hiểm".to_string(),
+                    "Lệnh xóa đệ quy".to_string(),
+                    json!({ "command": "rm -rf build" }),
+                )
+                .await
+        });
+        let payload_high = wait_for_approval_event(&events, "sess-ext-grant").await;
+        assert_eq!(payload_high["risk"], "high");
+        let apr_high = payload_high["approval_id"].as_str().unwrap().to_string();
+        assert!(bridge.resolve_approval(&apr_high, "allow_session").await);
+        assert_eq!(
+            req_high.await.expect("join req_high"),
+            ExternalApprovalDecision::AllowOnce
+        );
+        assert!(!bridge
+            .approvals
+            .session_grants
+            .lock()
+            .unwrap()
+            .contains(&("sess-ext-grant".to_string(), "agy:destructive_rm".to_string())));
+
+        let logs = bridge.list_audit_logs(Some(10));
+        assert_eq!(logs.len(), 4);
+        assert_eq!(logs[0].decision, "allow_once"); // high-risk downgraded
+        assert_eq!(logs[2].decision, "allow_session"); // reused grant
+        assert_eq!(logs[3].decision, "allow_session"); // initial grant
+
+        bridge.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn mcp_external_approval_deny_records_audit_entry() {
+        let (root, bridge, _, _, _, events) =
+            spawn_test_bridge("ext_deny", AiConfig::default()).await;
+
+        let bridge_req = bridge.clone();
+        let req_task = tokio::spawn(async move {
+            bridge_req
+                .request_external_approval(
+                    "sess-ext-deny",
+                    "agy_run_command",
+                    "agy:run_command:rm",
+                    "system",
+                    "high",
+                    "Từ chối lệnh".to_string(),
+                    "Xóa thư mục".to_string(),
+                    json!({ "command": "Remove-Item -Recurse temp" }),
+                )
+                .await
+        });
+
+        let payload = wait_for_approval_event(&events, "sess-ext-deny").await;
+        let apr_id = payload["approval_id"].as_str().unwrap().to_string();
+        assert!(bridge.resolve_approval(&apr_id, "deny").await);
+
+        let decision = req_task.await.expect("join deny");
+        assert_eq!(decision, ExternalApprovalDecision::Deny);
+
+        assert!(events.lock().unwrap().iter().any(|(ev, p)| {
+            ev == "core://ai-tool-approval-resolved"
+                && p["approval_id"] == apr_id
+                && p["decision"] == "deny"
+        }));
+
+        let logs = bridge.list_audit_logs(Some(5));
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].session_id, "sess-ext-deny");
+        assert_eq!(logs[0].tool_name, "agy_run_command");
+        assert_eq!(logs[0].category, "system");
+        assert_eq!(logs[0].decision, "deny");
+        assert!(!logs[0].ok);
+        assert!(logs[0].error.is_some());
+
+        bridge.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn mcp_external_approval_cancelled_by_session_cancel_and_emergency_stop() {
+        let (root, bridge, _, _, _, events) =
+            spawn_test_bridge("ext_cancel_estop", AiConfig::default()).await;
+
+        let b_a = bridge.clone();
+        let task_a = tokio::spawn(async move {
+            b_a.request_external_approval(
+                "sess-ext-cancel-a",
+                "agy_shell",
+                "agy:shell:a",
+                "system",
+                "medium",
+                "Tác vụ A".to_string(),
+                "Chờ duyệt phiên A".to_string(),
+                json!({ "task": "A" }),
+            )
+            .await
+        });
+
+        let b_b = bridge.clone();
+        let task_b = tokio::spawn(async move {
+            b_b.request_external_approval(
+                "sess-ext-cancel-b",
+                "agy_shell",
+                "agy:shell:b",
+                "system",
+                "medium",
+                "Tác vụ B".to_string(),
+                "Chờ duyệt phiên B".to_string(),
+                json!({ "task": "B" }),
+            )
+            .await
+        });
+
+        let payload_a = wait_for_approval_event(&events, "sess-ext-cancel-a").await;
+        let payload_b = wait_for_approval_event(&events, "sess-ext-cancel-b").await;
+        let apr_a = payload_a["approval_id"].as_str().unwrap().to_string();
+        let apr_b = payload_b["approval_id"].as_str().unwrap().to_string();
+        assert_eq!(bridge.approvals.pending_count(), 2);
+
+        // 1. `cancel_session_approvals` cancels only session A
+        assert_eq!(bridge.cancel_session_approvals("sess-ext-cancel-a", false).await, 1);
+        assert_eq!(
+            task_a.await.expect("join task_a"),
+            ExternalApprovalDecision::Cancelled
+        );
+        assert_eq!(bridge.approvals.pending_count(), 1);
+        assert!(events.lock().unwrap().iter().any(|(ev, p)| {
+            ev == "core://ai-tool-approval-resolved"
+                && p["approval_id"] == apr_a
+                && p["decision"] == "cancelled"
+        }));
+
+        // 2. `emergency_stop` cancels remaining session B
+        let estop = bridge.emergency_stop().await;
+        assert_eq!(estop.cancelled_approvals, 1);
+        assert_eq!(
+            task_b.await.expect("join task_b"),
+            ExternalApprovalDecision::Cancelled
+        );
+        assert!(events.lock().unwrap().iter().any(|(ev, p)| {
+            ev == "core://ai-tool-approval-resolved"
+                && p["approval_id"] == apr_b
+                && p["decision"] == "cancelled"
+        }));
+
+        // 3. Stopped bridge fails closed immediately without hanging
+        bridge.stop().await;
+        let stopped_res = bridge
+            .request_external_approval(
+                "sess-ext-stopped",
+                "agy_shell",
+                "agy:shell:stopped",
+                "system",
+                "medium",
+                "Đã dừng".to_string(),
+                "Bridge đã tắt".to_string(),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(stopped_res, ExternalApprovalDecision::Cancelled);
+
+        let logs = bridge.list_audit_logs(Some(10));
+        assert_eq!(logs.len(), 3);
+        assert!(logs.iter().all(|l| !l.ok && l.error.is_some()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn mcp_external_approval_timeout_records_timeout_audit() {
+        let root = make_temp_dir("ext_timeout");
+        let paths = StoragePaths { root: root.clone() };
+        let store = MessageStore::open(&paths.history_db(None)).expect("open store");
+        let vault = MediaVault::open(&paths, None, MediaVaultConfig::default()).expect("open vault");
+        let session = Session::new_with_relay(RelayConfig::default()).expect("new session");
+        let deps = McpBridgeDeps {
+            session: Arc::new(Mutex::new(session)),
+            store: Arc::new(Mutex::new(store)),
+            media_vault: Arc::new(RwLock::new(Arc::new(vault))),
+            ai_config: Arc::new(Mutex::new(AiConfig::default())),
+            active_thread_id: Arc::new(Mutex::new(Some("t-1".to_string()))),
+            scheduler: SchedulerHandle::new(),
+        };
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = McpEventSink::capture(events.clone());
+        let bridge = Arc::new(TezaMcpBridge::new_with_approval_timeout(paths, 1));
+        bridge
+            .start_with_sink(sink, deps)
+            .await
+            .expect("start timeout bridge");
+
+        let decision = bridge
+            .request_external_approval(
+                "sess-ext-timeout",
+                "agy_shell",
+                "agy:shell:timeout",
+                "system",
+                "medium",
+                "Hết hạn".to_string(),
+                "Không có phản hồi".to_string(),
+                json!({}),
+            )
+            .await;
+        assert_eq!(decision, ExternalApprovalDecision::Timeout);
+        assert!(events.lock().unwrap().iter().any(|(ev, p)| {
+            ev == "core://ai-tool-approval-resolved"
+                && p["session_id"] == "sess-ext-timeout"
+                && p["decision"] == "timeout"
+        }));
+
+        let logs = bridge.list_audit_logs(Some(5));
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].decision, "timeout");
+        assert!(!logs[0].ok);
+        assert!(logs[0].error.is_some());
+
+        bridge.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn mcp_external_approval_drop_cleans_up_pending_and_emits_cancelled() {
+        let (root, bridge, _, _, _, events) =
+            spawn_test_bridge("ext_drop_cleanup", AiConfig::default()).await;
+
+        let fut = bridge.request_external_approval(
+            "sess-ext-drop",
+            "agy_run_command",
+            "agy:run_command:drop_test",
+            "system",
+            "medium",
+            "Tác vụ bị hủy future".to_string(),
+            "Kiểm tra drop guard khi select! hủy yêu cầu".to_string(),
+            json!({ "command": "echo hi" }),
+        );
+        let mut pinned = Box::pin(fut);
+
+        let approval_id = tokio::select! {
+            _ = &mut pinned => {
+                panic!("external approval should remain pending until resolved or dropped")
+            }
+            payload = wait_for_approval_event(&events, "sess-ext-drop") => {
+                payload["approval_id"].as_str().expect("approval_id").to_string()
+            }
+        };
+
+        assert_eq!(bridge.approvals.pending_count(), 1);
+
+        // Drop the in-flight future (simulating `tokio::select!` cancellation in Antigravity ACP).
+        drop(pinned);
+
+        assert_eq!(bridge.approvals.pending_count(), 0);
+        assert!(
+            !bridge.resolve_approval(&approval_id, "allow_once").await,
+            "dropped approval must no longer be resolvable"
+        );
+        let resolved_matches: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(ev, p)| {
+                ev == "core://ai-tool-approval-resolved"
+                    && p["approval_id"] == approval_id
+                    && p["session_id"] == "sess-ext-drop"
+                    && p["decision"] == "cancelled"
+            })
+            .cloned()
+            .collect();
+        assert_eq!(resolved_matches.len(), 1);
+
+        bridge.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

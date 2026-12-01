@@ -10,6 +10,7 @@ import type {
   AiConfigDto,
   AiConfigUpdateDto,
   AiEmergencyStopResult,
+  AiInstallAntigravityResponseDto,
   AiInstallZeroClawResponseDto,
   AiMcpStatusDto,
   AiOpenThreadEvent,
@@ -21,6 +22,8 @@ import type {
   AiToolApprovalRequest,
   AiToolApprovalResolvedEvent,
   AiToolAuditEntry,
+  AntigravityInstallProgressDto,
+  AntigravityProbeDto,
   ApiAuditLogDto,
   ApiClientDto,
   AppUpdateInfo,
@@ -109,12 +112,28 @@ import {
   type AiSessionDto,
 } from "./utils/automationHelpers.ts";
 
+import {
+  DEFAULT_ANTIGRAVITY_PATH,
+  normalizeAntigravityEffort,
+  stripAntigravityAuthMarker,
+} from "./utils/antigravity.ts";
+
+export type {
+  AiBackendKind,
+  AiConfigDto,
+  AiConfigUpdateDto,
+  AiInstallAntigravityResponseDto,
+  AiInstallZeroClawResponseDto,
+  AntigravityAuthMethodDto,
+  AntigravityInstallProgressDto,
+  AntigravityInstallResultDto,
+  AntigravityModelOptionDto,
+  AntigravityProbeDto,
+} from "./types";
+
 export type {
   AiCliProbeDto,
   AiCommandResultDto,
-  AiConfigDto,
-  AiConfigUpdateDto,
-  AiInstallZeroClawResponseDto,
   AiModelInfoDto,
   AiSessionDto,
   AiStoredMessageDto,
@@ -241,6 +260,8 @@ let DEMO_AI_CONFIG: AiConfigDto = {
   system_access_level: "safe",
   zeroclaw_allowed_roots: [],
   zeroclaw_allowed_thread_ids: [],
+  antigravity_path: DEFAULT_ANTIGRAVITY_PATH,
+  antigravity_effort: "",
   system_prompt: DEFAULT_AI_SYSTEM_PROMPT,
   summary_language: "vi",
   max_summary_messages: 40,
@@ -3547,8 +3568,13 @@ export const bridge = {
         zeroclaw_allowed_roots: [...(DEMO_AI_CONFIG.zeroclaw_allowed_roots ?? [])],
         zeroclaw_allowed_thread_ids: [...(DEMO_AI_CONFIG.zeroclaw_allowed_thread_ids ?? [])],
       };
+      const prevBackend = DEMO_AI_CONFIG.backend;
       if (typeof update.enabled === "boolean") next.enabled = update.enabled;
-      if (update.backend === "cloud_api" || update.backend === "zeroclaw") {
+      if (
+        update.backend === "cloud_api" ||
+        update.backend === "zeroclaw" ||
+        update.backend === "antigravity"
+      ) {
         next.backend = update.backend;
       }
       if (typeof update.api_base_url === "string") {
@@ -3564,14 +3590,30 @@ export const bridge = {
           cleanKey.length > 8 ? `${cleanKey.slice(0, 4)}...${cleanKey.slice(-4)}` : "••••";
       }
       if (typeof update.model === "string") {
+        const cleanModel = update.model.trim();
         next.model =
-          update.model.trim() ||
-          (next.backend === "cloud_api" ? DEFAULT_CLOUD_API_MODEL : DEFAULT_ZEROCLAW_MODEL);
+          next.backend === "antigravity"
+            ? cleanModel === DEFAULT_ZEROCLAW_MODEL
+              ? ""
+              : cleanModel
+            : cleanModel ||
+              (next.backend === "cloud_api" ? DEFAULT_CLOUD_API_MODEL : DEFAULT_ZEROCLAW_MODEL);
       } else if (next.backend === "cloud_api" && next.model === DEFAULT_ZEROCLAW_MODEL) {
         next.model = DEFAULT_CLOUD_API_MODEL;
+      } else if (
+        next.backend === "antigravity" &&
+        (prevBackend !== "antigravity" || next.model === DEFAULT_ZEROCLAW_MODEL)
+      ) {
+        next.model = "";
       }
       if (typeof update.zeroclaw_path === "string") {
         next.zeroclaw_path = update.zeroclaw_path.trim() || DEFAULT_ZEROCLAW_PATH;
+      }
+      if (typeof update.antigravity_path === "string") {
+        next.antigravity_path = update.antigravity_path.trim() || DEFAULT_ANTIGRAVITY_PATH;
+      }
+      if (typeof update.antigravity_effort === "string") {
+        next.antigravity_effort = normalizeAntigravityEffort(update.antigravity_effort);
       }
       if (typeof update.zeroclaw_gateway_url === "string") {
         next.zeroclaw_gateway_url = update.zeroclaw_gateway_url.trim();
@@ -3707,6 +3749,64 @@ export const bridge = {
       handler(event.payload);
     });
   },
+  async aiProbeAntigravity(cliPath?: string): Promise<AntigravityProbeDto> {
+    if (!isTauri()) {
+      return {
+        available: false,
+        supports_acp: false,
+        needs_update: false,
+        authenticated: false,
+        version: null,
+        resolved_path: cliPath?.trim() || null,
+        tier_name: null,
+        auth_methods: [
+          {
+            id: "oauth-personal",
+            name: "Google Account",
+            description: "Sign in with your Google account",
+          },
+        ],
+        models: [],
+        effort_levels: [],
+        current_model: null,
+        current_effort: null,
+        error: "Antigravity CLI (agy acp) chỉ chạy trên ứng dụng Teza cài đặt cho máy tính.",
+      };
+    }
+    return invoke<AntigravityProbeDto>("ai_probe_antigravity", {
+      cliPath: cliPath ?? null,
+    });
+  },
+  async aiInstallAntigravity(): Promise<AiInstallAntigravityResponseDto> {
+    if (!isTauri()) {
+      throw new Error("Tải và cài đặt Antigravity CLI chỉ hỗ trợ trên ứng dụng máy tính.");
+    }
+    return invoke<AiInstallAntigravityResponseDto>("ai_install_antigravity");
+  },
+  async aiAntigravityLogin(methodId?: string): Promise<AntigravityProbeDto> {
+    if (!isTauri()) {
+      throw new Error("Đăng nhập Antigravity CLI bằng Google chỉ hỗ trợ trên ứng dụng máy tính.");
+    }
+    return invoke<AntigravityProbeDto>("ai_antigravity_login", {
+      methodId: methodId ?? null,
+    });
+  },
+  async aiListAntigravityModels(): Promise<AntigravityProbeDto> {
+    if (!isTauri()) {
+      return this.aiProbeAntigravity(DEMO_AI_CONFIG.antigravity_path);
+    }
+    return invoke<AntigravityProbeDto>("ai_list_antigravity_models");
+  },
+  async onAntigravityInstallProgress(
+    handler: (ev: AntigravityInstallProgressDto) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      return () => {};
+    }
+    return listen<AntigravityInstallProgressDto>("core://antigravity-install-progress", (event) => {
+      handler(event.payload);
+    });
+  },
   async aiListSessions(limit?: number): Promise<AiSessionDto[]> {
     if (!isTauri()) {
       const knownIds = new Set(DEMO_AI_SESSIONS.map((s) => s.id));
@@ -3826,7 +3926,11 @@ export const bridge = {
       DEMO_AI_MESSAGES = [...DEMO_AI_MESSAGES, userMsg];
       touchDemoAiSessionOnMessage(userMsg);
       const backendNote =
-        DEMO_AI_CONFIG.backend === "cloud_api" ? "khóa API đã cấu hình" : "ZeroClaw";
+        DEMO_AI_CONFIG.backend === "antigravity"
+          ? "Antigravity CLI (agy acp)"
+          : DEMO_AI_CONFIG.backend === "cloud_api"
+            ? "khóa API đã cấu hình"
+            : "ZeroClaw";
       const replyText = `[Chế độ demo] Đã nhận câu hỏi: "${prompt.trim().slice(0, 140)}".\n\n- Đây là phản hồi mô phỏng cục bộ khi chạy ngoài Tauri.\n- Khi chạy trên ứng dụng máy tính, Trợ lý AI sẽ xử lý trực tiếp bằng **${backendNote}**.`;
       for (const fn of DEMO_AI_STREAM_LISTENERS) {
         try {
@@ -3940,7 +4044,13 @@ export const bridge = {
         model: DEMO_AI_CONFIG.model,
       };
     }
-    return invoke<AiSummaryDto>("ai_summarize_unread", { threadId });
+    try {
+      return await invoke<AiSummaryDto>("ai_summarize_unread", { threadId });
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      const clean = stripAntigravityAuthMarker(raw);
+      throw new Error(clean || raw);
+    }
   },
   async aiTranslateText(
     text: string,
@@ -3950,11 +4060,17 @@ export const bridge = {
     if (!isTauri()) {
       return `[AI Demo${tone === "polite" ? " (Polite)" : ""} -> ${targetLang}] ${text}`;
     }
-    return invoke<string>("ai_translate_text", {
-      text,
-      targetLang,
-      tone: tone ?? null,
-    });
+    try {
+      return await invoke<string>("ai_translate_text", {
+        text,
+        targetLang,
+        tone: tone ?? null,
+      });
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      const clean = stripAntigravityAuthMarker(raw);
+      throw new Error(clean || raw);
+    }
   },
   async onAiStreamDelta(handler: (ev: AiStreamDeltaEvent) => void): Promise<() => void> {
     if (!isTauri()) {
@@ -4041,7 +4157,9 @@ export const bridge = {
       const sysCount = sysLevel === "supervised" || sysLevel === "full" ? 5 : 0;
       const totalTools = tezaCount + sysCount;
       const running = Boolean(
-        DEMO_AI_CONFIG.enabled && DEMO_AI_CONFIG.backend === "zeroclaw" && totalTools > 0,
+        DEMO_AI_CONFIG.enabled &&
+          (DEMO_AI_CONFIG.backend === "zeroclaw" || DEMO_AI_CONFIG.backend === "antigravity") &&
+          totalTools > 0,
       );
       return {
         running,

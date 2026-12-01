@@ -428,11 +428,12 @@ pub(crate) async fn relay_save_config(
         cfg.summary()
     };
 
-    // Cancel any active AI streams and shut down resident ZeroClaw ACP subprocesses
+    // Cancel any active AI streams and shut down resident ZeroClaw / Antigravity ACP subprocesses
     // whenever Relay configuration changes (especially when enabling Corporate Relay so
     // direct AI requests cease immediately and no API keys remain resident in RAM).
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
     state.zeroclaw_acp.shutdown_all().await;
+    state.antigravity_acp.shutdown_all().await;
 
     if is_authed {
         restart_ws_worker(

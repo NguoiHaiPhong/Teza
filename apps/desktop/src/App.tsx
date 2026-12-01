@@ -116,6 +116,7 @@ import {
   type AiCommandResultDto,
   type AiSessionDto,
 } from "./utils/automationHelpers";
+import { stripAntigravityAuthMarker } from "./utils/antigravity";
 import {
   computeTotalUnreadBadge,
   formatNotificationContent,
@@ -317,6 +318,7 @@ import type {
   AiConfigUpdateDto,
   AiStoredMessageDto,
   AiToolApprovalRequest,
+  AntigravityInstallProgressDto,
   ZeroClawInstallProgressDto,
   AppUpdateInfo,
   BuiltInRailFolderId,
@@ -2583,6 +2585,28 @@ export default function App() {
     [],
   );
 
+  const handleProbeAntigravity = useCallback((cliPath?: string) => {
+    return bridge.aiProbeAntigravity(cliPath);
+  }, []);
+
+  const handleInstallAntigravity = useCallback(async () => {
+    const res = await bridge.aiInstallAntigravity();
+    aiConfigRef.current = res.config;
+    setAiConfig(res.config);
+    return res;
+  }, []);
+
+  const handleAntigravityLogin = useCallback((methodId?: string) => {
+    return bridge.aiAntigravityLogin(methodId);
+  }, []);
+
+  const handleSubscribeAntigravityProgress = useCallback(
+    (handler: (ev: AntigravityInstallProgressDto) => void) => {
+      return bridge.onAntigravityInstallProgress(handler);
+    },
+    [],
+  );
+
   const refreshAiSessions = useCallback(async (): Promise<AiSessionDto[]> => {
     const seq = ++aiSessionsReqSeqRef.current;
     const list = await bridge.aiListSessions(100);
@@ -2663,10 +2687,14 @@ export default function App() {
         const isAiHidden =
           !aiChatOpenRef.current || hasActiveWebAppRef.current || webAppHubOpenRef.current;
         if (isAiHidden && !aiCancelRequestedRef.current) {
+          const cleanErrPreview = stripAntigravityAuthMarker(errMsg) || errMsg;
           setAiUnreadCompletedCount((c) => c + 1);
           setAiBackgroundNotice({
             tone: "error",
-            preview: errMsg.length > 100 ? `${errMsg.slice(0, 97)}...` : errMsg,
+            preview:
+              cleanErrPreview.length > 100
+                ? `${cleanErrPreview.slice(0, 97)}...`
+                : cleanErrPreview,
             sessionId: targetSid,
           });
         }
@@ -2913,11 +2941,13 @@ export default function App() {
         error: null,
       });
     } catch (err) {
+      const rawErr = err instanceof Error ? err.message : String(err);
+      const cleanErr = stripAntigravityAuthMarker(rawErr) || rawErr;
       aiStreamStore.setSummary(threadId, {
         loading: false,
         streamingText: "",
         result: null,
-        error: err instanceof Error ? err.message : String(err),
+        error: cleanErr,
       });
     }
   }, []);
@@ -9578,6 +9608,10 @@ export default function App() {
               setAiConfig(cfg);
             }}
             onOpenAiChat={handleOpenAiChat}
+            onProbeAntigravity={handleProbeAntigravity}
+            onInstallAntigravity={handleInstallAntigravity}
+            onAntigravityLogin={handleAntigravityLogin}
+            onSubscribeAntigravityInstallProgress={handleSubscribeAntigravityProgress}
             emergencyStopping={aiEmergencyStopping}
             onEmergencyStop={handleAiEmergencyStop}
             blockedStickersConfig={blockedStickersCfg}
@@ -10614,7 +10648,18 @@ export default function App() {
                       ? t("aiRailBackgroundRunningTooltip")
                       : aiUnreadCompletedCount > 0 && !aiChatOpen
                         ? t("aiRailBackgroundDoneTooltip", { count: aiUnreadCompletedCount })
-                        : `Teza AI${aiConfig?.enabled ? ` · ${getAiBackendBadgeLabel(aiConfig)}` : ""}`
+                        : `Teza AI${
+                            aiConfig?.enabled
+                              ? ` · ${
+                                  aiConfig.backend === "antigravity"
+                                    ? t("aiAgyBackendShortLabel")
+                                    : getAiBackendBadgeLabel({
+                                        backend: aiConfig.backend,
+                                        api_base_url: aiConfig.api_base_url,
+                                      })
+                                }`
+                              : ""
+                          }`
                 }
                 className={`relative mb-1.5 flex w-full items-center justify-center rounded-xl py-2 transition ${
                   aiChatOpen ? "" : "hover-surface"
@@ -10724,7 +10769,12 @@ export default function App() {
                           : aiUnreadCompletedCount > 0 && !aiChatOpen
                             ? t("aiBackgroundDoneShort")
                             : aiConfig?.enabled
-                              ? getAiBackendBadgeLabel(aiConfig)
+                              ? aiConfig.backend === "antigravity"
+                                ? t("aiAgyBackendShortLabel")
+                                : getAiBackendBadgeLabel({
+                                    backend: aiConfig.backend,
+                                    api_base_url: aiConfig.api_base_url,
+                                  })
                               : "AI"}
                     </span>
                   </div>
@@ -10746,7 +10796,7 @@ export default function App() {
                               ? aiConfig.model.slice(aiConfig.model.lastIndexOf("/") + 1)
                               : aiConfig.model
                             : t("navAiAssistantMenu")
-                          : "ZeroClaw · Groq · OpenRouter · Grok"}
+                          : "Antigravity · ZeroClaw · Groq · Grok"}
                   </div>
                 </div>
               </button>
@@ -11320,6 +11370,11 @@ export default function App() {
               onListModels={handleAiListModels}
               onInstallZeroClaw={handleAiInstallZeroClaw}
               onSubscribeInstallProgress={handleSubscribeZeroClawProgress}
+              onProbeAntigravity={handleProbeAntigravity}
+              onInstallAntigravity={handleInstallAntigravity}
+              onAntigravityLogin={handleAntigravityLogin}
+              onSubscribeAntigravityInstallProgress={handleSubscribeAntigravityProgress}
+              onClearError={() => setAiError(null)}
               onResolveApproval={handleResolveAiApproval}
               onEmergencyStop={handleAiEmergencyStop}
             />

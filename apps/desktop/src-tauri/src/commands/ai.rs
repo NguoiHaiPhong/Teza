@@ -8,7 +8,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 use zalo_core::ai::{
-    ai_chat_stream_session_with_acp_and_mcp, ai_config_file, ai_summarize_unread_with_relay,
+    ai_chat_stream_session_with_backends, ai_config_file, ai_summarize_unread_with_relay,
     ai_translate_text_with_tone_and_relay, check_ai_relay_policy, clear_zeroclaw_session_memory,
     delete_zeroclaw_session_dir, fetch_cloud_models_with_relay, install_zeroclaw_latest,
     is_same_cloud_api_host, probe_zeroclaw_in_dir, run_zeroclaw_command,
@@ -16,6 +16,11 @@ use zalo_core::ai::{
     AiCommandResultDto, AiConfig, AiConfigPublic, AiConfigUpdate, AiModelInfoDto, AiOperation,
     AiStreamEvent, AiSummaryDto, AiSummaryInputMsg, ZeroClawInstallResultDto,
     MAX_CHAT_HISTORY_TURNS,
+};
+use zalo_core::antigravity_acp::{
+    install_antigravity_latest, login_antigravity_via_acp_in_dir, probe_antigravity_cli_in_dir,
+    AcpPermissionCallback, AcpPermissionDecision, AcpPermissionPrompt,
+    AntigravityInstallResultDto, AntigravityProbeDto,
 };
 use zalo_core::chat::{FolderFilter, ThreadKind};
 use zalo_core::store::{AiSessionDto, AiStoredMessageDto, MessageStore};
@@ -152,6 +157,44 @@ pub(crate) struct AiInstallZeroClawResponse {
     config: AiConfigPublic,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct AiInstallAntigravityResponse {
+    install: AntigravityInstallResultDto,
+    config: AiConfigPublic,
+}
+
+pub(crate) fn classify_antigravity_permission_risk(kind: &str, tool_name: &str) -> &'static str {
+    let kind_lc = kind.trim().to_ascii_lowercase();
+    let tool_lc = tool_name.trim().to_ascii_lowercase();
+    let high_kind = kind_lc.contains("exec")
+        || kind_lc.contains("command")
+        || kind_lc.contains("shell")
+        || kind_lc.contains("delete");
+    let high_tool = tool_lc.contains("command")
+        || tool_lc.contains("shell")
+        || tool_lc.contains("bash")
+        || tool_lc.contains("powershell")
+        || tool_lc.contains("delete")
+        || tool_lc.contains("rm");
+    if high_kind || high_tool {
+        "high"
+    } else {
+        "medium"
+    }
+}
+
+pub(crate) fn map_external_approval_decision(
+    decision: mcp_bridge::ExternalApprovalDecision,
+) -> AcpPermissionDecision {
+    match decision {
+        mcp_bridge::ExternalApprovalDecision::AllowOnce => AcpPermissionDecision::AllowOnce,
+        mcp_bridge::ExternalApprovalDecision::AllowSession => AcpPermissionDecision::AllowAlways,
+        mcp_bridge::ExternalApprovalDecision::Deny => AcpPermissionDecision::Deny,
+        mcp_bridge::ExternalApprovalDecision::Cancelled
+        | mcp_bridge::ExternalApprovalDecision::Timeout => AcpPermissionDecision::Cancelled,
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn ai_get_config(state: State<'_, AppState>) -> Result<AiConfigPublic, String> {
     let cfg = state.ai_config.lock().await;
@@ -200,12 +243,15 @@ pub(crate) async fn ai_update_config(
         || prev.zeroclaw_allowed_thread_ids != staged.zeroclaw_allowed_thread_ids
         || prev.obsidian_vault_path != staged.obsidian_vault_path
         || prev.enabled != staged.enabled
-        || prev.backend != staged.backend;
+        || prev.backend != staged.backend
+        || prev.antigravity_path != staged.antigravity_path
+        || prev.antigravity_effort != staged.antigravity_effort;
     if permissions_changed {
         let _ = state.mcp_bridge.emergency_stop().await;
     }
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
     state.zeroclaw_acp.shutdown_all().await;
+    state.antigravity_acp.shutdown_all().await;
     Ok(staged.to_public())
 }
 
@@ -300,6 +346,7 @@ pub(crate) async fn ai_install_zeroclaw(
     // started concurrently right before `zeroclaw_installing` became visible.
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
     state.zeroclaw_acp.shutdown_all().await;
+    state.antigravity_acp.shutdown_all().await;
 
     let staged = {
         let cfg = state.ai_config.lock().await;
@@ -320,6 +367,159 @@ pub(crate) async fn ai_install_zeroclaw(
         install,
         config: staged.to_public(),
     })
+}
+
+pub(crate) fn stage_config_after_antigravity_install(
+    cfg: &AiConfig,
+    installed_path: &str,
+) -> AiConfig {
+    let mut next = cfg.clone();
+    if cfg.backend != AiBackend::Antigravity || next.model.trim().eq_ignore_ascii_case("default") {
+        next.model.clear();
+    }
+    next.backend = AiBackend::Antigravity;
+    next.antigravity_path = installed_path.to_string();
+    next
+}
+
+#[tauri::command]
+pub(crate) async fn ai_probe_antigravity(
+    state: State<'_, AppState>,
+    cli_path: Option<String>,
+) -> Result<AntigravityProbeDto, String> {
+    if state.antigravity_installing.load(Ordering::SeqCst) {
+        return Err(
+            "Đang tải và cài đặt Antigravity CLI, vui lòng đợi hoàn tất trước khi tiếp tục.".into(),
+        );
+    }
+    let relay = state.relay_cfg.lock().await.clone();
+    let policy_cfg = AiConfig {
+        backend: AiBackend::Antigravity,
+        ..AiConfig::default()
+    };
+    check_ai_relay_policy(&policy_cfg, &relay, AiOperation::ListModels)
+        .map_err(|e| e.to_string())?;
+    let cfg_cli = {
+        let cfg = state.ai_config.lock().await;
+        cfg.antigravity_path.clone()
+    };
+    let target_cli = match cli_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => p.to_string(),
+        None => cfg_cli,
+    };
+    Ok(probe_antigravity_cli_in_dir(&target_cli, Some(&state.paths.root)).await)
+}
+
+#[tauri::command]
+pub(crate) async fn ai_install_antigravity(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AiInstallAntigravityResponse, String> {
+    let Ok(_install_guard) = state.antigravity_install_lock.try_lock() else {
+        return Err("Đang tải và cài đặt Antigravity CLI, vui lòng đợi hoàn tất.".into());
+    };
+    let relay = state.relay_cfg.lock().await.clone();
+    let policy_cfg = AiConfig {
+        backend: AiBackend::Antigravity,
+        ..AiConfig::default()
+    };
+    check_ai_relay_policy(&policy_cfg, &relay, AiOperation::Chat)
+        .map_err(|e| e.to_string())?;
+
+    state.antigravity_installing.store(true, Ordering::SeqCst);
+    let _installing_reset = AtomicBoolResetGuard(state.antigravity_installing.clone());
+
+    // Cancel all active AI turns and terminate resident `agy.exe` ACP processes
+    // BEFORE replacing the executable on Windows (avoids `os error 5` access violations).
+    cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
+    state.antigravity_acp.shutdown_all().await;
+
+    let app_for_emit = app.clone();
+    let install = install_antigravity_latest(&state.paths.root, &relay, move |progress| {
+        let _ = app_for_emit.emit("core://antigravity-install-progress", &progress);
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Belt-and-suspenders shutdown before updating live config in case anything
+    // started concurrently right before `antigravity_installing` became visible.
+    cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
+    state.antigravity_acp.shutdown_all().await;
+    state.zeroclaw_acp.shutdown_all().await;
+
+    let staged = {
+        let cfg = state.ai_config.lock().await;
+        stage_config_after_antigravity_install(&cfg, &install.installed_path)
+    };
+    let cfg_path = ai_config_file(&state.paths.root);
+    staged
+        .save_to_file(&cfg_path)
+        .map_err(|e| format!("Đã cài Antigravity CLI nhưng chưa lưu được cấu hình: {e}"))?;
+    {
+        let mut cfg = state.ai_config.lock().await;
+        *cfg = staged.clone();
+    }
+    Ok(AiInstallAntigravityResponse {
+        install,
+        config: staged.to_public(),
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn ai_antigravity_login(
+    state: State<'_, AppState>,
+    method_id: Option<String>,
+) -> Result<AntigravityProbeDto, String> {
+    if state.antigravity_installing.load(Ordering::SeqCst) {
+        return Err(
+            "Đang tải và cài đặt Antigravity CLI, vui lòng đợi hoàn tất trước khi đăng nhập."
+                .into(),
+        );
+    }
+    let relay = state.relay_cfg.lock().await.clone();
+    let policy_cfg = AiConfig {
+        backend: AiBackend::Antigravity,
+        ..AiConfig::default()
+    };
+    check_ai_relay_policy(&policy_cfg, &relay, AiOperation::Chat)
+        .map_err(|e| e.to_string())?;
+    let cli_path = {
+        let cfg = state.ai_config.lock().await;
+        cfg.antigravity_path.clone()
+    };
+    let method = method_id.as_deref().unwrap_or("");
+    let probe = login_antigravity_via_acp_in_dir(&cli_path, method, Some(&state.paths.root))
+        .await
+        .map_err(|e| e.to_string())?;
+    state.antigravity_acp.shutdown_all().await;
+    Ok(probe)
+}
+
+#[tauri::command]
+pub(crate) async fn ai_list_antigravity_models(
+    state: State<'_, AppState>,
+) -> Result<AntigravityProbeDto, String> {
+    if state.antigravity_installing.load(Ordering::SeqCst) {
+        return Err(
+            "Đang tải và cài đặt Antigravity CLI, vui lòng đợi hoàn tất trước khi tiếp tục.".into(),
+        );
+    }
+    let relay = state.relay_cfg.lock().await.clone();
+    let policy_cfg = AiConfig {
+        backend: AiBackend::Antigravity,
+        ..AiConfig::default()
+    };
+    check_ai_relay_policy(&policy_cfg, &relay, AiOperation::ListModels)
+        .map_err(|e| e.to_string())?;
+    let cli_path = {
+        let cfg = state.ai_config.lock().await;
+        cfg.antigravity_path.clone()
+    };
+    Ok(probe_antigravity_cli_in_dir(&cli_path, Some(&state.paths.root)).await)
 }
 
 #[tauri::command]
@@ -369,6 +569,7 @@ pub(crate) async fn ai_delete_session(
     cancel_ai_token_for_session(&state.ai_cancel_tokens, &sid).await;
     state.mcp_bridge.cancel_session_approvals(&sid, true).await;
     state.zeroclaw_acp.shutdown_session(&sid).await;
+    state.antigravity_acp.shutdown_session(&sid).await;
     delete_zeroclaw_session_dir(&state.paths.root, &sid);
     let (deleted, cancelled_late_turn) = {
         let store = state.store.lock().await;
@@ -380,6 +581,7 @@ pub(crate) async fn ai_delete_session(
     if cancelled_late_turn {
         state.mcp_bridge.cancel_session_approvals(&sid, true).await;
         state.zeroclaw_acp.shutdown_session(&sid).await;
+        state.antigravity_acp.shutdown_session(&sid).await;
         delete_zeroclaw_session_dir(&state.paths.root, &sid);
     }
     Ok(deleted)
@@ -409,6 +611,7 @@ pub(crate) async fn ai_clear_messages(
     cancel_ai_token_for_session(&state.ai_cancel_tokens, &sid).await;
     state.mcp_bridge.cancel_session_approvals(&sid, true).await;
     state.zeroclaw_acp.shutdown_session(&sid).await;
+    state.antigravity_acp.shutdown_session(&sid).await;
     clear_zeroclaw_session_memory(&state.paths.root, &sid);
     let (deleted, cancelled_late_turn) = {
         let store = state.store.lock().await;
@@ -420,6 +623,7 @@ pub(crate) async fn ai_clear_messages(
     if cancelled_late_turn {
         state.mcp_bridge.cancel_session_approvals(&sid, true).await;
         state.zeroclaw_acp.shutdown_session(&sid).await;
+        state.antigravity_acp.shutdown_session(&sid).await;
         clear_zeroclaw_session_memory(&state.paths.root, &sid);
     }
     Ok(deleted)
@@ -444,6 +648,13 @@ pub(crate) async fn ai_chat_send(
     }
     if cfg.backend == AiBackend::Zeroclaw && state.zeroclaw_installing.load(Ordering::SeqCst) {
         return Err("Đang tải và cài đặt ZeroClaw, vui lòng đợi hoàn tất trước khi tiếp tục.".into());
+    }
+    if cfg.backend == AiBackend::Antigravity
+        && state.antigravity_installing.load(Ordering::SeqCst)
+    {
+        return Err(
+            "Đang tải và cài đặt Antigravity CLI, vui lòng đợi hoàn tất trước khi tiếp tục.".into(),
+        );
     }
 
     let sid = normalize_ai_session_id(session_id.as_deref())?;
@@ -487,23 +698,50 @@ pub(crate) async fn ai_chat_send(
     }
 
     state.mcp_bridge.set_active_session_id(&sid);
-    let mcp_bridge_cfg = if cfg.backend == AiBackend::Zeroclaw {
+    let mcp_bridge_cfg = if matches!(cfg.backend, AiBackend::Zeroclaw | AiBackend::Antigravity) {
         state.mcp_bridge.endpoint_config_for(&cfg).await
+    } else {
+        None
+    };
+    let permission_cb: Option<AcpPermissionCallback> = if cfg.backend == AiBackend::Antigravity {
+        let bridge = state.mcp_bridge.clone();
+        Some(Arc::new(move |prompt: AcpPermissionPrompt| {
+            let bridge = bridge.clone();
+            Box::pin(async move {
+                let risk = classify_antigravity_permission_risk(&prompt.kind, &prompt.tool_name);
+                let grant_key = format!("agy_sys:{}:{}", prompt.kind, prompt.tool_name);
+                let decision = bridge
+                    .request_external_approval(
+                        &prompt.session_id,
+                        &prompt.tool_name,
+                        &grant_key,
+                        "system",
+                        risk,
+                        prompt.title,
+                        prompt.summary,
+                        prompt.details,
+                    )
+                    .await;
+                map_external_approval_decision(decision)
+            })
+        }))
     } else {
         None
     };
 
     let sid_for_emit = sid.clone();
-    let stream_res = ai_chat_stream_session_with_acp_and_mcp(
+    let stream_res = ai_chat_stream_session_with_backends(
         &cfg,
         &relay,
         Some(&state.paths.root),
         Some(&state.zeroclaw_acp),
+        Some(&state.antigravity_acp),
         &sid,
         &history,
         prompt_clean,
         Some(&cancel_token),
         mcp_bridge_cfg.as_ref(),
+        permission_cb,
         |ev| match ev {
             AiStreamEvent::Delta { text } => {
                 let _ = app.emit(
@@ -579,8 +817,9 @@ pub(crate) async fn ai_chat_cancel(
     let sid = normalize_ai_session_id(session_id.as_deref())?;
     let had_token = cancel_ai_token_for_session(&state.ai_cancel_tokens, &sid).await;
     let mcp_cancelled = state.mcp_bridge.cancel_session_approvals(&sid, false).await > 0;
-    let acp_cancelled = state.zeroclaw_acp.cancel_session(&sid).await;
-    Ok(had_token || mcp_cancelled || acp_cancelled)
+    let zc_acp_cancelled = state.zeroclaw_acp.cancel_session(&sid).await;
+    let agy_acp_cancelled = state.antigravity_acp.cancel_session(&sid).await;
+    Ok(had_token || mcp_cancelled || zc_acp_cancelled || agy_acp_cancelled)
 }
 
 #[tauri::command]
@@ -627,6 +866,13 @@ pub(crate) async fn ai_summarize_unread(
     }
     if cfg.backend == AiBackend::Zeroclaw && state.zeroclaw_installing.load(Ordering::SeqCst) {
         return Err("Đang tải và cài đặt ZeroClaw, vui lòng đợi hoàn tất trước khi tiếp tục.".into());
+    }
+    if cfg.backend == AiBackend::Antigravity
+        && state.antigravity_installing.load(Ordering::SeqCst)
+    {
+        return Err(
+            "Đang tải và cài đặt Antigravity CLI, vui lòng đợi hoàn tất trước khi tiếp tục.".into(),
+        );
     }
     let relay = state.relay_cfg.lock().await.clone();
     check_ai_relay_policy(&cfg, &relay, AiOperation::SummarizeUnread).map_err(|e| e.to_string())?;
@@ -702,6 +948,13 @@ pub(crate) async fn ai_translate_text(
     if cfg.backend == AiBackend::Zeroclaw && state.zeroclaw_installing.load(Ordering::SeqCst) {
         return Err("Đang tải và cài đặt ZeroClaw, vui lòng đợi hoàn tất trước khi tiếp tục.".into());
     }
+    if cfg.backend == AiBackend::Antigravity
+        && state.antigravity_installing.load(Ordering::SeqCst)
+    {
+        return Err(
+            "Đang tải và cài đặt Antigravity CLI, vui lòng đợi hoàn tất trước khi tiếp tục.".into(),
+        );
+    }
     let relay = state.relay_cfg.lock().await.clone();
     check_ai_relay_policy(&cfg, &relay, AiOperation::Translate).map_err(|e| e.to_string())?;
     ai_translate_text_with_tone_and_relay(
@@ -735,6 +988,7 @@ pub(crate) async fn ai_emergency_stop(
     let res = state.mcp_bridge.emergency_stop().await;
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
     state.zeroclaw_acp.shutdown_all().await;
+    state.antigravity_acp.shutdown_all().await;
     Ok(res)
 }
 
@@ -776,4 +1030,114 @@ pub(crate) async fn ai_pick_allowed_root_dir(
             .to_string_lossy()
             .into_owned()
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_permission_risk_classification() {
+        assert_eq!(classify_antigravity_permission_risk("execute", "run"), "high");
+        assert_eq!(
+            classify_antigravity_permission_risk("command", "anything"),
+            "high"
+        );
+        assert_eq!(
+            classify_antigravity_permission_risk("shell", "anything"),
+            "high"
+        );
+        assert_eq!(
+            classify_antigravity_permission_risk("delete", "remove_file"),
+            "high"
+        );
+        assert_eq!(
+            classify_antigravity_permission_risk("other", "run_command"),
+            "high"
+        );
+        assert_eq!(
+            classify_antigravity_permission_risk("other", "PowerShell"),
+            "high"
+        );
+        assert_eq!(
+            classify_antigravity_permission_risk("other", "bash_exec"),
+            "high"
+        );
+        assert_eq!(
+            classify_antigravity_permission_risk("other", "rm_rf"),
+            "high"
+        );
+        assert_eq!(
+            classify_antigravity_permission_risk("edit", "write_file"),
+            "medium"
+        );
+        assert_eq!(
+            classify_antigravity_permission_risk("read", "read_file"),
+            "medium"
+        );
+    }
+
+    #[test]
+    fn external_approval_decision_mapping() {
+        assert_eq!(
+            map_external_approval_decision(mcp_bridge::ExternalApprovalDecision::AllowOnce),
+            AcpPermissionDecision::AllowOnce
+        );
+        assert_eq!(
+            map_external_approval_decision(mcp_bridge::ExternalApprovalDecision::AllowSession),
+            AcpPermissionDecision::AllowAlways
+        );
+        assert_eq!(
+            map_external_approval_decision(mcp_bridge::ExternalApprovalDecision::Deny),
+            AcpPermissionDecision::Deny
+        );
+        assert_eq!(
+            map_external_approval_decision(mcp_bridge::ExternalApprovalDecision::Cancelled),
+            AcpPermissionDecision::Cancelled
+        );
+        assert_eq!(
+            map_external_approval_decision(mcp_bridge::ExternalApprovalDecision::Timeout),
+            AcpPermissionDecision::Cancelled
+        );
+    }
+
+    #[test]
+    fn stage_config_after_antigravity_install_clears_stale_models() {
+        let cloud_cfg = AiConfig {
+            backend: AiBackend::CloudApi,
+            model: "llama-3.3-70b-versatile".to_string(),
+            ..AiConfig::default()
+        };
+        let from_cloud = stage_config_after_antigravity_install(&cloud_cfg, "C:\\agy\\agy.exe");
+        assert_eq!(from_cloud.backend, AiBackend::Antigravity);
+        assert_eq!(from_cloud.antigravity_path, "C:\\agy\\agy.exe");
+        assert_eq!(from_cloud.model, "");
+
+        let zc_cfg = AiConfig {
+            backend: AiBackend::Zeroclaw,
+            model: "default".to_string(),
+            ..AiConfig::default()
+        };
+        let from_zc = stage_config_after_antigravity_install(&zc_cfg, "C:\\agy\\agy.exe");
+        assert_eq!(from_zc.backend, AiBackend::Antigravity);
+        assert_eq!(from_zc.model, "");
+
+        let agy_default_cfg = AiConfig {
+            backend: AiBackend::Antigravity,
+            model: " default ".to_string(),
+            ..AiConfig::default()
+        };
+        let from_agy_default =
+            stage_config_after_antigravity_install(&agy_default_cfg, "C:\\agy\\agy.exe");
+        assert_eq!(from_agy_default.model, "");
+
+        let agy_custom_cfg = AiConfig {
+            backend: AiBackend::Antigravity,
+            model: "gemini-3-pro".to_string(),
+            ..AiConfig::default()
+        };
+        let from_agy_custom =
+            stage_config_after_antigravity_install(&agy_custom_cfg, "C:\\agy\\agy.exe");
+        assert_eq!(from_agy_custom.model, "gemini-3-pro");
+    }
 }

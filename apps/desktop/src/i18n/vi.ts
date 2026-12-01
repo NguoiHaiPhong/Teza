@@ -1590,6 +1590,105 @@ export const vi = {
   groupCreatedAvatarWarn: "Đã tạo nhóm \"{name}\", nhưng chưa đặt được ảnh nhóm: {warning}",
   groupRenamedSuccess: "Đã đổi tên nhóm thành \"{name}\".",
   groupAvatarUpdatedSuccess: "Đã cập nhật ảnh đại diện nhóm.",
+
+  // Antigravity CLI (agy acp)
+  aiAgyCardTitle: "Antigravity CLI (agy acp)",
+  aiAgyCardDesc:
+    "Dùng trực tiếp tài khoản Google qua agy acp — không cần khóa API, cài 1 chạm và hỗ trợ phân quyền 2 trục.",
+  aiAgyCardBadgeNoKey: "Không cần API key",
+  aiAgyRelayDisabledBadge: "Tạm khóa mạng công ty",
+  aiAgyRelayBlockedSettingsNotice:
+    "Máy tính đang kết nối qua mạng nội bộ công ty, nên Antigravity CLI tạm thời được khóa. Bạn có thể chuyển sang mục Dùng khóa API bên dưới để trò chuyện với Trợ lý AI nếu mạng công ty cho phép.",
+  aiAgyRelayBlockedChatNotice:
+    "Trợ lý AI Antigravity CLI tạm khóa khi máy đang dùng mạng nội bộ công ty để đảm bảo bảo mật dữ liệu. Bạn có thể chuyển sang dùng khóa API trong Cài đặt AI.",
+  aiAgyBackendShortLabel: "Antigravity",
+  aiAgyBackendPickerLabel: "Antigravity CLI (agy acp)",
+  aiAgySectionTitle: "Antigravity CLI (agy acp) trên máy",
+  aiAgySectionSubtitle:
+    "Kết nối trực tiếp tài khoản Google của bạn qua ACP — không cần khóa API riêng.",
+  aiAgyStatusChecking: "Đang kiểm tra...",
+  aiAgyStatusReady: "Sẵn sàng",
+  aiAgyStatusNeedsLogin: "Cần đăng nhập Google",
+  aiAgyStatusNeedsUpdate: "Cần cập nhật CLI",
+  aiAgyStatusNotInstalled: "Chưa cài đặt",
+  aiAgyReadySignedInText: "Đã đăng nhập tài khoản Google (không cần API key).",
+  aiAgyResolvedPathLabel: "Đường dẫn:",
+  aiAgyNeedsLoginTitle: "Chưa đăng nhập Antigravity CLI",
+  aiAgyNeedsLoginDesc:
+    "Bấm nút bên dưới để mở trình duyệt và đăng nhập bằng tài khoản Google của bạn.",
+  aiAgyLoginBtn: "Đăng nhập bằng Google",
+  aiAgyLoginBusy: "Đang chờ đăng nhập trên trình duyệt...",
+  aiAgyLoginSuccess: "Đã đăng nhập Antigravity CLI bằng tài khoản Google thành công!",
+  aiAgyNotInstalledTitle: "Chưa cài đặt Antigravity CLI",
+  aiAgyNotInstalledDesc:
+    "Teza có thể tự tải bản chính thức từ Google, xác thực SHA-512 và cài đặt chỉ với 1 chạm.",
+  aiAgyNeedsUpdateTitle: "Antigravity CLI trên máy cần cập nhật",
+  aiAgyNeedsUpdateDesc:
+    "Phiên bản hiện tại chưa hỗ trợ đầy đủ chế độ ACP (agy acp). Hãy cập nhật lên bản mới nhất.",
+  aiAgyInstallBtn: "Tải & Cài đặt Antigravity CLI",
+  aiAgyUpdateBtn: "Cập nhật Antigravity CLI",
+  aiAgyInstallingBtn: "Đang tải & cài đặt...",
+  aiAgyReprobeBtn: "Kiểm tra lại",
+  aiAgyInstallSuccessReady:
+    "Đã cài đặt Antigravity CLI ({version}) thành công và đã sẵn sàng dùng ngay!",
+  aiAgyInstallSuccessNeedLogin:
+    "Đã cài đặt Antigravity CLI ({version}) thành công! Tiếp theo, hãy bấm \"Đăng nhập bằng Google\" để hoàn tất.",
+  aiAgyManualInstallToggle: "Hoặc cài thủ công bằng PowerShell",
+  aiAgyManualInstallCopy: "Sao chép lệnh",
+  aiAgyManualInstallCopied: "Đã chép",
+  aiAgyProgPreparing: "Đang chuẩn bị cài đặt Antigravity CLI...",
+  aiAgyProgChecking: "Đang tìm phiên bản Antigravity CLI mới nhất...",
+  aiAgyProgDownloading: "Đang tải Antigravity CLI",
+  aiAgyProgVerifying: "Đang kiểm tra chữ ký SHA-512 của tệp tải về...",
+  aiAgyProgInstalling: "Đang cài đặt Antigravity CLI vào máy...",
+  aiAgyProgReady: "Cài đặt Antigravity CLI hoàn tất!",
+  aiAgyProgFallback: "Đang cài đặt Antigravity CLI...",
+  aiAgyModelLabel: "Mẫu AI (Antigravity)",
+  aiAgyModelDefaultOption: "Mặc định tài khoản",
+  aiAgyModelHint:
+    "Danh sách mẫu được cập nhật trực tiếp từ agy acp theo gói tài khoản Google của bạn.",
+  aiAgyEffortLabel: "Mức suy luận (Thinking level)",
+  aiAgyEffortDefault: "Mặc định",
+  aiAgyEffortLow: "Thấp",
+  aiAgyEffortMedium: "Trung bình",
+  aiAgyEffortHigh: "Cao",
+  aiAgyEffortExtra: "Rất cao",
+  aiAgyEffortMax: "Tối đa",
+  aiAgyPathLabel: "Vị trí tệp Antigravity CLI (agy)",
+  aiAgyPathPlaceholder: "Để mặc định là agy",
+  aiAgyPathHint:
+    "Nếu bạn dùng nút \"Tải & Cài đặt Antigravity CLI\" ở trên, đường dẫn sẽ tự động được điền sẵn.",
+  aiAgySavedReady: "Đã lưu cài đặt. Antigravity CLI đã sẵn sàng trò chuyện ngay!",
+  aiAgySavedNeedsSetup:
+    "Đã lưu cài đặt Antigravity CLI. Hãy cài đặt và đăng nhập Google ở trên để bắt đầu trò chuyện.",
+  aiAgySavedDisabled: "Đã lưu cài đặt (Trợ lý AI hiện đang tắt).",
+  aiPermSectionTitleAntigravity: "Phân quyền 2 trục cho Antigravity CLI (Teza MCP)",
+  aiPermSystemAxisLabelAntigravity: "Trục 2 — Quyền Hệ thống Windows & Antigravity",
+  aiPermTezaT0DescAntigravity:
+    "Không gắn công cụ Teza MCP nào. Antigravity chỉ trò chuyện độc lập.",
+  aiPermSysS2DescAntigravity:
+    "Mở 100% công cụ hệ thống của Antigravity và tự duyệt lệnh win_* trong phạm vi an toàn (vẫn chặn thư mục lõi OS & khóa Teza).",
+  aiPermAllowedThreadsHintAntigravity:
+    "Để trống = áp dụng cho tất cả hội thoại. Thêm hội thoại cụ thể để chỉ cho phép AI tự động thao tác trong các đoạn chat đó.",
+  aiObsidianVaultDescAntigravity:
+    "Chọn thư mục Vault chứa các tệp Markdown (.md) của Obsidian để Antigravity tìm kiếm, đọc ghi chú, tạo ghi chú mới và ghi nối Daily Note trực tiếp (chặn truy cập ra ngoài Vault; lệnh ghi yêu cầu duyệt trừ khi ở S2/T3).",
+  aiPermPillTooltipAntigravity: "Bấm để mở Cài đặt phân quyền 2 trục cho Antigravity CLI",
+  aiAgyChatLoginBtn: "Đăng nhập Antigravity",
+  aiAgyChatLoggingIn: "Đang đăng nhập...",
+  aiAgyChatLoginErrorFallback:
+    "Phiên đăng nhập Antigravity đã hết hạn hoặc chưa đăng nhập tài khoản Google.",
+  aiAgyChatPickerModelsTitle: "Mẫu AI & mức suy luận",
+  aiAgyChatPickerLoading: "Đang tải danh sách mẫu từ agy acp...",
+  aiAgyChatPickerNotReady:
+    "Antigravity CLI chưa sẵn sàng trên máy. Mở Cài đặt AI để cài đặt hoặc đăng nhập.",
+  aiAgyChatPickerNeedsLogin: "Cần đăng nhập Google để lấy danh sách mẫu và trò chuyện.",
+  aiAgyChatPickerInstallNow: "Cài đặt Antigravity CLI",
+  aiAgyWelcomeCardTitle: "Antigravity CLI (Tài khoản Google)",
+  aiAgyWelcomeCardDesc:
+    "Cài 1 chạm & đăng nhập Google — không cần khóa API, dùng trực tiếp qua agy acp.",
+  aiAgyWelcomeCardInstalling: "Đang cài Antigravity CLI...",
+  aiAgyWelcomeCardRelayBlocked:
+    "Tạm khóa khi dùng mạng nội bộ công ty. Hãy dùng khóa API bên cạnh.",
 } as const;
 
 export type TranslationKey = keyof typeof vi;

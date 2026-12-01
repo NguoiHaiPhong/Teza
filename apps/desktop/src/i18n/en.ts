@@ -1582,4 +1582,103 @@ export const en: Record<TranslationKey, string> = {
   groupCreatedAvatarWarn: "Created group \"{name}\", but avatar update failed: {warning}",
   groupRenamedSuccess: "Renamed group to \"{name}\".",
   groupAvatarUpdatedSuccess: "Group avatar updated.",
+
+  // Antigravity CLI (agy acp)
+  aiAgyCardTitle: "Antigravity CLI (agy acp)",
+  aiAgyCardDesc:
+    "Use your Google account directly via agy acp — no API key needed, with 1-click setup and 2-axis permissions.",
+  aiAgyCardBadgeNoKey: "No API key",
+  aiAgyRelayDisabledBadge: "Blocked on intranet",
+  aiAgyRelayBlockedSettingsNotice:
+    "This device is connected through a company intranet relay, so Antigravity CLI is temporarily disabled. Switch to API Key mode below if your network allows it.",
+  aiAgyRelayBlockedChatNotice:
+    "Antigravity CLI is temporarily disabled while connected through a company intranet relay to protect data privacy. Switch to API Key mode in AI Settings.",
+  aiAgyBackendShortLabel: "Antigravity",
+  aiAgyBackendPickerLabel: "Antigravity CLI (agy acp)",
+  aiAgySectionTitle: "Antigravity CLI (agy acp) on this device",
+  aiAgySectionSubtitle:
+    "Connect directly with your Google account over ACP — no separate API key required.",
+  aiAgyStatusChecking: "Checking...",
+  aiAgyStatusReady: "Ready",
+  aiAgyStatusNeedsLogin: "Google sign-in required",
+  aiAgyStatusNeedsUpdate: "CLI update required",
+  aiAgyStatusNotInstalled: "Not installed",
+  aiAgyReadySignedInText: "Signed in with your Google account (no API key required).",
+  aiAgyResolvedPathLabel: "Path:",
+  aiAgyNeedsLoginTitle: "Not signed in to Antigravity CLI",
+  aiAgyNeedsLoginDesc:
+    "Click below to open your browser and sign in with your Google account.",
+  aiAgyLoginBtn: "Sign in with Google",
+  aiAgyLoginBusy: "Waiting for browser sign-in...",
+  aiAgyLoginSuccess: "Signed in to Antigravity CLI with your Google account!",
+  aiAgyNotInstalledTitle: "Antigravity CLI is not installed",
+  aiAgyNotInstalledDesc:
+    "Teza can download the official Google binary, verify SHA-512, and install it in one click.",
+  aiAgyNeedsUpdateTitle: "Antigravity CLI needs an update",
+  aiAgyNeedsUpdateDesc:
+    "The installed version does not fully support ACP mode (agy acp). Update to the latest release.",
+  aiAgyInstallBtn: "Download & Install Antigravity CLI",
+  aiAgyUpdateBtn: "Update Antigravity CLI",
+  aiAgyInstallingBtn: "Downloading & installing...",
+  aiAgyReprobeBtn: "Check again",
+  aiAgyInstallSuccessReady:
+    "Installed Antigravity CLI ({version}) and ready to use right away!",
+  aiAgyInstallSuccessNeedLogin:
+    "Installed Antigravity CLI ({version})! Next, click \"Sign in with Google\" to finish setup.",
+  aiAgyManualInstallToggle: "Or install manually via PowerShell",
+  aiAgyManualInstallCopy: "Copy command",
+  aiAgyManualInstallCopied: "Copied",
+  aiAgyProgPreparing: "Preparing Antigravity CLI installation...",
+  aiAgyProgChecking: "Checking for the latest Antigravity CLI version...",
+  aiAgyProgDownloading: "Downloading Antigravity CLI",
+  aiAgyProgVerifying: "Verifying SHA-512 checksum...",
+  aiAgyProgInstalling: "Installing Antigravity CLI...",
+  aiAgyProgReady: "Antigravity CLI installation complete!",
+  aiAgyProgFallback: "Installing Antigravity CLI...",
+  aiAgyModelLabel: "AI Model (Antigravity)",
+  aiAgyModelDefaultOption: "Account default",
+  aiAgyModelHint:
+    "Available models are fetched live from agy acp based on your Google account tier.",
+  aiAgyEffortLabel: "Thinking level",
+  aiAgyEffortDefault: "Default",
+  aiAgyEffortLow: "Low",
+  aiAgyEffortMedium: "Medium",
+  aiAgyEffortHigh: "High",
+  aiAgyEffortExtra: "Extra",
+  aiAgyEffortMax: "Max",
+  aiAgyPathLabel: "Antigravity CLI binary path (agy)",
+  aiAgyPathPlaceholder: "Default: agy",
+  aiAgyPathHint:
+    "Automatically filled when you use \"Download & Install Antigravity CLI\" above.",
+  aiAgySavedReady: "Settings saved. Antigravity CLI is ready to chat!",
+  aiAgySavedNeedsSetup:
+    "Antigravity CLI settings saved. Install and sign in with Google above to start chatting.",
+  aiAgySavedDisabled: "Settings saved (AI Assistant is currently off).",
+  aiPermSectionTitleAntigravity: "Antigravity CLI 2-Axis Permissions (Teza MCP)",
+  aiPermSystemAxisLabelAntigravity: "Axis 2 — Windows & Antigravity System Access",
+  aiPermTezaT0DescAntigravity:
+    "No Teza MCP tools attached. Antigravity chats independently only.",
+  aiPermSysS2DescAntigravity:
+    "Enables full Antigravity system tools and auto-approved win_* calls (OS core folders & Teza keys remain blocked).",
+  aiPermAllowedThreadsHintAntigravity:
+    "Leave empty to allow all conversations. Add specific chats to restrict where AI can act autonomously.",
+  aiObsidianVaultDescAntigravity:
+    "Select your Obsidian Markdown (.md) Vault folder so Antigravity can search, read, create notes, and append to Daily Notes directly (confined to the Vault; writes require approval unless in S2/T3).",
+  aiPermPillTooltipAntigravity: "Click to configure Antigravity CLI 2-axis permissions",
+  aiAgyChatLoginBtn: "Sign in to Antigravity",
+  aiAgyChatLoggingIn: "Signing in...",
+  aiAgyChatLoginErrorFallback:
+    "Your Antigravity session has expired or is not signed in to Google.",
+  aiAgyChatPickerModelsTitle: "Models & thinking level",
+  aiAgyChatPickerLoading: "Loading models from agy acp...",
+  aiAgyChatPickerNotReady:
+    "Antigravity CLI is not ready on this device. Open AI Settings to install or sign in.",
+  aiAgyChatPickerNeedsLogin: "Sign in with Google to load models and start chatting.",
+  aiAgyChatPickerInstallNow: "Install Antigravity CLI",
+  aiAgyWelcomeCardTitle: "Antigravity CLI (Google Account)",
+  aiAgyWelcomeCardDesc:
+    "1-click install & Google sign-in — no API key needed, powered directly by agy acp.",
+  aiAgyWelcomeCardInstalling: "Installing Antigravity CLI...",
+  aiAgyWelcomeCardRelayBlocked:
+    "Disabled while using a company relay. Use an API key instead.",
 };
