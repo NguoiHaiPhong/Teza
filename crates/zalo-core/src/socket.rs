@@ -56,6 +56,10 @@ pub const CMD_CTRL_ACTION: u16 = 602;
 pub const CMD_CTRL_PULL_CTRL: u16 = 603;
 pub const CMD_CTRL_PULL_VOIP: u16 = 604;
 pub const CMD_CTRL_PULL_610: u16 = 610;
+pub const CMD_REACTION_PULL_GROUP: u16 = 611;
+pub const CMD_REACTION_PUSH: u16 = 612;
+pub const CMD_CTRL_PUSH_CLEAR_REACT: u16 = 613;
+pub const CMD_MAX_CONNECTION: u16 = 3000;
 
 const PING_SECS: u64 = 15;
 const WS_WRITE_TIMEOUT_SECS: u64 = 10;
@@ -64,8 +68,9 @@ const WS_AUTH_TIMEOUT_SECS: u64 = 20;
 const WS_IDLE_READ_TIMEOUT_SECS: u64 = 55;
 const MAX_WS_INFLATE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WS_PULL_PAGES_PER_QUEUE: usize = 25;
+const MAX_GET_MSG_BATCH: usize = 20;
 const BROWSER_UA: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.10.11 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36";
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.11.12 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,6 +106,7 @@ fn value_has_non_empty_chat_bucket(node: &Value, depth: u8) -> bool {
     const CHAT_MESSAGE_BUCKETS: &[&str] = &[
         "msgs",
         "groupMsgs",
+        "pageMsgs",
         "strangerMsgs",
         "strangers",
         "otherMsgs",
@@ -162,6 +168,9 @@ impl WsEvent {
                 | CMD_CTRL_PULL_CTRL
                 | CMD_CTRL_PULL_VOIP
                 | CMD_CTRL_PULL_610
+                | CMD_REACTION_PULL_GROUP
+                | CMD_REACTION_PUSH
+                | CMD_CTRL_PUSH_CLEAR_REACT
         )
     }
 
@@ -192,9 +201,11 @@ pub enum WsSignal {
     Expired { code: i64, message: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum WsRunOutcome {
     Disconnected,
     Expired { code: i64, message: String },
+    Kicked { code: u16, reason: String },
     UntrustedHost,
 }
 
@@ -514,6 +525,19 @@ pub fn spawn(sess: Session) -> mpsc::UnboundedReceiver<WsSignal> {
                     let _ = tx.send(WsSignal::Expired { code, message });
                     break;
                 }
+                Ok(WsRunOutcome::Kicked { code, reason }) => {
+                    eprintln!("[litechat][ws] kicked (code={code}, reason={reason})");
+                    let message = if reason.trim().is_empty() {
+                        format!("Kết nối bị ngắt do đăng nhập từ thiết bị khác (mã {code})")
+                    } else {
+                        reason
+                    };
+                    let _ = tx.send(WsSignal::Expired {
+                        code: i64::from(code),
+                        message,
+                    });
+                    break;
+                }
                 Ok(WsRunOutcome::UntrustedHost) => {
                     break;
                 }
@@ -640,6 +664,22 @@ where
     send_ws_with_timeout_dur(ws, msg, Duration::from_secs(WS_WRITE_TIMEOUT_SECS), label).await
 }
 
+fn is_ws_auth_error_code(code: i64) -> bool {
+    crate::session::is_session_expired_code(code) || matches!(code, 401 | 403 | 3000)
+}
+
+fn has_more_flag(payload: &Value) -> bool {
+    match payload.pointer("/data/more") {
+        Some(Value::Number(n)) => n.as_i64() == Some(1) || n.as_u64() == Some(1),
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        }
+        _ => false,
+    }
+}
+
 async fn ws_loop<S>(
     mut ws: WebSocketStream<S>,
     tx: &mpsc::UnboundedSender<WsSignal>,
@@ -695,7 +735,40 @@ where
                         send_ws_with_timeout(&mut ws, Message::Pong(p), "pong").await?;
                         continue;
                     }
-                    Message::Close(_) => return Ok(WsRunOutcome::Disconnected),
+                    Message::Close(Some(frame)) => {
+                        let code = u16::from(frame.code);
+                        let reason = frame.reason.to_string();
+                        match code {
+                            3000 => {
+                                let message = if reason.trim().is_empty() {
+                                    "Phiên đăng nhập đã hết hạn".to_string()
+                                } else {
+                                    reason
+                                };
+                                return Ok(WsRunOutcome::Expired {
+                                    code: 3000,
+                                    message,
+                                });
+                            }
+                            3001 | 3003 => {
+                                let clean_reason = if reason.trim().is_empty() {
+                                    if code == 3001 {
+                                        "max_connection".to_string()
+                                    } else {
+                                        "kick_connection".to_string()
+                                    }
+                                } else {
+                                    reason
+                                };
+                                return Ok(WsRunOutcome::Kicked {
+                                    code,
+                                    reason: clean_reason,
+                                });
+                            }
+                            _ => return Ok(WsRunOutcome::Disconnected),
+                        }
+                    }
+                    Message::Close(None) => return Ok(WsRunOutcome::Disconnected),
                     _ => continue,
                 };
 
@@ -703,8 +776,27 @@ where
                     continue;
                 };
                 let encrypt = envelope.get("encrypt").and_then(Value::as_u64).unwrap_or(0) as u8;
+                let outer_code = envelope
+                    .get("error_code")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
 
                 if cmd == CMD_AUTHEN {
+                    if outer_code != 0 {
+                        let msg = envelope
+                            .get("error_message")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("Phiên đăng nhập đã hết hạn")
+                            .to_string();
+                        if is_ws_auth_error_code(outer_code) {
+                            return Ok(WsRunOutcome::Expired {
+                                code: outer_code,
+                                message: msg,
+                            });
+                        }
+                        bail!("ws auth rejected (error_code={outer_code}): {msg}");
+                    }
                     if let Some(key) = envelope.get("key").and_then(Value::as_str).filter(|k| !k.is_empty()) {
                         cipher_key = Some(B64.decode(key)?);
                     }
@@ -713,10 +805,11 @@ where
                     let auth: Value = unwrap_data_str(serde_json::from_slice(&plain)?);
                     let code = auth.get("error_code").and_then(Value::as_i64).unwrap_or(0);
                     if code != 0 {
-                        if crate::session::is_session_expired_code(code) || code == 401 || code == 403 {
+                        if is_ws_auth_error_code(code) {
                             let msg = auth
                                 .get("error_message")
                                 .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
                                 .unwrap_or("Phiên đăng nhập đã hết hạn")
                                 .to_string();
                             return Ok(WsRunOutcome::Expired { code, message: msg });
@@ -756,15 +849,58 @@ where
                     continue;
                 }
 
+                if cmd == CMD_MAX_CONNECTION {
+                    return Ok(WsRunOutcome::Kicked {
+                        code: CMD_MAX_CONNECTION,
+                        reason: "max_connection".into(),
+                    });
+                }
+
+                if outer_code != 0 {
+                    eprintln!(
+                        "[litechat][ws] skipping frame cmd={cmd} sub={sub_cmd} with outer error_code={outer_code}"
+                    );
+                    if is_ws_auth_error_code(outer_code) {
+                        let msg = envelope
+                            .get("error_message")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("Phiên đăng nhập đã hết hạn")
+                            .to_string();
+                        return Ok(WsRunOutcome::Expired {
+                            code: outer_code,
+                            message: msg,
+                        });
+                    }
+                    continue;
+                }
+
                 let raw_payload = if encrypt == 0 {
                     envelope
                 } else {
-                    match envelope.get("data").and_then(Value::as_str) {
-                        Some(d) => decrypt_payload(cipher_key.as_deref(), encrypt, d)
-                            .ok()
-                            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                            .unwrap_or(envelope),
-                        None => envelope,
+                    let Some(d) = envelope.get("data").and_then(Value::as_str) else {
+                        eprintln!(
+                            "[litechat][ws] skipping encrypted frame cmd={cmd} sub={sub_cmd} (encrypt={encrypt}): missing data string"
+                        );
+                        continue;
+                    };
+                    let plain = match decrypt_payload(cipher_key.as_deref(), encrypt, d) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!(
+                                "[litechat][ws] skipping undecryptable frame cmd={cmd} sub={sub_cmd} (encrypt={encrypt}): {e}"
+                            );
+                            continue;
+                        }
+                    };
+                    match serde_json::from_slice::<Value>(&plain) {
+                        Ok(parsed) => parsed,
+                        Err(e) => {
+                            eprintln!(
+                                "[litechat][ws] skipping invalid JSON frame cmd={cmd} sub={sub_cmd}: {e}"
+                            );
+                            continue;
+                        }
                     }
                 };
                 let payload = unwrap_data_str(raw_payload);
@@ -774,31 +910,44 @@ where
                 }
 
                 if cmd == CMD_HAS_MSG {
-                    if let (Some(qid), Some(ids)) = (
+                    if let (Some(qid), Some(ids_val)) = (
                         payload.pointer("/data/queueId").cloned(),
                         payload
                             .pointer("/data/ids")
                             .or_else(|| payload.pointer("/data/msgIds"))
                             .cloned(),
                     ) {
-                        let id = format!("req_{req_id}");
-                        req_id += 1;
-                        let get_req = json!({
-                            "queueId": qid,
-                            "ids": ids,
-                            "lastId": "1",
-                            "reqId": id,
-                        });
-                        send_ws_with_timeout(
-                            &mut ws,
-                            Message::Binary(encode_frame(CMD_GET_MSG, 0, 1, Some(&get_req))),
-                            "get_msg",
-                        )
-                        .await?;
+                        let batches: Vec<Value> = match ids_val {
+                            Value::Array(items) if !items.is_empty() => items
+                                .chunks(MAX_GET_MSG_BATCH)
+                                .map(|chunk| Value::Array(chunk.to_vec()))
+                                .collect(),
+                            Value::Array(_) => Vec::new(),
+                            other => vec![other],
+                        };
+                        for batch in batches {
+                            if tx.is_closed() {
+                                return Ok(WsRunOutcome::Disconnected);
+                            }
+                            let id = format!("req_{req_id}");
+                            req_id += 1;
+                            let get_req = json!({
+                                "queueId": qid.clone(),
+                                "ids": batch,
+                                "lastId": "1",
+                                "reqId": id,
+                            });
+                            send_ws_with_timeout(
+                                &mut ws,
+                                Message::Binary(encode_frame(CMD_GET_MSG, 0, 1, Some(&get_req))),
+                                "get_msg",
+                            )
+                            .await?;
+                        }
                     }
                 }
 
-                if payload.pointer("/data/more").and_then(Value::as_i64) == Some(1) {
+                if has_more_flag(&payload) {
                     if let Some((last_id, pre_ids)) =
                         extract_pull_next_cursor(cmd, sub_cmd, &payload)
                     {
@@ -830,6 +979,12 @@ where
                     crate::chat::parser::extract_file_done_controls(&payload)
                 {
                     crate::chat::messaging::notify_async_file_done(&file_id, &file_url);
+                }
+                for ev in crate::chat::parser::extract_photo_success_controls(&payload) {
+                    crate::chat::messaging::notify_async_photo_done(ev);
+                }
+                for ev in crate::chat::parser::extract_voice_done_controls(&payload) {
+                    crate::chat::messaging::notify_async_voice_done(ev);
                 }
 
                 if tx.send(WsSignal::Event(WsEvent { cmd, sub_cmd, version, payload })).is_err() {
@@ -919,16 +1074,27 @@ mod tests {
 
     #[test]
     fn control_cmd_610_and_ws_constants_match_pc_profile() {
-        let ev = WsEvent {
-            cmd: CMD_CTRL_PULL_610,
-            sub_cmd: 0,
-            version: 1,
-            payload: json!({}),
-        };
-        assert!(ev.is_control_ish());
-        assert!(ev.is_voip_ish());
+        for cmd in [
+            CMD_CTRL_PULL_610,
+            CMD_REACTION_PULL_GROUP,
+            CMD_REACTION_PUSH,
+            CMD_CTRL_PUSH_CLEAR_REACT,
+        ] {
+            let ev = WsEvent {
+                cmd,
+                sub_cmd: 0,
+                version: 1,
+                payload: json!({}),
+            };
+            assert!(ev.is_control_ish(), "cmd {cmd} should be control-ish");
+            assert!(ev.is_voip_ish(), "cmd {cmd} should be voip-ish");
+        }
+        assert_eq!(CMD_REACTION_PULL_GROUP, 611);
+        assert_eq!(CMD_REACTION_PUSH, 612);
+        assert_eq!(CMD_CTRL_PUSH_CLEAR_REACT, 613);
+        assert_eq!(CMD_MAX_CONNECTION, 3000);
         assert_eq!(PING_SECS, 15);
-        assert!(BROWSER_UA.contains("ZaloPC/26.10.11"));
+        assert!(BROWSER_UA.contains("ZaloPC/26.11.12"));
     }
 
     #[test]
@@ -1390,5 +1556,336 @@ mod tests {
             "missing cursor must be skipped and duplicate cursor must halt pagination after 1 pull_next: {frames:?}"
         );
         assert_eq!(frames[0].get("lastId"), Some(&json!("424242")));
+    }
+
+    #[test]
+    fn page_msgs_bucket_and_more_flag_variants_are_recognized() {
+        let page_ev = WsEvent {
+            cmd: 599,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": { "pageMsgs": [{ "msgId": "oa_1", "uidFrom": "oa_99" }] }
+            }),
+        };
+        assert!(page_ev.has_chat_message_payload());
+
+        assert!(has_more_flag(&json!({ "data": { "more": 1 } })));
+        assert!(has_more_flag(&json!({ "data": { "more": true } })));
+        assert!(has_more_flag(&json!({ "data": { "more": "1" } })));
+        assert!(has_more_flag(&json!({ "data": { "more": "true" } })));
+        assert!(!has_more_flag(&json!({ "data": { "more": 0 } })));
+        assert!(!has_more_flag(&json!({ "data": { "more": false } })));
+        assert!(!has_more_flag(&json!({ "data": { "more": "0" } })));
+        assert!(!has_more_flag(&json!({ "data": {} })));
+    }
+
+    #[tokio::test]
+    async fn ws_loop_handles_close_codes_3000_3001_3003_and_cmd_max_connection() {
+        use std::borrow::Cow;
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+        for (close_code, reason_txt, expect_expired) in [
+            (3000u16, "session_expired", true),
+            (3001u16, "read_max_conn", false),
+            (3003u16, "kicked_other_client", false),
+        ] {
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let srv = tokio::spawn(async move {
+                let mut server_ws = tokio_tungstenite::accept_async(server_io).await.unwrap();
+                server_ws
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::from(close_code),
+                        reason: Cow::Borrowed(reason_txt),
+                    })))
+                    .await
+                    .unwrap();
+            });
+            let (client_ws, _) = tokio_tungstenite::client_async("ws://localhost/", client_io)
+                .await
+                .unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut reached_authed = false;
+            let outcome = ws_loop(client_ws, &tx, &mut reached_authed).await.unwrap();
+            srv.await.unwrap();
+            if expect_expired {
+                assert_eq!(
+                    outcome,
+                    WsRunOutcome::Expired {
+                        code: 3000,
+                        message: reason_txt.to_string(),
+                    }
+                );
+            } else {
+                assert_eq!(
+                    outcome,
+                    WsRunOutcome::Kicked {
+                        code: close_code,
+                        reason: reason_txt.to_string(),
+                    }
+                );
+            }
+        }
+
+        // CMD_MAX_CONNECTION (3000) returns Kicked { code: 3000, reason: "max_connection" }.
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let srv = tokio::spawn(async move {
+            let mut server_ws = tokio_tungstenite::accept_async(server_io).await.unwrap();
+            let env = json!({ "encrypt": 0, "data": {} });
+            server_ws
+                .send(Message::Binary(encode_frame(
+                    CMD_MAX_CONNECTION,
+                    0,
+                    1,
+                    Some(&env),
+                )))
+                .await
+                .unwrap();
+        });
+        let (client_ws, _) = tokio_tungstenite::client_async("ws://localhost/", client_io)
+            .await
+            .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut reached_authed = false;
+        let outcome = ws_loop(client_ws, &tx, &mut reached_authed).await.unwrap();
+        srv.await.unwrap();
+        assert_eq!(
+            outcome,
+            WsRunOutcome::Kicked {
+                code: CMD_MAX_CONNECTION,
+                reason: "max_connection".to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_loop_checks_outer_error_code_before_decrypt_and_skips_undecryptable_frames() {
+        // 1. Outer error_code on CMD_AUTHEN returns Expired BEFORE decrypting garbage data.
+        {
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let srv = tokio::spawn(async move {
+                let mut server_ws = tokio_tungstenite::accept_async(server_io).await.unwrap();
+                let auth_err = json!({
+                    "error_code": 600,
+                    "error_message": "token expired",
+                    "encrypt": 2,
+                    "data": "not-decryptable-ciphertext"
+                });
+                server_ws
+                    .send(Message::Binary(encode_frame(
+                        CMD_AUTHEN,
+                        0,
+                        1,
+                        Some(&auth_err),
+                    )))
+                    .await
+                    .unwrap();
+            });
+            let (client_ws, _) = tokio_tungstenite::client_async("ws://localhost/", client_io)
+                .await
+                .unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut reached_authed = false;
+            let outcome = ws_loop(client_ws, &tx, &mut reached_authed).await.unwrap();
+            srv.await.unwrap();
+            assert_eq!(
+                outcome,
+                WsRunOutcome::Expired {
+                    code: 600,
+                    message: "token expired".to_string(),
+                }
+            );
+        }
+
+        // 2. Non-AUTHEN frames with outer error_code != 0 or bad ciphertext are skipped,
+        // never forwarded as raw ciphertext, while valid frames still arrive.
+        {
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let srv = tokio::spawn(async move {
+                let mut server_ws = tokio_tungstenite::accept_async(server_io).await.unwrap();
+                let auth_body = json!({ "error_code": 0, "data": { "qCmds": [] } });
+                let auth_env = json!({ "encrypt": 0, "data": auth_body.to_string() });
+                server_ws
+                    .send(Message::Binary(encode_frame(
+                        CMD_AUTHEN,
+                        0,
+                        1,
+                        Some(&auth_env),
+                    )))
+                    .await
+                    .unwrap();
+
+                let err_frame = json!({
+                    "error_code": 500,
+                    "encrypt": 2,
+                    "data": "should-not-forward"
+                });
+                server_ws
+                    .send(Message::Binary(encode_frame(
+                        CMD_PUSH_MSG_1_1,
+                        0,
+                        1,
+                        Some(&err_frame),
+                    )))
+                    .await
+                    .unwrap();
+
+                let bad_cipher = json!({
+                    "error_code": 0,
+                    "encrypt": 2,
+                    "data": "corrupted_ciphertext_no_key"
+                });
+                server_ws
+                    .send(Message::Binary(encode_frame(
+                        CMD_PUSH_MSG_1_1,
+                        0,
+                        1,
+                        Some(&bad_cipher),
+                    )))
+                    .await
+                    .unwrap();
+
+                let good_frame = json!({
+                    "error_code": 0,
+                    "encrypt": 0,
+                    "data": { "msgs": [{ "msgId": "good_1" }] }
+                });
+                server_ws
+                    .send(Message::Binary(encode_frame(
+                        CMD_PUSH_MSG_1_1,
+                        0,
+                        1,
+                        Some(&good_frame),
+                    )))
+                    .await
+                    .unwrap();
+                server_ws.close(None).await.unwrap();
+            });
+            let (client_ws, _) = tokio_tungstenite::client_async("ws://localhost/", client_io)
+                .await
+                .unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut reached_authed = false;
+            let outcome = ws_loop(client_ws, &tx, &mut reached_authed).await.unwrap();
+            srv.await.unwrap();
+            assert_eq!(outcome, WsRunOutcome::Disconnected);
+
+            let mut pushed_msgs = Vec::new();
+            while let Ok(sig) = rx.try_recv() {
+                if let WsSignal::Event(ev) = sig {
+                    if ev.cmd == CMD_PUSH_MSG_1_1 {
+                        pushed_msgs.push(ev.payload);
+                    }
+                }
+            }
+            assert_eq!(pushed_msgs.len(), 1);
+            assert_eq!(
+                pushed_msgs[0].pointer("/data/msgs/0/msgId"),
+                Some(&json!("good_1"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_loop_chunks_has_msg_ids_into_batches_of_20_and_paginates_on_bool_or_str_more() {
+        let (client_io, server_io) = tokio::io::duplex(16384);
+        let srv = tokio::spawn(async move {
+            let mut server_ws = tokio_tungstenite::accept_async(server_io).await.unwrap();
+            let auth_body = json!({ "error_code": 0, "data": { "qCmds": [] } });
+            let auth_env = json!({ "encrypt": 0, "data": auth_body.to_string() });
+            server_ws
+                .send(Message::Binary(encode_frame(
+                    CMD_AUTHEN,
+                    0,
+                    1,
+                    Some(&auth_env),
+                )))
+                .await
+                .unwrap();
+
+            // 45 message IDs -> must be chunked into 3 CMD_GET_MSG frames (20 + 20 + 5).
+            let ids: Vec<u64> = (1..=45).collect();
+            let has_msg = json!({
+                "encrypt": 0,
+                "data": { "queueId": "q_batch", "ids": ids }
+            });
+            server_ws
+                .send(Message::Binary(encode_frame(
+                    CMD_HAS_MSG,
+                    0,
+                    1,
+                    Some(&has_msg),
+                )))
+                .await
+                .unwrap();
+
+            // Pagination with `more: true` (bool) and `more: "1"` (string) must emit pull_next.
+            let pull_bool = json!({
+                "encrypt": 0,
+                "data": { "more": true, "lastId": "700001", "msgs": [] }
+            });
+            server_ws
+                .send(Message::Binary(encode_frame(
+                    CMD_PULL_MSG_1_1,
+                    0,
+                    1,
+                    Some(&pull_bool),
+                )))
+                .await
+                .unwrap();
+
+            let pull_str = json!({
+                "encrypt": 0,
+                "data": { "more": "1", "lastId": "700002", "msgs": [] }
+            });
+            server_ws
+                .send(Message::Binary(encode_frame(
+                    CMD_PULL_MSG_1_1,
+                    0,
+                    1,
+                    Some(&pull_str),
+                )))
+                .await
+                .unwrap();
+
+            let mut get_msg_batches = Vec::new();
+            let mut pull_nexts = Vec::new();
+            while let Ok(Some(Ok(Message::Binary(frame)))) =
+                tokio::time::timeout(Duration::from_millis(150), server_ws.next()).await
+            {
+                if let Some((_, cmd, _, body)) = decode_frame(&frame) {
+                    if cmd == CMD_GET_MSG {
+                        get_msg_batches.push(body);
+                    } else if cmd == CMD_PULL_MSG_1_1 {
+                        pull_nexts.push(body);
+                    }
+                }
+            }
+            (get_msg_batches, pull_nexts)
+        });
+
+        let (client_ws, _) = tokio_tungstenite::client_async("ws://localhost/", client_io)
+            .await
+            .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut reached_authed = false;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(300),
+            ws_loop(client_ws, &tx, &mut reached_authed),
+        )
+        .await;
+        let (get_msg_batches, pull_nexts) = srv.await.unwrap();
+
+        let batch_lens: Vec<usize> = get_msg_batches
+            .iter()
+            .map(|b| b["ids"].as_array().map(Vec::len).unwrap_or(0))
+            .collect();
+        assert_eq!(batch_lens, vec![20, 20, 5]);
+        assert_eq!(get_msg_batches[0]["queueId"], json!("q_batch"));
+        assert_eq!(get_msg_batches[2]["ids"][4], json!(45));
+
+        assert_eq!(pull_nexts.len(), 2);
+        assert_eq!(pull_nexts[0]["lastId"], json!("700001"));
+        assert_eq!(pull_nexts[1]["lastId"], json!("700002"));
     }
 }

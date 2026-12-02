@@ -85,6 +85,7 @@ import {
   parseContactCardPayload,
   parsePollPayload,
   parseReminderPayload,
+  splitTextPhoneNumbers,
   type ContactCardCandidateLike,
 } from "../utils/richMessage";
 import { tokenizeMentions, type MentionCandidate } from "../utils/mentions";
@@ -356,6 +357,65 @@ function formatPollErrorMessage(
       : "Thao tác bình chọn thất bại. Vui lòng thử lại.";
 }
 
+function renderPlainWithPhonesAndEmoticons(
+  text: string,
+  isOutgoing: boolean,
+  emojiStyle: EmojiStyle,
+  selectMode: boolean,
+  highlightQuery?: string,
+  largeEmoticons = false,
+  onLookupPhone?: (phone: string) => void,
+  onCopyError?: (err: unknown) => void,
+  lookupPhoneTitle?: string,
+  copyPhoneTitle?: string,
+) {
+  const parts = splitTextPhoneNumbers(text);
+  if (parts.length === 1 && !parts[0].phone) {
+    return renderPlainWithEmoticons(text, emojiStyle, highlightQuery, largeEmoticons);
+  }
+  const phoneColor = isOutgoing ? "var(--link-out)" : "var(--link-in)";
+  return parts.map((part, pIdx) => {
+    if (part.phone) {
+      const targetPhone = part.phone;
+      if (selectMode) {
+        return (
+          <span
+            key={pIdx}
+            className="text-is-phone-number tabular-nums"
+            style={{ color: phoneColor }}
+          >
+            {renderHighlightedPlain(part.text, highlightQuery)}
+          </span>
+        );
+      }
+      return (
+        <button
+          key={pIdx}
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (onLookupPhone) {
+              onLookupPhone(targetPhone);
+            } else {
+              void copyTextReliable(targetPhone).catch((err) => onCopyError?.(err));
+            }
+          }}
+          title={onLookupPhone ? lookupPhoneTitle : copyPhoneTitle}
+          className="text-is-phone-number inline cursor-pointer tabular-nums underline-offset-2 hover:underline focus:outline-none"
+          style={{ color: phoneColor }}
+        >
+          {renderHighlightedPlain(part.text, highlightQuery)}
+        </button>
+      );
+    }
+    return (
+      <span key={pIdx}>
+        {renderPlainWithEmoticons(part.text, emojiStyle, highlightQuery, largeEmoticons)}
+      </span>
+    );
+  });
+}
+
 function renderMentionsAndSearch(
   text: string,
   isOutgoing: boolean,
@@ -367,6 +427,10 @@ function renderMentionsAndSearch(
   highlightQuery?: string,
   largeEmoticons = false,
   allowAll = true,
+  onLookupPhone?: (phone: string) => void,
+  onCopyError?: (err: unknown) => void,
+  lookupPhoneTitle?: string,
+  copyPhoneTitle?: string,
 ) {
   const tokens = tokenizeMentions(text, mentionMembers, { allowAll });
   return tokens.map((tok, idx) => {
@@ -398,7 +462,18 @@ function renderMentionsAndSearch(
     }
     return (
       <span key={idx}>
-        {renderPlainWithEmoticons(tok.text, emojiStyle, highlightQuery, largeEmoticons)}
+        {renderPlainWithPhonesAndEmoticons(
+          tok.text,
+          isOutgoing,
+          emojiStyle,
+          selectMode,
+          highlightQuery,
+          largeEmoticons,
+          onLookupPhone,
+          onCopyError,
+          lookupPhoneTitle,
+          copyPhoneTitle,
+        )}
       </span>
     );
   });
@@ -416,6 +491,10 @@ function renderLinkedText(
   largeEmoticons = false,
   allowAll = true,
   onOpenExternal?: (url: string) => void,
+  onLookupPhone?: (phone: string) => void,
+  onCopyError?: (err: unknown) => void,
+  lookupPhoneTitle?: string,
+  copyPhoneTitle?: string,
 ) {
   const parts = splitTextLinks(text);
   return parts.map((part, idx) =>
@@ -453,6 +532,10 @@ function renderLinkedText(
           highlightQuery,
           largeEmoticons,
           allowAll,
+          onLookupPhone,
+          onCopyError,
+          lookupPhoneTitle,
+          copyPhoneTitle,
         )}
       </span>
     ),
@@ -475,7 +558,7 @@ function isImageAttachment(msg: MessageDto, normalizedUrl: string): boolean {
   if (isDataImageUrl(normalizedUrl)) return true;
   return (
     isRemoteMediaUrl(normalizedUrl) &&
-    /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(normalizedUrl)
+    /\.(png|jpe?g|jfif|webp|gif|bmp)(\?|$)/i.test(normalizedUrl)
   );
 }
 
@@ -561,7 +644,19 @@ export const MessageBubble = memo(function MessageBubble({
   const [pollRetryTick, setPollRetryTick] = useState(0);
   const [newPollOption, setNewPollOption] = useState("");
   const [confirmLockPoll, setConfirmLockPoll] = useState(false);
+  const [phoneCopied, setPhoneCopied] = useState(false);
+  const phoneCopiedTimerRef = useRef<number | null>(null);
   const hydratedPollIdsRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    setPhoneCopied(false);
+    return () => {
+      if (phoneCopiedTimerRef.current !== null) {
+        window.clearTimeout(phoneCopiedTimerRef.current);
+        phoneCopiedTimerRef.current = null;
+      }
+    };
+  }, [msg.msg_id]);
 
   useEffect(() => {
     setTempRevealed(false);
@@ -707,7 +802,7 @@ export const MessageBubble = memo(function MessageBubble({
     return "";
   }, [isExternalLinkType, isEcardType, rawBodyTextForLink, msg.attachment_name]);
   const isImageLikeExternalFallback =
-    /\.(?:png|jpe?g|webp|gif|bmp|avif)(?:[?#]|$)/i.test(normalizedAttachmentUrl) ||
+    /\.(?:png|jpe?g|jfif|webp|gif|bmp|avif)(?:[?#]|$)/i.test(normalizedAttachmentUrl) ||
     msgTypeLower.includes("ecard") ||
     msgTypeLower.includes("recommended");
   const externalLinkTargetUrl =
@@ -1014,6 +1109,23 @@ export const MessageBubble = memo(function MessageBubble({
     const textToCopy = isReplaced && translation?.text ? translation.text : msg.text;
     void copyTextReliable(textToCopy).catch((err) => onCopyError?.(err));
     setMenuPos(null);
+  };
+
+  const handleCopyContactPhone = (phone: string) => {
+    const clean = phone.trim();
+    if (!clean) return;
+    void copyTextReliable(clean)
+      .then(() => {
+        setPhoneCopied(true);
+        if (phoneCopiedTimerRef.current !== null) {
+          window.clearTimeout(phoneCopiedTimerRef.current);
+        }
+        phoneCopiedTimerRef.current = window.setTimeout(() => {
+          phoneCopiedTimerRef.current = null;
+          setPhoneCopied(false);
+        }, 1800);
+      })
+      .catch((err) => onCopyError?.(err));
   };
 
   const handleCopyImage = () => {
@@ -2733,22 +2845,68 @@ export const MessageBubble = memo(function MessageBubble({
                 <div className="truncate text-[14px] font-semibold">
                   {contactCardData.displayName}
                 </div>
-                {contactCardData.phone ? (
-                  <div
-                    className="mt-0.5 flex items-center gap-1 truncate text-xs"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    <Phone className="h-3 w-3 shrink-0 opacity-75" />
-                    <span className="truncate tabular-nums">{contactCardData.phone}</span>
+                {contactCardData.phone && (
+                  <div className="mt-0.5 flex items-center gap-1 min-w-0">
+                    {!selectMode && onLookupPhone ? (
+                      <button
+                        type="button"
+                        data-testid="contact-card-phone-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onLookupPhone(contactCardData.phone);
+                        }}
+                        title={t("lookupPhoneAction")}
+                        className="inline-flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left text-xs font-medium hover:underline focus:outline-none"
+                        style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
+                      >
+                        <Phone className="h-3 w-3 shrink-0 opacity-85" />
+                        <span className="truncate tabular-nums">{contactCardData.phone}</span>
+                      </button>
+                    ) : (
+                      <div
+                        className="flex min-w-0 flex-1 items-center gap-1 text-xs font-medium"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <Phone className="h-3 w-3 shrink-0 opacity-80" />
+                        <span className="truncate tabular-nums">{contactCardData.phone}</span>
+                      </div>
+                    )}
+                    {!selectMode && (
+                      <button
+                        type="button"
+                        data-testid="contact-card-copy-phone-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleCopyContactPhone(contactCardData.phone);
+                        }}
+                        title={phoneCopied ? t("phoneNumberCopied") : t("copyPhoneNumber")}
+                        aria-label={phoneCopied ? t("phoneNumberCopied") : t("copyPhoneNumber")}
+                        className="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded transition hover:bg-black/15"
+                        style={{
+                          color: phoneCopied
+                            ? "var(--accent)"
+                            : "var(--text-secondary)",
+                        }}
+                      >
+                        {phoneCopied ? (
+                          <Check className="h-3 w-3" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                      </button>
+                    )}
                   </div>
-                ) : contactCardData.userId ? (
+                )}
+                {contactCardData.userId && (
                   <div
-                    className="mt-0.5 truncate font-mono text-[11px] opacity-75"
+                    className={`mt-0.5 truncate font-mono ${
+                      contactCardData.phone ? "text-[10px] opacity-60" : "text-[11px] opacity-75"
+                    }`}
                     style={{ color: "var(--text-secondary)" }}
                   >
                     ID: {contactCardData.userId}
                   </div>
-                ) : null}
+                )}
               </div>
             </div>
 
@@ -2847,6 +3005,10 @@ export const MessageBubble = memo(function MessageBubble({
                 isPureEmoticon,
                 threadKind === "group",
                 handleOpenExternalLink,
+                onLookupPhone,
+                onCopyError,
+                t("lookupPhoneAction"),
+                t("copyPhoneNumber"),
               )}
               {useInlineMeta && (
                 <span

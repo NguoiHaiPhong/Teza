@@ -10,10 +10,14 @@ import {
   collectRevocableAttachmentUrls,
   diffRevocableAttachmentUrls,
   findOutboxEntry,
+  generateStableClientId,
   getOutboxMessages,
+  isDuplicateClientIdError,
+  isRetryableAttachmentError,
   isRetryableAttachmentSendError,
   markOutboxFailed,
   mergeOutboxIntoMessages,
+  reconcileOutboxWithIncomingMessage,
   removeOutboxEntriesForThread,
   removeOutboxEntry,
   removeStagedAttachmentAt,
@@ -22,6 +26,7 @@ import {
   updateOutboxRetryState,
   upsertOutboxEntry,
   type OutboxByThread,
+  type OutboxItem,
 } from "../src/utils/outboxState.ts";
 
 function makeMsg(overrides: Partial<MessageDto> & { msg_id: string; thread_id: string }): MessageDto {
@@ -597,4 +602,242 @@ test("runAttachmentSendWithAutoRetry stops immediately on non-retryable errors a
     /connection reset/,
   );
   assert.equal(cancelCalls, 1);
+});
+
+test("generateStableClientId produces monotonic 13-digit ms IDs without collisions", () => {
+  const fixedNow = 1_760_000_000_000;
+  const id1 = generateStableClientId(fixedNow);
+  const id2 = generateStableClientId(fixedNow);
+  const id3 = generateStableClientId(fixedNow);
+  assert.ok(id1 >= 1_000_000_000_000);
+  assert.ok(id2 > id1);
+  assert.ok(id3 > id2);
+});
+
+test("isRetryableAttachmentError syncs permanent HTTP 4xx, cancellation, restricted ext, and format errors with Rust", () => {
+  const nonRetryable = [
+    "Đã hủy tải tệp lên",
+    "User cancelled upload",
+    "Không hỗ trợ gửi trực tiếp tệp định dạng .exe",
+    "Máy chủ trả về HTTP 400 Bad Request",
+    "HTTP 403 Forbidden",
+    "HTTP 404 Not Found",
+    "HTTP 413 Payload Too Large",
+    "HTTP 415 Unsupported Media Type",
+    "HTTP 422 Unprocessable Entity",
+    "Unsupported format for upload",
+    "Invalid params: missing fileName",
+    "Empty file",
+    "Size limit exceeded (100 MB)",
+    "Session expired",
+  ];
+  for (const msg of nonRetryable) {
+    assert.equal(
+      isRetryableAttachmentError(new Error(msg)),
+      false,
+      `Expected non-retryable for: ${msg}`,
+    );
+  }
+
+  const retryable = [
+    "HTTP 502 Bad Gateway",
+    "HTTP 503 Service Unavailable",
+    "Request timed out",
+    "Connection reset by peer",
+    "Rate limit exceeded (429)",
+  ];
+  for (const msg of retryable) {
+    assert.equal(
+      isRetryableAttachmentError(new Error(msg)),
+      true,
+      `Expected retryable for: ${msg}`,
+    );
+  }
+});
+
+test("reconcileOutboxWithIncomingMessage matches by exact cli_msg_id and media+clock-skew fallback without false matches", () => {
+  const baseTs = 1_760_000_100_000;
+
+  // 1. Exact cli_msg_id match reconciles even a failed photo entry
+  const failedPhotoEntry: OutboxItem = {
+    msg: makeMsg({
+      msg_id: "opt-photo-cli-1",
+      thread_id: "t-rec",
+      msg_type: "chat.photo",
+      text: "[Hình ảnh]",
+      attachment_name: "hero.jpg",
+      ts: baseTs,
+      send_status: "failed",
+      send_error: "HTTP timeout",
+    }),
+    clientId: 1760000100123,
+    attachment: {
+      att: makeRawAtt("hero.jpg", "blob:hero"),
+      caption: "",
+      ownedPreviewUrl: "blob:hero",
+    },
+  };
+  const wsExactEcho = makeMsg({
+    msg_id: "srv-photo-9001",
+    cli_msg_id: "1760000100123",
+    thread_id: "t-rec",
+    msg_type: "chat.photo",
+    text: "[Hình ảnh]",
+    attachment_url: "https://cdn.zdn.vn/hero.jpg",
+    ts: baseTs + 120_000, // even beyond fallback window, exact cli_msg_id wins
+  });
+  const exactRes = reconcileOutboxWithIncomingMessage([failedPhotoEntry], wsExactEcho, 0);
+  assert.equal(exactRes.matchedEntry?.msg.msg_id, "opt-photo-cli-1");
+  assert.equal(exactRes.entries.length, 0);
+
+  // 2. Fallback match with clock offset for sending media without cli_msg_id
+  const clockOffsetMs = 300_000; // server clock is 5 minutes ahead of local clock
+  const sendingGifEntry: OutboxItem = {
+    msg: makeMsg({
+      msg_id: "opt-gif-1",
+      thread_id: "t-rec",
+      msg_type: "chat.gif",
+      text: "[Ảnh GIF]",
+      attachment_name: "wave.gif",
+      ts: baseTs,
+      send_status: "sending",
+    }),
+    gif: {
+      item: { id: "wave", url: "https://gif.example/wave.gif", preview_url: "https://gif.example/wave.gif" },
+    },
+  };
+  const wsGifEcho = makeMsg({
+    msg_id: "srv-gif-55",
+    thread_id: "t-rec",
+    msg_type: "chat.gif",
+    text: "[Ảnh GIF]",
+    attachment_url: "https://cdn.zdn.vn/wave.gif",
+    ts: baseTs + clockOffsetMs + 4_500,
+  });
+  const gifRes = reconcileOutboxWithIncomingMessage([sendingGifEntry], wsGifEcho, clockOffsetMs);
+  assert.equal(gifRes.matchedEntry?.msg.msg_id, "opt-gif-1");
+  assert.equal(gifRes.entries.length, 0);
+
+  // 3. Local video uploaded as chat.file reconciles with incoming chat.video echo
+  const sendingVideoAsFile: OutboxItem = {
+    msg: makeMsg({
+      msg_id: "opt-vid-1",
+      thread_id: "t-rec",
+      msg_type: "chat.file",
+      text: "[Tập tin] clip.mp4",
+      attachment_name: "clip.mp4",
+      ts: baseTs,
+      send_status: "sending",
+    }),
+    attachment: {
+      att: makePathAtt("C:\\Videos\\clip.mp4", "clip.mp4", false),
+      caption: "",
+      ownedPreviewUrl: null,
+    },
+  };
+  const wsVideoEcho = makeMsg({
+    msg_id: "srv-vid-77",
+    thread_id: "t-rec",
+    msg_type: "chat.video",
+    text: "[Video]",
+    attachment_url: "https://cdn.zdn.vn/clip.mp4",
+    ts: baseTs + 8_000,
+  });
+  const vidRes = reconcileOutboxWithIncomingMessage([sendingVideoAsFile], wsVideoEcho, 0);
+  assert.equal(vidRes.matchedEntry?.msg.msg_id, "opt-vid-1");
+  assert.equal(vidRes.entries.length, 0);
+
+  // 4. Incoming peer message (is_outgoing: false) NEVER matches outgoing outbox entry
+  const peerPhoto = makeMsg({
+    msg_id: "srv-peer-1",
+    thread_id: "t-rec",
+    msg_type: "chat.photo",
+    text: "[Hình ảnh]",
+    is_outgoing: false,
+    ts: baseTs + 1_000,
+  });
+  const peerRes = reconcileOutboxWithIncomingMessage([failedPhotoEntry], peerPhoto, 0);
+  assert.equal(peerRes.matchedEntry, null);
+  assert.equal(peerRes.entries.length, 1);
+
+  // 5. Failed media entry older than 60s without cli_msg_id does NOT heuristically match
+  const lateEchoNoCli = makeMsg({
+    msg_id: "srv-photo-late",
+    thread_id: "t-rec",
+    msg_type: "chat.photo",
+    text: "[Hình ảnh]",
+    ts: baseTs + 75_000,
+  });
+  const lateRes = reconcileOutboxWithIncomingMessage([failedPhotoEntry], lateEchoNoCli, 0);
+  assert.equal(lateRes.matchedEntry, null);
+  assert.equal(lateRes.entries.length, 1);
+
+  // 6. Back-to-back Photo B echo with a DIFFERENT cli_msg_id MUST NOT reconcile still-sending Photo A
+  const sendingPhotoA: OutboxItem = {
+    msg: makeMsg({
+      msg_id: "opt-photo-A",
+      cli_msg_id: "1760000101001",
+      thread_id: "t-rec",
+      msg_type: "chat.photo",
+      text: "[Hình ảnh]",
+      attachment_name: "photoA.jpg",
+      ts: baseTs,
+      send_status: "sending",
+    }),
+    clientId: 1760000101001,
+    attachment: {
+      att: makeRawAtt("photoA.jpg", "blob:photoA"),
+      caption: "",
+      ownedPreviewUrl: "blob:photoA",
+    },
+  };
+  const wsEchoPhotoB = makeMsg({
+    msg_id: "srv-photo-B",
+    cli_msg_id: "1760000101002",
+    thread_id: "t-rec",
+    msg_type: "chat.photo",
+    text: "[Hình ảnh]",
+    attachment_url: "https://cdn.zdn.vn/photoB.jpg",
+    ts: baseTs + 1_200,
+  });
+  const conflictRes = reconcileOutboxWithIncomingMessage([sendingPhotoA], wsEchoPhotoB, 0);
+  assert.equal(conflictRes.matchedEntry, null);
+  assert.equal(conflictRes.entries.length, 1);
+
+  // mergeOutboxIntoMessages must also NOT hide Photo A when Photo B (different cli_msg_id) is present
+  const mergedBackToBack = mergeOutboxIntoMessages(
+    "t-rec",
+    [wsEchoPhotoB],
+    { "t-rec": [sendingPhotoA] },
+  );
+  assert.equal(mergedBackToBack.length, 2);
+  assert.ok(mergedBackToBack.some((m) => m.msg_id === "opt-photo-A"));
+  assert.ok(mergedBackToBack.some((m) => m.msg_id === "srv-photo-B"));
+
+  // 7. Numeric msg_type "4" (Zalo PC MSG_STICKER) must NOT be misclassified as video
+  const stickerEcho = makeMsg({
+    msg_id: "srv-sticker-4",
+    thread_id: "t-rec",
+    msg_type: "4",
+    text: "[Nhãn dán]",
+    ts: baseTs + 1_000,
+  });
+  const stickerRes = reconcileOutboxWithIncomingMessage([sendingVideoAsFile], stickerEcho, 0);
+  assert.equal(stickerRes.matchedEntry, null);
+  assert.equal(stickerRes.entries.length, 1);
+});
+
+test("isDuplicateClientIdError detects duplicate clientId collisions and keeps them retryable", () => {
+  const rustDupPhoto = new Error(
+    "Gửi tệp thất bại: Ảnh đã tồn tại với clientId=1760000101001, cần tạo clientId mới để thử lại",
+  );
+  const rustDupFile = new Error(
+    "Tệp đã tồn tại với clientId=1760000101002, cần tạo clientId mới để thử lại",
+  );
+  assert.equal(isDuplicateClientIdError(rustDupPhoto), true);
+  assert.equal(isDuplicateClientIdError(rustDupFile), true);
+  assert.equal(isDuplicateClientIdError("DUPLICATE_CLIENT_ID"), true);
+  assert.equal(isDuplicateClientIdError(new Error("HTTP 403 Forbidden")), false);
+  assert.equal(isRetryableAttachmentSendError(rustDupPhoto), true);
+  assert.equal(isRetryableAttachmentError(rustDupFile), true);
 });

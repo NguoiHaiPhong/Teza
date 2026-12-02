@@ -1388,11 +1388,47 @@ export const bridge = {
       touchDemoThread(threadId, msg.text, msg.ts);
       return msg;
     }
+    const attUrl = quoted.attachment_url?.trim() || "";
+    const attName = quoted.attachment_name?.trim() || "";
+    const cleanAttName = attName && !attName.startsWith("teza-") ? attName : "";
+    const mtLower = (quoted.msg_type || "").trim().toLowerCase();
+    const isVisualQuote =
+      mtLower.includes("photo") ||
+      mtLower.includes("sticker") ||
+      mtLower.includes("doodle") ||
+      mtLower.includes("video") ||
+      mtLower.includes("gif") ||
+      mtLower === "2" ||
+      mtLower === "32" ||
+      mtLower === "4" ||
+      mtLower === "36" ||
+      mtLower === "5" ||
+      mtLower === "37" ||
+      mtLower === "18" ||
+      mtLower === "44" ||
+      mtLower === "7" ||
+      mtLower === "49";
+    let quotedAttachJson: string | null = null;
+    if (attUrl || cleanAttName) {
+      const attachObj: Record<string, string> = {};
+      if (attUrl) {
+        attachObj.href = attUrl;
+        if (isVisualQuote) {
+          attachObj.thumb = attUrl;
+        }
+      }
+      if (cleanAttName) {
+        attachObj.title = cleanAttName;
+      }
+      quotedAttachJson = JSON.stringify(attachObj);
+    }
     return invoke<MessageDto>("message_send_quote", {
       threadId,
       text,
       quotedMsgId: quoted.msg_id,
       mentions: mentions && mentions.length > 0 ? mentions : null,
+      quotedMsgType: quoted.msg_type?.trim() || null,
+      quotedAttachJson,
     });
   },
   async forwardMessage(
@@ -1502,12 +1538,12 @@ export const bridge = {
     }
     return invoke<MessageDto>("message_recall", { threadId, msgId });
   },
-  async deleteMessageLocal(threadId: string, msgId: string): Promise<void> {
+  async deleteMessageLocal(threadId: string, msgId: string, onlyMe = true): Promise<void> {
     if (!isTauri()) {
       DEMO_MESSAGES[threadId] = (DEMO_MESSAGES[threadId] ?? []).filter((m) => m.msg_id !== msgId);
       return;
     }
-    return invoke("message_delete_local", { threadId, msgId });
+    return invoke("message_delete_local", { threadId, msgId, onlyMe });
   },
   async pickAttachmentFile(): Promise<AttachmentMeta | null> {
     if (!isTauri()) return null;
@@ -1524,7 +1560,7 @@ export const bridge = {
         path: filePath,
         file_name: name,
         size_bytes: 1,
-        is_image: /\.(png|jpe?g|webp|gif|bmp)$/i.test(name),
+        is_image: /\.(png|jpe?g|jfif|webp|gif|bmp)$/i.test(name),
       };
     }
     return invoke<AttachmentMeta>("inspect_attachment_path", { filePath });
@@ -1569,12 +1605,14 @@ export const bridge = {
     caption: string,
     attempt = 0,
     uploadId?: string,
+    clientId?: number | null,
   ): Promise<MessageDto> {
     if (!isTauri()) {
       const fileName = filePath.split(/[\\/]/).pop() || "attachment.bin";
-      const isImage = /\.(png|jpe?g|webp|gif|bmp)$/i.test(fileName);
+      const isImage = /\.(png|jpe?g|jfif|webp|gif|bmp)$/i.test(fileName);
       const msg: MessageDto = {
         msg_id: `preview-att-${Date.now()}`,
+        cli_msg_id: clientId ? String(clientId) : null,
         thread_id: threadId,
         sender_id: "me",
         sender_name: "Bạn",
@@ -1603,6 +1641,7 @@ export const bridge = {
       caption,
       attempt,
       uploadId: uploadId ?? null,
+      clientId: clientId ?? null,
     });
   },
   async sendVoiceMessage(
@@ -1640,6 +1679,11 @@ export const bridge = {
       durationMs: durationMs ?? null,
     });
   },
+  async abortStagedRawUpload(stageId: string): Promise<void> {
+    const clean = stageId.trim();
+    if (!clean || !isTauri()) return;
+    await invoke("raw_attachment_stage_abort", { uploadId: clean }).catch(() => undefined);
+  },
   async sendRawAttachment(
     threadId: string,
     fileName: string,
@@ -1647,6 +1691,9 @@ export const bridge = {
     caption: string,
     previewUrl?: string | null,
     attempt = 0,
+    uploadId?: string,
+    clientId?: number | null,
+    stagedUploadRef?: { stageId: string | null },
   ): Promise<MessageDto> {
     if (bytes.byteLength === 0) {
       throw new Error("Tệp đính kèm rỗng (0 byte)");
@@ -1655,9 +1702,10 @@ export const bridge = {
       throw new Error(`Tệp vượt quá giới hạn ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB`);
     }
     if (!isTauri()) {
-      const isImage = /\.(png|jpe?g|webp|gif|bmp)$/i.test(fileName);
+      const isImage = /\.(png|jpe?g|jfif|webp|gif|bmp)$/i.test(fileName);
       const msg: MessageDto = {
         msg_id: `preview-raw-${Date.now()}`,
+        cli_msg_id: clientId ? String(clientId) : null,
         thread_id: threadId,
         sender_id: "me",
         sender_name: "Bạn",
@@ -1688,29 +1736,61 @@ export const bridge = {
         caption,
         dataBase64: uint8ArrayToBase64(bytes),
         attempt,
+        uploadId: uploadId ?? null,
+        clientId: clientId ?? null,
       });
     }
-    const uploadId = await invoke<string>("raw_attachment_stage_begin", { fileName });
-    try {
-      for (let offset = 0; offset < bytes.byteLength; offset += RAW_IPC_CHUNK_BYTES) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-        const slice = bytes.subarray(
-          offset,
-          Math.min(offset + RAW_IPC_CHUNK_BYTES, bytes.byteLength),
-        );
-        await invoke<number>("raw_attachment_stage_chunk", {
-          uploadId,
-          chunkBase64: uint8ArrayToBase64(slice),
-        });
+
+    let stageId = stagedUploadRef?.stageId?.trim() || "";
+    if (!stageId) {
+      stageId = await invoke<string>("raw_attachment_stage_begin", { fileName });
+      try {
+        for (let offset = 0; offset < bytes.byteLength; offset += RAW_IPC_CHUNK_BYTES) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          const slice = bytes.subarray(
+            offset,
+            Math.min(offset + RAW_IPC_CHUNK_BYTES, bytes.byteLength),
+          );
+          await invoke<number>("raw_attachment_stage_chunk", {
+            uploadId: stageId,
+            chunkBase64: uint8ArrayToBase64(slice),
+          });
+        }
+      } catch (err) {
+        void invoke("raw_attachment_stage_abort", { uploadId: stageId }).catch(() => undefined);
+        if (stagedUploadRef) {
+          stagedUploadRef.stageId = null;
+        }
+        throw err;
       }
-      return await invoke<MessageDto>("raw_attachment_stage_send", {
-        uploadId,
+      if (stagedUploadRef) {
+        stagedUploadRef.stageId = stageId;
+      }
+    }
+
+    try {
+      const sent = await invoke<MessageDto>("raw_attachment_stage_send", {
+        uploadId: stageId,
         threadId,
         caption,
         attempt,
+        clientId: clientId ?? null,
+        progressUploadId: uploadId ?? null,
+        keepOnError: Boolean(stagedUploadRef),
       });
+      if (stagedUploadRef) {
+        stagedUploadRef.stageId = null;
+      }
+      return sent;
     } catch (err) {
-      void invoke("raw_attachment_stage_abort", { uploadId }).catch(() => undefined);
+      if (!stagedUploadRef) {
+        void invoke("raw_attachment_stage_abort", { uploadId: stageId }).catch(() => undefined);
+      } else {
+        const lower = String(err ?? "").toLowerCase();
+        if (lower.includes("không tìm thấy") || lower.includes("not found")) {
+          stagedUploadRef.stageId = null;
+        }
+      }
       throw err;
     }
   },
@@ -1969,10 +2049,12 @@ export const bridge = {
     gif: GifItem,
     caption = "",
     attempt = 0,
+    clientId?: number | null,
   ): Promise<MessageDto> {
     if (!isTauri()) {
       const msg: MessageDto = {
         msg_id: `preview-gif-${Date.now()}`,
+        cli_msg_id: clientId ? String(clientId) : null,
         thread_id: threadId,
         sender_id: "me",
         sender_name: "Bạn",
@@ -1997,6 +2079,7 @@ export const bridge = {
       title: gif.title ?? "",
       caption,
       attempt,
+      clientId: clientId ?? null,
     });
   },
   async sendContactCard(

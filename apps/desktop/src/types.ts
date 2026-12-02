@@ -221,6 +221,7 @@ export interface ReactionSummary {
 
 export interface MessageDto {
   msg_id: string;
+  cli_msg_id?: string | null;
   thread_id: string;
   sender_id: string;
   sender_name: string;

@@ -1,9 +1,9 @@
 //! Attachments, downloads, media vault configuration, and `teza-media://` custom protocol.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
@@ -43,6 +43,8 @@ pub struct ShareFileLimitsDto {
     pub chunk_size_bytes: usize,
     pub max_file: usize,
     pub restricted_ext: Vec<String>,
+    pub max_size_photo_mb: u64,
+    pub enable_new_endpoint_upload_photo: bool,
 }
 
 impl From<ShareFileLimits> for ShareFileLimitsDto {
@@ -54,6 +56,8 @@ impl From<ShareFileLimits> for ShareFileLimitsDto {
             chunk_size_bytes: norm.chunk_size_bytes,
             max_file: norm.max_file,
             restricted_ext: norm.restricted_ext,
+            max_size_photo_mb: norm.max_size_photo_mb,
+            enable_new_endpoint_upload_photo: norm.enable_new_endpoint_upload_photo,
         }
     }
 }
@@ -1076,6 +1080,52 @@ pub(crate) async fn dispatch_file_companion_caption(
     }
 }
 
+fn make_upload_progress_callback(
+    app: AppHandle,
+    upload_id: Option<String>,
+    thread_id: String,
+    file_name: String,
+) -> impl Fn(u64, u64, &str) + Send + Sync {
+    let throttle_state = Arc::new(std::sync::Mutex::new((None::<Instant>, String::new())));
+    move |bytes_sent: u64, total_bytes: u64, stage: &str| {
+        let Some(ref uid) = upload_id else {
+            return;
+        };
+        let should_emit = {
+            let mut guard = throttle_state.lock().unwrap_or_else(|e| e.into_inner());
+            let stage_changed = guard.1 != stage;
+            let boundary = bytes_sent == 0 || bytes_sent >= total_bytes;
+            let interval_elapsed = guard
+                .0
+                .is_none_or(|last| last.elapsed() >= Duration::from_millis(100));
+            if stage_changed || boundary || interval_elapsed {
+                guard.0 = Some(Instant::now());
+                if stage_changed {
+                    guard.1.clear();
+                    guard.1.push_str(stage);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if should_emit {
+            let _ = app.emit(
+                "core://upload-progress",
+                UploadProgressPayload {
+                    upload_id: uid.clone(),
+                    thread_id: thread_id.clone(),
+                    file_name: file_name.clone(),
+                    bytes_sent,
+                    total_bytes,
+                    stage: stage.to_string(),
+                },
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn message_send_attachment_path(
     app: AppHandle,
@@ -1085,6 +1135,7 @@ pub(crate) async fn message_send_attachment_path(
     caption: String,
     attempt: Option<usize>,
     upload_id: Option<String>,
+    client_id: Option<u64>,
 ) -> Result<MessageDto, String> {
     if file_path.trim().is_empty() {
         return Err("Đường dẫn tệp trống".into());
@@ -1132,13 +1183,15 @@ pub(crate) async fn message_send_attachment_path(
         max_retries: 0,
         host_offset: attempt_idx,
         allow_single_shot_fallback: attempt_idx >= 2,
+        client_id,
     };
 
-    let app_prog = app.clone();
-    let upload_id_prog = clean_upload_id.clone();
-    let thread_id_prog = thread_id.clone();
-    let file_name_prog = meta.file_name.clone();
-    let throttle_state = Arc::new(std::sync::Mutex::new((None::<Instant>, String::new())));
+    let progress_cb = make_upload_progress_callback(
+        app.clone(),
+        clean_upload_id,
+        thread_id.clone(),
+        meta.file_name.clone(),
+    );
 
     let send_result = if sess_snapshot.is_authenticated() {
         messaging::send_attachment_file_with_progress(
@@ -1149,42 +1202,7 @@ pub(crate) async fn message_send_attachment_path(
             &caption,
             send_opts,
             cancel_flag,
-            move |bytes_sent, total_bytes, stage| {
-                let Some(ref uid) = upload_id_prog else {
-                    return;
-                };
-                let should_emit = {
-                    let mut guard = throttle_state.lock().unwrap_or_else(|e| e.into_inner());
-                    let stage_changed = guard.1 != stage;
-                    let boundary = bytes_sent == 0 || bytes_sent >= total_bytes;
-                    let interval_elapsed = guard
-                        .0
-                        .is_none_or(|last| last.elapsed() >= Duration::from_millis(100));
-                    if stage_changed || boundary || interval_elapsed {
-                        guard.0 = Some(Instant::now());
-                        if stage_changed {
-                            guard.1.clear();
-                            guard.1.push_str(stage);
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if should_emit {
-                    let _ = app_prog.emit(
-                        "core://upload-progress",
-                        UploadProgressPayload {
-                            upload_id: uid.clone(),
-                            thread_id: thread_id_prog.clone(),
-                            file_name: file_name_prog.clone(),
-                            bytes_sent,
-                            total_bytes,
-                            stage: stage.to_string(),
-                        },
-                    );
-                }
-            },
+            progress_cb,
         )
         .await
     } else {
@@ -1760,15 +1778,30 @@ pub(crate) fn sanitize_staged_upload_filename(raw: &str) -> String {
     }
 }
 
-pub(crate) fn prune_staged_raw_uploads(
+#[derive(Default)]
+struct ActiveStagedState {
+    active: HashSet<String>,
+    deferred_aborts: HashSet<String>,
+}
+
+fn active_staged_state() -> &'static std::sync::Mutex<ActiveStagedState> {
+    static STATE: OnceLock<std::sync::Mutex<ActiveStagedState>> = OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(ActiveStagedState::default()))
+}
+
+pub(crate) fn prune_staged_raw_uploads_excluding(
     map: &mut HashMap<String, StagedRawUpload>,
     now_ms: i64,
     reserve_slot: bool,
+    protected_ids: &HashSet<String>,
 ) -> Vec<PathBuf> {
     let mut evicted = Vec::new();
     let expired_keys: Vec<String> = map
         .iter()
-        .filter(|(_, entry)| now_ms.saturating_sub(entry.created_ms) > STAGED_RAW_UPLOAD_TTL_MS)
+        .filter(|(k, entry)| {
+            !protected_ids.contains(*k)
+                && now_ms.saturating_sub(entry.created_ms) > STAGED_RAW_UPLOAD_TTL_MS
+        })
         .map(|(k, _)| k.clone())
         .collect();
     for key in expired_keys {
@@ -1784,6 +1817,7 @@ pub(crate) fn prune_staged_raw_uploads(
     while map.len() > limit {
         let Some(oldest_key) = map
             .iter()
+            .filter(|(k, _)| !protected_ids.contains(*k))
             .min_by_key(|(_, entry)| entry.created_ms)
             .map(|(k, _)| k.clone())
         else {
@@ -1796,6 +1830,113 @@ pub(crate) fn prune_staged_raw_uploads(
     evicted
 }
 
+pub(crate) fn prune_staged_raw_uploads(
+    map: &mut HashMap<String, StagedRawUpload>,
+    now_ms: i64,
+    reserve_slot: bool,
+) -> Vec<PathBuf> {
+    // Lock order invariant: callers hold `staged_raw_uploads` BEFORE `active_staged_state`.
+    let active_snapshot = {
+        let state = active_staged_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.active.clone()
+    };
+    prune_staged_raw_uploads_excluding(map, now_ms, reserve_slot, &active_snapshot)
+}
+
+struct ActiveStagedSendGuard {
+    stage_id: String,
+    released: AtomicBool,
+}
+
+impl ActiveStagedSendGuard {
+    fn try_acquire(stage_id: &str) -> Result<Self, String> {
+        let mut st = active_staged_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !st.active.insert(stage_id.to_string()) {
+            return Err("Phiên tải tệp tạm đang được gửi, vui lòng đợi".into());
+        }
+        st.deferred_aborts.remove(stage_id);
+        Ok(Self {
+            stage_id: stage_id.to_string(),
+            released: AtomicBool::new(false),
+        })
+    }
+
+    /// Atomically release `stage_id` from `active` and return whether `raw_attachment_stage_abort`
+    /// requested a deferred abort while this send was in flight.
+    /// Callers MUST already hold `state.staged_raw_uploads` so lock order stays
+    /// `staged_raw_uploads -> active_staged_state` everywhere.
+    fn release_and_take_deferred_abort(&self) -> bool {
+        self.released.store(true, Ordering::Release);
+        let mut st = active_staged_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.active.remove(&self.stage_id);
+        st.deferred_aborts.remove(&self.stage_id)
+    }
+}
+
+impl Drop for ActiveStagedSendGuard {
+    fn drop(&mut self) {
+        if self.released.load(Ordering::Acquire) {
+            return;
+        }
+        let mut st = active_staged_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.active.remove(&self.stage_id);
+        st.deferred_aborts.remove(&self.stage_id);
+    }
+}
+
+pub(crate) enum StagedSendOutcome<'a> {
+    Success,
+    SessionExpired,
+    AuthEpochChanged,
+    ValidationError,
+    SendError(&'a anyhow::Error),
+}
+
+/// Decide whether to retain or remove a `StagedRawUpload` entry after a send attempt:
+/// - Keeps entry (refreshing `created_ms = now_ms`) ONLY on retryable errors when `keep_on_error`
+///   is `true`, allowing frontend retries to reuse the staged file and `client_id` without re-chunking.
+/// - Removes entry and returns its temp `PathBuf` on success, session expiry, auth epoch mismatch,
+///   validation errors, `keep_on_error == false`, or non-retryable attachment errors.
+pub(crate) fn finalize_staged_raw_upload_entry(
+    map: &mut HashMap<String, StagedRawUpload>,
+    stage_id: &str,
+    keep_on_error: bool,
+    now_ms: i64,
+    outcome: StagedSendOutcome<'_>,
+) -> Option<PathBuf> {
+    let should_keep = match outcome {
+        StagedSendOutcome::SendError(err) => {
+            keep_on_error && !messaging::is_non_retryable_attachment_error(err)
+        }
+        StagedSendOutcome::Success
+        | StagedSendOutcome::SessionExpired
+        | StagedSendOutcome::AuthEpochChanged
+        | StagedSendOutcome::ValidationError => false,
+    };
+    if should_keep {
+        if let Some(entry) = map.get_mut(stage_id) {
+            entry.created_ms = now_ms;
+        }
+        return None;
+    }
+    map.remove(stage_id).map(|entry| entry.path)
+}
+
+async fn wait_for_cancel_flag(flag: &AtomicBool) {
+    while !flag.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_raw_bytes_attachment_inner(
     app: &AppHandle,
     state: &State<'_, AppState>,
@@ -1804,6 +1945,8 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
     caption: String,
     bytes: Vec<u8>,
     attempt: usize,
+    upload_id: Option<String>,
+    client_id: Option<u64>,
 ) -> Result<MessageDto, String> {
     let tid_trimmed = thread_id.trim().to_string();
     if tid_trimmed.is_empty() {
@@ -1814,6 +1957,19 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
     }
     messaging::validate_attachment_size(bytes.len() as u64).map_err(|e| e.to_string())?;
     let safe_name = sanitize_staged_upload_filename(&file_name);
+
+    let clean_upload_id = upload_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let (cancel_guard, cancel_flag) = if let Some(ref uid) = clean_upload_id {
+        let (guard, flag) =
+            UploadCancelGuard::register(state.upload_cancel_flags.clone(), uid.clone()).await;
+        (Some(guard), Some(flag))
+    } else {
+        (None, None)
+    };
 
     let kind = {
         let store = state.store.lock().await;
@@ -1833,47 +1989,141 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
         max_retries: 0,
         host_offset: attempt,
         allow_single_shot_fallback: attempt >= 2,
+        client_id,
     };
 
-    let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_attachment_bytes_with_options(
-            &sess_snapshot,
-            &tid_trimmed,
-            kind,
-            &safe_name,
-            &bytes,
-            &caption,
-            send_opts,
-        )
-        .await
-        {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!(
-                    "[litechat][attachment] send_raw_bytes_attachment failed (attempt={}, size={}): {e}",
-                    attempt,
-                    bytes.len()
-                );
-                if let Some(code) = expired_code(&e) {
-                    let reason = format!(
-                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
-                    );
-                    clear_expired_session(
-                        app,
-                        &state.session,
-                        Some(&state.ws_task),
-                        &state.paths,
-                        reason.clone(),
-                        true,
-                    )
-                    .await;
-                    return Err(reason);
+    let send_result = if sess_snapshot.is_authenticated() {
+        if let Some(ref uid) = clean_upload_id {
+            let progress_cb = make_upload_progress_callback(
+                app.clone(),
+                Some(uid.clone()),
+                tid_trimmed.clone(),
+                safe_name.clone(),
+            );
+            let tmp_dir = state.paths.root.join("tmp_uploads");
+            let temp_written = if zalo_core::data_dir::ensure_private_dir(&tmp_dir).is_ok() {
+                let seq = STAGED_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = tmp_dir.join(format!(
+                    "raw-{}-{}-{seq}.part",
+                    chrono_now_ms(),
+                    std::process::id()
+                ));
+                match tokio::fs::write(&tmp_path, &bytes).await {
+                    Ok(()) => Some(TempFileGuard::new(tmp_path)),
+                    Err(_) => {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        None
+                    }
                 }
-                return Err(format!("Gửi tệp thất bại: {e}"));
+            } else {
+                None
+            };
+
+            if let Some(tmp_guard) = temp_written {
+                let res = messaging::send_attachment_file_named_with_progress(
+                    &sess_snapshot,
+                    &tid_trimmed,
+                    kind,
+                    tmp_guard.path(),
+                    &safe_name,
+                    &caption,
+                    None,
+                    send_opts,
+                    cancel_flag,
+                    progress_cb,
+                )
+                .await;
+                let _ = tokio::fs::remove_file(tmp_guard.path()).await;
+                drop(tmp_guard);
+                res
+            } else {
+                let total_bytes = bytes.len() as u64;
+                progress_cb(0, total_bytes, "uploading");
+                let res = if let Some(ref flag) = cancel_flag {
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_cancel_flag(flag) => {
+                            Err(anyhow::anyhow!(messaging::UPLOAD_CANCELLED_ERR))
+                        }
+                        r = messaging::send_attachment_bytes_with_options(
+                            &sess_snapshot,
+                            &tid_trimmed,
+                            kind,
+                            &safe_name,
+                            &bytes,
+                            &caption,
+                            send_opts,
+                        ) => r,
+                    }
+                } else {
+                    messaging::send_attachment_bytes_with_options(
+                        &sess_snapshot,
+                        &tid_trimmed,
+                        kind,
+                        &safe_name,
+                        &bytes,
+                        &caption,
+                        send_opts,
+                    )
+                    .await
+                };
+                if res.is_ok() {
+                    progress_cb(total_bytes, total_bytes, "finalizing");
+                }
+                res
             }
+        } else {
+            messaging::send_attachment_bytes_with_options(
+                &sess_snapshot,
+                &tid_trimmed,
+                kind,
+                &safe_name,
+                &bytes,
+                &caption,
+                send_opts,
+            )
+            .await
         }
     } else {
-        local_demo_attachment_message(&tid_trimmed, &safe_name, &caption)
+        Ok(local_demo_attachment_message(
+            &tid_trimmed,
+            &safe_name,
+            &caption,
+        ))
+    };
+
+    if let Some(guard) = cancel_guard {
+        guard.cleanup().await;
+    }
+
+    let msg = match send_result {
+        Ok(m) => m,
+        Err(e) => {
+            if messaging::is_upload_cancelled_error(&e) {
+                return Err(messaging::UPLOAD_CANCELLED_ERR.to_string());
+            }
+            eprintln!(
+                "[litechat][attachment] send_raw_bytes_attachment failed (attempt={}, size={}): {e}",
+                attempt,
+                bytes.len()
+            );
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            return Err(format!("Gửi tệp thất bại: {e}"));
+        }
     };
 
     if state.account.current_epoch() != auth_epoch {
@@ -1982,14 +2232,23 @@ pub(crate) async fn message_send_raw_attachment(
     let attempt = header_value_utf8(request.headers(), "x-attempt")
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(0);
+    let upload_id = header_value_utf8(request.headers(), "x-upload-id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let client_id = header_value_utf8(request.headers(), "x-client-id")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0);
 
     let bytes =
         extract_invoke_body_bytes(request.body(), messaging::MAX_ATTACHMENT_BYTES as usize)?
             .into_owned();
-    send_raw_bytes_attachment_inner(&app, &state, thread_id, file_name, caption, bytes, attempt)
-        .await
+    send_raw_bytes_attachment_inner(
+        &app, &state, thread_id, file_name, caption, bytes, attempt, upload_id, client_id,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn message_send_base64_attachment(
     app: AppHandle,
@@ -1999,6 +2258,8 @@ pub(crate) async fn message_send_base64_attachment(
     caption: String,
     data_base64: String,
     attempt: Option<usize>,
+    upload_id: Option<String>,
+    client_id: Option<u64>,
 ) -> Result<MessageDto, String> {
     let trimmed = data_base64.trim();
     if trimmed.is_empty() {
@@ -2024,6 +2285,8 @@ pub(crate) async fn message_send_base64_attachment(
         caption,
         bytes,
         attempt.unwrap_or(0),
+        upload_id,
+        client_id,
     )
     .await
 }
@@ -2159,6 +2422,7 @@ pub(crate) async fn raw_attachment_stage_chunk(
     Ok(updated_total)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn raw_attachment_stage_send(
     app: AppHandle,
@@ -2167,6 +2431,9 @@ pub(crate) async fn raw_attachment_stage_send(
     thread_id: String,
     caption: String,
     attempt: Option<usize>,
+    client_id: Option<u64>,
+    progress_upload_id: Option<String>,
+    keep_on_error: Option<bool>,
 ) -> Result<MessageDto, String> {
     let tid_trimmed = thread_id.trim().to_string();
     if tid_trimmed.is_empty() {
@@ -2176,21 +2443,59 @@ pub(crate) async fn raw_attachment_stage_send(
     if clean_id.is_empty() {
         return Err("Thiếu mã phiên tải tệp tạm".into());
     }
+    let keep_on_error_flag = keep_on_error.unwrap_or(false);
 
-    let staged = {
+    // Guard against concurrent sends on the exact same staged upload_id.
+    let active_guard = ActiveStagedSendGuard::try_acquire(clean_id)?;
+
+    // Inspect & clone staged metadata WITHOUT removing from `state.staged_raw_uploads` yet,
+    // so retryable failures with `keep_on_error == Some(true)` reuse the staged temp file.
+    let (staged_path, staged_file_name, staged_bytes_written) = {
+        let map = state
+            .staged_raw_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .get(clean_id)
+            .ok_or_else(|| "Không tìm thấy phiên tải tệp tạm".to_string())?;
+        (entry.path.clone(), entry.file_name.clone(), entry.bytes_written)
+    };
+
+    let finalize_entry = |outcome: StagedSendOutcome<'_>| -> Option<PathBuf> {
         let mut map = state
             .staged_raw_uploads
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.remove(clean_id)
-            .ok_or_else(|| "Không tìm thấy phiên tải tệp tạm".to_string())?
+        let deferred_abort = active_guard.release_and_take_deferred_abort();
+        let effective_keep = keep_on_error_flag && !deferred_abort;
+        let removed = finalize_staged_raw_upload_entry(
+            &mut map,
+            clean_id,
+            effective_keep,
+            chrono_now_ms(),
+            outcome,
+        );
+        if removed.is_some() {
+            removed
+        } else if !map.contains_key(clean_id) {
+            Some(staged_path.clone())
+        } else {
+            None
+        }
     };
-    let tmp_guard = TempFileGuard::new(staged.path);
 
-    if staged.bytes_written == 0 {
+    if staged_bytes_written == 0 {
+        if let Some(path) = finalize_entry(StagedSendOutcome::ValidationError) {
+            let _ = tokio::fs::remove_file(path).await;
+        }
         return Err("Dữ liệu tệp đính kèm trống".into());
     }
-    messaging::validate_attachment_size(staged.bytes_written).map_err(|e| e.to_string())?;
+    if let Err(e) = messaging::validate_attachment_size(staged_bytes_written) {
+        if let Some(path) = finalize_entry(StagedSendOutcome::ValidationError) {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        return Err(e.to_string());
+    }
 
     let kind = {
         let store = state.store.lock().await;
@@ -2206,63 +2511,102 @@ pub(crate) async fn raw_attachment_stage_send(
         sess.clone_shallow()
     };
 
+    let effective_progress_id = progress_upload_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(clean_id)
+        .to_string();
+    let (cancel_guard, cancel_flag) = UploadCancelGuard::register(
+        state.upload_cancel_flags.clone(),
+        effective_progress_id.clone(),
+    )
+    .await;
+
     let attempt_idx = attempt.unwrap_or(0);
     let send_opts = messaging::AttachmentSendOptions {
         max_retries: 0,
         host_offset: attempt_idx,
         allow_single_shot_fallback: attempt_idx >= 2,
+        client_id,
     };
 
-    let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_attachment_file_named_with_options(
+    let progress_cb = make_upload_progress_callback(
+        app.clone(),
+        Some(effective_progress_id),
+        tid_trimmed.clone(),
+        staged_file_name.clone(),
+    );
+
+    let send_result = if sess_snapshot.is_authenticated() {
+        messaging::send_attachment_file_named_with_progress(
             &sess_snapshot,
             &tid_trimmed,
             kind,
-            tmp_guard.path(),
-            &staged.file_name,
+            &staged_path,
+            &staged_file_name,
             &caption,
             None,
             send_opts,
+            Some(cancel_flag),
+            progress_cb,
         )
         .await
-        {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!(
-                    "[litechat][attachment] raw_attachment_stage_send failed (attempt={}, size={}): {e}",
-                    attempt_idx, staged.bytes_written
-                );
-                if let Some(code) = expired_code(&e) {
-                    let reason = format!(
-                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
-                    );
-                    clear_expired_session(
-                        &app,
-                        &state.session,
-                        Some(&state.ws_task),
-                        &state.paths,
-                        reason.clone(),
-                        true,
-                    )
-                    .await;
-                    return Err(reason);
-                }
-                return Err(format!("Gửi tệp thất bại: {e}"));
-            }
-        }
     } else {
-        local_demo_attachment_message(&tid_trimmed, &staged.file_name, &caption)
+        Ok(local_demo_attachment_message(
+            &tid_trimmed,
+            &staged_file_name,
+            &caption,
+        ))
+    };
+
+    cancel_guard.cleanup().await;
+
+    let msg = match send_result {
+        Ok(m) => m,
+        Err(e) => {
+            if let Some(code) = expired_code(&e) {
+                if let Some(path) = finalize_entry(StagedSendOutcome::SessionExpired) {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            if let Some(path) = finalize_entry(StagedSendOutcome::SendError(&e)) {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+            if messaging::is_upload_cancelled_error(&e) {
+                return Err(messaging::UPLOAD_CANCELLED_ERR.to_string());
+            }
+            eprintln!(
+                "[litechat][attachment] raw_attachment_stage_send failed (attempt={}, size={}): {e}",
+                attempt_idx, staged_bytes_written
+            );
+            return Err(format!("Gửi tệp thất bại: {e}"));
+        }
     };
 
     if state.account.current_epoch() != auth_epoch {
-        let _ = tokio::fs::remove_file(tmp_guard.path()).await;
-        drop(tmp_guard);
+        if let Some(path) = finalize_entry(StagedSendOutcome::AuthEpochChanged) {
+            let _ = tokio::fs::remove_file(path).await;
+        }
         return Err("Phiên đăng nhập đã thay đổi, hủy lưu tệp đính kèm.".into());
     }
 
     let head_probe = {
         let mut buf = [0u8; 64];
-        match tokio::fs::File::open(tmp_guard.path()).await {
+        match tokio::fs::File::open(&staged_path).await {
             Ok(mut f) => {
                 use tokio::io::AsyncReadExt;
                 let n = f.read(&mut buf).await.unwrap_or(0);
@@ -2272,20 +2616,20 @@ pub(crate) async fn raw_attachment_stage_send(
         }
     };
     let vault = state.media_vault.read().await.clone();
-    let media_kind = infer_media_kind_for_attachment(&staged.file_name, &msg.msg_type);
+    let media_kind = infer_media_kind_for_attachment(&staged_file_name, &msg.msg_type);
     let mime = infer_mime_from_filename_and_bytes(
-        &staged.file_name,
+        &staged_file_name,
         (!head_probe.is_empty()).then_some(head_probe.as_slice()),
     );
     let url_opt = msg.attachment_url.clone();
     let orig_name = msg
         .attachment_name
         .clone()
-        .or_else(|| Some(staged.file_name.clone()));
+        .or_else(|| Some(staged_file_name.clone()));
     if let Ok(obj) = vault
         .ingest_local_file(
             &state.store,
-            tmp_guard.path(),
+            &staged_path,
             media_kind,
             mime,
             url_opt.as_deref(),
@@ -2300,15 +2644,17 @@ pub(crate) async fn raw_attachment_stage_send(
     }
 
     if state.account.current_epoch() != auth_epoch {
-        let _ = tokio::fs::remove_file(tmp_guard.path()).await;
-        drop(tmp_guard);
+        if let Some(path) = finalize_entry(StagedSendOutcome::AuthEpochChanged) {
+            let _ = tokio::fs::remove_file(path).await;
+        }
         return Err("Phiên đăng nhập đã thay đổi, hủy lưu tệp đính kèm.".into());
     }
 
-    let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
+    if let Some(path) = finalize_entry(StagedSendOutcome::Success) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
 
-    let _ = tokio::fs::remove_file(tmp_guard.path()).await;
-    drop(tmp_guard);
+    let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
 
     dispatch_file_companion_caption(
         &app,
@@ -2338,7 +2684,17 @@ pub(crate) async fn raw_attachment_stage_abort(
             .staged_raw_uploads
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.remove(clean_id)
+        let mut active_st = active_staged_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active_st.active.contains(clean_id) {
+            // Defer removal/unlink until the active `raw_attachment_stage_send` finalizes,
+            // so the `.part` file is never unlinked underneath an in-flight upload or MediaVault ingest.
+            active_st.deferred_aborts.insert(clean_id.to_string());
+            None
+        } else {
+            map.remove(clean_id)
+        }
     };
     if let Some(staged) = removed {
         let _ = tokio::fs::remove_file(staged.path).await;
@@ -3418,12 +3774,16 @@ mod tests {
             chunk_size_bytes: 1024,
             max_file: 0,
             restricted_ext: vec![".EXE".into(), "bat".into(), "exe".into()],
+            max_size_photo_mb: 250,
+            enable_new_endpoint_upload_photo: true,
         });
         assert_eq!(dto.max_size_mb, 1024);
         assert_eq!(dto.max_bytes, 1024 * 1024 * 1024);
-        assert_eq!(dto.chunk_size_bytes, 262_144);
+        assert_eq!(dto.chunk_size_bytes, 64_000);
         assert_eq!(dto.max_file, 10);
         assert_eq!(dto.restricted_ext, vec!["exe", "bat"]);
+        assert_eq!(dto.max_size_photo_mb, 100);
+        assert!(dto.enable_new_endpoint_upload_photo);
 
         assert!(!should_auto_ingest_outgoing_attachment(0));
         assert!(should_auto_ingest_outgoing_attachment(1));
@@ -3454,6 +3814,8 @@ mod tests {
             chunk_size_bytes: 1_048_576,
             max_file: 10,
             restricted_ext: vec!["exe".into()],
+            max_size_photo_mb: 10,
+            enable_new_endpoint_upload_photo: false,
         };
         let err = attachment_meta_from_path_with_limits(&exe, &limits).unwrap_err();
         assert!(err.contains(".exe"));
@@ -3584,5 +3946,137 @@ mod tests {
         assert_eq!(retained.len(), MAX_FFMPEG_STDERR_BYTES);
         assert_eq!(retained[0], b'S');
         assert_eq!(retained[MAX_FFMPEG_STDERR_BYTES - 1], b'X');
+    }
+
+    #[test]
+    fn staged_raw_upload_finalize_keeps_on_retryable_and_removes_on_non_retryable() {
+        use zalo_core::chat::messaging::{DuplicateNeedsNewClientId, UPLOAD_CANCELLED_ERR};
+        use zalo_core::session::SessionError;
+
+        let mk_entry = |name: &str, created_ms: i64| StagedRawUpload {
+            path: PathBuf::from(format!("staged-{name}.part")),
+            file_name: format!("{name}.jpg"),
+            bytes_written: 4096,
+            created_ms,
+        };
+
+        let mut map = HashMap::new();
+        map.insert("up-retry".to_string(), mk_entry("retry", 1_000));
+
+        // 1. Retryable network error with keep_on_error=true keeps entry & refreshes created_ms.
+        let net_err: anyhow::Error = SessionError::Network("connection reset".into()).into();
+        let removed = finalize_staged_raw_upload_entry(
+            &mut map,
+            "up-retry",
+            true,
+            5_000,
+            StagedSendOutcome::SendError(&net_err),
+        );
+        assert!(removed.is_none());
+        assert_eq!(map.get("up-retry").unwrap().created_ms, 5_000);
+
+        // 2. DuplicateNeedsNewClientId is retryable -> keeps entry & refreshes created_ms.
+        let dup_err: anyhow::Error = DuplicateNeedsNewClientId {
+            client_id: 1_796_000_000_000,
+            is_photo: true,
+        }
+        .into();
+        let removed_dup = finalize_staged_raw_upload_entry(
+            &mut map,
+            "up-retry",
+            true,
+            6_000,
+            StagedSendOutcome::SendError(&dup_err),
+        );
+        assert!(removed_dup.is_none());
+        assert_eq!(map.get("up-retry").unwrap().created_ms, 6_000);
+
+        // 3. Non-retryable HTTP 403 removes entry even when keep_on_error=true.
+        let http_403: anyhow::Error = SessionError::Http {
+            status: 403,
+            body: "forbidden".into(),
+        }
+        .into();
+        let removed_403 = finalize_staged_raw_upload_entry(
+            &mut map,
+            "up-retry",
+            true,
+            7_000,
+            StagedSendOutcome::SendError(&http_403),
+        );
+        assert_eq!(removed_403, Some(PathBuf::from("staged-retry.part")));
+        assert!(!map.contains_key("up-retry"));
+
+        // 4. Upload cancelled is non-retryable -> removes entry even when keep_on_error=true.
+        map.insert("up-cancel".to_string(), mk_entry("cancel", 1_000));
+        let cancel_err = anyhow::anyhow!(UPLOAD_CANCELLED_ERR);
+        assert_eq!(
+            finalize_staged_raw_upload_entry(
+                &mut map,
+                "up-cancel",
+                true,
+                7_000,
+                StagedSendOutcome::SendError(&cancel_err),
+            ),
+            Some(PathBuf::from("staged-cancel.part"))
+        );
+
+        // 5. Retryable error with keep_on_error=false removes entry immediately.
+        map.insert("up-nokeep".to_string(), mk_entry("nokeep", 1_000));
+        assert_eq!(
+            finalize_staged_raw_upload_entry(
+                &mut map,
+                "up-nokeep",
+                false,
+                7_000,
+                StagedSendOutcome::SendError(&net_err),
+            ),
+            Some(PathBuf::from("staged-nokeep.part"))
+        );
+
+        // 6. Success, SessionExpired, AuthEpochChanged, ValidationError ALWAYS remove entry.
+        for (id, outcome) in [
+            ("up-ok", StagedSendOutcome::Success),
+            ("up-exp", StagedSendOutcome::SessionExpired),
+            ("up-ep", StagedSendOutcome::AuthEpochChanged),
+            ("up-val", StagedSendOutcome::ValidationError),
+        ] {
+            map.insert(id.to_string(), mk_entry(id, 1_000));
+            assert_eq!(
+                finalize_staged_raw_upload_entry(&mut map, id, true, 8_000, outcome),
+                Some(PathBuf::from(format!("staged-{id}.part")))
+            );
+            assert!(!map.contains_key(id));
+        }
+
+        // 7. ActiveStagedSendGuard rejects duplicate concurrent send, protects from prune eviction,
+        //    and atomically consumes deferred aborts when finalized.
+        let guard1 = ActiveStagedSendGuard::try_acquire("concurrent-stage-1").unwrap();
+        assert!(ActiveStagedSendGuard::try_acquire("concurrent-stage-1").is_err());
+
+        // Active stage_id is protected from TTL & capacity pruning.
+        let mut prune_map = HashMap::new();
+        prune_map.insert("concurrent-stage-1".to_string(), mk_entry("active", 1));
+        prune_map.insert("stale-idle-1".to_string(), mk_entry("idle", 1));
+        let evicted = prune_staged_raw_uploads(
+            &mut prune_map,
+            1 + STAGED_RAW_UPLOAD_TTL_MS + 10_000,
+            false,
+        );
+        assert_eq!(evicted, vec![PathBuf::from("staged-idle.part")]);
+        assert!(prune_map.contains_key("concurrent-stage-1"));
+
+        // Simulating a concurrent `raw_attachment_stage_abort` sets deferred_aborts instead of deleting.
+        {
+            let mut st = active_staged_state().lock().unwrap();
+            assert!(st.active.contains("concurrent-stage-1"));
+            st.deferred_aborts.insert("concurrent-stage-1".to_string());
+        }
+        assert!(guard1.release_and_take_deferred_abort());
+        drop(guard1);
+
+        let guard2 = ActiveStagedSendGuard::try_acquire("concurrent-stage-1").unwrap();
+        assert!(!guard2.release_and_take_deferred_abort());
+        drop(guard2);
     }
 }

@@ -59,23 +59,54 @@ impl VoipControlEvent {
     }
 }
 
-/// Zalo WebSocket command IDs that carry real-time (`612`) or pulled (`610`/`611`) message reactions.
-pub const CMD_REACTION_PULL_1_1: u16 = 610;
-pub const CMD_REACTION_PULL_GROUP: u16 = 611;
-pub const CMD_REACTION_PUSH: u16 = 612;
+/// Zalo WebSocket command IDs that carry real-time (`612`/`613`) or pulled (`610`/`611`) message reactions.
+pub const CMD_REACTION_PULL_1_1: u16 = CMD_CTRL_PULL_610;
+pub use crate::socket::{CMD_CTRL_PUSH_CLEAR_REACT, CMD_REACTION_PULL_GROUP, CMD_REACTION_PUSH};
 
 /// Returns `true` for Zalo WebSocket command IDs carrying live or queued reaction frames.
 pub fn is_reaction_ws_cmd(cmd: u16) -> bool {
     matches!(
         cmd,
-        CMD_REACTION_PULL_1_1 | CMD_REACTION_PULL_GROUP | CMD_REACTION_PUSH
+        CMD_REACTION_PULL_1_1
+            | CMD_REACTION_PULL_GROUP
+            | CMD_REACTION_PUSH
+            | CMD_CTRL_PUSH_CLEAR_REACT
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhotoUploadDoneEvent {
+    pub photo_id: String,
+    pub thumb_url: String,
+    pub org_url: String,
+    pub hd_url: String,
+    pub thumb_size: u64,
+    pub file_size: u64,
+    pub hd_size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceUploadDoneEvent {
+    pub file_id: String,
+    pub amr_url: String,
+    pub aac_url: String,
 }
 
 #[derive(Debug, Clone)]
 pub enum WsParsedAction {
     Message(Box<MessageDto>),
-    Recalled { thread_id: String, msg_id: String },
+    Recalled {
+        thread_id: String,
+        msg_id: String,
+        cli_msg_id: Option<String>,
+    },
+    Deleted {
+        thread_id: String,
+        msg_id: Option<String>,
+        cli_msg_id: Option<String>,
+        for_everyone: bool,
+        delete_before_ts: Option<i64>,
+    },
     Read {
         thread_id: String,
         is_unread: bool,
@@ -102,6 +133,11 @@ pub enum WsParsedAction {
         user_id: Option<String>,
         self_removed: bool,
     },
+    ThreadSync {
+        kind: String,
+        thread_ids: Vec<String>,
+        payload: Value,
+    },
     PollUpdated {
         thread_id: String,
         poll_id: Option<i64>,
@@ -110,6 +146,8 @@ pub enum WsParsedAction {
         file_id: String,
         file_url: String,
     },
+    PhotoUploadDone(PhotoUploadDoneEvent),
+    VoiceUploadDone(VoiceUploadDoneEvent),
 }
 
 pub fn pick_str(v: &Value, keys: &[&str]) -> Option<String> {
@@ -340,6 +378,43 @@ struct ContactCardMeta {
     avatar: String,
     phone: String,
     qr_code_url: String,
+    oa_short_link: String,
+}
+
+fn compact_phone_chars(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for (idx, ch) in trimmed.chars().enumerate() {
+        match ch {
+            '0'..='9' => out.push(ch),
+            '+' if idx == 0 && out.is_empty() => out.push(ch),
+            ' ' | '.' | '-' | '(' | ')' => {}
+            _ => return None,
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+pub(crate) fn looks_like_phone_number(s: &str) -> bool {
+    let Some(compact) = compact_phone_chars(s) else {
+        return false;
+    };
+    if let Some(rest) = compact.strip_prefix('+') {
+        (8..=15).contains(&rest.len()) && rest.chars().all(|c| c.is_ascii_digit())
+    } else if compact.starts_with('0') {
+        (9..=11).contains(&compact.len()) && compact.chars().all(|c| c.is_ascii_digit())
+    } else if compact.starts_with("84") {
+        compact.len() == 11 && compact.chars().all(|c| c.is_ascii_digit())
+    } else {
+        false
+    }
 }
 
 fn is_zalo_avatar_url(url: &str) -> bool {
@@ -476,6 +551,11 @@ fn extract_contact_card_meta(
 ) -> Option<ContactCardMeta> {
     let lower_type = msg_type.trim().to_ascii_lowercase();
     let obj = raw.and_then(unwrap_json_object);
+    let desc_obj = obj.as_ref().and_then(|o| {
+        o.get("description")
+            .and_then(unwrap_json_object)
+            .or_else(|| o.get("desc").and_then(unwrap_json_object))
+    });
     let inner_params = obj
         .as_ref()
         .and_then(|o| o.get("params"))
@@ -501,10 +581,14 @@ fn extract_contact_card_meta(
     let content_act_low = content_action.trim().to_ascii_lowercase();
     let combined_action = format!("{outer_act_low} {content_act_low}");
 
-    // Exclude call / reminder / poll recommended actions (e.g. Zalo's `recommened.misscall` / `recommened.calltime`)
+    // Exclude call / stickerset / reminder / poll recommended actions (e.g. Zalo's
+    // `recommened.misscall`, `recommened.calltime`, `recommened.calling`, `recommened.receivecall`, `recommened.stickerset`)
     if combined_action.contains("misscall")
         || combined_action.contains("calltime")
         || combined_action.contains("gcall")
+        || combined_action.contains("calling")
+        || combined_action.contains("receivecall")
+        || combined_action.contains("stickerset")
         || combined_action.contains("reminder")
         || combined_action.contains("poll")
     {
@@ -516,28 +600,33 @@ fn extract_contact_card_meta(
         || combined_action.contains("recommened.user")
         || combined_action.contains("recommender.user")
         || combined_action.contains("recommended.user")
+        || combined_action.contains("recommened.vip")
+        || combined_action.contains("recommender.vip")
+        || combined_action.contains("recommended.vip")
         || combined_action.contains("recommened.contact")
         || combined_action.contains("contact");
-    let is_recommended_type = matches!(lower_type.as_str(), "chat.recommended" | "recommended");
-    let is_link_type = matches!(lower_type.as_str(), "chat.link" | "link" | "38" | "share.link");
+    let is_recommended_type = matches!(lower_type.as_str(), "chat.recommended" | "recommended" | "38");
+    let is_link_type = matches!(lower_type.as_str(), "chat.link" | "link" | "40" | "share.link");
 
     if !explicit_card_type && !explicit_card_action && !is_recommended_type && !is_link_type {
         return None;
     }
 
     let find_str = |keys: &[&str]| -> Option<String> {
-        inner_data
+        desc_obj
             .as_ref()
             .and_then(|d| pick_str(d, keys))
+            .or_else(|| inner_data.as_ref().and_then(|d| pick_str(d, keys)))
             .or_else(|| inner_params.as_ref().and_then(|p| pick_str(p, keys)))
             .or_else(|| obj.as_ref().and_then(|o| pick_str(o, keys)))
             .or_else(|| outer_params.as_ref().and_then(|p| pick_str(p, keys)))
             .or_else(|| outer_item.and_then(|o| pick_str(o, keys)))
     };
     let find_inner_str = |keys: &[&str]| -> Option<String> {
-        inner_data
+        desc_obj
             .as_ref()
             .and_then(|d| pick_str(d, keys))
+            .or_else(|| inner_data.as_ref().and_then(|d| pick_str(d, keys)))
             .or_else(|| inner_params.as_ref().and_then(|p| pick_str(p, keys)))
             .or_else(|| obj.as_ref().and_then(|o| pick_str(o, keys)))
             .or_else(|| outer_params.as_ref().and_then(|p| pick_str(p, keys)))
@@ -555,7 +644,18 @@ fn extract_contact_card_meta(
         .or_else(|| find_str(&["avatar", "avatarUrl", "thumb"]))
         .unwrap_or_default();
 
-    let explicit_uid = find_inner_str(&[
+    let bare_params_uid = obj
+        .as_ref()
+        .and_then(|o| o.get("params"))
+        .and_then(|v| match v {
+            Value::String(s) => clean_contact_uid(s),
+            Value::Number(n) => clean_contact_uid(&n.to_string()),
+            _ => None,
+        });
+    // Per Zalo PC 26.11.12 (`_denoiseContact`): `content.params` carries the real local `userId`,
+    // whereas `description.gUid` is the global noise ID requiring `getUserId([gUid])` denoising.
+    // Prefer `bare_params_uid` and local UID fields over `gUid`/`g_uid`/`globalId` (last-resort fallback).
+    let local_explicit_uid = find_inner_str(&[
         "contactUid",
         "contact_uid",
         "userId",
@@ -567,32 +667,37 @@ fn extract_contact_card_meta(
         "contactId",
         "toUid",
         "ownerId",
-        "globalId",
         "id",
     ])
     .and_then(|s| clean_contact_uid(&s));
-    let bare_params_uid = obj
-        .as_ref()
-        .and_then(|o| o.get("params"))
-        .and_then(|v| match v {
-            Value::String(s) => clean_contact_uid(s),
-            Value::Number(n) => clean_contact_uid(&n.to_string()),
-            _ => None,
-        });
-    let desc_uid = obj
-        .as_ref()
-        .and_then(|o| pick_str(o, &["description", "desc"]))
+    let global_uid_fallback = find_inner_str(&["gUid", "g_uid", "globalId"])
         .and_then(|s| clean_contact_uid(&s));
+    let raw_plain_desc = if desc_obj.is_none() {
+        obj.as_ref().and_then(|o| pick_str(o, &["description", "desc"]))
+    } else {
+        None
+    };
+    let desc_phone = raw_plain_desc
+        .as_deref()
+        .filter(|s| looks_like_phone_number(s))
+        .map(|s| s.trim().to_string());
+    let desc_uid = raw_plain_desc
+        .as_deref()
+        .filter(|s| !looks_like_phone_number(s))
+        .and_then(clean_contact_uid);
     let href_uid = raw_href.as_deref().and_then(extract_uid_from_url_query);
-    let user_id = explicit_uid
-        .or(bare_params_uid)
+    let user_id = bare_params_uid
+        .or(local_explicit_uid)
         .or(desc_uid)
         .or(href_uid)
+        .or(global_uid_fallback)
         .unwrap_or_default();
 
-    let phone = find_str(&["phone", "phoneNumber", "phone_number"])
+    let mut phone = find_str(&["phone", "phoneNumber", "phone_number"])
+        .or(desc_phone)
         .or_else(|| raw_href.as_deref().and_then(extract_phone_from_zalo_url))
         .unwrap_or_default();
+    let oa_short_link = find_str(&["oaShortLink", "oa_short_link"]).unwrap_or_default();
     let raw_qr = find_str(&["qrCodeUrl", "qr_code_url", "qrcodeUrl", "qrUrl", "qr_url", "qr"])
         .or_else(|| {
             raw_href
@@ -649,6 +754,16 @@ fn extract_contact_card_meta(
         }
     }
 
+    let raw_name = obj
+        .as_ref()
+        .and_then(|o| pick_str(o, &["title", "displayName", "zaloName", "name"]))
+        .or_else(|| find_str(&["displayName", "display_name", "zaloName", "name", "title"]))
+        .unwrap_or_default();
+    let trimmed_raw_name = raw_name.trim();
+    if phone.is_empty() && looks_like_phone_number(trimmed_raw_name) {
+        phone = trimmed_raw_name.to_string();
+    }
+
     if is_recommended_type && !explicit_card_type && !explicit_card_action {
         if has_external_non_zalo_href
             && qr_code_url.is_empty()
@@ -661,26 +776,34 @@ fn extract_contact_card_meta(
         let has_card_signals = !user_id.is_empty()
             || !phone.is_empty()
             || !qr_code_url.is_empty()
+            || !oa_short_link.is_empty()
             || href_looks_like_zalo_card
-            || thumb_looks_like_zalo_avatar
-            || !has_external_non_zalo_href;
+            || thumb_looks_like_zalo_avatar;
         if !has_card_signals {
             return None;
         }
     }
 
-    let raw_name = obj
-        .as_ref()
-        .and_then(|o| pick_str(o, &["title", "displayName", "zaloName", "name"]))
-        .or_else(|| find_str(&["displayName", "display_name", "zaloName", "name", "title"]))
-        .unwrap_or_default();
-    let display_name = if raw_name.trim().is_empty()
-        || raw_name.trim() == "[Danh thiếp]"
-        || is_raw_numeric_id(&raw_name)
+    let candidate_name = if looks_like_phone_number(trimmed_raw_name) {
+        find_str(&["displayName", "display_name", "zaloName", "name"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !looks_like_phone_number(s))
+            .unwrap_or_else(|| trimmed_raw_name.to_string())
+    } else {
+        trimmed_raw_name.to_string()
+    };
+    let phone_trimmed = phone.trim().to_string();
+    let name_same_as_phone = !phone_trimmed.is_empty()
+        && looks_like_phone_number(&candidate_name)
+        && compact_phone_chars(&candidate_name) == compact_phone_chars(&phone_trimmed);
+    let display_name = if candidate_name.is_empty()
+        || candidate_name == "[Danh thiếp]"
+        || (is_raw_numeric_id(&candidate_name) && !looks_like_phone_number(&candidate_name))
+        || name_same_as_phone
     {
         String::new()
     } else {
-        raw_name.trim().to_string()
+        candidate_name
     };
 
     let avatar = normalize_avatar_url(&raw_avatar);
@@ -689,8 +812,9 @@ fn extract_contact_card_meta(
         user_id,
         display_name,
         avatar,
-        phone: phone.trim().to_string(),
+        phone: phone_trimmed,
         qr_code_url,
+        oa_short_link: oa_short_link.trim().to_string(),
     })
 }
 
@@ -1706,6 +1830,7 @@ fn is_link_or_card_msg_type(msg_type: &str) -> bool {
             | "link"
             | "link.preview"
             | "38"
+            | "40"
             | "share.link"
             | "chat.url"
             | "share.url"
@@ -1713,6 +1838,7 @@ fn is_link_or_card_msg_type(msg_type: &str) -> bool {
             | "chat.web"
             | "chat.location"
             | "chat.location.new"
+            | "17"
             | "43"
             | "chat.recommended"
             | "recommended"
@@ -1750,9 +1876,12 @@ fn content_looks_like_external_web_link(
         || mt.contains("poll")
         || mt.contains("reminder")
         || mt.contains("call")
+        || mt.contains("doodle")
+        || mt == "chat.delete.everyone"
         || matches!(
             mt.as_str(),
-            "3" | "4" | "5" | "19" | "31" | "35" | "36" | "44" | "46" | "49"
+            "3" | "4" | "5" | "7" | "18" | "19" | "20" | "31" | "35" | "36" | "37" | "44" | "45"
+                | "46" | "49" | "-27"
         )
     {
         return false;
@@ -1988,7 +2117,7 @@ fn extract_attachment(v: &Value, msg_type: &str) -> (Option<String>, Option<Stri
             title = pick_str(p, &["fileName", "mediaTitle"]);
         }
     }
-    if title.is_none() && (msg_type.contains("photo") || msg_type == "2") {
+    if title.is_none() && (msg_type.contains("photo") || msg_type == "2" || msg_type == "32") {
         title = Some("image.jpg".to_string());
     }
     (href, title)
@@ -2300,7 +2429,7 @@ pub fn parse_chat_message(
     in_group_bucket: bool,
 ) -> Option<MessageDto> {
     let mut msg_type = normalize_msg_type(it);
-    if msg_type.eq_ignore_ascii_case("chat.reaction") {
+    if msg_type.eq_ignore_ascii_case("chat.reaction") || msg_type.eq_ignore_ascii_case("chat.delete") {
         return None;
     }
     let raw_content = it
@@ -2309,9 +2438,19 @@ pub fn parse_chat_message(
         .or_else(|| it.get("message"))
         .or_else(|| it.get("msg"));
 
-    let mut sticker_meta = raw_content.and_then(extract_sticker_info);
-    if sticker_meta.is_none()
-        && matches!(msg_type.as_str(), "chat.sticker" | "sticker" | "5")
+    let mt_trimmed_lower = msg_type.trim().to_ascii_lowercase();
+    let is_undo = matches!(mt_trimmed_lower.as_str(), "chat.undo" | "undo" | "45" | "20");
+    let is_delete_everyone = matches!(mt_trimmed_lower.as_str(), "chat.delete.everyone" | "-27");
+    let is_tombstone = is_undo || is_delete_everyone;
+
+    let mut sticker_meta = if is_tombstone {
+        None
+    } else {
+        raw_content.and_then(extract_sticker_info)
+    };
+    if !is_tombstone
+        && sticker_meta.is_none()
+        && matches!(mt_trimmed_lower.as_str(), "chat.sticker" | "sticker" | "4" | "36")
     {
         sticker_meta = extract_sticker_info(it);
     }
@@ -2330,20 +2469,23 @@ pub fn parse_chat_message(
         || (!send2me_id.is_empty() && clean_uid_from_hint == send2me_id);
 
     let outer_action = pick_str(it, &["action", "msgAction", "subType"]);
-    let reminder_meta = extract_reminder_meta(raw_content, &msg_type, outer_action.as_deref());
-    let poll_meta = if reminder_meta.is_none() {
+    let reminder_meta = if !is_tombstone {
+        extract_reminder_meta(raw_content, &msg_type, outer_action.as_deref())
+    } else {
+        None
+    };
+    let poll_meta = if !is_tombstone && reminder_meta.is_none() {
         extract_poll_meta(raw_content, &msg_type, outer_action.as_deref())
     } else {
         None
     };
-    let is_undo = matches!(msg_type.as_str(), "chat.undo" | "undo" | "31");
-    let call_meta = if !is_undo && reminder_meta.is_none() && poll_meta.is_none() {
+    let call_meta = if !is_tombstone && reminder_meta.is_none() && poll_meta.is_none() {
         extract_call_meta(raw_content, &msg_type, is_outgoing_hint)
     } else {
         None
     };
     let contact_card_meta =
-        if !is_undo && reminder_meta.is_none() && poll_meta.is_none() && call_meta.is_none() {
+        if !is_tombstone && reminder_meta.is_none() && poll_meta.is_none() && call_meta.is_none() {
             extract_contact_card_meta(raw_content, Some(it), &msg_type, outer_action.as_deref())
         } else {
             None
@@ -2397,6 +2539,9 @@ pub fn parse_chat_message(
                 | "recommended.link"
                 | "recommened.misscall"
                 | "recommened.calltime"
+                | "recommened.calling"
+                | "recommened.receivecall"
+                | "recommened.stickerset"
         );
         if !is_known_non_card {
             let href_host = extract_link_href(raw_content, Some(it))
@@ -2426,7 +2571,7 @@ pub fn parse_chat_message(
             .as_deref()
             .is_some_and(|a| a.to_ascii_lowercase().contains("link"));
 
-    let is_detected_external_link = !is_undo
+    let is_detected_external_link = !is_tombstone
         && reminder_meta.is_none()
         && poll_meta.is_none()
         && call_meta.is_none()
@@ -2439,7 +2584,8 @@ pub fn parse_chat_message(
         msg_type = "chat.link".to_string();
     }
 
-    let (mut attachment_url, mut attachment_name) = if reminder_meta.is_some()
+    let (mut attachment_url, mut attachment_name) = if is_tombstone
+        || reminder_meta.is_some()
         || poll_meta.is_some()
         || call_meta.is_some()
         || contact_card_meta.is_some()
@@ -2451,7 +2597,7 @@ pub fn parse_chat_message(
             .unwrap_or((None, None))
     };
 
-    if is_undo {
+    if is_tombstone {
         sticker_meta = None;
     } else if let Some((ref title, start_time, repeat, ref rid, ref schedule_text)) = reminder_meta {
         msg_type = "chat.reminder".to_string();
@@ -2488,13 +2634,16 @@ pub fn parse_chat_message(
         msg_type = "chat.card".to_string();
         sticker_meta = None;
         attachment_url = None;
-        let meta_obj = serde_json::json!({
+        let mut meta_obj = serde_json::json!({
             "userId": card.user_id,
             "displayName": card.display_name,
             "avatar": card.avatar,
             "phone": card.phone,
             "qrCodeUrl": card.qr_code_url,
         });
+        if !card.oa_short_link.is_empty() {
+            meta_obj["oaShortLink"] = Value::String(card.oa_short_link.clone());
+        }
         attachment_name = Some(format!("teza-card:{meta_obj}"));
     } else if let Some((sid, cid, _)) = sticker_meta {
         msg_type = "chat.sticker".to_string();
@@ -2506,9 +2655,14 @@ pub fn parse_chat_message(
         }
     }
 
-    let is_file_type = matches!(msg_type.as_str(), "chat.file" | "file" | "19" | "share.file");
+    let is_file_type = matches!(
+        msg_type.trim().to_ascii_lowercase().as_str(),
+        "chat.file" | "file" | "19" | "46" | "share.file"
+    );
     let mut text = if is_undo {
         "[Tin nhắn đã thu hồi]".to_string()
+    } else if is_delete_everyone {
+        "[Tin nhắn đã bị xóa]".to_string()
     } else if let Some((ref title, _, _, _, _)) = reminder_meta {
         if title == "Nhắc hẹn" {
             "[Nhắc hẹn]".to_string()
@@ -2538,10 +2692,17 @@ pub fn parse_chat_message(
             }
         }
     } else if let Some(ref card) = contact_card_meta {
-        if card.display_name.is_empty() {
-            "[Danh thiếp]".to_string()
-        } else {
+        if !card.display_name.is_empty()
+            && !card.phone.is_empty()
+            && card.display_name != card.phone
+        {
+            format!("Danh thiếp: {} ({})", card.display_name, card.phone)
+        } else if !card.display_name.is_empty() {
             format!("Danh thiếp: {}", card.display_name)
+        } else if !card.phone.is_empty() {
+            format!("Danh thiếp: {}", card.phone)
+        } else {
+            "[Danh thiếp]".to_string()
         }
     } else if sticker_meta.is_some() {
         "[Nhãn dán]".to_string()
@@ -2571,7 +2732,7 @@ pub fn parse_chat_message(
     let is_link_capable =
         is_link_or_card_msg_type(&mt_lower) || action_looks_like_link || is_detected_external_link;
 
-    if !is_undo && contact_card_meta.is_none() && is_link_capable {
+    if !is_tombstone && contact_card_meta.is_none() && is_link_capable {
         if let Some(link_url) = extract_link_href(raw_content, Some(it)) {
             let is_ecard_non_link = (mt_lower == "chat.ecard" || mt_lower == "ecard")
                 && (matches!(
@@ -2593,18 +2754,20 @@ pub fn parse_chat_message(
 
     if text.is_empty() {
         text = match mt_lower.as_str() {
-            "chat.photo" | "photo" | "2" => "[Hình ảnh]".into(),
-            "chat.gif" | "gif" => "[Ảnh GIF]".into(),
-            "chat.sticker" | "sticker" | "5" => "[Nhãn dán]".into(),
-            "chat.voice" | "voice" | "3" => "[Tin nhắn thoại]".into(),
-            "chat.video" | "video" | "chat.video.msg" | "4" => "[Video]".into(),
-            "chat.file" | "file" | "19" | "share.file" => {
+            "chat.photo" | "photo" | "2" | "32" => "[Hình ảnh]".into(),
+            "chat.gif" | "gif" | "7" | "49" => "[Ảnh GIF]".into(),
+            "chat.sticker" | "sticker" | "4" | "36" => "[Nhãn dán]".into(),
+            "chat.doodle" | "doodle" | "5" | "37" => "[Hình vẽ]".into(),
+            "chat.voice" | "voice" | "3" | "31" => "[Tin nhắn thoại]".into(),
+            "chat.video" | "video" | "chat.video.msg" | "18" | "44" => "[Video]".into(),
+            "chat.file" | "file" | "19" | "46" | "share.file" => {
                 if let Some(ref name) = attachment_name {
                     format!("[Tập tin] {name}")
                 } else {
                     "[Tập tin]".into()
                 }
             }
+            "chat.card" | "card" | "6" | "38" => "[Danh thiếp]".into(),
             "chat.recommended" | "recommended" => {
                 if action_looks_like_link {
                     "[Liên kết]".into()
@@ -2612,11 +2775,12 @@ pub fn parse_chat_message(
                     "[Danh thiếp]".into()
                 }
             }
-            "chat.location" | "chat.location.new" | "43" => "[Vị trí]".into(),
+            "chat.location" | "chat.location.new" | "17" | "43" => "[Vị trí]".into(),
             "chat.poll" => "[Bình chọn]".into(),
             "chat.reminder" => "[Nhắc hẹn]".into(),
             "chat.ecard" => "[Thiệp chúc]".into(),
-            "chat.link" | "link" | "38" | "share.link" => "[Liên kết]".into(),
+            "chat.link" | "link" | "40" | "share.link" => "[Liên kết]".into(),
+            "chat.delete.everyone" | "-27" => "[Tin nhắn đã bị xóa]".into(),
             t if t.ends_with(".link") => "[Liên kết]".into(),
             t if t.starts_with("group.") || t.contains("group.action") => "[Thông báo nhóm]".into(),
             _ if attachment_url.is_some() => "[Hình ảnh / Tệp đính kèm]".into(),
@@ -2624,10 +2788,42 @@ pub fn parse_chat_message(
         };
     }
 
-    let g_msg_id = pick_str(it, &["msgId", "globalMsgId", "realMsgId", "id"])
-        .filter(|s| s != "0");
-    let cli_msg_id = pick_str(it, &["cliMsgId", "clientMsgId", "cMsgID", "cMsgId"])
-        .filter(|s| s != "0");
+    let (g_msg_id, cli_msg_id) = if is_undo {
+        let content_obj = raw_content.and_then(unwrap_json_object);
+        let content_g = content_obj
+            .as_ref()
+            .and_then(|c| {
+                pick_str(
+                    c,
+                    &["globalMsgId", "msgId", "gMsgID", "gMsgId", "realMsgId"],
+                )
+            })
+            .filter(|s| !s.is_empty() && s != "0" && s != "-1");
+        let content_c = content_obj
+            .as_ref()
+            .and_then(|c| {
+                pick_str(
+                    c,
+                    &["cliMsgId", "clientMsgId", "cMsgID", "cMsgId", "cliMsgIdUndo"],
+                )
+            })
+            .filter(|s| !s.is_empty() && s != "0" && s != "-1");
+        if content_g.is_some() || content_c.is_some() {
+            (content_g, content_c)
+        } else {
+            (
+                pick_str(it, &["msgId", "globalMsgId", "realMsgId", "id"])
+                    .filter(|s| !s.is_empty() && s != "0" && s != "-1"),
+                pick_str(it, &["cliMsgId", "clientMsgId", "cMsgID", "cMsgId"])
+                    .filter(|s| !s.is_empty() && s != "0" && s != "-1"),
+            )
+        }
+    } else {
+        (
+            pick_str(it, &["msgId", "globalMsgId", "realMsgId", "id"]).filter(|s| s != "0"),
+            pick_str(it, &["cliMsgId", "clientMsgId", "cMsgID", "cMsgId"]).filter(|s| s != "0"),
+        )
+    };
     let msg_id = g_msg_id.or_else(|| cli_msg_id.clone())?;
     if text.is_empty() && attachment_url.is_none() {
         return None;
@@ -2691,7 +2887,7 @@ pub fn parse_chat_message(
         msg_type,
         ts,
         is_outgoing,
-        is_recalled: is_undo,
+        is_recalled: is_tombstone,
         is_pinned: false,
         quote,
         reactions: extract_reactions(it, my_uid),
@@ -2744,6 +2940,7 @@ pub fn parse_ws_event(ev: &WsEvent, my_uid: &str, send2me_id: &str) -> Vec<WsPar
         if ev.has_chat_message_payload()
             || unwrapped.get("msgs").is_some()
             || unwrapped.get("groupMsgs").is_some()
+            || unwrapped.get("pageMsgs").is_some()
         {
             collect_messages_from_node(&unwrapped, is_group_cmd, my_uid, send2me_id, &mut actions);
         }
@@ -2764,7 +2961,10 @@ pub fn parse_ws_event(ev: &WsEvent, my_uid: &str, send2me_id: &str) -> Vec<WsPar
                 &mut actions,
             );
         }
-    } else if matches!(ev.cmd, CMD_REACTION_PUSH | CMD_REACTION_PULL_GROUP) {
+    } else if matches!(
+        ev.cmd,
+        CMD_REACTION_PUSH | CMD_REACTION_PULL_GROUP | CMD_CTRL_PUSH_CLEAR_REACT
+    ) {
         collect_reactions_from_node(
             &ev.payload,
             ev.cmd == CMD_REACTION_PULL_GROUP,
@@ -2772,6 +2972,11 @@ pub fn parse_ws_event(ev: &WsEvent, my_uid: &str, send2me_id: &str) -> Vec<WsPar
             send2me_id,
             &mut actions,
         );
+        if ev.cmd == CMD_CTRL_PUSH_CLEAR_REACT {
+            let unwrapped = unwrap_json_value(data);
+            collect_clear_unreads_from_node(&unwrapped, false, my_uid, send2me_id, &mut actions);
+            collect_controls_from_node(&ev.payload, my_uid, send2me_id, &mut actions);
+        }
     } else if ev.cmd == CMD_CTRL_PULL_610 {
         collect_reactions_from_node(&ev.payload, false, my_uid, send2me_id, &mut actions);
         collect_controls_from_node(&ev.payload, my_uid, send2me_id, &mut actions);
@@ -2822,6 +3027,12 @@ pub fn parse_ws_event(ev: &WsEvent, my_uid: &str, send2me_id: &str) -> Vec<WsPar
         }
         for voip_ev in extract_voip_controls(&ev.payload) {
             actions.push(WsParsedAction::Voip(voip_ev));
+        }
+        for photo_ev in extract_photo_success_controls(&ev.payload) {
+            actions.push(WsParsedAction::PhotoUploadDone(photo_ev));
+        }
+        for voice_ev in extract_voice_done_controls(&ev.payload) {
+            actions.push(WsParsedAction::VoiceUploadDone(voice_ev));
         }
         for (file_id, file_url) in extract_file_done_controls(&ev.payload) {
             actions.push(WsParsedAction::FileUploadDone { file_id, file_url });
@@ -3057,8 +3268,8 @@ fn collect_clear_unreads_from_node(
     }
 }
 
-fn extract_seen_uids(item: &Value) -> Option<Vec<String>> {
-    let raw = item.get("seenUids").or_else(|| item.get("seen_uids"))?;
+fn extract_receipt_uids(item: &Value, keys: &[&str]) -> Option<Vec<String>> {
+    let raw = keys.iter().find_map(|k| item.get(*k))?;
     let unwrapped = unwrap_json_value(raw);
     let arr = unwrapped.as_array()?;
     if arr.is_empty() {
@@ -3081,6 +3292,10 @@ fn extract_seen_uids(item: &Value) -> Option<Vec<String>> {
     } else {
         Some(out)
     }
+}
+
+fn extract_seen_uids(item: &Value) -> Option<Vec<String>> {
+    extract_receipt_uids(item, &["seenUids", "seen_uids"])
 }
 
 fn parse_receipt_item(
@@ -3112,6 +3327,9 @@ fn parse_receipt_item(
 
     let is_self_flag = has_truthy_self_flag(item);
     let seen_uids = extract_seen_uids(item);
+    let delivered_uids = extract_receipt_uids(item, &["deliveredUids", "delivered_uids"]);
+    let item_seen_flag = item.get("seen").is_some_and(value_as_bool_flag);
+    let is_seen = is_seen || item_seen_flag;
     let last_msg_id = pick_receipt_last_msg_id(item);
 
     if is_group {
@@ -3127,6 +3345,10 @@ fn parse_receipt_item(
         }
 
         let (has_self, has_peer) = if let Some(ref uids) = seen_uids {
+            let self_in_list = uids.iter().any(|u| is_self_receipt_uid(u, my_uid));
+            let peer_in_list = uids.iter().any(|u| is_peer_receipt_uid(u, my_uid));
+            (is_self_flag || self_in_list, peer_in_list)
+        } else if let Some(ref uids) = delivered_uids {
             let self_in_list = uids.iter().any(|u| is_self_receipt_uid(u, my_uid));
             let peer_in_list = uids.iter().any(|u| is_peer_receipt_uid(u, my_uid));
             (is_self_flag || self_in_list, peer_in_list)
@@ -3156,6 +3378,12 @@ fn parse_receipt_item(
         return;
     }
 
+    let delivered_peer_uid = delivered_uids.as_ref().and_then(|uids| {
+        uids.iter()
+            .map(|u| clean_bare_uid(u))
+            .find(|u| is_peer_receipt_uid(u, my_uid))
+    });
+
     // Direct 1-1 receipt
     if let Some(ref uids) = seen_uids {
         let Some(thread_id) = [
@@ -3173,7 +3401,13 @@ fn parse_receipt_item(
         .filter_map(|k| pick_str(item, &[k]))
         .map(|s| clean_bare_uid(&s))
         .find(|s| is_peer_receipt_uid(s, my_uid))
-        .or_else(|| extract_thread_id(item, false, my_uid, send2me_id).map(|(t, _)| t)) else {
+        .or_else(|| extract_thread_id(item, false, my_uid, send2me_id).map(|(t, _)| t))
+        .or_else(|| delivered_peer_uid.clone())
+        .or_else(|| {
+            uids.iter()
+                .map(|u| clean_bare_uid(u))
+                .find(|u| is_peer_receipt_uid(u, my_uid))
+        }) else {
             return;
         };
         let has_self = is_self_flag || uids.iter().any(|u| is_self_receipt_uid(u, my_uid));
@@ -3217,6 +3451,7 @@ fn parse_receipt_item(
         .filter_map(|k| pick_str(item, &[k]))
         .map(|s| clean_bare_uid(&s))
         .find(|s| is_peer_receipt_uid(s, my_uid))
+        .or(delivered_peer_uid)
         .or_else(|| {
             if !send2me_id.is_empty() {
                 let id_to = pick_str(item, &["idTo", "toid", "toId"])
@@ -3256,7 +3491,8 @@ fn parse_receipt_item(
     .filter_map(|k| pick_str(item, &[k]))
     .map(|s| clean_bare_uid(&s))
     .find(|s| is_peer_receipt_uid(s, my_uid))
-    .or_else(|| extract_thread_id(item, false, my_uid, send2me_id).map(|(t, _)| t)) else {
+    .or_else(|| extract_thread_id(item, false, my_uid, send2me_id).map(|(t, _)| t))
+    .or(delivered_peer_uid) else {
         return;
     };
 
@@ -3348,6 +3584,7 @@ fn collect_messages_from_node_inner(
         ("strangerMsgs", false),
         ("strangers", false),
         ("otherMsgs", false),
+        ("pageMsgs", false),
         ("lastMsgs", in_group_bucket),
         ("groupMsgs", true),
     ] {
@@ -3405,10 +3642,149 @@ fn is_reaction_message_item(item: &Value) -> bool {
         return true;
     }
     if let Some(content) = item.get("content").and_then(unwrap_json_object) {
-        return content.get("rMsg").is_some()
-            && (content.get("rIcon").is_some() || content.get("rType").is_some());
+        if content.get("rMsg").is_some()
+            && (content.get("rIcon").is_some() || content.get("rType").is_some())
+        {
+            return true;
+        }
+        if content
+            .get("params")
+            .and_then(unwrap_json_object)
+            .is_some_and(|params| {
+                params.get("rMsg").is_some()
+                    && (params.get("rIcon").is_some() || params.get("rType").is_some())
+            })
+        {
+            return true;
+        }
     }
     false
+}
+
+fn parse_chat_delete_item(
+    item: &Value,
+    in_group_bucket: bool,
+    my_uid: &str,
+    send2me_id: &str,
+    out: &mut Vec<WsParsedAction>,
+) {
+    let outer_group = in_group_bucket
+        || is_group_flag(item)
+        || item.get("grid").is_some()
+        || item.get("groupId").is_some();
+    let Some(raw_content) = item.get("content") else {
+        return;
+    };
+    let unwrapped = unwrap_json_value(raw_content);
+    let entries: Vec<Value> = match unwrapped {
+        Value::Array(arr) => arr
+            .into_iter()
+            .filter_map(|v| unwrap_json_object(&v))
+            .collect(),
+        Value::Object(_) => vec![unwrapped],
+        _ => Vec::new(),
+    };
+    let outer_ts = item
+        .get("ts")
+        .and_then(parse_json_i64)
+        .filter(|&t| t > 0)
+        .map(normalize_ts_ms);
+
+    for del in entries {
+        let del_type = del.get("type").and_then(parse_json_i64);
+        let is_group = outer_group
+            || is_group_flag(&del)
+            || del.get("grid").is_some()
+            || del.get("groupId").is_some()
+            || matches!(del_type, Some(3 | 4));
+
+        let thread_id = if is_group {
+            pick_str(
+                &del,
+                &[
+                    "grid",
+                    "groupId",
+                    "uidTo",
+                    "destId",
+                    "idTo",
+                    "toid",
+                    "toId",
+                    "threadId",
+                    "conversId",
+                ],
+            )
+            .map(|s| clean_group_id(&s).to_string())
+            .filter(|s| !s.is_empty() && s != "0" && s != "-1")
+            .or_else(|| extract_thread_id(item, true, my_uid, send2me_id).map(|(t, _)| t))
+        } else {
+            let uid_to = pick_str(&del, &["uidTo", "idTo", "destId", "toid", "toId"])
+                .map(|s| clean_bare_uid(&s))
+                .unwrap_or_default();
+            let uid_from = pick_str(&del, &["uidFrom", "fromUid", "ownerId"])
+                .map(|s| clean_bare_uid(&s))
+                .unwrap_or_default();
+            if !send2me_id.is_empty()
+                && (uid_to == send2me_id
+                    || uid_from == send2me_id
+                    || (uid_to == "0" && uid_from == "0"))
+            {
+                Some(send2me_id.to_string())
+            } else if !uid_to.is_empty()
+                && uid_to != "0"
+                && uid_to != "-1"
+                && (my_uid.is_empty() || !is_self_uid(&uid_to, my_uid))
+            {
+                Some(uid_to)
+            } else if !uid_from.is_empty()
+                && uid_from != "0"
+                && uid_from != "-1"
+                && (my_uid.is_empty() || !is_self_uid(&uid_from, my_uid))
+            {
+                Some(uid_from)
+            } else {
+                extract_thread_id(item, false, my_uid, send2me_id).map(|(t, _)| t)
+            }
+        };
+        let Some(thread_id) = thread_id.filter(|s| !s.is_empty() && s != "0" && s != "-1") else {
+            continue;
+        };
+
+        let action_type = del.get("actionType").and_then(parse_json_i64).unwrap_or(0);
+        let for_everyone = action_type == 1;
+        let msg_id = pick_str(&del, &["globalDelMsgId", "globalMsgId", "msgId"])
+            .filter(|s| !s.is_empty() && s != "0" && s != "-1");
+        let cli_msg_id = pick_str(&del, &["clientDelMsgId", "cliMsgId", "clientMsgId"])
+            .filter(|s| !s.is_empty() && s != "0" && s != "-1");
+
+        match del_type {
+            Some(2 | 4) => {
+                let delete_before_ts = del
+                    .get("msgDelTime")
+                    .or_else(|| del.get("ts"))
+                    .and_then(parse_json_i64)
+                    .filter(|&t| t > 0)
+                    .map(normalize_ts_ms)
+                    .or(outer_ts);
+                out.push(WsParsedAction::Deleted {
+                    thread_id,
+                    msg_id: None,
+                    cli_msg_id: None,
+                    for_everyone,
+                    delete_before_ts,
+                });
+            }
+            Some(1 | 3) | None if msg_id.is_some() || cli_msg_id.is_some() => {
+                out.push(WsParsedAction::Deleted {
+                    thread_id,
+                    msg_id,
+                    cli_msg_id,
+                    for_everyone,
+                    delete_before_ts: None,
+                });
+            }
+            _ => {}
+        }
+    }
 }
 
 fn push_single_item(
@@ -3425,6 +3801,13 @@ fn push_single_item(
     } else {
         item
     };
+    if normalize_msg_type(effective)
+        .trim()
+        .eq_ignore_ascii_case("chat.delete")
+    {
+        parse_chat_delete_item(effective, in_group_bucket, my_uid, send2me_id, out);
+        return;
+    }
     if is_reaction_message_item(effective) {
         parse_reaction_item(effective, in_group_bucket, my_uid, send2me_id, out);
         return;
@@ -3436,10 +3819,12 @@ fn push_single_item(
         return;
     }
     if let Some(msg) = parse_chat_message(effective, None, my_uid, send2me_id, in_group_bucket) {
-        if msg.is_recalled {
+        let mt_low = msg.msg_type.trim().to_ascii_lowercase();
+        if msg.is_recalled && !matches!(mt_low.as_str(), "chat.delete.everyone" | "-27") {
             out.push(WsParsedAction::Recalled {
                 thread_id: msg.thread_id,
                 msg_id: msg.msg_id,
+                cli_msg_id: msg.cli_msg_id,
             });
         } else {
             out.push(WsParsedAction::Message(Box::new(msg)));
@@ -3498,7 +3883,19 @@ pub(crate) fn parse_reaction_item(
         || item.get("groupId").is_some();
 
     let content_obj = item.get("content").and_then(unwrap_json_object);
-    let src = content_obj.as_ref().unwrap_or(item);
+    let content_params = content_obj
+        .as_ref()
+        .and_then(|c| c.get("params"))
+        .and_then(unwrap_json_object);
+    let src = if let Some(ref p) = content_params {
+        if p.get("rMsg").is_some() || p.get("rIcon").is_some() || p.get("rType").is_some() {
+            p
+        } else {
+            content_obj.as_ref().unwrap_or(item)
+        }
+    } else {
+        content_obj.as_ref().unwrap_or(item)
+    };
 
     let uid_from = pick_str(item, &["uidFrom", "fromUid", "fromId", "senderId"])
         .or_else(|| {
@@ -3558,9 +3955,12 @@ pub(crate) fn parse_reaction_item(
 
     let r_type = src
         .get("rType")
+        .or_else(|| content_obj.as_ref().and_then(|c| c.get("rType")))
         .or_else(|| item.get("rType"))
         .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()));
-    let raw_icon = pick_raw_icon_str(src).or_else(|| pick_raw_icon_str(item));
+    let raw_icon = pick_raw_icon_str(src)
+        .or_else(|| content_obj.as_ref().and_then(pick_raw_icon_str))
+        .or_else(|| pick_raw_icon_str(item));
     let is_remove_icon = raw_icon.as_deref().is_some_and(|s| {
         matches!(
             s.trim().to_ascii_lowercase().as_str(),
@@ -3577,7 +3977,11 @@ pub(crate) fn parse_reaction_item(
         return;
     }
 
-    if let Some(raw_r_msg) = src.get("rMsg").or_else(|| item.get("rMsg")) {
+    if let Some(raw_r_msg) = src
+        .get("rMsg")
+        .or_else(|| content_obj.as_ref().and_then(|c| c.get("rMsg")))
+        .or_else(|| item.get("rMsg"))
+    {
         let unwrapped_r_msg = unwrap_json_value(raw_r_msg);
         let entries: Vec<&Value> = match &unwrapped_r_msg {
             Value::Array(arr) => arr.iter().collect(),
@@ -3607,9 +4011,19 @@ pub(crate) fn parse_reaction_item(
 
     // Flat legacy control reaction item without `rMsg` array
     let g_id = pick_str(src, &["globalMsgId", "gMsgID", "gMsgId", "msgId"])
+        .or_else(|| {
+            content_obj
+                .as_ref()
+                .and_then(|c| pick_str(c, &["globalMsgId", "gMsgID", "gMsgId", "msgId"]))
+        })
         .or_else(|| pick_str(item, &["globalMsgId", "gMsgID", "gMsgId", "msgId"]))
         .filter(|s| s != "0");
     let c_id = pick_str(src, &["cMsgID", "cMsgId", "cliMsgId", "clientMsgId"])
+        .or_else(|| {
+            content_obj
+                .as_ref()
+                .and_then(|c| pick_str(c, &["cMsgID", "cMsgId", "cliMsgId", "clientMsgId"]))
+        })
         .or_else(|| pick_str(item, &["cMsgID", "cMsgId", "cliMsgId", "clientMsgId"]))
         .filter(|s| s != "0");
     if let Some(primary_id) = g_id.or_else(|| c_id.clone()) {
@@ -3767,11 +4181,57 @@ pub fn extract_voip_controls(node: &Value) -> Vec<VoipControlEvent> {
         .collect()
 }
 
-/// Parse a single control entry carrying Zalo's async upload completion event (`act_type == "file_done"`).
+fn clean_ctrl_url(raw: Option<String>) -> String {
+    let Some(s) = raw else {
+        return String::new();
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains(r"\/") {
+        trimmed.replace(r"\/", "/")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn pick_u64_field(node: &Value, keys: &[&str]) -> u64 {
+    for key in keys {
+        if let Some(val) = node.get(*key) {
+            if let Some(n) = val
+                .as_u64()
+                .or_else(|| val.as_i64().filter(|&x| x >= 0).map(|x| x as u64))
+                .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            {
+                return n;
+            }
+        }
+    }
+    0
+}
+
+fn collect_control_items(node: &Value) -> Vec<&Value> {
+    let mut items: Vec<&Value> = Vec::new();
+    let inner = unwrap_control_container(node);
+    if let Some(arr) = inner.get("controls").and_then(Value::as_array) {
+        items.extend(arr.iter());
+    } else if let Some(arr) = inner.get("actions").and_then(Value::as_array) {
+        items.extend(arr.iter());
+    } else if let Some(arr) = inner.as_array() {
+        items.extend(arr.iter());
+    } else if inner.is_object() {
+        items.push(inner);
+    }
+    items
+}
+
+/// Parse a single control entry carrying Zalo's async upload completion event
+/// (`act_type == "file_done"` or `act_type == "video_done"`).
 ///
 /// Zalo pushes this on WebSocket `cmd=601, sub_cmd=0` after assembling chunks uploaded via
-/// `/api/*/asyncfile/upload`:
-/// `{ "content": { "act_type": "file_done", "fileId": "123...", "data": { "url": "https://..." } } }`
+/// `/api/*/asyncfile/upload` or `/api/*/video/file/upload`:
+/// `{ "content": { "act_type": "file_done"|"video_done", "fileId": "123...", "data": { "url": "https://..." } } }`
 /// (where `content` and/or `data` may be JSON-stringified strings and `fileId` may be string or numeric).
 pub fn parse_file_done_control_item(item: &Value) -> Option<(String, String)> {
     let content_obj = item.get("content").and_then(unwrap_json_object);
@@ -3779,7 +4239,7 @@ pub fn parse_file_done_control_item(item: &Value) -> Option<(String, String)> {
         .as_ref()
         .and_then(|c| pick_str_only(c, &["act_type", "type"]))
         .or_else(|| pick_str_only(item, &["act_type", "type"]))?;
-    if !act_type.eq_ignore_ascii_case("file_done") {
+    if !act_type.eq_ignore_ascii_case("file_done") && !act_type.eq_ignore_ascii_case("video_done") {
         return None;
     }
 
@@ -3805,34 +4265,193 @@ pub fn parse_file_done_control_item(item: &Value) -> Option<(String, String)> {
         })
         .or_else(|| pick_str(item, &["url", "fileUrl", "file_url", "href"]))?;
 
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
+    let clean_url = clean_ctrl_url(Some(raw_url));
+    if clean_url.is_empty() {
         return None;
     }
-    let clean_url = if trimmed.contains(r"\/") {
-        trimmed.replace(r"\/", "/")
-    } else {
-        trimmed.to_string()
-    };
     Some((file_id, clean_url))
 }
 
-/// Extract all `act_type == "file_done"` upload completion events from a WebSocket control payload.
+/// Extract all `act_type == "file_done"` / `"video_done"` upload completion events from a WebSocket control payload.
 pub fn extract_file_done_controls(node: &Value) -> Vec<(String, String)> {
-    let mut items: Vec<&Value> = Vec::new();
-    let inner = unwrap_control_container(node);
-    if let Some(arr) = inner.get("controls").and_then(Value::as_array) {
-        items.extend(arr.iter());
-    } else if let Some(arr) = inner.get("actions").and_then(Value::as_array) {
-        items.extend(arr.iter());
-    } else if let Some(arr) = inner.as_array() {
-        items.extend(arr.iter());
-    } else if inner.is_object() {
-        items.push(inner);
-    }
-    items
+    collect_control_items(node)
         .into_iter()
         .filter_map(parse_file_done_control_item)
+        .collect()
+}
+
+/// Parse a single control entry carrying Zalo's async photo upload completion event
+/// (`act_type == "photo_success"`, `act == "photo"`).
+///
+/// Mirrors Zalo PC 26.11.12 `_processPhotoAsyncSuccessEvent`:
+/// `thumb = thumb || hd || org`, `org = org || hd || thumb`, `hd = hd || org || thumb`.
+pub fn parse_photo_success_control_item(item: &Value) -> Option<PhotoUploadDoneEvent> {
+    let content_obj = item.get("content").and_then(unwrap_json_object);
+    let act_type = content_obj
+        .as_ref()
+        .and_then(|c| pick_str_only(c, &["act_type", "type"]))
+        .or_else(|| pick_str_only(item, &["act_type", "type"]))?;
+    if !act_type.eq_ignore_ascii_case("photo_success") {
+        return None;
+    }
+
+    if content_obj
+        .as_ref()
+        .and_then(|c| pick_str_only(c, &["act", "action"]))
+        .or_else(|| pick_str_only(item, &["act", "action"]))
+        .is_some_and(|act| !act.eq_ignore_ascii_case("photo"))
+    {
+        return None;
+    }
+
+    let data_node = content_obj
+        .as_ref()
+        .and_then(|c| c.get("data"))
+        .or_else(|| item.get("data"))
+        .map(unwrap_json_value)
+        .unwrap_or(Value::Null);
+
+    let photo_id = content_obj
+        .as_ref()
+        .and_then(|c| pick_str(c, &["fileId", "photoId", "file_id", "photo_id"]))
+        .or_else(|| pick_str(&data_node, &["fileId", "photoId", "file_id", "photo_id"]))
+        .or_else(|| pick_str(item, &["fileId", "photoId", "file_id", "photo_id"]))
+        .filter(|id| !id.is_empty() && id != "-1" && id != "0")?;
+
+    let raw_thumb = pick_str(&data_node, &["thumb", "thumbUrl", "thumb_url"]).or_else(|| {
+        content_obj
+            .as_ref()
+            .and_then(|c| pick_str(c, &["thumb", "thumbUrl", "thumb_url"]))
+    });
+    let raw_org = pick_str(
+        &data_node,
+        &["org", "normalUrl", "oriUrl", "normal_url", "ori_url"],
+    )
+    .or_else(|| {
+        content_obj
+            .as_ref()
+            .and_then(|c| pick_str(c, &["org", "normalUrl", "oriUrl", "normal_url", "ori_url"]))
+    });
+    let raw_hd = pick_str(&data_node, &["hd", "hdUrl", "hd_url"]).or_else(|| {
+        content_obj
+            .as_ref()
+            .and_then(|c| pick_str(c, &["hd", "hdUrl", "hd_url"]))
+    });
+
+    let mut thumb_url = clean_ctrl_url(raw_thumb);
+    let mut org_url = clean_ctrl_url(raw_org);
+    let mut hd_url = clean_ctrl_url(raw_hd);
+
+    // Apply Zalo PC `_processPhotoAsyncSuccessEvent` fallback chain:
+    // thumb = thumb || hd || org; org = org || hd || thumb; hd = hd || org || thumb
+    if thumb_url.is_empty() {
+        thumb_url = if !hd_url.is_empty() {
+            hd_url.clone()
+        } else {
+            org_url.clone()
+        };
+    }
+    if org_url.is_empty() {
+        org_url = if !hd_url.is_empty() {
+            hd_url.clone()
+        } else {
+            thumb_url.clone()
+        };
+    }
+    if hd_url.is_empty() {
+        hd_url = if !org_url.is_empty() {
+            org_url.clone()
+        } else {
+            thumb_url.clone()
+        };
+    }
+
+    if thumb_url.is_empty() || org_url.is_empty() || hd_url.is_empty() {
+        return None;
+    }
+
+    let thumb_size = pick_u64_field(&data_node, &["thumbSize", "thumb_size"]);
+    let file_size = pick_u64_field(&data_node, &["fileSize", "file_size"]);
+    let hd_size = pick_u64_field(&data_node, &["hdSize", "hd_size"]);
+
+    Some(PhotoUploadDoneEvent {
+        photo_id,
+        thumb_url,
+        org_url,
+        hd_url,
+        thumb_size,
+        file_size,
+        hd_size,
+    })
+}
+
+/// Extract all `act_type == "photo_success"` upload completion events from a WebSocket control payload.
+pub fn extract_photo_success_controls(node: &Value) -> Vec<PhotoUploadDoneEvent> {
+    collect_control_items(node)
+        .into_iter()
+        .filter_map(parse_photo_success_control_item)
+        .collect()
+}
+
+/// Parse a single control entry carrying Zalo's async voice upload completion event
+/// (`act_type == "voice_aac_success"`).
+///
+/// Mirrors Zalo PC 26.11.12 `_processVoiceAsyncDoneEvent` (`VOICE_TYPE = { AMR: 5, AAC: 6 }`).
+pub fn parse_voice_done_control_item(item: &Value) -> Option<VoiceUploadDoneEvent> {
+    let content_obj = item.get("content").and_then(unwrap_json_object);
+    let act_type = content_obj
+        .as_ref()
+        .and_then(|c| pick_str_only(c, &["act_type", "type"]))
+        .or_else(|| pick_str_only(item, &["act_type", "type"]))?;
+    if !act_type.eq_ignore_ascii_case("voice_aac_success") {
+        return None;
+    }
+
+    let data_node = content_obj
+        .as_ref()
+        .and_then(|c| c.get("data"))
+        .or_else(|| item.get("data"))
+        .map(unwrap_json_value)
+        .unwrap_or(Value::Null);
+
+    let file_id = content_obj
+        .as_ref()
+        .and_then(|c| pick_str(c, &["fileId", "file_id"]))
+        .or_else(|| pick_str(&data_node, &["fileId", "file_id"]))
+        .or_else(|| pick_str(item, &["fileId", "file_id"]))
+        .filter(|id| !id.is_empty() && id != "-1" && id != "0")?;
+
+    let amr_url = clean_ctrl_url(
+        pick_str(&data_node, &["5", "amr", "amrUrl", "amr_url"]).or_else(|| {
+            content_obj
+                .as_ref()
+                .and_then(|c| pick_str(c, &["5", "amr", "amrUrl", "amr_url"]))
+        }),
+    );
+    let aac_url = clean_ctrl_url(
+        pick_str(&data_node, &["6", "aac", "aacUrl", "aac_url"]).or_else(|| {
+            content_obj
+                .as_ref()
+                .and_then(|c| pick_str(c, &["6", "aac", "aacUrl", "aac_url"]))
+        }),
+    );
+
+    if amr_url.is_empty() && aac_url.is_empty() {
+        return None;
+    }
+
+    Some(VoiceUploadDoneEvent {
+        file_id,
+        amr_url,
+        aac_url,
+    })
+}
+
+/// Extract all `act_type == "voice_aac_success"` upload completion events from a WebSocket control payload.
+pub fn extract_voice_done_controls(node: &Value) -> Vec<VoiceUploadDoneEvent> {
+    collect_control_items(node)
+        .into_iter()
+        .filter_map(parse_voice_done_control_item)
         .collect()
 }
 
@@ -4263,6 +4882,223 @@ fn parse_social_control_event(
     None
 }
 
+fn strip_zalo_conv_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = if let Some(rest) = trimmed.strip_prefix("group_") {
+        rest
+    } else if let Some(rest) = trimmed
+        .strip_prefix('g')
+        .or_else(|| trimmed.strip_prefix('G'))
+        .or_else(|| trimmed.strip_prefix('u'))
+        .or_else(|| trimmed.strip_prefix('U'))
+    {
+        if !rest.is_empty() {
+            rest
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    stripped.split('_').next().unwrap_or(stripped).trim().to_string()
+}
+
+fn push_unique_clean_conv_id(raw: &str, out: &mut Vec<String>) {
+    let cleaned = strip_zalo_conv_prefix(raw);
+    if !cleaned.is_empty() && cleaned != "0" && cleaned != "-1" && !out.contains(&cleaned) {
+        out.push(cleaned);
+    }
+}
+
+fn collect_conv_ids_from_array(val: &Value, keys: &[&str], out: &mut Vec<String>) {
+    let unwrapped = unwrap_json_value(val);
+    let Some(arr) = unwrapped.as_array() else {
+        return;
+    };
+    for entry in arr {
+        match entry {
+            Value::String(s) => push_unique_clean_conv_id(s, out),
+            Value::Number(n) => push_unique_clean_conv_id(&n.to_string(), out),
+            Value::Object(_) => {
+                if let Some(id) = pick_str(entry, keys) {
+                    push_unique_clean_conv_id(&id, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn with_ctrl_sub_act(data_node: &Value, sub_act: &str) -> Value {
+    if sub_act.is_empty() {
+        return data_node.clone();
+    }
+    match data_node {
+        Value::Object(map) if !map.contains_key("act") => {
+            let mut cloned = map.clone();
+            cloned.insert("act".to_string(), Value::String(sub_act.to_string()));
+            Value::Object(cloned)
+        }
+        _ => data_node.clone(),
+    }
+}
+
+fn parse_thread_sync_control_event(
+    act_type: &str,
+    sub_act: &str,
+    data_node: &Value,
+    outer_item: &Value,
+    my_uid: &str,
+) -> Option<WsParsedAction> {
+    let resolved_sub = if !sub_act.is_empty() {
+        sub_act.to_string()
+    } else {
+        data_node
+            .get("act")
+            .or_else(|| data_node.get("action"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+
+    match act_type {
+        "group" => {
+            let kind = match resolved_sub.as_str() {
+                "update" => "group_update",
+                "update_avatar" => "group_update_avatar",
+                "update_setting" => "group_update_setting",
+                "group_type" => "group_type",
+                "invite_multi" => "group_invite_multi",
+                "remove_multi" => "group_remove_multi",
+                "new_pin_topic" => "group_new_pin_topic",
+                "update_topic" => "group_update_topic",
+                "unpin_topic" => "group_unpin_topic",
+                "remove_topic" => "group_remove_topic",
+                _ => return None,
+            };
+            let mut thread_ids = Vec::new();
+            let gid_keys = ["groupId", "grid", "group_id", "id"];
+            for list_key in ["groupIds", "group_ids", "groups", "listGroup", "items"] {
+                if let Some(arr_val) = data_node.get(list_key) {
+                    collect_conv_ids_from_array(arr_val, &gid_keys, &mut thread_ids);
+                }
+            }
+            if thread_ids.is_empty() {
+                let topic_obj = data_node.get("topic").and_then(unwrap_json_object);
+                let outer_content = outer_item.get("content").and_then(unwrap_json_object);
+                if let Some(raw_gid) = pick_str(data_node, &gid_keys)
+                    .or_else(|| topic_obj.as_ref().and_then(|t| pick_str(t, &gid_keys)))
+                    .or_else(|| outer_content.as_ref().and_then(|c| pick_str(c, &gid_keys)))
+                    .or_else(|| pick_str(outer_item, &gid_keys))
+                {
+                    let gid = clean_group_id(&raw_gid).to_string();
+                    if !gid.is_empty() && gid != "0" && gid != "-1" {
+                        thread_ids.push(gid);
+                    }
+                }
+            }
+            if thread_ids.is_empty()
+                && !matches!(resolved_sub.as_str(), "invite_multi" | "remove_multi")
+            {
+                return None;
+            }
+            Some(WsParsedAction::ThreadSync {
+                kind: kind.to_string(),
+                thread_ids,
+                payload: with_ctrl_sub_act(data_node, &resolved_sub),
+            })
+        }
+        "pinned_convers" => {
+            let mut thread_ids = Vec::new();
+            let id_keys = ["id", "convId", "conversId", "threadId", "uid", "grid"];
+            for key in ["pinIds", "pin_ids", "conversations", "convs", "items"] {
+                if let Some(raw) = data_node.get(key) {
+                    collect_conv_ids_from_array(raw, &id_keys, &mut thread_ids);
+                }
+            }
+            Some(WsParsedAction::ThreadSync {
+                kind: "pinned_convers".to_string(),
+                thread_ids,
+                payload: with_ctrl_sub_act(data_node, &resolved_sub),
+            })
+        }
+        "mute" => {
+            if !resolved_sub.is_empty() && !matches!(resolved_sub.as_str(), "set" | "unset") {
+                return None;
+            }
+            let mut thread_ids = Vec::new();
+            if let Some(raw_id) = pick_str(
+                data_node,
+                &["toId", "toid", "idTo", "groupId", "grid", "threadId", "conversId", "id"],
+            ) {
+                let mute_type = data_node.get("muteType").and_then(parse_json_i64);
+                let cleaned = if mute_type.is_some_and(|t| t != 1)
+                    || raw_id.starts_with("group_")
+                    || raw_id.starts_with('g')
+                    || raw_id.starts_with('G')
+                {
+                    clean_group_id(&raw_id).to_string()
+                } else {
+                    clean_bare_uid(&raw_id)
+                };
+                if !cleaned.is_empty() && cleaned != "0" && cleaned != "-1" {
+                    thread_ids.push(cleaned);
+                }
+            }
+            let kind = match resolved_sub.as_str() {
+                "set" => "mute_set",
+                "unset" => "mute_unset",
+                _ => "mute",
+            };
+            Some(WsParsedAction::ThreadSync {
+                kind: kind.to_string(),
+                thread_ids,
+                payload: with_ctrl_sub_act(data_node, &resolved_sub),
+            })
+        }
+        "archived_chat" => {
+            let mut thread_ids = Vec::new();
+            let id_keys = ["id", "convId", "conversId", "threadId", "uid", "grid"];
+            for key in ["items", "conversations", "convs", "threads"] {
+                if let Some(raw) = data_node.get(key) {
+                    collect_conv_ids_from_array(raw, &id_keys, &mut thread_ids);
+                }
+            }
+            Some(WsParsedAction::ThreadSync {
+                kind: "archived_chat".to_string(),
+                thread_ids,
+                payload: with_ctrl_sub_act(data_node, &resolved_sub),
+            })
+        }
+        "hidden_chat" => {
+            let mut thread_ids = Vec::new();
+            let id_keys = ["id", "convId", "conversId", "threadId", "uid", "grid", "userId", "groupId"];
+            for key in ["add_items", "addItems", "del_items", "delItems", "items", "threads"] {
+                if let Some(raw) = data_node.get(key) {
+                    collect_conv_ids_from_array(raw, &id_keys, &mut thread_ids);
+                }
+            }
+            Some(WsParsedAction::ThreadSync {
+                kind: "hidden_chat".to_string(),
+                thread_ids,
+                payload: with_ctrl_sub_act(data_node, &resolved_sub),
+            })
+        }
+        "alias" | "profile" => {
+            let mut thread_ids = Vec::new();
+            if let Some(uid) = extract_social_peer_uid(data_node, my_uid) {
+                thread_ids.push(uid);
+            }
+            Some(WsParsedAction::ThreadSync {
+                kind: act_type.to_string(),
+                thread_ids,
+                payload: with_ctrl_sub_act(data_node, &resolved_sub),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn collect_controls_from_node(
     node: &Value,
     my_uid: &str,
@@ -4293,6 +5129,14 @@ fn collect_controls_from_node(
             out.push(WsParsedAction::Voip(voip_ev));
             continue;
         }
+        if let Some(photo_ev) = parse_photo_success_control_item(item) {
+            out.push(WsParsedAction::PhotoUploadDone(photo_ev));
+            continue;
+        }
+        if let Some(voice_ev) = parse_voice_done_control_item(item) {
+            out.push(WsParsedAction::VoiceUploadDone(voice_ev));
+            continue;
+        }
         if let Some((file_id, file_url)) = parse_file_done_control_item(item) {
             out.push(WsParsedAction::FileUploadDone { file_id, file_url });
             continue;
@@ -4309,11 +5153,28 @@ fn collect_controls_from_node(
                 parse_social_control_event(&act_type, &sub_act, &data_node, my_uid)
             {
                 out.push(social_action);
+            } else if let Some(sync_action) =
+                parse_thread_sync_control_event(&act_type, &sub_act, &data_node, item, my_uid)
+            {
+                out.push(sync_action);
             }
             continue;
         }
-        let effective_act = if matches!(act_type.as_str(), "unread_mark" | "convers" | "conv")
-            && !sub_act.is_empty()
+        if matches!(
+            act_type.as_str(),
+            "pinned_convers" | "mute" | "archived_chat" | "hidden_chat" | "alias" | "profile"
+        ) {
+            if let Some(sync_action) =
+                parse_thread_sync_control_event(&act_type, &sub_act, &data_node, item, my_uid)
+            {
+                out.push(sync_action);
+            }
+            continue;
+        }
+        let effective_act = if matches!(
+            act_type.as_str(),
+            "mark_unread" | "unread_mark" | "convers" | "conv"
+        ) && !sub_act.is_empty()
         {
             match sub_act.as_str() {
                 "remove"
@@ -4338,13 +5199,21 @@ fn collect_controls_from_node(
         };
 
         if effective_act == "undo_msg" || effective_act == "undo" {
+            let g_mid = pick_str(&data_node, &["globalMsgId", "msgId", "gMsgID", "gMsgId"])
+                .filter(|s| !s.is_empty() && s != "0" && s != "-1");
+            let c_mid = pick_str(
+                &data_node,
+                &["cliMsgId", "clientMsgId", "cMsgID", "cMsgId", "cliMsgIdUndo"],
+            )
+            .filter(|s| !s.is_empty() && s != "0" && s != "-1");
             if let (Some((tid, _)), Some(mid)) = (
                 extract_thread_id(&data_node, false, my_uid, send2me_id),
-                pick_str(&data_node, &["globalMsgId", "msgId", "cliMsgId"]),
+                g_mid.or_else(|| c_mid.clone()),
             ) {
                 out.push(WsParsedAction::Recalled {
                     thread_id: tid,
                     msg_id: mid,
+                    cli_msg_id: c_mid,
                 });
             }
         } else if effective_act == "reaction" {
@@ -4594,7 +5463,7 @@ mod tests {
         assert_eq!(actions.len(), 3);
         assert!(matches!(
             &actions[0],
-            WsParsedAction::Recalled { thread_id, msg_id } if thread_id == "999" && msg_id == "gm-99"
+            WsParsedAction::Recalled { thread_id, msg_id, .. } if thread_id == "999" && msg_id == "gm-99"
         ));
         assert!(matches!(
             &actions[1],
@@ -4971,7 +5840,7 @@ mod tests {
         let p3 = parse_chat_message(&fwd_num, None, "999", "", false).unwrap();
         assert_eq!(p3.text, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
 
-        // 4. Plain contact card `chat.recommended` without URL still falls back to [Danh thiếp]
+        // 4. Contact card `chat.recommended` with phone preserves phone in `msg.text`
         let card = json!({
             "msgId": "fwd-card-1",
             "uidFrom": "100",
@@ -4984,7 +5853,7 @@ mod tests {
             }
         });
         let p4 = parse_chat_message(&card, None, "999", "", false).unwrap();
-        assert_eq!(p4.text, "[Danh thiếp]");
+        assert_eq!(p4.text, "Danh thiếp: 0901234567");
 
         // 5. `chat.ecard` with bare https://chat.zalo.me does NOT append placeholder URL
         let ecard = json!({
@@ -5021,7 +5890,7 @@ mod tests {
         });
         let parsed = parse_chat_message(&card, None, "999", "", false).unwrap();
         assert_eq!(parsed.msg_type, "chat.card");
-        assert_eq!(parsed.text, "Danh thiếp: Nguyễn Văn A");
+        assert_eq!(parsed.text, "Danh thiếp: Nguyễn Văn A (0901234567)");
         assert!(parsed.attachment_url.is_none());
         let name = parsed.attachment_name.expect("teza-card metadata");
         let meta: Value =
@@ -5048,7 +5917,7 @@ mod tests {
         });
         let parsed2 = parse_chat_message(&card_desc_uid, None, "999", "", false).unwrap();
         assert_eq!(parsed2.msg_type, "chat.card");
-        assert_eq!(parsed2.text, "Danh thiếp: Trần Minh");
+        assert_eq!(parsed2.text, "Danh thiếp: Trần Minh (0912345678)");
         assert!(!parsed2.text.contains("https://zalo.me"));
         let meta2: Value = serde_json::from_str(
             parsed2
@@ -5421,7 +6290,7 @@ mod tests {
         assert_eq!(a_num.len(), 2);
         assert!(matches!(
             &a_num[0],
-            WsParsedAction::Recalled { thread_id, msg_id } if thread_id == "999" && msg_id == "gm-num-1"
+            WsParsedAction::Recalled { thread_id, msg_id, .. } if thread_id == "999" && msg_id == "gm-num-1"
         ));
         assert!(matches!(
             &a_num[1],
@@ -7160,5 +8029,651 @@ mod tests {
             parsed.attachment_url.as_deref(),
             Some("https://s120.avatar.talk.zdn.vn/c/0/7/7/5/120/f8b7860df153a2acdf959ed14f867068.jpg")
         );
+    }
+
+    #[test]
+    fn contact_card_parses_zalo_pc_description_json_and_plain_phone_safely() {
+        // 1. Zalo PC 26.11.12 format: JSON-stringified `content.description` carrying phone + qrCodeUrl + oaShortLink + gUid
+        let zalo_pc_card = json!({
+            "msgId": "zp-card-1",
+            "uidFrom": "100",
+            "idTo": "200",
+            "msgType": "chat.recommended",
+            "ts": 1_796_100_000_000_i64,
+            "content": {
+                "action": "recommened.user",
+                "title": "Nguyễn Minh Quân",
+                "thumb": "https://s160-ava-talk.zadn.vn/1/2/ava.jpg",
+                "href": "https://zaloapp.com",
+                "params": "842918273645123456",
+                "description": "{\"phone\":\"0912345678\",\"qrCodeUrl\":\"https:\\/\\/qr-talk.zdn.vn\\/1\\/2\\/qr.jpg\",\"oaShortLink\":\"zalo.me/quan\",\"gUid\":\"998877665544332211\"}"
+            }
+        });
+        let p1 = parse_chat_message(&zalo_pc_card, None, "200", "", false).unwrap();
+        assert_eq!(p1.msg_type, "chat.card");
+        assert_eq!(p1.text, "Danh thiếp: Nguyễn Minh Quân (0912345678)");
+        let meta1: Value = serde_json::from_str(
+            p1.attachment_name
+                .as_deref()
+                .unwrap()
+                .strip_prefix("teza-card:")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta1["phone"], "0912345678");
+        assert_eq!(meta1["qrCodeUrl"], "https://qr-talk.zdn.vn/1/2/qr.jpg");
+        assert_eq!(meta1["oaShortLink"], "zalo.me/quan");
+        // `content.params` carries the real local userId; `description.gUid` is a global noise ID.
+        assert_eq!(meta1["userId"], "842918273645123456");
+        assert_eq!(meta1["displayName"], "Nguyễn Minh Quân");
+
+        // 1b. When `params` is empty, `description.gUid` still acts as last-resort fallback
+        let guid_fallback_card = json!({
+            "msgId": "zp-card-1b",
+            "uidFrom": "100",
+            "idTo": "200",
+            "msgType": "chat.recommended",
+            "ts": 1_796_100_000_500_i64,
+            "content": {
+                "action": "recommened.user",
+                "title": "Trần Bình",
+                "params": "",
+                "description": "{\"phone\":\"0911223344\",\"gUid\":\"998877665544332211\"}"
+            }
+        });
+        let p1b = parse_chat_message(&guid_fallback_card, None, "200", "", false).unwrap();
+        let meta1b: Value = serde_json::from_str(
+            p1b.attachment_name
+                .as_deref()
+                .unwrap()
+                .strip_prefix("teza-card:")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta1b["userId"], "998877665544332211");
+        assert_eq!(meta1b["phone"], "0911223344");
+
+        // 2. Plain phone string in `description` must populate `phone`, NEVER `userId`
+        let plain_desc_phone = json!({
+            "msgId": "zp-card-2",
+            "uidFrom": "100",
+            "idTo": "200",
+            "msgType": "chat.recommended",
+            "ts": 1_796_100_001_000_i64,
+            "content": {
+                "action": "recommened.user",
+                "title": "Lê Anh",
+                "description": "0987 654 321",
+                "params": ""
+            }
+        });
+        let p2 = parse_chat_message(&plain_desc_phone, None, "200", "", false).unwrap();
+        assert_eq!(p2.msg_type, "chat.card");
+        assert_eq!(p2.text, "Danh thiếp: Lê Anh (0987 654 321)");
+        let meta2: Value = serde_json::from_str(
+            p2.attachment_name
+                .as_deref()
+                .unwrap()
+                .strip_prefix("teza-card:")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta2["phone"], "0987 654 321");
+        assert_eq!(meta2["userId"], "");
+
+        // 3. Phone number in `title` (`raw_name`) when no separate name exists -> preserved cleanly via `phone`
+        let title_phone = json!({
+            "msgId": "zp-card-3",
+            "uidFrom": "100",
+            "idTo": "200",
+            "msgType": "chat.recommended",
+            "ts": 1_796_100_002_000_i64,
+            "content": {
+                "action": "recommened.user",
+                "title": "+84912345678",
+                "description": "",
+                "params": "4291827364512345678"
+            }
+        });
+        let p3 = parse_chat_message(&title_phone, None, "200", "", false).unwrap();
+        assert_eq!(p3.msg_type, "chat.card");
+        assert_eq!(p3.text, "Danh thiếp: +84912345678");
+        let meta3: Value = serde_json::from_str(
+            p3.attachment_name
+                .as_deref()
+                .unwrap()
+                .strip_prefix("teza-card:")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta3["phone"], "+84912345678");
+        assert_eq!(meta3["displayName"], "");
+        assert_eq!(meta3["userId"], "4291827364512345678");
+
+        // 4. Phone recognizer helper sanity checks
+        assert!(looks_like_phone_number("0912345678"));
+        assert!(looks_like_phone_number("+84 912-345.678"));
+        assert!(looks_like_phone_number("84912345678"));
+        assert!(looks_like_phone_number("(028) 3822-1234"));
+        assert!(!looks_like_phone_number("4291827364512345678"));
+        assert!(!looks_like_phone_number("842918273645123456"));
+        assert!(!looks_like_phone_number("7788990011"));
+
+        // 5. Non-card `chat.recommended` actions & bare non-signal payloads are NOT misclassified as contact cards
+        for excluded_action in ["recommened.calling", "recommened.receivecall", "recommened.stickerset"] {
+            let msg = json!({
+                "msgId": format!("non-card-{excluded_action}"),
+                "uidFrom": "100",
+                "idTo": "200",
+                "msgType": "chat.recommended",
+                "ts": 1_796_100_003_000_i64,
+                "content": {
+                    "action": excluded_action,
+                    "title": "Bộ nhãn dán mới",
+                    "params": "123456789"
+                }
+            });
+            let parsed = parse_chat_message(&msg, None, "200", "", false).unwrap();
+            assert_ne!(parsed.msg_type, "chat.card", "action {excluded_action} must not parse as chat.card");
+        }
+
+        let bare_rec = json!({
+            "msgId": "non-card-bare",
+            "uidFrom": "100",
+            "idTo": "200",
+            "msgType": "chat.recommended",
+            "ts": 1_796_100_004_000_i64,
+            "content": {
+                "title": "Thông báo hệ thống",
+                "description": "Nội dung bất kỳ"
+            }
+        });
+        let p_bare = parse_chat_message(&bare_rec, None, "200", "", false).unwrap();
+        assert_ne!(p_bare.msg_type, "chat.card");
+    }
+
+    #[test]
+    fn parses_async_photo_video_and_voice_done_ws_controls() {
+        let ev = WsEvent {
+            cmd: CMD_CTRL_PUSH_CTRL,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "controls": [
+                        {
+                            "content": {
+                                "act_type": "photo_success",
+                                "act": "photo",
+                                "fileId": "900111",
+                                "data": "{\"hd\":\"https:\\/\\/f1.zdn.vn\\/hd.jpg\",\"hdSize\":204800,\"fileSize\":102400,\"thumbSize\":8192}"
+                            }
+                        },
+                        {
+                            "content": {
+                                "act_type": "photo_success",
+                                "act": "other_act",
+                                "fileId": "900112",
+                                "data": { "org": "https://f1.zdn.vn/ignored.jpg" }
+                            }
+                        },
+                        {
+                            "content": {
+                                "act_type": "video_done",
+                                "fileId": "900222",
+                                "data": { "url": "https:\\/\\/f2.zdn.vn\\/clip.mp4" }
+                            }
+                        },
+                        {
+                            "content": {
+                                "act_type": "voice_aac_success",
+                                "fileId": "900333",
+                                "data": {
+                                    "5": "https:\\/\\/f3.zdn.vn\\/voice.amr",
+                                    "6": "https:\\/\\/f3.zdn.vn\\/voice.aac"
+                                }
+                            }
+                        }
+                    ]
+                }
+            }),
+        };
+        let actions = parse_ws_event(&ev, "456", "");
+        assert_eq!(actions.len(), 3);
+        assert!(matches!(
+            &actions[0],
+            WsParsedAction::PhotoUploadDone(p)
+                if p.photo_id == "900111"
+                    && p.hd_url == "https://f1.zdn.vn/hd.jpg"
+                    && p.org_url == "https://f1.zdn.vn/hd.jpg"
+                    && p.thumb_url == "https://f1.zdn.vn/hd.jpg"
+                    && p.hd_size == 204800
+                    && p.file_size == 102400
+                    && p.thumb_size == 8192
+        ));
+        assert!(matches!(
+            &actions[1],
+            WsParsedAction::FileUploadDone { file_id, file_url }
+                if file_id == "900222" && file_url == "https://f2.zdn.vn/clip.mp4"
+        ));
+        assert!(matches!(
+            &actions[2],
+            WsParsedAction::VoiceUploadDone(v)
+                if v.file_id == "900333"
+                    && v.amr_url == "https://f3.zdn.vn/voice.amr"
+                    && v.aac_url == "https://f3.zdn.vn/voice.aac"
+        ));
+    }
+
+    #[test]
+    fn numeric_msg_types_and_undo_target_ids_match_zalo_pc_spec() {
+        // "31" is CLI_MSG_TYPE_VOICE, NEVER chat.undo!
+        let voice_31 = json!({
+            "msgId": "v31",
+            "uidFrom": "100",
+            "idTo": "200",
+            "msgType": "31",
+            "ts": 1_796_200_000_000_i64,
+            "content": ""
+        });
+        let pv = parse_chat_message(&voice_31, None, "200", "", false).unwrap();
+        assert!(!pv.is_recalled);
+        assert_eq!(pv.text, "[Tin nhắn thoại]");
+
+        // Check numeric fallback mappings
+        for (mt, expected_text, expected_recalled) in [
+            ("32", "[Hình ảnh]", false),
+            ("36", "[Nhãn dán]", false),
+            ("37", "[Hình vẽ]", false),
+            ("5", "[Hình vẽ]", false),
+            ("38", "[Danh thiếp]", false),
+            ("6", "[Danh thiếp]", false),
+            ("40", "[Liên kết]", false),
+            ("43", "[Vị trí]", false),
+            ("17", "[Vị trí]", false),
+            ("44", "[Video]", false),
+            ("18", "[Video]", false),
+            ("46", "[Tập tin]", false),
+            ("49", "[Ảnh GIF]", false),
+            ("7", "[Ảnh GIF]", false),
+            ("45", "[Tin nhắn đã thu hồi]", true),
+            ("20", "[Tin nhắn đã thu hồi]", true),
+            ("-27", "[Tin nhắn đã bị xóa]", true),
+            ("chat.delete.everyone", "[Tin nhắn đã bị xóa]", true),
+        ] {
+            let item = json!({
+                "msgId": format!("m-{mt}"),
+                "uidFrom": "100",
+                "idTo": "200",
+                "msgType": mt,
+                "ts": 1_796_200_001_000_i64,
+                "content": ""
+            });
+            let parsed = parse_chat_message(&item, None, "200", "", false).unwrap();
+            assert_eq!(parsed.text, expected_text, "msgType={mt}");
+            assert_eq!(parsed.is_recalled, expected_recalled, "msgType={mt}");
+        }
+
+        // Live `chat.undo` extracts target globalMsgId & cliMsgId from `content`, NOT outer undo event ID
+        let ws_undo = WsEvent {
+            cmd: CMD_PUSH_MSG_1_1,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "msgs": [
+                        {
+                            "msgId": "999999999",
+                            "cliMsgId": "1700009999",
+                            "uidFrom": "100",
+                            "idTo": "200",
+                            "msgType": "chat.undo",
+                            "ts": 1_796_200_010_000_i64,
+                            "content": "{\"globalMsgId\":\"8544000123\",\"cliMsgId\":\"1700000123\"}"
+                        },
+                        {
+                            "msgId": "999999998",
+                            "cliMsgId": "1700009998",
+                            "uidFrom": "100",
+                            "idTo": "200",
+                            "msgType": "chat.undo",
+                            "ts": 1_796_200_011_000_i64,
+                            "content": { "globalMsgId": "0", "cliMsgId": "1700000456" }
+                        }
+                    ]
+                }
+            }),
+        };
+        let undo_actions = parse_ws_event(&ws_undo, "200", "");
+        assert_eq!(undo_actions.len(), 2);
+        assert!(matches!(
+            &undo_actions[0],
+            WsParsedAction::Recalled { thread_id, msg_id, cli_msg_id }
+                if thread_id == "100"
+                    && msg_id == "8544000123"
+                    && cli_msg_id.as_deref() == Some("1700000123")
+        ));
+        assert!(matches!(
+            &undo_actions[1],
+            WsParsedAction::Recalled { thread_id, msg_id, cli_msg_id }
+                if thread_id == "100"
+                    && msg_id == "1700000456"
+                    && cli_msg_id.as_deref() == Some("1700000456")
+        ));
+    }
+
+    #[test]
+    fn parses_mark_unread_remove_chat_delete_delivereds_seen_page_msgs_613_and_thread_sync() {
+        // 1. `mark_unread` with `act: "remove"` vs `act: "add"`
+        let ev_mark = WsEvent {
+            cmd: CMD_CTRL_PUSH_CTRL,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "controls": [
+                    {
+                        "content": {
+                            "act_type": "mark_unread",
+                            "act": "remove",
+                            "data": { "convsUser": ["111"] }
+                        }
+                    },
+                    {
+                        "content": {
+                            "act_type": "mark_unread",
+                            "act": "add",
+                            "data": { "convsGroup": ["222"] }
+                        }
+                    }
+                ]
+            }),
+        };
+        let mark_actions = parse_ws_event(&ev_mark, "456", "");
+        assert_eq!(mark_actions.len(), 2);
+        assert!(matches!(
+            &mark_actions[0],
+            WsParsedAction::Read { thread_id, is_unread, .. } if thread_id == "111" && !*is_unread
+        ));
+        assert!(matches!(
+            &mark_actions[1],
+            WsParsedAction::Read { thread_id, is_unread, .. } if thread_id == "222" && *is_unread
+        ));
+
+        // 2. Incoming `chat.delete` (type 1 DM, type 3 group for_everyone, type 2 conv delete)
+        let ev_del = WsEvent {
+            cmd: CMD_PUSH_MSG_1_1,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "msgs": [
+                        {
+                            "msgId": "del-env-1",
+                            "uidFrom": "456",
+                            "idTo": "111",
+                            "msgType": "chat.delete",
+                            "ts": 1_796_300_000_000_i64,
+                            "content": [
+                                {
+                                    "uidFrom": "456",
+                                    "uidTo": "111",
+                                    "globalDelMsgId": "gm-del-1",
+                                    "clientDelMsgId": "cm-del-1",
+                                    "type": 1,
+                                    "actionType": 0
+                                },
+                                {
+                                    "uidFrom": "111",
+                                    "uidTo": "g777",
+                                    "globalDelMsgId": "gm-del-grp",
+                                    "clientDelMsgId": "cm-del-grp",
+                                    "type": 3,
+                                    "actionType": 1
+                                },
+                                {
+                                    "uidFrom": "456",
+                                    "uidTo": "222",
+                                    "type": 2,
+                                    "actionType": 0,
+                                    "msgDelTime": 1_796_250_000
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }),
+        };
+        let del_actions = parse_ws_event(&ev_del, "456", "");
+        assert_eq!(del_actions.len(), 3);
+        assert!(matches!(
+            &del_actions[0],
+            WsParsedAction::Deleted { thread_id, msg_id, cli_msg_id, for_everyone, delete_before_ts }
+                if thread_id == "111"
+                    && msg_id.as_deref() == Some("gm-del-1")
+                    && cli_msg_id.as_deref() == Some("cm-del-1")
+                    && !*for_everyone
+                    && delete_before_ts.is_none()
+        ));
+        assert!(matches!(
+            &del_actions[1],
+            WsParsedAction::Deleted { thread_id, msg_id, cli_msg_id, for_everyone, delete_before_ts }
+                if thread_id == "777"
+                    && msg_id.as_deref() == Some("gm-del-grp")
+                    && cli_msg_id.as_deref() == Some("cm-del-grp")
+                    && *for_everyone
+                    && delete_before_ts.is_none()
+        ));
+        assert!(matches!(
+            &del_actions[2],
+            WsParsedAction::Deleted { thread_id, msg_id, cli_msg_id, for_everyone, delete_before_ts }
+                if thread_id == "222"
+                    && msg_id.is_none()
+                    && cli_msg_id.is_none()
+                    && !*for_everyone
+                    && *delete_before_ts == Some(1_796_250_000_000)
+        ));
+
+        // 3. `delivereds` with `seen == 1` and `deliveredUids` 1-on-1 peer fallback
+        let ev_receipt = WsEvent {
+            cmd: CMD_DELIVERED_1_1,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "delivereds": [
+                        {
+                            "msgId": "m-seen-1",
+                            "seen": 1,
+                            "deliveredUids": ["333"],
+                            "ts": 1_796_300_050_000_i64
+                        },
+                        {
+                            "msgId": "m-deliv-2",
+                            "seen": 0,
+                            "deliveredUids": ["444"],
+                            "ts": 1_796_300_051_000_i64
+                        }
+                    ]
+                }
+            }),
+        };
+        let receipt_actions = parse_ws_event(&ev_receipt, "456", "");
+        assert_eq!(receipt_actions.len(), 2);
+        assert!(matches!(
+            &receipt_actions[0],
+            WsParsedAction::PeerSeen { thread_id, is_delivered_only, .. }
+                if thread_id == "333" && !*is_delivered_only
+        ));
+        assert!(matches!(
+            &receipt_actions[1],
+            WsParsedAction::PeerSeen { thread_id, is_delivered_only, .. }
+                if thread_id == "444" && *is_delivered_only
+        ));
+
+        // 4. `pageMsgs` bucket + `CMD_CTRL_PUSH_CLEAR_REACT` (613) + legacy `content.params` reaction
+        let ev_page = WsEvent {
+            cmd: CMD_PULL_MSG_1_1,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "pageMsgs": [
+                        {
+                            "msgId": "oa-msg-1",
+                            "uidFrom": "888000111",
+                            "idTo": "456",
+                            "content": "Xin chào từ OA",
+                            "ts": 1_796_300_060_000_i64
+                        }
+                    ]
+                }
+            }),
+        };
+        let page_actions = parse_ws_event(&ev_page, "456", "");
+        assert_eq!(page_actions.len(), 1);
+        assert!(matches!(&page_actions[0], WsParsedAction::Message(m) if m.msg_id == "oa-msg-1"));
+
+        assert!(is_reaction_ws_cmd(CMD_CTRL_PUSH_CLEAR_REACT));
+        let ev_613 = WsEvent {
+            cmd: CMD_CTRL_PUSH_CLEAR_REACT,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "reacts": [
+                        {
+                            "uidFrom": "999",
+                            "idTo": "456",
+                            "content": {
+                                "params": "{\"rIcon\":\"/-heart\",\"rType\":5,\"rMsg\":[{\"gMsgID\":\"gm-legacy-1\",\"cMsgID\":170001}]}"
+                            }
+                        }
+                    ]
+                }
+            }),
+        };
+        let r613_actions = parse_ws_event(&ev_613, "456", "");
+        assert_eq!(r613_actions.len(), 1);
+        assert!(matches!(
+            &r613_actions[0],
+            WsParsedAction::Reaction { thread_id, msg_id, emoji, removed, .. }
+                if thread_id == "999"
+                    && msg_id == "gm-legacy-1"
+                    && emoji.as_deref() == Some("❤️")
+                    && !*removed
+        ));
+
+        // 5. Real-time `cmd=601` `ThreadSync` controls (`pinned_convers` `"u"`/`"g"` strip, `mute`, `archived_chat`, `hidden_chat`, `alias`/`profile`, `group` updates)
+        let ev_sync = WsEvent {
+            cmd: CMD_CTRL_PUSH_CTRL,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "controls": [
+                    {
+                        "content": {
+                            "act_type": "pinned_convers",
+                            "act": "update",
+                            "data": { "action": 1, "pinIds": ["u1001", "g2002", "group_3003"], "ts": 1_796_300_100_000_i64 }
+                        }
+                    },
+                    {
+                        "content": {
+                            "act_type": "mute",
+                            "act": "set",
+                            "data": { "toId": "1001", "muteType": 1, "duration": -1 }
+                        }
+                    },
+                    {
+                        "content": {
+                            "act_type": "mute",
+                            "act": "unset",
+                            "data": { "toId": "g2002", "muteType": 2 }
+                        }
+                    },
+                    {
+                        "content": {
+                            "act_type": "archived_chat",
+                            "act": "update",
+                            "data": { "version": 3, "items": [{ "id": "u1001", "type": 0 }, { "id": "g2002", "type": 1 }] }
+                        }
+                    },
+                    {
+                        "content": {
+                            "act_type": "hidden_chat",
+                            "act": "add_remove",
+                            "data": { "add_items": ["u1001"], "del_items": ["g2002"] }
+                        }
+                    },
+                    {
+                        "content": {
+                            "act_type": "alias",
+                            "act": "update",
+                            "data": { "userId": "1001", "alias": "Bạn thân" }
+                        }
+                    },
+                    {
+                        "content": {
+                            "act_type": "group",
+                            "act": "update_setting",
+                            "data": { "groupId": "2002", "setting": { "lockSendMsg": 1 } }
+                        }
+                    },
+                    {
+                        "content": {
+                            "act_type": "group",
+                            "act": "new_pin_topic",
+                            "data": { "groupId": "2002", "topic": { "id": "tp-1" } }
+                        }
+                    }
+                ]
+            }),
+        };
+        let sync_actions = parse_ws_event(&ev_sync, "456", "");
+        assert_eq!(sync_actions.len(), 8);
+        assert!(matches!(
+            &sync_actions[0],
+            WsParsedAction::ThreadSync { kind, thread_ids, payload }
+                if kind == "pinned_convers"
+                    && thread_ids == &vec!["1001".to_string(), "2002".to_string(), "3003".to_string()]
+                    && payload["action"] == 1
+        ));
+        assert!(matches!(
+            &sync_actions[1],
+            WsParsedAction::ThreadSync { kind, thread_ids, .. }
+                if kind == "mute_set" && thread_ids == &vec!["1001".to_string()]
+        ));
+        assert!(matches!(
+            &sync_actions[2],
+            WsParsedAction::ThreadSync { kind, thread_ids, .. }
+                if kind == "mute_unset" && thread_ids == &vec!["2002".to_string()]
+        ));
+        assert!(matches!(
+            &sync_actions[3],
+            WsParsedAction::ThreadSync { kind, thread_ids, .. }
+                if kind == "archived_chat"
+                    && thread_ids == &vec!["1001".to_string(), "2002".to_string()]
+        ));
+        assert!(matches!(
+            &sync_actions[4],
+            WsParsedAction::ThreadSync { kind, thread_ids, .. }
+                if kind == "hidden_chat"
+                    && thread_ids == &vec!["1001".to_string(), "2002".to_string()]
+        ));
+        assert!(matches!(
+            &sync_actions[5],
+            WsParsedAction::ThreadSync { kind, thread_ids, .. }
+                if kind == "alias" && thread_ids == &vec!["1001".to_string()]
+        ));
+        assert!(matches!(
+            &sync_actions[6],
+            WsParsedAction::ThreadSync { kind, thread_ids, .. }
+                if kind == "group_update_setting" && thread_ids == &vec!["2002".to_string()]
+        ));
+        assert!(matches!(
+            &sync_actions[7],
+            WsParsedAction::ThreadSync { kind, thread_ids, .. }
+                if kind == "group_new_pin_topic" && thread_ids == &vec!["2002".to_string()]
+        ));
     }
 }

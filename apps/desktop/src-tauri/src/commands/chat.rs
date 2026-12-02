@@ -43,6 +43,19 @@ use crate::runtime::{
     QrStartDto, TempFileGuard, ThreadMessagesSyncedPayload,
 };
 
+pub(crate) fn merge_refreshed_server_info(live: &mut Session, refreshed: &Session) {
+    let mut next_domains = refreshed.domains.clone();
+    for (key, live_urls) in &live.domains.service_map_candidates {
+        next_domains
+            .service_map_candidates
+            .entry(key.clone())
+            .or_insert_with(|| live_urls.clone());
+    }
+    next_domains.heal_from_verified();
+    live.domains = next_domains;
+    live.sharefile_limits = refreshed.sharefile_limits.normalized();
+}
+
 fn spawn_authenticated_background_boot(
     app: AppHandle,
     state: &State<'_, AppState>,
@@ -93,18 +106,36 @@ fn spawn_authenticated_background_boot(
                 if !is_same_epoch() {
                     return;
                 }
-                if sess_snapshot.profile.uid != initial_profile.uid
+                let profile_changed = sess_snapshot.profile.uid != initial_profile.uid
                     || sess_snapshot.profile.display_name != initial_profile.display_name
-                    || sess_snapshot.profile.avatar != initial_profile.avatar
-                {
-                    let uid_changed = sess_snapshot.profile.uid != initial_profile.uid;
-                    let updated_profile = sess_snapshot.profile.clone();
+                    || sess_snapshot.profile.avatar != initial_profile.avatar;
+                let uid_changed = sess_snapshot.profile.uid != initial_profile.uid;
+                let updated_profile = sess_snapshot.profile.clone();
+
+                let server_info_refreshed =
+                    match zalo_core::login::refresh_server_info(&mut sess_snapshot).await {
+                        Ok(()) => true,
+                        Err(e) => {
+                            eprintln!("[teza][startup] getServerInfo refresh warning: {e}");
+                            false
+                        }
+                    };
+                if !is_same_epoch() {
+                    return;
+                }
+
+                if profile_changed || server_info_refreshed {
                     {
                         let mut sess = sess_arc.lock().await;
-                        if !is_same_epoch() {
+                        if !is_same_epoch() || !sess.is_authenticated() {
                             return;
                         }
-                        sess.profile = updated_profile.clone();
+                        if profile_changed {
+                            sess.profile = updated_profile.clone();
+                        }
+                        if server_info_refreshed {
+                            merge_refreshed_server_info(&mut sess, &sess_snapshot);
+                        }
                         let _ = sess.save_to_file(&paths_bg.session_file());
                     }
                     if uid_changed && !updated_profile.uid.is_empty() && is_same_epoch() {
@@ -2453,6 +2484,31 @@ pub(crate) async fn message_send_text(
     persist_and_emit_sent_message(&app, &state, msg).await
 }
 
+pub(crate) fn resolve_quote_send_meta(
+    quoted: &MessageDto,
+    quoted_msg_type: Option<&str>,
+    quoted_attach_json: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let stored_mt = quoted.msg_type.trim();
+    let param_mt = quoted_msg_type.map(str::trim).filter(|s| !s.is_empty());
+    let effective_mt = if !stored_mt.is_empty() && !stored_mt.eq_ignore_ascii_case("chat.text") {
+        Some(stored_mt.to_string())
+    } else {
+        param_mt
+            .map(str::to_string)
+            .or_else(|| (!stored_mt.is_empty()).then(|| stored_mt.to_string()))
+    };
+    let effective_attach = quoted_attach_json
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && serde_json::from_str::<serde_json::Value>(s).is_ok_and(|v| v.is_object())
+        })
+        .map(str::to_string);
+    (effective_mt, effective_attach)
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn message_send_quote(
     app: AppHandle,
@@ -2461,6 +2517,8 @@ pub(crate) async fn message_send_quote(
     text: String,
     quoted_msg_id: String,
     mentions: Option<Vec<messaging::OutgoingMention>>,
+    quoted_msg_type: Option<String>,
+    quoted_attach_json: Option<String>,
 ) -> Result<MessageDto, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -2475,24 +2533,31 @@ pub(crate) async fn message_send_quote(
             .flatten()
             .unwrap_or(ThreadKind::Direct);
         let quoted = store
-            .get_message(&thread_id, &quoted_msg_id)
+            .get_message_by_ids(&thread_id, &quoted_msg_id, None)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Không tìm thấy tin nhắn gốc để trích dẫn".to_string())?;
         (kind, quoted)
     };
+    let (effective_msg_type, effective_attach_json) = resolve_quote_send_meta(
+        &quoted,
+        quoted_msg_type.as_deref(),
+        quoted_attach_json.as_deref(),
+    );
     let sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
     };
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_quote_with_mentions(
+        match messaging::send_quote_with_meta(
             &sess_snapshot,
             &thread_id,
             kind,
             trimmed,
             &quoted,
             &shifted_mentions,
+            effective_msg_type.as_deref(),
+            effective_attach_json.as_deref(),
         )
         .await
         {
@@ -3259,22 +3324,61 @@ pub(crate) async fn message_recall(
     Ok(updated)
 }
 
+pub(crate) fn resolve_delete_owner_id(
+    sender_id: Option<&str>,
+    is_outgoing: bool,
+    thread_id: &str,
+    kind: ThreadKind,
+    my_uid: &str,
+) -> String {
+    let clean_my = my_uid.trim();
+    let clean_sender = sender_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0" && *s != "me");
+    if is_outgoing {
+        if !clean_my.is_empty() {
+            return clean_my.to_string();
+        }
+        return clean_sender.unwrap_or("").to_string();
+    }
+    if let Some(s) = clean_sender {
+        return s.to_string();
+    }
+    if kind != ThreadKind::Group {
+        let clean_tid = thread_id.trim();
+        if !clean_tid.is_empty() && clean_tid != "0" {
+            return clean_tid.to_string();
+        }
+    }
+    clean_my.to_string()
+}
+
 #[tauri::command]
 pub(crate) async fn message_delete_local(
     app: AppHandle,
     state: State<'_, AppState>,
     thread_id: String,
     msg_id: String,
+    only_me: Option<bool>,
 ) -> Result<(), String> {
-    let orphaned_paths = {
+    let (orphaned_paths, msg_meta, kind) = {
         let mut store = state.store.lock().await;
+        let msg_meta = store
+            .get_message_by_ids(&thread_id, &msg_id, None)
+            .ok()
+            .flatten();
+        let kind = store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct);
         let orphans = store
             .cleanup_orphaned_media_for_msg(&thread_id, &msg_id)
             .unwrap_or_default();
         store
             .delete_message(&thread_id, &msg_id)
             .map_err(|e| e.to_string())?;
-        orphans
+        (orphans, msg_meta, kind)
     };
     if !orphaned_paths.is_empty() {
         let vault = state.media_vault.read().await.clone();
@@ -3285,6 +3389,43 @@ pub(crate) async fn message_delete_local(
         serde_json::json!({ "thread_id": thread_id, "msg_id": msg_id }),
     );
     state.gdrive.notify_sync();
+
+    if is_server_msg_id(&msg_id) {
+        let tid = thread_id.clone();
+        let mid = msg_id.clone();
+        let cli_mid = msg_meta.as_ref().and_then(|m| m.cli_msg_id.clone());
+        let meta_sender = msg_meta.as_ref().map(|m| m.sender_id.clone());
+        let meta_outgoing = msg_meta.as_ref().is_some_and(|m| m.is_outgoing);
+        let only_me_flag = only_me.unwrap_or(true);
+        spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+            let owner_id = resolve_delete_owner_id(
+                meta_sender.as_deref(),
+                meta_outgoing,
+                &tid,
+                kind,
+                &sess.profile.uid,
+            );
+            if let Err(e) = messaging::delete_message(
+                &sess,
+                &tid,
+                kind,
+                &mid,
+                cli_mid.as_deref(),
+                &owner_id,
+                only_me_flag,
+            )
+            .await
+            {
+                if expired_code(&e).is_some() {
+                    return Err(e);
+                }
+                eprintln!(
+                    "[teza][delete] remote delete_message failed (thread={tid}, msg_id={mid}, only_me={only_me_flag}): {e}"
+                );
+            }
+            Ok(())
+        });
+    }
     Ok(())
 }
 
@@ -3501,6 +3642,7 @@ pub(crate) async fn gifs_search(
         .map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn message_send_gif(
     app: AppHandle,
@@ -3510,6 +3652,7 @@ pub(crate) async fn message_send_gif(
     title: Option<String>,
     caption: Option<String>,
     attempt: Option<usize>,
+    client_id: Option<u64>,
 ) -> Result<MessageDto, String> {
     let tid_trimmed = thread_id.trim().to_string();
     if tid_trimmed.is_empty() {
@@ -3566,6 +3709,7 @@ pub(crate) async fn message_send_gif(
         max_retries: 0,
         host_offset: attempt_idx,
         allow_single_shot_fallback: attempt_idx >= 2,
+        client_id,
     };
 
     let sent = match messaging::send_gif_from_url_with_options(
@@ -3603,28 +3747,30 @@ pub(crate) async fn message_send_gif(
         }
     };
 
-    let vault = state.media_vault.read().await.clone();
-    let mime = infer_mime_from_filename_and_bytes(&sent.file_name, Some(&sent.bytes));
-    let url_opt = sent.message.attachment_url.clone();
-    let orig_name = sent
-        .message
-        .attachment_name
-        .clone()
-        .or_else(|| Some(sent.file_name.clone()));
-    if let Ok(obj) = vault
-        .ingest_bytes(
-            &state.store,
-            &sent.bytes,
-            "image",
-            mime,
-            url_opt.as_deref(),
-            Some((sent.message.thread_id.as_str(), sent.message.msg_id.as_str())),
-            orig_name.as_deref(),
-        )
-        .await
-    {
-        if obj.cloud_file_id.is_none() {
-            state.gdrive.notify_sync();
+    if !sent.bytes.is_empty() {
+        let vault = state.media_vault.read().await.clone();
+        let mime = infer_mime_from_filename_and_bytes(&sent.file_name, Some(&sent.bytes));
+        let url_opt = sent.message.attachment_url.clone();
+        let orig_name = sent
+            .message
+            .attachment_name
+            .clone()
+            .or_else(|| Some(sent.file_name.clone()));
+        if let Ok(obj) = vault
+            .ingest_bytes(
+                &state.store,
+                &sent.bytes,
+                "image",
+                mime,
+                url_opt.as_deref(),
+                Some((sent.message.thread_id.as_str(), sent.message.msg_id.as_str())),
+                orig_name.as_deref(),
+            )
+            .await
+        {
+            if obj.cloud_file_id.is_none() {
+                state.gdrive.notify_sync();
+            }
         }
     }
 
@@ -3927,4 +4073,105 @@ pub(crate) async fn schedule_send_now(
         let _ = app.emit("core://schedule-updated", dto);
     }
     Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_refreshed_server_info_preserves_live_auth_tokens_and_merges_domains_and_limits() {
+        let mut live = Session::new().unwrap();
+        live.set_zpw_sek("live-sek-token".into());
+        live.secret_key = Some(vec![7u8; 16]);
+        live.profile.uid = "100001".into();
+        live.domains.service_map_candidates.insert(
+            "custom_live".into(),
+            vec!["https://custom-live.chat.zalo.me".into()],
+        );
+
+        let mut refreshed = Session::new().unwrap();
+        refreshed.set_zpw_sek("stale-sek-token".into());
+        refreshed.secret_key = Some(vec![9u8; 16]);
+        refreshed.domains.photo = "https://up-photo-wpa.chat.zalo.me".into();
+        refreshed.domains.service_map_candidates.insert(
+            "up_file".into(),
+            vec!["https://up-photo-wpa.chat.zalo.me".into()],
+        );
+        refreshed.sharefile_limits.max_size_photo_mb = 25;
+        refreshed.sharefile_limits.enable_new_endpoint_upload_photo = true;
+        refreshed.sharefile_limits.chunk_size_bytes = 256_000;
+
+        merge_refreshed_server_info(&mut live, &refreshed);
+
+        assert_eq!(live.zpw_sek.as_deref(), Some("live-sek-token"));
+        assert_eq!(live.secret_key.as_deref(), Some(&[7u8; 16][..]));
+        assert_eq!(live.profile.uid, "100001");
+        assert_eq!(live.domains.photo, "https://up-photo-wpa.chat.zalo.me");
+        assert!(live.domains.service_map_candidates.contains_key("up_file"));
+        assert!(live
+            .domains
+            .service_map_candidates
+            .contains_key("custom_live"));
+        assert_eq!(live.sharefile_limits.max_size_photo_mb, 25);
+        assert!(live.sharefile_limits.enable_new_endpoint_upload_photo);
+        assert_eq!(live.sharefile_limits.chunk_size_bytes, 256_000);
+    }
+
+    #[test]
+    fn resolve_quote_send_meta_and_delete_owner_id_work_for_stored_and_fallback_inputs() {
+        let mut quoted = MessageDto {
+            msg_id: "7001".into(),
+            cli_msg_id: Some("1796000000001".into()),
+            thread_id: "999".into(),
+            sender_id: "999".into(),
+            sender_name: "An".into(),
+            text: "[Hình ảnh]".into(),
+            msg_type: "chat.photo".into(),
+            ts: 1_796_000_000_001,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some("https://f5-zpg-r.zdn.vn/a.jpg".into()),
+            attachment_name: Some("a.jpg".into()),
+        };
+
+        // Stored non-text msg_type wins over generic fallback; valid JSON object passes through.
+        let (mt, att) = resolve_quote_send_meta(
+            &quoted,
+            Some("chat.text"),
+            Some(r#"{"href":"https://f5-zpg-r.zdn.vn/a.jpg"}"#),
+        );
+        assert_eq!(mt.as_deref(), Some("chat.photo"));
+        assert_eq!(
+            att.as_deref(),
+            Some(r#"{"href":"https://f5-zpg-r.zdn.vn/a.jpg"}"#)
+        );
+
+        // Generic stored chat.text accepts caller override; invalid JSON falls back to None.
+        quoted.msg_type = "chat.text".into();
+        let (mt2, att2) = resolve_quote_send_meta(&quoted, Some("chat.file"), Some("not-json"));
+        assert_eq!(mt2.as_deref(), Some("chat.file"));
+        assert!(att2.is_none());
+
+        // Delete owner resolution: outgoing -> my_uid, incoming DM -> sender or thread_id, group -> sender.
+        assert_eq!(
+            resolve_delete_owner_id(Some("me"), true, "999", ThreadKind::Direct, "12345"),
+            "12345"
+        );
+        assert_eq!(
+            resolve_delete_owner_id(Some("999"), false, "999", ThreadKind::Direct, "12345"),
+            "999"
+        );
+        assert_eq!(
+            resolve_delete_owner_id(None, false, "999", ThreadKind::Direct, "12345"),
+            "999"
+        );
+        assert_eq!(
+            resolve_delete_owner_id(Some("555"), false, "g2002", ThreadKind::Group, "12345"),
+            "555"
+        );
+    }
 }

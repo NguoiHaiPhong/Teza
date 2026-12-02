@@ -272,6 +272,251 @@ function extractUidFromZaloUrl(urlStr: string): string {
   }
 }
 
+function isNonCardRecommendedHint(
+  msg: Pick<MessageDto, "attachment_name" | "attachment_url" | "text">,
+): boolean {
+  const attName = (msg.attachment_name || "").trim().toLowerCase();
+  const attUrl = (msg.attachment_url || "").trim().toLowerCase();
+  const text = (msg.text || "").trim().toLowerCase();
+  const nonCardTokenRe =
+    /(?:^|[.\s:/?=&_-])(?:recommened\.|recommended\.)?(?:calling|receivecall|stickerset|misscall|calltime|gcall)(?:$|[.\s:/?=&_-])/i;
+  if (attName && nonCardTokenRe.test(attName)) return true;
+  if (attUrl && nonCardTokenRe.test(attUrl)) return true;
+  if (
+    text &&
+    (/(?:^|[.\s:/?=&_-])(?:recommened\.|recommended\.)(?:calling|receivecall|stickerset|misscall|calltime|gcall)(?:$|[.\s:/?=&_-])/i.test(
+      text,
+    ) ||
+      text === "calling" ||
+      text === "receivecall" ||
+      text === "stickerset")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export interface PhoneNumberMatch {
+  raw: string;
+  normalized: string;
+  start: number;
+  end: number;
+}
+
+export interface TextPhonePart {
+  text: string;
+  phone?: string;
+}
+
+export interface TextLinkOrPhonePart {
+  text: string;
+  url?: string;
+  phone?: string;
+}
+
+/**
+ * Candidate regex for Vietnamese & international phone numbers:
+ * - International `+<cc>` (e.g. `+84 912 345 678`, `(+84) 912-345-678`, `+82 10-1234-5678`)
+ * - Vietnamese `84...` (`84912345678`, `84 912 345 678`)
+ * - Vietnamese `0...` mobile & landline (`0912345678`, `0912 345 678`, `0912.345.678`, `0912-345-678`, `(028) 3822 1234`)
+ * - Vietnamese hotlines (`1900 1234`, `1800 1090`, `1900123456`)
+ *
+ * Final validation & boundary filtering (rejecting URLs, dates, timestamps, and >= 12
+ * contiguous digit IDs) is enforced by `findPhoneNumbersInText`.
+ */
+export const PHONE_NUMBER_REGEX =
+  /(?:\(\+[1-9]\d{0,2}\)|\+[1-9]\d{0,2})(?:(?:[ .-]?\(\d{1,4}\))?(?:[ .-]\d{2,4}(?!:)){1,4}|\d{7,13})|84(?:[ .-][1-9]\d{1,3}(?:[ .-]\d{2,4}(?!:)){1,3}|[1-9]\d{7,9})|\(0[1-9]\d{0,2}\)[ .-]?\d{3,4}(?:[ .-]\d{2,4}(?!:)){1,2}|0[1-9]\d{0,2}(?:[ .-]\d{2,4}(?!:)){2,4}|0[1-9]\d{7,9}|1[89]00(?:(?:[ .-]\d{2,4}(?!:)){1,2}|\d{4,6})/g;
+
+export function normalizePhoneNumber(raw: string): string {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  const hasLeadingPlus = /^\(?\+/.test(trimmed);
+  const digits = trimmed.replace(/\D+/g, "");
+  if (!digits) return "";
+  return hasLeadingPlus ? `+${digits}` : digits;
+}
+
+function isValidPhoneMatch(text: string, raw: string, start: number, end: number): boolean {
+  if (!raw) return false;
+
+  // Reject matches glued to alphanumeric characters, underscores, slashes, `@`, or numeric prefixes.
+  if (start > 0) {
+    const prev = text[start - 1];
+    if (/[0-9A-Za-z_\p{L}+/@]/u.test(prev)) return false;
+    if (prev === "." && start >= 2 && /[0-9A-Za-z\p{L}]/u.test(text[start - 2])) return false;
+    if (prev === "-" && start >= 2 && /\d/.test(text[start - 2])) return false;
+    if (prev === ":" && start >= 2 && /\d/.test(text[start - 2])) return false;
+  }
+
+  if (end < text.length) {
+    const next = text[end];
+    if (/[0-9A-Za-z_\p{L}/@]/u.test(next)) return false;
+    if (next === "." && end + 1 < text.length && /[0-9A-Za-z\p{L}]/u.test(text[end + 1])) {
+      return false;
+    }
+    if (next === "-" && end + 1 < text.length && /\d/.test(text[end + 1])) {
+      return false;
+    }
+    if (next === ":" && end + 1 < text.length && /\d/.test(text[end + 1])) {
+      return false;
+    }
+  }
+
+  const normalized = normalizePhoneNumber(raw);
+  const hasPlus = normalized.startsWith("+");
+  const digits = hasPlus ? normalized.slice(1) : normalized;
+
+  // Never match bare long numeric IDs (>= 12 contiguous digits without leading `+`).
+  if (!hasPlus && /\d{12,}/.test(raw)) {
+    return false;
+  }
+
+  if (hasPlus) {
+    if (digits.startsWith("84")) {
+      const restLen = digits.length - 2;
+      // `+84` + 8..10 digits (or `+84 (0)` + 8..10 digits)
+      return restLen >= 8 && restLen <= 11;
+    }
+    return digits.length >= 9 && digits.length <= 15;
+  }
+
+  if (digits.startsWith("1800") || digits.startsWith("1900")) {
+    return digits.length >= 8 && digits.length <= 10;
+  }
+
+  if (digits.startsWith("84")) {
+    const restLen = digits.length - 2;
+    return restLen >= 8 && restLen <= 10;
+  }
+
+  if (digits.startsWith("0")) {
+    return digits.length >= 9 && digits.length <= 11;
+  }
+
+  return false;
+}
+
+/**
+ * Find validated Vietnamese & international phone numbers in plain text.
+ * Automatically skips spans inside `http(s)://` URLs.
+ */
+export function findPhoneNumbersInText(text: string): PhoneNumberMatch[] {
+  if (!text) return [];
+  const urlSpans: Array<{ start: number; end: number }> = [];
+  for (const m of text.matchAll(/https?:\/\/[^\s<>"']+/gi)) {
+    const s = m.index ?? 0;
+    urlSpans.push({ start: s, end: s + m[0].length });
+  }
+
+  const matches: PhoneNumberMatch[] = [];
+  const re = new RegExp(PHONE_NUMBER_REGEX.source, "g");
+  for (const m of text.matchAll(re)) {
+    const raw = m[0];
+    const start = m.index ?? 0;
+    const end = start + raw.length;
+    if (urlSpans.some((u) => start < u.end && end > u.start)) {
+      continue;
+    }
+    if (!isValidPhoneMatch(text, raw, start, end)) {
+      continue;
+    }
+    const normalized = normalizePhoneNumber(raw);
+    if (!normalized) continue;
+    matches.push({ raw, normalized, start, end });
+  }
+  return matches;
+}
+
+/**
+ * Split a plain-text (non-URL) segment into plain text and detected phone number parts.
+ */
+export function splitTextPhoneNumbers(text: string): TextPhonePart[] {
+  if (!text) return [];
+  const hits = findPhoneNumbersInText(text);
+  if (hits.length === 0) return [{ text }];
+
+  const parts: TextPhonePart[] = [];
+  let cursor = 0;
+  for (const hit of hits) {
+    if (hit.start > cursor) {
+      parts.push({ text: text.slice(cursor, hit.start) });
+    }
+    parts.push({ text: hit.raw, phone: hit.normalized });
+    cursor = hit.end;
+  }
+  if (cursor < text.length) {
+    parts.push({ text: text.slice(cursor) });
+  }
+  return parts;
+}
+
+/**
+ * Split text into URL links, clickable phone numbers, and plain text segments.
+ * URLs are matched first so phone-shaped path/query segments inside URLs are never split.
+ */
+export function splitTextWithLinksAndPhones(input: string): TextLinkOrPhonePart[] {
+  if (!input) return [];
+  const urlRe = /https?:\/\/[^\s<>"']+/gi;
+  const parts: TextLinkOrPhonePart[] = [];
+  let lastIdx = 0;
+
+  const pushPlainWithPhones = (segment: string) => {
+    if (!segment) return;
+    for (const part of splitTextPhoneNumbers(segment)) {
+      parts.push(part);
+    }
+  };
+
+  for (const match of input.matchAll(urlRe)) {
+    const start = match.index ?? 0;
+    let url = match[0];
+    while (url.length > 0 && /[.,;:!?\]}]/.test(url[url.length - 1])) {
+      url = url.slice(0, -1);
+    }
+    while (url.endsWith(")")) {
+      const openCount = (url.match(/\(/g) || []).length;
+      const closeCount = (url.match(/\)/g) || []).length;
+      if (closeCount > openCount) {
+        url = url.slice(0, -1);
+      } else {
+        break;
+      }
+    }
+    if (start > lastIdx) {
+      pushPlainWithPhones(input.slice(lastIdx, start));
+    }
+    if (url) {
+      parts.push({ text: url, url });
+      lastIdx = start + url.length;
+    } else {
+      pushPlainWithPhones(match[0]);
+      lastIdx = start + match[0].length;
+    }
+  }
+  if (lastIdx < input.length) {
+    pushPlainWithPhones(input.slice(lastIdx));
+  }
+  return parts;
+}
+
+function extractStandalonePhoneCandidate(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const hits = findPhoneNumbersInText(trimmed);
+  if (hits.length === 1 && hits[0].start === 0 && hits[0].end === trimmed.length) {
+    return hits[0].normalized;
+  }
+  return "";
+}
+
+function extractTrailingParenthesizedPhone(line: string): { name: string; phone: string } | null {
+  const m = line.match(/^(.+?)\s*\(([^()]+)\)\s*$/);
+  if (!m) return null;
+  const phone = extractStandalonePhoneCandidate(m[2]);
+  if (!phone) return null;
+  return { name: m[1].trim(), phone };
+}
+
 export function isContactCardMessage(
   msg: Pick<MessageDto, "msg_type" | "attachment_name" | "attachment_url" | "text">,
 ): boolean {
@@ -284,8 +529,11 @@ export function isContactCardMessage(
   const textUrl = extractFirstHttpUrl(text);
 
   // Rescue legacy already-cached `chat.recommended` contact card rows without ever
-  // hijacking forwarded third-party web links (vnexpress.net, github.com, youtube.com...).
+  // hijacking forwarded third-party web links, call events, or sticker sets.
   if (mt === "chat.recommended" || mt === "recommended") {
+    if (isNonCardRecommendedHint(msg)) {
+      return false;
+    }
     if (
       text === "[Danh thiếp]" ||
       text.startsWith("[Danh thiếp]") ||
@@ -301,9 +549,9 @@ export function isContactCardMessage(
       return isZaloContactOrQrUrl(attNameUrl);
     }
     if (attUrl) {
-      return isZaloContactOrQrUrl(attUrl);
+      return isZaloAvatarUrl(attUrl) || isStrictZaloProfileQrUrl(attUrl);
     }
-    return true;
+    return false;
   }
 
   // Also rescue Zalo QR profile shares delivered as `chat.link` / `38` / `share.link`.
@@ -329,20 +577,56 @@ export function parseContactCardPayload(
         msg.attachment_name.slice(CONTACT_CARD_PREFIX.length),
       ) as Partial<ContactCardPayload>;
       const userId = typeof raw.userId === "string" ? raw.userId.trim() : "";
-      const displayName =
-        typeof raw.displayName === "string" && raw.displayName.trim()
-          ? raw.displayName.trim()
-          : (msg.text || "")
-              .replace(/^\[Danh thiếp\]\s*/i, "")
-              .replace(/^Danh thiếp:\s*/i, "")
-              .trim();
+      let phone = typeof raw.phone === "string" ? raw.phone.trim() : "";
+      const rawDisplayName = typeof raw.displayName === "string" ? raw.displayName.trim() : "";
+      const fallbackText = (msg.text || "")
+        .replace(/^\[Danh thiếp\]\s*/i, "")
+        .replace(/^Danh thiếp:\s*/i, "")
+        .trim();
+
+      let displayName = rawDisplayName;
+      if (!displayName && fallbackText) {
+        const paren = extractTrailingParenthesizedPhone(fallbackText);
+        if (paren) {
+          displayName = paren.name;
+          if (!phone) phone = paren.phone;
+        } else {
+          const standalone = extractStandalonePhoneCandidate(fallbackText);
+          if (standalone) {
+            if (!phone) phone = standalone;
+          } else {
+            displayName = fallbackText;
+          }
+        }
+      } else if (!phone && fallbackText) {
+        const paren = extractTrailingParenthesizedPhone(fallbackText);
+        if (paren) {
+          phone = paren.phone;
+        } else {
+          const labelMatch = fallbackText.match(
+            /(?:^|\n)\s*(?:sđt|sdt|điện\s*thoại|số\s*điện\s*thoại|phone|tel)\s*[:：-]?\s*([^\n]+)/i,
+          );
+          if (labelMatch) {
+            const labelPhone = extractStandalonePhoneCandidate(labelMatch[1]);
+            if (labelPhone) phone = labelPhone;
+          }
+        }
+      }
+
+      if (displayName && !phone) {
+        const parenName = extractTrailingParenthesizedPhone(displayName);
+        if (parenName && parenName.name) {
+          displayName = parenName.name;
+          phone = parenName.phone;
+        }
+      }
+
       const avatar = typeof raw.avatar === "string" ? raw.avatar.trim() : "";
-      const phone = typeof raw.phone === "string" ? raw.phone.trim() : "";
       const rawQr = typeof raw.qrCodeUrl === "string" ? raw.qrCodeUrl.trim() : "";
       const qrCodeUrl = rawQr && isZaloQrImageUrl(rawQr) ? rawQr : "";
       return {
         userId,
-        displayName: displayName || (phone || "Danh thiếp"),
+        displayName: displayName || phone || "Danh thiếp",
         avatar,
         phone,
         qrCodeUrl,
@@ -387,11 +671,37 @@ export function parseContactCardPayload(
       .replace(/^Danh thiếp:\s*/i, "")
       .trim();
     if (!stripped) continue;
+
+    // Labeled phone line, e.g. "SĐT: 0912 345 678" / "Phone: +84 912 345 678"
+    const labeledPhone = stripped.match(
+      /^(?:sđt|sdt|điện\s*thoại|số\s*điện\s*thoại|phone|tel)\s*[:：-]?\s*(.+)$/i,
+    );
+    if (labeledPhone) {
+      const candidate = extractStandalonePhoneCandidate(labeledPhone[1]);
+      if (candidate) {
+        if (!phone) phone = candidate;
+        continue;
+      }
+    }
+
+    // Inline "Name (0912345678)" format produced by Rust parser or legacy cards
+    const paren = extractTrailingParenthesizedPhone(stripped);
+    if (paren) {
+      if (!phone) phone = paren.phone;
+      if (paren.name) nonUrlLines.push(paren.name);
+      continue;
+    }
+
+    // Standalone formatted or plain Vietnamese/international phone line
+    const standalonePhone = extractStandalonePhoneCandidate(stripped);
+    if (standalonePhone) {
+      if (!phone) phone = standalonePhone;
+      continue;
+    }
+
     if (/^\d{6,24}$/.test(stripped)) {
-      // Distinguish 9-11 digit VN phone (`0...`) vs numeric Zalo UID
-      if (stripped.startsWith("0") && stripped.length >= 9 && stripped.length <= 11 && !phone) {
-        phone = stripped;
-      } else if (!userId) {
+      // Non-phone numeric string -> Zalo UID
+      if (!userId) {
         userId = stripped;
       }
       continue;
@@ -414,13 +724,16 @@ export function parseContactCardPayload(
     !rawAttName.startsWith("teza-") &&
     !/^https?:\/\//i.test(rawAttName) &&
     !/^\d{6,24}$/.test(rawAttName) &&
-    rawAttName !== "[Danh thiếp]"
+    rawAttName !== "[Danh thiếp]" &&
+    !extractStandalonePhoneCandidate(rawAttName)
       ? rawAttName
       : "";
 
+  const displayNameCandidate = nonUrlLines.find((l) => l !== phone) || rescuedAttName;
+
   return {
     userId,
-    displayName: nonUrlLines[0] || rescuedAttName || phone || "Danh thiếp",
+    displayName: displayNameCandidate || phone || "Danh thiếp",
     avatar,
     phone,
     qrCodeUrl,

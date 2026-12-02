@@ -5,8 +5,12 @@
 
 export const MIN_SHARE_FILE_SIZE_MB = 1;
 export const MAX_SHARE_FILE_SIZE_MB = 1024;
-export const MIN_SHARE_CHUNK_BYTES = 256 * 1024;
+export const DEFAULT_SHAREFILE_CHUNK_SIZE_BYTES = 256_000;
+export const MIN_SHAREFILE_CHUNK_SIZE_BYTES = 64_000;
+export const MIN_SHARE_CHUNK_BYTES = MIN_SHAREFILE_CHUNK_SIZE_BYTES;
 export const MAX_SHARE_CHUNK_BYTES = 8 * 1024 * 1024;
+export const MIN_SHARE_PHOTO_SIZE_MB = 1;
+export const MAX_SHARE_PHOTO_SIZE_MB = 100;
 
 const BYTES_PER_KB = 1024;
 const BYTES_PER_MB = 1024 * 1024;
@@ -18,12 +22,14 @@ export interface ShareFileLimitsDto {
   chunk_size_bytes: number;
   max_file: number;
   restricted_ext: string[];
+  max_size_photo_mb?: number;
+  enable_new_endpoint_upload_photo?: boolean;
 }
 
 export const DEFAULT_SHARE_FILE_LIMITS: ShareFileLimitsDto = {
   max_size_mb: 100,
   max_bytes: 100 * BYTES_PER_MB,
-  chunk_size_bytes: BYTES_PER_MB,
+  chunk_size_bytes: DEFAULT_SHAREFILE_CHUNK_SIZE_BYTES,
   max_file: 10,
   restricted_ext: [],
 };
@@ -81,7 +87,8 @@ export function extractFileExtension(fileName: string): string {
 /**
  * Normalize raw/partial server `ShareFileLimitsDto` into safe clamped limits.
  * - Clamps `max_size_mb` to `1..1024` (hard 1 GiB ceiling) and keeps `max_bytes` synchronized.
- * - Clamps `chunk_size_bytes` to `256 KiB..8 MiB`.
+ * - Clamps `chunk_size_bytes` to `64_000..8 MiB` (default `256_000`, matching Zalo PC & Rust).
+ * - Preserves optional `max_size_photo_mb` (`1..100`) and `enable_new_endpoint_upload_photo` when provided.
  * - Normalizes `restricted_ext` to lowercase deduplicated extensions without leading dots.
  */
 export function normalizeShareFileLimits(
@@ -132,13 +139,30 @@ export function normalizeShareFileLimits(
     maxFile = Math.max(1, Math.floor(raw.max_file));
   }
 
-  return {
+  const normalized: ShareFileLimitsDto = {
     max_size_mb: maxSizeMb,
     max_bytes: maxSizeMb * BYTES_PER_MB,
     chunk_size_bytes: chunkSizeBytes,
     max_file: maxFile,
     restricted_ext: normalizeExtensionList(raw.restricted_ext),
   };
+
+  if (
+    typeof raw.max_size_photo_mb === "number" &&
+    Number.isFinite(raw.max_size_photo_mb) &&
+    raw.max_size_photo_mb > 0
+  ) {
+    normalized.max_size_photo_mb = Math.min(
+      MAX_SHARE_PHOTO_SIZE_MB,
+      Math.max(MIN_SHARE_PHOTO_SIZE_MB, Math.floor(raw.max_size_photo_mb)),
+    );
+  }
+
+  if (typeof raw.enable_new_endpoint_upload_photo === "boolean") {
+    normalized.enable_new_endpoint_upload_photo = raw.enable_new_endpoint_upload_photo;
+  }
+
+  return normalized;
 }
 
 /**

@@ -93,5 +93,8 @@ test("ZeroClaw Teza MCP 2-axis permission and approval keys interpolate cleanly 
     assert.ok(translateKey(lang, "aiApprovalResolveFailed", { error: "IPC" }).includes("IPC"));
     assert.ok(translateKey(lang, "aiRailPendingApprovalTooltip", { count: 4 }).includes("4"));
     assert.ok(translateKey(lang, "aiComposeDraftToast", { title: "Team" }).includes("Team"));
+    assert.ok(translateKey(lang, "copyPhoneNumber").length > 3);
+    assert.ok(translateKey(lang, "phoneNumberCopied").length > 3);
+    assert.ok(translateKey(lang, "lookupPhoneAction").length > 3);
   }
 });

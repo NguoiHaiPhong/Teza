@@ -9,16 +9,56 @@ const NON_RETRYABLE_ATTACHMENT_ERROR_PATTERNS = [
   "phiên đăng nhập đã hết hạn",
   "quét lại mã qr",
   "session expired",
+  "đã hủy tải tệp lên",
+  "upload canceled",
+  "upload cancelled",
+  "user canceled",
+  "user cancelled",
+  "không hỗ trợ gửi trực tiếp",
+  "không được hỗ trợ gửi trực tiếp",
+  "restricted ext",
+  "định dạng .",
   "tệp đính kèm rỗng",
   "dữ liệu tệp đính kèm trống",
+  "empty file",
   "0 byte",
   "tệp quá lớn",
+  "file too large",
   "vượt quá giới hạn",
+  "size limit exceeded",
+  "file size limit",
+  "tin nhắn thoại quá lớn",
+  "dữ liệu tin nhắn thoại trống",
   "đường dẫn tệp trống",
   "đường dẫn không phải tệp",
   "không nằm trong danh sách tệp",
   "base64 không hợp lệ",
   "invalid mime",
+  "invalid param",
+  "tham số không hợp lệ",
+  "unsupported format",
+  "unsupported media type",
+  "định dạng không hỗ trợ",
+  "không hỗ trợ định dạng",
+  "payload too large",
+  "http 400",
+  "http 401",
+  "http 403",
+  "http 404",
+  "http 405",
+  "http 413",
+  "http 414",
+  "http 415",
+  "http 422",
+  "status 400",
+  "status 401",
+  "status 403",
+  "status 404",
+  "status 405",
+  "status 413",
+  "status 414",
+  "status 415",
+  "status 422",
   "từ chối upload tới host",
   "từ chối gửi cookie",
   "url không hợp lệ",
@@ -37,7 +77,26 @@ export function isRetryableAttachmentSendError(err: unknown): boolean {
   const raw = err instanceof Error ? err.message : String(err ?? "");
   const lower = raw.trim().toLowerCase();
   if (!lower) return true;
+  if (isDuplicateClientIdError(err)) return true;
   return !NON_RETRYABLE_ATTACHMENT_ERROR_PATTERNS.some((needle) => lower.includes(needle));
+}
+
+export const isRetryableAttachmentError = isRetryableAttachmentSendError;
+
+/**
+ * Detect Rust `DuplicateNeedsNewClientId` errors (Zalo `error_code == 1` collision where
+ * no reusable URL/photoId/fileId could be recovered), signaling the caller to regenerate
+ * `clientId` before retrying.
+ */
+export function isDuplicateClientIdError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    lower.includes("cần tạo clientid mới") ||
+    lower.includes("duplicateneedsnewclientid") ||
+    lower.includes("duplicate_client_id")
+  );
 }
 
 export interface AttachmentAutoRetryOptions {
@@ -95,6 +154,8 @@ export interface OutboxAttachmentPayload {
   caption: string;
   ownedPreviewUrl: string | null;
   rootMsgId?: string;
+  normalizedBytes?: Uint8Array;
+  normalizedFileName?: string;
 }
 
 export interface OutboxGifPayload {
@@ -104,13 +165,32 @@ export interface OutboxGifPayload {
 
 export interface OutboxEntry {
   msg: MessageDto;
+  clientId?: number;
   quoteTarget?: MessageDto | null;
   mentions?: OutgoingMention[];
   attachment?: OutboxAttachmentPayload;
   gif?: OutboxGifPayload;
 }
 
+export type OutboxItem = OutboxEntry;
+
 export type OutboxByThread = Record<string, OutboxEntry[]>;
+
+let lastStableClientId = 0;
+
+/**
+ * Generates a monotonically increasing 13-digit ms timestamp `clientId`
+ * safe to reuse across automatic and manual retries of a single logical send.
+ */
+export function generateStableClientId(nowMs: number = Date.now()): number {
+  const base =
+    Number.isFinite(nowMs) && nowMs >= 1_000_000_000_000
+      ? Math.floor(nowMs)
+      : Math.max(1_000_000_000_000, Date.now());
+  const next = base > lastStableClientId ? base : lastStableClientId + 1;
+  lastStableClientId = next;
+  return next;
+}
 
 export interface ThreadOutboxSummary {
   failedCount: number;
@@ -310,6 +390,174 @@ export function getOutboxMessages(
   return list.map((entry) => entry.msg);
 }
 
+type OutboxMediaClass = "photo" | "gif" | "video" | "file";
+
+function classifyOutboxMediaClass(
+  msg: Pick<MessageDto, "msg_type" | "attachment_name">,
+  entry?: Pick<OutboxEntry, "attachment" | "gif">,
+): OutboxMediaClass | null {
+  const mt = (msg.msg_type || "").trim().toLowerCase();
+  const attName = (msg.attachment_name || "").trim().toLowerCase();
+
+  if (entry?.gif || mt.includes("gif") || mt === "49" || mt === "7" || /\.gif$/i.test(attName)) {
+    return "gif";
+  }
+  if (
+    mt.includes("video") ||
+    mt === "18" ||
+    mt === "44" ||
+    /\.(?:mp4|mov|mkv|webm|avi|m4v)$/i.test(attName)
+  ) {
+    return "video";
+  }
+  if (mt.includes("photo") || mt === "2" || mt === "32" || entry?.attachment?.att.isImage) {
+    return "photo";
+  }
+  if (mt.includes("file") || mt === "19" || mt === "46" || Boolean(entry?.attachment)) {
+    return "file";
+  }
+  return null;
+}
+
+function areMediaClassesCompatible(
+  entryClass: OutboxMediaClass,
+  incomingClass: OutboxMediaClass,
+  entryAttName: string,
+): boolean {
+  if (entryClass === incomingClass) return true;
+  // Local file picker sends videos as `chat.file`; Zalo server may echo them as `chat.video`.
+  if (entryClass === "file" && incomingClass === "video") return true;
+  // Animated GIFs sent through attachment picker may echo as `chat.gif` or `chat.photo`.
+  if (
+    (entryClass === "gif" && incomingClass === "photo") ||
+    (entryClass === "photo" && incomingClass === "gif" && /\.gif$/i.test(entryAttName))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isPlaceholderMediaText(text: string): boolean {
+  const clean = text.trim();
+  return !clean || clean === "[Hình ảnh]" || clean === "[Ảnh GIF]" || clean === "[Video]";
+}
+
+/**
+ * Reconcile an incoming outgoing WS echo (`core://message-new`) against a thread's
+ * outbox entries so an already-delivered photo/GIF/file never leaves behind a duplicate
+ * or phantom `"failed"` bubble when its HTTP send promise resolves/rejects late.
+ *
+ * Matching priority:
+ * 1. Exact `cli_msg_id` match against `entry.clientId` (or `entry.msg.cli_msg_id`).
+ * 2. Fallback for `"sending"` (window `[-15s, +90s]`) or recent `"failed"` (window `[-15s, +60s]`)
+ *    media/photo/gif/file/video entries in the same thread matching media class and timestamp
+ *    adjusted by `clockOffsetMs` (`serverTs - localTs`).
+ */
+export function reconcileOutboxWithIncomingMessage(
+  entries: OutboxItem[],
+  incoming: MessageDto,
+  clockOffsetMs = 0,
+): { entries: OutboxItem[]; matchedEntry: OutboxItem | null } {
+  if (!entries || entries.length === 0) {
+    return { entries, matchedEntry: null };
+  }
+  if (!incoming.is_outgoing || isOutboxTempId(incoming.msg_id)) {
+    return { entries, matchedEntry: null };
+  }
+
+  // 1. Exact clientId / cli_msg_id match (highest priority, covers sending & failed)
+  const incomingCliId = incoming.cli_msg_id?.trim() ?? "";
+  if (incomingCliId) {
+    const exactIdx = entries.findIndex((entry) => {
+      if (entry.msg.thread_id !== incoming.thread_id) return false;
+      if (entry.clientId !== undefined && String(entry.clientId) === incomingCliId) {
+        return true;
+      }
+      const entryCliId = entry.msg.cli_msg_id?.trim() ?? "";
+      return Boolean(entryCliId && entryCliId === incomingCliId);
+    });
+    if (exactIdx >= 0) {
+      const matchedEntry = entries[exactIdx];
+      return {
+        entries: [...entries.slice(0, exactIdx), ...entries.slice(exactIdx + 1)],
+        matchedEntry,
+      };
+    }
+  }
+
+  // 2. Media class + clock-adjusted timestamp window fallback
+  const incomingClass = classifyOutboxMediaClass(incoming);
+  if (!incomingClass) {
+    return { entries, matchedEntry: null };
+  }
+
+  const safeOffset = Number.isFinite(clockOffsetMs) ? clockOffsetMs : 0;
+  const incomingAttName = (incoming.attachment_name || "").trim().toLowerCase();
+  const incomingText = incoming.text.trim();
+
+  let bestIdx = -1;
+  let bestScore = Number.NEGATIVE_INFINITY;
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.msg.thread_id !== incoming.thread_id) continue;
+    const status = entry.msg.send_status;
+    if (status !== "sending" && status !== "failed") continue;
+
+    // Never fuzzy-match two messages carrying distinct non-empty client IDs (prevents a
+    // back-to-back photo B echo from falsely reconciling still-uploading photo A).
+    const entryCliId =
+      entry.clientId !== undefined
+        ? String(entry.clientId)
+        : (entry.msg.cli_msg_id?.trim() ?? "");
+    if (incomingCliId && entryCliId && incomingCliId !== entryCliId) {
+      continue;
+    }
+
+    const entryClass = classifyOutboxMediaClass(entry.msg, entry);
+    if (!entryClass) continue;
+    const entryAttName = (entry.msg.attachment_name || "").trim().toLowerCase();
+    if (!areMediaClassesCompatible(entryClass, incomingClass, entryAttName)) continue;
+
+    const expectedServerTs = entry.msg.ts + safeOffset;
+    const deltaMs = incoming.ts - expectedServerTs;
+    const maxForwardMs = status === "failed" ? 60_000 : 90_000;
+    if (deltaMs < -15_000 || deltaMs > maxForwardMs) continue;
+
+    let score = status === "sending" ? 1000 : 500;
+    if (entryClass === incomingClass) {
+      score += 100;
+    }
+    if (entryAttName && incomingAttName && entryAttName === incomingAttName) {
+      score += 300;
+    }
+    const entryText = entry.msg.text.trim();
+    if (
+      !isPlaceholderMediaText(entryText) &&
+      !isPlaceholderMediaText(incomingText) &&
+      entryText === incomingText
+    ) {
+      score += 200;
+    }
+    score -= Math.min(400, Math.abs(deltaMs) / 250);
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+
+  if (bestIdx < 0) {
+    return { entries, matchedEntry: null };
+  }
+
+  const matchedEntry = entries[bestIdx];
+  return {
+    entries: [...entries.slice(0, bestIdx), ...entries.slice(bestIdx + 1)],
+    matchedEntry,
+  };
+}
+
 function isLikelyReconciledSendingEntry(
   entry: OutboxEntry,
   candidate: MessageDto,
@@ -318,6 +566,19 @@ function isLikelyReconciledSendingEntry(
   if (!candidate.is_outgoing) return false;
   if (isOutboxTempId(candidate.msg_id)) return false;
   if (candidate.thread_id !== entry.msg.thread_id) return false;
+
+  const candCliId = candidate.cli_msg_id?.trim() ?? "";
+  const entryCliId =
+    entry.clientId !== undefined
+      ? String(entry.clientId)
+      : (entry.msg.cli_msg_id?.trim() ?? "");
+  if (candCliId && entryCliId) {
+    if (candCliId === entryCliId) {
+      return true;
+    }
+    return false;
+  }
+
   // Allow modest clock skew while preventing an earlier identical message from hiding a new send.
   if (candidate.ts < entry.msg.ts - 5_000 || candidate.ts > entry.msg.ts + 30_000) {
     return false;
@@ -325,17 +586,20 @@ function isLikelyReconciledSendingEntry(
 
   const entryAttName = (entry.msg.attachment_name || "").trim();
   const candAttName = (candidate.attachment_name || "").trim();
-  if (entry.attachment || entryAttName) {
+  if (entry.attachment || entry.gif || entryAttName) {
     if (entryAttName && candAttName && entryAttName === candAttName) {
       return true;
     }
-    const entryType = entry.msg.msg_type.toLowerCase();
-    const candType = candidate.msg_type.toLowerCase();
-    const bothPhoto =
-      (entryType.includes("photo") || entryType === "2") &&
-      (candType.includes("photo") || candType === "2");
-    if (bothPhoto && candidate.text.trim() === entry.msg.text.trim()) {
-      return true;
+    const entryClass = classifyOutboxMediaClass(entry.msg, entry);
+    const candClass = classifyOutboxMediaClass(candidate);
+    if (entryClass && candClass && areMediaClassesCompatible(entryClass, candClass, entryAttName)) {
+      if (
+        entryClass === "gif" ||
+        candidate.text.trim() === entry.msg.text.trim() ||
+        (isPlaceholderMediaText(entry.msg.text) && isPlaceholderMediaText(candidate.text))
+      ) {
+        return true;
+      }
     }
     return false;
   }

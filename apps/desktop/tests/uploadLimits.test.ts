@@ -6,12 +6,14 @@ import { fileURLToPath } from "node:url";
 import {
   computeUploadPercent,
   DEFAULT_SHARE_FILE_LIMITS,
+  DEFAULT_SHAREFILE_CHUNK_SIZE_BYTES,
   extractFileExtension,
   formatFileSizeLimit,
   MAX_SHARE_CHUNK_BYTES,
   MAX_SHARE_FILE_SIZE_MB,
   MIN_SHARE_CHUNK_BYTES,
   MIN_SHARE_FILE_SIZE_MB,
+  MIN_SHAREFILE_CHUNK_SIZE_BYTES,
   normalizeShareFileLimits,
   removeUploadProgress,
   upsertUploadProgress,
@@ -25,15 +27,18 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const MB = 1024 * 1024;
 const GB = 1024 * 1024 * 1024;
 
-test("DEFAULT_SHARE_FILE_LIMITS matches 100 MiB / 1 MiB chunk / 10 files baseline", () => {
+test("DEFAULT_SHARE_FILE_LIMITS matches 100 MiB / 256 KB chunk / 64 KB min / 10 files baseline", () => {
+  assert.equal(DEFAULT_SHAREFILE_CHUNK_SIZE_BYTES, 256_000);
+  assert.equal(MIN_SHAREFILE_CHUNK_SIZE_BYTES, 64_000);
+  assert.equal(MIN_SHARE_CHUNK_BYTES, 64_000);
   assert.equal(DEFAULT_SHARE_FILE_LIMITS.max_size_mb, 100);
   assert.equal(DEFAULT_SHARE_FILE_LIMITS.max_bytes, 100 * MB);
-  assert.equal(DEFAULT_SHARE_FILE_LIMITS.chunk_size_bytes, MB);
+  assert.equal(DEFAULT_SHARE_FILE_LIMITS.chunk_size_bytes, 256_000);
   assert.equal(DEFAULT_SHARE_FILE_LIMITS.max_file, 10);
   assert.deepEqual(DEFAULT_SHARE_FILE_LIMITS.restricted_ext, []);
 });
 
-test("normalizeShareFileLimits clamps bounds and normalizes restricted extensions", () => {
+test("normalizeShareFileLimits clamps bounds, photo limit, and normalizes restricted extensions", () => {
   const defFromNull = normalizeShareFileLimits(null);
   assert.deepEqual(defFromNull, DEFAULT_SHARE_FILE_LIMITS);
   assert.notEqual(defFromNull.restricted_ext, DEFAULT_SHARE_FILE_LIMITS.restricted_ext);
@@ -43,23 +48,29 @@ test("normalizeShareFileLimits clamps bounds and normalizes restricted extension
     max_bytes: 9999 * MB,
     chunk_size_bytes: 64 * MB,
     max_file: 25,
+    max_size_photo_mb: 250,
+    enable_new_endpoint_upload_photo: true,
     restricted_ext: [".EXE", "  ..Bat ", "exe", "", "   ", ".PS1", "cmd"],
   });
   assert.equal(clampedHigh.max_size_mb, MAX_SHARE_FILE_SIZE_MB);
   assert.equal(clampedHigh.max_bytes, 1024 * MB);
   assert.equal(clampedHigh.chunk_size_bytes, MAX_SHARE_CHUNK_BYTES);
   assert.equal(clampedHigh.max_file, 25);
+  assert.equal(clampedHigh.max_size_photo_mb, 100);
+  assert.equal(clampedHigh.enable_new_endpoint_upload_photo, true);
   assert.deepEqual(clampedHigh.restricted_ext, ["exe", "bat", "ps1", "cmd"]);
 
   const clampedLow = normalizeShareFileLimits({
     max_size_mb: 0,
     chunk_size_bytes: 1024,
     max_file: 0,
+    max_size_photo_mb: 15,
   });
   assert.equal(clampedLow.max_size_mb, MIN_SHARE_FILE_SIZE_MB);
   assert.equal(clampedLow.max_bytes, 1 * MB);
-  assert.equal(clampedLow.chunk_size_bytes, MIN_SHARE_CHUNK_BYTES);
+  assert.equal(clampedLow.chunk_size_bytes, MIN_SHAREFILE_CHUNK_SIZE_BYTES);
   assert.equal(clampedLow.max_file, 10);
+  assert.equal(clampedLow.max_size_photo_mb, 15);
 
   const fromMaxBytesOnly = normalizeShareFileLimits({
     max_bytes: 300 * MB,

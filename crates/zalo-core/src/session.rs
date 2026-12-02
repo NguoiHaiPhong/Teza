@@ -24,7 +24,7 @@ use crate::endpoints;
 use crate::param_cipher::ParamCipher;
 use crate::relay::RelayConfig;
 
-pub const ZPW_VER: &str = "694";
+pub const ZPW_VER: &str = "697";
 pub const ZPW_TYPE: &str = "30";
 
 /// Returns `true` when `error_code` indicates an expired or invalid `zpw_sek` session key.
@@ -495,6 +495,14 @@ pub struct Domains {
     pub profile: String,
     pub group: String,
     pub file: String,
+    #[serde(default)]
+    pub photo: String,
+    #[serde(default)]
+    pub photo_original: String,
+    #[serde(default)]
+    pub group_board: String,
+    #[serde(default)]
+    pub group_poll: String,
     #[serde(default = "default_cloud_msg")]
     pub cloud_msg: String,
     #[serde(default = "default_reaction")]
@@ -503,7 +511,7 @@ pub struct Domains {
     #[serde(default = "default_voice_call")]
     pub voice_call: String,
     pub ws: Vec<String>,
-    #[serde(skip)]
+    #[serde(default)]
     pub service_map_candidates: BTreeMap<String, Vec<String>>,
 }
 
@@ -548,6 +556,14 @@ impl Default for Domains {
             profile: endpoints::service("profile").unwrap_or_default().into(),
             group: endpoints::service("group").unwrap_or_default().into(),
             file: endpoints::service("file").unwrap_or_default().into(),
+            photo: endpoints::service("up_file").unwrap_or_default().into(),
+            photo_original: endpoints::service("zcloud_up_file")
+                .unwrap_or_default()
+                .into(),
+            group_board: endpoints::service("group_board")
+                .unwrap_or(endpoints::GROUP_BOARD)
+                .into(),
+            group_poll: endpoints::service("group_poll").unwrap_or_default().into(),
             cloud_msg: default_cloud_msg(),
             reaction: default_reaction(),
             sticker: endpoints::service("sticker").unwrap_or_default().into(),
@@ -602,6 +618,10 @@ impl Domains {
             (&mut self.profile, &def.profile),
             (&mut self.group, &def.group),
             (&mut self.file, &def.file),
+            (&mut self.photo, &def.photo),
+            (&mut self.photo_original, &def.photo_original),
+            (&mut self.group_board, &def.group_board),
+            (&mut self.group_poll, &def.group_poll),
             (&mut self.cloud_msg, &def.cloud_msg),
             (&mut self.reaction, &def.reaction),
             (&mut self.sticker, &def.sticker),
@@ -615,42 +635,43 @@ impl Domains {
         if self.ws.is_empty() {
             self.ws = def.ws;
         }
-        for list in self.service_map_candidates.values_mut() {
-            list.retain(|u| is_allowed_zalo_http_url(u));
-        }
+        self.service_map_candidates.retain(|_, list| {
+            let mut clean_list = Vec::with_capacity(list.len());
+            for raw in list.iter() {
+                let clean = raw.trim().trim_end_matches('/');
+                if is_allowed_zalo_http_url(clean) && !clean_list.iter().any(|x| x == clean) {
+                    clean_list.push(clean.to_string());
+                }
+            }
+            *list = clean_list;
+            !list.is_empty()
+        });
     }
 
-    /// Restore authoritative `*.chat.zalo.me` hosts from `endpoints::SERVICE_MAP_V3`.
+    /// Backfill empty or invalid domain fields from `endpoints::SERVICE_MAP_V3`
+    /// without overwriting valid server-returned official Zalo domains.
     pub fn heal_from_verified(&mut self) {
-        if let Some(v) = endpoints::service("chat") {
-            self.chat = v.into();
-        }
-        if let Some(v) = endpoints::service("conversation") {
-            self.conversation = v.into();
-        }
-        if let Some(v) = endpoints::service("friend") {
-            self.friend = v.into();
-        }
-        if let Some(v) = endpoints::service("profile") {
-            self.profile = v.into();
-        }
-        if let Some(v) = endpoints::service("group") {
-            self.group = v.into();
-        }
-        if let Some(v) = endpoints::service("file") {
-            self.file = v.into();
-        }
-        if let Some(v) = endpoints::service("group_cloud_message") {
-            self.cloud_msg = v.into();
-        }
-        if let Some(v) = endpoints::service("reaction") {
-            self.reaction = v.into();
-        }
-        if let Some(v) = endpoints::service("sticker") {
-            self.sticker = v.into();
-        }
-        if let Some(v) = endpoints::service("voice_call") {
-            self.voice_call = v.into();
+        for (key, slot) in [
+            ("chat", &mut self.chat),
+            ("conversation", &mut self.conversation),
+            ("friend", &mut self.friend),
+            ("profile", &mut self.profile),
+            ("group", &mut self.group),
+            ("file", &mut self.file),
+            ("up_file", &mut self.photo),
+            ("zcloud_up_file", &mut self.photo_original),
+            ("group_board", &mut self.group_board),
+            ("group_poll", &mut self.group_poll),
+            ("group_cloud_message", &mut self.cloud_msg),
+            ("reaction", &mut self.reaction),
+            ("sticker", &mut self.sticker),
+            ("voice_call", &mut self.voice_call),
+        ] {
+            if slot.is_empty() || !is_allowed_zalo_http_url(slot) {
+                if let Some(v) = endpoints::service(key) {
+                    *slot = v.into();
+                }
+            }
         }
         self.sanitize();
     }
@@ -664,21 +685,31 @@ impl Domains {
                 }
             }
         }
-        for (key, slot) in [
-            ("chat", &mut self.chat),
-            ("friend", &mut self.friend),
-            ("conversation", &mut self.conversation),
-            ("profile", &mut self.profile),
-            ("group", &mut self.group),
-            ("file", &mut self.file),
-            ("group_cloud_message", &mut self.cloud_msg),
-            ("reaction", &mut self.reaction),
-            ("sticker", &mut self.sticker),
-            ("voice_call", &mut self.voice_call),
+        for (keys, slot) in [
+            (&["chat"][..], &mut self.chat),
+            (&["friend"][..], &mut self.friend),
+            (&["conversation"][..], &mut self.conversation),
+            (&["profile"][..], &mut self.profile),
+            (&["group"][..], &mut self.group),
+            (&["file"][..], &mut self.file),
+            (&["up_file", "photo"][..], &mut self.photo),
+            (
+                &["zcloud_up_file", "photo_original"][..],
+                &mut self.photo_original,
+            ),
+            (&["group_board", "groupboard"][..], &mut self.group_board),
+            (&["group_poll"][..], &mut self.group_poll),
+            (&["group_cloud_message"][..], &mut self.cloud_msg),
+            (&["reaction"][..], &mut self.reaction),
+            (&["sticker"][..], &mut self.sticker),
+            (&["voice_call"][..], &mut self.voice_call),
         ] {
-            if let Some(urls) = self.service_map_candidates.get(key) {
-                if !urls.is_empty() && (slot.is_empty() || endpoints::service(key).is_none()) {
-                    *slot = urls[0].clone();
+            for &key in keys {
+                if let Some(urls) = self.service_map_candidates.get(key) {
+                    if let Some(first) = urls.first() {
+                        *slot = first.clone();
+                        break;
+                    }
                 }
             }
         }
@@ -694,6 +725,10 @@ impl Domains {
             "profile" => self.profile.as_str(),
             "group" => self.group.as_str(),
             "file" => self.file.as_str(),
+            "up_file" | "photo" => self.photo.as_str(),
+            "zcloud_up_file" | "photo_original" => self.photo_original.as_str(),
+            "group_board" | "groupboard" => self.group_board.as_str(),
+            "group_poll" => self.group_poll.as_str(),
             "group_cloud_message" => self.cloud_msg.as_str(),
             "reaction" => self.reaction.as_str(),
             "sticker" => self.sticker.as_str(),
@@ -702,23 +737,27 @@ impl Domains {
         };
         if !primary.is_empty() && is_allowed_zalo_http_url(primary) {
             out.push(primary.to_string());
-        } else if let Some(extra) = self.service_map_candidates.get(endpoint) {
-            for u in extra {
-                if is_allowed_zalo_http_url(u) && !out.iter().any(|x| x == u) {
-                    out.push(u.clone());
+        }
+        let map_keys: &[&str] = match endpoint {
+            "up_file" | "photo" => &["up_file", "photo"],
+            "zcloud_up_file" | "photo_original" => &["zcloud_up_file", "photo_original"],
+            "group_board" | "groupboard" => &["group_board", "groupboard"],
+            "emoji_stt" | "emoji_status" => &["emoji_stt", "emoji_status"],
+            "boards" | "board" => &["boards", "board"],
+            _ => &[endpoint],
+        };
+        for &key in map_keys {
+            if let Some(extra) = self.service_map_candidates.get(key) {
+                for u in extra {
+                    if is_allowed_zalo_http_url(u) && !out.iter().any(|x| x == u) {
+                        out.push(u.clone());
+                    }
                 }
             }
         }
         if let Some(v) = endpoints::service(endpoint) {
             if is_allowed_zalo_http_url(v) && !out.iter().any(|x| x == v) {
                 out.push(v.to_string());
-            }
-        }
-        if let Some(extra) = self.service_map_candidates.get(endpoint) {
-            for u in extra {
-                if is_allowed_zalo_http_url(u) && !out.iter().any(|x| x == u) {
-                    out.push(u.clone());
-                }
             }
         }
         if endpoint == "friend"
@@ -753,10 +792,13 @@ impl fmt::Debug for AccountProfile {
 pub const DEFAULT_SHAREFILE_MAX_SIZE_MB: u64 = 100;
 pub const MIN_SHAREFILE_MAX_SIZE_MB: u64 = 1;
 pub const MAX_SHAREFILE_MAX_SIZE_MB: u64 = 1024;
-pub const DEFAULT_SHAREFILE_CHUNK_SIZE_BYTES: usize = 1_048_576;
-pub const MIN_SHAREFILE_CHUNK_SIZE_BYTES: usize = 262_144;
+pub const DEFAULT_SHAREFILE_CHUNK_SIZE_BYTES: usize = 256_000;
+pub const MIN_SHAREFILE_CHUNK_SIZE_BYTES: usize = 64_000;
 pub const MAX_SHAREFILE_CHUNK_SIZE_BYTES: usize = 8_388_608;
 pub const DEFAULT_SHAREFILE_MAX_FILE: usize = 10;
+pub const DEFAULT_MAX_SIZE_PHOTO_MB: u64 = 10;
+pub const MIN_MAX_SIZE_PHOTO_MB: u64 = 1;
+pub const MAX_MAX_SIZE_PHOTO_MB: u64 = 100;
 
 fn default_sharefile_max_size_mb() -> u64 {
     DEFAULT_SHAREFILE_MAX_SIZE_MB
@@ -770,10 +812,30 @@ fn default_sharefile_max_file() -> usize {
     DEFAULT_SHAREFILE_MAX_FILE
 }
 
+fn default_max_size_photo_mb() -> u64 {
+    DEFAULT_MAX_SIZE_PHOTO_MB
+}
+
 fn parse_positive_u64(v: &Value) -> Option<u64> {
     match v {
         Value::Number(n) => n.as_u64().filter(|&x| x > 0),
         Value::String(s) => s.trim().parse::<u64>().ok().filter(|&x| x > 0),
+        _ => None,
+    }
+}
+
+fn parse_bool_flag(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => n
+            .as_i64()
+            .map(|i| i != 0)
+            .or_else(|| n.as_u64().map(|u| u != 0)),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -789,7 +851,8 @@ fn parse_json_object_or_str(v: &Value) -> Option<std::borrow::Cow<'_, Value>> {
     }
 }
 
-/// Dynamic Zalo share-file limits parsed from `settings.features.sharefile`.
+/// Dynamic Zalo share-file & photo upload limits parsed from
+/// `setttings.features.{sharefile,file_photo_limit}` (or `settings.features.*`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareFileLimits {
     #[serde(default = "default_sharefile_max_size_mb")]
@@ -800,6 +863,10 @@ pub struct ShareFileLimits {
     pub max_file: usize,
     #[serde(default)]
     pub restricted_ext: Vec<String>,
+    #[serde(default = "default_max_size_photo_mb")]
+    pub max_size_photo_mb: u64,
+    #[serde(default)]
+    pub enable_new_endpoint_upload_photo: bool,
 }
 
 impl Default for ShareFileLimits {
@@ -809,6 +876,8 @@ impl Default for ShareFileLimits {
             chunk_size_bytes: DEFAULT_SHAREFILE_CHUNK_SIZE_BYTES,
             max_file: DEFAULT_SHAREFILE_MAX_FILE,
             restricted_ext: Vec::new(),
+            max_size_photo_mb: DEFAULT_MAX_SIZE_PHOTO_MB,
+            enable_new_endpoint_upload_photo: false,
         }
     }
 }
@@ -825,7 +894,13 @@ impl ShareFileLimits {
         self.effective_max_size_mb().saturating_mul(1024 * 1024)
     }
 
-    /// Effective upload chunk size in bytes, clamped to `256 KiB..=8 MiB`.
+    /// Clamped maximum photo size in MiB (`1..=100`, default `10`).
+    pub fn effective_max_size_photo_mb(&self) -> u64 {
+        self.max_size_photo_mb
+            .clamp(MIN_MAX_SIZE_PHOTO_MB, MAX_MAX_SIZE_PHOTO_MB)
+    }
+
+    /// Effective upload chunk size in bytes, clamped to `64_000..=8 MiB`.
     pub fn effective_chunk_size(&self) -> usize {
         self.chunk_size_bytes
             .clamp(MIN_SHAREFILE_CHUNK_SIZE_BYTES, MAX_SHAREFILE_CHUNK_SIZE_BYTES)
@@ -864,6 +939,8 @@ impl ShareFileLimits {
                 self.max_file.clamp(1, 200)
             },
             restricted_ext,
+            max_size_photo_mb: self.effective_max_size_photo_mb(),
+            enable_new_endpoint_upload_photo: self.enable_new_endpoint_upload_photo,
         }
     }
 
@@ -898,72 +975,127 @@ impl ShareFileLimits {
     }
 
     /// Parse and merge fields from Zalo `getLoginInfo` / `getServerInfo` payload
-    /// (`settings.features.sharefile`, `features.sharefile`, or `sharefile`).
+    /// (`setttings.features.{sharefile,file_photo_limit}`, `settings.features.*`,
+    /// `features.*`, or top-level `sharefile` / `file_photo_limit`).
     pub fn apply_from_server_json(&mut self, data: &Value) -> bool {
-        let sharefile_val = data
-            .get("settings")
-            .and_then(parse_json_object_or_str)
-            .and_then(|settings| {
-                settings
-                    .get("features")
+        // Zalo's actual wire spelling is `"setttings"` (three `t`s); prefer it over `"settings"`.
+        let settings_objs: Vec<Value> = ["setttings", "settings"]
+            .into_iter()
+            .filter_map(|k| {
+                data.get(k)
                     .and_then(parse_json_object_or_str)
-                    .and_then(|features| {
-                        features
-                            .get("sharefile")
-                            .and_then(parse_json_object_or_str)
-                            .map(|sf| sf.into_owned())
-                    })
+                    .map(std::borrow::Cow::into_owned)
+            })
+            .collect();
+
+        let features_obj = settings_objs
+            .iter()
+            .find_map(|s| {
+                s.get("features")
+                    .and_then(parse_json_object_or_str)
+                    .map(std::borrow::Cow::into_owned)
             })
             .or_else(|| {
                 data.get("features")
                     .and_then(parse_json_object_or_str)
-                    .and_then(|features| {
-                        features
-                            .get("sharefile")
-                            .and_then(parse_json_object_or_str)
-                            .map(|sf| sf.into_owned())
-                    })
+                    .map(std::borrow::Cow::into_owned)
+            });
+
+        let sharefile_val = features_obj
+            .as_ref()
+            .and_then(|features| {
+                features
+                    .get("sharefile")
+                    .and_then(parse_json_object_or_str)
+                    .map(std::borrow::Cow::into_owned)
+            })
+            .or_else(|| {
+                settings_objs.iter().find_map(|settings| {
+                    settings
+                        .get("sharefile")
+                        .and_then(parse_json_object_or_str)
+                        .map(std::borrow::Cow::into_owned)
+                })
             })
             .or_else(|| {
                 data.get("sharefile")
                     .and_then(parse_json_object_or_str)
-                    .map(|sf| sf.into_owned())
+                    .map(std::borrow::Cow::into_owned)
             });
 
-        let Some(sf) = sharefile_val else {
-            return false;
-        };
+        let photo_limit_val = features_obj
+            .as_ref()
+            .and_then(|features| {
+                features
+                    .get("file_photo_limit")
+                    .and_then(parse_json_object_or_str)
+                    .map(std::borrow::Cow::into_owned)
+            })
+            .or_else(|| {
+                settings_objs.iter().find_map(|settings| {
+                    settings
+                        .get("file_photo_limit")
+                        .and_then(parse_json_object_or_str)
+                        .map(std::borrow::Cow::into_owned)
+                })
+            })
+            .or_else(|| {
+                data.get("file_photo_limit")
+                    .and_then(parse_json_object_or_str)
+                    .map(std::borrow::Cow::into_owned)
+            });
 
-        if let Some(max_mb) = sf
-            .get("max_size_share_file_v3")
-            .or_else(|| sf.get("max_size_share_file_v2"))
-            .or_else(|| sf.get("max_size_share_file"))
-            .and_then(parse_positive_u64)
-        {
-            self.max_size_mb =
-                max_mb.clamp(MIN_SHAREFILE_MAX_SIZE_MB, MAX_SHAREFILE_MAX_SIZE_MB);
-        }
+        let mut applied = false;
 
-        if let Some(chunk_bytes) = sf.get("chunk_size_file").and_then(parse_positive_u64) {
-            self.chunk_size_bytes = usize::try_from(chunk_bytes)
-                .unwrap_or(MAX_SHAREFILE_CHUNK_SIZE_BYTES)
-                .clamp(
-                    MIN_SHAREFILE_CHUNK_SIZE_BYTES,
-                    MAX_SHAREFILE_CHUNK_SIZE_BYTES,
-                );
-        }
+        if let Some(sf) = sharefile_val {
+            applied = true;
 
-        if let Some(max_file) = sf.get("max_file").and_then(parse_positive_u64) {
-            self.max_file = usize::try_from(max_file).unwrap_or(200).clamp(1, 200);
-        }
+            if let Some(max_mb) = sf
+                .get("max_size_share_file_v3")
+                .or_else(|| sf.get("max_size_share_file_v2"))
+                .or_else(|| sf.get("max_size_share_file"))
+                .and_then(parse_positive_u64)
+            {
+                self.max_size_mb =
+                    max_mb.clamp(MIN_SHAREFILE_MAX_SIZE_MB, MAX_SHAREFILE_MAX_SIZE_MB);
+            }
 
-        if let Some(ext_val) = sf.get("restricted_ext_file") {
-            if let Some(list) = Self::parse_restricted_ext_value(ext_val) {
-                self.restricted_ext = list;
+            if let Some(chunk_bytes) = sf.get("chunk_size_file").and_then(parse_positive_u64) {
+                self.chunk_size_bytes = usize::try_from(chunk_bytes)
+                    .unwrap_or(MAX_SHAREFILE_CHUNK_SIZE_BYTES)
+                    .clamp(
+                        MIN_SHAREFILE_CHUNK_SIZE_BYTES,
+                        MAX_SHAREFILE_CHUNK_SIZE_BYTES,
+                    );
+            }
+
+            if let Some(max_file) = sf.get("max_file").and_then(parse_positive_u64) {
+                self.max_file = usize::try_from(max_file).unwrap_or(200).clamp(1, 200);
+            }
+
+            if let Some(max_photo_mb) = sf.get("max_size_photo").and_then(parse_positive_u64) {
+                self.max_size_photo_mb =
+                    max_photo_mb.clamp(MIN_MAX_SIZE_PHOTO_MB, MAX_MAX_SIZE_PHOTO_MB);
+            }
+
+            if let Some(ext_val) = sf.get("restricted_ext_file") {
+                if let Some(list) = Self::parse_restricted_ext_value(ext_val) {
+                    self.restricted_ext = list;
+                }
             }
         }
 
-        true
+        if let Some(fpl) = photo_limit_val {
+            if let Some(enabled) = fpl
+                .get("enable_new_endpoint_upload_photo")
+                .and_then(parse_bool_flag)
+            {
+                self.enable_new_endpoint_upload_photo = enabled;
+                applied = true;
+            }
+        }
+
+        applied
     }
 }
 
@@ -1182,8 +1314,9 @@ impl Session {
             .or_else(|| data.get("account").and_then(|a| a.get("zpw_sek")))
             .and_then(Value::as_str)
         {
-            if !sek.is_empty() {
-                self.set_zpw_sek(sek.to_string());
+            let clean_sek = sek.trim();
+            if !clean_sek.is_empty() && clean_sek != "EXPIRED" {
+                self.set_zpw_sek(clean_sek.to_string());
             }
         }
         let uid_val = data
@@ -1204,7 +1337,7 @@ impl Session {
         if let Some(uid) = value_as_nonempty_str(uid_val) {
             self.profile.uid = uid;
         }
-        let name_val = data
+        let direct_name_val = data
             .get("account")
             .and_then(|a| {
                 a.get("display_name")
@@ -1217,13 +1350,14 @@ impl Session {
             .or_else(|| {
                 data.get("profile")
                     .and_then(|p| p.get("displayName").or_else(|| p.get("zaloName")))
-            })
-            .or_else(|| {
-                data.get("settings")
-                    .and_then(|st| st.get("profile"))
-                    .and_then(|p| p.get("name"))
             });
-        if let Some(name) = value_as_nonempty_str(name_val) {
+        let resolved_name = value_as_nonempty_str(direct_name_val).or_else(|| {
+            ["setttings", "settings"].into_iter().find_map(|key| {
+                let st = data.get(key).and_then(parse_json_object_or_str)?;
+                value_as_nonempty_str(st.get("profile").and_then(|p| p.get("name")))
+            })
+        });
+        if let Some(name) = resolved_name {
             self.profile.display_name = name;
         }
         let avatar_val = data
@@ -1767,7 +1901,9 @@ impl Session {
             }
             Err(_) => return (SessionStatus::Unreachable, None),
         };
-        let dec = self.maybe_decrypt(resp, self.session_key_bytes());
+        let Ok(dec) = self.maybe_decrypt_strict(resp, Some(self.session_key_bytes())) else {
+            return (SessionStatus::Unreachable, None);
+        };
         match dec.get("error_code").and_then(Value::as_i64) {
             Some(0) => (SessionStatus::Valid, Some(dec)),
             Some(code) if is_session_expired_code(code) => (SessionStatus::Expired { code }, None),
@@ -1786,6 +1922,48 @@ impl Session {
         match crypto::decode_aes(key, trimmed) {
             Ok(plain) => serde_json::from_str::<Value>(&plain).unwrap_or(v),
             Err(_) => v,
+        }
+    }
+
+    /// Strict variant of [`Self::maybe_decrypt`] that refuses to silently mask undecryptable
+    /// AES ciphertext as `error_code: 0`. If `key` is `None`, uses `self.session_key_bytes()`.
+    pub fn maybe_decrypt_strict(&self, v: Value, key: Option<&[u8]>) -> Result<Value> {
+        let Some(data_b64) = v.get("data").and_then(Value::as_str) else {
+            return Ok(v);
+        };
+        let trimmed = data_b64.trim();
+        if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Ok(v);
+        }
+        let outer_code = v.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+        let looks_encrypted = looks_like_encrypted_data_b64(trimmed);
+        let effective_key = key.unwrap_or_else(|| self.session_key_bytes());
+        if effective_key.is_empty() {
+            if outer_code == 0 && looks_encrypted {
+                return Err(SessionError::Protocol {
+                    code: -1,
+                    message: "Không giải mã được phản hồi máy chủ".into(),
+                }
+                .into());
+            }
+            return Ok(v);
+        }
+        match crypto::decode_aes(effective_key, trimmed) {
+            Ok(plain) => match serde_json::from_str::<Value>(&plain) {
+                Ok(parsed) => Ok(parsed),
+                Err(_) if outer_code == 0 => Err(SessionError::Protocol {
+                    code: -1,
+                    message: "Không giải mã được phản hồi máy chủ".into(),
+                }
+                .into()),
+                Err(_) => Ok(v),
+            },
+            Err(_) if outer_code == 0 && looks_encrypted => Err(SessionError::Protocol {
+                code: -1,
+                message: "Không giải mã được phản hồi máy chủ".into(),
+            }
+            .into()),
+            Err(_) => Ok(v),
         }
     }
 
@@ -2498,7 +2676,18 @@ fn value_as_nonempty_str(v: Option<&Value>) -> Option<String> {
     }
 }
 
-const ZALO_CLIENT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.10.11 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36";
+fn looks_like_encrypted_data_b64(trimmed: &str) -> bool {
+    trimmed.len() >= 16
+        && trimmed.len().is_multiple_of(4)
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        && B64
+            .decode(trimmed)
+            .is_ok_and(|raw| raw.len() >= 16 && raw.len().is_multiple_of(16))
+}
+
+const ZALO_CLIENT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.11.12 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36";
 
 fn build_http_client(jar: Arc<Jar>, relay: &RelayConfig) -> Result<Client> {
     let mut headers = HeaderMap::new();
@@ -3140,7 +3329,21 @@ mod tests {
         let parsed: Domains = serde_json::from_value(legacy).unwrap();
         assert_eq!(parsed.voice_call, "https://voicecall-wpa.chat.zalo.me");
 
-        // Poisoned `voice_call` is sanitized back to official host while valid extra candidates are kept.
+        // Poisoned-only `voice_call` is sanitized back to the verified official host.
+        let mut d_poisoned = Domains {
+            voice_call: "https://evil.example".into(),
+            ..Default::default()
+        };
+        d_poisoned.apply_service_map(&serde_json::json!({
+            "voice_call": [
+                "http://voicecall-wpa.chat.zalo.me",
+                "https://evil.example"
+            ]
+        }));
+        assert_eq!(d_poisoned.voice_call, "https://voicecall-wpa.chat.zalo.me");
+
+        // Valid server-returned official HTTPS host becomes authoritative while
+        // verified default remains as fallback and untrusted URLs are rejected.
         let mut d = Domains {
             voice_call: "https://evil.example".into(),
             ..Default::default()
@@ -3152,10 +3355,10 @@ mod tests {
                 "https://voicecall2-wpa.chat.zalo.me"
             ]
         }));
-        assert_eq!(d.voice_call, "https://voicecall-wpa.chat.zalo.me");
+        assert_eq!(d.voice_call, "https://voicecall2-wpa.chat.zalo.me");
         let cands = d.candidates("voice_call");
-        assert!(cands.contains(&"https://voicecall-wpa.chat.zalo.me".to_string()));
         assert!(cands.contains(&"https://voicecall2-wpa.chat.zalo.me".to_string()));
+        assert!(cands.contains(&"https://voicecall-wpa.chat.zalo.me".to_string()));
         assert!(!cands.iter().any(|u| u.contains("evil.example")));
     }
 
@@ -3799,23 +4002,31 @@ mod tests {
         let def = ShareFileLimits::default();
         assert_eq!(def.max_size_mb, 100);
         assert_eq!(def.max_bytes(), 100 * 1024 * 1024);
-        assert_eq!(def.effective_chunk_size(), 1_048_576);
+        assert_eq!(def.effective_chunk_size(), 256_000);
         assert_eq!(def.max_file, 10);
+        assert_eq!(def.max_size_photo_mb, 10);
+        assert_eq!(def.effective_max_size_photo_mb(), 10);
+        assert!(!def.enable_new_endpoint_upload_photo);
         assert!(def.restricted_ext.is_empty());
 
-        // Extreme values clamp cleanly to 1..=1024 MiB and 256 KiB..=8 MiB.
+        // Extreme values clamp cleanly to 1..=1024 MiB, 1..=100 MiB photo, and 64_000..=8 MiB chunks.
         let low = ShareFileLimits {
             max_size_mb: 0,
             chunk_size_bytes: 1024,
             max_file: 0,
             restricted_ext: vec![".EXE".into(), "  .bat ".into(), "exe".into(), ".".into()],
+            max_size_photo_mb: 0,
+            enable_new_endpoint_upload_photo: false,
         };
         assert_eq!(low.max_bytes(), 1024 * 1024);
-        assert_eq!(low.effective_chunk_size(), 262_144);
+        assert_eq!(low.effective_chunk_size(), 64_000);
+        assert_eq!(low.effective_max_size_photo_mb(), 1);
         let low_norm = low.normalized();
         assert_eq!(low_norm.max_size_mb, 1);
-        assert_eq!(low_norm.chunk_size_bytes, 262_144);
+        assert_eq!(low_norm.chunk_size_bytes, 64_000);
         assert_eq!(low_norm.max_file, 10);
+        assert_eq!(low_norm.max_size_photo_mb, 1);
+        assert!(!low_norm.enable_new_endpoint_upload_photo);
         assert_eq!(low_norm.restricted_ext, vec!["exe", "bat"]);
 
         let high = ShareFileLimits {
@@ -3823,9 +4034,13 @@ mod tests {
             chunk_size_bytes: 32 * 1024 * 1024,
             max_file: 999,
             restricted_ext: Vec::new(),
+            max_size_photo_mb: 500,
+            enable_new_endpoint_upload_photo: true,
         };
         assert_eq!(high.max_bytes(), 1024 * 1024 * 1024);
         assert_eq!(high.effective_chunk_size(), 8_388_608);
+        assert_eq!(high.effective_max_size_photo_mb(), 100);
+        assert!(high.normalized().enable_new_endpoint_upload_photo);
 
         // Parse array-format restricted_ext_file via apply_login_config.
         let mut s = Session::new().unwrap();
@@ -3836,7 +4051,11 @@ mod tests {
                         "max_size_share_file_v3": 1024,
                         "chunk_size_file": 2_097_152,
                         "max_file": 20,
+                        "max_size_photo": 25,
                         "restricted_ext_file": [".EXE", "bat", " .MSI ", "exe"]
+                    },
+                    "file_photo_limit": {
+                        "enable_new_endpoint_upload_photo": 1
                     }
                 }
             }
@@ -3846,6 +4065,8 @@ mod tests {
         assert_eq!(parsed.max_bytes(), 1024 * 1024 * 1024);
         assert_eq!(parsed.effective_chunk_size(), 2_097_152);
         assert_eq!(parsed.max_file, 20);
+        assert_eq!(parsed.max_size_photo_mb, 25);
+        assert!(parsed.enable_new_endpoint_upload_photo);
         assert_eq!(parsed.restricted_ext, vec!["exe", "bat", "msi"]);
 
         // Partial server_info update without `sharefile` must preserve existing limits.
@@ -3853,16 +4074,322 @@ mod tests {
             "zpw_ws": ["wss://ws2-msg.chat.zalo.me"]
         }));
         assert_eq!(s.sharefile_limits().max_size_mb, 1024);
+        assert_eq!(s.sharefile_limits().max_size_photo_mb, 25);
+        assert!(s.sharefile_limits().enable_new_endpoint_upload_photo);
 
-        // Parse comma/semicolon-separated string + stringified numbers & clamp > 1024 MB to 1024.
+        // Parse comma/semicolon-separated string + stringified numbers & clamp > 1024 MB and < 64_000 B.
         s.apply_server_info(&serde_json::json!({
-            "settings": r#"{"features":{"sharefile":{"max_size_share_file_v3":"2048","chunk_size_file":"100000","max_file":"15","restricted_ext_file":".cmd, PS1 ; .vbs;cmd"}}}"#
+            "settings": r#"{"features":{"sharefile":{"max_size_share_file_v3":"2048","chunk_size_file":"32000","max_file":"15","max_size_photo":"250","restricted_ext_file":".cmd, PS1 ; .vbs;cmd"},"file_photo_limit":{"enable_new_endpoint_upload_photo":0}}}"#
         }));
         let parsed2 = s.sharefile_limits();
         assert_eq!(parsed2.max_size_mb, 1024);
-        assert_eq!(parsed2.effective_chunk_size(), 262_144);
+        assert_eq!(parsed2.effective_chunk_size(), 64_000);
         assert_eq!(parsed2.max_file, 15);
+        assert_eq!(parsed2.max_size_photo_mb, 100);
+        assert!(!parsed2.enable_new_endpoint_upload_photo);
         assert_eq!(parsed2.restricted_ext, vec!["cmd", "ps1", "vbs"]);
+    }
+
+    #[test]
+    fn zalo_pc_26_11_12_protocol_version_and_user_agent() {
+        assert_eq!(ZPW_VER, "697");
+        assert_eq!(ZPW_TYPE, "30");
+        assert!(ZALO_CLIENT_USER_AGENT.contains("ZaloPC/26.11.12"));
+        assert_eq!(DEFAULT_SHAREFILE_CHUNK_SIZE_BYTES, 256_000);
+        assert_eq!(MIN_SHAREFILE_CHUNK_SIZE_BYTES, 64_000);
+    }
+
+    #[test]
+    fn sharefile_limits_prefers_zalo_setttings_wire_spelling_and_parses_photo_flags() {
+        let mut s = Session::new().unwrap();
+        s.apply_login_config(&serde_json::json!({
+            "setttings": {
+                "profile": { "name": "Wire Typo Profile" },
+                "features": {
+                    "sharefile": {
+                        "max_size_share_file_v3": 512,
+                        "chunk_size_file": 256_000,
+                        "max_size_photo": 15,
+                        "max_file": 12
+                    },
+                    "file_photo_limit": {
+                        "enable_new_endpoint_upload_photo": true
+                    }
+                }
+            },
+            "settings": {
+                "profile": { "name": "Fallback Profile" },
+                "features": {
+                    "sharefile": {
+                        "max_size_share_file_v3": 100,
+                        "chunk_size_file": 64_000,
+                        "max_size_photo": 5
+                    },
+                    "file_photo_limit": {
+                        "enable_new_endpoint_upload_photo": false
+                    }
+                }
+            }
+        }));
+        assert_eq!(s.profile.display_name, "Wire Typo Profile");
+        let limits = s.sharefile_limits();
+        assert_eq!(limits.max_size_mb, 512);
+        assert_eq!(limits.effective_chunk_size(), 256_000);
+        assert_eq!(limits.max_size_photo_mb, 15);
+        assert_eq!(limits.max_file, 12);
+        assert!(limits.enable_new_endpoint_upload_photo);
+
+        // Updating `file_photo_limit` alone (without `sharefile`) still applies cleanly.
+        let mut standalone = ShareFileLimits::default();
+        assert!(standalone.apply_from_server_json(&serde_json::json!({
+            "setttings": {
+                "features": {
+                    "file_photo_limit": {
+                        "enable_new_endpoint_upload_photo": 1
+                    }
+                }
+            }
+        })));
+        assert!(standalone.enable_new_endpoint_upload_photo);
+        assert_eq!(standalone.max_size_photo_mb, 10);
+    }
+
+    #[test]
+    fn domains_preserves_server_service_map_v3_across_heal_and_serde_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "teza-domains-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = data_dir::StoragePaths::from_dir(&dir).unwrap();
+
+        let mut s = Session::new().unwrap();
+        s.set_zpw_sek("sek_domains_token".into());
+        s.set_zpw_enk("0123456789abcdef0123456789abcdef");
+        s.apply_login_config(&serde_json::json!({
+            "zpw_service_map_v3": {
+                "chat": ["https://tt-chat9-wpa.chat.zalo.me", "https://tt-chat8-wpa.chat.zalo.me"],
+                "up_file": ["https://tt-photo1-wpa.chat.zalo.me", "https://tt-photo2-wpa.chat.zalo.me"],
+                "zcloud_up_file": ["https://tt-zcld-photo1-wpa.chat.zalo.me"],
+                "group_board": ["https://groupboard2-wpa.chat.zalo.me"],
+                "group_poll": ["https://tt-grouppoll-wpa.chat.zalo.me"],
+                "media_store": ["https://mediastore-wpa.chat.zalo.me"],
+                "ai_features": ["https://ai-wpa.chat.zalo.me"]
+            }
+        }));
+
+        // `apply_login_config` calls `heal_from_verified()`, which MUST preserve valid server domains.
+        assert_eq!(s.domains.chat, "https://tt-chat9-wpa.chat.zalo.me");
+        assert_eq!(s.domains.photo, "https://tt-photo1-wpa.chat.zalo.me");
+        assert_eq!(
+            s.domains.photo_original,
+            "https://tt-zcld-photo1-wpa.chat.zalo.me"
+        );
+        assert_eq!(
+            s.domains.group_board,
+            "https://groupboard2-wpa.chat.zalo.me"
+        );
+        assert_eq!(
+            s.domains.group_poll,
+            "https://tt-grouppoll-wpa.chat.zalo.me"
+        );
+        assert_eq!(
+            s.domains.candidates("photo"),
+            vec![
+                "https://tt-photo1-wpa.chat.zalo.me".to_string(),
+                "https://tt-photo2-wpa.chat.zalo.me".to_string(),
+                "https://tt-files-wpa.chat.zalo.me".to_string(),
+            ]
+        );
+        assert_eq!(s.domains.candidates("up_file"), s.domains.candidates("photo"));
+        assert_eq!(
+            s.domains.candidates("photo_original"),
+            vec![
+                "https://tt-zcld-photo1-wpa.chat.zalo.me".to_string(),
+                "https://tt-files-wpa.chat.zalo.me".to_string(),
+            ]
+        );
+        assert_eq!(
+            s.domains.candidates("zcloud_up_file"),
+            s.domains.candidates("photo_original")
+        );
+        assert_eq!(
+            s.domains.candidates("groupboard"),
+            vec![
+                "https://groupboard2-wpa.chat.zalo.me".to_string(),
+                "https://groupboard-wpa.chat.zalo.me".to_string(),
+            ]
+        );
+        assert_eq!(
+            s.domains.candidates("group_poll"),
+            vec![
+                "https://tt-grouppoll-wpa.chat.zalo.me".to_string(),
+                "https://tt-group-wpa.chat.zalo.me".to_string(),
+            ]
+        );
+        assert_eq!(
+            s.domains.candidates("media_store"),
+            vec!["https://mediastore-wpa.chat.zalo.me".to_string()]
+        );
+
+        // Save -> load roundtrip preserves server-returned domains and service_map_candidates.
+        s.save_to_file(&paths.session_file()).unwrap();
+        let loaded = Session::load_from_file(&paths.session_file()).unwrap();
+        assert_eq!(loaded.domains.chat, "https://tt-chat9-wpa.chat.zalo.me");
+        assert_eq!(loaded.domains.photo, "https://tt-photo1-wpa.chat.zalo.me");
+        assert_eq!(
+            loaded.domains.photo_original,
+            "https://tt-zcld-photo1-wpa.chat.zalo.me"
+        );
+        assert_eq!(
+            loaded.domains.group_board,
+            "https://groupboard2-wpa.chat.zalo.me"
+        );
+        assert_eq!(
+            loaded.domains.group_poll,
+            "https://tt-grouppoll-wpa.chat.zalo.me"
+        );
+        assert_eq!(
+            loaded.domains.candidates("ai_features"),
+            vec!["https://ai-wpa.chat.zalo.me".to_string()]
+        );
+
+        // Poisoned persisted `service_map_candidates` and blank/invalid slots are healed on load.
+        let raw = std::fs::read_to_string(paths.session_file()).unwrap();
+        let mut disk_json: Value = serde_json::from_str(&raw).unwrap();
+        disk_json["domains"]["chat"] = serde_json::json!("https://evil.example");
+        disk_json["domains"]["photo"] = serde_json::json!("");
+        disk_json["domains"]["service_map_candidates"]["media_store"] = serde_json::json!([
+            "https://evil.example",
+            "http://mediastore-wpa.chat.zalo.me",
+            "https://mediastore-wpa.chat.zalo.me/"
+        ]);
+        std::fs::write(
+            paths.session_file(),
+            serde_json::to_string_pretty(&disk_json).unwrap(),
+        )
+        .unwrap();
+
+        let healed = Session::load_from_file(&paths.session_file()).unwrap();
+        assert_eq!(healed.domains.chat, "https://tt-chat3-wpa.chat.zalo.me");
+        assert_eq!(healed.domains.photo, "https://tt-files-wpa.chat.zalo.me");
+        assert_eq!(
+            healed.domains.candidates("media_store"),
+            vec!["https://mediastore-wpa.chat.zalo.me".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maybe_decrypt_strict_rejects_undecryptable_ciphertext_on_zero_error_code() {
+        let mut s = Session::new().unwrap();
+        s.set_zpw_enk("0123456789abcdef0123456789abcdef");
+        let good_ct = crypto::encode_aes(
+            s.session_key_bytes(),
+            r#"{"error_code":0,"data":{"hello":"teza"}}"#,
+        )
+        .unwrap();
+
+        // Valid ciphertext decrypts cleanly with both explicit key and `None` (session key).
+        let dec = s
+            .maybe_decrypt_strict(
+                serde_json::json!({ "error_code": 0, "data": good_ct }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(dec["data"]["hello"], "teza");
+
+        // Wrong key on encrypted ciphertext with outer error_code=0 returns Protocol(-1).
+        let wrong_key_ct = crypto::encode_aes(
+            b"fedcba9876543210fedcba9876543210",
+            r#"{"error_code":0,"data":{"secret":1}}"#,
+        )
+        .unwrap();
+        let err = s
+            .maybe_decrypt_strict(
+                serde_json::json!({ "error_code": 0, "data": wrong_key_ct.clone() }),
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<SessionError>(),
+            Some(SessionError::Protocol { code: -1, message })
+                if message == "Không giải mã được phản hồi máy chủ"
+        ));
+
+        // Empty key on encrypted ciphertext with outer error_code=0 also fails strictly.
+        let err_empty = s
+            .maybe_decrypt_strict(
+                serde_json::json!({ "error_code": 0, "data": wrong_key_ct.clone() }),
+                Some(&[]),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_empty.downcast_ref::<SessionError>(),
+            Some(SessionError::Protocol { code: -1, .. })
+        ));
+
+        // Non-zero outer error_code preserves the server error envelope without failing decrypt.
+        let non_zero = s
+            .maybe_decrypt_strict(
+                serde_json::json!({ "error_code": 114, "error_message": "bad req", "data": wrong_key_ct.clone() }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(non_zero["error_code"], 114);
+
+        // Backward-compatible `maybe_decrypt` keeps returning the original envelope on decrypt error.
+        let compat = s.maybe_decrypt(
+            serde_json::json!({ "error_code": 0, "data": wrong_key_ct }),
+            s.session_key_bytes(),
+        );
+        assert_eq!(compat["error_code"], 0);
+    }
+
+    #[test]
+    fn apply_login_config_get_server_info_preserves_existing_auth_and_profile() {
+        let mut s = Session::new().unwrap();
+        s.set_zpw_sek("existing_sek_token".into());
+        s.set_zpw_enk("0123456789abcdef0123456789abcdef");
+        s.profile.uid = "900001".into();
+        s.profile.display_name = "Alice".into();
+        s.profile.avatar = "https://s160-ava-talk.zadn.vn/alice.jpg".into();
+        s.profile.send2me_id = "send2me_900001".into();
+
+        // Simulated `getServerInfo` payload without auth tokens or profile fields.
+        s.apply_login_config(&serde_json::json!({
+            "zpw_sek": "",
+            "zpw_enk": "",
+            "zpw_service_map_v3": {
+                "up_file": ["https://tt-photo7-wpa.chat.zalo.me"]
+            },
+            "setttings": {
+                "features": {
+                    "sharefile": {
+                        "max_size_share_file_v3": 512,
+                        "chunk_size_file": 256_000,
+                        "max_size_photo": 20
+                    },
+                    "file_photo_limit": {
+                        "enable_new_endpoint_upload_photo": 1
+                    }
+                }
+            }
+        }));
+
+        assert_eq!(s.zpw_sek.as_deref(), Some("existing_sek_token"));
+        assert_eq!(
+            s.secret_key.as_deref(),
+            Some(b"0123456789abcdef0123456789abcdef".as_slice())
+        );
+        assert_eq!(s.profile.uid, "900001");
+        assert_eq!(s.profile.display_name, "Alice");
+        assert_eq!(s.profile.avatar, "https://s160-ava-talk.zadn.vn/alice.jpg");
+        assert_eq!(s.profile.send2me_id, "send2me_900001");
+        assert_eq!(s.domains.photo, "https://tt-photo7-wpa.chat.zalo.me");
+        assert_eq!(s.sharefile_limits().max_size_photo_mb, 20);
+        assert!(s.sharefile_limits().enable_new_endpoint_upload_photo);
     }
 
     #[test]

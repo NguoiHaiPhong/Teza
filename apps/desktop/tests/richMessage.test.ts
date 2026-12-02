@@ -2,16 +2,21 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { MessageDto } from "../src/types.ts";
 import {
+  PHONE_NUMBER_REGEX,
   enrichContactCardFromCandidates,
+  findPhoneNumbersInText,
   formatReminderCountdown,
   isCallMessage,
   isContactCardMessage,
   isPollMessage,
   isReminderMessage,
+  normalizePhoneNumber,
   parseCallPayload,
   parseContactCardPayload,
   parsePollPayload,
   parseReminderPayload,
+  splitTextPhoneNumbers,
+  splitTextWithLinksAndPhones,
 } from "../src/utils/richMessage.ts";
 
 function makeMsg(overrides: Partial<MessageDto>): MessageDto {
@@ -408,4 +413,204 @@ test("chat.recommended web link with URL in attachment_name is never misclassifi
     }),
     false,
   );
+});
+
+test("isContactCardMessage never blindly classifies plain chat.recommended, call, or stickerset rows as contact cards", () => {
+  // Plain text `chat.recommended` with no contact hints must return false
+  assert.equal(
+    isContactCardMessage({
+      msg_type: "chat.recommended",
+      text: "Chào bạn, xem bài này nhé",
+      attachment_url: null,
+      attachment_name: null,
+    }),
+    false,
+  );
+
+  // `chat.recommended` with generic non-avatar Zalo OG thumbnail must return false
+  assert.equal(
+    isContactCardMessage({
+      msg_type: "chat.recommended",
+      text: "Tin tức công nghệ hôm nay",
+      attachment_url: "https://photo-stal-6.zdn.vn/og_thumb.jpg",
+      attachment_name: "Tin tức công nghệ",
+    }),
+    false,
+  );
+
+  // `chat.recommended` call / receivecall / stickerset variants must return false
+  assert.equal(
+    isContactCardMessage({
+      msg_type: "chat.recommended",
+      text: "Cuộc gọi đến",
+      attachment_url: "https://s120-ava-talk.zadn.vn/a.jpg",
+      attachment_name: "recommened.calling",
+    }),
+    false,
+  );
+  assert.equal(
+    isContactCardMessage({
+      msg_type: "chat.recommended",
+      text: "Cuộc gọi thoại",
+      attachment_url: null,
+      attachment_name: "recommened.receivecall",
+    }),
+    false,
+  );
+  assert.equal(
+    isContactCardMessage({
+      msg_type: "chat.recommended",
+      text: "Bộ nhãn dán mới",
+      attachment_url: "https://zaloapp.com/stickerset/999",
+      attachment_name: "recommened.stickerset",
+    }),
+    false,
+  );
+
+  // Valid legacy `chat.recommended` with Zalo avatar OR [Danh thiếp] prefix IS still recognized
+  assert.equal(
+    isContactCardMessage({
+      msg_type: "chat.recommended",
+      text: "Nguyễn Minh",
+      attachment_url: "https://s120-ava-talk.zadn.vn/1/2/minh.jpg",
+      attachment_name: null,
+    }),
+    true,
+  );
+  assert.equal(
+    isContactCardMessage({
+      msg_type: "chat.recommended",
+      text: "Danh thiếp: Trần Văn B (0912345678)",
+      attachment_url: null,
+      attachment_name: null,
+    }),
+    true,
+  );
+});
+
+test("parseContactCardPayload extracts phone cleanly from teza-card JSON and legacy formats while keeping displayName distinct", () => {
+  // Structured teza-card with phone missing from JSON rescued from text
+  const jsonTextRescue = makeMsg({
+    msg_id: "cc-json-1",
+    msg_type: "chat.card",
+    text: "Danh thiếp: Nguyễn Văn A (0912 345 678)",
+    attachment_name:
+      'teza-card:{"userId":"1234567890123","displayName":"Nguyễn Văn A","avatar":"https://s120-ava-talk.zadn.vn/a.jpg","phone":"","qrCodeUrl":"https://qr-talk.zdn.vn/qr.png"}',
+  });
+  assert.deepEqual(parseContactCardPayload(jsonTextRescue), {
+    userId: "1234567890123",
+    displayName: "Nguyễn Văn A",
+    avatar: "https://s120-ava-talk.zadn.vn/a.jpg",
+    phone: "0912345678",
+    qrCodeUrl: "https://qr-talk.zdn.vn/qr.png",
+  });
+
+  // Legacy text: "Danh thiếp: Name (0912345678)"
+  const legacyParen = makeMsg({
+    msg_id: "cc-leg-1",
+    msg_type: "chat.recommended",
+    text: "Danh thiếp: Trần Văn B (0912345678)",
+  });
+  assert.deepEqual(parseContactCardPayload(legacyParen), {
+    userId: "",
+    displayName: "Trần Văn B",
+    avatar: "",
+    phone: "0912345678",
+    qrCodeUrl: "",
+  });
+
+  // Legacy text: "SĐT: +84 912-345-678"
+  const legacyLabeled = makeMsg({
+    msg_id: "cc-leg-2",
+    msg_type: "chat.recommended",
+    text: "[Danh thiếp]\nLê Thị C\nSĐT: +84 912-345-678",
+  });
+  assert.deepEqual(parseContactCardPayload(legacyLabeled), {
+    userId: "",
+    displayName: "Lê Thị C",
+    avatar: "",
+    phone: "+84912345678",
+    qrCodeUrl: "",
+  });
+
+  // Legacy text: standalone dotted Vietnamese phone line
+  const legacyStandalone = makeMsg({
+    msg_id: "cc-leg-3",
+    msg_type: "chat.recommended",
+    text: "[Danh thiếp]\nPhạm Văn D\n0987.654.321",
+  });
+  assert.deepEqual(parseContactCardPayload(legacyStandalone), {
+    userId: "",
+    displayName: "Phạm Văn D",
+    avatar: "",
+    phone: "0987654321",
+    qrCodeUrl: "",
+  });
+});
+
+test("phone number detection matches VN & international formats and rejects URLs, dates, timestamps, and long IDs", () => {
+  assert.ok(PHONE_NUMBER_REGEX instanceof RegExp);
+  assert.equal(normalizePhoneNumber("(+84) 912-345.678"), "+84912345678");
+  assert.equal(normalizePhoneNumber("0912 345 678"), "0912345678");
+
+  const positives: Array<[string, string[]]> = [
+    ["Gọi 0912345678 nhé", ["0912345678"]],
+    ["SĐT: 0912 345 678", ["0912345678"]],
+    ["Liên hệ 0912.345.678.", ["0912345678"]],
+    ["Số 0912-345-678", ["0912345678"]],
+    ["Máy bàn (028) 3822 1234", ["02838221234"]],
+    ["Quốc tế +84912345678 và +84 987 654 321", ["+84912345678", "+84987654321"]],
+    ["(+84) 912-345-678", ["+84912345678"]],
+    ["84912345678 hoặc 84 912 345 678", ["84912345678", "84912345678"]],
+    ["Tổng đài 1900 1234 hoặc 1800-1090 (hoặc 1900123456)", ["19001234", "18001090", "1900123456"]],
+    ["Hàn Quốc: +82 10-1234-5678", ["+821012345678"]],
+    ["0912 345 678 - 0987 654 321", ["0912345678", "0987654321"]],
+    ["Gọi 0912 345 678 15:00 nhé", ["0912345678"]],
+    ["Tên (0912345678)", ["0912345678"]],
+  ];
+  for (const [sample, expected] of positives) {
+    assert.deepEqual(
+      findPhoneNumbersInText(sample).map((m) => m.normalized),
+      expected,
+      `Expected phone matches for: ${sample}`,
+    );
+  }
+
+  const negatives = [
+    "https://zalo.me/0912345678",
+    "http://example.com/order?phone=0912345678",
+    "Giờ họp 12:34:56 và 09:12:34",
+    "Ngày 2026-12-01 hoặc 01-12-2026 hoặc 01.12.2026 hoặc 01/12/2026",
+    "UID 4291827364512345678",
+    "Mã đơn 012345678901",
+    "ID dài 841234567890",
+    "Mã dài 190012345678",
+    "IP 192.168.1.1 và 0.123.456.789",
+    "Email 0912345678@gmail.com và file 0912345678.jpg",
+    "Mã 2026-0912345678",
+  ];
+  for (const sample of negatives) {
+    assert.deepEqual(
+      findPhoneNumbersInText(sample),
+      [],
+      `Expected NO phone matches for: ${sample}`,
+    );
+  }
+
+  const mixed = splitTextWithLinksAndPhones(
+    "Xem https://zalo.me/0912345678 hoặc gọi 0912 345 678 lúc 12:34:56",
+  );
+  assert.deepEqual(mixed, [
+    { text: "Xem " },
+    { text: "https://zalo.me/0912345678", url: "https://zalo.me/0912345678" },
+    { text: " hoặc gọi " },
+    { text: "0912 345 678", phone: "0912345678" },
+    { text: " lúc 12:34:56" },
+  ]);
+
+  assert.deepEqual(splitTextPhoneNumbers("Call 1900 1234 now"), [
+    { text: "Call " },
+    { text: "1900 1234", phone: "19001234" },
+    { text: " now" },
+  ]);
 });

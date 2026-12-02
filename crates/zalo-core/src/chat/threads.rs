@@ -674,6 +674,7 @@ pub async fn hydrate_unresolved_direct_threads(
 const LAST_MSG_BUCKETS: &[(&str, bool)] = &[
     ("msgs", false),
     ("groupMsgs", true),
+    ("pageMsgs", false),
     ("lastMsgs", false),
     ("strangerMsgs", false),
     ("strangers", false),
@@ -872,7 +873,12 @@ fn parse_pinned_thread_ids_split(resp: &Value) -> (HashSet<String>, HashSet<Stri
                 let clean = if is_grp {
                     clean_group_id(&id).to_string()
                 } else {
-                    clean_uid(&id)
+                    let stripped = id
+                        .strip_prefix('u')
+                        .or_else(|| id.strip_prefix('U'))
+                        .filter(|rest| rest.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+                        .unwrap_or(&id);
+                    clean_uid(stripped)
                 };
                 if !clean.is_empty() && clean != "0" {
                     all_pinned.insert(clean.clone());
@@ -1461,6 +1467,127 @@ async fn fetch_archived_direct_uids(session: &Session) -> Result<Vec<String>> {
     Ok(parse_direct_thread_ids_from_conv_list(&resp))
 }
 
+/// Fetch all archived conversation IDs (both direct UIDs and `g{group_id}` group IDs)
+/// from `/api/archivedchat/list` — matching Zalo PC `ArchivedChatManager.forceGetArchivedChatList`
+/// triggered on WS `cmd=601` `archived_chat` `act: "update"`.
+///
+/// Strictly returns `Err(...)` on undecryptable payloads, non-zero `error_code`, or missing
+/// archived-list containers so callers never mistake a transient error for an empty archived list.
+pub async fn fetch_archived_thread_ids(session: &Session) -> Result<Vec<String>> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let body = build_archived_chat_list_body(&session.imei);
+    let params = session.encoded_params(&body)?;
+    let path_and_query =
+        build_archived_chat_list_path_and_query(&session.common_params(), &params);
+    let raw = session.get_endpoint("label", &path_and_query).await?;
+    let decrypted = session.maybe_decrypt_strict(raw, Some(session.session_key_bytes()))?;
+    let resp = unwrap_data_str(decrypted);
+    ensure_not_expired(&resp)?;
+    parse_all_thread_ids_from_archived_list_strict(&resp)
+}
+
+fn parse_all_thread_ids_from_archived_list_strict(resp: &Value) -> Result<Vec<String>> {
+    if let Some(code) = resp.get("error_code").and_then(value_as_i64) {
+        if code != 0 {
+            let msg = resp
+                .get("error_message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            anyhow::bail!("archivedchat/list returned error_code={code}: {msg}");
+        }
+    }
+    let data_owned = resp.get("data").and_then(unwrap_json_field);
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let inner_owned = data.get("data").and_then(unwrap_json_field);
+    let effective = inner_owned.as_ref().unwrap_or(data);
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut found_list_container = false;
+    let mut push_entry = |entry: &Value| {
+        let (raw_id, is_group) = match entry {
+            Value::String(s) => (Some(s.trim().to_string()), false),
+            Value::Number(n) => (Some(n.to_string()), false),
+            Value::Object(_) => {
+                let grp = is_group_flag(entry)
+                    || entry.get("is_group").and_then(value_as_bool) == Some(true)
+                    || entry.get("type").and_then(value_as_i64) == Some(1)
+                    || entry.get("grid").is_some()
+                    || entry.get("groupId").is_some();
+                let id = pick_str(
+                    entry,
+                    &[
+                        "thread_id",
+                        "threadId",
+                        "id",
+                        "grid",
+                        "groupId",
+                        "uid",
+                        "userId",
+                        "conversId",
+                    ],
+                );
+                (id, grp)
+            }
+            _ => (None, false),
+        };
+        let Some(raw) = raw_id else {
+            return;
+        };
+        let t = raw.trim();
+        if t.is_empty() || t == "0" || t == "-1" {
+            return;
+        }
+        let normalized = if is_group
+            || t.starts_with("group_")
+            || t.starts_with('g')
+            || t.starts_with('G')
+        {
+            let bare = t
+                .strip_prefix("group_")
+                .or_else(|| t.strip_prefix('g'))
+                .or_else(|| t.strip_prefix('G'))
+                .unwrap_or(t)
+                .trim();
+            if bare.is_empty() || bare == "0" {
+                return;
+            }
+            format!("g{bare}")
+        } else {
+            let bare = t
+                .strip_prefix('u')
+                .or_else(|| t.strip_prefix('U'))
+                .filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(t);
+            bare.to_string()
+        };
+        if seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    };
+
+    for key in ["items", "archivedChats", "archived_chats", "conversations", "list"] {
+        if let Some(arr) = effective.get(key).and_then(Value::as_array) {
+            found_list_container = true;
+            for entry in arr {
+                push_entry(entry);
+            }
+        }
+    }
+    if let Some(arr) = effective.as_array() {
+        found_list_container = true;
+        for entry in arr {
+            push_entry(entry);
+        }
+    }
+    if !found_list_container {
+        anyhow::bail!("archivedchat/list response missing expected list container");
+    }
+    Ok(out)
+}
+
 async fn fetch_hidden_direct_uids(session: &Session) -> Result<Vec<String>> {
     let body = obj(&[("imei", json!(session.imei))]);
     fetch_direct_uids_from_conv_endpoint(session, "api/hiddenconvers/get-all", &body).await
@@ -2008,7 +2135,7 @@ pub fn extract_history_items(resp: &Value) -> Result<Vec<Value>> {
     if let Some(arr) = data_node.as_array() {
         return Ok(arr.clone());
     }
-    for key in ["msgs", "groupMsgs", "list", "items"] {
+    for key in ["msgs", "groupMsgs", "pageMsgs", "list", "items"] {
         if let Some(arr) = data_node.get(key).and_then(|v| v.as_array()) {
             return Ok(arr.clone());
         }
@@ -3519,6 +3646,18 @@ pub async fn find_user_by_phone_with_country(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Không tìm thấy người dùng với số điện thoại này")))
 }
 
+fn build_board_list_body(clean_gid: &str, imei: &str) -> Value {
+    obj(&[
+        ("group_id", json!(clean_gid)),
+        ("board_type", json!(0)),
+        ("page", json!(1)),
+        ("count", json!(20)),
+        ("last_id", json!(0)),
+        ("last_type", json!(0)),
+        ("imei", json!(imei)),
+    ])
+}
+
 pub async fn fetch_pinned_messages(
     session: &Session,
     thread_id: &str,
@@ -3533,21 +3672,8 @@ pub async fn fetch_pinned_messages(
     let clean = clean_group_id(thread_id);
 
     if kind == ThreadKind::Group {
-        let mut hosts = session.domains.candidates("groupboard");
-        for extra in [crate::endpoints::GROUP_BOARD, crate::endpoints::BOARD] {
-            if !hosts.iter().any(|h| h == extra) {
-                hosts.push(extra.to_string());
-            }
-        }
-        let body = obj(&[
-            ("group_id", json!(clean)),
-            ("board_type", json!(0)),
-            ("page", json!(1)),
-            ("count", json!(20)),
-            ("last_id", json!(0)),
-            ("status", json!(0)),
-            ("imei", json!(session.imei)),
-        ]);
+        let hosts = group_board_service_hosts(session);
+        let body = build_board_list_body(clean, &session.imei);
         if let Ok(params) = session.encoded_params(&body) {
             for host in &hosts {
                 let url = format!(
@@ -3747,6 +3873,32 @@ pub async fn fetch_remote_labels(session: &Session) -> Result<Vec<ChatFolderDto>
     Ok(parse_remote_labels_response(&resp))
 }
 
+fn format_pin_conv_id(thread_id: &str, kind: ThreadKind) -> String {
+    if kind == ThreadKind::Group {
+        format!("g{}", clean_group_id(thread_id).trim())
+    } else {
+        let clean_id = if kind == ThreadKind::Cloud {
+            thread_id.trim().to_string()
+        } else {
+            clean_uid(thread_id)
+        };
+        if clean_id.starts_with('u') || clean_id.starts_with('g') {
+            clean_id
+        } else {
+            format!("u{clean_id}")
+        }
+    }
+}
+
+fn build_sync_pin_thread_body(thread_id: &str, kind: ThreadKind, pinned: bool) -> Value {
+    let conv_id = format_pin_conv_id(thread_id, kind);
+    obj(&[
+        ("actionType", json!(if pinned { 1 } else { 2 })),
+        ("conversations", json!([conv_id])),
+        ("tab", json!(0)),
+    ])
+}
+
 pub async fn sync_pin_thread(
     session: &Session,
     thread_id: &str,
@@ -3756,16 +3908,7 @@ pub async fn sync_pin_thread(
     if !session.is_authenticated() || session.domains.conversation.is_empty() {
         return Ok(());
     }
-    let conv_id = if kind == ThreadKind::Group {
-        format!("g{}", clean_group_id(thread_id))
-    } else {
-        thread_id.to_string()
-    };
-    let body = obj(&[
-        ("actionType", json!(if pinned { 1 } else { 2 })),
-        ("conversations", json!([conv_id])),
-        ("imei", json!(session.imei)),
-    ]);
+    let body = build_sync_pin_thread_body(thread_id, kind, pinned);
     let params = session.encoded_params(&body)?;
     let url = format!(
         "{}/api/pinconvers/updatev2?{}",
@@ -3935,8 +4078,8 @@ fn build_seen_event_item(
 ) -> Value {
     let normalized_msg_type = {
         let trimmed = msg_type.trim();
-        if trimmed.is_empty() {
-            "chat.text"
+        if trimmed.is_empty() || trimmed == "chat.text" {
+            "webchat"
         } else {
             trimmed
         }
@@ -3954,9 +4097,9 @@ fn build_seen_event_item(
         "si": sender,
         "di": di,
         "mt": normalized_msg_type,
-        "st": 0,
-        "at": 0,
-        "cmd": 0,
+        "st": -1,
+        "at": -1,
+        "cmd": -1,
         "ts": normalized_ts,
     })
 }
@@ -3967,6 +4110,22 @@ fn build_seen_event_msg_infos(item: Value, id_val: &str, is_group: bool) -> Valu
     } else {
         json!({ "data": [item], "senderId": id_val })
     }
+}
+
+fn build_seen_event_body(msg_infos: &Value, imei: &str) -> Value {
+    obj(&[
+        ("msgInfos", json!(msg_infos.to_string())),
+        ("imei", json!(imei)),
+    ])
+}
+
+fn build_seen_event_url(base_host: &str, is_group: bool, common_params: &str) -> String {
+    let path = if is_group {
+        "api/group/seenv2"
+    } else {
+        "api/message/seenv2"
+    };
+    format!("{}/{path}?{common_params}", base_host.trim_end_matches('/'))
 }
 
 pub async fn send_seen_event(
@@ -4027,34 +4186,23 @@ pub async fn send_seen_event_with_meta(
     };
     let item = build_seen_event_item(msg_id, cli_msg_id, sender, &id_val, is_group, msg_type, ts);
     let msg_infos = build_seen_event_msg_infos(item, &id_val, is_group);
-    let (base_host, path) = if is_group {
-        let group_host = if session.domains.group.is_empty() {
+    let base_host = if is_group {
+        if session.domains.group.is_empty() {
             crate::endpoints::service("group").unwrap_or("https://tt-group-wpa.chat.zalo.me")
         } else {
             session.domains.group.trim_end_matches('/')
-        };
-        (group_host, "api/group/seenv2")
+        }
+    } else if session.domains.chat.is_empty()
+        || session.domains.chat.contains("-msg-chat.")
+        || session.domains.chat.contains("tt-chat2-wpa")
+    {
+        crate::endpoints::service("chat").unwrap_or("https://tt-chat3-wpa.chat.zalo.me")
     } else {
-        let chat_host = if session.domains.chat.is_empty()
-            || session.domains.chat.contains("-msg-chat.")
-            || session.domains.chat.contains("tt-chat2-wpa")
-        {
-            crate::endpoints::service("chat").unwrap_or("https://tt-chat3-wpa.chat.zalo.me")
-        } else {
-            session.domains.chat.trim_end_matches('/')
-        };
-        (chat_host, "api/message/seenv2")
+        session.domains.chat.trim_end_matches('/')
     };
-    let body = if is_group {
-        obj(&[
-            ("msgInfos", json!(msg_infos.to_string())),
-            ("imei", json!(session.imei)),
-        ])
-    } else {
-        obj(&[("msgInfos", json!(msg_infos.to_string()))])
-    };
+    let body = build_seen_event_body(&msg_infos, &session.imei);
     let params = session.encoded_params(&body)?;
-    let url = format!("{base_host}/{path}?{}&nretry=0", session.common_params());
+    let url = build_seen_event_url(base_host, is_group, &session.common_params());
     let raw = session.post_form(&url, format!("params={params}")).await?;
     let dec = session.maybe_decrypt(raw, session.session_key_bytes());
     ensure_not_expired(&dec)
@@ -4224,6 +4372,23 @@ pub fn parse_add_group_members_response(
     }
 }
 
+const ADD_GROUP_MEMBERS_ENDPOINT: &str = "api/group/invite/v2";
+
+fn build_add_group_members_body(
+    clean_gid: &str,
+    clean_members: &[String],
+    imei: &str,
+) -> Value {
+    let member_types = vec![-1_i64; clean_members.len()];
+    obj(&[
+        ("grid", json!(clean_gid)),
+        ("members", json!(clean_members)),
+        ("memberTypes", json!(member_types)),
+        ("imei", json!(imei)),
+        ("clientLang", json!("vi")),
+    ])
+}
+
 pub async fn add_group_members(
     session: &Session,
     group_id: &str,
@@ -4244,19 +4409,12 @@ pub async fn add_group_members(
     if clean_members.is_empty() {
         anyhow::bail!("Vui lòng chọn ít nhất 1 thành viên");
     }
-    let member_types = vec![-1_i64; clean_members.len()];
-    let body = obj(&[
-        ("grid", json!(clean_gid)),
-        ("members", json!(clean_members)),
-        ("membersTypes", json!(member_types)),
-        ("imei", json!(session.imei)),
-        ("clientLang", json!("vi")),
-    ]);
+    let body = build_add_group_members_body(clean_gid, &clean_members, &session.imei);
     let mut hosts = session.domains.candidates("group");
     if let Some(svc) = crate::endpoints::service("group") {
         push_unique_host(&mut hosts, svc);
     }
-    let resp = post_form_across_hosts(session, &hosts, "api/group/add", &body).await?;
+    let resp = post_form_across_hosts(session, &hosts, ADD_GROUP_MEMBERS_ENDPOINT, &body).await?;
     Ok(parse_add_group_members_response(&resp, &clean_members))
 }
 
@@ -4970,6 +5128,41 @@ pub fn validate_reminder_start_time(
     Ok(normalized_start)
 }
 
+const ONEONE_REMINDER_CREATE_ENDPOINT: &str = "api/board/oneone/create";
+
+fn group_board_service_hosts(session: &Session) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for h in session.domains.candidates("group_board") {
+        push_unique_host(&mut hosts, &h);
+    }
+    push_unique_host(&mut hosts, crate::endpoints::GROUP_BOARD);
+    push_unique_host(&mut hosts, crate::endpoints::BOARD);
+    hosts
+}
+
+fn build_oneone_reminder_body(
+    to_uid: &str,
+    clean_title: &str,
+    normalized_start: i64,
+    repeat: i32,
+    imei: &str,
+) -> Value {
+    let object_data = json!({
+        "toUid": to_uid,
+        "type": 0,
+        "color": -16_777_216_i64,
+        "emoji": "⏰",
+        "startTime": normalized_start,
+        "duration": -1,
+        "params": { "title": clean_title },
+        "needPin": false,
+        "reminderType": 0,
+        "repeat": repeat,
+    })
+    .to_string();
+    obj(&[("objectData", json!(object_data)), ("imei", json!(imei))])
+}
+
 pub async fn create_reminder(
     session: &Session,
     thread_id: &str,
@@ -5002,30 +5195,19 @@ pub async fn create_reminder(
             ("src", json!(1)),
             ("imei", json!(session.imei)),
         ]);
-        let mut hosts = session.domains.candidates("groupboard");
-        push_unique_host(&mut hosts, crate::endpoints::GROUP_BOARD);
-        push_unique_host(&mut hosts, crate::endpoints::BOARD);
+        let hosts = group_board_service_hosts(session);
         post_form_across_hosts(session, &hosts, "api/board/topic/createv2", &body).await?
     } else {
         let to_uid = thread_id.trim();
-        let object_data = json!({
-            "toUid": to_uid,
-            "type": 0,
-            "color": -16_777_216_i64,
-            "emoji": "⏰",
-            "startTime": normalized_start,
-            "duration": -1,
-            "params": { "title": clean_title },
-            "needPin": false,
-            "reminderType": 0,
-            "repeat": repeat,
-        })
-        .to_string();
-        let body = obj(&[("objectData", json!(object_data)), ("imei", json!(session.imei))]);
-        let mut hosts = session.domains.candidates("reminder");
-        push_unique_host(&mut hosts, crate::endpoints::REMINDER);
-        push_unique_host(&mut hosts, crate::endpoints::FRIEND_BOARD);
-        post_form_across_hosts(session, &hosts, "api/reminder/create", &body).await?
+        let body = build_oneone_reminder_body(
+            to_uid,
+            clean_title,
+            normalized_start,
+            repeat,
+            &session.imei,
+        );
+        let hosts = group_board_service_hosts(session);
+        post_form_across_hosts(session, &hosts, ONEONE_REMINDER_CREATE_ENDPOINT, &body).await?
     };
 
     let data = resp.get("data").unwrap_or(&resp);
@@ -5063,17 +5245,20 @@ pub async fn create_reminder(
     })
 }
 
-/// All 5 poll endpoints live on `zpwServiceMap.group[0]` (`tt-group-wpa.chat.zalo.me`),
-/// keeping `groupboard` / `board` only as secondary fallbacks.
+/// All 5 poll endpoints prefer `zpwServiceMap.group_poll` first, then `group`
+/// (`tt-group-wpa.chat.zalo.me`), keeping `group_board` / `board` as secondary fallbacks.
 fn poll_service_hosts(session: &Session) -> Vec<String> {
     let mut hosts = Vec::new();
+    for h in session.domains.candidates("group_poll") {
+        push_unique_host(&mut hosts, &h);
+    }
     for h in session.domains.candidates("group") {
         push_unique_host(&mut hosts, &h);
     }
     if let Some(svc) = crate::endpoints::service("group") {
         push_unique_host(&mut hosts, svc);
     }
-    for h in session.domains.candidates("groupboard") {
+    for h in session.domains.candidates("group_board") {
         push_unique_host(&mut hosts, &h);
     }
     push_unique_host(&mut hosts, crate::endpoints::GROUP_BOARD);
@@ -5345,6 +5530,37 @@ pub async fn create_poll(
     })
 }
 
+const POLL_DETAIL_ENDPOINT: &str = "api/poll/detail";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollDetailAttempt {
+    Get,
+    PostFormFallback,
+}
+
+const POLL_DETAIL_PRIMARY_METHOD: PollDetailAttempt = PollDetailAttempt::Get;
+
+fn should_fallback_poll_detail_to_post(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<SessionError>(),
+        Some(SessionError::Http { status: 405, .. })
+    )
+}
+
+async fn request_poll_detail_with_method(
+    session: &Session,
+    hosts: &[String],
+    body: &Value,
+    method: PollDetailAttempt,
+) -> Result<Value> {
+    match method {
+        PollDetailAttempt::Get => get_across_hosts(session, hosts, POLL_DETAIL_ENDPOINT, body).await,
+        PollDetailAttempt::PostFormFallback => {
+            post_form_across_hosts(session, hosts, POLL_DETAIL_ENDPOINT, body).await
+        }
+    }
+}
+
 pub async fn get_poll_detail(session: &Session, poll_id: i64) -> Result<PollDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -5354,7 +5570,32 @@ pub async fn get_poll_detail(session: &Session, poll_id: i64) -> Result<PollDto>
     }
     let body = build_poll_detail_body(poll_id, &session.imei);
     let hosts = poll_service_hosts(session);
-    let resp = post_form_across_hosts(session, &hosts, "api/poll/detail", &body).await?;
+    let resp = match request_poll_detail_with_method(
+        session,
+        &hosts,
+        &body,
+        POLL_DETAIL_PRIMARY_METHOD,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) if is_expired_err(&e) => return Err(e),
+        Err(get_err) if should_fallback_poll_detail_to_post(&get_err) => {
+            match request_poll_detail_with_method(
+                session,
+                &hosts,
+                &body,
+                PollDetailAttempt::PostFormFallback,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) if is_expired_err(&e) => return Err(e),
+                Err(_) => return Err(get_err),
+            }
+        }
+        Err(get_err) => return Err(get_err),
+    };
     parse_poll_dto(&resp, poll_id).ok_or_else(|| anyhow::anyhow!("Không đọc được dữ liệu bình chọn"))
 }
 
@@ -6094,23 +6335,70 @@ mod tests {
         assert_eq!(photo["gmi"], "m-10");
         assert_eq!(photo["si"], "u-1");
         assert_eq!(photo["di"], "0");
+        assert_eq!(photo["st"], -1);
+        assert_eq!(photo["at"], -1);
+        assert_eq!(photo["cmd"], -1);
         assert_eq!(photo["ts"], 1_700_000_010_000_i64);
 
         let dm_infos = build_seen_event_msg_infos(photo, "u-1", false);
         assert_eq!(dm_infos["senderId"], "u-1");
         assert!(dm_infos.get("grid").is_none());
+        let dm_body = build_seen_event_body(&dm_infos, "imei-seen");
+        assert_eq!(dm_body["imei"], "imei-seen");
+        assert!(dm_body["msgInfos"].as_str().is_some());
+
+        let dm_text = build_seen_event_item(
+            "m-12",
+            Some("c-12"),
+            "u-1",
+            "u-1",
+            false,
+            "chat.text",
+            1_700_000_020_000,
+        );
+        assert_eq!(dm_text["mt"], "webchat");
+        assert_eq!(dm_text["st"], -1);
+        assert_eq!(dm_text["at"], -1);
+        assert_eq!(dm_text["cmd"], -1);
 
         let grp = build_seen_event_item("m-11", None, "u-2", "9001", true, "   ", 0);
-        assert_eq!(grp["mt"], "chat.text");
+        assert_eq!(grp["mt"], "webchat");
         assert_eq!(grp["cmi"], "m-11");
         assert_eq!(grp["gmi"], "m-11");
         assert_eq!(grp["si"], "u-2");
         assert_eq!(grp["di"], "9001");
+        assert_eq!(grp["st"], -1);
+        assert_eq!(grp["at"], -1);
+        assert_eq!(grp["cmd"], -1);
         assert_eq!(grp["ts"], -1);
 
         let grp_infos = build_seen_event_msg_infos(grp, "9001", true);
         assert_eq!(grp_infos["grid"], "9001");
         assert!(grp_infos.get("senderId").is_none());
+        let grp_body = build_seen_event_body(&grp_infos, "imei-seen");
+        assert_eq!(grp_body["imei"], "imei-seen");
+
+        let dm_url = build_seen_event_url(
+            "https://tt-chat3-wpa.chat.zalo.me/",
+            false,
+            "zpw_ver=697&zpw_type=30",
+        );
+        assert_eq!(
+            dm_url,
+            "https://tt-chat3-wpa.chat.zalo.me/api/message/seenv2?zpw_ver=697&zpw_type=30"
+        );
+        assert!(!dm_url.contains("nretry"));
+
+        let grp_url = build_seen_event_url(
+            "https://tt-group-wpa.chat.zalo.me",
+            true,
+            "zpw_ver=697&zpw_type=30",
+        );
+        assert_eq!(
+            grp_url,
+            "https://tt-group-wpa.chat.zalo.me/api/group/seenv2?zpw_ver=697&zpw_type=30"
+        );
+        assert!(!grp_url.contains("nretry"));
     }
 
     #[test]
@@ -6515,11 +6803,11 @@ mod tests {
     }
 
     #[test]
-    fn poll_service_hosts_prioritizes_group_before_groupboard_fallbacks() {
+    fn poll_service_hosts_prioritizes_group_poll_then_group_then_group_board() {
         let mut session = Session::new().unwrap();
         session.domains.group = "https://tt-group-wpa.chat.zalo.me".into();
         session.domains.service_map_candidates.insert(
-            "groupboard".into(),
+            "group_board".into(),
             vec!["https://groupboard-wpa.chat.zalo.me".into()],
         );
         let hosts = poll_service_hosts(&session);
@@ -6539,6 +6827,34 @@ mod tests {
             .unwrap();
         assert!(grp_idx < gb_idx);
         assert!(gb_idx < board_idx);
+
+        let mut custom_session = Session::new().unwrap();
+        custom_session.domains.apply_service_map(&json!({
+            "group_poll": ["https://poll-wpa.chat.zalo.me"],
+            "group": ["https://tt-group-wpa.chat.zalo.me"],
+            "group_board": ["https://custom-gb-wpa.chat.zalo.me"]
+        }));
+        let custom_hosts = poll_service_hosts(&custom_session);
+        assert_eq!(custom_hosts[0], "https://poll-wpa.chat.zalo.me");
+        let poll_idx = custom_hosts
+            .iter()
+            .position(|h| h == "https://poll-wpa.chat.zalo.me")
+            .unwrap();
+        let custom_grp_idx = custom_hosts
+            .iter()
+            .position(|h| h == "https://tt-group-wpa.chat.zalo.me")
+            .unwrap();
+        let custom_gb_idx = custom_hosts
+            .iter()
+            .position(|h| h == "https://custom-gb-wpa.chat.zalo.me")
+            .unwrap();
+        let custom_board_idx = custom_hosts
+            .iter()
+            .position(|h| h == crate::endpoints::BOARD)
+            .unwrap();
+        assert!(poll_idx < custom_grp_idx);
+        assert!(custom_grp_idx < custom_gb_idx);
+        assert!(custom_gb_idx < custom_board_idx);
     }
 
     #[test]
@@ -7228,5 +7544,240 @@ mod tests {
             .attachment_name
             .as_deref()
             .is_some_and(|s| s.starts_with("teza-reminder:") && s.contains("Thứ Ba, 1 tháng 12 lúc 10:30")));
+    }
+
+    #[test]
+    fn add_group_members_uses_invite_v2_and_member_types_key() {
+        assert_eq!(ADD_GROUP_MEMBERS_ENDPOINT, "api/group/invite/v2");
+        let body = build_add_group_members_body(
+            "888111",
+            &["101".to_string(), "202".to_string()],
+            "imei-inv",
+        );
+        assert_eq!(body["grid"], "888111");
+        assert_eq!(body["members"], json!(["101", "202"]));
+        assert_eq!(body["memberTypes"], json!([-1, -1]));
+        assert!(body.get("membersTypes").is_none());
+        assert_eq!(body["imei"], "imei-inv");
+        assert_eq!(body["clientLang"], "vi");
+    }
+
+    #[test]
+    fn oneone_reminder_uses_board_oneone_create_and_group_board_hosts() {
+        assert_eq!(ONEONE_REMINDER_CREATE_ENDPOINT, "api/board/oneone/create");
+        let body = build_oneone_reminder_body(
+            "555666",
+            "Họp 1-1",
+            1_800_000_000_000,
+            0,
+            "imei-rem",
+        );
+        assert_eq!(body["imei"], "imei-rem");
+        let obj_data: Value = serde_json::from_str(body["objectData"].as_str().unwrap()).unwrap();
+        assert_eq!(obj_data["toUid"], "555666");
+        assert_eq!(obj_data["params"]["title"], "Họp 1-1");
+        assert_eq!(obj_data["startTime"], 1_800_000_000_000_i64);
+        assert_eq!(obj_data["repeat"], 0);
+
+        let mut session = Session::new().unwrap();
+        session.domains.apply_service_map(&json!({
+            "group_board": ["https://custom-gb-wpa.chat.zalo.me"]
+        }));
+        let hosts = group_board_service_hosts(&session);
+        assert_eq!(hosts[0], "https://custom-gb-wpa.chat.zalo.me");
+        assert!(hosts.iter().any(|h| h == crate::endpoints::GROUP_BOARD));
+        assert!(hosts.iter().any(|h| h == crate::endpoints::BOARD));
+        assert!(!hosts.iter().any(|h| h == crate::endpoints::REMINDER));
+        assert!(!hosts.iter().any(|h| h == crate::endpoints::FRIEND_BOARD));
+    }
+
+    #[test]
+    fn get_poll_detail_uses_get_with_http_405_only_post_fallback() {
+        assert_eq!(POLL_DETAIL_ENDPOINT, "api/poll/detail");
+        assert_eq!(POLL_DETAIL_PRIMARY_METHOD, PollDetailAttempt::Get);
+        assert_eq!(
+            build_poll_detail_body(98765, "imei-p"),
+            json!({ "poll_id": 98765, "imei": "imei-p" })
+        );
+
+        let err_405: anyhow::Error = SessionError::Http {
+            status: 405,
+            body: "Method Not Allowed".into(),
+        }
+        .into();
+        assert!(should_fallback_poll_detail_to_post(&err_405));
+
+        let err_404: anyhow::Error = SessionError::Http {
+            status: 404,
+            body: String::new(),
+        }
+        .into();
+        assert!(!should_fallback_poll_detail_to_post(&err_404));
+
+        let err_500: anyhow::Error = SessionError::Http {
+            status: 500,
+            body: String::new(),
+        }
+        .into();
+        assert!(!should_fallback_poll_detail_to_post(&err_500));
+
+        let err_proto: anyhow::Error = SessionError::Protocol {
+            code: 100,
+            message: "bad request".into(),
+        }
+        .into();
+        assert!(!should_fallback_poll_detail_to_post(&err_proto));
+
+        let err_expired: anyhow::Error = SessionError::Expired { code: 600 }.into();
+        assert!(!should_fallback_poll_detail_to_post(&err_expired));
+
+        let err_net: anyhow::Error = SessionError::Network("reset".into()).into();
+        assert!(!should_fallback_poll_detail_to_post(&err_net));
+    }
+
+    #[test]
+    fn sync_pin_thread_prefixes_direct_and_cloud_with_u_includes_tab_and_omits_imei() {
+        let pin_dm = build_sync_pin_thread_body("123456", ThreadKind::Direct, true);
+        assert_eq!(pin_dm["actionType"], 1);
+        assert_eq!(pin_dm["conversations"], json!(["u123456"]));
+        assert_eq!(pin_dm["tab"], 0);
+        assert!(pin_dm.get("imei").is_none());
+
+        let unpin_dm_ver = build_sync_pin_thread_body("123456_0", ThreadKind::Direct, false);
+        assert_eq!(unpin_dm_ver["actionType"], 2);
+        assert_eq!(unpin_dm_ver["conversations"], json!(["u123456"]));
+        assert_eq!(unpin_dm_ver["tab"], 0);
+        assert!(unpin_dm_ver.get("imei").is_none());
+
+        let pin_prefixed_u = build_sync_pin_thread_body("u123456", ThreadKind::Direct, true);
+        assert_eq!(pin_prefixed_u["conversations"], json!(["u123456"]));
+
+        let pin_prefixed_g = build_sync_pin_thread_body("g999888", ThreadKind::Direct, true);
+        assert_eq!(pin_prefixed_g["conversations"], json!(["g999888"]));
+
+        let pin_cloud = build_sync_pin_thread_body("777888", ThreadKind::Cloud, true);
+        assert_eq!(pin_cloud["conversations"], json!(["u777888"]));
+        assert_eq!(pin_cloud["tab"], 0);
+        assert!(pin_cloud.get("imei").is_none());
+
+        let pin_grp = build_sync_pin_thread_body("888111", ThreadKind::Group, true);
+        assert_eq!(pin_grp["actionType"], 1);
+        assert_eq!(pin_grp["conversations"], json!(["g888111"]));
+        assert_eq!(pin_grp["tab"], 0);
+        assert!(pin_grp.get("imei").is_none());
+
+        let unpin_grp = build_sync_pin_thread_body("g888111", ThreadKind::Group, false);
+        assert_eq!(unpin_grp["actionType"], 2);
+        assert_eq!(unpin_grp["conversations"], json!(["g888111"]));
+
+        let list_resp = json!({
+            "error_code": 0,
+            "data": { "conversations": ["u200002", "g888001"] }
+        });
+        let (all_pinned, direct_pinned) = parse_pinned_thread_ids_split(&list_resp);
+        assert!(all_pinned.contains("200002"));
+        assert!(direct_pinned.contains("200002"));
+        assert!(all_pinned.contains("888001"));
+        assert!(!direct_pinned.contains("888001"));
+    }
+
+    #[test]
+    fn fetch_pinned_messages_board_list_uses_last_type_instead_of_status() {
+        let body = build_board_list_body("888111", "imei-board");
+        assert_eq!(body["group_id"], "888111");
+        assert_eq!(body["board_type"], 0);
+        assert_eq!(body["page"], 1);
+        assert_eq!(body["count"], 20);
+        assert_eq!(body["last_id"], 0);
+        assert_eq!(body["last_type"], 0);
+        assert!(body.get("status").is_none());
+        assert_eq!(body["imei"], "imei-board");
+    }
+
+    #[test]
+    fn last_msgs_and_history_collect_page_msgs_for_official_accounts() {
+        assert!(LAST_MSG_BUCKETS
+            .iter()
+            .any(|&(bucket, in_group)| bucket == "pageMsgs" && !in_group));
+
+        let mut threads: Vec<ThreadDto> = Vec::new();
+        let last_msgs = json!({
+            "error_code": 0,
+            "data": {
+                "pageMsgs": [
+                    {
+                        "msgId": "oa-msg-1",
+                        "uidFrom": "4000012345",
+                        "idTo": "100",
+                        "dName": "Zalo Official",
+                        "msgType": "chat.text",
+                        "content": "Thông báo mới từ OA",
+                        "ts": 1_760_000_050_000_i64
+                    }
+                ]
+            }
+        });
+        let (_known, collected) = apply_last_msgs_to_threads_collecting(
+            &mut threads,
+            &last_msgs,
+            "100",
+            "cloud_100",
+            &HashMap::new(),
+        );
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id, "4000012345");
+        assert_eq!(threads[0].title, "Zalo Official");
+        assert_eq!(threads[0].kind, ThreadKind::Direct);
+        assert_eq!(threads[0].last_preview, "Thông báo mới từ OA");
+        assert_eq!(threads[0].last_ts, 1_760_000_050_000);
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].msg_id, "oa-msg-1");
+        assert_eq!(collected[0].thread_id, "4000012345");
+
+        let history_items = extract_history_items(&last_msgs).unwrap();
+        assert_eq!(history_items.len(), 1);
+        assert_eq!(history_items[0]["msgId"], "oa-msg-1");
+    }
+
+    #[test]
+    fn parse_all_thread_ids_from_archived_list_strict_errors_on_failure_and_preserves_direct_and_group()
+    {
+        // Non-zero error_code must return Err (never empty Vec)
+        assert!(parse_all_thread_ids_from_archived_list_strict(&json!({
+            "error_code": -1,
+            "error_message": "rate_limited",
+            "data": {}
+        }))
+        .is_err());
+
+        // Missing expected list container must return Err
+        assert!(parse_all_thread_ids_from_archived_list_strict(&json!({
+            "error_code": 0,
+            "data": { "version": 5 }
+        }))
+        .is_err());
+
+        // Explicit empty items array is an authoritative empty archived list
+        let empty = parse_all_thread_ids_from_archived_list_strict(&json!({
+            "error_code": 0,
+            "data": { "version": 6, "items": [] }
+        }))
+        .unwrap();
+        assert!(empty.is_empty());
+
+        // Parses both direct (type 0) and group (type 1 -> g{id}) items cleanly
+        let parsed = parse_all_thread_ids_from_archived_list_strict(&json!({
+            "error_code": 0,
+            "data": {
+                "version": 7,
+                "items": [
+                    { "id": "1001", "type": 0 },
+                    { "id": "2002", "type": 1 },
+                    { "id": "u3003", "type": 0 }
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(parsed, vec!["1001", "g2002", "3003"]);
     }
 }

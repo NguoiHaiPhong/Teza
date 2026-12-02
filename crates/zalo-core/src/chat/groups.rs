@@ -136,37 +136,28 @@ fn clean_dedup_member_ids(member_ids: &[String], exclude_self: Option<&str>) -> 
     out
 }
 
-async fn post_empty_query_protocol_hosts(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupProtocolMethod {
+    Get,
+    PostForm,
+}
+
+const CREATE_GROUP_SPEC: (GroupProtocolMethod, &str) =
+    (GroupProtocolMethod::Get, "api/group/create/v2");
+const RENAME_GROUP_SPEC: (GroupProtocolMethod, &str) =
+    (GroupProtocolMethod::PostForm, "api/group/updateinfo");
+
+async fn send_group_protocol_request(
     session: &Session,
-    svc: &str,
-    path: &str,
+    spec: (GroupProtocolMethod, &str),
     body: &Value,
 ) -> Result<Value> {
-    let hosts = protocol_service_hosts(session, svc);
-    let params = session.encoded_params(body)?;
-    let clean_path = path.trim_start_matches('/');
-    let mut last_err = anyhow::anyhow!("Không có máy chủ khả dụng cho {clean_path}");
-    for host in &hosts {
-        let url = format!(
-            "{}/{}?{}&params={params}",
-            host.trim_end_matches('/'),
-            clean_path,
-            session.common_params()
-        );
-        match session.post_form(&url, String::new()).await {
-            Ok(raw) => {
-                let dec = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-                ensure_not_expired(&dec)?;
-                if dec.is_object() {
-                    return Ok(dec);
-                }
-                last_err = anyhow::anyhow!("Phản hồi không hợp lệ từ máy chủ cho {clean_path}");
-            }
-            Err(e) if is_expired_err(&e) => return Err(e),
-            Err(e) => last_err = e,
+    match spec.0 {
+        GroupProtocolMethod::Get => get_protocol_hosts(session, "group", spec.1, body).await,
+        GroupProtocolMethod::PostForm => {
+            post_form_protocol_hosts(session, "group", spec.1, body).await
         }
     }
-    Err(last_err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -227,11 +218,12 @@ pub fn build_create_group_body(
         ("gname", json!(gname)),
         ("gdesc", Value::Null),
         ("members", json!(clean_members)),
-        ("membersTypes", json!(member_types)),
+        ("memberTypes", json!(member_types)),
         ("nameChanged", json!(name_changed)),
         ("createLink", json!(1)),
         ("clientLang", json!("vi")),
         ("imei", json!(imei)),
+        ("groupType", json!(1)),
         ("zsource", json!(601)),
     ])
 }
@@ -552,7 +544,7 @@ pub fn parse_group_action_response(
     })
 }
 
-/// Create a new Zalo group (`POST /api/group/create/v2`) and optionally set its avatar.
+/// Create a new Zalo group (`GET /api/group/create/v2`) and optionally set its avatar.
 pub async fn create_group(
     session: &Session,
     name: Option<&str>,
@@ -578,8 +570,7 @@ pub async fn create_group(
         &session.imei,
         now_ms,
     );
-    let resp =
-        post_empty_query_protocol_hosts(session, "group", "api/group/create/v2", &body).await?;
+    let resp = send_group_protocol_request(session, CREATE_GROUP_SPEC, &body).await?;
     let mut result = parse_create_group_response(&resp)?;
 
     if let Some(bytes) = avatar_bytes.filter(|b| !b.is_empty()) {
@@ -614,7 +605,7 @@ pub async fn rename_group(
     }
     let clean_name = validate_group_name(name)?;
     let body = build_rename_group_body(clean_gid, &clean_name, &session.imei);
-    let resp = post_form_protocol_hosts(session, "group", "api/group/updateinfo", &body).await?;
+    let resp = send_group_protocol_request(session, RENAME_GROUP_SPEC, &body).await?;
     parse_group_action_response(&resp, clean_gid, "Không thể đổi tên nhóm")
 }
 
@@ -905,16 +896,25 @@ mod tests {
         assert_eq!(named["gname"], "Nhóm Dự Án");
         assert!(named["gdesc"].is_null());
         assert_eq!(named["members"], json!(["111", "222"]));
-        assert_eq!(named["membersTypes"], json!([-1, -1]));
+        assert_eq!(named["memberTypes"], json!([-1, -1]));
+        assert!(named.get("membersTypes").is_none());
         assert_eq!(named["nameChanged"], 1);
         assert_eq!(named["createLink"], 1);
         assert_eq!(named["clientLang"], "vi");
         assert_eq!(named["imei"], "imei-1");
+        assert_eq!(named["groupType"], 1);
         assert_eq!(named["zsource"], 601);
+        assert_eq!(
+            CREATE_GROUP_SPEC,
+            (GroupProtocolMethod::Get, "api/group/create/v2")
+        );
 
         let unnamed = build_create_group_body(Some("   "), &members, "imei-1", 1_700_000_000_123);
         assert_eq!(unnamed["gname"], "1700000000123");
         assert_eq!(unnamed["nameChanged"], 0);
+        assert_eq!(unnamed["memberTypes"], json!([-1, -1]));
+        assert!(unnamed.get("membersTypes").is_none());
+        assert_eq!(unnamed["groupType"], 1);
 
         let resp_typo = json!({
             "error_code": 0,

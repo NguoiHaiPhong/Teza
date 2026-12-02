@@ -115,7 +115,7 @@ pub fn compute_message_index_mask(
                 | "chat.recommended"
                 | "chat.ecard"
         )
-        || matches!(mt_trimmed, "5" | "35" | "36" | "38" | "43");
+        || matches!(mt_trimmed, "4" | "5" | "17" | "35" | "36" | "38" | "40" | "43");
 
     if !excluded_media_type {
         if let Some(raw_url) = attachment_url.map(str::trim).filter(|s| !s.is_empty()) {
@@ -123,7 +123,7 @@ pub fn compute_message_index_mask(
                 let url_lower = normalized_url.as_str().to_lowercase();
                 if !url_lower.contains("/reminder_") && !url_lower.contains("/reminder-") {
                     let is_video = mt_lower.contains("video")
-                        || mt_trimmed == "4"
+                        || mt_trimmed == "18"
                         || mt_trimmed == "44"
                         || [".mp4", ".mov", ".webm"]
                             .iter()
@@ -131,6 +131,9 @@ pub fn compute_message_index_mask(
                     let is_photo = !is_video
                         && (mt_lower.contains("photo")
                             || mt_trimmed == "2"
+                            || mt_trimmed == "32"
+                            || mt_trimmed == "7"
+                            || mt_trimmed == "49"
                             || mt_lower.contains("gif")
                             || [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]
                                 .iter()
@@ -139,6 +142,7 @@ pub fn compute_message_index_mask(
                         && !is_photo
                         && (mt_lower.contains("voice")
                             || mt_trimmed == "3"
+                            || mt_trimmed == "31"
                             || [".aac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".amr"]
                                 .iter()
                                 .any(|ext| url_lower.contains(ext)));
@@ -170,49 +174,97 @@ pub(super) fn parse_poll_dto_from_attachment_name(attachment_name: Option<&str>)
         .and_then(|json| serde_json::from_str::<PollDto>(json).ok())
 }
 
+fn parse_teza_card_map(s: Option<&str>) -> Option<serde_json::Map<String, serde_json::Value>> {
+    s.and_then(|v| v.strip_prefix("teza-card:"))
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+        .and_then(|v| v.as_object().cloned())
+}
+
+fn teza_card_field<'a>(map: &'a serde_json::Map<String, serde_json::Value>, key: &str) -> &'a str {
+    map.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+fn format_contact_card_text(display_name: &str, phone: &str) -> String {
+    let name = display_name.trim();
+    let ph = phone.trim();
+    if !name.is_empty() && !ph.is_empty() && name != ph {
+        format!("Danh thiếp: {name} ({ph})")
+    } else if !name.is_empty() {
+        format!("Danh thiếp: {name}")
+    } else if !ph.is_empty() {
+        format!("Danh thiếp: {ph}")
+    } else {
+        "[Danh thiếp]".to_string()
+    }
+}
+
+/// Returns `true` when `incoming_att_name` is a structured `teza-card:{...}` carrying non-empty
+/// `phone` or `qrCodeUrl` (or `userId`) that `existing_att_name` was missing.
+fn contact_card_has_backfill(
+    existing_att_name: Option<&str>,
+    incoming_att_name: Option<&str>,
+) -> bool {
+    let Some(incoming) = parse_teza_card_map(incoming_att_name) else {
+        return false;
+    };
+    let inc_phone = teza_card_field(&incoming, "phone");
+    let inc_qr = teza_card_field(&incoming, "qrCodeUrl");
+    let inc_uid = teza_card_field(&incoming, "userId");
+    let Some(existing) = parse_teza_card_map(existing_att_name) else {
+        return !inc_phone.is_empty() || !inc_qr.is_empty() || !inc_uid.is_empty();
+    };
+    let cur_phone = teza_card_field(&existing, "phone");
+    let cur_qr = teza_card_field(&existing, "qrCodeUrl");
+    let cur_uid = teza_card_field(&existing, "userId");
+    (cur_phone.is_empty() && !inc_phone.is_empty())
+        || (cur_qr.is_empty() && !inc_qr.is_empty())
+        || (cur_uid.is_empty() && !inc_uid.is_empty())
+}
+
 /// Monotonically merge `teza-card:{...}` metadata so a sparser WS echo or history sync
 /// never erases `userId`, `phone`, `avatar`, `qrCodeUrl`, or `displayName` previously
-/// stored when the contact card was sent.
+/// stored when the contact card was sent, while allowing richer incoming syncs to backfill
+/// previously empty `phone` / `qrCodeUrl` fields and refresh the summary text.
 pub(super) fn merge_contact_card_attachment_name(
     existing_att_name: Option<&str>,
     incoming_att_name: Option<&str>,
 ) -> Option<(String, String)> {
-    let parse_card = |s: Option<&str>| -> Option<serde_json::Map<String, serde_json::Value>> {
-        s.and_then(|v| v.strip_prefix("teza-card:"))
-            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
-            .and_then(|v| v.as_object().cloned())
-    };
-    let existing = parse_card(existing_att_name)?;
-    let incoming = parse_card(incoming_att_name).unwrap_or_default();
+    let existing = parse_teza_card_map(existing_att_name)?;
+    let incoming = parse_teza_card_map(incoming_att_name).unwrap_or_default();
     let pick = |key: &str| -> String {
-        incoming
-            .get(key)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                existing
-                    .get(key)
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("")
-            .to_string()
+        let inc = teza_card_field(&incoming, key);
+        if !inc.is_empty() {
+            inc.to_string()
+        } else {
+            teza_card_field(&existing, key).to_string()
+        }
     };
     let user_id = pick("userId");
     let display_name = pick("displayName");
     let avatar = pick("avatar");
     let phone = pick("phone");
     let qr_code_url = pick("qrCodeUrl");
-    let merged = serde_json::json!({
+    let oa_short_link = pick("oaShortLink");
+    let mut merged = serde_json::json!({
         "userId": user_id,
         "displayName": display_name,
         "avatar": avatar,
         "phone": phone,
         "qrCodeUrl": qr_code_url,
     });
-    let text = if display_name.is_empty() {
+    if !oa_short_link.is_empty() {
+        merged["oaShortLink"] = serde_json::Value::String(oa_short_link);
+    }
+    let incoming_enriched = (teza_card_field(&existing, "phone").is_empty()
+        && !teza_card_field(&incoming, "phone").is_empty())
+        || (teza_card_field(&existing, "qrCodeUrl").is_empty()
+            && !teza_card_field(&incoming, "qrCodeUrl").is_empty());
+    let text = if incoming_enriched || (display_name.is_empty() && !phone.is_empty()) {
+        format_contact_card_text(&display_name, &phone)
+    } else if display_name.is_empty() {
         "[Danh thiếp]".to_string()
     } else {
         format!("Danh thiếp: {display_name}")
@@ -380,20 +432,23 @@ impl MessageStore {
             })
             .optional()?;
 
+        let existing_att_name_plain = existing_row.as_ref().and_then(|cur| {
+            cur.enc_att_name
+                .as_deref()
+                .and_then(|s| cipher.decrypt_or_legacy(&aad, s).ok())
+        });
+        let existing_text_plain = existing_row
+            .as_ref()
+            .and_then(|cur| cipher.decrypt_or_legacy(&aad, &cur.enc_text).ok());
+
         let mut effective_force_updated = force_updated_ts;
         if !effective_force_updated
             && m.msg_type.eq_ignore_ascii_case("chat.poll")
             && m.attachment_name.is_some()
+            && existing_att_name_plain.as_deref() != m.attachment_name.as_deref()
+            && existing_row.is_some()
         {
-            if let Some(existing_enc_att) = existing_row
-                .as_ref()
-                .and_then(|row| row.enc_att_name.as_deref())
-            {
-                let existing_plain = cipher.decrypt_or_legacy(&aad, existing_enc_att).ok();
-                if existing_plain.as_deref() != m.attachment_name.as_deref() {
-                    effective_force_updated = true;
-                }
-            }
+            effective_force_updated = true;
         }
 
         let incoming_is_recall_tombstone = m.is_recalled
@@ -407,27 +462,24 @@ impl MessageStore {
         let preserve_existing_content_on_recall = keep_recalled
             && incoming_is_recall_tombstone
             && existing_row.as_ref().is_some_and(|row| {
-                cipher
-                    .decrypt_or_legacy(&aad, &row.enc_text)
-                    .ok()
-                    .is_some_and(|plain| {
-                        let p = plain.trim();
-                        !p.is_empty() && p != "[Tin nhắn đã thu hồi]"
-                    })
-                    || row.enc_att_name.is_some()
+                existing_text_plain.as_deref().is_some_and(|plain| {
+                    let p = plain.trim();
+                    !p.is_empty() && p != "[Tin nhắn đã thu hồi]"
+                }) || row.enc_att_name.is_some()
             });
         let strip_recall_attachments = m.is_recalled && !keep_recalled;
-        let fts_text_norm = if strip_recall_attachments {
-            String::new()
-        } else if preserve_existing_recall || preserve_existing_content_on_recall {
-            existing_row
-                .as_ref()
-                .and_then(|row| cipher.decrypt_or_legacy(&aad, &row.enc_text).ok())
-                .map(|plain| strip_vi_accents(&plain))
-                .unwrap_or(text_norm)
-        } else {
-            text_norm
-        };
+
+        let card_backfilled = existing_row.is_some()
+            && !strip_recall_attachments
+            && !preserve_existing_recall
+            && !preserve_existing_content_on_recall
+            && contact_card_has_backfill(
+                existing_att_name_plain.as_deref(),
+                m.attachment_name.as_deref(),
+            );
+        if card_backfilled {
+            effective_force_updated = true;
+        }
 
         let insert_needs_mut_ts = effective_force_updated
             || m.is_recalled
@@ -448,17 +500,26 @@ impl MessageStore {
         };
         let insert_updated_ts = if insert_needs_mut_ts { mut_ts } else { 0 };
 
-        let existing_att_name_plain = existing_row.as_ref().and_then(|cur| {
-            cur.enc_att_name
-                .as_deref()
-                .and_then(|s| cipher.decrypt_or_legacy(&aad, s).ok())
-        });
         let merged_card_override =
             if !strip_recall_attachments && !preserve_existing_recall && !preserve_existing_content_on_recall {
                 merge_contact_card_attachment_name(
                     existing_att_name_plain.as_deref(),
                     m.attachment_name.as_deref(),
                 )
+                .map(|(merged_att, merged_text)| {
+                    let chosen_text = if card_backfilled {
+                        merged_text
+                    } else if let Some(ref cur_text) = existing_text_plain {
+                        if cur_text.trim().starts_with("Danh thiếp:") {
+                            cur_text.clone()
+                        } else {
+                            merged_text
+                        }
+                    } else {
+                        merged_text
+                    };
+                    (merged_att, chosen_text)
+                })
             } else {
                 None
             };
@@ -471,11 +532,25 @@ impl MessageStore {
             m.msg_type.as_str()
         };
         let effective_text: &str = if strip_recall_attachments {
-            "[Tin nhắn đã thu hồi]"
+            if m.text.trim() == "[Tin nhắn đã bị xóa]" {
+                "[Tin nhắn đã bị xóa]"
+            } else {
+                "[Tin nhắn đã thu hồi]"
+            }
         } else if let Some((_, ref card_text)) = merged_card_override {
             card_text.as_str()
         } else {
             m.text.as_str()
+        };
+        let fts_text_norm = if strip_recall_attachments {
+            String::new()
+        } else if preserve_existing_recall || preserve_existing_content_on_recall {
+            existing_text_plain
+                .as_deref()
+                .map(strip_vi_accents)
+                .unwrap_or(text_norm)
+        } else {
+            strip_vi_accents(effective_text)
         };
         let insert_att_url_plain = if strip_recall_attachments || merged_card_override.is_some() {
             None
@@ -816,12 +891,65 @@ impl MessageStore {
             {
                 continue;
             }
-            let exists: bool = tx
+            let existing_row: Option<(i64, Option<String>)> = tx
                 .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_id = ?1 AND msg_id = ?2)",
+                    "SELECT is_recalled, attachment_name FROM messages WHERE thread_id = ?1 AND msg_id = ?2 LIMIT 1",
                 )?
-                .query_row(params![tid, mid], |r| r.get(0))?;
-            if exists {
+                .query_row(params![tid, mid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if let Some((existing_recalled, existing_enc_att)) = existing_row {
+                if existing_recalled == 0
+                    && !m.is_recalled
+                    && m.attachment_name
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("teza-card:"))
+                {
+                    let aad = msg_aad(tid, mid);
+                    let existing_att_plain = existing_enc_att
+                        .as_deref()
+                        .and_then(|s| self.cipher.decrypt_or_legacy(&aad, s).ok());
+                    if contact_card_has_backfill(
+                        existing_att_plain.as_deref(),
+                        m.attachment_name.as_deref(),
+                    ) {
+                        let cleared_before_ts = if let Some(&cached) = cleared_cache.get(tid) {
+                            cached
+                        } else {
+                            let wm = Self::get_thread_cleared_before_ts_in_tx(&tx, tid);
+                            cleared_cache.insert(tid.to_string(), wm);
+                            wm
+                        };
+                        let normalized_msg;
+                        let msg_ref = if m.thread_id != tid || m.msg_id != mid {
+                            normalized_msg = MessageDto {
+                                thread_id: tid.to_string(),
+                                msg_id: mid.to_string(),
+                                ..m.clone()
+                            };
+                            &normalized_msg
+                        } else {
+                            m
+                        };
+                        if Self::upsert_message_row_in_tx_with_meta(
+                            &self.cipher,
+                            &tx,
+                            msg_ref,
+                            true,
+                            cleared_before_ts,
+                            last_history_sync_ts,
+                            keep_recalled,
+                            false,
+                        )?
+                        .is_some()
+                        {
+                            if let Some(updated) =
+                                Self::get_message_with_conn(&tx, &self.cipher, tid, mid)?
+                            {
+                                inserted.push(updated);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let deleted_tombstone: bool = tx
@@ -1620,6 +1748,306 @@ impl MessageStore {
             }
         }
         Ok(Some(msg))
+    }
+
+    /// Mark a stored message recalled by matching either its server `msg_id` OR its client
+    /// `cli_msg_id`, returning the matched canonical `msg_id` so UI state updates reliably even
+    /// when a recall event only carried `cliMsgId`.
+    pub fn mark_recalled_by_any_id(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(mut msg) = self.get_message_by_ids(thread_id, msg_id, cli_msg_id)? else {
+            return Ok(None);
+        };
+        let canonical_tid = msg.thread_id.clone();
+        let canonical_mid = msg.msg_id.clone();
+
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let keep_recalled = Self::get_keep_recalled_in_tx(&tx);
+        msg.is_recalled = true;
+        if keep_recalled {
+            if msg.text.trim().is_empty()
+                && msg.attachment_url.is_none()
+                && msg.attachment_name.is_none()
+            {
+                msg.text = "[Tin nhắn đã thu hồi]".to_string();
+            }
+        } else {
+            msg.text = "[Tin nhắn đã thu hồi]".to_string();
+            msg.attachment_url = None;
+            msg.attachment_name = None;
+            msg.quote = None;
+        }
+        let _ = Self::upsert_message_row_in_tx(&self.cipher, &tx, &msg, true)?;
+        if !keep_recalled {
+            let max_msg_ts: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(ts), 0) FROM messages WHERE thread_id = ?1",
+                    params![&canonical_tid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let thread_last_ts: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
+                    params![&canonical_tid],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let msg_ts = normalize_ts_ms(msg.ts);
+            if msg_ts >= max_msg_ts.max(thread_last_ts) && msg_ts > 0 {
+                let preview = if msg.is_outgoing {
+                    "Bạn: [Tin nhắn đã thu hồi]"
+                } else {
+                    "[Tin nhắn đã thu hồi]"
+                };
+                let aad = thread_aad(&canonical_tid);
+                let enc_preview = self.cipher.encrypt_str(&aad, preview)?;
+                tx.execute(
+                    "UPDATE threads SET last_preview = ?2 WHERE id = ?1",
+                    params![&canonical_tid, enc_preview],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(Some(canonical_mid))
+    }
+
+    /// Delete (or mark deleted-for-everyone) a message matching either `msg_id` OR `cli_msg_id`.
+    ///
+    /// - When `for_everyone` is `true`, marks the row recalled with `"[Tin nhắn đã bị xóa]"`,
+    ///   clears attachments/quote/translations/media, and updates thread preview if latest.
+    /// - When `for_everyone` is `false`, deletes the row from `messages`, FTS, translations,
+    ///   media links, and records a `gdrive_deleted_messages` tombstone.
+    ///
+    /// Returns the matched canonical `msg_id` if a row was found.
+    pub fn delete_message_by_any_id(
+        &self,
+        thread_id: &str,
+        msg_id: Option<&str>,
+        cli_msg_id: Option<&str>,
+        for_everyone: bool,
+    ) -> Result<Option<String>> {
+        let clean_mid = msg_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "0")
+            .unwrap_or("");
+        let clean_cid = cli_msg_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "0");
+        if clean_mid.is_empty() && clean_cid.is_none() {
+            return Ok(None);
+        }
+        let Some(msg) = self.get_message_by_ids(thread_id, clean_mid, clean_cid)? else {
+            return Ok(None);
+        };
+        let canonical_tid = msg.thread_id.clone();
+        let canonical_mid = msg.msg_id.clone();
+        let msg_ts = normalize_ts_ms(msg.ts);
+
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if for_everyone {
+            const DELETED_PLACEHOLDER: &str = "[Tin nhắn đã bị xóa]";
+            let aad = msg_aad(&canonical_tid, &canonical_mid);
+            let enc_text = self.cipher.encrypt_str(&aad, DELETED_PLACEHOLDER)?;
+            let mut_ts = Self::next_local_mutation_ts_in_tx(&tx)?;
+            let new_index_mask = compute_message_index_mask(
+                &canonical_mid,
+                &msg.msg_type,
+                DELETED_PLACEHOLDER,
+                true,
+                msg.is_pinned,
+                None,
+                None,
+            );
+            tx.execute(
+                "UPDATE messages
+                 SET text = ?3,
+                     text_norm = '',
+                     is_recalled = 1,
+                     quote_json = NULL,
+                     attachment_url = NULL,
+                     attachment_name = NULL,
+                     updated_ts = ?4,
+                     index_mask = ?5
+                 WHERE thread_id = ?1 AND msg_id = ?2",
+                params![&canonical_tid, &canonical_mid, enc_text, mut_ts, new_index_mask],
+            )?;
+            let sender_norm = strip_vi_accents(&msg.sender_name);
+            fts_upsert_row_in_tx(&tx, &canonical_tid, &canonical_mid, msg_ts, &sender_norm, "")?;
+            tx.execute(
+                "DELETE FROM message_translations WHERE msg_id = ?1",
+                params![&canonical_mid],
+            )?;
+            let _ = Self::cleanup_orphaned_media_for_msg_in_tx(
+                &tx,
+                &canonical_tid,
+                &canonical_mid,
+                Some("msg_deleted"),
+            )?;
+
+            let max_msg_ts: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(ts), 0) FROM messages WHERE thread_id = ?1",
+                    params![&canonical_tid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let thread_last_ts: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
+                    params![&canonical_tid],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            if msg_ts >= max_msg_ts.max(thread_last_ts) && msg_ts > 0 {
+                let preview = if msg.is_outgoing {
+                    "Bạn: [Tin nhắn đã bị xóa]"
+                } else {
+                    "[Tin nhắn đã bị xóa]"
+                };
+                let t_aad = thread_aad(&canonical_tid);
+                let enc_preview = self.cipher.encrypt_str(&t_aad, preview)?;
+                tx.execute(
+                    "UPDATE threads SET last_preview = ?2 WHERE id = ?1",
+                    params![&canonical_tid, enc_preview],
+                )?;
+            }
+        } else {
+            let _ = Self::cleanup_orphaned_media_for_msg_in_tx(
+                &tx,
+                &canonical_tid,
+                &canonical_mid,
+                Some("msg_deleted"),
+            )?;
+            fts_delete_row_in_tx(&tx, &canonical_tid, &canonical_mid)?;
+            let affected = tx.execute(
+                "DELETE FROM messages WHERE thread_id = ?1 AND msg_id = ?2",
+                params![&canonical_tid, &canonical_mid],
+            )?;
+            tx.execute(
+                "DELETE FROM message_translations WHERE msg_id = ?1",
+                params![&canonical_mid],
+            )?;
+            if affected > 0 {
+                let mut_ts = Self::next_local_mutation_ts_in_tx(&tx)?;
+                let deleted_ts = mut_ts.max(msg_ts);
+                tx.execute(
+                    "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(thread_id, msg_id) DO UPDATE SET
+                         deleted_ts = MAX(gdrive_deleted_messages.deleted_ts, excluded.deleted_ts),
+                         local_mutation_ts = MAX(gdrive_deleted_messages.local_mutation_ts, excluded.local_mutation_ts)",
+                    params![&canonical_tid, &canonical_mid, deleted_ts, mut_ts],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(Some(canonical_mid))
+    }
+
+    /// Delete all messages in `thread_id` with `ts <= max_ts` (handling Zalo `chat.delete`
+    /// conversation-clear sync `type == 2 | 4`), cleaning up FTS, translations, orphaned media,
+    /// recording tombstones, and advancing `thread_clear_watermarks`.
+    pub fn delete_messages_up_to_ts(&self, thread_id: &str, max_ts: i64) -> Result<usize> {
+        let cutoff_ts = normalize_ts_ms(max_ts);
+        let raw_tid = thread_id.trim();
+        if raw_tid.is_empty() || cutoff_ts <= 0 {
+            return Ok(0);
+        }
+        let mut tid_candidates: Vec<&str> = Vec::with_capacity(2);
+        tid_candidates.push(raw_tid);
+        let bare_tid = clean_group_id(raw_tid);
+        if !bare_tid.is_empty() && bare_tid != raw_tid {
+            tid_candidates.push(bare_tid);
+        }
+
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut total_deleted = 0usize;
+        for tid in &tid_candidates {
+            let rows: Vec<(String, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT msg_id, ts FROM messages WHERE thread_id = ?1 AND ts <= ?2",
+                )?;
+                let mut iter = stmt.query(params![*tid, cutoff_ts])?;
+                let mut collected = Vec::new();
+                while let Some(row) = iter.next()? {
+                    collected.push((row.get::<_, String>(0)?, row.get::<_, i64>(1)?));
+                }
+                collected
+            };
+            for (mid, row_ts) in &rows {
+                let _ = Self::cleanup_orphaned_media_for_msg_in_tx(
+                    &tx,
+                    tid,
+                    mid,
+                    Some("msg_deleted"),
+                )?;
+                fts_delete_row_in_tx(&tx, tid, mid)?;
+                tx.execute(
+                    "DELETE FROM message_translations WHERE msg_id = ?1",
+                    params![mid],
+                )?;
+                let mut_ts = Self::next_local_mutation_ts_in_tx(&tx)?;
+                let deleted_ts = mut_ts.max(*row_ts);
+                tx.execute(
+                    "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(thread_id, msg_id) DO UPDATE SET
+                         deleted_ts = MAX(gdrive_deleted_messages.deleted_ts, excluded.deleted_ts),
+                         local_mutation_ts = MAX(gdrive_deleted_messages.local_mutation_ts, excluded.local_mutation_ts)",
+                    params![*tid, mid, deleted_ts, mut_ts],
+                )?;
+            }
+            let affected = tx.execute(
+                "DELETE FROM messages WHERE thread_id = ?1 AND ts <= ?2",
+                params![*tid, cutoff_ts],
+            )?;
+            total_deleted = total_deleted.saturating_add(affected);
+
+            tx.execute(
+                "INSERT INTO thread_clear_watermarks (thread_id, cleared_before_ts)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(thread_id) DO UPDATE SET
+                     cleared_before_ts = MAX(thread_clear_watermarks.cleared_before_ts, excluded.cleared_before_ts)",
+                params![*tid, cutoff_ts],
+            )?;
+
+            if affected > 0 {
+                let remaining: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM messages WHERE thread_id = ?1",
+                        params![*tid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if remaining == 0 {
+                    let thread_last_ts: i64 = tx
+                        .query_row(
+                            "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
+                            params![*tid],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .unwrap_or(0);
+                    if thread_last_ts <= cutoff_ts {
+                        let t_aad = thread_aad(tid);
+                        let enc_empty = self.cipher.encrypt_str(&t_aad, "")?;
+                        tx.execute(
+                            "UPDATE threads SET last_preview = ?2 WHERE id = ?1",
+                            params![*tid, enc_empty],
+                        )?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(total_deleted)
     }
 
     pub fn delete_message(&mut self, thread_id: &str, msg_id: &str) -> Result<bool> {
@@ -2539,4 +2967,213 @@ impl MessageStore {
         Ok(msgs)
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::{ThreadDto, ThreadKind};
+
+    fn make_temp_store(prefix: &str) -> (std::path::PathBuf, MessageStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "teza_msg_store_{prefix}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("history.db");
+        let store = MessageStore::open(&db_path).expect("open temp store");
+        (dir, store)
+    }
+
+    fn make_thread(id: &str, title: &str, last_ts: i64) -> ThreadDto {
+        ThreadDto {
+            id: id.to_string(),
+            title: title.to_string(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "preview".to_string(),
+            last_ts,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+        }
+    }
+
+    fn make_msg(thread_id: &str, msg_id: &str, cli_msg_id: Option<&str>, text: &str, ts: i64) -> MessageDto {
+        MessageDto {
+            msg_id: msg_id.to_string(),
+            cli_msg_id: cli_msg_id.map(str::to_string),
+            thread_id: thread_id.to_string(),
+            sender_id: "peer-1".to_string(),
+            sender_name: "Nguyễn An".to_string(),
+            text: text.to_string(),
+            msg_type: "chat.text".to_string(),
+            ts,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        }
+    }
+
+    #[test]
+    fn contact_card_backfill_updates_phone_and_qr_across_upsert_and_insert_missing() {
+        let (dir, mut store) = make_temp_store("card_backfill");
+        store.upsert_thread(&make_thread("t-card", "An", 1_796_000_000_000)).unwrap();
+
+        // 1. Seed a broken cached contact card (missing phone & qrCodeUrl)
+        let broken = MessageDto {
+            msg_type: "chat.card".into(),
+            text: "Danh thiếp: Minh Quân".into(),
+            attachment_name: Some(
+                r#"teza-card:{"userId":"123456","displayName":"Minh Quân","avatar":"https://s120-ava-talk.zadn.vn/a.jpg","phone":"","qrCodeUrl":""}"#.into(),
+            ),
+            ..make_msg("t-card", "card-1", Some("cli-card-1"), "Danh thiếp: Minh Quân", 1_796_000_001_000)
+        };
+        store.upsert_message(&broken).unwrap();
+
+        // 2. Sync via `insert_missing_messages_batch` with richer phone + qrCodeUrl -> must backfill!
+        let fixed = MessageDto {
+            msg_type: "chat.card".into(),
+            text: "Danh thiếp: Minh Quân (0912345678)".into(),
+            attachment_name: Some(
+                r#"teza-card:{"userId":"123456","displayName":"Minh Quân","avatar":"","phone":"0912345678","qrCodeUrl":"https://qr-talk.zdn.vn/1/qr.jpg"}"#.into(),
+            ),
+            ..broken.clone()
+        };
+        let updated = store.insert_missing_messages_batch(&[fixed]).unwrap();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].text, "Danh thiếp: Minh Quân (0912345678)");
+
+        let saved = store.get_message("t-card", "card-1").unwrap().unwrap();
+        assert_eq!(saved.text, "Danh thiếp: Minh Quân (0912345678)");
+        let meta: serde_json::Value = serde_json::from_str(
+            saved
+                .attachment_name
+                .as_deref()
+                .unwrap()
+                .strip_prefix("teza-card:")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta["phone"], "0912345678");
+        assert_eq!(meta["qrCodeUrl"], "https://qr-talk.zdn.vn/1/qr.jpg");
+        // Preserves previously cached avatar even though incoming had empty avatar
+        assert_eq!(meta["avatar"], "https://s120-ava-talk.zadn.vn/a.jpg");
+
+        // FTS search now finds the backfilled phone number
+        let hits = store.search_messages("0912345678", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].msg_id, "card-1");
+
+        // 3. Subsequent sparse echo via `upsert_messages_batch` must NOT wipe phone/qr or text
+        let sparse_echo = MessageDto {
+            msg_type: "chat.card".into(),
+            text: "Danh thiếp: Minh Quân".into(),
+            attachment_name: Some(
+                r#"teza-card:{"userId":"123456","displayName":"Minh Quân","avatar":"","phone":"","qrCodeUrl":""}"#.into(),
+            ),
+            ..broken.clone()
+        };
+        store.upsert_messages_batch(&[sparse_echo]).unwrap();
+        let after_sparse = store.get_message("t-card", "card-1").unwrap().unwrap();
+        assert_eq!(after_sparse.text, "Danh thiếp: Minh Quân (0912345678)");
+        let meta2: serde_json::Value = serde_json::from_str(
+            after_sparse
+                .attachment_name
+                .as_deref()
+                .unwrap()
+                .strip_prefix("teza-card:")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta2["phone"], "0912345678");
+        assert_eq!(meta2["qrCodeUrl"], "https://qr-talk.zdn.vn/1/qr.jpg");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_recalled_by_any_id_matches_cli_msg_id_and_returns_canonical_msg_id() {
+        let (dir, mut store) = make_temp_store("recall_any_id");
+        store.set_keep_recalled_messages(false).unwrap();
+        store.upsert_thread(&make_thread("t-rec", "Bình", 1_796_000_010_000)).unwrap();
+
+        let m = make_msg("t-rec", "srv-888001", Some("1796000010001"), "Tin nhắn gốc", 1_796_000_010_000);
+        store.upsert_message(&m).unwrap();
+
+        // Recall arrives with unknown/zero server ID and only `cliMsgId`
+        let matched = store
+            .mark_recalled_by_any_id("t-rec", "1796000010001", Some("1796000010001"))
+            .unwrap();
+        assert_eq!(matched.as_deref(), Some("srv-888001"));
+
+        let saved = store.get_message("t-rec", "srv-888001").unwrap().unwrap();
+        assert!(saved.is_recalled);
+        assert_eq!(saved.text, "[Tin nhắn đã thu hồi]");
+
+        // Non-existent ID returns None
+        let missing = store
+            .mark_recalled_by_any_id("t-rec", "no-such-id", Some("no-such-cli"))
+            .unwrap();
+        assert!(missing.is_none());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_message_by_any_id_and_delete_messages_up_to_ts_sync_cleanly() {
+        let (dir, mut store) = make_temp_store("delete_sync");
+        store.upsert_thread(&make_thread("t-del", "Cường", 1_796_000_040_000)).unwrap();
+
+        let m1 = make_msg("t-del", "srv-1", Some("cli-1"), "Tin 1", 1_796_000_010_000);
+        let m2 = make_msg("t-del", "srv-2", Some("cli-2"), "Tin 2", 1_796_000_020_000);
+        let m3 = make_msg("t-del", "srv-3", Some("cli-3"), "Tin 3", 1_796_000_030_000);
+        let m4 = make_msg("t-del", "srv-4", Some("cli-4"), "Tin 4", 1_796_000_040_000);
+        store.upsert_messages_batch(&[m1, m2, m3, m4]).unwrap();
+
+        // 1. Delete for everyone matched by `cli_msg_id` -> marks recalled with `[Tin nhắn đã bị xóa]`
+        let dfe = store
+            .delete_message_by_any_id("t-del", None, Some("cli-4"), true)
+            .unwrap();
+        assert_eq!(dfe.as_deref(), Some("srv-4"));
+        let saved_m4 = store.get_message("t-del", "srv-4").unwrap().unwrap();
+        assert!(saved_m4.is_recalled);
+        assert_eq!(saved_m4.text, "[Tin nhắn đã bị xóa]");
+
+        // 2. Delete for me matched by `cli_msg_id` -> removes row completely
+        let dme = store
+            .delete_message_by_any_id("t-del", None, Some("cli-3"), false)
+            .unwrap();
+        assert_eq!(dme.as_deref(), Some("srv-3"));
+        assert!(store.get_message("t-del", "srv-3").unwrap().is_none());
+
+        // 3. Delete conversation messages up to `ts <= 1_796_000_020_000` -> removes m1 & m2, keeps m4
+        let count = store
+            .delete_messages_up_to_ts("t-del", 1_796_000_020_000)
+            .unwrap();
+        assert_eq!(count, 2);
+        assert!(store.get_message("t-del", "srv-1").unwrap().is_none());
+        assert!(store.get_message("t-del", "srv-2").unwrap().is_none());
+        assert!(store.get_message("t-del", "srv-4").unwrap().is_some());
+        assert_eq!(store.get_thread_cleared_before_ts("t-del"), 1_796_000_020_000);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

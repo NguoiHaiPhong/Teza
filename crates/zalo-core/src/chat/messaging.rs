@@ -13,7 +13,10 @@ use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::sync::oneshot;
 
-use crate::chat::parser::{clean_group_id, normalize_media_url, pick_str, sticker_image_url};
+use crate::chat::parser::{
+    clean_group_id, normalize_media_url, pick_str, sticker_image_url, PhotoUploadDoneEvent,
+    VoiceUploadDoneEvent,
+};
 use crate::chat::{MessageDto, QuoteRef, ThreadKind};
 use crate::session::{Session, SessionError, ShareFileLimits};
 
@@ -1110,6 +1113,47 @@ pub async fn search_gifs(
 /// Maximum size accepted when downloading a remote GIF to upload & send (15 MiB).
 pub const MAX_REMOTE_GIF_BYTES: usize = 15 * 1024 * 1024;
 
+#[allow(clippy::too_many_arguments)]
+fn build_native_gif_payload(
+    thread_id: &str,
+    kind: ThreadKind,
+    href: &str,
+    thumb: &str,
+    width: u32,
+    height: u32,
+    caption: &str,
+    client_id: u64,
+) -> (&'static str, Value) {
+    let is_group = kind == ThreadKind::Group;
+    let eff_thumb = if thumb.trim().is_empty() { href } else { thumb };
+    let eff_w = if width > 0 { width } else { 320 };
+    let eff_h = if height > 0 { height } else { 240 };
+    let mut body = Map::new();
+    body.insert("thumb".into(), json!(eff_thumb));
+    body.insert("width".into(), json!(eff_w));
+    body.insert("height".into(), json!(eff_h));
+    body.insert("msg".into(), json!(caption));
+    body.insert("type".into(), json!(0));
+    body.insert("href".into(), json!(href));
+    body.insert("clientId".into(), json!(client_id.to_string()));
+    body.insert("ttl".into(), json!(0));
+    if is_group {
+        body.insert("grid".into(), json!(clean_group_id(thread_id)));
+        body.insert("visibility".into(), json!(0));
+        ("/api/group/gif", Value::Object(body))
+    } else {
+        body.insert("toid".into(), json!(thread_id.trim()));
+        ("/api/message/gif", Value::Object(body))
+    }
+}
+
+fn should_fallback_native_gif_to_upload(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<SessionError>(),
+        Some(SessionError::Protocol { .. } | SessionError::Http { .. })
+    )
+}
+
 pub async fn send_gif_from_url_with_options(
     session: &Session,
     thread_id: &str,
@@ -1122,19 +1166,151 @@ pub async fn send_gif_from_url_with_options(
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
-    let (bytes, ext) = session
-        .download_gif_bytes(gif_url, MAX_REMOTE_GIF_BYTES)
-        .await?;
+    let normalized_gif_url = crate::session::normalize_allowed_gif_url(gif_url)
+        .map_err(|origin| anyhow::anyhow!("URL ảnh GIF không hợp lệ ({origin})"))?
+        .to_string();
     let slug: String = title
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(28)
         .collect();
+    let default_file_name = if slug.is_empty() {
+        "teza-gif.gif".to_string()
+    } else {
+        format!("{slug}.gif")
+    };
+
+    let client_id = opts.client_id.unwrap_or_else(next_client_id);
+    let (native_ep, native_body) = build_native_gif_payload(
+        thread_id,
+        kind,
+        &normalized_gif_url,
+        &normalized_gif_url,
+        320,
+        240,
+        caption,
+        client_id,
+    );
+    let hosts = file_candidate_hosts(session);
+    let mut native_err: Option<anyhow::Error> = None;
+    if !hosts.is_empty() {
+        let params = session.encoded_params(&native_body)?;
+        let attempts = hosts.len().min(opts.max_retries.saturating_add(1)).max(1);
+        for attempt in 0..attempts {
+            let host = &hosts[(opts.host_offset + attempt) % hosts.len()];
+            let url = format!(
+                "{host}{native_ep}?{}&params={params}",
+                session.common_params()
+            );
+            match session.post_form_idempotent(&url, String::new()).await {
+                Ok(raw) => match decrypt_response_strict(session, raw).and_then(|dec| {
+                    check_error_code(&dec)?;
+                    Ok(dec)
+                }) {
+                    Ok(dec) => {
+                        let msg_id = dec
+                            .get("data")
+                            .and_then(|d| pick_str(d, &["msgId", "globalMsgId"]))
+                            .unwrap_or_else(|| client_id.to_string());
+                        // Best-effort download for local preview/cache without blocking or failing send.
+                        let (bytes, file_name) = match tokio::time::timeout(
+                            Duration::from_secs(4),
+                            session.download_gif_bytes(&normalized_gif_url, MAX_REMOTE_GIF_BYTES),
+                        )
+                        .await
+                        {
+                            Ok(Ok((b, ext))) => {
+                                let name = if slug.is_empty() {
+                                    format!("teza-gif.{ext}")
+                                } else {
+                                    format!("{slug}.{ext}")
+                                };
+                                (b, name)
+                            }
+                            _ => (Vec::new(), default_file_name),
+                        };
+                        let text = if caption.trim().is_empty() {
+                            "[Ảnh GIF]".into()
+                        } else {
+                            caption.trim().to_string()
+                        };
+                        let message = MessageDto {
+                            msg_id,
+                            cli_msg_id: Some(client_id.to_string()),
+                            thread_id: thread_id.to_string(),
+                            sender_id: session.profile.uid.clone(),
+                            sender_name: "Bạn".into(),
+                            text,
+                            msg_type: "chat.gif".into(),
+                            ts: client_id as i64,
+                            is_outgoing: true,
+                            is_recalled: false,
+                            is_pinned: false,
+                            quote: None,
+                            reactions: Vec::new(),
+                            attachment_url: Some(normalized_gif_url),
+                            attachment_name: Some(file_name.clone()),
+                        };
+                        return Ok(SentGifResult {
+                            message,
+                            bytes,
+                            file_name,
+                        });
+                    }
+                    Err(e) => {
+                        if matches!(
+                            e.downcast_ref::<SessionError>(),
+                            Some(SessionError::Expired { .. })
+                        ) {
+                            return Err(e);
+                        }
+                        native_err = Some(e);
+                        if native_err
+                            .as_ref()
+                            .is_some_and(should_fallback_native_gif_to_upload)
+                        {
+                            break;
+                        }
+                    }
+                },
+                Err(e) => {
+                    if matches!(
+                        e.downcast_ref::<SessionError>(),
+                        Some(SessionError::Expired { .. })
+                    ) {
+                        return Err(e);
+                    }
+                    native_err = Some(e);
+                    if native_err
+                        .as_ref()
+                        .is_some_and(should_fallback_native_gif_to_upload)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(err) = native_err {
+        if !should_fallback_native_gif_to_upload(&err) {
+            return Err(err);
+        }
+        eprintln!(
+            "[teza][gif] native /gif rejected ({err}); falling back to downloading & uploading GIF bytes"
+        );
+    }
+
+    let (bytes, ext) = session
+        .download_gif_bytes(&normalized_gif_url, MAX_REMOTE_GIF_BYTES)
+        .await?;
     let file_name = if slug.is_empty() {
         format!("teza-gif.{ext}")
     } else {
         format!("{slug}.{ext}")
     };
+    let mut fallback_opts = opts;
+    fallback_opts.client_id = None;
     let mut message = send_attachment_bytes_with_options(
         session,
         thread_id,
@@ -1142,7 +1318,7 @@ pub async fn send_gif_from_url_with_options(
         &file_name,
         &bytes,
         caption,
-        opts,
+        fallback_opts,
     )
     .await?;
     message.msg_type = "chat.gif".into();
@@ -1476,6 +1652,28 @@ pub fn validate_attachment_size_with_limits(
     Ok(())
 }
 
+/// Validate image size when sending as a photo (honors `limits.max_size_photo_mb` with a
+/// generous floor of 25 MB, capped by `limits.effective_max_size_mb()`, so client-resized and
+/// normal photos are never falsely rejected while still blocking huge uncompressed files).
+pub fn validate_photo_size_with_limits(
+    total_size: u64,
+    limits: &ShareFileLimits,
+) -> Result<()> {
+    if total_size == 0 {
+        anyhow::bail!("Tệp đính kèm rỗng (0 byte)");
+    }
+    let eff_file_mb = limits.effective_max_size_mb();
+    let max_photo_mb = limits.max_size_photo_mb.max(25).min(eff_file_mb);
+    let max_bytes = max_photo_mb.saturating_mul(1024 * 1024);
+    if total_size > max_bytes {
+        anyhow::bail!(
+            "Tệp quá lớn ({:.1} MB, tối đa {max_photo_mb} MB cho ảnh)",
+            total_size as f64 / (1024.0 * 1024.0),
+        );
+    }
+    Ok(())
+}
+
 pub fn validate_attachment_extension(file_name: &str, limits: &ShareFileLimits) -> Result<()> {
     if limits.restricted_ext.is_empty() {
         return Ok(());
@@ -1538,10 +1736,45 @@ fn resolve_chat_host(session: &Session) -> &str {
         || session.domains.chat.contains("tt-chat2-wpa")
         || session.domains.chat.is_empty()
     {
-        "https://tt-chat3-wpa.api.zaloapp.com"
+        "https://tt-chat3-wpa.chat.zalo.me"
     } else {
         session.domains.chat.trim_end_matches('/')
     }
+}
+
+/// Returned when Zalo responds `error_code == 1` (duplicate upload) with a `photoId`/`fileId`
+/// but without reusable CDN URLs, instructing the caller to regenerate `clientId` on retry
+/// (matching Zalo PC's `setNeedRegenerateClientId`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateNeedsNewClientId {
+    pub client_id: u64,
+    pub is_photo: bool,
+}
+
+impl std::fmt::Display for DuplicateNeedsNewClientId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_photo {
+            write!(
+                f,
+                "Ảnh đã tồn tại với clientId={}, cần tạo clientId mới để thử lại",
+                self.client_id
+            )
+        } else {
+            write!(
+                f,
+                "Tệp đã tồn tại với clientId={}, cần tạo clientId mới để thử lại",
+                self.client_id
+            )
+        }
+    }
+}
+
+impl std::error::Error for DuplicateNeedsNewClientId {}
+
+/// Decrypt a Zalo JSON response strictly via [`Session::maybe_decrypt_strict`] so undecryptable
+/// AES ciphertext is never silently masked as `error_code: 0`.
+fn decrypt_response_strict(session: &Session, raw: Value) -> Result<Value> {
+    session.maybe_decrypt_strict(raw, None)
 }
 
 fn check_error_code(resp: &Value) -> Result<()> {
@@ -1559,6 +1792,26 @@ fn check_error_code(resp: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Upload-chunk error code check matching Zalo PC `sendChunk`:
+/// accepts BOTH `error_code == 0` (success) AND `error_code == 1` (`DUPLICATE` on Zalo CDN).
+fn check_upload_error_code(resp: &Value) -> Result<i64> {
+    if let Some(code) = resp.get("error_code").and_then(Value::as_i64) {
+        if crate::session::is_session_expired_code(code) {
+            return Err(SessionError::Expired { code }.into());
+        }
+        if code != 0 && code != 1 {
+            let msg = resp
+                .get("error_message")
+                .and_then(Value::as_str)
+                .unwrap_or("Lỗi máy chủ Zalo")
+                .to_string();
+            return Err(SessionError::Protocol { code, message: msg }.into());
+        }
+        return Ok(code);
+    }
+    Ok(0)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -1639,6 +1892,25 @@ fn should_fallback_group_mention_endpoint(err: &anyhow::Error) -> bool {
     )
 }
 
+fn build_group_mention_body(
+    grid: &str,
+    text: &str,
+    mention_info: &str,
+    client_id: u64,
+    imei: &str,
+) -> Value {
+    obj(&[
+        ("grid", json!(grid)),
+        ("message", json!(text)),
+        ("mentionInfo", json!(mention_info)),
+        ("clientId", json!(client_id)),
+        ("language", json!("vi")),
+        ("visibility", json!(0)),
+        ("ttl", json!(0)),
+        ("imei", json!(imei)),
+    ])
+}
+
 pub async fn send_text_with_mentions(
     session: &Session,
     thread_id: &str,
@@ -1674,15 +1946,8 @@ pub async fn send_text_with_mentions(
         let grid = clean_group_id(thread_id);
         let group_host = session.domains.group.trim_end_matches('/');
         if let Some(ref mention_info) = mention_info_json {
-            let mention_body = obj(&[
-                ("grid", json!(grid)),
-                ("message", json!(text)),
-                ("mentionInfo", json!(mention_info)),
-                ("clientId", json!(client_id)),
-                ("visibility", json!(0)),
-                ("ttl", json!(0)),
-                ("imei", json!(session.imei)),
-            ]);
+            let mention_body =
+                build_group_mention_body(grid, text, mention_info, client_id, &session.imei);
             let mention_url = format!("{group_host}/api/group/mention?{}", session.common_params());
             match send_once(mention_url, mention_body).await {
                 Ok(ok) => (ok, client_id),
@@ -1754,42 +2019,64 @@ pub async fn send_text_with_mentions(
     })
 }
 
-pub async fn send_quote(
-    session: &Session,
-    thread_id: &str,
-    kind: ThreadKind,
-    text: &str,
-    quoted: &MessageDto,
-) -> Result<MessageDto> {
-    send_quote_with_mentions(session, thread_id, kind, text, quoted, &[]).await
+/// Map message `msg_type` to Zalo's `CLI_MSG_TYPE_*` numeric enum used for quote replies (`qmsgType`).
+pub fn quote_cli_msg_type(msg_type: &str) -> i32 {
+    match msg_type.trim().to_ascii_lowercase().as_str() {
+        "webchat" | "chat.text" | "text" | "1" => 1,
+        "chat.voice" | "voice" | "chat.audio" | "audio" | "3" | "31" => 31,
+        "chat.photo" | "photo" | "2" | "32" => 32,
+        "chat.sticker" | "sticker" | "4" | "35" | "36" => 36,
+        "chat.doodle" | "doodle" | "5" | "37" => 37,
+        "chat.recommended" | "chat.card" | "chat.contact" | "6" | "38" => 38,
+        "chat.link" | "link" | "40" => 40,
+        "chat.location" | "chat.location.new" | "location" | "17" | "43" => 43,
+        "chat.video.msg" | "chat.video" | "video" | "18" | "44" => 44,
+        "share.file" | "chat.file" | "file" | "19" | "46" => 46,
+        "chat.gif" | "gif" | "7" | "49" => 49,
+        _ => 1,
+    }
 }
 
-pub async fn send_quote_with_mentions(
-    session: &Session,
+fn build_default_quote_attach_json(quoted: &MessageDto, qmsg_type: i32) -> String {
+    let mut m = Map::new();
+    if let Some(url) = quoted
+        .attachment_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        m.insert("href".into(), json!(url));
+        if matches!(qmsg_type, 32 | 36 | 37 | 44 | 49) {
+            m.insert("thumb".into(), json!(url));
+        }
+    }
+    if let Some(name) = quoted
+        .attachment_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("teza-"))
+    {
+        m.insert("title".into(), json!(name));
+    }
+    Value::Object(m).to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_quote_request_body(
+    my_uid: &str,
+    imei: &str,
     thread_id: &str,
     kind: ThreadKind,
     text: &str,
     quoted: &MessageDto,
-    mentions: &[OutgoingMention],
-) -> Result<MessageDto> {
-    if !session.is_authenticated() {
-        anyhow::bail!("Chưa đăng nhập");
-    }
-    let client_id = next_client_id();
+    mention_info_json: Option<&str>,
+    quoted_msg_type: Option<&str>,
+    quoted_attach_json: Option<&str>,
+    client_id: u64,
+) -> (&'static str, Value) {
     let is_group = kind == ThreadKind::Group;
-    let clean_mentions = if is_group {
-        sanitize_outgoing_mentions(text, mentions)
-    } else {
-        Vec::new()
-    };
-    let mention_info_json = if !clean_mentions.is_empty() {
-        Some(serde_json::to_string(&clean_mentions)?)
-    } else {
-        None
-    };
-
     let qmsg_owner = if quoted.is_outgoing {
-        session.profile.uid.as_str()
+        my_uid
     } else if !quoted.sender_id.is_empty() && quoted.sender_id.chars().all(|c| c.is_ascii_digit()) {
         quoted.sender_id.as_str()
     } else if !is_group {
@@ -1813,7 +2100,24 @@ pub async fn send_quote_with_mentions(
         .filter(|&n| n > 0)
         .unwrap_or(qmsg_ts);
 
-    let (url, body) = if is_group {
+    let effective_mt = quoted_msg_type
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(quoted.msg_type.as_str());
+    let qmsg_type = quote_cli_msg_type(effective_mt);
+    let qmsg_attach = if qmsg_type != 1 {
+        Some(
+            quoted_attach_json
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| build_default_quote_attach_json(quoted, qmsg_type)),
+        )
+    } else {
+        None
+    };
+
+    if is_group {
         let grid = clean_group_id(thread_id);
         let mut fields: Vec<(&str, Value)> = vec![
             ("grid", json!(grid)),
@@ -1823,42 +2127,112 @@ pub async fn send_quote_with_mentions(
             ("qmsgOwner", json!(qmsg_owner)),
             ("qmsgId", json!(qmsg_id_num)),
             ("qmsgCliId", json!(qmsg_cli_id)),
-            ("qmsgType", json!(1)),
+            ("qmsgType", json!(qmsg_type)),
             ("qmsg", json!(quoted.text)),
             ("qmsgTs", json!(qmsg_ts)),
             ("visibility", json!(0)),
             ("ttl", json!(0)),
-            ("imei", json!(session.imei)),
+            ("imei", json!(imei)),
             ("zsource", json!(101)),
         ];
-        if let Some(ref mention_info) = mention_info_json {
+        if let Some(ref attach) = qmsg_attach {
+            fields.push(("qmsgAttach", json!(attach)));
+        }
+        if let Some(mention_info) = mention_info_json {
             fields.push(("mentionInfo", json!(mention_info)));
         }
-        let body = obj(&fields);
-        let url = format!(
-            "{}/api/group/quote?{}",
-            session.domains.group.trim_end_matches('/'),
-            session.common_params()
-        );
-        (url, body)
+        ("/api/group/quote", obj(&fields))
     } else {
-        let host = resolve_chat_host(session);
-        let body = obj(&[
+        let mut fields: Vec<(&str, Value)> = vec![
             ("toid", json!(thread_id)),
             ("message", json!(text)),
             ("clientId", json!(client_id)),
             ("qmsgOwner", json!(qmsg_owner)),
             ("qmsgId", json!(qmsg_id_num)),
             ("qmsgCliId", json!(qmsg_cli_id)),
-            ("qmsgType", json!(1)),
+            ("qmsgType", json!(qmsg_type)),
             ("qmsgTs", json!(qmsg_ts)),
             ("qmsg", json!(quoted.text)),
-            ("imei", json!(session.imei)),
+            ("imei", json!(imei)),
             ("ttl", json!(0)),
             ("zsource", json!(101)),
-        ]);
-        let url = format!("{host}/api/message/quote?{}", session.common_params());
-        (url, body)
+        ];
+        if let Some(ref attach) = qmsg_attach {
+            fields.push(("qmsgAttach", json!(attach)));
+        }
+        ("/api/message/quote", obj(&fields))
+    }
+}
+
+pub async fn send_quote(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    text: &str,
+    quoted: &MessageDto,
+) -> Result<MessageDto> {
+    send_quote_with_mentions(session, thread_id, kind, text, quoted, &[]).await
+}
+
+pub async fn send_quote_with_mentions(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    text: &str,
+    quoted: &MessageDto,
+    mentions: &[OutgoingMention],
+) -> Result<MessageDto> {
+    send_quote_with_meta(session, thread_id, kind, text, quoted, mentions, None, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_quote_with_meta(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    text: &str,
+    quoted: &MessageDto,
+    mentions: &[OutgoingMention],
+    quoted_msg_type: Option<&str>,
+    quoted_attach_json: Option<&str>,
+) -> Result<MessageDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let client_id = next_client_id();
+    let is_group = kind == ThreadKind::Group;
+    let clean_mentions = if is_group {
+        sanitize_outgoing_mentions(text, mentions)
+    } else {
+        Vec::new()
+    };
+    let mention_info_json = if !clean_mentions.is_empty() {
+        Some(serde_json::to_string(&clean_mentions)?)
+    } else {
+        None
+    };
+
+    let (ep, body) = build_quote_request_body(
+        &session.profile.uid,
+        &session.imei,
+        thread_id,
+        kind,
+        text,
+        quoted,
+        mention_info_json.as_deref(),
+        quoted_msg_type,
+        quoted_attach_json,
+        client_id,
+    );
+    let url = if is_group {
+        format!(
+            "{}{ep}?{}",
+            session.domains.group.trim_end_matches('/'),
+            session.common_params()
+        )
+    } else {
+        let host = resolve_chat_host(session);
+        format!("{host}{ep}?{}", session.common_params())
     };
 
     let params = session.encoded_params(&body)?;
@@ -1894,21 +2268,29 @@ pub async fn send_quote_with_mentions(
     })
 }
 
-/// Map message `msg_type` to Zalo's numeric client message type (`getClientMessageType`).
-pub fn reaction_client_msg_type(msg_type: &str) -> i32 {
+/// Map message `msg_type` to Zalo PC's internal `MSG_*` enum used by `/api/{message,group}/reaction`.
+pub fn reaction_wire_msg_type(msg_type: &str) -> i32 {
     match msg_type.trim().to_ascii_lowercase().as_str() {
-        "webchat" | "chat.text" | "1" => 1,
-        "chat.voice" | "voice" | "3" | "31" => 31,
-        "chat.photo" | "photo" | "2" | "32" => 32,
-        "chat.sticker" | "sticker" | "5" | "36" => 36,
-        "chat.doodle" | "37" => 37,
-        "chat.recommended" | "chat.link" | "link" | "38" => 38,
-        "chat.location" | "chat.location.new" | "43" => 43,
-        "chat.video.msg" | "chat.video" | "video" | "4" | "44" => 44,
-        "share.file" | "chat.file" | "file" | "19" | "46" => 46,
-        "chat.gif" | "gif" | "49" => 49,
+        "webchat" | "chat.text" | "text" | "1" => 1,
+        "chat.photo" | "photo" | "2" | "32" => 2,
+        "chat.voice" | "voice" | "chat.audio" | "audio" | "3" | "31" => 3,
+        "chat.sticker" | "sticker" | "4" | "35" | "36" => 4,
+        "chat.doodle" | "doodle" | "5" | "37" => 5,
+        "chat.recommended" | "chat.card" | "chat.contact" | "chat.link" | "link" | "6" | "38"
+        | "40" => 6,
+        "chat.gif" | "gif" | "7" | "49" => 7,
+        "chat.location" | "chat.location.new" | "location" | "17" | "43" => 17,
+        "chat.video.msg" | "chat.video" | "video" | "18" | "44" => 18,
+        "share.file" | "chat.file" | "file" | "19" | "46" => 19,
+        "chat.ecard" | "ecard" | "25" => 25,
+        "group.poll" | "chat.poll" | "poll" | "26" => 26,
         _ => 1,
     }
+}
+
+/// Backward-compatible alias for [`reaction_wire_msg_type`].
+pub fn reaction_client_msg_type(msg_type: &str) -> i32 {
+    reaction_wire_msg_type(msg_type)
 }
 
 fn known_reaction_code_and_type(trimmed: &str) -> Option<(&'static str, i32)> {
@@ -2016,10 +2398,11 @@ pub fn build_reaction_request_payload(
     if raw_mid.is_empty() || raw_mid.starts_with("local-") || raw_mid.starts_with("out_") {
         anyhow::bail!("Tin nhắn chưa đồng bộ ID máy chủ, không thể thả cảm xúc");
     }
-    let g_msg_id = raw_mid
+    let g_id = raw_mid
         .parse::<i64>()
         .ok()
         .filter(|&n| n > 0)
+        .map(|_| raw_mid.to_string())
         .ok_or_else(|| anyhow::anyhow!("Mã tin nhắn không hợp lệ để thả cảm xúc"))?;
 
     let c_msg_id = msg
@@ -2029,12 +2412,12 @@ pub fn build_reaction_request_payload(
         .filter(|&n| n > 0)
         .unwrap_or(if msg.ts > 0 { msg.ts } else { client_id as i64 });
 
-    let wire_msg_type = reaction_client_msg_type(&msg.msg_type);
+    let wire_msg_type = reaction_wire_msg_type(&msg.msg_type);
     let (r_icon, r_type) = resolve_reaction_wire(emoji, remove);
 
     let inner = json!({
         "rMsg": [{
-            "gMsgID": g_msg_id,
+            "gMsgID": g_id,
             "cMsgID": c_msg_id,
             "msgType": wire_msg_type,
         }],
@@ -2183,6 +2566,127 @@ pub async fn recall_message(
     check_error_code(&dec)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_delete_message_payload(
+    my_uid: &str,
+    imei: &str,
+    thread_id: &str,
+    kind: ThreadKind,
+    msg_id: &str,
+    cli_msg_id: Option<&str>,
+    owner_id: &str,
+    only_me: bool,
+    client_id: u64,
+) -> Result<(&'static str, Value)> {
+    let clean_mid = msg_id.trim();
+    if clean_mid.is_empty() || clean_mid.starts_with("local-") || clean_mid.starts_with("out_") {
+        anyhow::bail!("Tin nhắn chưa đồng bộ ID máy chủ, không thể xóa trên máy chủ");
+    }
+    let is_group = kind == ThreadKind::Group;
+    let clean_tid = if is_group {
+        clean_group_id(thread_id)
+    } else {
+        thread_id.trim()
+    };
+    if clean_tid.is_empty() || clean_tid == "0" {
+        anyhow::bail!("Mã hội thoại không hợp lệ để xóa tin nhắn");
+    }
+    let item_cli_id = cli_msg_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .map(str::to_string)
+        .unwrap_or_else(|| client_id.to_string());
+    let clean_my_uid = my_uid.trim();
+    let clean_owner = owner_id.trim();
+    let eff_owner = if clean_owner.is_empty() || clean_owner == "0" {
+        clean_my_uid
+    } else {
+        clean_owner
+    };
+    // Match Zalo PC `syncDeleteMessage`:
+    // - Group: `destId` is stripped groupId.
+    // - DM: if message owner is NOT me (incoming), `destId` is my UID; otherwise peer `toid`.
+    let dest_id = if is_group {
+        clean_tid
+    } else if !clean_my_uid.is_empty() && eff_owner != clean_my_uid {
+        clean_my_uid
+    } else {
+        clean_tid
+    };
+    let only_me_flag = if only_me { 1 } else { 0 };
+    let msgs = json!([{
+        "cliMsgId": item_cli_id,
+        "globalMsgId": clean_mid,
+        "ownerId": eff_owner,
+        "destId": dest_id,
+    }]);
+
+    if is_group {
+        Ok((
+            "/api/group/deletemsg",
+            obj(&[
+                ("grid", json!(clean_tid)),
+                ("cliMsgId", json!(client_id)),
+                ("msgs", msgs),
+                ("onlyMe", json!(only_me_flag)),
+            ]),
+        ))
+    } else {
+        Ok((
+            "/api/message/delete",
+            obj(&[
+                ("toid", json!(clean_tid)),
+                ("cliMsgId", json!(client_id)),
+                ("msgs", msgs),
+                ("onlyMe", json!(only_me_flag)),
+                ("imei", json!(imei)),
+            ]),
+        ))
+    }
+}
+
+/// Delete a message on Zalo servers (DM `/api/message/delete`, Group `/api/group/deletemsg`),
+/// matching Zalo PC 26.11.12 `deleteOneOneMessageV2` / `deleteGroupMessageV2`.
+pub async fn delete_message(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    msg_id: &str,
+    cli_msg_id: Option<&str>,
+    owner_id: &str,
+    only_me: bool,
+) -> Result<()> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let client_id = next_client_id();
+    let (ep, body) = build_delete_message_payload(
+        &session.profile.uid,
+        &session.imei,
+        thread_id,
+        kind,
+        msg_id,
+        cli_msg_id,
+        owner_id,
+        only_me,
+        client_id,
+    )?;
+    let url = if kind == ThreadKind::Group {
+        format!(
+            "{}{ep}?{}",
+            session.domains.group.trim_end_matches('/'),
+            session.common_params()
+        )
+    } else {
+        let host = resolve_chat_host(session);
+        format!("{host}{ep}?{}", session.common_params())
+    };
+    let params = session.encoded_params(&body)?;
+    let raw = session.post_form(&url, format!("params={params}")).await?;
+    let dec = decrypt_response_strict(session, raw)?;
+    check_error_code(&dec)
+}
+
 async fn read_chunk_exact<R: AsyncRead + Unpin>(reader: &mut R, max_len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; max_len];
     let mut filled = 0;
@@ -2202,10 +2706,13 @@ async fn read_chunk_exact<R: AsyncRead + Unpin>(reader: &mut R, max_len: usize) 
 pub struct AttachmentSendOptions {
     /// Automatic retries after the initial attempt (e.g. `2` => up to 3 total attempts).
     pub max_retries: usize,
-    /// Starting host offset into `file_candidate_hosts(session)` for caller-managed retry rotation.
+    /// Starting host offset into candidate hosts for caller-managed retry rotation.
     pub host_offset: usize,
     /// Allow legacy single-shot photo endpoint fallback on the final attempt for <= 1 MB images.
     pub allow_single_shot_fallback: bool,
+    /// Optional caller-provided `clientId` to reuse across outbox retries (only regenerated if
+    /// Zalo responds with `DuplicateNeedsNewClientId`).
+    pub client_id: Option<u64>,
 }
 
 impl Default for AttachmentSendOptions {
@@ -2214,6 +2721,7 @@ impl Default for AttachmentSendOptions {
             max_retries: 2,
             host_offset: 0,
             allow_single_shot_fallback: true,
+            client_id: None,
         }
     }
 }
@@ -2237,14 +2745,61 @@ fn file_candidate_hosts(session: &Session) -> Vec<String> {
     hosts
 }
 
+/// Resolve photo upload candidate hosts and whether to use Zalo's new `/api/{message,group}/upload/photo`
+/// endpoint (`up_file` domain) vs legacy `/api/{message,group}/photo_original/upload` (`file` domain).
+/// Note: `photo_original/send` ALWAYS uses `file_candidate_hosts(session)` per Zalo PC 26.11.12.
+fn photo_candidate_hosts(session: &Session) -> (Vec<String>, bool) {
+    if session.sharefile_limits.enable_new_endpoint_upload_photo {
+        let mut up_hosts = Vec::new();
+        for candidate in session.domains.candidates("up_file") {
+            let trimmed = candidate.trim().trim_end_matches('/');
+            if !trimmed.is_empty()
+                && !up_hosts.iter().any(|h: &String| h.eq_ignore_ascii_case(trimmed))
+            {
+                up_hosts.push(trimmed.to_string());
+            }
+        }
+        if !up_hosts.is_empty() {
+            return (up_hosts, true);
+        }
+    }
+    (file_candidate_hosts(session), false)
+}
+
 /// Returns `true` for permanent errors that will not succeed on automatic retry
-/// (expired session, missing/invalid local file, size/auth/relay-policy blocks).
+/// (expired session, missing/invalid local file, size/auth/relay-policy blocks,
+/// permanent HTTP 4xx, or permanent Zalo business protocol errors).
 pub fn is_non_retryable_attachment_error(err: &anyhow::Error) -> bool {
-    if matches!(
-        err.downcast_ref::<SessionError>(),
-        Some(SessionError::Expired { .. })
-    ) {
-        return true;
+    if err.downcast_ref::<DuplicateNeedsNewClientId>().is_some() {
+        return false;
+    }
+    match err.downcast_ref::<SessionError>() {
+        Some(SessionError::Expired { .. }) => return true,
+        Some(SessionError::Http { status, .. }) => {
+            if matches!(
+                *status,
+                400 | 401 | 403 | 404 | 405 | 407 | 413 | 414 | 415 | 422
+            ) {
+                return true;
+            }
+        }
+        Some(SessionError::Protocol { code, message }) => {
+            let msg_lower = message.to_ascii_lowercase();
+            let is_transient_msg = msg_lower.contains("timeout")
+                || msg_lower.contains("timed out")
+                || msg_lower.contains("busy")
+                || msg_lower.contains("try again")
+                || msg_lower.contains("temporary")
+                || msg_lower.contains("rate limit")
+                || msg_lower.contains("too many request")
+                || msg_lower.contains("invalid json");
+            let is_transient_code =
+                matches!(*code, -7..=1 | 408 | 429 | 500 | 502 | 503 | 504);
+            if !is_transient_code && !is_transient_msg {
+                return true;
+            }
+        }
+        _ => {}
     }
     if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
         if matches!(
@@ -2302,7 +2857,7 @@ struct UploadTarget<'a> {
 
 impl<'a> UploadTarget<'a> {
     #[allow(clippy::too_many_arguments)]
-    fn new_with_host(
+    fn new_with_host_and_client_id(
         file_host: &'a str,
         thread_id: &'a str,
         is_group: bool,
@@ -2310,6 +2865,7 @@ impl<'a> UploadTarget<'a> {
         mime: &'a str,
         total_size: u64,
         caption: &'a str,
+        client_id: u64,
     ) -> Self {
         Self {
             file_host: file_host.trim_end_matches('/'),
@@ -2320,7 +2876,7 @@ impl<'a> UploadTarget<'a> {
             },
             target_type: if is_group { 11 } else { 2 },
             is_group,
-            client_id: next_client_id(),
+            client_id,
             file_name,
             mime,
             total_size,
@@ -2331,6 +2887,22 @@ impl<'a> UploadTarget<'a> {
 
 const ASYNC_FILE_DONE_CACHE_TTL: Duration = Duration::from_secs(90);
 const ASYNC_FILE_DONE_CACHE_MAX: usize = 128;
+const ASYNC_REPLAY_MID_WAIT: Duration = Duration::from_secs(22);
+
+/// Dynamic WS `photo_success` wait timeout scaled to photo size: `(45 + MB / 15).clamp(45, 120)` secs.
+fn compute_async_photo_done_timeout(total_size_bytes: u64) -> Duration {
+    let total_size_mb = total_size_bytes / (1024 * 1024);
+    let secs = 45u64.saturating_add(total_size_mb / 15).clamp(45, 120);
+    Duration::from_secs(secs)
+}
+
+#[derive(Debug, Clone)]
+struct LastChunkReplay {
+    url: String,
+    file_name: String,
+    part_mime: String,
+    bytes: Vec<u8>,
+}
 
 fn is_upload_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -2340,6 +2912,186 @@ async fn wait_until_upload_cancelled(flag: &AtomicBool) {
     while !flag.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
+}
+
+enum OneshotWait<T> {
+    Received(T),
+    Closed,
+    TimedOut,
+    Cancelled,
+}
+
+async fn wait_oneshot_step<T>(
+    rx: &mut oneshot::Receiver<T>,
+    dur: Duration,
+    cancel: Option<&AtomicBool>,
+) -> OneshotWait<T> {
+    if is_upload_cancelled(cancel) {
+        return OneshotWait::Cancelled;
+    }
+    let res = if let Some(flag) = cancel {
+        tokio::select! {
+            biased;
+            _ = wait_until_upload_cancelled(flag) => return OneshotWait::Cancelled,
+            r = tokio::time::timeout(dur, &mut *rx) => r,
+        }
+    } else {
+        tokio::time::timeout(dur, &mut *rx).await
+    };
+    match res {
+        Ok(Ok(val)) => OneshotWait::Received(val),
+        Ok(Err(_)) => OneshotWait::Closed,
+        Err(_) => OneshotWait::TimedOut,
+    }
+}
+
+enum ReplayOrOneshot<T> {
+    Received(T),
+    Closed,
+    Cancelled,
+    Replayed(Result<Value>),
+}
+
+async fn replay_last_chunk(
+    session: &Session,
+    replay: &LastChunkReplay,
+    cancel: Option<&AtomicBool>,
+) -> Result<Value> {
+    if is_upload_cancelled(cancel) {
+        anyhow::bail!(UPLOAD_CANCELLED_ERR);
+    }
+    let raw = if let Some(flag) = cancel {
+        tokio::select! {
+            biased;
+            _ = wait_until_upload_cancelled(flag) => {
+                anyhow::bail!(UPLOAD_CANCELLED_ERR);
+            }
+            res = session.post_multipart(
+                &replay.url,
+                "chunkContent",
+                &replay.file_name,
+                &replay.part_mime,
+                &replay.bytes,
+            ) => res?,
+        }
+    } else {
+        session
+            .post_multipart(
+                &replay.url,
+                "chunkContent",
+                &replay.file_name,
+                &replay.part_mime,
+                &replay.bytes,
+            )
+            .await?
+    };
+    let dec = decrypt_response_strict(session, raw)?;
+    check_upload_error_code(&dec)?;
+    Ok(dec)
+}
+
+async fn race_replay_with_oneshot<T>(
+    rx: &mut oneshot::Receiver<T>,
+    session: &Session,
+    replay: &LastChunkReplay,
+    cancel: Option<&AtomicBool>,
+) -> ReplayOrOneshot<T> {
+    if is_upload_cancelled(cancel) {
+        return ReplayOrOneshot::Cancelled;
+    }
+    if let Some(flag) = cancel {
+        tokio::select! {
+            biased;
+            _ = wait_until_upload_cancelled(flag) => ReplayOrOneshot::Cancelled,
+            r = &mut *rx => match r {
+                Ok(val) => ReplayOrOneshot::Received(val),
+                Err(_) => ReplayOrOneshot::Closed,
+            },
+            rep = replay_last_chunk(session, replay, Some(flag)) => ReplayOrOneshot::Replayed(rep),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            r = &mut *rx => match r {
+                Ok(val) => ReplayOrOneshot::Received(val),
+                Err(_) => ReplayOrOneshot::Closed,
+            },
+            rep = replay_last_chunk(session, replay, None) => ReplayOrOneshot::Replayed(rep),
+        }
+    }
+}
+
+fn is_fatal_replay_error(err: &anyhow::Error) -> bool {
+    is_upload_cancelled_error(err)
+        || matches!(
+            err.downcast_ref::<SessionError>(),
+            Some(SessionError::Expired { .. })
+        )
+}
+
+fn extract_photo_done_from_upload_response(
+    expected_photo_id: Option<&str>,
+    resp: &Value,
+) -> Option<PhotoUploadDoneEvent> {
+    let data = resp.get("data").unwrap_or(resp);
+    let photo_id = pick_str(data, &["photoId", "clientFileId"])
+        .filter(|id| is_valid_upload_id(Some(id.as_str())))?;
+    if let Some(exp) = expected_photo_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if photo_id != exp {
+            return None;
+        }
+    }
+    let file_url = pick_str(data, &["fileUrl", "url"]);
+    let normal_url = pick_str(data, &["normalUrl", "orgUrl", "oriUrl"])
+        .or_else(|| file_url.clone())
+        .unwrap_or_default();
+    let hd_url = pick_str(data, &["hdUrl"])
+        .or_else(|| (!normal_url.is_empty()).then(|| normal_url.clone()))
+        .or_else(|| file_url.clone())
+        .unwrap_or_default();
+    let thumb_url = pick_str(data, &["thumbUrl", "thumb"])
+        .or_else(|| (!normal_url.is_empty()).then(|| normal_url.clone()))
+        .or_else(|| (!hd_url.is_empty()).then(|| hd_url.clone()))
+        .unwrap_or_default();
+    let org_url = if !normal_url.is_empty() {
+        normal_url
+    } else if !hd_url.is_empty() {
+        hd_url.clone()
+    } else {
+        thumb_url.clone()
+    };
+    if org_url.is_empty() || thumb_url.is_empty() {
+        return None;
+    }
+    let thumb_size = data.get("thumbSize").and_then(json_u64).unwrap_or(0);
+    let file_size = data.get("fileSize").and_then(json_u64).unwrap_or(0);
+    let hd_size = data.get("hdSize").and_then(json_u64).unwrap_or(0);
+    Some(PhotoUploadDoneEvent {
+        photo_id,
+        thumb_url,
+        org_url: org_url.clone(),
+        hd_url: if hd_url.is_empty() { org_url } else { hd_url },
+        thumb_size,
+        file_size,
+        hd_size,
+    })
+}
+
+fn extract_file_url_from_upload_response(
+    expected_file_id: Option<&str>,
+    resp: &Value,
+) -> Option<String> {
+    let data = resp.get("data").unwrap_or(resp);
+    if let Some(exp) = expected_file_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(got) = pick_str(data, &["fileId", "file_id", "clientFileId"])
+            .filter(|id| is_valid_upload_id(Some(id.as_str())))
+        {
+            if got != exp {
+                return None;
+            }
+        }
+    }
+    pick_str(data, &["url", "fileUrl", "href"]).filter(|u| !u.trim().is_empty())
 }
 
 static NEXT_FILE_WAITER_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -2388,6 +3140,13 @@ impl AsyncFileDoneRegistry {
         if !delivered {
             self.recent.insert(fid.to_string(), (url.to_string(), now));
         }
+    }
+
+    fn take_recent(&mut self, file_id: &str) -> Option<String> {
+        let fid = file_id.trim();
+        let now = Instant::now();
+        self.prune_expired(now);
+        self.recent.remove(fid).map(|(url, _)| url)
     }
 
     fn take_or_register(
@@ -2461,8 +3220,10 @@ pub fn notify_async_file_done(file_id: &str, file_url: &str) {
 }
 
 async fn wait_for_async_file_done_cancellable(
+    session: Option<&Session>,
     file_id: &str,
     timeout: Duration,
+    replay: Option<&LastChunkReplay>,
     cancel: Option<&AtomicBool>,
 ) -> Result<String> {
     if is_upload_cancelled(cancel) {
@@ -2472,7 +3233,7 @@ async fn wait_for_async_file_done_cancellable(
     if fid.is_empty() || fid == "-1" || fid == "0" {
         anyhow::bail!("fileId không hợp lệ khi chờ máy chủ hoàn tất tải tệp");
     }
-    let (token, rx) = {
+    let (token, mut rx) = {
         let mut reg = async_file_done_registry()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -2482,36 +3243,486 @@ async fn wait_for_async_file_done_cancellable(
         }
     };
     let mut guard = PendingFileWaiterGuard::new(fid.to_string(), token);
-    let wait_res = if let Some(flag) = cancel {
-        tokio::select! {
-            biased;
-            _ = wait_until_upload_cancelled(flag) => {
-                anyhow::bail!(UPLOAD_CANCELLED_ERR);
-            }
-            res = tokio::time::timeout(timeout, rx) => res,
+
+    let (first_wait, remaining_wait) = if session.is_some() && replay.is_some() {
+        if timeout > Duration::from_secs(25) {
+            (ASYNC_REPLAY_MID_WAIT, Some(timeout.saturating_sub(ASYNC_REPLAY_MID_WAIT)))
+        } else if timeout >= Duration::from_secs(10) {
+            (timeout, Some(Duration::from_secs(5)))
+        } else {
+            (timeout, None)
         }
     } else {
-        tokio::time::timeout(timeout, rx).await
+        (timeout, None)
     };
-    match wait_res {
-        Ok(Ok(url)) if !url.trim().is_empty() => {
+
+    match wait_oneshot_step(&mut rx, first_wait, cancel).await {
+        OneshotWait::Received(url) if !url.trim().is_empty() => {
             guard.disarm();
-            Ok(url)
+            return Ok(url);
         }
-        Ok(Ok(_)) | Ok(Err(_)) => {
-            anyhow::bail!("Không nhận được fileUrl từ máy chủ sau khi tải tệp lên")
+        OneshotWait::Received(_) | OneshotWait::Closed => {
+            anyhow::bail!("Không nhận được fileUrl từ máy chủ sau khi tải tệp lên");
         }
-        Err(_) => {
-            anyhow::bail!(
-                "Hết thời gian chờ máy chủ xử lý tệp tải lên (file_done, fileId={fid}). Vui lòng thử lại."
-            )
+        OneshotWait::Cancelled => {
+            anyhow::bail!(UPLOAD_CANCELLED_ERR);
+        }
+        OneshotWait::TimedOut => {}
+    }
+
+    if let (Some(sess), Some(rep)) = (session, replay) {
+        match race_replay_with_oneshot(&mut rx, sess, rep, cancel).await {
+            ReplayOrOneshot::Received(url) if !url.trim().is_empty() => {
+                guard.disarm();
+                return Ok(url);
+            }
+            ReplayOrOneshot::Received(_) | ReplayOrOneshot::Closed => {
+                anyhow::bail!("Không nhận được fileUrl từ máy chủ sau khi tải tệp lên");
+            }
+            ReplayOrOneshot::Cancelled => {
+                anyhow::bail!(UPLOAD_CANCELLED_ERR);
+            }
+            ReplayOrOneshot::Replayed(Ok(dec)) => {
+                if let Some(url) = extract_file_url_from_upload_response(Some(fid), &dec) {
+                    return Ok(url);
+                }
+            }
+            ReplayOrOneshot::Replayed(Err(e)) => {
+                if is_fatal_replay_error(&e) {
+                    return Err(e);
+                }
+                eprintln!("[teza][file] mid-wait resendChunk replay warning (fileId={fid}): {e}");
+            }
+        }
+
+        if let Some(rem) = remaining_wait {
+            match wait_oneshot_step(&mut rx, rem, cancel).await {
+                OneshotWait::Received(url) if !url.trim().is_empty() => {
+                    guard.disarm();
+                    return Ok(url);
+                }
+                OneshotWait::Received(_) | OneshotWait::Closed => {
+                    anyhow::bail!("Không nhận được fileUrl từ máy chủ sau khi tải tệp lên");
+                }
+                OneshotWait::Cancelled => {
+                    anyhow::bail!(UPLOAD_CANCELLED_ERR);
+                }
+                OneshotWait::TimedOut => {}
+            }
+
+            // Final resendChunk replay right before final timeout (matching Zalo PC `__waitAsyncFileInfo`).
+            match race_replay_with_oneshot(&mut rx, sess, rep, cancel).await {
+                ReplayOrOneshot::Received(url) if !url.trim().is_empty() => {
+                    guard.disarm();
+                    return Ok(url);
+                }
+                ReplayOrOneshot::Received(_) | ReplayOrOneshot::Closed => {
+                    anyhow::bail!("Không nhận được fileUrl từ máy chủ sau khi tải tệp lên");
+                }
+                ReplayOrOneshot::Cancelled => {
+                    anyhow::bail!(UPLOAD_CANCELLED_ERR);
+                }
+                ReplayOrOneshot::Replayed(Ok(dec)) => {
+                    if let Some(url) = extract_file_url_from_upload_response(Some(fid), &dec) {
+                        return Ok(url);
+                    }
+                }
+                ReplayOrOneshot::Replayed(Err(e)) => {
+                    if is_fatal_replay_error(&e) {
+                        return Err(e);
+                    }
+                    eprintln!("[teza][file] final resendChunk replay failed (fileId={fid}): {e}");
+                }
+            }
         }
     }
+
+    anyhow::bail!(
+        "Hết thời gian chờ máy chủ xử lý tệp tải lên (file_done, fileId={fid}). Vui lòng thử lại."
+    )
 }
 
 #[cfg(test)]
 async fn wait_for_async_file_done(file_id: &str, timeout: Duration) -> Result<String> {
-    wait_for_async_file_done_cancellable(file_id, timeout, None).await
+    wait_for_async_file_done_cancellable(None, file_id, timeout, None, None).await
+}
+
+static NEXT_PHOTO_WAITER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct AsyncPhotoDoneRegistry {
+    pending: HashMap<String, Vec<(u64, oneshot::Sender<PhotoUploadDoneEvent>)>>,
+    recent: HashMap<String, (PhotoUploadDoneEvent, Instant)>,
+}
+
+impl AsyncPhotoDoneRegistry {
+    fn prune_expired(&mut self, now: Instant) {
+        self.recent.retain(|_, (_, ts)| {
+            now.saturating_duration_since(*ts) <= ASYNC_FILE_DONE_CACHE_TTL
+        });
+        while self.recent.len() > ASYNC_FILE_DONE_CACHE_MAX {
+            if let Some(oldest_key) = self
+                .recent
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.recent.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn normalize_event(mut ev: PhotoUploadDoneEvent) -> Option<PhotoUploadDoneEvent> {
+        let pid = ev.photo_id.trim().to_string();
+        if pid.is_empty() || pid == "-1" || pid == "0" {
+            return None;
+        }
+        let mut org = ev.org_url.trim().to_string();
+        let mut thumb = ev.thumb_url.trim().to_string();
+        let mut hd = ev.hd_url.trim().to_string();
+        if org.is_empty() {
+            org = if !hd.is_empty() {
+                hd.clone()
+            } else {
+                thumb.clone()
+            };
+        }
+        if thumb.is_empty() {
+            thumb = if !org.is_empty() {
+                org.clone()
+            } else {
+                hd.clone()
+            };
+        }
+        if hd.is_empty() {
+            hd = if !org.is_empty() {
+                org.clone()
+            } else {
+                thumb.clone()
+            };
+        }
+        if org.is_empty() {
+            return None;
+        }
+        ev.photo_id = pid;
+        ev.org_url = org;
+        ev.thumb_url = thumb;
+        ev.hd_url = hd;
+        Some(ev)
+    }
+
+    fn notify(&mut self, ev: PhotoUploadDoneEvent) {
+        let Some(clean) = Self::normalize_event(ev) else {
+            return;
+        };
+        let pid = clean.photo_id.clone();
+        let now = Instant::now();
+        self.prune_expired(now);
+        let mut delivered = false;
+        if let Some(waiters) = self.pending.remove(&pid) {
+            for (_, tx) in waiters {
+                if tx.send(clean.clone()).is_ok() {
+                    delivered = true;
+                }
+            }
+        }
+        if !delivered {
+            self.recent.insert(pid, (clean, now));
+        }
+    }
+
+    fn take_recent(&mut self, photo_id: &str) -> Option<PhotoUploadDoneEvent> {
+        let pid = photo_id.trim();
+        let now = Instant::now();
+        self.prune_expired(now);
+        self.recent.remove(pid).map(|(ev, _)| ev)
+    }
+
+    fn take_or_register(
+        &mut self,
+        photo_id: &str,
+    ) -> std::result::Result<PhotoUploadDoneEvent, (u64, oneshot::Receiver<PhotoUploadDoneEvent>)> {
+        let pid = photo_id.trim();
+        let now = Instant::now();
+        self.prune_expired(now);
+        if let Some((ev, _)) = self.recent.remove(pid) {
+            return Ok(ev);
+        }
+        let token = NEXT_PHOTO_WAITER_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.entry(pid.to_string()).or_default().push((token, tx));
+        Err((token, rx))
+    }
+
+    fn cancel(&mut self, photo_id: &str, token: u64) {
+        let pid = photo_id.trim();
+        if let Some(waiters) = self.pending.get_mut(pid) {
+            waiters.retain(|(t, _)| *t != token);
+            if waiters.is_empty() {
+                self.pending.remove(pid);
+            }
+        }
+    }
+}
+
+fn async_photo_done_registry() -> &'static Mutex<AsyncPhotoDoneRegistry> {
+    static REGISTRY: OnceLock<Mutex<AsyncPhotoDoneRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(AsyncPhotoDoneRegistry::default()))
+}
+
+struct PendingPhotoWaiterGuard {
+    photo_id: String,
+    token: u64,
+    active: bool,
+}
+
+impl PendingPhotoWaiterGuard {
+    fn new(photo_id: String, token: u64) -> Self {
+        Self {
+            photo_id,
+            token,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingPhotoWaiterGuard {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut reg) = async_photo_done_registry().lock() {
+                reg.cancel(&self.photo_id, self.token);
+            }
+        }
+    }
+}
+
+/// Record a `cmd=601 act_type="photo_success"` WebSocket upload completion so an active
+/// photo chunk upload -> `photo_original/send` flow receives its assembled CDN URLs.
+pub fn notify_async_photo_done(ev: PhotoUploadDoneEvent) {
+    if let Ok(mut reg) = async_photo_done_registry().lock() {
+        reg.notify(ev);
+    }
+}
+
+async fn wait_for_async_photo_done_cancellable(
+    session: Option<&Session>,
+    photo_id: &str,
+    timeout: Duration,
+    replay: Option<&LastChunkReplay>,
+    cancel: Option<&AtomicBool>,
+) -> Result<PhotoUploadDoneEvent> {
+    if is_upload_cancelled(cancel) {
+        anyhow::bail!(UPLOAD_CANCELLED_ERR);
+    }
+    let pid = photo_id.trim();
+    if pid.is_empty() || pid == "-1" || pid == "0" {
+        anyhow::bail!("photoId không hợp lệ khi chờ máy chủ hoàn tất tải ảnh");
+    }
+    let (token, mut rx) = {
+        let mut reg = async_photo_done_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match reg.take_or_register(pid) {
+            Ok(ev) => return Ok(ev),
+            Err(pair) => pair,
+        }
+    };
+    let mut guard = PendingPhotoWaiterGuard::new(pid.to_string(), token);
+
+    let (first_wait, remaining_wait) = if session.is_some() && replay.is_some() {
+        if timeout > Duration::from_secs(25) {
+            (ASYNC_REPLAY_MID_WAIT, Some(timeout.saturating_sub(ASYNC_REPLAY_MID_WAIT)))
+        } else if timeout >= Duration::from_secs(10) {
+            (timeout, Some(Duration::from_secs(5)))
+        } else {
+            (timeout, None)
+        }
+    } else {
+        (timeout, None)
+    };
+
+    match wait_oneshot_step(&mut rx, first_wait, cancel).await {
+        OneshotWait::Received(ev) if !ev.org_url.trim().is_empty() => {
+            guard.disarm();
+            return Ok(ev);
+        }
+        OneshotWait::Received(_) | OneshotWait::Closed => {
+            anyhow::bail!("Không nhận được URL ảnh từ máy chủ sau khi tải ảnh lên");
+        }
+        OneshotWait::Cancelled => {
+            anyhow::bail!(UPLOAD_CANCELLED_ERR);
+        }
+        OneshotWait::TimedOut => {}
+    }
+
+    if let (Some(sess), Some(rep)) = (session, replay) {
+        match race_replay_with_oneshot(&mut rx, sess, rep, cancel).await {
+            ReplayOrOneshot::Received(ev) if !ev.org_url.trim().is_empty() => {
+                guard.disarm();
+                return Ok(ev);
+            }
+            ReplayOrOneshot::Received(_) | ReplayOrOneshot::Closed => {
+                anyhow::bail!("Không nhận được URL ảnh từ máy chủ sau khi tải ảnh lên");
+            }
+            ReplayOrOneshot::Cancelled => {
+                anyhow::bail!(UPLOAD_CANCELLED_ERR);
+            }
+            ReplayOrOneshot::Replayed(Ok(dec)) => {
+                if let Some(ev) = extract_photo_done_from_upload_response(Some(pid), &dec) {
+                    return Ok(ev);
+                }
+            }
+            ReplayOrOneshot::Replayed(Err(e)) => {
+                if is_fatal_replay_error(&e) {
+                    return Err(e);
+                }
+                eprintln!("[teza][photo] mid-wait resendChunk replay warning (photoId={pid}): {e}");
+            }
+        }
+
+        if let Some(rem) = remaining_wait {
+            match wait_oneshot_step(&mut rx, rem, cancel).await {
+                OneshotWait::Received(ev) if !ev.org_url.trim().is_empty() => {
+                    guard.disarm();
+                    return Ok(ev);
+                }
+                OneshotWait::Received(_) | OneshotWait::Closed => {
+                    anyhow::bail!("Không nhận được URL ảnh từ máy chủ sau khi tải ảnh lên");
+                }
+                OneshotWait::Cancelled => {
+                    anyhow::bail!(UPLOAD_CANCELLED_ERR);
+                }
+                OneshotWait::TimedOut => {}
+            }
+
+            // Final resendChunk replay right before final timeout.
+            match race_replay_with_oneshot(&mut rx, sess, rep, cancel).await {
+                ReplayOrOneshot::Received(ev) if !ev.org_url.trim().is_empty() => {
+                    guard.disarm();
+                    return Ok(ev);
+                }
+                ReplayOrOneshot::Received(_) | ReplayOrOneshot::Closed => {
+                    anyhow::bail!("Không nhận được URL ảnh từ máy chủ sau khi tải ảnh lên");
+                }
+                ReplayOrOneshot::Cancelled => {
+                    anyhow::bail!(UPLOAD_CANCELLED_ERR);
+                }
+                ReplayOrOneshot::Replayed(Ok(dec)) => {
+                    if let Some(ev) = extract_photo_done_from_upload_response(Some(pid), &dec) {
+                        return Ok(ev);
+                    }
+                }
+                ReplayOrOneshot::Replayed(Err(e)) => {
+                    if is_fatal_replay_error(&e) {
+                        return Err(e);
+                    }
+                    eprintln!("[teza][photo] final resendChunk replay failed (photoId={pid}): {e}");
+                }
+            }
+        }
+    }
+
+    anyhow::bail!(
+        "Hết thời gian chờ máy chủ xử lý ảnh tải lên (photo_success, photoId={pid}). Vui lòng thử lại."
+    )
+}
+
+#[cfg(test)]
+async fn wait_for_async_photo_done(
+    photo_id: &str,
+    timeout: Duration,
+) -> Result<PhotoUploadDoneEvent> {
+    wait_for_async_photo_done_cancellable(None, photo_id, timeout, None, None).await
+}
+
+#[cfg(test)]
+static NEXT_VOICE_WAITER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct AsyncVoiceDoneRegistry {
+    pending: HashMap<String, Vec<(u64, oneshot::Sender<VoiceUploadDoneEvent>)>>,
+    recent: HashMap<String, (VoiceUploadDoneEvent, Instant)>,
+}
+
+impl AsyncVoiceDoneRegistry {
+    fn prune_expired(&mut self, now: Instant) {
+        self.recent.retain(|_, (_, ts)| {
+            now.saturating_duration_since(*ts) <= ASYNC_FILE_DONE_CACHE_TTL
+        });
+        while self.recent.len() > ASYNC_FILE_DONE_CACHE_MAX {
+            if let Some(oldest_key) = self
+                .recent
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.recent.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn notify(&mut self, mut ev: VoiceUploadDoneEvent) {
+        let fid = ev.file_id.trim().to_string();
+        let amr = ev.amr_url.trim().to_string();
+        let aac = ev.aac_url.trim().to_string();
+        if fid.is_empty() || fid == "-1" || fid == "0" || (amr.is_empty() && aac.is_empty()) {
+            return;
+        }
+        ev.file_id = fid.clone();
+        ev.amr_url = amr;
+        ev.aac_url = aac;
+        let now = Instant::now();
+        self.prune_expired(now);
+        let mut delivered = false;
+        if let Some(waiters) = self.pending.remove(&fid) {
+            for (_, tx) in waiters {
+                if tx.send(ev.clone()).is_ok() {
+                    delivered = true;
+                }
+            }
+        }
+        if !delivered {
+            self.recent.insert(fid, (ev, now));
+        }
+    }
+
+    #[cfg(test)]
+    fn take_or_register(
+        &mut self,
+        file_id: &str,
+    ) -> std::result::Result<VoiceUploadDoneEvent, (u64, oneshot::Receiver<VoiceUploadDoneEvent>)> {
+        let fid = file_id.trim();
+        let now = Instant::now();
+        self.prune_expired(now);
+        if let Some((ev, _)) = self.recent.remove(fid) {
+            return Ok(ev);
+        }
+        let token = NEXT_VOICE_WAITER_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.entry(fid.to_string()).or_default().push((token, tx));
+        Err((token, rx))
+    }
+}
+
+fn async_voice_done_registry() -> &'static Mutex<AsyncVoiceDoneRegistry> {
+    static REGISTRY: OnceLock<Mutex<AsyncVoiceDoneRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(AsyncVoiceDoneRegistry::default()))
+}
+
+/// Record a `cmd=601 act_type="voice_aac_success"` / voice async completion event so voice
+/// upload flows can consume the assembled `amr` / `aac` CDN URLs.
+pub fn notify_async_voice_done(ev: VoiceUploadDoneEvent) {
+    if let Ok(mut reg) = async_voice_done_registry().lock() {
+        reg.notify(ev);
+    }
 }
 
 fn is_valid_upload_id(raw: Option<&str>) -> bool {
@@ -2520,6 +3731,58 @@ fn is_valid_upload_id(raw: Option<&str>) -> bool {
 }
 
 type UploadProgressFn<'a> = &'a (dyn Fn(u64, u64, &str) + Send + Sync);
+
+#[derive(Debug, Clone)]
+struct StreamUploadResult {
+    response: Value,
+    last_chunk: Option<LastChunkReplay>,
+    is_duplicate: bool,
+}
+
+fn json_flag_true(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_i64().is_some_and(|x| x != 0),
+        Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"),
+        _ => false,
+    }
+}
+
+fn is_upload_chunk_finished(data_node: &Value, is_photo: bool) -> bool {
+    let finished = data_node.get("finished").is_some_and(json_flag_true);
+    let is_finish = data_node.get("isFinish").is_some_and(json_flag_true);
+    if is_photo {
+        let has_photo_id = is_valid_upload_id(pick_str(data_node, &["photoId"]).as_deref());
+        has_photo_id && (finished || is_finish)
+    } else {
+        let has_file_id =
+            is_valid_upload_id(pick_str(data_node, &["fileId", "file_id"]).as_deref());
+        has_file_id && (finished || is_finish)
+    }
+}
+
+/// Build Zalo PC `RawFile::buildSendChunksInfo` chunk query params (`{ totalChunk, fileName,
+/// clientId, totalSize, imei, chunkId, grid|toid }` — omitting bogus `isE2EE` and `jxl`).
+fn build_upload_chunk_params(
+    ctx: &UploadTarget<'_>,
+    imei: &str,
+    total_chunks: usize,
+    chunk_id: usize,
+) -> Value {
+    let mut m = Map::new();
+    m.insert("totalChunk".into(), json!(total_chunks));
+    m.insert("fileName".into(), json!(ctx.file_name));
+    m.insert("clientId".into(), json!(ctx.client_id));
+    m.insert("totalSize".into(), json!(ctx.total_size));
+    m.insert("imei".into(), json!(imei));
+    m.insert("chunkId".into(), json!(chunk_id));
+    if ctx.is_group {
+        m.insert("grid".into(), json!(ctx.target));
+    } else {
+        m.insert("toid".into(), json!(ctx.target));
+    }
+    Value::Object(m)
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_chunks_upload<R: AsyncRead + Unpin>(
@@ -2532,7 +3795,7 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
     mut hasher: Option<&mut Md5>,
     cancel: Option<&AtomicBool>,
     on_progress: Option<UploadProgressFn<'_>>,
-) -> Result<Value> {
+) -> Result<StreamUploadResult> {
     let eff_chunk = chunk_size.clamp(
         crate::session::MIN_SHAREFILE_CHUNK_SIZE_BYTES,
         crate::session::MAX_SHAREFILE_CHUNK_SIZE_BYTES,
@@ -2540,6 +3803,8 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
     let total_chunks = ctx.total_size.div_ceil(eff_chunk as u64).max(1) as usize;
     let mut last_up = Value::Null;
     let mut resolved_up: Option<Value> = None;
+    let mut last_chunk: Option<LastChunkReplay> = None;
+    let mut is_duplicate = false;
     let part_mime = if is_photo {
         ctx.mime
     } else {
@@ -2569,21 +3834,8 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
             h.update(&chunk);
         }
 
-        let mut m = Map::new();
-        m.insert("totalChunk".into(), json!(total_chunks));
-        m.insert("fileName".into(), json!(ctx.file_name));
-        m.insert("clientId".into(), json!(ctx.client_id));
-        m.insert("totalSize".into(), json!(ctx.total_size));
-        m.insert("imei".into(), json!(session.imei));
-        m.insert("isE2EE".into(), json!(0));
-        m.insert("jxl".into(), json!(0));
-        m.insert("chunkId".into(), json!(idx + 1));
-        if ctx.is_group {
-            m.insert("grid".into(), json!(ctx.target));
-        } else {
-            m.insert("toid".into(), json!(ctx.target));
-        }
-        let params = session.encoded_params(&Value::Object(m))?;
+        let params_val = build_upload_chunk_params(ctx, &session.imei, total_chunks, idx + 1);
+        let params = session.encoded_params(&params_val)?;
         let url = format!(
             "{}{upload_ep}?{}&params={params}&type={}",
             ctx.file_host,
@@ -2603,24 +3855,125 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
                 .post_multipart(&url, "chunkContent", ctx.file_name, part_mime, &chunk)
                 .await?
         };
-        let up = session.maybe_decrypt(raw, session.session_key_bytes());
-        check_error_code(&up)?;
+        let up = decrypt_response_strict(session, raw)?;
+        let code = check_upload_error_code(&up)?;
         let data_node = up.get("data").unwrap_or(&up);
-        let has_resolved_id = is_valid_upload_id(pick_str(data_node, &["fileId"]).as_deref())
-            || is_valid_upload_id(pick_str(data_node, &["photoId"]).as_deref());
-        if has_resolved_id {
-            resolved_up = Some(up.clone());
-        }
-        last_up = up;
+
         bytes_sent = bytes_sent
             .saturating_add(chunk.len() as u64)
             .min(ctx.total_size);
+        last_chunk = Some(LastChunkReplay {
+            url,
+            file_name: ctx.file_name.to_string(),
+            part_mime: part_mime.to_string(),
+            bytes: chunk,
+        });
+
+        if code == 1 {
+            let has_dup_id = if is_photo {
+                is_valid_upload_id(pick_str(data_node, &["photoId", "clientFileId"]).as_deref())
+            } else {
+                is_valid_upload_id(
+                    pick_str(data_node, &["fileId", "file_id", "clientFileId"]).as_deref(),
+                )
+            };
+            if has_dup_id {
+                resolved_up = Some(up.clone());
+                is_duplicate = true;
+                last_up = up;
+                if let Some(cb) = on_progress {
+                    cb(ctx.total_size, ctx.total_size, "uploading");
+                }
+                break;
+            }
+            // Server signaled DUPLICATE (`error_code == 1`) without a recoverable `photoId`/`fileId`
+            // (e.g., `data: ""` or `{}`). Abort immediately and request a fresh `clientId` instead of
+            // uploading remaining chunks under the collided `clientId`.
+            return Err(DuplicateNeedsNewClientId {
+                client_id: ctx.client_id,
+                is_photo,
+            }
+            .into());
+        } else if is_upload_chunk_finished(data_node, is_photo) {
+            resolved_up = Some(up.clone());
+        }
+        last_up = up;
         if let Some(cb) = on_progress {
             cb(bytes_sent, ctx.total_size, "uploading");
         }
     }
 
-    Ok(resolved_up.unwrap_or(last_up))
+    // If a multi-chunk file resolved early via `error_code == 1` duplicate, still drain the
+    // remaining reader bytes into the MD5 hasher so `asyncfile/msg` carries the full checksum.
+    if is_duplicate {
+        if let Some(ref mut h) = hasher {
+            let mut drain_buf = vec![0u8; 64 * 1024];
+            loop {
+                if is_upload_cancelled(cancel) {
+                    anyhow::bail!(UPLOAD_CANCELLED_ERR);
+                }
+                let n = reader.read(&mut drain_buf).await?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&drain_buf[..n]);
+            }
+        }
+    }
+
+    Ok(StreamUploadResult {
+        response: resolved_up.unwrap_or(last_up),
+        last_chunk,
+        is_duplicate,
+    })
+}
+
+/// Build the exact Zalo PC 26.11.12 `/api/{message,group}/photo_original/send` payload.
+#[allow(clippy::too_many_arguments)]
+fn build_photo_original_send_payload(
+    ctx: &UploadTarget<'_>,
+    photo_id_val: Value,
+    photo_urls: &PhotoUploadDoneEvent,
+    width: u32,
+    height: u32,
+    imei: &str,
+) -> Value {
+    let mut send_obj = Map::new();
+    send_obj.insert("photoId".into(), photo_id_val);
+    send_obj.insert("clientId".into(), json!(ctx.client_id));
+    send_obj.insert("desc".into(), json!(ctx.caption));
+    send_obj.insert("width".into(), json!(width));
+    send_obj.insert("height".into(), json!(height));
+    send_obj.insert("rawUrl".into(), json!(photo_urls.org_url));
+    send_obj.insert("thumbUrl".into(), json!(photo_urls.thumb_url));
+    send_obj.insert("hdUrl".into(), json!(photo_urls.hd_url));
+    if ctx.is_group {
+        send_obj.insert("grid".into(), json!(ctx.target));
+        send_obj.insert("oriUrl".into(), json!(photo_urls.org_url));
+    } else {
+        send_obj.insert("toid".into(), json!(ctx.target));
+        send_obj.insert("normalUrl".into(), json!(photo_urls.org_url));
+    }
+    let file_size = if photo_urls.file_size > 0 {
+        photo_urls.file_size
+    } else {
+        ctx.total_size
+    };
+    let hd_size = if photo_urls.hd_size > 0 {
+        photo_urls.hd_size
+    } else {
+        ctx.total_size
+    };
+    send_obj.insert("fileSize".into(), json!(file_size));
+    send_obj.insert("hdSize".into(), json!(hd_size));
+    if photo_urls.thumb_size > 0 {
+        send_obj.insert("thumbSize".into(), json!(photo_urls.thumb_size));
+    }
+    send_obj.insert("language".into(), json!("vi"));
+    send_obj.insert("zsource".into(), json!(-1));
+    send_obj.insert("imei".into(), json!(imei));
+    send_obj.insert("ttl".into(), json!(0));
+    Value::Object(send_obj)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2628,6 +3981,8 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     session: &Session,
     thread_id: &str,
     ctx: &UploadTarget<'_>,
+    upload_ep: &str,
+    send_host: &str,
     chunk_size: usize,
     allow_single_shot_fallback: bool,
     cancel: Option<&AtomicBool>,
@@ -2637,16 +3992,11 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     if is_upload_cancelled(cancel) {
         anyhow::bail!(UPLOAD_CANCELLED_ERR);
     }
-    let header_len = ctx.total_size.min(65_536) as usize;
+    // Scan up to 512 KiB so JPEG files with large EXIF/ICC/XMP APP segments still find SOF.
+    let header_len = ctx.total_size.min(512 * 1024) as usize;
     let header = read_chunk_exact(reader, header_len).await?;
     let (width, height) = detect_image_dimensions(&header).unwrap_or((800, 600));
     reader.seek(SeekFrom::Start(0)).await?;
-
-    let upload_ep = if ctx.is_group {
-        "/api/group/photo_original/upload"
-    } else {
-        "/api/message/photo_original/upload"
-    };
 
     let upload_attempt = stream_chunks_upload(
         session,
@@ -2660,18 +4010,18 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         on_progress,
     )
     .await;
-    let last_up = match upload_attempt {
-        Ok(v) => v,
+    let upload_res = match upload_attempt {
+        Ok(v) => Some(v),
         Err(e) => {
             eprintln!(
-                "[teza][photo] upload failed (host={}, size={}, client_id={}): {e}",
+                "[teza][photo] upload failed (host={}, ep={upload_ep}, size={}, client_id={}): {e}",
                 ctx.file_host, ctx.total_size, ctx.client_id
             );
             if is_non_retryable_attachment_error(&e) {
                 return Err(e);
             }
             if allow_single_shot_fallback && ctx.total_size <= UPLOAD_CHUNK_SIZE as u64 {
-                Value::Null
+                None
             } else {
                 return Err(e);
             }
@@ -2685,63 +4035,106 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         cb(ctx.total_size, ctx.total_size, "finalizing");
     }
 
-    let data_node = last_up.get("data").unwrap_or(&last_up);
-    let photo_id = pick_str(data_node, &["photoId", "clientFileId"]);
-    let normal_url =
-        pick_str(data_node, &["normalUrl", "hdUrl", "oriUrl", "url"]).unwrap_or_default();
-    let hd_url = pick_str(data_node, &["hdUrl", "normalUrl", "oriUrl"])
-        .unwrap_or_else(|| normal_url.clone());
-    let ori_url = pick_str(data_node, &["oriUrl", "hdUrl", "normalUrl"])
-        .unwrap_or_else(|| normal_url.clone());
-    let thumb_url = pick_str(data_node, &["thumbUrl", "normalUrl", "hdUrl"])
-        .unwrap_or_else(|| normal_url.clone());
+    let mut resolved_photo: Option<(Value, PhotoUploadDoneEvent)> = None;
+    if let Some(ref up_res) = upload_res {
+        let data_node = up_res.response.get("data").unwrap_or(&up_res.response);
+        let photo_id_str = pick_str(data_node, &["photoId", "clientFileId"])
+            .filter(|id| is_valid_upload_id(Some(id.as_str())));
+        if let Some(pid) = photo_id_str {
+            let pid_val = data_node
+                .get("photoId")
+                .or_else(|| data_node.get("clientFileId"))
+                .filter(|v| v.is_number() || v.is_string())
+                .cloned()
+                .unwrap_or_else(|| json!(pid));
 
-    let send_dec = if let Some(pid) = photo_id.filter(|_| !normal_url.is_empty()) {
+            if let Some(inline_ev) =
+                extract_photo_done_from_upload_response(Some(&pid), &up_res.response)
+            {
+                resolved_photo = Some((pid_val, inline_ev));
+            } else if up_res.is_duplicate {
+                let cached = async_photo_done_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_recent(&pid);
+                if let Some(ev) = cached {
+                    resolved_photo = Some((pid_val, ev));
+                } else {
+                    match wait_for_async_photo_done_cancellable(
+                        Some(session),
+                        &pid,
+                        Duration::from_secs(3),
+                        up_res.last_chunk.as_ref(),
+                        cancel,
+                    )
+                    .await
+                    {
+                        Ok(ev) => resolved_photo = Some((pid_val, ev)),
+                        Err(e) if is_fatal_replay_error(&e) => return Err(e),
+                        Err(_) => {
+                            return Err(DuplicateNeedsNewClientId {
+                                client_id: ctx.client_id,
+                                is_photo: true,
+                            }
+                            .into());
+                        }
+                    }
+                }
+            } else {
+                let done_timeout = compute_async_photo_done_timeout(ctx.total_size);
+                match wait_for_async_photo_done_cancellable(
+                    Some(session),
+                    &pid,
+                    done_timeout,
+                    up_res.last_chunk.as_ref(),
+                    cancel,
+                )
+                .await
+                {
+                    Ok(ev) => resolved_photo = Some((pid_val, ev)),
+                    Err(e) => {
+                        if is_non_retryable_attachment_error(&e) {
+                            return Err(e);
+                        }
+                        if !(allow_single_shot_fallback && ctx.total_size <= UPLOAD_CHUNK_SIZE as u64) {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let send_host_clean = send_host.trim_end_matches('/');
+    let (send_dec, sent_urls) = if let Some((pid_val, photo_urls)) = resolved_photo {
         let send_ep = if ctx.is_group {
             "/api/group/photo_original/send"
         } else {
             "/api/message/photo_original/send"
         };
-        let pid_val = pid.parse::<u64>().map(|n| json!(n)).unwrap_or_else(|_| json!(pid));
-        let mut send_obj = Map::new();
-        send_obj.insert("photoId".into(), pid_val);
-        send_obj.insert("clientId".into(), json!(ctx.client_id));
-        send_obj.insert("desc".into(), json!(ctx.caption));
-        send_obj.insert("width".into(), json!(width));
-        send_obj.insert("height".into(), json!(height));
-        send_obj.insert("rawUrl".into(), json!(normal_url));
-        send_obj.insert("hdUrl".into(), json!(hd_url));
-        send_obj.insert("thumbUrl".into(), json!(thumb_url));
-        send_obj.insert("oriUrl".into(), json!(ori_url));
-        send_obj.insert("normalUrl".into(), json!(normal_url));
-        send_obj.insert("hdSize".into(), json!(ctx.total_size));
-        send_obj.insert("isHD".into(), json!(1));
-        send_obj.insert("hd".into(), json!(1));
-        send_obj.insert("isOriginal".into(), json!(1));
-        send_obj.insert("zsource".into(), json!(-1));
-        send_obj.insert("jcp".into(), json!("{\"convertible\":true}"));
-        send_obj.insert("imei".into(), json!(session.imei));
-        if ctx.is_group {
-            send_obj.insert("grid".into(), json!(ctx.target));
-            send_obj.insert("visibility".into(), json!(0));
-        } else {
-            send_obj.insert("toid".into(), json!(ctx.target));
-        }
-        let params = session.encoded_params(&Value::Object(send_obj))?;
-        let url = format!("{}{send_ep}?{}", ctx.file_host, session.common_params());
+        let send_payload = build_photo_original_send_payload(
+            ctx,
+            pid_val,
+            &photo_urls,
+            width,
+            height,
+            &session.imei,
+        );
+        let params = session.encoded_params(&send_payload)?;
+        let url = format!("{send_host_clean}{send_ep}?{}", session.common_params());
         let form_body = format!("params={params}");
         let raw = session
             .post_form_idempotent(&url, form_body.clone())
             .await?;
-        let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-        match check_error_code(&dec) {
+        let dec = decrypt_response_strict(session, raw)?;
+        let dec = match check_error_code(&dec) {
             Ok(()) => dec,
             Err(err) if !is_non_retryable_attachment_error(&err) => {
                 // Edge nodes occasionally lag indexing a freshly uploaded photoId; retry the
                 // idempotent send once after a short pause without re-uploading bytes.
                 eprintln!(
-                    "[teza][photo] photo_original/send transient error (host={}, client_id={}): {err}; retrying send once",
-                    ctx.file_host, ctx.client_id
+                    "[teza][photo] photo_original/send transient error (host={send_host_clean}, client_id={}): {err}; retrying send once",
+                    ctx.client_id
                 );
                 if is_upload_cancelled(cancel) {
                     anyhow::bail!(UPLOAD_CANCELLED_ERR);
@@ -2751,16 +4144,17 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
                     anyhow::bail!(UPLOAD_CANCELLED_ERR);
                 }
                 let raw2 = session.post_form_idempotent(&url, form_body).await?;
-                let dec2 = session.maybe_decrypt(raw2, session.session_key_bytes());
+                let dec2 = decrypt_response_strict(session, raw2)?;
                 check_error_code(&dec2)?;
                 dec2
             }
             Err(err) => return Err(err),
-        }
+        };
+        (dec, Some(photo_urls))
     } else if allow_single_shot_fallback && ctx.total_size <= UPLOAD_CHUNK_SIZE as u64 {
         eprintln!(
-            "[teza][photo] falling back to single-shot photo upload (host={}, size={}, client_id={})",
-            ctx.file_host, ctx.total_size, ctx.client_id
+            "[teza][photo] falling back to single-shot photo upload (host={send_host_clean}, size={}, client_id={})",
+            ctx.total_size, ctx.client_id
         );
         reader.seek(SeekFrom::Start(0)).await?;
         let small_bytes = read_chunk_exact(reader, ctx.total_size as usize).await?;
@@ -2774,6 +4168,7 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         body_obj.insert("desc".into(), json!(ctx.caption));
         body_obj.insert("width".into(), json!(width));
         body_obj.insert("height".into(), json!(height));
+        body_obj.insert("ttl".into(), json!(0));
         body_obj.insert("imei".into(), json!(session.imei));
         if ctx.is_group {
             body_obj.insert("grid".into(), json!(ctx.target));
@@ -2783,17 +4178,16 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         }
         let params = session.encoded_params(&Value::Object(body_obj))?;
         let url = format!(
-            "{}{single_ep}?{}&params={params}&type={}",
-            ctx.file_host,
+            "{send_host_clean}{single_ep}?{}&params={params}&type={}",
             session.common_params(),
             ctx.target_type,
         );
         let raw = session
             .post_multipart(&url, "fileContent", ctx.file_name, ctx.mime, &small_bytes)
             .await?;
-        let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+        let dec = decrypt_response_strict(session, raw)?;
         check_error_code(&dec)?;
-        dec
+        (dec, None)
     } else {
         anyhow::bail!("Upload ảnh không trả về photoId/URL hợp lệ");
     };
@@ -2801,12 +4195,14 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     let send_data = send_dec.get("data").unwrap_or(&send_dec);
     let msg_id = pick_str(send_data, &["msgId", "globalMsgId"])
         .unwrap_or_else(|| ctx.client_id.to_string());
-    let raw_final_url = if !ori_url.is_empty() {
-        ori_url
-    } else if !hd_url.is_empty() {
-        hd_url
-    } else if !normal_url.is_empty() {
-        normal_url
+    let raw_final_url = if let Some(ref urls) = sent_urls {
+        if !urls.hd_url.is_empty() {
+            urls.hd_url.clone()
+        } else if !urls.org_url.is_empty() {
+            urls.org_url.clone()
+        } else {
+            urls.thumb_url.clone()
+        }
     } else {
         pick_str(send_data, &["oriUrl", "hdUrl", "normalUrl", "url", "href"]).unwrap_or_default()
     };
@@ -2851,13 +4247,13 @@ fn build_asyncfile_msg_payload(
     checksum: &str,
     extension: &str,
     file_url: &str,
+    imei: &str,
 ) -> Value {
     let mut send_obj = Map::new();
     send_obj.insert("fileId".into(), json!(file_id));
     send_obj.insert("checksum".into(), json!(checksum));
     send_obj.insert("checksumSha".into(), json!(""));
-    // Zalo's asyncfile/msg wire schema literally spells this key "extention".
-    send_obj.insert("extention".into(), json!(extension));
+    send_obj.insert("extension".into(), json!(extension));
     send_obj.insert("totalSize".into(), json!(ctx.total_size));
     send_obj.insert("fileName".into(), json!(ctx.file_name));
     send_obj.insert("clientId".into(), json!(client_file_id));
@@ -2868,6 +4264,7 @@ fn build_asyncfile_msg_payload(
         send_obj.insert("grid".into(), json!(ctx.target));
     } else {
         send_obj.insert("toid".into(), json!(ctx.target));
+        send_obj.insert("imei".into(), json!(imei));
     }
     send_obj.insert("fileUrl".into(), json!(file_url));
     send_obj.insert("zsource".into(), json!(-1));
@@ -2892,7 +4289,7 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
     };
 
     let mut hasher = Md5::new();
-    let last_up = stream_chunks_upload(
+    let upload_res = stream_chunks_upload(
         session,
         reader,
         ctx,
@@ -2913,7 +4310,10 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
     }
 
     let checksum = format!("{:x}", hasher.finalize());
-    let data_node = last_up.get("data").unwrap_or(&last_up);
+    let data_node = upload_res
+        .response
+        .get("data")
+        .unwrap_or(&upload_res.response);
     let file_id = pick_str(data_node, &["fileId", "file_id"])
         .filter(|id| is_valid_upload_id(Some(id.as_str())))
         .ok_or_else(|| {
@@ -2922,12 +4322,49 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
     let client_file_id = pick_str(data_node, &["clientFileId", "clientId"])
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(ctx.client_id);
-    let http_file_url = pick_str(data_node, &["fileUrl", "url", "href"]).unwrap_or_default();
+    let http_file_url =
+        extract_file_url_from_upload_response(Some(&file_id), &upload_res.response)
+            .unwrap_or_default();
     let file_url = if !http_file_url.is_empty() {
         http_file_url
+    } else if upload_res.is_duplicate {
+        let cached = async_file_done_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_recent(&file_id);
+        if let Some(url) = cached {
+            url
+        } else {
+            match wait_for_async_file_done_cancellable(
+                Some(session),
+                &file_id,
+                Duration::from_secs(3),
+                upload_res.last_chunk.as_ref(),
+                cancel,
+            )
+            .await
+            {
+                Ok(url) => url,
+                Err(e) if is_fatal_replay_error(&e) => return Err(e),
+                Err(_) => {
+                    return Err(DuplicateNeedsNewClientId {
+                        client_id: ctx.client_id,
+                        is_photo: false,
+                    }
+                    .into());
+                }
+            }
+        }
     } else {
         let done_timeout = compute_async_file_done_timeout(ctx.total_size);
-        wait_for_async_file_done_cancellable(&file_id, done_timeout, cancel).await?
+        wait_for_async_file_done_cancellable(
+            Some(session),
+            &file_id,
+            done_timeout,
+            upload_res.last_chunk.as_ref(),
+            cancel,
+        )
+        .await?
     };
 
     if is_upload_cancelled(cancel) {
@@ -2952,19 +4389,16 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
         &checksum,
         &extension,
         &file_url,
+        &session.imei,
     );
 
     let params = session.encoded_params(&send_payload)?;
-    let url = format!(
-        "{}{send_ep}?{}&nretry=0",
-        ctx.file_host,
-        session.common_params()
-    );
+    let url = format!("{}{send_ep}?{}", ctx.file_host, session.common_params());
     let form_body = format!("params={params}");
     let raw = session
         .post_form_idempotent(&url, form_body.clone())
         .await?;
-    let send_dec = session.maybe_decrypt(raw, session.session_key_bytes());
+    let send_dec = decrypt_response_strict(session, raw)?;
     let send_dec = match check_error_code(&send_dec) {
         Ok(()) => send_dec,
         Err(err) if !is_non_retryable_attachment_error(&err) => {
@@ -2980,7 +4414,7 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
                 anyhow::bail!(UPLOAD_CANCELLED_ERR);
             }
             let raw2 = session.post_form_idempotent(&url, form_body).await?;
-            let dec2 = session.maybe_decrypt(raw2, session.session_key_bytes());
+            let dec2 = decrypt_response_strict(session, raw2)?;
             check_error_code(&dec2)?;
             dec2
         }
@@ -3040,26 +4474,49 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
     if is_upload_cancelled(cancel) {
         anyhow::bail!(UPLOAD_CANCELLED_ERR);
     }
+    let send_as_image = force_image.unwrap_or_else(|| is_image_extension(file_name));
     // Pre-check restricted extensions BEFORE reading/uploading any chunks.
     validate_attachment_extension(file_name, limits)?;
     if let Some(cap_bytes) = max_size_cap {
         let mut capped = limits.normalized();
         let cap_mb = (cap_bytes / (1024 * 1024)).max(1);
         capped.max_size_mb = capped.max_size_mb.min(cap_mb);
-        validate_attachment_size_with_limits(total_size, &capped)?;
+        if send_as_image {
+            validate_photo_size_with_limits(total_size, &capped)?;
+        } else {
+            validate_attachment_size_with_limits(total_size, &capped)?;
+        }
+    } else if send_as_image {
+        validate_photo_size_with_limits(total_size, limits)?;
     } else {
         validate_attachment_size_with_limits(total_size, limits)?;
     }
 
-    let send_as_image = force_image.unwrap_or_else(|| is_image_extension(file_name));
     let mut mime = mime_from_extension(file_name);
     if send_as_image && !mime.starts_with("image/") {
         mime = "image/jpeg";
     }
     let chunk_size = limits.effective_chunk_size();
     let is_group = kind == ThreadKind::Group;
-    let hosts = file_candidate_hosts(session);
+    let file_hosts = file_candidate_hosts(session);
+    let (photo_upload_hosts, use_new_photo_ep) = if send_as_image {
+        photo_candidate_hosts(session)
+    } else {
+        (Vec::new(), false)
+    };
+    let photo_upload_ep = if use_new_photo_ep {
+        if is_group {
+            "/api/group/upload/photo"
+        } else {
+            "/api/message/upload/photo"
+        }
+    } else if is_group {
+        "/api/group/photo_original/upload"
+    } else {
+        "/api/message/photo_original/upload"
+    };
     let total_attempts = opts.max_retries.saturating_add(1);
+    let mut active_client_id = opts.client_id.unwrap_or_else(next_client_id);
 
     for attempt in 0..total_attempts {
         if is_upload_cancelled(cancel) {
@@ -3068,9 +4525,21 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
         if attempt > 0 {
             reader.seek(SeekFrom::Start(0)).await?;
         }
-        let file_host = &hosts[(opts.host_offset + attempt) % hosts.len()];
-        let ctx = UploadTarget::new_with_host(
-            file_host, thread_id, is_group, file_name, mime, total_size, caption,
+        let send_host = &file_hosts[(opts.host_offset + attempt) % file_hosts.len()];
+        let upload_host = if send_as_image && !photo_upload_hosts.is_empty() {
+            &photo_upload_hosts[(opts.host_offset + attempt) % photo_upload_hosts.len()]
+        } else {
+            send_host
+        };
+        let ctx = UploadTarget::new_with_host_and_client_id(
+            upload_host,
+            thread_id,
+            is_group,
+            file_name,
+            mime,
+            total_size,
+            caption,
+            active_client_id,
         );
         let is_final_attempt = attempt + 1 >= total_attempts;
         let allow_fallback = opts.allow_single_shot_fallback && is_final_attempt;
@@ -3079,6 +4548,8 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
                 session,
                 thread_id,
                 &ctx,
+                photo_upload_ep,
+                send_host,
                 chunk_size,
                 allow_fallback,
                 cancel,
@@ -3102,7 +4573,7 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
             Ok(msg) => {
                 if attempt > 0 {
                     eprintln!(
-                        "[teza][attachment] recovered on retry {attempt}/{} (image={send_as_image}, host={file_host}, size={total_size})",
+                        "[teza][attachment] recovered on retry {attempt}/{} (image={send_as_image}, host={upload_host}, size={total_size})",
                         opts.max_retries
                     );
                 }
@@ -3110,11 +4581,14 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
             }
             Err(err) => {
                 eprintln!(
-                    "[teza][attachment] attempt {}/{total_attempts} failed (image={send_as_image}, host={file_host}, size={total_size}): {err}",
+                    "[teza][attachment] attempt {}/{total_attempts} failed (image={send_as_image}, host={upload_host}, size={total_size}): {err}",
                     attempt + 1
                 );
                 if is_final_attempt || is_non_retryable_attachment_error(&err) {
                     return Err(err);
+                }
+                if err.downcast_ref::<DuplicateNeedsNewClientId>().is_some() {
+                    active_client_id = next_client_id();
                 }
                 let backoff_ms = if attempt == 0 { 450 } else { 1100 };
                 if let Some(flag) = cancel {
@@ -3462,9 +4936,10 @@ pub async fn send_voice_bytes(
     let mut uploaded: Option<(String, u64, String)> = None;
     let mut last_upload_err: Option<anyhow::Error> = None;
     let upload_attempts = hosts.len().clamp(1, 2);
+    let mut active_client_id = next_client_id();
     for attempt in 0..upload_attempts {
         let file_host = &hosts[attempt % hosts.len()];
-        let ctx = UploadTarget::new_with_host(
+        let ctx = UploadTarget::new_with_host_and_client_id(
             file_host,
             clean_tid,
             is_group,
@@ -3472,6 +4947,7 @@ pub async fn send_voice_bytes(
             "audio/mp4",
             total_size,
             "",
+            active_client_id,
         );
         let mut cursor = std::io::Cursor::new(audio_bytes);
         match stream_chunks_upload(
@@ -3487,17 +4963,58 @@ pub async fn send_voice_bytes(
         )
         .await
         {
-            Ok(last_up) => {
-                let data_node = last_up.get("data").unwrap_or(&last_up);
+            Ok(upload_res) => {
+                let data_node = upload_res
+                    .response
+                    .get("data")
+                    .unwrap_or(&upload_res.response);
                 let file_id = pick_str(data_node, &["fileId", "file_id"])
                     .filter(|id| is_valid_upload_id(Some(id.as_str())));
-                let http_file_url =
-                    pick_str(data_node, &["fileUrl", "url", "href"]).unwrap_or_default();
+                let http_file_url = extract_file_url_from_upload_response(
+                    file_id.as_deref(),
+                    &upload_res.response,
+                )
+                .unwrap_or_default();
                 let resolved_url = if !http_file_url.is_empty() {
                     Ok(http_file_url)
                 } else if let Some(fid) = file_id {
-                    let done_timeout = compute_async_file_done_timeout(total_size);
-                    wait_for_async_file_done_cancellable(&fid, done_timeout, None).await
+                    if upload_res.is_duplicate {
+                        let cached = async_file_done_registry()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take_recent(&fid);
+                        if let Some(url) = cached {
+                            Ok(url)
+                        } else {
+                            match wait_for_async_file_done_cancellable(
+                                Some(session),
+                                &fid,
+                                Duration::from_secs(3),
+                                upload_res.last_chunk.as_ref(),
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(url) => Ok(url),
+                                Err(e) if is_fatal_replay_error(&e) => Err(e),
+                                Err(_) => Err(DuplicateNeedsNewClientId {
+                                    client_id: ctx.client_id,
+                                    is_photo: false,
+                                }
+                                .into()),
+                            }
+                        }
+                    } else {
+                        let done_timeout = compute_async_file_done_timeout(total_size);
+                        wait_for_async_file_done_cancellable(
+                            Some(session),
+                            &fid,
+                            done_timeout,
+                            upload_res.last_chunk.as_ref(),
+                            None,
+                        )
+                        .await
+                    }
                 } else {
                     Err(anyhow::anyhow!(
                         "Máy chủ không trả về fileId hợp lệ sau khi tải tin nhắn thoại lên"
@@ -3516,6 +5033,9 @@ pub async fn send_voice_bytes(
                     Err(e) => {
                         if is_non_retryable_attachment_error(&e) {
                             return Err(e);
+                        }
+                        if e.downcast_ref::<DuplicateNeedsNewClientId>().is_some() {
+                            active_client_id = next_client_id();
                         }
                         last_upload_err = Some(e);
                     }
@@ -3642,20 +5162,30 @@ pub(crate) fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-        return Some((w, h));
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
     }
     // GIF
     if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
         let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
         let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
-        return Some((w, h));
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
     }
     // WebP (RIFF....WEBP with VP8 / VP8L / VP8X chunks)
     if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         match &bytes[12..16] {
             b"VP8X" => {
-                let w = 1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
-                let h = 1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+                let w = 1
+                    + (bytes[24] as u32
+                        | ((bytes[25] as u32) << 8)
+                        | ((bytes[26] as u32) << 16));
+                let h = 1
+                    + (bytes[27] as u32
+                        | ((bytes[28] as u32) << 8)
+                        | ((bytes[29] as u32) << 16));
                 if w > 0 && h > 0 {
                     return Some((w, h));
                 }
@@ -3678,28 +5208,57 @@ pub(crate) fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             _ => {}
         }
     }
-    // JPEG SOF0/SOF2
-    if bytes.len() > 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+    // JPEG: scan past arbitrarily large EXIF/ICC/XMP APP segments until SOF0..SOF15
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
         let mut i = 2usize;
-        while i + 9 < bytes.len() {
+        while i < bytes.len() {
             if bytes[i] != 0xFF {
                 i += 1;
                 continue;
             }
-            let marker = bytes[i + 1];
-            if marker == 0xC0 || marker == 0xC2 {
-                let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
-                let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
-                return Some((w, h));
+            // Skip 0xFF fill bytes before marker code.
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
             }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            // Standalone markers without length payload: stuffed 0x00, TEM (0x01), RST0..7, SOI.
+            if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+                continue;
+            }
+            // EOI (0xD9) or SOS (0xDA): stop scanning frame headers.
             if marker == 0xD9 || marker == 0xDA {
                 break;
             }
-            let seg_len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
             if seg_len < 2 {
                 break;
             }
-            i += 2 + seg_len;
+            // SOF0..SOF15 excluding DHT (0xC4), JPG (0xC8), DAC (0xCC).
+            let is_sof = matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            );
+            if is_sof {
+                if i + 7 <= bytes.len() {
+                    let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                    let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                    if w > 0 && h > 0 {
+                        return Some((w, h));
+                    }
+                }
+                break;
+            }
+            match i.checked_add(seg_len) {
+                Some(next) if next <= bytes.len() => i = next,
+                _ => break,
+            }
         }
     }
     None
@@ -3956,15 +5515,15 @@ mod tests {
             assert_eq!(inner["rIcon"], exp_icon);
             assert_eq!(inner["rType"], exp_type);
             assert_eq!(inner["source"], 6);
-            assert_eq!(inner["rMsg"][0]["gMsgID"], json!(7_970_889_894_523_i64));
+            assert_eq!(inner["rMsg"][0]["gMsgID"], json!("7970889894523"));
             assert_eq!(inner["rMsg"][0]["cMsgID"], json!(1_782_286_269_667_i64));
-            assert!(inner["rMsg"][0]["gMsgID"].is_i64());
+            assert!(inner["rMsg"][0]["gMsgID"].is_string());
             assert!(inner["rMsg"][0]["cMsgID"].is_i64());
             assert_eq!(inner["rMsg"][0]["msgType"], 1);
             assert_eq!(body["react_list"][0]["clientId"], 1_782_286_300_000_u64);
         }
 
-        // 2. Group endpoint strips `group_`/`g` prefix, includes `grid` + `imei`, maps photo msgType=32
+        // 2. Group endpoint strips `group_`/`g` prefix, includes `grid` + `imei`, maps photo MSG_PHOTO=2
         let mut photo_msg = msg.clone();
         photo_msg.msg_type = "chat.photo".into();
         let (path, body) = build_reaction_request_payload(
@@ -3983,7 +5542,9 @@ mod tests {
         assert!(body.get("toid").is_none());
         let inner: Value =
             serde_json::from_str(body["react_list"][0]["message"].as_str().unwrap()).unwrap();
-        assert_eq!(inner["rMsg"][0]["msgType"], 32);
+        assert_eq!(inner["rMsg"][0]["msgType"], 2);
+        assert_eq!(inner["rMsg"][0]["gMsgID"], json!("7970889894523"));
+        assert!(inner["rMsg"][0]["gMsgID"].is_string());
         assert_eq!(inner["rIcon"], "/-strong");
         assert_eq!(inner["rType"], 3);
 
@@ -4036,16 +5597,22 @@ mod tests {
         )
         .is_err());
 
-        // 6. Client message type mapping
-        assert_eq!(reaction_client_msg_type("chat.text"), 1);
-        assert_eq!(reaction_client_msg_type("chat.voice"), 31);
-        assert_eq!(reaction_client_msg_type("chat.photo"), 32);
-        assert_eq!(reaction_client_msg_type("chat.sticker"), 36);
-        assert_eq!(reaction_client_msg_type("chat.link"), 38);
-        assert_eq!(reaction_client_msg_type("chat.location.new"), 43);
-        assert_eq!(reaction_client_msg_type("chat.video"), 44);
-        assert_eq!(reaction_client_msg_type("chat.file"), 46);
-        assert_eq!(reaction_client_msg_type("chat.gif"), 49);
+        // 6. Reaction wire MSG_* enum mapping (Zalo PC 26.11.12 internal MSG_* constants)
+        assert_eq!(reaction_wire_msg_type("chat.text"), 1);
+        assert_eq!(reaction_wire_msg_type("chat.photo"), 2);
+        assert_eq!(reaction_wire_msg_type("chat.voice"), 3);
+        assert_eq!(reaction_wire_msg_type("chat.sticker"), 4);
+        assert_eq!(reaction_wire_msg_type("chat.doodle"), 5);
+        assert_eq!(reaction_wire_msg_type("chat.card"), 6);
+        assert_eq!(reaction_wire_msg_type("chat.link"), 6);
+        assert_eq!(reaction_wire_msg_type("chat.gif"), 7);
+        assert_eq!(reaction_wire_msg_type("chat.location.new"), 17);
+        assert_eq!(reaction_wire_msg_type("chat.video"), 18);
+        assert_eq!(reaction_wire_msg_type("chat.file"), 19);
+        assert_eq!(reaction_wire_msg_type("chat.ecard"), 25);
+        assert_eq!(reaction_wire_msg_type("chat.poll"), 26);
+        assert_eq!(reaction_client_msg_type("chat.photo"), 2);
+        assert_eq!(reaction_client_msg_type("chat.file"), 19);
     }
 
     #[test]
@@ -4263,11 +5830,46 @@ mod tests {
             "Proxy authentication required (407)"
         )));
 
+        // Permanent HTTP 4xx and permanent Zalo business protocol errors stop immediately.
+        for status in [400, 403, 404, 413, 415, 422] {
+            assert!(
+                is_non_retryable_attachment_error(&anyhow::Error::new(SessionError::Http {
+                    status,
+                    body: "client error".into(),
+                })),
+                "expected HTTP {status} to be non-retryable"
+            );
+        }
+        assert!(is_non_retryable_attachment_error(&anyhow::Error::new(
+            SessionError::Protocol {
+                code: 206,
+                message: "User blocked or not friend".into(),
+            }
+        )));
+        assert!(is_non_retryable_attachment_error(&anyhow::Error::new(
+            SessionError::Protocol {
+                code: 170,
+                message: "No permission".into(),
+            }
+        )));
+
         // Transient upload/protocol/network failures must be retried automatically.
         assert!(!is_non_retryable_attachment_error(&anyhow::Error::new(
             SessionError::Protocol {
                 code: -1,
                 message: "Temporary server busy".into(),
+            }
+        )));
+        assert!(!is_non_retryable_attachment_error(&anyhow::Error::new(
+            SessionError::Protocol {
+                code: -1,
+                message: "Invalid JSON: EOF".into(),
+            }
+        )));
+        assert!(!is_non_retryable_attachment_error(&anyhow::Error::new(
+            SessionError::Protocol {
+                code: 429,
+                message: "Rate limit".into(),
             }
         )));
         assert!(!is_non_retryable_attachment_error(&anyhow::Error::new(
@@ -4277,7 +5879,19 @@ mod tests {
             }
         )));
         assert!(!is_non_retryable_attachment_error(&anyhow::Error::new(
+            SessionError::Http {
+                status: 429,
+                body: "Too Many Requests".into(),
+            }
+        )));
+        assert!(!is_non_retryable_attachment_error(&anyhow::Error::new(
             SessionError::Network("unexpected eof".into())
+        )));
+        assert!(!is_non_retryable_attachment_error(&anyhow::Error::new(
+            DuplicateNeedsNewClientId {
+                client_id: 12345,
+                is_photo: true,
+            }
         )));
         assert!(!is_non_retryable_attachment_error(&anyhow::anyhow!(
             "Upload ảnh không trả về photoId/URL hợp lệ"
@@ -4484,11 +6098,12 @@ mod tests {
             "d41d8cd98f00b204e9800998ecf8427e",
             "ppt",
             "https://f64-zpg-r.zdn.vn/abc/BaoCao_Q4.ppt",
+            "imei-dm-file-1",
         );
         assert_eq!(direct["fileId"], "312285930828");
         assert_eq!(direct["checksum"], "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(direct["checksumSha"], "");
-        assert_eq!(direct["extention"], "ppt");
+        assert_eq!(direct["extension"], "ppt");
         assert_eq!(direct["totalSize"], 5_982_426);
         assert_eq!(direct["fileName"], "BaoCao_Q4.ppt");
         assert_eq!(direct["clientId"], 1_796_033_635_873_u64);
@@ -4496,12 +6111,13 @@ mod tests {
         assert_eq!(direct["fileCount"], 0);
         assert_eq!(direct["fdata"], "{}");
         assert_eq!(direct["toid"], "842918273645");
+        assert_eq!(direct["imei"], "imei-dm-file-1");
         assert_eq!(direct["fileUrl"], "https://f64-zpg-r.zdn.vn/abc/BaoCao_Q4.ppt");
         assert_eq!(direct["zsource"], -1);
         assert_eq!(direct["ttl"], 0);
         assert!(direct.get("grid").is_none());
         assert!(direct.get("fileSize").is_none());
-        assert!(direct.get("extension").is_none());
+        assert!(direct.get("extention").is_none());
         assert!(direct.get("visibility").is_none());
         assert!(direct.get("desc").is_none());
 
@@ -4523,11 +6139,14 @@ mod tests {
             "0123456789abcdef0123456789abcdef",
             "pptx",
             "https://f64-zpg-r.zdn.vn/xyz/Deck.pptx",
+            "imei-group-unused",
         );
         assert_eq!(group["grid"], "918273645546");
         assert!(group.get("toid").is_none());
+        assert!(group.get("imei").is_none());
         assert!(group.get("visibility").is_none());
-        assert_eq!(group["extention"], "pptx");
+        assert!(group.get("extention").is_none());
+        assert_eq!(group["extension"], "pptx");
         assert_eq!(group["totalSize"], 2_097_152);
     }
 
@@ -4608,6 +6227,7 @@ mod tests {
             chunk_size_bytes: 2_097_152,
             max_file: 10,
             restricted_ext: vec![".EXE".into(), "bat".into(), "  .PS1 ".into()],
+            ..ShareFileLimits::default()
         };
 
         assert!(validate_attachment_size_with_limits(0, &limits).is_err());
@@ -4671,8 +6291,10 @@ mod tests {
         });
 
         let err = wait_for_async_file_done_cancellable(
+            None,
             "fid-cancel-test-only",
             Duration::from_secs(10),
+            None,
             Some(cancel_flag.as_ref()),
         )
         .await
@@ -4764,5 +6386,610 @@ mod tests {
         assert!(validate_voice_bytes(&[]).is_err());
         assert!(validate_voice_bytes(&[0u8; 64]).is_ok());
         assert_eq!(mime_from_extension("voice.m4a"), "audio/mp4");
+    }
+
+    #[tokio::test]
+    async fn async_photo_and_voice_done_registries_resolve_both_orders_cancel_and_timeout() {
+        // 1. AsyncPhotoDoneRegistry: wait-before-notify fan-out + isolated cancel
+        let mut reg = AsyncPhotoDoneRegistry::default();
+        let (tok_a, rx_a) = reg.take_or_register("pid-wait-first").unwrap_err();
+        let (tok_b, rx_b) = reg.take_or_register("pid-wait-first").unwrap_err();
+        let (tok_c, _rx_c) = reg.take_or_register("pid-wait-first").unwrap_err();
+        reg.cancel("pid-wait-first", tok_c);
+        assert_ne!(tok_a, tok_b);
+        reg.notify(PhotoUploadDoneEvent {
+            photo_id: "pid-wait-first".into(),
+            thumb_url: "https://b-f1.zdn.vn/thumb.jpg".into(),
+            org_url: "https://b-f1.zdn.vn/org.jpg".into(),
+            hd_url: "https://b-f1.zdn.vn/hd.jpg".into(),
+            thumb_size: 12_345,
+            file_size: 456_789,
+            hd_size: 456_789,
+        });
+        let got_a = rx_a.await.unwrap();
+        let got_b = rx_b.await.unwrap();
+        assert_eq!(got_a.org_url, "https://b-f1.zdn.vn/org.jpg");
+        assert_eq!(got_b.thumb_url, "https://b-f1.zdn.vn/thumb.jpg");
+        assert_eq!(got_a.hd_size, 456_789);
+        assert!(reg.pending.is_empty());
+
+        // 2. Notify-before-wait race + URL fallback normalization when only hd_url is populated
+        reg.notify(PhotoUploadDoneEvent {
+            photo_id: "pid-notify-first".into(),
+            thumb_url: String::new(),
+            org_url: String::new(),
+            hd_url: "https://b-f1.zdn.vn/only-hd.jpg".into(),
+            thumb_size: 0,
+            file_size: 200_000,
+            hd_size: 200_000,
+        });
+        let immediate = reg.take_or_register("pid-notify-first").unwrap();
+        assert_eq!(immediate.org_url, "https://b-f1.zdn.vn/only-hd.jpg");
+        assert_eq!(immediate.thumb_url, "https://b-f1.zdn.vn/only-hd.jpg");
+        assert_eq!(immediate.hd_url, "https://b-f1.zdn.vn/only-hd.jpg");
+
+        // 3. Invalid "-1" / "0" photoIds or empty URLs are ignored
+        reg.notify(PhotoUploadDoneEvent {
+            photo_id: "-1".into(),
+            thumb_url: "https://b-f1.zdn.vn/x.jpg".into(),
+            org_url: "https://b-f1.zdn.vn/x.jpg".into(),
+            hd_url: "https://b-f1.zdn.vn/x.jpg".into(),
+            thumb_size: 0,
+            file_size: 0,
+            hd_size: 0,
+        });
+        assert!(reg.recent.is_empty());
+
+        // 4. Global notify_async_photo_done + wait_for_async_photo_done (both hit and timeout cleanup)
+        notify_async_photo_done(PhotoUploadDoneEvent {
+            photo_id: "pid-global-hit".into(),
+            thumb_url: "https://b-f1.zdn.vn/t.jpg".into(),
+            org_url: "https://b-f1.zdn.vn/o.jpg".into(),
+            hd_url: "https://b-f1.zdn.vn/h.jpg".into(),
+            thumb_size: 1000,
+            file_size: 90_000,
+            hd_size: 95_000,
+        });
+        let resolved = wait_for_async_photo_done("pid-global-hit", Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(resolved.org_url, "https://b-f1.zdn.vn/o.jpg");
+
+        let timeout_err =
+            wait_for_async_photo_done("pid-timeout-test-only", Duration::from_millis(25))
+                .await
+                .unwrap_err();
+        assert!(timeout_err.to_string().contains("photo_success"));
+        assert!(
+            !async_photo_done_registry()
+                .lock()
+                .unwrap()
+                .pending
+                .contains_key("pid-timeout-test-only")
+        );
+
+        // 5. AsyncVoiceDoneRegistry: wait-before-notify, notify-before-wait, invalid IDs ignored
+        let mut vreg = AsyncVoiceDoneRegistry::default();
+        let (vtok, vrx) = vreg.take_or_register("vid-1").unwrap_err();
+        assert!(vtok > 0);
+        vreg.notify(VoiceUploadDoneEvent {
+            file_id: "vid-1".into(),
+            amr_url: "https://f64.zdn.vn/v1.amr".into(),
+            aac_url: "https://f64.zdn.vn/v1.aac".into(),
+        });
+        let vgot = vrx.await.unwrap();
+        assert_eq!(vgot.aac_url, "https://f64.zdn.vn/v1.aac");
+        notify_async_voice_done(VoiceUploadDoneEvent {
+            file_id: "vid-global".into(),
+            amr_url: String::new(),
+            aac_url: "https://f64.zdn.vn/v2.aac".into(),
+        });
+        let vglobal = async_voice_done_registry()
+            .lock()
+            .unwrap()
+            .take_or_register("vid-global")
+            .unwrap();
+        assert_eq!(vglobal.aac_url, "https://f64.zdn.vn/v2.aac");
+    }
+
+    #[test]
+    fn build_photo_original_send_payload_matches_zalo_pc_26_11_12_dm_and_group() {
+        let dm_ctx = UploadTarget {
+            file_host: "https://tt-files-wpa.chat.zalo.me",
+            target: "842918273645",
+            target_type: 2,
+            is_group: false,
+            client_id: 1_796_033_635_873,
+            file_name: "sunset.jpg",
+            mime: "image/jpeg",
+            total_size: 420_000,
+            caption: "Hoàng hôn",
+        };
+        let dm_urls = PhotoUploadDoneEvent {
+            photo_id: "987654321".into(),
+            thumb_url: "https://b-f1.zdn.vn/t/sunset.jpg".into(),
+            org_url: "https://b-f1.zdn.vn/o/sunset.jpg".into(),
+            hd_url: "https://b-f1.zdn.vn/h/sunset.jpg".into(),
+            thumb_size: 18_500,
+            file_size: 410_000,
+            hd_size: 415_000,
+        };
+        let dm = build_photo_original_send_payload(
+            &dm_ctx,
+            json!(987_654_321_u64),
+            &dm_urls,
+            1920,
+            1080,
+            "imei-photo-dm",
+        );
+        assert_eq!(dm["photoId"], json!(987_654_321_u64));
+        assert!(dm["photoId"].is_u64());
+        assert_eq!(dm["clientId"], 1_796_033_635_873_u64);
+        assert_eq!(dm["desc"], "Hoàng hôn");
+        assert_eq!(dm["width"], 1920);
+        assert_eq!(dm["height"], 1080);
+        assert_eq!(dm["toid"], "842918273645");
+        assert_eq!(dm["rawUrl"], "https://b-f1.zdn.vn/o/sunset.jpg");
+        assert_eq!(dm["normalUrl"], "https://b-f1.zdn.vn/o/sunset.jpg");
+        assert_eq!(dm["thumbUrl"], "https://b-f1.zdn.vn/t/sunset.jpg");
+        assert_eq!(dm["hdUrl"], "https://b-f1.zdn.vn/h/sunset.jpg");
+        assert_eq!(dm["fileSize"], 410_000);
+        assert_eq!(dm["hdSize"], 415_000);
+        assert_eq!(dm["thumbSize"], 18_500);
+        assert_eq!(dm["language"], "vi");
+        assert_eq!(dm["zsource"], -1);
+        assert_eq!(dm["imei"], "imei-photo-dm");
+        assert_eq!(dm["ttl"], 0);
+        assert!(dm.get("oriUrl").is_none());
+        assert!(dm.get("grid").is_none());
+        assert!(dm.get("visibility").is_none());
+        assert!(dm.get("jcp").is_none());
+        assert!(dm.get("isHD").is_none());
+        assert!(dm.get("hd").is_none());
+        assert!(dm.get("isOriginal").is_none());
+
+        let group_ctx = UploadTarget {
+            file_host: "https://tt-files-wpa.chat.zalo.me",
+            target: "7560225984834507848",
+            target_type: 11,
+            is_group: true,
+            client_id: 1_796_033_635_999,
+            file_name: "team.png",
+            mime: "image/png",
+            total_size: 850_000,
+            caption: "",
+        };
+        let group_urls = PhotoUploadDoneEvent {
+            photo_id: "112233445566".into(),
+            thumb_url: "https://b-f1.zdn.vn/t/team.png".into(),
+            org_url: "https://b-f1.zdn.vn/o/team.png".into(),
+            hd_url: "https://b-f1.zdn.vn/h/team.png".into(),
+            thumb_size: 0,
+            file_size: 0,
+            hd_size: 0,
+        };
+        let group = build_photo_original_send_payload(
+            &group_ctx,
+            json!("112233445566"),
+            &group_urls,
+            1280,
+            720,
+            "imei-photo-grp",
+        );
+        assert_eq!(group["photoId"], json!("112233445566"));
+        assert!(group["photoId"].is_string());
+        assert_eq!(group["grid"], "7560225984834507848");
+        assert_eq!(group["oriUrl"], "https://b-f1.zdn.vn/o/team.png");
+        assert_eq!(group["rawUrl"], "https://b-f1.zdn.vn/o/team.png");
+        assert_eq!(group["thumbUrl"], "https://b-f1.zdn.vn/t/team.png");
+        assert_eq!(group["hdUrl"], "https://b-f1.zdn.vn/h/team.png");
+        assert_eq!(group["fileSize"], 850_000);
+        assert_eq!(group["hdSize"], 850_000);
+        assert!(group.get("thumbSize").is_none());
+        assert_eq!(group["language"], "vi");
+        assert_eq!(group["zsource"], -1);
+        assert_eq!(group["imei"], "imei-photo-grp");
+        assert_eq!(group["ttl"], 0);
+        assert!(group.get("normalUrl").is_none());
+        assert!(group.get("toid").is_none());
+        assert!(group.get("visibility").is_none());
+        assert!(group.get("jcp").is_none());
+        assert!(group.get("isHD").is_none());
+        assert!(group.get("hd").is_none());
+        assert!(group.get("isOriginal").is_none());
+    }
+
+    #[test]
+    fn upload_chunk_params_duplicate_and_photo_candidate_hosts_match_zalo_pc() {
+        let ctx = UploadTarget {
+            file_host: "https://tt-files-wpa.chat.zalo.me",
+            target: "842918273645",
+            target_type: 2,
+            is_group: false,
+            client_id: 1_796_033_700_001,
+            file_name: "pic.jpg",
+            mime: "image/jpeg",
+            total_size: 512_000,
+            caption: "",
+        };
+        let chunk_params = build_upload_chunk_params(&ctx, "imei-up-1", 2, 1);
+        assert_eq!(chunk_params["totalChunk"], 2);
+        assert_eq!(chunk_params["fileName"], "pic.jpg");
+        assert_eq!(chunk_params["clientId"], 1_796_033_700_001_u64);
+        assert_eq!(chunk_params["totalSize"], 512_000);
+        assert_eq!(chunk_params["imei"], "imei-up-1");
+        assert_eq!(chunk_params["chunkId"], 1);
+        assert_eq!(chunk_params["toid"], "842918273645");
+        assert!(chunk_params.get("isE2EE").is_none());
+        assert!(chunk_params.get("jxl").is_none());
+
+        // error_code == 0 and error_code == 1 (DUPLICATE) are both accepted by check_upload_error_code.
+        assert_eq!(check_upload_error_code(&json!({ "error_code": 0 })).unwrap(), 0);
+        assert_eq!(check_upload_error_code(&json!({ "error_code": 1 })).unwrap(), 1);
+        assert!(check_upload_error_code(&json!({ "error_code": 114, "error_message": "bad" })).is_err());
+
+        // finished / isFinish gating
+        assert!(!is_upload_chunk_finished(&json!({ "photoId": 999, "finished": 0 }), true));
+        assert!(is_upload_chunk_finished(&json!({ "photoId": 999, "finished": 1 }), true));
+        assert!(is_upload_chunk_finished(&json!({ "photoId": "999", "isFinish": true }), true));
+        assert!(!is_upload_chunk_finished(&json!({ "fileId": "555", "finished": 0 }), false));
+        assert!(is_upload_chunk_finished(&json!({ "fileId": "555", "finished": 1 }), false));
+
+        // Duplicate / resendChunk inline URL extraction
+        let dup_photo = json!({
+            "error_code": 1,
+            "data": {
+                "photoId": 777888,
+                "normalUrl": "https://b-f1.zdn.vn/dup/norm.jpg",
+                "thumbUrl": "https://b-f1.zdn.vn/dup/thumb.jpg",
+                "hdUrl": "https://b-f1.zdn.vn/dup/hd.jpg"
+            }
+        });
+        let extracted = extract_photo_done_from_upload_response(Some("777888"), &dup_photo).unwrap();
+        assert_eq!(extracted.org_url, "https://b-f1.zdn.vn/dup/norm.jpg");
+        assert_eq!(extracted.thumb_url, "https://b-f1.zdn.vn/dup/thumb.jpg");
+        assert_eq!(extracted.hd_url, "https://b-f1.zdn.vn/dup/hd.jpg");
+        assert!(extract_photo_done_from_upload_response(Some("999999"), &dup_photo).is_none());
+
+        let dup_file = json!({
+            "error_code": 1,
+            "data": { "fileId": "444555", "url": "https://f64.zdn.vn/doc.pdf" }
+        });
+        assert_eq!(
+            extract_file_url_from_upload_response(Some("444555"), &dup_file).as_deref(),
+            Some("https://f64.zdn.vn/doc.pdf")
+        );
+
+        // photo_candidate_hosts honors enable_new_endpoint_upload_photo + up_file domain
+        let mut session = Session::new().unwrap();
+        session.domains.apply_service_map(&json!({
+            "up_file": ["https://f64-up.chat.zalo.me"],
+            "file": ["https://tt-files-wpa.chat.zalo.me"]
+        }));
+        session.sharefile_limits.enable_new_endpoint_upload_photo = false;
+        let (legacy_hosts, use_new_off) = photo_candidate_hosts(&session);
+        assert!(!use_new_off);
+        assert_eq!(legacy_hosts[0], "https://tt-files-wpa.chat.zalo.me");
+
+        session.sharefile_limits.enable_new_endpoint_upload_photo = true;
+        let (new_hosts, use_new_on) = photo_candidate_hosts(&session);
+        assert!(use_new_on);
+        assert_eq!(new_hosts[0], "https://f64-up.chat.zalo.me");
+
+        // Strict decryption rejects undeciphered AES ciphertext when outer error_code == 0,
+        // and decrypts valid AES ciphertext cleanly.
+        session.set_zpw_enk("0123456789abcdef0123456789abcdef");
+        let wrong_key_cipher =
+            crate::crypto::encode_aes(b"fedcba9876543210", r#"{"error_code":0,"data":{}}"#)
+                .unwrap();
+        let bad_cipher = json!({ "error_code": 0, "data": wrong_key_cipher });
+        assert!(decrypt_response_strict(&session, bad_cipher).is_err());
+        let good_cipher = crate::crypto::encode_aes(
+            session.session_key_bytes(),
+            r#"{"error_code":1,"data":{"photoId":123}}"#,
+        )
+        .unwrap();
+        let dec_good =
+            decrypt_response_strict(&session, json!({ "error_code": 0, "data": good_cipher }))
+                .unwrap();
+        assert_eq!(dec_good["error_code"], 1);
+        assert_eq!(dec_good["data"]["photoId"], 123);
+        let plain_ok = json!({ "error_code": 0, "data": { "photoId": 123 } });
+        assert!(decrypt_response_strict(&session, plain_ok).is_ok());
+
+        // AttachmentSendOptions defaults client_id to None
+        assert_eq!(AttachmentSendOptions::default().client_id, None);
+    }
+
+    #[test]
+    fn quote_payload_maps_cli_msg_type_and_attaches_qmsg_attach() {
+        assert_eq!(quote_cli_msg_type("chat.text"), 1);
+        assert_eq!(quote_cli_msg_type("chat.voice"), 31);
+        assert_eq!(quote_cli_msg_type("chat.photo"), 32);
+        assert_eq!(quote_cli_msg_type("chat.sticker"), 36);
+        assert_eq!(quote_cli_msg_type("chat.doodle"), 37);
+        assert_eq!(quote_cli_msg_type("chat.card"), 38);
+        assert_eq!(quote_cli_msg_type("chat.link"), 40);
+        assert_eq!(quote_cli_msg_type("chat.location.new"), 43);
+        assert_eq!(quote_cli_msg_type("chat.video"), 44);
+        assert_eq!(quote_cli_msg_type("chat.file"), 46);
+        assert_eq!(quote_cli_msg_type("chat.gif"), 49);
+
+        let base_msg = MessageDto {
+            msg_id: "7970889894523".into(),
+            cli_msg_id: Some("1782286269667".into()),
+            thread_id: "999888777".into(),
+            sender_id: "999888777".into(),
+            sender_name: "Alice".into(),
+            text: "hello".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_782_286_279_518,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        };
+
+        // Text quote: qmsgType == 1, no qmsgAttach
+        let (ep_text, body_text) = build_quote_request_body(
+            "111222",
+            "imei-q",
+            "999888777",
+            ThreadKind::Direct,
+            "Trả lời",
+            &base_msg,
+            None,
+            None,
+            None,
+            1_796_033_800_001,
+        );
+        assert_eq!(ep_text, "/api/message/quote");
+        assert_eq!(body_text["qmsgType"], 1);
+        assert!(body_text.get("qmsgAttach").is_none());
+
+        // Photo quote without explicit attach: qmsgType == 32, auto-generated valid JSON qmsgAttach
+        let mut photo_msg = base_msg.clone();
+        photo_msg.msg_type = "chat.photo".into();
+        photo_msg.text = "[Hình ảnh]".into();
+        photo_msg.attachment_url = Some("https://b-f1.zdn.vn/p/1.jpg".into());
+        photo_msg.attachment_name = Some("1.jpg".into());
+        let (ep_photo, body_photo) = build_quote_request_body(
+            "111222",
+            "imei-q",
+            "group_7560225984834507848",
+            ThreadKind::Group,
+            "Ảnh đẹp quá",
+            &photo_msg,
+            None,
+            None,
+            None,
+            1_796_033_800_002,
+        );
+        assert_eq!(ep_photo, "/api/group/quote");
+        assert_eq!(body_photo["qmsgType"], 32);
+        let attach_val: Value =
+            serde_json::from_str(body_photo["qmsgAttach"].as_str().unwrap()).unwrap();
+        assert_eq!(attach_val["href"], "https://b-f1.zdn.vn/p/1.jpg");
+        assert_eq!(attach_val["thumb"], "https://b-f1.zdn.vn/p/1.jpg");
+        assert_eq!(attach_val["title"], "1.jpg");
+
+        // File quote with explicit quoted_msg_type & quoted_attach_json
+        let custom_attach = r#"{"href":"https://f64.zdn.vn/spec.pdf","title":"spec.pdf"}"#;
+        let (_, body_file) = build_quote_request_body(
+            "111222",
+            "imei-q",
+            "999888777",
+            ThreadKind::Direct,
+            "Đã xem tệp",
+            &base_msg,
+            None,
+            Some("chat.file"),
+            Some(custom_attach),
+            1_796_033_800_003,
+        );
+        assert_eq!(body_file["qmsgType"], 46);
+        assert_eq!(body_file["qmsgAttach"], custom_attach);
+
+        // Non-text quote without URL/name falls back to "{}"
+        let mut voice_msg = base_msg;
+        voice_msg.msg_type = "chat.voice".into();
+        let (_, body_voice) = build_quote_request_body(
+            "111222",
+            "imei-q",
+            "999888777",
+            ThreadKind::Direct,
+            "Nghe rồi",
+            &voice_msg,
+            None,
+            None,
+            None,
+            1_796_033_800_004,
+        );
+        assert_eq!(body_voice["qmsgType"], 31);
+        assert_eq!(body_voice["qmsgAttach"], "{}");
+    }
+
+    #[test]
+    fn delete_message_payload_matches_zalo_pc_26_11_12_for_dm_and_group() {
+        // 1. DM outgoing delete for me only
+        let (ep_dm_out, body_dm_out) = build_delete_message_payload(
+            "100001",
+            "imei-del-1",
+            "200002",
+            ThreadKind::Direct,
+            "7970889894523",
+            Some("1782286269667"),
+            "100001",
+            true,
+            1_796_033_900_001,
+        )
+        .unwrap();
+        assert_eq!(ep_dm_out, "/api/message/delete");
+        assert_eq!(body_dm_out["toid"], "200002");
+        assert_eq!(body_dm_out["cliMsgId"], 1_796_033_900_001_u64);
+        assert_eq!(body_dm_out["onlyMe"], 1);
+        assert_eq!(body_dm_out["imei"], "imei-del-1");
+        assert_eq!(body_dm_out["msgs"][0]["cliMsgId"], "1782286269667");
+        assert_eq!(body_dm_out["msgs"][0]["globalMsgId"], "7970889894523");
+        assert_eq!(body_dm_out["msgs"][0]["ownerId"], "100001");
+        assert_eq!(body_dm_out["msgs"][0]["destId"], "200002");
+
+        // 2. DM incoming message: destId resolves to my_uid (matching Zalo PC syncDeleteMessage)
+        let (_, body_dm_in) = build_delete_message_payload(
+            "100001",
+            "imei-del-1",
+            "200002",
+            ThreadKind::Direct,
+            "7970889894524",
+            Some("1782286269668"),
+            "200002",
+            false,
+            1_796_033_900_002,
+        )
+        .unwrap();
+        assert_eq!(body_dm_in["onlyMe"], 0);
+        assert_eq!(body_dm_in["msgs"][0]["ownerId"], "200002");
+        assert_eq!(body_dm_in["msgs"][0]["destId"], "100001");
+
+        // 3. Group delete: /api/group/deletemsg, stripped grid, no toid/imei
+        let (ep_grp, body_grp) = build_delete_message_payload(
+            "100001",
+            "imei-del-1",
+            "group_7560225984834507848",
+            ThreadKind::Group,
+            "7970889894525",
+            Some("1782286269669"),
+            "0",
+            false,
+            1_796_033_900_003,
+        )
+        .unwrap();
+        assert_eq!(ep_grp, "/api/group/deletemsg");
+        assert_eq!(body_grp["grid"], "7560225984834507848");
+        assert_eq!(body_grp["onlyMe"], 0);
+        assert!(body_grp.get("toid").is_none());
+        assert!(body_grp.get("imei").is_none());
+        assert_eq!(body_grp["msgs"][0]["ownerId"], "100001");
+        assert_eq!(body_grp["msgs"][0]["destId"], "7560225984834507848");
+
+        // 4. Rejects local unsynced IDs
+        assert!(build_delete_message_payload(
+            "100001",
+            "imei-del-1",
+            "200002",
+            ThreadKind::Direct,
+            "local-12345",
+            None,
+            "100001",
+            true,
+            1_796_033_900_004,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn native_gif_payload_group_mention_language_and_chat_host_fallback() {
+        let (ep_dm, dm_gif) = build_native_gif_payload(
+            "200002",
+            ThreadKind::Direct,
+            "https://media.tenor.com/cat/dance.gif",
+            "https://media.tenor.com/cat/tiny.gif",
+            480,
+            270,
+            "haha",
+            1_796_033_950_001,
+        );
+        assert_eq!(ep_dm, "/api/message/gif");
+        assert_eq!(dm_gif["toid"], "200002");
+        assert_eq!(dm_gif["href"], "https://media.tenor.com/cat/dance.gif");
+        assert_eq!(dm_gif["thumb"], "https://media.tenor.com/cat/tiny.gif");
+        assert_eq!(dm_gif["width"], 480);
+        assert_eq!(dm_gif["height"], 270);
+        assert_eq!(dm_gif["msg"], "haha");
+        assert_eq!(dm_gif["type"], 0);
+        assert_eq!(dm_gif["clientId"], "1796033950001");
+        assert_eq!(dm_gif["ttl"], 0);
+        assert!(dm_gif.get("grid").is_none());
+        assert!(dm_gif.get("visibility").is_none());
+
+        let (ep_grp, grp_gif) = build_native_gif_payload(
+            "group_7560225984834507848",
+            ThreadKind::Group,
+            "https://media.tenor.com/cat/dance.gif",
+            "",
+            0,
+            0,
+            "",
+            1_796_033_950_002,
+        );
+        assert_eq!(ep_grp, "/api/group/gif");
+        assert_eq!(grp_gif["grid"], "7560225984834507848");
+        assert_eq!(grp_gif["visibility"], 0);
+        assert_eq!(grp_gif["thumb"], "https://media.tenor.com/cat/dance.gif");
+        assert_eq!(grp_gif["width"], 320);
+        assert_eq!(grp_gif["height"], 240);
+        assert!(grp_gif.get("toid").is_none());
+
+        // Group mention payload includes language="vi"
+        let mention_body = build_group_mention_body(
+            "7560225984834507848",
+            "@All xem nhé",
+            "[{\"pos\":0,\"len\":4,\"uid\":\"-1\",\"type\":1}]",
+            1_796_033_950_003,
+            "imei-m",
+        );
+        assert_eq!(mention_body["language"], "vi");
+        assert_eq!(mention_body["grid"], "7560225984834507848");
+
+        // Fallback chat host points to tt-chat3-wpa.chat.zalo.me
+        let mut session = Session::new().unwrap();
+        session.domains.chat = String::new();
+        assert_eq!(resolve_chat_host(&session), "https://tt-chat3-wpa.chat.zalo.me");
+        session.domains.chat = "https://tt-chat2-wpa.chat.zalo.me".into();
+        assert_eq!(resolve_chat_host(&session), "https://tt-chat3-wpa.chat.zalo.me");
+    }
+
+    #[test]
+    fn detect_image_dimensions_scans_jpeg_past_large_exif_and_handles_png_gif() {
+        // Build a synthetic JPEG with >70 KiB of APP1 EXIF + APP2 ICC + 0xFF fill bytes + RST0
+        // before SOF2 (0xC2) carrying 3840 x 2160.
+        let mut jpeg = Vec::with_capacity(80_000);
+        jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        // APP1 EXIF segment: 65,000 bytes payload (seg_len = 65,002)
+        jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        jpeg.extend_from_slice(&65_002u16.to_be_bytes());
+        jpeg.resize(jpeg.len() + 65_000, 0xAB);
+        // APP2 ICC profile segment: 10,000 bytes payload (total offset > 75 KiB > old 64 KiB cap!)
+        jpeg.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xE2]); // Extra 0xFF fill bytes before APP2
+        jpeg.extend_from_slice(&10_002u16.to_be_bytes());
+        jpeg.resize(jpeg.len() + 10_000, 0xCD);
+        // Standalone RST0 marker (no length field)
+        jpeg.extend_from_slice(&[0xFF, 0xD0]);
+        // SOF2 progressive frame: precision=8, height=2160, width=3840
+        jpeg.extend_from_slice(&[0xFF, 0xC2]);
+        jpeg.extend_from_slice(&17u16.to_be_bytes());
+        jpeg.push(8);
+        jpeg.extend_from_slice(&2160u16.to_be_bytes());
+        jpeg.extend_from_slice(&3840u16.to_be_bytes());
+        jpeg.resize(jpeg.len() + 10, 0);
+        assert!(jpeg.len() > 75_000);
+        assert_eq!(detect_image_dimensions(&jpeg), Some((3840, 2160)));
+
+        // PNG 1024 x 768
+        let mut png = vec![0u8; 24];
+        png[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[16..20].copy_from_slice(&1024u32.to_be_bytes());
+        png[20..24].copy_from_slice(&768u32.to_be_bytes());
+        assert_eq!(detect_image_dimensions(&png), Some((1024, 768)));
+
+        // GIF89a 400 x 300
+        let mut gif = vec![0u8; 10];
+        gif[0..6].copy_from_slice(b"GIF89a");
+        gif[6..8].copy_from_slice(&400u16.to_le_bytes());
+        gif[8..10].copy_from_slice(&300u16.to_le_bytes());
+        assert_eq!(detect_image_dimensions(&gif), Some((400, 300)));
     }
 }

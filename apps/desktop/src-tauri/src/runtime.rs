@@ -15,7 +15,8 @@ use tokio::task::JoinHandle;
 use zalo_core::ai::{AiCancelToken, AiConfig, ZeroClawAcpManager};
 use zalo_core::antigravity_acp::AntigravityAcpManager;
 use zalo_core::chat::parser::{
-    format_thread_preview, is_raw_numeric_id, parse_ws_event, WsParsedAction,
+    clean_group_id, format_thread_preview, is_raw_numeric_id, normalize_avatar_url,
+    normalize_ts_ms, parse_ws_event, pick_str, WsParsedAction,
 };
 use zalo_core::chat::threads;
 use zalo_core::chat::{ChatFolderDto, MessageDto, ThreadDto, ThreadKind};
@@ -695,6 +696,420 @@ pub(crate) fn ws_message_fallback_title(msg: &MessageDto) -> Option<&str> {
     Some(trimmed)
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct WsRecalledOutcome {
+    pub canonical_tid: String,
+    pub canonical_mid: String,
+    pub updated_msg: Option<MessageDto>,
+    pub orphans: Vec<String>,
+    pub threads_touched: bool,
+    pub gdrive_touched: bool,
+}
+
+pub(crate) fn apply_ws_recalled_action(
+    store: &MessageStore,
+    thread_id: &str,
+    msg_id: &str,
+    cli_msg_id: Option<&str>,
+) -> WsRecalledOutcome {
+    let keep_rec = store.get_keep_recalled_messages();
+    let pre_match = store
+        .get_message_by_ids(thread_id, msg_id, cli_msg_id)
+        .ok()
+        .flatten();
+    let mut orphans = Vec::new();
+    if !keep_rec {
+        let (cleanup_tid, cleanup_mid) = match pre_match.as_ref() {
+            Some(m) => (m.thread_id.as_str(), m.msg_id.as_str()),
+            None => (thread_id, msg_id),
+        };
+        if let Ok(paths) = store.cleanup_orphaned_media_for_msg(cleanup_tid, cleanup_mid) {
+            orphans.extend(paths);
+        }
+    }
+    let matched_id = store
+        .mark_recalled_by_any_id(thread_id, msg_id, cli_msg_id)
+        .ok()
+        .flatten();
+    let canonical_tid = pre_match
+        .as_ref()
+        .map(|m| m.thread_id.clone())
+        .unwrap_or_else(|| thread_id.to_string());
+    let canonical_mid = matched_id
+        .clone()
+        .unwrap_or_else(|| msg_id.to_string());
+    let (updated_msg, threads_touched, gdrive_touched) = if let Some(ref mid) = matched_id {
+        let updated = store.get_message(&canonical_tid, mid).ok().flatten();
+        (updated, !keep_rec, true)
+    } else {
+        (None, false, false)
+    };
+    WsRecalledOutcome {
+        canonical_tid,
+        canonical_mid,
+        updated_msg,
+        orphans,
+        threads_touched,
+        gdrive_touched,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WsDeletedOutcome {
+    pub deleted_events: Vec<(String, String)>,
+    pub updated_msgs: Vec<MessageDto>,
+    pub active_sync_remaining: Option<(String, Vec<MessageDto>)>,
+    pub orphans: Vec<String>,
+    pub threads_touched: bool,
+    pub gdrive_touched: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_ws_deleted_action(
+    store: &MessageStore,
+    thread_id: &str,
+    msg_id: Option<&str>,
+    cli_msg_id: Option<&str>,
+    for_everyone: bool,
+    delete_before_ts: Option<i64>,
+    active_thread_id: Option<&str>,
+) -> WsDeletedOutcome {
+    let mut out = WsDeletedOutcome::default();
+    if let Some(before_ts) = delete_before_ts {
+        let cutoff_norm = normalize_ts_ms(before_ts);
+        let active_matches = active_thread_id.is_some_and(|cur| {
+            cur == thread_id
+                || (!clean_group_id(cur).is_empty()
+                    && clean_group_id(cur) == clean_group_id(thread_id))
+        });
+        let removed_active_ids: Vec<(String, String)> = if active_matches {
+            let cur_tid = active_thread_id.unwrap_or(thread_id);
+            store
+                .load_messages_before(cur_tid, None, None, 200)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| normalize_ts_ms(m.ts) <= cutoff_norm)
+                .map(|m| (m.thread_id, m.msg_id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Ok(deleted_count) = store.delete_messages_up_to_ts(thread_id, before_ts) {
+            out.threads_touched = true;
+            if deleted_count > 0 {
+                out.gdrive_touched = true;
+            }
+            out.deleted_events.extend(removed_active_ids);
+            if active_matches {
+                let cur_tid = active_thread_id.unwrap_or(thread_id);
+                if let Ok(remaining) = store.load_messages_before(cur_tid, None, None, 50) {
+                    out.active_sync_remaining = Some((cur_tid.to_string(), remaining));
+                }
+            }
+        }
+        return out;
+    }
+
+    if msg_id.is_some() || cli_msg_id.is_some() {
+        let lookup_mid = msg_id.unwrap_or("");
+        let pre_match = store
+            .get_message_by_ids(thread_id, lookup_mid, cli_msg_id)
+            .ok()
+            .flatten();
+        if let Some(ref existing) = pre_match {
+            if let Ok(paths) =
+                store.cleanup_orphaned_media_for_msg(&existing.thread_id, &existing.msg_id)
+            {
+                out.orphans.extend(paths);
+            }
+        }
+        let matched = store
+            .delete_message_by_any_id(thread_id, msg_id, cli_msg_id, for_everyone)
+            .ok()
+            .flatten();
+        let canonical_tid = pre_match
+            .as_ref()
+            .map(|m| m.thread_id.clone())
+            .unwrap_or_else(|| thread_id.to_string());
+        if let Some(matched_id) = matched {
+            out.threads_touched = true;
+            out.gdrive_touched = true;
+            if for_everyone {
+                if let Ok(Some(tombstoned)) =
+                    store.get_message_by_ids(&canonical_tid, &matched_id, cli_msg_id)
+                {
+                    out.updated_msgs.push(tombstoned);
+                } else {
+                    out.deleted_events.push((canonical_tid, matched_id));
+                }
+            } else {
+                out.deleted_events.push((canonical_tid, matched_id));
+            }
+        } else if let Some(raw_mid) = msg_id {
+            let trimmed = raw_mid.trim();
+            if !trimmed.is_empty() && trimmed != "0" {
+                out.threads_touched = true;
+                out.deleted_events.push((canonical_tid, trimmed.to_string()));
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WsThreadSyncOutcome {
+    pub social_events: Vec<SocialWsEventDto>,
+    pub alias_updates: Vec<(String, String)>,
+    pub threads_touched: bool,
+    pub resync_archived: bool,
+}
+
+fn parse_sync_i64(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+fn clean_sync_conv_id(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = t.strip_prefix("group_") {
+        return rest.trim().to_string();
+    }
+    if let Some(rest) = t
+        .strip_prefix('g')
+        .or_else(|| t.strip_prefix('G'))
+        .or_else(|| t.strip_prefix('u'))
+        .or_else(|| t.strip_prefix('U'))
+    {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return rest.to_string();
+        }
+    }
+    t.to_string()
+}
+
+fn extract_sync_ids_from_value(val: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(arr) = val.as_array() else {
+        return out;
+    };
+    let id_keys = [
+        "id",
+        "convId",
+        "conversId",
+        "threadId",
+        "uid",
+        "grid",
+        "userId",
+        "groupId",
+    ];
+    for entry in arr {
+        let candidate = match entry {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            serde_json::Value::Object(_) => pick_str(entry, &id_keys),
+            _ => None,
+        };
+        if let Some(raw) = candidate {
+            let cleaned = clean_sync_conv_id(&raw);
+            if !cleaned.is_empty()
+                && cleaned != "0"
+                && cleaned != "-1"
+                && !out.iter().any(|x| x == &cleaned)
+            {
+                out.push(cleaned);
+            }
+        }
+    }
+    out
+}
+
+fn resolve_stored_thread_id(store: &MessageStore, tid: &str) -> String {
+    let clean = tid.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    if store.get_thread_kind(clean).ok().flatten().is_some() {
+        return clean.to_string();
+    }
+    if !clean.starts_with('g') {
+        let prefixed = format!("g{clean}");
+        if store.get_thread_kind(&prefixed).ok().flatten().is_some() {
+            return prefixed;
+        }
+    }
+    clean.to_string()
+}
+
+pub(crate) fn apply_ws_thread_sync_action(
+    store: &MessageStore,
+    kind: &str,
+    thread_ids: &[String],
+    payload: &serde_json::Value,
+    now_ms: i64,
+) -> WsThreadSyncOutcome {
+    let mut out = WsThreadSyncOutcome {
+        threads_touched: true,
+        ..Default::default()
+    };
+    let k = kind.trim();
+    if k == "group" || k.starts_with("group_") {
+        let group_name = pick_str(payload, &["groupName", "name"]).unwrap_or_default();
+        let group_avatar = pick_str(payload, &["fullAvt", "avt", "avatar"])
+            .map(|u| normalize_avatar_url(&u))
+            .unwrap_or_default();
+        for tid in thread_ids {
+            let resolved = resolve_stored_thread_id(store, tid);
+            if resolved.is_empty() {
+                continue;
+            }
+            if !group_name.is_empty() || !group_avatar.is_empty() {
+                let _ = store.upsert_thread_profile_meta(&resolved, &group_name, &group_avatar);
+            }
+            out.social_events.push(SocialWsEventDto {
+                kind: "group_updated".to_string(),
+                thread_id: Some(resolved),
+                user_id: None,
+                self_removed: false,
+            });
+        }
+        return out;
+    }
+
+    match k {
+        "pinned_convers" => {
+            let action = payload
+                .get("action")
+                .or_else(|| payload.get("actionType"))
+                .and_then(parse_sync_i64);
+            if let Some(pinned) = match action {
+                Some(1) => Some(true),
+                Some(2) => Some(false),
+                _ => None,
+            } {
+                for tid in thread_ids {
+                    let resolved = resolve_stored_thread_id(store, tid);
+                    if !resolved.is_empty() {
+                        let _ = store.set_thread_pinned(&resolved, pinned);
+                    }
+                }
+            }
+        }
+        "mute_set" | "mute_unset" | "mute" => {
+            let muted_opt = match k {
+                "mute_set" => Some(true),
+                "mute_unset" => Some(false),
+                _ => match payload.get("act").and_then(|v| v.as_str()) {
+                    Some("set") => Some(true),
+                    Some("unset") => Some(false),
+                    _ => None,
+                },
+            };
+            if let Some(muted) = muted_opt {
+                let muted_until_ts = if muted {
+                    payload
+                        .get("endTime")
+                        .or_else(|| payload.get("muteUntil"))
+                        .and_then(parse_sync_i64)
+                        .filter(|&ts| ts > 0)
+                        .map(normalize_ts_ms)
+                        .or_else(|| {
+                            payload
+                                .get("duration")
+                                .and_then(parse_sync_i64)
+                                .filter(|&d| d > 0)
+                                .map(|d| now_ms.saturating_add(d.saturating_mul(1000)))
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                for tid in thread_ids {
+                    let resolved = resolve_stored_thread_id(store, tid);
+                    if !resolved.is_empty() {
+                        let _ = store.set_thread_muted_until(&resolved, muted, muted_until_ts);
+                    }
+                }
+            }
+        }
+        "archived_chat" => {
+            let sub = payload
+                .get("act")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let action = payload.get("action").and_then(parse_sync_i64);
+            let archived_opt = if sub == "add" || action == Some(1) {
+                Some(true)
+            } else if matches!(sub.as_str(), "remove" | "delete") || action == Some(2) {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(archived) = archived_opt {
+                for tid in thread_ids {
+                    let resolved = resolve_stored_thread_id(store, tid);
+                    if !resolved.is_empty() {
+                        let _ = store.set_thread_archived(&resolved, archived);
+                    }
+                }
+            } else if sub == "update" || payload.get("items").is_some() {
+                // Per Zalo PC 26.11.12 (`ArchivedChatManager.handleEventupdate`), `act: "update"`
+                // signals a version bump and triggers `GET /api/archivedchat/list` to fetch the
+                // authoritative archived conversation set.
+                out.resync_archived = true;
+            }
+        }
+        "hidden_chat" => {
+            for key in ["add_items", "addItems"] {
+                if let Some(val) = payload.get(key) {
+                    for tid in extract_sync_ids_from_value(val) {
+                        let resolved = resolve_stored_thread_id(store, &tid);
+                        if !resolved.is_empty() {
+                            let _ = store.set_thread_hidden(&resolved, true);
+                        }
+                    }
+                }
+            }
+            for key in ["del_items", "delItems"] {
+                if let Some(val) = payload.get(key) {
+                    for tid in extract_sync_ids_from_value(val) {
+                        let resolved = resolve_stored_thread_id(store, &tid);
+                        if !resolved.is_empty() {
+                            let _ = store.set_thread_hidden(&resolved, false);
+                        }
+                    }
+                }
+            }
+        }
+        "alias" | "profile" => {
+            let name =
+                pick_str(payload, &["alias", "displayName", "zaloName", "name"]).unwrap_or_default();
+            let avatar = pick_str(payload, &["avatar", "avt", "fullAvt"])
+                .map(|u| normalize_avatar_url(&u))
+                .unwrap_or_default();
+            if !name.is_empty() || !avatar.is_empty() {
+                for tid in thread_ids {
+                    let resolved = resolve_stored_thread_id(store, tid);
+                    if resolved.is_empty() {
+                        continue;
+                    }
+                    let _ = store.upsert_thread_profile_meta(&resolved, &name, &avatar);
+                    if !name.is_empty() && !is_raw_numeric_uid_like(&name) {
+                        out.alias_updates.push((resolved, name.clone()));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn restart_ws_worker(
     app: AppHandle,
@@ -782,6 +1197,16 @@ pub(crate) async fn restart_ws_worker(
                                     file_id, file_url,
                                 );
                             }
+                            WsParsedAction::PhotoUploadDone(photo_ev) => {
+                                zalo_core::chat::messaging::notify_async_photo_done(
+                                    photo_ev.clone(),
+                                );
+                            }
+                            WsParsedAction::VoiceUploadDone(voice_ev) => {
+                                zalo_core::chat::messaging::notify_async_voice_done(
+                                    voice_ev.clone(),
+                                );
+                            }
                             WsParsedAction::Read {
                                 thread_id,
                                 is_unread,
@@ -834,7 +1259,9 @@ pub(crate) async fn restart_ws_worker(
                     let mut poll_updated_events: Vec<(String, Option<i64>)> = Vec::new();
                     let mut poll_detail_refresh_jobs: Vec<(String, i64)> = Vec::new();
                     let mut self_removed_thread_ids: Vec<String> = Vec::new();
+                    let mut alias_cache_updates: Vec<(String, String)> = Vec::new();
                     let mut threads_touched = false;
+                    let mut resync_archived = false;
                     let mut gdrive_mutation_touched = false;
                     {
                         let mut store = store_arc.lock().await;
@@ -1207,23 +1634,111 @@ pub(crate) async fn restart_ws_worker(
                                         }
                                     }
                                 }
-                                WsParsedAction::Recalled { thread_id, msg_id } => {
-                                    let keep_rec = store.get_keep_recalled_messages();
-                                    if !keep_rec {
-                                        if let Ok(orphans) =
-                                            store.cleanup_orphaned_media_for_msg(&thread_id, &msg_id)
-                                        {
-                                            orphaned_media_paths.extend(orphans);
-                                        }
+                                WsParsedAction::Recalled {
+                                    thread_id,
+                                    msg_id,
+                                    cli_msg_id,
+                                } => {
+                                    let res = apply_ws_recalled_action(
+                                        &store,
+                                        &thread_id,
+                                        &msg_id,
+                                        cli_msg_id.as_deref(),
+                                    );
+                                    if !res.orphans.is_empty() {
+                                        orphaned_media_paths.extend(res.orphans);
                                     }
-                                    if let Ok(Some(updated)) =
-                                        store.mark_recalled(&thread_id, &msg_id)
-                                    {
+                                    if res.threads_touched {
+                                        threads_touched = true;
+                                    }
+                                    if res.gdrive_touched {
                                         gdrive_mutation_touched = true;
-                                        if !keep_rec {
-                                            threads_touched = true;
-                                        }
+                                    }
+                                    if let Some(updated) = res.updated_msg {
                                         let _ = app.emit("core://message-updated", &updated);
+                                        let _ = app.emit("core://message-recalled", &updated);
+                                    } else {
+                                        let _ = app.emit(
+                                            "core://message-recalled",
+                                            serde_json::json!({
+                                                "thread_id": res.canonical_tid,
+                                                "msg_id": res.canonical_mid,
+                                                "cli_msg_id": cli_msg_id,
+                                            }),
+                                        );
+                                    }
+                                }
+                                WsParsedAction::Deleted {
+                                    thread_id,
+                                    msg_id,
+                                    cli_msg_id,
+                                    for_everyone,
+                                    delete_before_ts,
+                                } => {
+                                    let res = apply_ws_deleted_action(
+                                        &store,
+                                        &thread_id,
+                                        msg_id.as_deref(),
+                                        cli_msg_id.as_deref(),
+                                        for_everyone,
+                                        delete_before_ts,
+                                        active_id.as_deref(),
+                                    );
+                                    if !res.orphans.is_empty() {
+                                        orphaned_media_paths.extend(res.orphans);
+                                    }
+                                    if res.threads_touched {
+                                        threads_touched = true;
+                                    }
+                                    if res.gdrive_touched {
+                                        gdrive_mutation_touched = true;
+                                    }
+                                    for updated in res.updated_msgs {
+                                        let _ = app.emit("core://message-updated", &updated);
+                                    }
+                                    for (del_tid, del_mid) in res.deleted_events {
+                                        let _ = app.emit(
+                                            "core://message-deleted",
+                                            serde_json::json!({
+                                                "thread_id": del_tid,
+                                                "msg_id": del_mid,
+                                            }),
+                                        );
+                                    }
+                                    if let Some((sync_tid, remaining)) = res.active_sync_remaining {
+                                        let _ = app.emit(
+                                            "core://thread-messages-synced",
+                                            ThreadMessagesSyncedPayload {
+                                                thread_id: sync_tid,
+                                                messages: remaining,
+                                                has_more: false,
+                                            },
+                                        );
+                                    }
+                                }
+                                WsParsedAction::ThreadSync {
+                                    kind,
+                                    thread_ids,
+                                    payload,
+                                } => {
+                                    let res = apply_ws_thread_sync_action(
+                                        &store,
+                                        &kind,
+                                        &thread_ids,
+                                        &payload,
+                                        chrono_now_ms(),
+                                    );
+                                    if res.threads_touched {
+                                        threads_touched = true;
+                                    }
+                                    if res.resync_archived {
+                                        resync_archived = true;
+                                    }
+                                    if !res.social_events.is_empty() {
+                                        social_events.extend(res.social_events);
+                                    }
+                                    if !res.alias_updates.is_empty() {
+                                        alias_cache_updates.extend(res.alias_updates);
                                     }
                                 }
                                 WsParsedAction::Reaction {
@@ -1277,8 +1792,16 @@ pub(crate) async fn restart_ws_worker(
                                 WsParsedAction::PollUpdated { thread_id, poll_id } => {
                                     poll_updated_events.push((thread_id, poll_id));
                                 }
-                                WsParsedAction::FileUploadDone { .. } => {}
+                                WsParsedAction::FileUploadDone { .. }
+                                | WsParsedAction::PhotoUploadDone(_)
+                                | WsParsedAction::VoiceUploadDone(_) => {}
                             }
+                        }
+                    }
+                    if !alias_cache_updates.is_empty() {
+                        let mut cache = ws_name_cache.lock().await;
+                        for (uid, name) in alias_cache_updates {
+                            cache.insert(uid, name);
                         }
                     }
                     if !self_removed_thread_ids.is_empty() {
@@ -1397,6 +1920,75 @@ pub(crate) async fn restart_ws_worker(
                                     }
                                 });
                             }
+                        }
+                    }
+                    if resync_archived {
+                        let expected_epoch = app
+                            .try_state::<AppState>()
+                            .map(|st| st.account.current_epoch());
+                        let sess_bg_opt = {
+                            let sess = sess_arc_for_ws.lock().await;
+                            if sess.is_authenticated() {
+                                Some(sess.clone_shallow())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(sess_bg) = sess_bg_opt {
+                            let app_bg = app.clone();
+                            let store_bg = store_arc.clone();
+                            tokio::spawn(async move {
+                                if let Ok(archived_ids) =
+                                    threads::fetch_archived_thread_ids(&sess_bg).await
+                                {
+                                    // Guard against logout / account switch before mutating SQLite store.
+                                    if let Some(exp) = expected_epoch {
+                                        let cur = app_bg
+                                            .try_state::<AppState>()
+                                            .map(|st| st.account.current_epoch());
+                                        if cur != Some(exp) {
+                                            return;
+                                        }
+                                    }
+                                    let archived_set: std::collections::HashSet<String> =
+                                        archived_ids.into_iter().collect();
+                                    let changed = {
+                                        let store = store_bg.lock().await;
+                                        if let Some(exp) = expected_epoch {
+                                            let cur = app_bg
+                                                .try_state::<AppState>()
+                                                .map(|st| st.account.current_epoch());
+                                            if cur != Some(exp) {
+                                                return;
+                                            }
+                                        }
+                                        let mut any_changed = false;
+                                        if let Ok(all_threads) =
+                                            store.list_threads(zalo_core::chat::FolderFilter::All)
+                                        {
+                                            for t in all_threads {
+                                                let should_archive = archived_set.contains(&t.id)
+                                                    || t.id
+                                                        .strip_prefix('g')
+                                                        .is_some_and(|bare| {
+                                                            archived_set.contains(bare)
+                                                        });
+                                                if t.is_archived != should_archive {
+                                                    let _ = store.set_thread_archived(
+                                                        &t.id,
+                                                        should_archive,
+                                                    );
+                                                    any_changed = true;
+                                                }
+                                            }
+                                        }
+                                        any_changed
+                                    };
+                                    if changed {
+                                        let _ = app_bg.emit("core://threads-updated", ());
+                                    }
+                                }
+                            });
                         }
                     }
                     if threads_touched {
@@ -1719,5 +2311,352 @@ pub(crate) fn open_message_store_with_recovery(db_path: &Path) -> MessageStore {
                     .expect("Failed to open fallback SQLite history database")
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use zalo_core::chat::FolderFilter;
+    use zalo_core::socket::{
+        WsEvent, CMD_CTRL_PUSH_CLEAR_REACT, CMD_CTRL_PUSH_CTRL, CMD_MAX_CONNECTION, CMD_PING,
+        CMD_REACTION_PULL_GROUP, CMD_REACTION_PUSH,
+    };
+
+    fn make_temp_store(prefix: &str) -> (PathBuf, MessageStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "teza_runtime_test_{prefix}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("history.db");
+        let store = MessageStore::open(&db_path).expect("open temp store");
+        (dir, store)
+    }
+
+    fn make_thread(id: &str, title: &str, kind: ThreadKind) -> ThreadDto {
+        ThreadDto {
+            id: id.to_string(),
+            title: title.to_string(),
+            avatar: String::new(),
+            kind,
+            last_preview: "preview".to_string(),
+            last_ts: 1_796_000_050_000,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+        }
+    }
+
+    fn make_msg(
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: Option<&str>,
+        text: &str,
+        ts: i64,
+    ) -> MessageDto {
+        MessageDto {
+            msg_id: msg_id.to_string(),
+            cli_msg_id: cli_msg_id.map(str::to_string),
+            thread_id: thread_id.to_string(),
+            sender_id: "peer-1".to_string(),
+            sender_name: "An".to_string(),
+            text: text.to_string(),
+            msg_type: "chat.text".to_string(),
+            ts,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: None,
+        }
+    }
+
+    #[test]
+    fn should_dispatch_ws_event_routes_zalo_pc_26_11_12_control_and_reaction_cmds() {
+        let mk = |cmd: u16| WsEvent {
+            cmd,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({}),
+        };
+        assert!(should_dispatch_ws_event(&mk(CMD_CTRL_PUSH_CTRL)));
+        assert!(should_dispatch_ws_event(&mk(CMD_REACTION_PULL_GROUP)));
+        assert!(should_dispatch_ws_event(&mk(CMD_REACTION_PUSH)));
+        assert!(should_dispatch_ws_event(&mk(CMD_CTRL_PUSH_CLEAR_REACT)));
+        // CMD_MAX_CONNECTION (3000) is intercepted inside `socket.rs` as `WsRunOutcome::Kicked`.
+        assert!(!should_dispatch_ws_event(&mk(CMD_MAX_CONNECTION)));
+        assert!(!should_dispatch_ws_event(&mk(CMD_PING)));
+    }
+
+    #[test]
+    fn apply_ws_recalled_action_matches_cli_msg_id_and_preserves_fallback() {
+        let (dir, mut store) = make_temp_store("ws_recalled");
+        store.set_keep_recalled_messages(false).unwrap();
+        store
+            .upsert_thread(&make_thread("t-rec", "Bình", ThreadKind::Direct))
+            .unwrap();
+        store
+            .upsert_message(&make_msg(
+                "t-rec",
+                "srv-9001",
+                Some("1796000010001"),
+                "Tin nhắn gốc",
+                1_796_000_010_000,
+            ))
+            .unwrap();
+
+        // Recall arrives carrying only cli_msg_id (server msg_id mismatched/unknown)
+        let res = apply_ws_recalled_action(
+            &store,
+            "t-rec",
+            "1796000010001",
+            Some("1796000010001"),
+        );
+        assert_eq!(res.canonical_tid, "t-rec");
+        assert_eq!(res.canonical_mid, "srv-9001");
+        assert!(res.threads_touched);
+        assert!(res.gdrive_touched);
+        let updated = res.updated_msg.expect("recalled row should be returned");
+        assert_eq!(updated.msg_id, "srv-9001");
+        assert!(updated.is_recalled);
+        assert_eq!(updated.text, "[Tin nhắn đã thu hồi]");
+
+        // Recall for a message not yet in store falls back cleanly to incoming msg_id
+        let missing = apply_ws_recalled_action(&store, "t-rec", "srv-unknown", Some("cli-x"));
+        assert_eq!(missing.canonical_mid, "srv-unknown");
+        assert!(missing.updated_msg.is_none());
+        assert!(!missing.gdrive_touched);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_ws_deleted_action_handles_cli_id_for_everyone_and_bulk_cutoff() {
+        let (dir, mut store) = make_temp_store("ws_deleted");
+        store
+            .upsert_thread(&make_thread("t-del", "Cường", ThreadKind::Direct))
+            .unwrap();
+        store
+            .upsert_messages_batch(&[
+                make_msg("t-del", "srv-1", Some("cli-1"), "Một", 1_796_000_010_000),
+                make_msg("t-del", "srv-2", Some("cli-2"), "Hai", 1_796_000_020_000),
+                make_msg("t-del", "srv-3", Some("cli-3"), "Ba", 1_796_000_030_000),
+                make_msg("t-del", "srv-4", Some("cli-4"), "Bốn", 1_796_000_040_000),
+            ])
+            .unwrap();
+
+        // 1. Delete single message for me by cli_msg_id
+        let d_me = apply_ws_deleted_action(
+            &store,
+            "t-del",
+            None,
+            Some("cli-3"),
+            false,
+            None,
+            Some("t-del"),
+        );
+        assert!(d_me.threads_touched);
+        assert!(d_me.gdrive_touched);
+        assert_eq!(
+            d_me.deleted_events,
+            vec![("t-del".to_string(), "srv-3".to_string())]
+        );
+        assert!(store.get_message("t-del", "srv-3").unwrap().is_none());
+
+        // 2. Delete single message for everyone by cli_msg_id
+        let d_all = apply_ws_deleted_action(
+            &store,
+            "t-del",
+            None,
+            Some("cli-4"),
+            true,
+            None,
+            Some("t-del"),
+        );
+        assert!(d_all.threads_touched);
+        assert!(d_all.deleted_events.is_empty());
+        assert_eq!(d_all.updated_msgs.len(), 1);
+        assert_eq!(d_all.updated_msgs[0].msg_id, "srv-4");
+        assert!(d_all.updated_msgs[0].is_recalled);
+        assert_eq!(d_all.updated_msgs[0].text, "[Tin nhắn đã bị xóa]");
+        let saved_m4 = store.get_message("t-del", "srv-4").unwrap().unwrap();
+        assert!(saved_m4.is_recalled);
+        assert_eq!(saved_m4.text, "[Tin nhắn đã bị xóa]");
+
+        // 3. Bulk conversation clear up to ts <= 1_796_000_020_000 while active
+        let bulk = apply_ws_deleted_action(
+            &store,
+            "t-del",
+            None,
+            None,
+            false,
+            Some(1_796_000_020_000),
+            Some("t-del"),
+        );
+        assert!(bulk.threads_touched);
+        assert!(bulk.gdrive_touched);
+        assert_eq!(bulk.deleted_events.len(), 2);
+        assert!(store.get_message("t-del", "srv-1").unwrap().is_none());
+        assert!(store.get_message("t-del", "srv-2").unwrap().is_none());
+        let (sync_tid, remaining) = bulk
+            .active_sync_remaining
+            .expect("active thread should emit synced remaining messages");
+        assert_eq!(sync_tid, "t-del");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].msg_id, "srv-4");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_ws_thread_sync_action_updates_group_pin_mute_hidden_and_alias() {
+        let (dir, mut store) = make_temp_store("ws_thread_sync");
+        store
+            .upsert_thread(&make_thread("1001", "Peer", ThreadKind::Direct))
+            .unwrap();
+        store
+            .upsert_thread(&make_thread("2002", "Nhóm cũ", ThreadKind::Group))
+            .unwrap();
+
+        // Group update emits `group_updated` social event + patches inline name
+        let g_out = apply_ws_thread_sync_action(
+            &store,
+            "group_update",
+            &["2002".to_string()],
+            &json!({ "groupId": "2002", "groupName": "Nhóm mới" }),
+            1_796_000_100_000,
+        );
+        assert!(g_out.threads_touched);
+        assert_eq!(
+            g_out.social_events,
+            vec![SocialWsEventDto {
+                kind: "group_updated".to_string(),
+                thread_id: Some("2002".to_string()),
+                user_id: None,
+                self_removed: false,
+            }]
+        );
+        let threads_after_group = store.list_threads(FolderFilter::All).unwrap();
+        let g2 = threads_after_group.iter().find(|t| t.id == "2002").unwrap();
+        assert_eq!(g2.title, "Nhóm mới");
+
+        let now = chrono_now_ms();
+        // Pin + Mute + Hidden + Alias
+        let _ = apply_ws_thread_sync_action(
+            &store,
+            "pinned_convers",
+            &["1001".to_string()],
+            &json!({ "action": 1 }),
+            now,
+        );
+        let _ = apply_ws_thread_sync_action(
+            &store,
+            "mute_set",
+            &["1001".to_string()],
+            &json!({ "duration": 3600 }),
+            now,
+        );
+        let _ = apply_ws_thread_sync_action(
+            &store,
+            "hidden_chat",
+            &["1001".to_string(), "2002".to_string()],
+            &json!({ "add_items": ["u1001"], "del_items": ["g2002"] }),
+            now,
+        );
+        let alias_out = apply_ws_thread_sync_action(
+            &store,
+            "alias",
+            &["1001".to_string()],
+            &json!({ "userId": "1001", "alias": "Bạn thân" }),
+            now,
+        );
+        assert_eq!(
+            alias_out.alias_updates,
+            vec![("1001".to_string(), "Bạn thân".to_string())]
+        );
+
+        let threads = store.list_threads(FolderFilter::All).unwrap();
+        let t1 = threads.iter().find(|t| t.id == "1001").unwrap();
+        assert!(t1.is_pinned);
+        assert!(t1.is_muted);
+        assert_eq!(t1.muted_until_ts, now + 3_600_000);
+        assert!(t1.is_hidden);
+        assert_eq!(t1.title, "Bạn thân");
+
+        let _ = apply_ws_thread_sync_action(
+            &store,
+            "mute_unset",
+            &["1001".to_string()],
+            &json!({}),
+            now + 1000,
+        );
+        let threads_after = store.list_threads(FolderFilter::All).unwrap();
+        let t1_after = threads_after.iter().find(|t| t.id == "1001").unwrap();
+        assert!(!t1_after.is_muted);
+        assert_eq!(t1_after.muted_until_ts, 0);
+
+        // `archived_chat` with `act: "update"` signals background full archived-list resync.
+        let arch_update = apply_ws_thread_sync_action(
+            &store,
+            "archived_chat",
+            &["1001".to_string()],
+            &json!({ "act": "update", "version": 42, "items": [{ "id": "1001", "type": 0 }] }),
+            now + 2000,
+        );
+        assert!(arch_update.resync_archived);
+        assert!(arch_update.threads_touched);
+
+        // `apply_ws_deleted_action` with `for_everyone = true` tombstones row & emits `updated_msgs`
+        // rather than `deleted_events`, keeping live UI consistent with persisted tombstone.
+        let msg_fe = MessageDto {
+            msg_id: "srv-fe-1".into(),
+            cli_msg_id: Some("cli-fe-1".into()),
+            thread_id: "1001".into(),
+            sender_id: "1001".into(),
+            sender_name: "Peer".into(),
+            text: "secret".into(),
+            msg_type: "chat.text".into(),
+            ts: now + 3000,
+            is_outgoing: false,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: vec![],
+            attachment_url: None,
+            attachment_name: None,
+        };
+        store.upsert_message(&msg_fe).unwrap();
+        let del_fe = apply_ws_deleted_action(
+            &store,
+            "1001",
+            Some("srv-fe-1"),
+            Some("cli-fe-1"),
+            true,
+            None,
+            Some("1001"),
+        );
+        assert!(del_fe.deleted_events.is_empty());
+        assert_eq!(del_fe.updated_msgs.len(), 1);
+        assert!(del_fe.updated_msgs[0].is_recalled);
+        assert_eq!(del_fe.updated_msgs[0].msg_id, "srv-fe-1");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

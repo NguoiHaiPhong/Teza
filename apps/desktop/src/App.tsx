@@ -273,11 +273,15 @@ import {
   collectRevocableAttachmentUrls,
   diffRevocableAttachmentUrls,
   findOutboxEntry,
+  generateStableClientId,
   getOutboxMessages,
+  isDuplicateClientIdError,
+  isRetryableAttachmentError,
   isRetryableAttachmentSendError,
   isRevocableBlobUrl,
   markOutboxFailed,
   mergeOutboxIntoMessages,
+  reconcileOutboxWithIncomingMessage,
   removeOutboxEntriesForThread,
   removeOutboxEntry,
   removeStagedAttachmentAt,
@@ -287,6 +291,10 @@ import {
   upsertOutboxEntry,
   type OutboxByThread,
 } from "./utils/outboxState";
+import {
+  decodeBase64DataUrl,
+  normalizePhotoBytesForUpload,
+} from "./utils/imageNormalize";
 import {
   DEFAULT_SHARE_FILE_LIMITS,
   normalizeShareFileLimits,
@@ -921,6 +929,11 @@ export default function App() {
   const groupMembersCacheRef = useRef<Record<string, ThreadMemberDto[]>>(groupMembersCache);
   const pendingAttachmentsRef = useRef<PendingAttachment[]>(pendingAttachments);
   const outboxByThreadRef = useRef<OutboxByThread>(outboxByThread);
+  const reconciledOutboxIdsRef = useRef<Set<string>>(new Set());
+  const reconciledOutboxTimersRef = useRef<Map<string, number>>(new Map());
+  const persistLocalThreadLinkRef = useRef<
+    (msgId: string, rootMsgId: string, replaceTempId?: string) => void
+  >(() => undefined);
   const outboxSeqRef = useRef(0);
   const lastOptimisticTsRef = useRef(0);
   const aiChatOpenRef = useRef(aiChatOpen);
@@ -995,13 +1008,19 @@ export default function App() {
     (
       att: PendingAttachment,
       caption: string,
-      opts?: { threadId?: string; rootMsgId?: string },
+      opts?: {
+        threadId?: string;
+        rootMsgId?: string;
+        clientId?: number;
+        normalizedBytes?: Uint8Array;
+        normalizedFileName?: string;
+      },
     ) => Promise<MessageDto | false>
   >(async () => false);
   const handleSendGifRef = useRef<
     (
       gif: GifItem,
-      opts?: { threadId?: string; rootMsgId?: string },
+      opts?: { threadId?: string; rootMsgId?: string; clientId?: number },
     ) => Promise<MessageDto | false>
   >(async () => false);
   const progressiveEscStateRef = useRef({
@@ -1169,6 +1188,27 @@ export default function App() {
   const commitOutbox = useCallback((next: OutboxByThread) => {
     outboxByThreadRef.current = next;
     setOutboxByThread(next);
+  }, []);
+
+  const markOutboxReconciled = useCallback((tempId: string) => {
+    reconciledOutboxIdsRef.current.add(tempId);
+    const prevTimer = reconciledOutboxTimersRef.current.get(tempId);
+    if (prevTimer !== undefined) {
+      window.clearTimeout(prevTimer);
+    }
+    const timerId = window.setTimeout(() => {
+      reconciledOutboxIdsRef.current.delete(tempId);
+      reconciledOutboxTimersRef.current.delete(tempId);
+    }, 120_000);
+    reconciledOutboxTimersRef.current.set(tempId, timerId);
+  }, []);
+
+  const clearReconciledOutboxTracking = useCallback(() => {
+    for (const timerId of reconciledOutboxTimersRef.current.values()) {
+      window.clearTimeout(timerId);
+    }
+    reconciledOutboxTimersRef.current.clear();
+    reconciledOutboxIdsRef.current.clear();
   }, []);
 
   const replacePendingAttachments = useCallback((next: PendingAttachment[]) => {
@@ -2416,6 +2456,7 @@ export default function App() {
         URL.revokeObjectURL(entry.attachment.ownedPreviewUrl);
       }
     }
+    clearReconciledOutboxTracking();
     commitOutbox({});
     setThreadDetails(null);
     setGroupMembersCache({});
@@ -4172,6 +4213,43 @@ export default function App() {
         }),
         listen<MessageDto>("core://message-new", (ev) => {
           const msg = ev.payload;
+          if (msg.is_live === true && msg.ts > 1_000_000_000_000) {
+            serverClockOffsetMsRef.current = msg.ts - Date.now();
+          }
+          let reconciledTempId: string | null = null;
+          const alreadyInActiveMessages =
+            msg.thread_id === selectedIdRef.current &&
+            messagesRef.current.some((m) => m.msg_id === msg.msg_id);
+          if (msg.is_outgoing && !alreadyInActiveMessages) {
+            const threadOutbox = outboxByThreadRef.current[msg.thread_id];
+            if (threadOutbox && threadOutbox.length > 0) {
+              const rec = reconcileOutboxWithIncomingMessage(
+                threadOutbox,
+                msg,
+                serverClockOffsetMsRef.current,
+              );
+              if (rec.matchedEntry) {
+                reconciledTempId = rec.matchedEntry.msg.msg_id;
+                markOutboxReconciled(reconciledTempId);
+                const nextOutbox: OutboxByThread = { ...outboxByThreadRef.current };
+                if (rec.entries.length === 0) {
+                  delete nextOutbox[msg.thread_id];
+                } else {
+                  nextOutbox[msg.thread_id] = rec.entries;
+                }
+                commitOutbox(nextOutbox);
+                const rootId =
+                  rec.matchedEntry.attachment?.rootMsgId ?? rec.matchedEntry.gif?.rootMsgId;
+                if (rootId) {
+                  persistLocalThreadLinkRef.current(msg.msg_id, rootId, reconciledTempId);
+                }
+                const ownedUrl = rec.matchedEntry.attachment?.ownedPreviewUrl;
+                if (isRevocableBlobUrl(ownedUrl) && msg.attachment_url !== ownedUrl) {
+                  window.setTimeout(() => URL.revokeObjectURL(ownedUrl), 800);
+                }
+              }
+            }
+          }
           const matchedThread = threadsRef.current.find((t) => t.id === msg.thread_id);
           const hasThread = Boolean(matchedThread);
           const isActiveThread = msg.thread_id === selectedIdRef.current;
@@ -4233,7 +4311,10 @@ export default function App() {
               setMessages((prev) =>
                 mergeOutboxIntoMessages(
                   msg.thread_id,
-                  upsertMsg(prev, msg),
+                  upsertMsg(
+                    reconciledTempId ? prev.filter((m) => m.msg_id !== reconciledTempId) : prev,
+                    msg,
+                  ),
                   outboxByThreadRef.current,
                 ),
               );
@@ -4289,9 +4370,6 @@ export default function App() {
                 }
               }
             }
-          }
-          if (msg.is_live === true && msg.ts > 1_000_000_000_000) {
-            serverClockOffsetMsRef.current = msg.ts - Date.now();
           }
           const isRecent = isMessageRecentForNotification(
             msg,
@@ -4461,6 +4539,42 @@ export default function App() {
           }, 250);
           pollRefreshTimersRef.current.set(pid, timerId);
         }),
+        listen<MessageDto | { thread_id?: string; msg_id?: string }>(
+          "core://message-recalled",
+          (ev) => {
+            const payload = ev.payload;
+            const tid = payload?.thread_id;
+            const mid = payload?.msg_id;
+            if (!tid || !mid) return;
+            if (tid === selectedIdRef.current) {
+              if ("ts" in payload && typeof payload.ts === "number") {
+                setMessages((prev) =>
+                  reconcileUpdatedMessage(prev, {
+                    ...(payload as MessageDto),
+                    is_recalled: true,
+                  }),
+                );
+              } else {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.msg_id === mid
+                      ? {
+                          ...m,
+                          is_recalled: true,
+                          text: "[Tin nhắn đã thu hồi]",
+                          attachment_url: null,
+                          attachment_name: null,
+                        }
+                      : m,
+                  ),
+                );
+              }
+              if (pinnedMsgIdsRef.current.has(mid)) {
+                void refreshPinnedMessages(tid);
+              }
+            }
+          },
+        ),
         listen<{ thread_id: string; msg_id: string }>("core://message-deleted", (ev) => {
           if (ev.payload.thread_id === selectedIdRef.current) {
             setMessages((prev) => prev.filter((m) => m.msg_id !== ev.payload.msg_id));
@@ -4855,6 +4969,7 @@ export default function App() {
         }
 
         if (
+          ev.kind === "group_updated" ||
           ev.kind === "group_member_removed" ||
           ev.kind === "group_member_joined" ||
           ev.kind === "group_admin_changed"
@@ -4869,9 +4984,11 @@ export default function App() {
             });
             if (gid === selectedIdRef.current) {
               setDetailsRefreshTick((n) => n + 1);
-            } else if (
-              ev.kind === "group_member_joined" &&
-              !threadsRef.current.some((item) => item.id === gid)
+            }
+            if (
+              ev.kind === "group_updated" ||
+              (ev.kind === "group_member_joined" &&
+                !threadsRef.current.some((item) => item.id === gid))
             ) {
               void refreshThreadsSilently();
             }
@@ -6749,6 +6866,12 @@ export default function App() {
           }
           setThreads((prev) => bumpThreadList(prev, msg, false));
         } catch (err) {
+          if (reconciledOutboxIdsRef.current.has(tempId)) {
+            if (selectedIdRef.current === targetThreadId) {
+              setMessages((prev) => prev.filter((m) => m.msg_id !== tempId));
+            }
+            return;
+          }
           const errMsg = String(err);
           const { next, updated } = markOutboxFailed(
             outboxByThreadRef.current,
@@ -6835,11 +6958,18 @@ export default function App() {
       removeLocalThreadLink(failedMsg.msg_id);
       setMessages((prev) => prev.filter((m) => m.msg_id !== failedMsg.msg_id));
 
+      const retryClientId = isDuplicateClientIdError(failedMsg.send_error)
+        ? generateStableClientId()
+        : removed?.clientId;
+
       if (removed?.attachment) {
         const savedAtt = removed.attachment;
         void handleSendAttachmentRef.current(savedAtt.att, savedAtt.caption, {
           threadId: failedMsg.thread_id,
           rootMsgId: savedAtt.rootMsgId,
+          clientId: retryClientId,
+          normalizedBytes: savedAtt.normalizedBytes,
+          normalizedFileName: savedAtt.normalizedFileName,
         });
         if (isRevocableBlobUrl(savedAtt.ownedPreviewUrl)) {
           URL.revokeObjectURL(savedAtt.ownedPreviewUrl);
@@ -6852,6 +6982,7 @@ export default function App() {
         void handleSendGifRef.current(savedGif.item, {
           threadId: failedMsg.thread_id,
           rootMsgId: savedGif.rootMsgId,
+          clientId: retryClientId,
         });
         return;
       }
@@ -7804,11 +7935,19 @@ export default function App() {
     });
   }, []);
 
+  persistLocalThreadLinkRef.current = persistLocalThreadLink;
+
   const handleSendAttachment = useCallback(
     async (
       att: PendingAttachment,
       caption: string,
-      opts?: { threadId?: string; rootMsgId?: string },
+      opts?: {
+        threadId?: string;
+        rootMsgId?: string;
+        clientId?: number;
+        normalizedBytes?: Uint8Array;
+        normalizedFileName?: string;
+      },
     ): Promise<MessageDto | false> => {
       const targetThreadId = opts?.threadId || selectedIdRef.current;
       if (!targetThreadId) return false;
@@ -7817,19 +7956,22 @@ export default function App() {
       setUnreadWatermarkTs(0);
       completeMarkReadForThread(targetThreadId);
 
+      const clientId = opts?.clientId ?? generateStableClientId();
       const tempId = `opt-att-${Date.now()}-${++outboxSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
+      const initialFileName = opts?.normalizedFileName || att.fileName;
       const ownedPreviewUrl =
         att.kind === "raw" && att.isImage ? URL.createObjectURL(att.file) : null;
       const optimistic: MessageDto = {
         msg_id: tempId,
+        cli_msg_id: String(clientId),
         thread_id: targetThreadId,
         sender_id: myProfileRef.current?.uid || "me",
         sender_name: "Bạn",
         text: att.isImage
           ? cleanCaption || "[Hình ảnh]"
           : cleanCaption
-            ? `[Tập tin] ${att.fileName}\n${cleanCaption}`
-            : `[Tập tin] ${att.fileName}`,
+            ? `[Tập tin] ${initialFileName}\n${cleanCaption}`
+            : `[Tập tin] ${initialFileName}`,
         msg_type: att.isImage ? "chat.photo" : "chat.file",
         ts: nextOptimisticTs(),
         is_outgoing: true,
@@ -7838,18 +7980,21 @@ export default function App() {
         quote: null,
         reactions: [],
         attachment_url: ownedPreviewUrl,
-        attachment_name: att.fileName,
+        attachment_name: initialFileName,
         send_status: "sending",
       };
 
       commitOutbox(
         upsertOutboxEntry(outboxByThreadRef.current, {
           msg: optimistic,
+          clientId,
           attachment: {
             att,
             caption,
             ownedPreviewUrl,
             rootMsgId: opts?.rootMsgId,
+            normalizedBytes: opts?.normalizedBytes,
+            normalizedFileName: opts?.normalizedFileName,
           },
         }),
       );
@@ -7871,14 +8016,14 @@ export default function App() {
           await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
           if (
             !authedRef.current ||
+            reconciledOutboxIdsRef.current.has(tempId) ||
             !findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)
           ) {
             return;
           }
-          const uploadId =
-            att.kind === "path"
-              ? `up-${Date.now()}-${++uploadSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`
-              : undefined;
+          const uploadId = `up-${Date.now()}-${++uploadSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
+          const stagedUploadRef: { stageId: string | null } = { stageId: null };
+          let uploadSucceeded = false;
           activeAttachmentUploadIdsRef.current.add(tempId);
           setActiveAttachmentUploadIds((prev) => {
             const next = new Set(prev);
@@ -7886,11 +8031,100 @@ export default function App() {
             return next;
           });
           try {
-            let cachedRawBytes: Uint8Array | null = null;
-            if (att.kind === "raw") {
-              cachedRawBytes = new Uint8Array(await att.file.arrayBuffer());
+            let activeClientId = clientId;
+            let cachedRawBytes: Uint8Array | null = opts?.normalizedBytes ?? null;
+            let effectiveFileName = opts?.normalizedFileName || att.fileName;
+            if (att.kind === "raw" && !cachedRawBytes) {
+              const rawBytes = new Uint8Array(await att.file.arrayBuffer());
+              if (att.isImage) {
+                const prepared = await normalizePhotoBytesForUpload(
+                  rawBytes,
+                  att.fileName,
+                  att.file.type,
+                );
+                cachedRawBytes = prepared.bytes;
+                effectiveFileName = prepared.fileName;
+              } else {
+                cachedRawBytes = rawBytes;
+                effectiveFileName = att.fileName;
+              }
               if (
                 !authedRef.current ||
+                reconciledOutboxIdsRef.current.has(tempId) ||
+                !findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)
+              ) {
+                return;
+              }
+              // Cache prepared bytes & filename on the outbox entry so manual retry skips re-encoding.
+              const curEntry = findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId);
+              if (curEntry?.attachment) {
+                commitOutbox(
+                  upsertOutboxEntry(outboxByThreadRef.current, {
+                    ...curEntry,
+                    msg: {
+                      ...curEntry.msg,
+                      attachment_name: effectiveFileName,
+                    },
+                    attachment: {
+                      ...curEntry.attachment,
+                      normalizedBytes: cachedRawBytes,
+                      normalizedFileName: effectiveFileName,
+                    },
+                  }),
+                );
+              }
+            } else if (
+              att.kind === "path" &&
+              att.isImage &&
+              !cachedRawBytes &&
+              !/\.gif$/i.test(att.fileName) &&
+              att.sizeBytes > 0 &&
+              att.sizeBytes <= 25 * 1024 * 1024
+            ) {
+              // Prepare oversized (>5 MiB / >2560px) or non-JPEG/PNG (.webp/.bmp/.jfif) photos
+              // selected from file picker / OS drag-drop via Canvas HD normalization; compliant
+              // JPEG/PNG files return `normalized: false` and keep streaming directly from disk.
+              try {
+                const dataUrl = await bridge.readAttachmentImageDataUrl(att.path);
+                const decoded = decodeBase64DataUrl(dataUrl);
+                if (decoded && decoded.bytes.byteLength > 0) {
+                  const prepared = await normalizePhotoBytesForUpload(
+                    decoded.bytes,
+                    att.fileName,
+                    decoded.mimeType,
+                  );
+                  if (prepared.normalized) {
+                    cachedRawBytes = prepared.bytes;
+                    effectiveFileName = prepared.fileName;
+                    const curEntry = findOutboxEntry(
+                      outboxByThreadRef.current,
+                      tempId,
+                      targetThreadId,
+                    );
+                    if (curEntry?.attachment) {
+                      commitOutbox(
+                        upsertOutboxEntry(outboxByThreadRef.current, {
+                          ...curEntry,
+                          msg: {
+                            ...curEntry.msg,
+                            attachment_name: effectiveFileName,
+                          },
+                          attachment: {
+                            ...curEntry.attachment,
+                            normalizedBytes: cachedRawBytes,
+                            normalizedFileName: effectiveFileName,
+                          },
+                        }),
+                      );
+                    }
+                  }
+                }
+              } catch {
+                // Best-effort: fall back to direct path upload if preview decode fails.
+              }
+              if (
+                !authedRef.current ||
+                reconciledOutboxIdsRef.current.has(tempId) ||
                 !findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)
               ) {
                 return;
@@ -7898,36 +8132,62 @@ export default function App() {
             }
             const msg = await runAttachmentSendWithAutoRetry(
               async (attempt) => {
-                if (att.kind === "path") {
+                if (att.kind === "path" && !cachedRawBytes) {
                   return bridge.sendAttachmentPath(
                     targetThreadId,
                     att.path,
                     caption,
                     attempt,
                     uploadId,
+                    activeClientId,
                   );
                 }
                 return bridge.sendRawAttachment(
                   targetThreadId,
-                  att.fileName,
+                  effectiveFileName,
                   cachedRawBytes!,
                   caption,
                   ownedPreviewUrl,
                   attempt,
+                  uploadId,
+                  activeClientId,
+                  stagedUploadRef,
                 );
               },
               {
                 maxRetries: ATTACHMENT_AUTO_RETRY_MAX,
                 isRetryable: (err) =>
-                  !(uploadId && cancelledUploadIdsRef.current.has(uploadId)) &&
+                  !reconciledOutboxIdsRef.current.has(tempId) &&
+                  !cancelledUploadIdsRef.current.has(uploadId) &&
                   !isUploadCancelledError(err) &&
                   !isRestrictedExtensionError(err) &&
                   isRetryableAttachmentSendError(err),
                 shouldContinue: () =>
                   authedRef.current &&
-                  !(uploadId && cancelledUploadIdsRef.current.has(uploadId)) &&
+                  !reconciledOutboxIdsRef.current.has(tempId) &&
+                  !cancelledUploadIdsRef.current.has(uploadId) &&
                   Boolean(findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)),
-                onBeforeRetry: (retryNumber, retryMax) => {
+                onBeforeRetry: (retryNumber, retryMax, err) => {
+                  if (isDuplicateClientIdError(err)) {
+                    activeClientId = generateStableClientId();
+                    const curEntry = findOutboxEntry(
+                      outboxByThreadRef.current,
+                      tempId,
+                      targetThreadId,
+                    );
+                    if (curEntry) {
+                      commitOutbox(
+                        upsertOutboxEntry(outboxByThreadRef.current, {
+                          ...curEntry,
+                          clientId: activeClientId,
+                          msg: {
+                            ...curEntry.msg,
+                            cli_msg_id: String(activeClientId),
+                          },
+                        }),
+                      );
+                    }
+                  }
                   const { next, updated } = updateOutboxRetryState(
                     outboxByThreadRef.current,
                     targetThreadId,
@@ -7948,7 +8208,26 @@ export default function App() {
                 },
               },
             );
+            uploadSucceeded = true;
             if (!authedRef.current) return;
+            if (reconciledOutboxIdsRef.current.has(tempId)) {
+              if (selectedIdRef.current === targetThreadId) {
+                setMessages((prev) =>
+                  mergeOutboxIntoMessages(
+                    targetThreadId,
+                    upsertMsg(
+                      prev.filter((m) => m.msg_id !== tempId),
+                      msg,
+                    ),
+                    outboxByThreadRef.current,
+                  ),
+                );
+              }
+              if (ownedPreviewUrl && msg.attachment_url !== ownedPreviewUrl) {
+                window.setTimeout(() => URL.revokeObjectURL(ownedPreviewUrl), 800);
+              }
+              return;
+            }
             const removedRes = removeOutboxEntry(
               outboxByThreadRef.current,
               tempId,
@@ -7983,8 +8262,17 @@ export default function App() {
               window.setTimeout(() => URL.revokeObjectURL(ownedPreviewUrl), 800);
             }
           } catch (err) {
+            if (reconciledOutboxIdsRef.current.has(tempId)) {
+              if (selectedIdRef.current === targetThreadId) {
+                setMessages((prev) => prev.filter((m) => m.msg_id !== tempId));
+              }
+              if (ownedPreviewUrl) {
+                window.setTimeout(() => URL.revokeObjectURL(ownedPreviewUrl), 800);
+              }
+              return;
+            }
             const wasCancelled =
-              Boolean(uploadId && cancelledUploadIdsRef.current.has(uploadId)) ||
+              cancelledUploadIdsRef.current.has(uploadId) ||
               isUploadCancelledError(err);
             if (wasCancelled) {
               const removedRes = removeOutboxEntry(
@@ -8029,10 +8317,13 @@ export default function App() {
               );
             }
           } finally {
-            if (uploadId) {
-              cancelledUploadIdsRef.current.delete(uploadId);
-              setActiveUploads((prev) => removeUploadProgress(prev, uploadId));
+            if (!uploadSucceeded && stagedUploadRef.stageId) {
+              const sid = stagedUploadRef.stageId;
+              stagedUploadRef.stageId = null;
+              void bridge.abortStagedRawUpload(sid);
             }
+            cancelledUploadIdsRef.current.delete(uploadId);
+            setActiveUploads((prev) => removeUploadProgress(prev, uploadId));
             activeAttachmentUploadIdsRef.current.delete(tempId);
             setActiveAttachmentUploadIds((prev) => {
               if (!prev.has(tempId)) return prev;
@@ -8095,7 +8386,7 @@ export default function App() {
   const handleSendGif = useCallback(
     async (
       gif: GifItem,
-      opts?: { threadId?: string; rootMsgId?: string },
+      opts?: { threadId?: string; rootMsgId?: string; clientId?: number },
     ): Promise<MessageDto | false> => {
       const targetThreadId = opts?.threadId || selectedIdRef.current;
       if (!targetThreadId) return false;
@@ -8104,9 +8395,11 @@ export default function App() {
       setUnreadWatermarkTs(0);
       completeMarkReadForThread(targetThreadId);
 
+      const clientId = opts?.clientId ?? generateStableClientId();
       const tempId = `opt-gif-${Date.now()}-${++outboxSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
       const optimistic: MessageDto = {
         msg_id: tempId,
+        cli_msg_id: String(clientId),
         thread_id: targetThreadId,
         sender_id: myProfileRef.current?.uid || "me",
         sender_name: "Bạn",
@@ -8126,6 +8419,7 @@ export default function App() {
       commitOutbox(
         upsertOutboxEntry(outboxByThreadRef.current, {
           msg: optimistic,
+          clientId,
           gif: {
             item: gif,
             rootMsgId: opts?.rootMsgId,
@@ -8148,6 +8442,7 @@ export default function App() {
           await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
           if (
             !authedRef.current ||
+            reconciledOutboxIdsRef.current.has(tempId) ||
             !findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)
           ) {
             return;
@@ -8159,14 +8454,39 @@ export default function App() {
             return next;
           });
           try {
+            let activeClientId = clientId;
             const msg = await runAttachmentSendWithAutoRetry(
-              async (attempt) => bridge.sendGif(targetThreadId, gif, "", attempt),
+              async (attempt) => bridge.sendGif(targetThreadId, gif, "", attempt, activeClientId),
               {
                 maxRetries: ATTACHMENT_AUTO_RETRY_MAX,
+                isRetryable: (err) =>
+                  !reconciledOutboxIdsRef.current.has(tempId) &&
+                  isRetryableAttachmentError(err),
                 shouldContinue: () =>
                   authedRef.current &&
+                  !reconciledOutboxIdsRef.current.has(tempId) &&
                   Boolean(findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)),
-                onBeforeRetry: (retryNumber, retryMax) => {
+                onBeforeRetry: (retryNumber, retryMax, err) => {
+                  if (isDuplicateClientIdError(err)) {
+                    activeClientId = generateStableClientId();
+                    const curEntry = findOutboxEntry(
+                      outboxByThreadRef.current,
+                      tempId,
+                      targetThreadId,
+                    );
+                    if (curEntry) {
+                      commitOutbox(
+                        upsertOutboxEntry(outboxByThreadRef.current, {
+                          ...curEntry,
+                          clientId: activeClientId,
+                          msg: {
+                            ...curEntry.msg,
+                            cli_msg_id: String(activeClientId),
+                          },
+                        }),
+                      );
+                    }
+                  }
                   const { next, updated } = updateOutboxRetryState(
                     outboxByThreadRef.current,
                     targetThreadId,
@@ -8188,6 +8508,21 @@ export default function App() {
               },
             );
             if (!authedRef.current) return;
+            if (reconciledOutboxIdsRef.current.has(tempId)) {
+              if (selectedIdRef.current === targetThreadId) {
+                setMessages((prev) =>
+                  mergeOutboxIntoMessages(
+                    targetThreadId,
+                    upsertMsg(
+                      prev.filter((m) => m.msg_id !== tempId),
+                      msg,
+                    ),
+                    outboxByThreadRef.current,
+                  ),
+                );
+              }
+              return;
+            }
             const removedRes = removeOutboxEntry(
               outboxByThreadRef.current,
               tempId,
@@ -8214,6 +8549,12 @@ export default function App() {
             setThreads((prev) => bumpThreadList(prev, msg, false));
             setDetailsRefreshTick((n) => n + 1);
           } catch (err) {
+            if (reconciledOutboxIdsRef.current.has(tempId)) {
+              if (selectedIdRef.current === targetThreadId) {
+                setMessages((prev) => prev.filter((m) => m.msg_id !== tempId));
+              }
+              return;
+            }
             const errMsg = String(err);
             const { next, updated } = markOutboxFailed(
               outboxByThreadRef.current,
@@ -8738,6 +9079,7 @@ export default function App() {
           URL.revokeObjectURL(entry.attachment.ownedPreviewUrl);
         }
       }
+      clearReconciledOutboxTracking();
       outboxByThreadRef.current = {};
     };
   }, []);
