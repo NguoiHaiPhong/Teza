@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use super::{
     compute_message_index_mask, fold_poll_dto, folder_aad, fts_delete_row_in_tx,
     fts_delete_thread_in_tx, fts_upsert_row_in_tx, merge_contact_card_attachment_name,
-    message_media_aad, msg_aad, parse_poll_dto_from_attachment_name, sched_aad, thread_aad,
-    translation_aad, MediaObjectRecord, MessageStore, MEDIA_LOCAL_STATE_MISSING,
+    message_media_aad, msg_aad, parse_poll_dto_from_attachment_name, sched_aad,
+    summaries_to_reaction_actors_map, thread_aad, translation_aad, MediaObjectRecord,
+    MessageStore, MEDIA_LOCAL_STATE_MISSING,
 };
 use crate::chat::parser::normalize_ts_ms;
 use crate::chat::{
@@ -993,7 +994,7 @@ impl MessageStore {
         } else {
             let probe_limit = limit_msgs.saturating_add(1) as i64;
             let mut msgs = self.query_messages(
-                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
                  FROM messages
                  WHERE ts >= ?1
                  ORDER BY ts ASC, thread_id ASC, msg_id ASC
@@ -1010,7 +1011,7 @@ impl MessageStore {
                             .map(|m| (m.thread_id.clone(), m.msg_id.clone()))
                             .collect();
                     let tie_msgs = self.query_messages(
-                        "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+                        "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
                          FROM messages
                          WHERE ts = ?1
                          ORDER BY thread_id ASC, msg_id ASC",
@@ -1055,7 +1056,8 @@ impl MessageStore {
             let mut stmt = self.conn.prepare(
                 "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing,
                         is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name,
-                        cli_msg_id, updated_ts
+                        cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url,
+                        reaction_actors_json, updated_ts
                  FROM messages
                  WHERE updated_ts > 0 AND updated_ts >= ?1
                  ORDER BY updated_ts ASC, thread_id ASC, msg_id ASC
@@ -1066,7 +1068,7 @@ impl MessageStore {
                 let mut out = Vec::new();
                 while let Some(row) = rows.next()? {
                     let dto = self.decrypt_raw_message_tuple(row)?;
-                    let upd_ts: i64 = row.get(15)?;
+                    let upd_ts: i64 = row.get(21)?;
                     out.push((dto, upd_ts));
                 }
                 out
@@ -1084,7 +1086,8 @@ impl MessageStore {
                     let mut tie_stmt = self.conn.prepare(
                         "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing,
                                 is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name,
-                                cli_msg_id, updated_ts
+                                cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url,
+                                reaction_actors_json, updated_ts
                          FROM messages
                          WHERE updated_ts = ?1
                          ORDER BY thread_id ASC, msg_id ASC",
@@ -1092,7 +1095,7 @@ impl MessageStore {
                     let mut tie_rows = tie_stmt.query(params![boundary_upd])?;
                     while let Some(row) = tie_rows.next()? {
                         let dto = self.decrypt_raw_message_tuple(row)?;
-                        let upd_ts: i64 = row.get(15)?;
+                        let upd_ts: i64 = row.get(21)?;
                         if existing_at_boundary.insert((dto.thread_id.clone(), dto.msg_id.clone())) {
                             mut_rows.push((dto, upd_ts));
                         }
@@ -1930,6 +1933,12 @@ impl MessageStore {
             attachment_url: Option<String>,
             attachment_name: Option<String>,
             cli_msg_id: String,
+            mentions_json: String,
+            group_layout_id: String,
+            urgency: i64,
+            duration_ms: i64,
+            thumb_url: String,
+            reaction_actors_json: String,
         }
         let keep_recalled = Self::get_keep_recalled_in_tx(&tx);
         let mut applied_count = 0usize;
@@ -1970,7 +1979,8 @@ impl MessageStore {
                 .unwrap_or("");
             let existing: Option<ExistingMsgMeta> = tx
                 .query_row(
-                    "SELECT is_recalled, is_pinned, msg_type, sender_name, ts, text, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+                    "SELECT is_recalled, is_pinned, msg_type, sender_name, ts, text, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id,
+                            mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
                      FROM messages
                      WHERE thread_id = ?1 AND msg_id = ?2
                      LIMIT 1",
@@ -1988,10 +1998,32 @@ impl MessageStore {
                             attachment_url: r.get(8)?,
                             attachment_name: r.get(9)?,
                             cli_msg_id: r.get(10).unwrap_or_default(),
+                            mentions_json: r.get(11).unwrap_or_default(),
+                            group_layout_id: r.get(12).unwrap_or_default(),
+                            urgency: r.get(13).unwrap_or(0),
+                            duration_ms: r.get(14).unwrap_or(0),
+                            thumb_url: r.get(15).unwrap_or_default(),
+                            reaction_actors_json: r.get(16).unwrap_or_default(),
                         })
                     },
                 )
                 .optional()?;
+
+            let incoming_group_layout_id = m
+                .group_layout_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "0")
+                .unwrap_or("");
+            let incoming_urgency = i64::from(m.urgency);
+            let incoming_duration_ms = m.duration_ms.unwrap_or(0) as i64;
+            let incoming_thumb_plain = m
+                .thumb_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
+            let incoming_actors_map = summaries_to_reaction_actors_map(&m.reaction_actors);
 
             match existing {
                 None => {
@@ -2042,9 +2074,40 @@ impl MessageStore {
                     } else {
                         self.cipher.encrypt_opt(&aad, m.attachment_name.as_deref())?
                     };
+                    let enc_mentions = if wipe_recalled || m.mentions.is_empty() {
+                        String::new()
+                    } else {
+                        let mj = serde_json::to_string(&m.mentions)
+                            .unwrap_or_else(|_| "[]".to_string());
+                        self.cipher.encrypt_str(&aad, &mj)?
+                    };
+                    let enc_thumb = if wipe_recalled || incoming_thumb_plain.is_empty() {
+                        String::new()
+                    } else {
+                        self.cipher.encrypt_str(&aad, incoming_thumb_plain)?
+                    };
+                    let enc_actors = if incoming_actors_map.is_empty() {
+                        String::new()
+                    } else {
+                        let aj = serde_json::to_string(&incoming_actors_map)
+                            .unwrap_or_else(|_| "{}".to_string());
+                        self.cipher.encrypt_str(&aad, &aj)?
+                    };
                     tx.execute(
-                        "INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, text_norm, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, updated_ts, index_mask)
-                         VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16)",
+                        "INSERT INTO messages (
+                             msg_id, thread_id, sender_id, sender_name, text, text_norm, msg_type, ts,
+                             is_outgoing, is_recalled, is_pinned, quote_json, reactions_json,
+                             attachment_url, attachment_name, cli_msg_id, updated_ts, index_mask,
+                             mentions_json, group_layout_id, urgency, duration_ms, thumb_url,
+                             reaction_actors_json
+                         )
+                         VALUES (
+                             ?1, ?2, ?3, ?4, ?5, '', ?6, ?7,
+                             ?8, ?9, ?10, ?11, ?12,
+                             ?13, ?14, ?15, 0, ?16,
+                             ?17, ?18, ?19, ?20, ?21,
+                             ?22
+                         )",
                         params![
                             m.msg_id,
                             m.thread_id,
@@ -2062,6 +2125,12 @@ impl MessageStore {
                             enc_att_name,
                             incoming_cli_msg_id,
                             insert_index_mask,
+                            enc_mentions,
+                            if wipe_recalled { "" } else { incoming_group_layout_id },
+                            if wipe_recalled { 0_i64 } else { incoming_urgency },
+                            if wipe_recalled { 0_i64 } else { incoming_duration_ms },
+                            enc_thumb,
+                            enc_actors,
                         ],
                     )?;
                     if !m.is_outgoing {
@@ -2103,7 +2172,8 @@ impl MessageStore {
                                 self.cipher.encrypt_str(&aad, "[Tin nhắn đã thu hồi]")?;
                             tx.execute(
                                 "UPDATE messages
-                                 SET is_recalled = 1, text = ?3, quote_json = NULL, attachment_url = NULL, attachment_name = NULL, index_mask = (index_mask & 64)
+                                 SET is_recalled = 1, text = ?3, quote_json = NULL, attachment_url = NULL, attachment_name = NULL,
+                                     mentions_json = '', thumb_url = '', index_mask = (index_mask & 64)
                                  WHERE thread_id = ?1 AND msg_id = ?2",
                                 params![m.thread_id, m.msg_id, enc_text],
                             )?;
@@ -2138,6 +2208,14 @@ impl MessageStore {
                         cur.attachment_name.is_none() && m.attachment_name.is_some();
                     let fill_cli_msg_id =
                         cur.cli_msg_id.trim().is_empty() && !incoming_cli_msg_id.is_empty();
+                    let fill_mentions =
+                        cur.mentions_json.trim().is_empty() && !m.mentions.is_empty();
+                    let fill_group_layout_id =
+                        cur.group_layout_id.trim().is_empty() && !incoming_group_layout_id.is_empty();
+                    let upgrade_urgency = incoming_urgency > cur.urgency;
+                    let fill_duration_ms = cur.duration_ms <= 0 && incoming_duration_ms > 0;
+                    let fill_thumb_url =
+                        cur.thumb_url.trim().is_empty() && !incoming_thumb_plain.is_empty();
                     let cur_reactions = self
                         .cipher
                         .decrypt_or_legacy(&aad, &cur.reactions_json)
@@ -2148,6 +2226,8 @@ impl MessageStore {
                     let incoming_reaction_total: u32 = m.reactions.iter().map(|r| r.count).sum();
                     let upgrade_reactions = (cur_reactions.is_empty() && !m.reactions.is_empty())
                         || incoming_reaction_total > cur_reaction_total;
+                    let upgrade_reaction_actors = !incoming_actors_map.is_empty()
+                        && (upgrade_reactions || cur.reaction_actors_json.trim().is_empty());
 
                     // Merge poll JSON updates monotonically for `chat.poll` messages.
                     let merged_poll_att_name: Option<String> = if m
@@ -2219,7 +2299,13 @@ impl MessageStore {
                         || fill_att_url
                         || fill_att_name
                         || upgrade_reactions
+                        || upgrade_reaction_actors
                         || fill_cli_msg_id
+                        || fill_mentions
+                        || fill_group_layout_id
+                        || upgrade_urgency
+                        || fill_duration_ms
+                        || fill_thumb_url
                         || merged_poll_att_name.is_some()
                         || merged_card_update.is_some()
                     {
@@ -2314,11 +2400,47 @@ impl MessageStore {
                         } else {
                             cur.cli_msg_id
                         };
+                        let new_mentions_json = if fill_mentions {
+                            let mj = serde_json::to_string(&m.mentions)
+                                .unwrap_or_else(|_| "[]".to_string());
+                            self.cipher.encrypt_str(&aad, &mj)?
+                        } else {
+                            cur.mentions_json
+                        };
+                        let new_group_layout_id = if fill_group_layout_id {
+                            incoming_group_layout_id.to_string()
+                        } else {
+                            cur.group_layout_id
+                        };
+                        let new_urgency = if upgrade_urgency {
+                            incoming_urgency
+                        } else {
+                            cur.urgency
+                        };
+                        let new_duration_ms = if fill_duration_ms {
+                            incoming_duration_ms
+                        } else {
+                            cur.duration_ms
+                        };
+                        let new_thumb_url = if fill_thumb_url {
+                            self.cipher.encrypt_str(&aad, incoming_thumb_plain)?
+                        } else {
+                            cur.thumb_url
+                        };
+                        let new_reaction_actors_json = if upgrade_reaction_actors {
+                            let aj = serde_json::to_string(&incoming_actors_map)
+                                .unwrap_or_else(|_| "{}".to_string());
+                            self.cipher.encrypt_str(&aad, &aj)?
+                        } else {
+                            cur.reaction_actors_json
+                        };
                         tx.execute(
                             "UPDATE messages
                              SET is_pinned = ?3, quote_json = ?4, reactions_json = ?5,
                                  attachment_url = ?6, attachment_name = ?7, cli_msg_id = ?8,
-                                 index_mask = ?9, msg_type = ?10, text = ?11
+                                 index_mask = ?9, msg_type = ?10, text = ?11,
+                                 mentions_json = ?12, group_layout_id = ?13, urgency = ?14,
+                                 duration_ms = ?15, thumb_url = ?16, reaction_actors_json = ?17
                              WHERE thread_id = ?1 AND msg_id = ?2",
                             params![
                                 m.thread_id,
@@ -2332,6 +2454,12 @@ impl MessageStore {
                                 new_index_mask,
                                 new_msg_type,
                                 new_text,
+                                new_mentions_json,
+                                new_group_layout_id,
+                                new_urgency,
+                                new_duration_ms,
+                                new_thumb_url,
+                                new_reaction_actors_json,
                             ],
                         )?;
                         if merged_card_update.is_some() {

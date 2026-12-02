@@ -1,4 +1,10 @@
-import type { GifItem, MessageDto, OutgoingMention, PendingAttachment } from "../types.ts";
+import type {
+  GifItem,
+  MessageDto,
+  OutgoingMention,
+  PendingAttachment,
+  PhotoAlbumBundle,
+} from "../types.ts";
 
 export const MAX_STAGED_ATTACHMENTS = 20;
 export const ATTACHMENT_AUTO_RETRY_MAX = 2;
@@ -156,6 +162,7 @@ export interface OutboxAttachmentPayload {
   rootMsgId?: string;
   normalizedBytes?: Uint8Array;
   normalizedFileName?: string;
+  album?: PhotoAlbumBundle | null;
 }
 
 export interface OutboxGifPayload {
@@ -168,6 +175,7 @@ export interface OutboxEntry {
   clientId?: number;
   quoteTarget?: MessageDto | null;
   mentions?: OutgoingMention[];
+  urgency?: number;
   attachment?: OutboxAttachmentPayload;
   gif?: OutboxGifPayload;
 }

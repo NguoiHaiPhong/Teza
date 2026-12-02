@@ -478,19 +478,30 @@ export function getDisplayBodyText(
 
   const t = (msg.msg_type || "").toLowerCase();
   const hasAtt = Boolean(msg.attachment_url || msg.attachment_name);
-  const isSticker = t.includes("sticker") || t === "5" || t === "35" || t === "36";
+  const isSticker = t.includes("sticker") || t === "4" || t === "13" || t === "35" || t === "36";
   if (isSticker && raw === "[Nhãn dán]") return "";
 
-  const isPhoto = t.includes("photo") || t === "2" || t.includes("gif");
-  const isVideo = t.includes("video") || t === "4" || t === "44";
-  const isVoice = t.includes("voice") || t === "3";
-  const isFile = t.includes("file") || t === "19" || t === "share.file";
+  const isPhoto =
+    t.includes("photo") ||
+    t === "2" ||
+    t === "11" ||
+    t === "32" ||
+    t.includes("doodle") ||
+    t === "5" ||
+    t === "37" ||
+    t.includes("gif") ||
+    t === "7" ||
+    t === "49";
+  const isVideo = t.includes("video") || t === "18" || t === "44";
+  const isVoice = t.includes("voice") || t === "3" || t === "31";
+  const isFile = t.includes("file") || t === "19" || t === "46" || t === "share.file";
   const isExternalLinkOrCard =
     t === "chat.link" ||
     t === "chat.link.new" ||
     t === "link" ||
     t === "link.preview" ||
     t === "38" ||
+    t === "40" ||
     t.endsWith(".link") ||
     t === "chat.url" ||
     t === "share.url" ||
@@ -500,6 +511,7 @@ export function getDisplayBodyText(
     t === "chat.location" ||
     t === "chat.location.new" ||
     t === "location" ||
+    t === "17" ||
     t === "43" ||
     t === "chat.recommended" ||
     t === "recommended" ||

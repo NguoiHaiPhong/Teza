@@ -77,20 +77,27 @@ export function estimateTimelineEntryHeight(
       height = 118;
     } else if (isCallMessage(msg)) {
       height = 84;
-    } else if (mt.includes("sticker") || mt === "5" || mt === "35" || mt === "36") {
+    } else if (mt.includes("sticker") || mt === "4" || mt === "13" || mt === "35" || mt === "36") {
       height = 138;
     } else if (
       mt.includes("photo") ||
       mt === "2" ||
+      mt === "11" ||
+      mt === "32" ||
+      mt.includes("doodle") ||
+      mt === "5" ||
+      mt === "37" ||
       mt.includes("gif") ||
+      mt === "7" ||
+      mt === "49" ||
       mt.includes("video") ||
-      mt === "4" ||
+      mt === "18" ||
       mt === "44"
     ) {
       height = 248;
-    } else if (mt.includes("voice") || mt === "3") {
+    } else if (mt.includes("voice") || mt === "3" || mt === "31") {
       height = 76;
-    } else if (mt.includes("file") || mt === "14") {
+    } else if (mt.includes("file") || mt === "19" || mt === "46") {
       height = 88;
     } else {
       const text = msg.text || "";

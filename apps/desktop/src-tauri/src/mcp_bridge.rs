@@ -6574,6 +6574,7 @@ mod tests {
                     reactions: Vec::new(),
                     attachment_url: None,
                     attachment_name: None,
+                    ..Default::default()
                 })
                 .expect("upsert msg");
         }

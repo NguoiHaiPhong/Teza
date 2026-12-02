@@ -80,6 +80,14 @@ pub struct GroupSettingsDto {
     pub lock_send_msg: bool,
     #[serde(default)]
     pub lock_view_member: bool,
+    #[serde(default)]
+    pub bann_feature: i64,
+    #[serde(default)]
+    pub dirty_media: i64,
+    #[serde(default)]
+    pub ban_duration: i64,
+    #[serde(default)]
+    pub blocked_members: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -329,7 +337,15 @@ pub struct GroupLinkDetailDto {
     pub expiration_date: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+fn default_one_u32() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PollOptionDto {
     pub id: i64,
     pub content: String,
@@ -337,6 +353,8 @@ pub struct PollOptionDto {
     pub votes: u32,
     #[serde(default)]
     pub voted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voters: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -364,7 +382,102 @@ pub struct QuoteRef {
     pub snippet: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageMention {
+    pub uid: String,
+    pub pos: usize,
+    pub len: usize,
+    #[serde(rename = "type", default)]
+    pub kind: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactionActorSummary {
+    pub actor_id: String,
+    pub emoji: String,
+    #[serde(default = "default_one_u32")]
+    pub count: u32,
+    #[serde(default)]
+    pub me: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinkPreviewDto {
+    pub href: String,
+    #[serde(default)]
+    pub src: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub desc: String,
+    #[serde(default)]
+    pub thumb: String,
+    #[serde(default)]
+    pub media_json: String,
+    #[serde(default)]
+    pub link_type: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TypingEventDto {
+    pub thread_id: String,
+    pub sender_id: String,
+    pub ts: i64,
+    pub is_pc: bool,
+    pub action: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PhotoAlbumBundle {
+    pub group_layout_id: String,
+    pub total_item_in_group: u32,
+    pub id_in_group: u32,
+    #[serde(default)]
+    pub is_group_layout: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaStoreItemDto {
+    pub id: String,
+    #[serde(default)]
+    pub global_msg_id: String,
+    #[serde(default)]
+    pub client_msg_id: String,
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub owner_id: String,
+    pub media_type: String,
+    #[serde(default)]
+    pub sub_type: i64,
+    #[serde(default)]
+    pub src_url: String,
+    #[serde(default)]
+    pub thumb_url: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub file_size: u64,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub ts: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaStorePageDto {
+    pub items: Vec<MediaStoreItemDto>,
+    pub has_more: bool,
+    pub last_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MessageDto {
     pub msg_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -382,6 +495,18 @@ pub struct MessageDto {
     pub reactions: Vec<ReactionSummary>,
     pub attachment_url: Option<String>,
     pub attachment_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<MessageMention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_layout_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub urgency: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reaction_actors: Vec<ReactionActorSummary>,
 }
 
 const HANGUL_S_BASE: u32 = 0xAC00;

@@ -68,6 +68,7 @@ fn fts5_finds_vietnamese_messages_without_accents() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -120,6 +121,7 @@ fn stores_encrypted_rows_on_disk_and_rejects_wrong_key() {
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -242,6 +244,7 @@ fn load_messages_paginates_and_loads_around_target() {
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -286,6 +289,7 @@ fn reactions_toggle_switch_and_stay_idempotent_for_me() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -437,6 +441,7 @@ fn message_pin_persists_in_store() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -505,6 +510,7 @@ fn recall_clears_attachment_and_resync_preserves_local_pin() {
         reactions: Vec::new(),
         attachment_url: Some("https://f10-zpc.zdn.vn/pic.jpg".into()),
         attachment_name: Some("pic.jpg".into()),
+        ..Default::default()
     };
     store.upsert_message(&original).unwrap();
     store.set_message_pinned("t1", "rm1", true).unwrap();
@@ -559,6 +565,7 @@ fn keep_recalled_messages_default_preserves_original_content_media_and_fts() {
         reactions: Vec::new(),
         attachment_url: Some("https://f10-zpc.zdn.vn/receipt.jpg".into()),
         attachment_name: Some("receipt.jpg".into()),
+        ..Default::default()
     };
     store.upsert_message(&orig).unwrap();
     let sha = "e".repeat(64);
@@ -631,6 +638,7 @@ fn keep_recalled_messages_default_preserves_original_content_media_and_fts() {
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: None,
+        ..Default::default()
     };
     store.upsert_message(&server_tombstone).unwrap();
     let after_tombstone = store.get_message("t1", "kr1").unwrap().unwrap();
@@ -709,6 +717,7 @@ fn list_pinned_messages_returns_all_pinned_beyond_first_page() {
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -744,6 +753,7 @@ fn list_thread_media_collects_files_even_after_many_photos_and_excludes_stickers
             reactions: Vec::new(),
             attachment_url: Some("https://f.zdn.vn/spec.pdf".into()),
             attachment_name: Some("spec.pdf".into()),
+            ..Default::default()
         })
         .unwrap();
 
@@ -766,6 +776,7 @@ fn list_thread_media_collects_files_even_after_many_photos_and_excludes_stickers
                 reactions: Vec::new(),
                 attachment_url: Some(format!("https://f.zdn.vn/pic-{i}.jpg")),
                 attachment_name: None,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -787,6 +798,7 @@ fn list_thread_media_collects_files_even_after_many_photos_and_excludes_stickers
                 reactions: Vec::new(),
                 attachment_url: Some(format!("https://f.zdn.vn/stk-{i}.webp")),
                 attachment_name: None,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -829,6 +841,7 @@ fn load_messages_before_handles_same_timestamp_tie_breaker_and_oldest_server_msg
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -932,6 +945,7 @@ fn list_thread_links_extracts_http_and_https_messages() {
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -993,6 +1007,7 @@ fn thread_interaction_stats_and_recent_stickers_work() {
                 reactions: Vec::new(),
                 attachment_url: url.map(str::to_string),
                 attachment_name: name.map(str::to_string),
+                ..Default::default()
             })
             .unwrap();
     }
@@ -1041,6 +1056,7 @@ fn list_recent_gifs_deduplicates_and_excludes_recalled_and_static_photos() {
                 reactions: Vec::new(),
                 attachment_url: url.map(str::to_string),
                 attachment_name: name.map(str::to_string),
+                ..Default::default()
             })
             .unwrap();
     }
@@ -1098,6 +1114,7 @@ fn read_watermarks_and_peer_seen_persist_correctly() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     store
@@ -1117,6 +1134,7 @@ fn read_watermarks_and_peer_seen_persist_correctly() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     store
@@ -1136,6 +1154,7 @@ fn read_watermarks_and_peer_seen_persist_correctly() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -1359,6 +1378,7 @@ fn list_thread_media_skips_stale_external_urls_and_link_resync_clears_them() {
             reactions: Vec::new(),
             attachment_url: Some("https://vnexpress.net/bai-viet.html".into()),
             attachment_name: Some("VnExpress".into()),
+            ..Default::default()
         })
         .unwrap();
 
@@ -1380,6 +1400,7 @@ fn list_thread_media_skips_stale_external_urls_and_link_resync_clears_them() {
             reactions: Vec::new(),
             attachment_url: Some("https://untrusted.example/photo.jpg".into()),
             attachment_name: Some("photo.jpg".into()),
+            ..Default::default()
         })
         .unwrap();
 
@@ -1401,6 +1422,7 @@ fn list_thread_media_skips_stale_external_urls_and_link_resync_clears_them() {
             reactions: Vec::new(),
             attachment_url: Some("https://chat.zalo.me".into()),
             attachment_name: Some("Thiệp".into()),
+            ..Default::default()
         })
         .unwrap();
     store
@@ -1420,6 +1442,7 @@ fn list_thread_media_skips_stale_external_urls_and_link_resync_clears_them() {
             reactions: Vec::new(),
             attachment_url: Some("https://zalo.me/g/abc123".into()),
             attachment_name: Some("Nhóm".into()),
+            ..Default::default()
         })
         .unwrap();
 
@@ -1441,6 +1464,7 @@ fn list_thread_media_skips_stale_external_urls_and_link_resync_clears_them() {
             reactions: Vec::new(),
             attachment_url: Some("http://files.zalo.cloud/report.pdf".into()),
             attachment_name: Some("report.pdf".into()),
+            ..Default::default()
         })
         .unwrap();
     store
@@ -1460,6 +1484,7 @@ fn list_thread_media_skips_stale_external_urls_and_link_resync_clears_them() {
             reactions: Vec::new(),
             attachment_url: Some("https://file-stal-9.dlfl.vn/gr/test/Check.xlsx".into()),
             attachment_name: Some("Check.xlsx".into()),
+            ..Default::default()
         })
         .unwrap();
     store
@@ -1479,6 +1504,7 @@ fn list_thread_media_skips_stale_external_urls_and_link_resync_clears_them() {
             reactions: Vec::new(),
             attachment_url: Some("https://video-stal-20.dlmd.me/v/clip.mp4".into()),
             attachment_name: Some("clip.mp4".into()),
+            ..Default::default()
         })
         .unwrap();
 
@@ -1515,6 +1541,7 @@ fn list_thread_media_skips_stale_external_urls_and_link_resync_clears_them() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     let reloaded = store.get_message("t1", "stale-link").unwrap().unwrap();
@@ -1539,6 +1566,7 @@ fn list_thread_media_skips_stale_external_urls_and_link_resync_clears_them() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     let reloaded_ecard = store.get_message("t1", "stale-ecard").unwrap().unwrap();
@@ -1562,6 +1590,7 @@ fn list_thread_media_skips_stale_external_urls_and_link_resync_clears_them() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     let reloaded_rec = store.get_message("t1", "stale-rec").unwrap().unwrap();
@@ -1616,6 +1645,7 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -1812,6 +1842,7 @@ fn cached_translations_encrypt_at_rest_invalidate_on_text_change_and_cleanup_on_
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     assert!(store.delete_message("t-cache", "tr-1").unwrap());
@@ -1845,6 +1876,7 @@ fn cached_translations_encrypt_at_rest_invalidate_on_text_change_and_cleanup_on_
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     store.set_keep_recalled_messages(false).unwrap();
@@ -1886,6 +1918,7 @@ fn search_messages_skips_empty_quote_punctuation_tokens_and_clamps_limit() {
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -2045,6 +2078,7 @@ fn get_latest_incoming_message_with_type_returns_actual_msg_type_and_skips_outgo
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     assert!(store
@@ -2069,6 +2103,7 @@ fn get_latest_incoming_message_with_type_returns_actual_msg_type_and_skips_outgo
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     store
@@ -2088,6 +2123,7 @@ fn get_latest_incoming_message_with_type_returns_actual_msg_type_and_skips_outgo
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     store
@@ -2107,6 +2143,7 @@ fn get_latest_incoming_message_with_type_returns_actual_msg_type_and_skips_outgo
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -2141,6 +2178,7 @@ fn get_latest_incoming_message_with_type_returns_actual_msg_type_and_skips_outgo
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     let latest2 = store
@@ -2174,6 +2212,7 @@ fn get_latest_incoming_message_with_type_returns_actual_msg_type_and_skips_outgo
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     let seen_meta = store
@@ -2402,6 +2441,7 @@ fn media_vault_schema_has_no_blobs_encrypts_paths_and_handles_crud_orphans_and_r
                 reactions: Vec::new(),
                 attachment_url: Some("https://f10-zpc.zdn.vn/v.aac".into()),
                 attachment_name: None,
+                ..Default::default()
             })
             .unwrap();
         store
@@ -2745,6 +2785,7 @@ fn history_delta_export_and_idempotent_import_preserve_state_and_avoid_regressio
         }],
         attachment_url: None,
         attachment_name: None,
+        ..Default::default()
     })
     .unwrap();
 
@@ -2944,6 +2985,7 @@ fn export_history_delta_includes_boundary_ties_and_paginates_without_loss() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     }
@@ -3028,6 +3070,7 @@ fn delete_thread_cleans_messages_fts_translations_folders_and_orphans_without_to
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: None,
+        ..Default::default()
     };
     store.upsert_message(&make_msg("grp-del", "m-del-1", "Bí mật nhóm rời", 1_700_000_010_000)).unwrap();
     store.upsert_message(&make_msg("grp-del", "m-shared-id", "Tin trùng id", 1_700_000_015_000)).unwrap();
@@ -3225,6 +3268,7 @@ fn reactions_persist_full_removal_cli_msg_id_lookup_and_peer_actor_tracking() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -3246,6 +3290,7 @@ fn reactions_persist_full_removal_cli_msg_id_lookup_and_peer_actor_tracking() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -3414,6 +3459,7 @@ fn reactions_persist_full_removal_cli_msg_id_lookup_and_peer_actor_tracking() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     let legacy_hit = store
@@ -3457,6 +3503,7 @@ fn legacy_non_canonical_reactions_unreact_toggle_and_merge_cleanly() {
             ],
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -3505,6 +3552,7 @@ fn legacy_non_canonical_reactions_unreact_toggle_and_merge_cleanly() {
             reactions: vec![ReactionSummary { emoji: "😭".into(), count: 1, me: true }],
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     let (toggled, removed) = store.toggle_reaction("t-legacy", "m-legacy-2", "😢").unwrap().unwrap();
@@ -3894,6 +3942,7 @@ fn list_unread_messages_for_summary_respects_watermark_and_fallback() {
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: None,
+        ..Default::default()
     };
 
     // Thread A: last_read_in_ts > 0 -> returns non-recalled messages strictly after watermark,
@@ -4624,6 +4673,7 @@ fn search_messages_supports_korean_substrings_nfd_nfc_choseong_and_vietnamese() 
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             },
             MessageDto {
                 msg_id: "ko-2".into(),
@@ -4641,6 +4691,7 @@ fn search_messages_supports_korean_substrings_nfd_nfc_choseong_and_vietnamese() 
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             },
             MessageDto {
                 msg_id: "ko-3".into(),
@@ -4661,6 +4712,7 @@ fn search_messages_supports_korean_substrings_nfd_nfc_choseong_and_vietnamese() 
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             },
             MessageDto {
                 msg_id: "vi-1".into(),
@@ -4679,6 +4731,7 @@ fn search_messages_supports_korean_substrings_nfd_nfc_choseong_and_vietnamese() 
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             },
         ];
         for m in &msgs {
@@ -4830,6 +4883,7 @@ fn replace_optimistic_poll_message_removes_synthetic_rows_and_prevents_duplicate
         attachment_name: Some(format!(
             "teza-poll:{{\"poll_id\":{poll_id},\"question\":\"Lunch?\",\"options\":[]}}"
         )),
+        ..Default::default()
     };
 
     // Insert synthetic poll-99, local-poll-99, timestamp local-poll-1700000001234 (same poll_id 99),
@@ -4959,6 +5013,7 @@ fn upsert_or_merge_poll_message_merges_real_votes_in_place_and_preserves_flags()
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: Some(format!("teza-poll:{poll_json}")),
+            ..Default::default()
         }
     };
 
@@ -4972,12 +5027,14 @@ fn upsert_or_merge_poll_message_merges_real_votes_in_place_and_preserves_flags()
                 content: "Phở".into(),
                 votes: 0,
                 voted: false,
+                voters: Vec::new(),
             },
             crate::chat::PollOptionDto {
                 id: 2,
                 content: "Bún chả".into(),
                 votes: 0,
                 voted: false,
+                voters: Vec::new(),
             },
         ],
         allow_multi: true,
@@ -5042,12 +5099,14 @@ fn upsert_or_merge_poll_message_merges_real_votes_in_place_and_preserves_flags()
                 content: "Phở".into(),
                 votes: 2,
                 voted: true,
+                voters: Vec::new(),
             },
             crate::chat::PollOptionDto {
                 id: 2,
                 content: "Bún chả".into(),
                 votes: 1,
                 voted: false,
+                voters: Vec::new(),
             },
         ],
         allow_multi: false,
@@ -5169,6 +5228,7 @@ fn dedupe_duplicate_poll_messages_in_thread_collapses_preexisting_duplicates() {
                 "teza-poll:{}",
                 serde_json::to_string(poll).unwrap()
             )),
+            ..Default::default()
         }
     };
 
@@ -5180,6 +5240,7 @@ fn dedupe_duplicate_poll_messages_in_thread_collapses_preexisting_duplicates() {
             content: "Đà Lạt".into(),
             votes: 1,
             voted: true,
+            voters: Vec::new(),
         }],
         allow_multi: true,
         allow_add_option: false,
@@ -5195,6 +5256,7 @@ fn dedupe_duplicate_poll_messages_in_thread_collapses_preexisting_duplicates() {
             content: "Đà Lạt".into(),
             votes: 3,
             voted: true,
+            voters: Vec::new(),
         }],
         allow_multi: false,
         allow_add_option: false,
@@ -5210,6 +5272,7 @@ fn dedupe_duplicate_poll_messages_in_thread_collapses_preexisting_duplicates() {
             content: "Đà Lạt".into(),
             votes: 4,
             voted: true,
+            voters: Vec::new(),
         }],
         allow_multi: false,
         allow_add_option: false,
@@ -5292,6 +5355,7 @@ fn dedupe_duplicate_poll_messages_in_thread_collapses_preexisting_duplicates() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -5703,6 +5767,7 @@ fn recall_of_old_synced_message_exports_via_updated_ts_and_cleans_media_on_impor
         reactions: Vec::new(),
         attachment_url: att.map(str::to_string),
         attachment_name: att.map(|_| "secret.jpg".into()),
+        ..Default::default()
     };
 
     src.upsert_message(&make_msg(
@@ -5914,6 +5979,7 @@ fn delete_message_and_delete_thread_tombstones_sync_prevent_resurrection_and_han
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: None,
+        ..Default::default()
     };
 
     src.upsert_thread(&make_thread("t_keep", "Keep", 1_600_000_010_000))
@@ -6140,6 +6206,7 @@ fn pending_cloud_delete_queue_respects_shared_blobs_relinks_and_remote_recall_up
         reactions: Vec::new(),
         attachment_url: Some("https://f10-zpc.zdn.vn/r.png".into()),
         attachment_name: Some("r.png".into()),
+        ..Default::default()
     };
     store.upsert_message(&msg_rem).unwrap();
     store.set_keep_recalled_messages(false).unwrap();
@@ -6186,6 +6253,7 @@ fn cloud_media_uses_mutation_cursor_and_monotonic_mutation_seq_never_collides() 
         reactions: Vec::new(),
         attachment_url: Some("https://f10-zpc.zdn.vn/a.jpg".into()),
         attachment_name: Some("a.jpg".into()),
+        ..Default::default()
     };
     store.upsert_message(&make_msg("m1", 1_600_000_001_000)).unwrap();
 
@@ -6305,6 +6373,7 @@ fn upsert_message_prevents_unrecall_and_sets_insert_updated_ts_for_backfill_and_
         reactions: Vec::new(),
         attachment_url: Some("https://f10-zpc.zdn.vn/secret.jpg".into()),
         attachment_name: Some("secret.jpg".into()),
+        ..Default::default()
     };
     store.upsert_message(&orig).unwrap();
     store.set_keep_recalled_messages(false).unwrap();
@@ -6417,6 +6486,7 @@ fn delete_thread_anchors_to_server_clock_and_step5_blocks_zombie_cloud_media() {
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: None,
+        ..Default::default()
     })
     .unwrap();
 
@@ -6473,6 +6543,7 @@ fn delete_thread_anchors_to_server_clock_and_step5_blocks_zombie_cloud_media() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         }],
         folders: Vec::new(),
         thread_folders: Vec::new(),
@@ -6709,6 +6780,7 @@ fn atomic_recalled_backfill_and_ai_session_validation_trim_same_ms_title() {
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             })
             .unwrap();
         // Simulate a crash between `ALTER TABLE messages ADD COLUMN updated_ts` and the backfill UPDATE:
@@ -7394,6 +7466,7 @@ fn api_idempotency_hash_load_around_has_newer_and_preview_fallback_kind() {
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -7516,6 +7589,7 @@ fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_mess
         reactions: Vec::new(),
         attachment_url: Some("https://cdn.example.com/old.jpg".into()),
         attachment_name: Some("old.jpg".into()),
+        ..Default::default()
     };
     store.upsert_message(&old_msg).unwrap();
 
@@ -7646,6 +7720,7 @@ fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_mess
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: None,
+        ..Default::default()
     };
     store.upsert_message(&new_msg).unwrap();
     let _ = store
@@ -7709,6 +7784,7 @@ fn get_image_download_context_resolves_thread_title_ts_and_album_same_second_ind
         reactions: Vec::new(),
         attachment_url: Some(format!("https://photo.zdn.vn/{mid}.jpg")),
         attachment_name: name.map(str::to_string),
+        ..Default::default()
     };
 
     // Single photo in its own second -> same_second_index == None
@@ -7835,6 +7911,7 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     let recalled = store.mark_recalled("t-rec", "m-rec-1").unwrap().unwrap();
@@ -7894,6 +7971,7 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         }],
         folders: Vec::new(),
         thread_folders: Vec::new(),
@@ -7966,6 +8044,7 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             reactions: Vec::new(),
             attachment_url: Some("https://photo-stal-6.zdn.vn/thumb.jpg".into()),
             attachment_name: Some("News".into()),
+            ..Default::default()
         })
         .unwrap();
     let (media_items, file_items) = store.list_thread_media("t-rec", 20).unwrap();
@@ -8004,6 +8083,7 @@ fn index_mask_backfill_partial_indexes_and_mutations_work() {
             reactions: Vec::new(),
             attachment_url: Some("https://f.zdn.vn/proposal.pdf".into()),
             attachment_name: Some("proposal.pdf".into()),
+            ..Default::default()
         },
         MessageDto {
             msg_id: "m-voice".into(),
@@ -8021,6 +8101,7 @@ fn index_mask_backfill_partial_indexes_and_mutations_work() {
             reactions: Vec::new(),
             attachment_url: Some("https://f.zdn.vn/voice.aac".into()),
             attachment_name: Some("voice.aac".into()),
+            ..Default::default()
         },
         MessageDto {
             msg_id: "m-video".into(),
@@ -8038,6 +8119,7 @@ fn index_mask_backfill_partial_indexes_and_mutations_work() {
             reactions: Vec::new(),
             attachment_url: Some("https://f.zdn.vn/clip.mp4".into()),
             attachment_name: Some("clip.mp4".into()),
+            ..Default::default()
         },
         MessageDto {
             msg_id: "m-link-pin".into(),
@@ -8055,6 +8137,7 @@ fn index_mask_backfill_partial_indexes_and_mutations_work() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         },
         MessageDto {
             msg_id: "poll-999".into(),
@@ -8072,6 +8155,7 @@ fn index_mask_backfill_partial_indexes_and_mutations_work() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: Some("teza-poll:{\"poll_id\":999}".into()),
+            ..Default::default()
         },
         MessageDto {
             msg_id: "m-card".into(),
@@ -8089,6 +8173,7 @@ fn index_mask_backfill_partial_indexes_and_mutations_work() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: Some("teza-card:{\"userId\":\"123\"}".into()),
+            ..Default::default()
         },
     ];
     for r in &rows {
@@ -8113,6 +8198,7 @@ fn index_mask_backfill_partial_indexes_and_mutations_work() {
                 reactions: Vec::new(),
                 attachment_url: Some(format!("https://f.zdn.vn/p-{i}.jpg")),
                 attachment_name: None,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -8264,6 +8350,7 @@ fn wal_reader_pool_reads_concurrently_and_async_fts_warmup_preserves_live_writes
                     reactions: Vec::new(),
                     attachment_url: None,
                     attachment_name: None,
+                    ..Default::default()
                 })
                 .unwrap();
         }
@@ -8300,6 +8387,7 @@ fn wal_reader_pool_reads_concurrently_and_async_fts_warmup_preserves_live_writes
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
     assert!(store.delete_message("t-wal", "m-0020").unwrap());
@@ -8387,6 +8475,7 @@ fn contact_card_upsert_preserves_rich_metadata_across_sparse_ws_echoes() {
             r#"teza-card:{"userId":"842918273645123456","displayName":"Tinh Thần Thép","avatar":"https://s120.avatar.talk.zdn.vn/d/6/8/c/16/120/e211c8cd2dde36db9f6e2dca4388f448.jpg","phone":"0909888777","qrCodeUrl":"https://f48-zpg-r.zdn.vn/1/qr.jpg"}"#
                 .into(),
         ),
+        ..Default::default()
     };
     store.upsert_message(&rich_card).unwrap();
 
@@ -8523,6 +8612,7 @@ fn hidden_threads_pin_and_priority_persist_and_exclude_search_leaks() {
         attachment_url: None,
         attachment_name: None,
         cli_msg_id: None,
+        ..Default::default()
     };
     let normal_msg = MessageDto {
         msg_id: "m-pri-1".into(),
@@ -8540,6 +8630,7 @@ fn hidden_threads_pin_and_priority_persist_and_exclude_search_leaks() {
         attachment_url: None,
         attachment_name: None,
         cli_msg_id: None,
+        ..Default::default()
     };
     store.upsert_message(&secret_msg).unwrap();
     store.upsert_message(&normal_msg).unwrap();
@@ -8645,6 +8736,7 @@ fn schema_v4_repairs_inflated_unread_batch_upserts_poll_dedupe_and_cursor_pagina
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: None,
+        ..Default::default()
     };
 
     {
@@ -9354,6 +9446,7 @@ fn insert_missing_messages_batch_recovers_offline_reminders_without_overwriting_
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         };
         let to_delete = MessageDto {
             msg_id: "m-deleted".into(),
@@ -9371,6 +9464,7 @@ fn insert_missing_messages_batch_recovers_offline_reminders_without_overwriting_
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         };
         store.upsert_message(&existing_rich).unwrap();
         store.upsert_message(&to_delete).unwrap();
@@ -9395,6 +9489,7 @@ fn insert_missing_messages_batch_recovers_offline_reminders_without_overwriting_
                 r#"teza-reminder:{"reminderId":"","repeat":0,"scheduleText":"Thứ Ba, 1 tháng 12 lúc 10:30","startTime":0,"title":"Uống nước lúc 10h30"}"#
                     .into(),
             ),
+            ..Default::default()
         };
         let sparser_existing = MessageDto {
             text: "Sparser preview that must NOT overwrite".into(),
@@ -9503,6 +9598,7 @@ fn v5_page_encrypted_store_handles_literal_enc_v1_prefix_without_dos() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: Some("enc:v1:file.txt".into()),
+            ..Default::default()
         };
         store.upsert_message(&msg).unwrap();
 
@@ -9580,6 +9676,7 @@ fn insert_missing_messages_batch_respects_gdrive_deleted_threads_tombstone() {
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             })
             .unwrap();
 
@@ -9603,6 +9700,7 @@ fn insert_missing_messages_batch_respects_gdrive_deleted_threads_tombstone() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         };
         let stale_secs = MessageDto {
             msg_id: "m-stale-sec".into(),
@@ -9664,6 +9762,7 @@ fn gdrive_merge_card_update_refreshes_fts_index() {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         };
         store.upsert_message(&legacy_msg).unwrap();
         assert!(store.search_messages("Nguyen Van Bao", 10).unwrap().is_empty());
@@ -9706,6 +9805,524 @@ fn gdrive_merge_card_update_refreshes_fts_index() {
         assert_eq!(hits[0].msg_id, "m-card-1");
         assert_eq!(hits[0].msg_type, "chat.card");
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn phase_a_b_reconcile_hidden_archive_mute_pin_multitap_and_scoped_fts() {
+    use crate::chat::MessageMention;
+    use std::collections::{HashMap, HashSet};
+
+    let dir = std::env::temp_dir().join(format!("teza-phase-ab-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("phase_ab.db")).unwrap();
+
+    // Seed direct + group threads
+    for (id, kind) in [
+        ("u100", ThreadKind::Direct),
+        ("g200", ThreadKind::Group),
+        ("u300", ThreadKind::Direct),
+    ] {
+        store
+            .upsert_thread(&ThreadDto {
+                id: id.into(),
+                title: format!("Thread {id}"),
+                avatar: String::new(),
+                kind,
+                last_preview: "hi".into(),
+                last_ts: 1_700_000_000_000,
+                unread_count: 0,
+                is_pinned: false,
+                is_muted: id == "u300",
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: if id == "u300" { -1 } else { 0 },
+                is_archived: id == "u300",
+                is_hidden: id == "u300",
+                is_low_priority: false,
+            })
+            .unwrap();
+    }
+
+    // Reconcile archived, hidden (matching bare "200" against "g200"), and muted (unmuting u300!)
+    let mut archived = HashSet::new();
+    archived.insert("u100".to_string());
+    store.reconcile_archived_threads(&archived).unwrap();
+
+    let mut hidden = HashSet::new();
+    hidden.insert("200".to_string());
+    store.reconcile_hidden_threads(&hidden).unwrap();
+
+    let mut muted = HashMap::new();
+    muted.insert("u100".to_string(), -1i64);
+    store.reconcile_muted_threads(&muted).unwrap();
+
+    let listed = store.list_threads(FolderFilter::All).unwrap();
+    let by_id: HashMap<&str, &ThreadDto> = listed.iter().map(|t| (t.id.as_str(), t)).collect();
+    assert!(by_id["u100"].is_archived);
+    assert!(by_id["u100"].is_muted);
+    assert!(!by_id["u100"].is_hidden);
+    assert!(by_id["g200"].is_hidden);
+    assert!(!by_id["g200"].is_archived);
+    assert!(!by_id["u300"].is_archived);
+    assert!(!by_id["u300"].is_hidden);
+    assert!(!by_id["u300"].is_muted);
+
+    // Remote MD5 hidden PIN sync & verification ("1234" -> md5 81dc9bdb52d04dc20036dbd8313ed055)
+    store
+        .sync_remote_hidden_pin_md5(Some("81dc9bdb52d04dc20036dbd8313ed055"))
+        .unwrap();
+    assert!(store.verify_hidden_pin("1234").unwrap());
+    assert!(!store.verify_hidden_pin("9999").unwrap());
+
+    // Message extended columns roundtrip + scoped FTS5 search with sender/date/urgency filters
+    let m1 = MessageDto {
+        msg_id: "m-ab-1".into(),
+        thread_id: "g200".into(),
+        sender_id: "alice".into(),
+        sender_name: "Alice".into(),
+        text: "Báo cáo doanh thu quý 4 @Bob".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_700_000_100_000,
+        is_outgoing: false,
+        mentions: vec![MessageMention {
+            pos: 24,
+            len: 4,
+            uid: "bob".into(),
+            kind: 0,
+        }],
+        group_layout_id: Some("alb-77".into()),
+        urgency: 2,
+        duration_ms: Some(12_345),
+        thumb_url: Some("https://cdn.example/thumb.jpg".into()),
+        ..Default::default()
+    };
+    let m2 = MessageDto {
+        msg_id: "m-ab-2".into(),
+        thread_id: "g200".into(),
+        sender_id: "bob".into(),
+        sender_name: "Bob".into(),
+        text: "Báo cáo doanh thu thường".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_700_000_500_000,
+        is_outgoing: true,
+        urgency: 0,
+        ..Default::default()
+    };
+    let m_other = MessageDto {
+        msg_id: "m-ab-other".into(),
+        thread_id: "u100".into(),
+        sender_id: "alice".into(),
+        sender_name: "Alice".into(),
+        text: "Báo cáo doanh thu khác luồng".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_700_000_200_000,
+        urgency: 2,
+        ..Default::default()
+    };
+    store.upsert_message(&m1).unwrap();
+    store.upsert_message(&m2).unwrap();
+    store.upsert_message(&m_other).unwrap();
+
+    // Extended column persistence check
+    let loaded = store.get_message_by_ids("g200", "m-ab-1", None).unwrap().unwrap();
+    assert_eq!(loaded.mentions.len(), 1);
+    assert_eq!(loaded.mentions[0].uid, "bob");
+    assert_eq!(loaded.group_layout_id.as_deref(), Some("alb-77"));
+    assert_eq!(loaded.urgency, 2);
+    assert_eq!(loaded.duration_ms, Some(12_345));
+    assert_eq!(loaded.thumb_url.as_deref(), Some("https://cdn.example/thumb.jpg"));
+
+    // Multi-tap reaction increments count & hydrates reaction_actors
+    let tapped1 = store.tap_reaction("g200", "m-ab-1", "❤️").unwrap().unwrap();
+    let tapped2 = store.tap_reaction("g200", "m-ab-1", "❤️").unwrap().unwrap();
+    assert_eq!(tapped1.reactions[0].count, 1);
+    assert_eq!(tapped2.reactions[0].count, 2);
+    assert!(tapped2.reactions[0].me);
+    assert_eq!(tapped2.reaction_actors.len(), 1);
+    assert_eq!(tapped2.reaction_actors[0].count, 2);
+
+    // Scoped FTS5 thread search must isolate g200 (never returning u100), and honor sender/date/urgency filters
+    let all_g200 = store
+        .search_thread_messages("g200", "doanh thu", None, None, None, None, 20)
+        .unwrap();
+    assert_eq!(all_g200.len(), 2);
+
+    let only_urgent = store
+        .search_thread_messages("g200", "doanh thu", None, None, None, Some(1), 20)
+        .unwrap();
+    assert_eq!(only_urgent.len(), 1);
+    assert_eq!(only_urgent[0].msg_id, "m-ab-1");
+
+    let only_bob = store
+        .search_thread_messages("g200", "doanh thu", Some("bob"), None, None, None, 20)
+        .unwrap();
+    assert_eq!(only_bob.len(), 1);
+    assert_eq!(only_bob[0].msg_id, "m-ab-2");
+
+    let date_window = store
+        .search_thread_messages(
+            "g200",
+            "",
+            None,
+            Some(1_700_000_400_000),
+            Some(1_700_000_600_000),
+            None,
+            20,
+        )
+        .unwrap();
+    assert_eq!(date_window.len(), 1);
+    assert_eq!(date_window[0].msg_id, "m-ab-2");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn existing_v5_db_without_rich_columns_migrates_cleanly_on_reopen_p0_1() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-p0-1-v5-upgrade-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("upgrade_v5.db");
+
+    // 1. Create a real encrypted v5 DB, then downgrade `hist.messages` to the pre-Phase-A
+    //    16-column schema (omitting `mentions_json`, `group_layout_id`, `urgency`, `duration_ms`,
+    //    `thumb_url`) while keeping `schema_version = "5"` and all 3 legacy sentinels.
+    {
+        let store = MessageStore::open(&db_path).expect("open fresh store");
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE hist.messages;
+                 CREATE TABLE hist.messages (
+                     msg_id TEXT NOT NULL,
+                     thread_id TEXT NOT NULL,
+                     sender_id TEXT NOT NULL,
+                     sender_name TEXT NOT NULL,
+                     text TEXT NOT NULL,
+                     text_norm TEXT NOT NULL DEFAULT '',
+                     msg_type TEXT NOT NULL,
+                     ts INTEGER NOT NULL,
+                     is_outgoing INTEGER NOT NULL DEFAULT 0,
+                     is_recalled INTEGER NOT NULL DEFAULT 0,
+                     is_pinned INTEGER NOT NULL DEFAULT 0,
+                     quote_json TEXT,
+                     reactions_json TEXT NOT NULL DEFAULT '[]',
+                     attachment_url TEXT,
+                     attachment_name TEXT,
+                     cli_msg_id TEXT NOT NULL DEFAULT '',
+                     reaction_actors_json TEXT NOT NULL DEFAULT '',
+                     updated_ts INTEGER NOT NULL DEFAULT 0,
+                     index_mask INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY (thread_id, msg_id)
+                 );
+                 DELETE FROM main.store_meta WHERE k = 'migrated_v5_rich_msg_cols_v1';",
+            )
+            .expect("simulate pre-migration v5 schema");
+    }
+
+    // 2. Reopen via MessageStore::open — must NOT take the stale fast path and must add all 5 columns!
+    {
+        let mut reopened = MessageStore::open(&db_path).expect("reopen pre-migration v5 store");
+        let mut stmt = reopened
+            .conn
+            .prepare("PRAGMA hist.table_info(messages)")
+            .unwrap();
+        let cols: std::collections::HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .collect();
+        drop(stmt);
+        for required in [
+            "mentions_json",
+            "group_layout_id",
+            "urgency",
+            "duration_ms",
+            "thumb_url",
+        ] {
+            assert!(
+                cols.contains(required),
+                "missing migrated column `{required}` in hist.messages"
+            );
+        }
+
+        // Verify full 21-column UPSERT and SELECT work end-to-end
+        reopened
+            .upsert_thread(&ThreadDto {
+                id: "g555".into(),
+                title: "Upgrade Test".into(),
+                avatar: String::new(),
+                kind: ThreadKind::Group,
+                last_preview: String::new(),
+                last_ts: 1_700_000_000_000,
+                unread_count: 0,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+                is_hidden: false,
+                is_low_priority: false,
+            })
+            .unwrap();
+        let rich = MessageDto {
+            msg_id: "m-up-1".into(),
+            cli_msg_id: Some("c-up-1".into()),
+            thread_id: "g555".into(),
+            sender_id: "u1".into(),
+            sender_name: "Tester".into(),
+            text: "@All check video".into(),
+            msg_type: "chat.video".into(),
+            ts: 1_700_000_000_100,
+            mentions: vec![crate::chat::MessageMention {
+                pos: 0,
+                len: 4,
+                uid: "-1".into(),
+                kind: 1,
+            }],
+            group_layout_id: Some("lay-1".into()),
+            urgency: 2,
+            duration_ms: Some(7_500),
+            thumb_url: Some("https://cdn.example/v.jpg".into()),
+            ..Default::default()
+        };
+        reopened.upsert_message(&rich).unwrap();
+        let loaded = reopened
+            .load_messages("g555", None, 10)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(loaded.mentions.len(), 1);
+        assert_eq!(loaded.group_layout_id.as_deref(), Some("lay-1"));
+        assert_eq!(loaded.urgency, 2);
+        assert_eq!(loaded.duration_ms, Some(7_500));
+        assert_eq!(loaded.thumb_url.as_deref(), Some("https://cdn.example/v.jpg"));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gdrive_export_and_import_preserves_all_six_rich_columns_p1_5() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-p1-5-gdrive-rich-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let src_path = dir.join("src.db");
+    let dst_fresh_path = dir.join("dst_fresh.db");
+    let dst_merge_path = dir.join("dst_merge.db");
+
+    let mut src = MessageStore::open(&src_path).unwrap();
+    src.upsert_thread(&ThreadDto {
+        id: "g777".into(),
+        title: "Sync Group".into(),
+        avatar: String::new(),
+        kind: ThreadKind::Group,
+        last_preview: String::new(),
+        last_ts: 1_700_001_000_000,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false,
+        last_read_in_ts: 0,
+        peer_read_ts: 0,
+        muted_until_ts: 0,
+        is_archived: false,
+        is_hidden: false,
+        is_low_priority: false,
+    })
+    .unwrap();
+    let orig = MessageDto {
+        msg_id: "m-sync-1".into(),
+        cli_msg_id: Some("c-sync-1".into()),
+        thread_id: "g777".into(),
+        sender_id: "u10".into(),
+        sender_name: "Lan".into(),
+        text: "Urgent @Minh video".into(),
+        msg_type: "chat.video".into(),
+        ts: 1_700_001_000_000,
+        attachment_url: Some("https://v.zdn.vn/clip.mp4".into()),
+        attachment_name: Some("clip.mp4".into()),
+        mentions: vec![crate::chat::MessageMention {
+            pos: 7,
+            len: 5,
+            uid: "u20".into(),
+            kind: 0,
+        }],
+        group_layout_id: Some("alb-99".into()),
+        urgency: 2,
+        duration_ms: Some(15_200),
+        thumb_url: Some("https://t.zdn.vn/clip.jpg".into()),
+        ..Default::default()
+    };
+    src.upsert_message(&orig).unwrap();
+    // Mutate via multi-tap reactions so `updated_ts > 0` AND `reaction_actors_json` is populated!
+    src.tap_reaction("g777", "m-sync-1", "❤️").unwrap();
+    src.tap_reaction("g777", "m-sync-1", "❤️").unwrap();
+    src.apply_reaction_event_with_count(
+        "g777",
+        "m-sync-1",
+        None,
+        Some("u20"),
+        Some("👍"),
+        false,
+        false,
+        None,
+        true,
+    )
+    .unwrap();
+
+    // 1. Test normal `ts`-cursor export -> fresh INSERT import
+    let batch_ts = src
+        .export_history_delta_since_with_mutation_cursor("me", "dev-a", 0, i64::MAX, 100)
+        .unwrap();
+    assert_eq!(batch_ts.messages.len(), 1);
+    let dst_fresh = MessageStore::open(&dst_fresh_path).unwrap();
+    dst_fresh.import_history_delta_idempotent(&batch_ts).unwrap();
+    let got_fresh = dst_fresh.get_message("g777", "m-sync-1").unwrap().unwrap();
+    assert_eq!(got_fresh.mentions.len(), 1);
+    assert_eq!(got_fresh.mentions[0].uid, "u20");
+    assert_eq!(got_fresh.group_layout_id.as_deref(), Some("alb-99"));
+    assert_eq!(got_fresh.urgency, 2);
+    assert_eq!(got_fresh.duration_ms, Some(15_200));
+    assert_eq!(got_fresh.thumb_url.as_deref(), Some("https://t.zdn.vn/clip.jpg"));
+    assert_eq!(got_fresh.reaction_actors.len(), 2);
+
+    // 2. Test mutation-cursor (`updated_ts`) export -> existing-row `Some(cur)` merge import!
+    let batch_mut = src
+        .export_history_delta_since_with_mutation_cursor("me", "dev-a", i64::MAX, 1, 100)
+        .unwrap();
+    assert_eq!(batch_mut.messages.len(), 1);
+    assert_eq!(batch_mut.messages[0].mentions.len(), 1);
+    assert_eq!(batch_mut.messages[0].group_layout_id.as_deref(), Some("alb-99"));
+    assert_eq!(batch_mut.messages[0].urgency, 2);
+    assert_eq!(batch_mut.messages[0].duration_ms, Some(15_200));
+    assert_eq!(
+        batch_mut.messages[0].thumb_url.as_deref(),
+        Some("https://t.zdn.vn/clip.jpg")
+    );
+    assert_eq!(batch_mut.messages[0].reaction_actors.len(), 2);
+
+    let mut dst_merge = MessageStore::open(&dst_merge_path).unwrap();
+    // Seed sparse existing row without any of the 6 rich columns
+    dst_merge
+        .upsert_message(&MessageDto {
+            msg_id: "m-sync-1".into(),
+            thread_id: "g777".into(),
+            sender_id: "u10".into(),
+            sender_name: "Lan".into(),
+            text: "Urgent @Minh video".into(),
+            msg_type: "chat.video".into(),
+            ts: 1_700_001_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+    dst_merge.import_history_delta_idempotent(&batch_mut).unwrap();
+    let got_merged = dst_merge.get_message("g777", "m-sync-1").unwrap().unwrap();
+    assert_eq!(got_merged.mentions.len(), 1);
+    assert_eq!(got_merged.group_layout_id.as_deref(), Some("alb-99"));
+    assert_eq!(got_merged.urgency, 2);
+    assert_eq!(got_merged.duration_ms, Some(15_200));
+    assert_eq!(
+        got_merged.thumb_url.as_deref(),
+        Some("https://t.zdn.vn/clip.jpg")
+    );
+    assert_eq!(got_merged.reaction_actors.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_tap_peer_and_cross_device_reactions_preserve_prior_emojis_p1_4() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-p1-4-multitap-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("multitap.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-rx-1".into(),
+            thread_id: "g888".into(),
+            sender_id: "u1".into(),
+            sender_name: "A".into(),
+            text: "hello".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_700_002_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Peer taps ❤️ twice then 👍 once (all with allow_multi_tap = true, count = None)
+    store
+        .apply_reaction_event_with_count("g888", "m-rx-1", None, Some("u2"), Some("❤️"), false, false, None, true)
+        .unwrap();
+    store
+        .apply_reaction_event_with_count("g888", "m-rx-1", None, Some("u2"), Some("❤️"), false, false, None, true)
+        .unwrap();
+    let after_peer = store
+        .apply_reaction_event_with_count("g888", "m-rx-1", None, Some("u2"), Some("👍"), false, false, None, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_peer.reactions.iter().find(|r| r.emoji == "❤️").unwrap().count,
+        2
+    );
+    assert_eq!(
+        after_peer.reactions.iter().find(|r| r.emoji == "👍").unwrap().count,
+        1
+    );
+
+    // Cross-device self taps ❤️ twice then 👍 once — MUST NOT wipe prior ❤️!
+    store
+        .apply_reaction_event_with_count("g888", "m-rx-1", None, Some("me"), Some("❤️"), true, false, None, true)
+        .unwrap();
+    store
+        .apply_reaction_event_with_count("g888", "m-rx-1", None, Some("me"), Some("❤️"), true, false, None, true)
+        .unwrap();
+    let after_self = store
+        .apply_reaction_event_with_count("g888", "m-rx-1", None, Some("me"), Some("👍"), true, false, None, true)
+        .unwrap()
+        .unwrap();
+    let heart = after_self.reactions.iter().find(|r| r.emoji == "❤️").unwrap();
+    let thumb = after_self.reactions.iter().find(|r| r.emoji == "👍").unwrap();
+    assert_eq!(heart.count, 4);
+    assert!(heart.me);
+    assert_eq!(thumb.count, 2);
+    assert!(thumb.me);
+
+    // Regression: a stale/out-of-order lower `tap_count` for self MUST NOT overwrite
+    // `actors["__me__"]` downward or desync subsequent removal!
+    store
+        .apply_reaction_event_with_count("g888", "m-rx-1", None, Some("me"), Some("❤️"), true, false, Some(5), true)
+        .unwrap();
+    let after_stale = store
+        .apply_reaction_event_with_count("g888", "m-rx-1", None, Some("me"), Some("❤️"), true, false, Some(2), true)
+        .unwrap()
+        .unwrap();
+    let heart_after_stale = after_stale.reactions.iter().find(|r| r.emoji == "❤️").unwrap();
+    assert_eq!(heart_after_stale.count, 7); // peer 2 + self 5
+    let self_heart_actor = after_stale
+        .reaction_actors
+        .iter()
+        .find(|a| a.me && a.emoji == "❤️")
+        .unwrap();
+    assert_eq!(self_heart_actor.count, 5);
+    // Removing self ❤️ must subtract all 5 self taps cleanly, leaving only peer's 2!
+    let after_remove = store
+        .apply_reaction_event_with_count("g888", "m-rx-1", None, Some("me"), Some("❤️"), true, true, None, false)
+        .unwrap()
+        .unwrap();
+    let heart_after_remove = after_remove.reactions.iter().find(|r| r.emoji == "❤️").unwrap();
+    assert_eq!(heart_after_remove.count, 2);
+    assert!(!heart_after_remove.me);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

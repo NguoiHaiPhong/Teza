@@ -4497,6 +4497,7 @@ mod tests {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -4864,6 +4865,7 @@ mod tests {
                         reactions: Vec::new(),
                         attachment_url: None,
                         attachment_name: None,
+                        ..Default::default()
                     })
                     .unwrap();
             }
@@ -5064,6 +5066,7 @@ mod tests {
                     reactions: Vec::new(),
                     attachment_url: None,
                     attachment_name: None,
+                    ..Default::default()
                 })
                 .unwrap();
         }
@@ -5568,6 +5571,7 @@ mod tests {
                     reactions: Vec::new(),
                     attachment_url: None,
                     attachment_name: None,
+                    ..Default::default()
                 })
                 .unwrap();
             }
@@ -5851,6 +5855,7 @@ mod tests {
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             })
             .unwrap();
         }
@@ -5932,6 +5937,7 @@ mod tests {
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             }],
             folders: Vec::new(),
             thread_folders: Vec::new(),
@@ -6250,6 +6256,7 @@ mod tests {
                 reactions: Vec::new(),
                 attachment_url: None,
                 attachment_name: None,
+                ..Default::default()
             })
             .unwrap();
             s.upsert_media_object(&MediaObjectRecord {

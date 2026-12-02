@@ -65,7 +65,8 @@ function describeForwardMessagePreview(
   const attName = isInternalRichMeta ? "" : stripMediaPlaceholder(rawAttName);
   const bodyCaption = stripMediaPlaceholder(getDisplayBodyText(msg));
 
-  const isSticker = mt.includes("sticker") || mt === "5" || mt === "35" || mt === "36";
+  const isSticker =
+    mt.includes("sticker") || mt === "4" || mt === "13" || mt === "35" || mt === "36";
   if (isSticker) {
     return {
       kind: "sticker",
@@ -74,7 +75,12 @@ function describeForwardMessagePreview(
     };
   }
 
-  const isGif = mt.includes("gif") || /\.gif(?:$|[?#])/i.test(url) || /\.gif$/i.test(attName);
+  const isGif =
+    mt.includes("gif") ||
+    mt === "7" ||
+    mt === "49" ||
+    /\.gif(?:$|[?#])/i.test(url) ||
+    /\.gif$/i.test(attName);
   if (isGif) {
     return {
       kind: "gif",
@@ -84,7 +90,15 @@ function describeForwardMessagePreview(
   }
 
   const isPhoto =
-    mt.includes("photo") || mt === "2" || mt.includes("image") || /^data:image\//i.test(url);
+    mt.includes("photo") ||
+    mt === "2" ||
+    mt === "11" ||
+    mt === "32" ||
+    mt.includes("doodle") ||
+    mt === "5" ||
+    mt === "37" ||
+    mt.includes("image") ||
+    /^data:image\//i.test(url);
   if (isPhoto) {
     return {
       kind: "image",
@@ -94,7 +108,7 @@ function describeForwardMessagePreview(
   }
 
   const isVideo =
-    mt.includes("video") || mt === "4" || mt === "44" || /^data:video\//i.test(url);
+    mt.includes("video") || mt === "18" || mt === "44" || /^data:video\//i.test(url);
   if (isVideo) {
     const detail =
       attName && bodyCaption && attName.toLowerCase() !== bodyCaption.toLowerCase()
@@ -108,7 +122,7 @@ function describeForwardMessagePreview(
   }
 
   const isVoice =
-    mt.includes("voice") || mt === "3" || /^data:audio\//i.test(url);
+    mt.includes("voice") || mt === "3" || mt === "31" || /^data:audio\//i.test(url);
   if (isVoice) {
     return {
       kind: "voice",

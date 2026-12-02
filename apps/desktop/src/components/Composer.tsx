@@ -1,14 +1,16 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { BarChart3, CalendarClock, Clock, Contact, CornerUpLeft, FileText, Image as ImageIcon, Languages, Loader2, Mic, Paperclip, Pencil, Plus, Scissors, Search, Send, Smile, Sparkles, Upload, Users, X, Zap } from "lucide-react";
+import { AlertTriangle, BarChart3, CalendarClock, Clock, Contact, CornerUpLeft, FileText, Image as ImageIcon, Languages, Link2, Loader2, Mic, Paperclip, Pencil, Plus, Scissors, Search, Send, Smile, Sparkles, Upload, Users, X, Zap } from "lucide-react";
 import { bridge, isTauri, MAX_ATTACHMENT_BYTES } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
 import type {
   DraftTranslateEngine,
   DraftTranslateTone,
   GifItem,
+  LinkPreviewDto,
   MessageDto,
   OutgoingMention,
   PendingAttachment,
+  PhotoAlbumBundle,
   ShareFileLimitsDto,
   StickerItem,
   ThreadMemberDto,
@@ -155,8 +157,19 @@ interface Props {
   onSendGif?: (gif: GifItem) => Promise<unknown>;
   onSendVoice?: (res: VoiceRecordingResult) => Promise<void>;
   onCancelReply: () => void;
-  onSendText: (text: string, mentions?: OutgoingMention[]) => Promise<boolean | void>;
-  onSendAttachment?: (att: PendingAttachment, caption: string) => Promise<boolean | void | unknown>;
+  onSendText: (text: string, mentions?: OutgoingMention[], urgency?: number) => Promise<boolean | void>;
+  onSendLink?: (
+    text: string,
+    preview: LinkPreviewDto,
+    mentions?: OutgoingMention[],
+    urgency?: number,
+  ) => Promise<boolean | void>;
+  onSendAttachment?: (
+    att: PendingAttachment,
+    caption: string,
+    album?: PhotoAlbumBundle | null,
+  ) => Promise<boolean | void | unknown>;
+  onTypingActivity?: () => void;
   onBuzz?: () => Promise<void>;
   onOpenReminder?: () => void;
   onOpenContactCard?: () => void;
@@ -206,7 +219,9 @@ export function Composer({
   onSendVoice,
   onCancelReply,
   onSendText,
+  onSendLink,
   onSendAttachment,
+  onTypingActivity,
   onBuzz,
   onOpenReminder,
   onOpenContactCard,
@@ -856,12 +871,27 @@ export function Composer({
     setSending(true);
     const cap = emojiStyle === "retro" ? convertRetroShortcutsToEmoji(rawCaption) : rawCaption;
     const batch = buildAttachmentSendBatch(pendingAttachments, cap);
+    // Phase B2: assign shared `groupLayoutId` when >= 2 non-GIF photos are sent together.
+    const isAlbumPhoto = (att: PendingAttachment) =>
+      att.isImage && !/\.gif$/i.test(att.fileName.trim());
+    const albumPhotoTotal = batch.filter((b) => isAlbumPhoto(b.att)).length;
+    const sharedLayoutId = albumPhotoTotal > 1 ? String(Date.now()) : null;
+    let albumPhotoIdx = 0;
     const enqueuedIndices: number[] = [];
     try {
       for (let i = 0; i < batch.length; i++) {
         const { att, caption } = batch[i];
+        const albumBundle: PhotoAlbumBundle | null =
+          sharedLayoutId && isAlbumPhoto(att)
+            ? {
+                group_layout_id: sharedLayoutId,
+                total_item_in_group: albumPhotoTotal,
+                id_in_group: albumPhotoIdx++,
+                is_group_layout: true,
+              }
+            : null;
         try {
-          const ok = await onSendAttachment(att, caption);
+          const ok = await onSendAttachment(att, caption, albumBundle);
           if (ok !== false && ok !== null) {
             enqueuedIndices.push(i);
           }
@@ -1789,6 +1819,94 @@ export function Composer({
     fileInputRef.current?.click();
   };
 
+  const [urgency, setUrgency] = useState<0 | 1 | 2>(0);
+  const [linkPreview, setLinkPreview] = useState<LinkPreviewDto | null>(null);
+  const [linkPreviewLoading, setLinkPreviewLoading] = useState(false);
+  const [dismissedLinkUrl, setDismissedLinkUrl] = useState<string | null>(null);
+  const lastFetchedLinkUrlRef = useRef<string | null>(null);
+  const detectedLinkUrlRef = useRef<string | null>(null);
+  const lastTypingSentRef = useRef(0);
+
+  // Reset per-message urgency & link preview when switching threads.
+  useEffect(() => {
+    setUrgency(0);
+    setLinkPreview(null);
+    setLinkPreviewLoading(false);
+    setDismissedLinkUrl(null);
+    lastFetchedLinkUrlRef.current = null;
+    detectedLinkUrlRef.current = null;
+  }, [threadKey]);
+
+  // Phase B3: Debounced link preview parser when draft contains an http(s) URL.
+  // Derive `detectedLinkUrl` first and key the effect on `detectedLinkUrl` (NOT raw `draft`
+  // or `linkPreview`) so:
+  //   1. Typing extra words after a URL never cancels an in-flight `parseLink` fetch or
+  //      leaves `linkPreviewLoading` stuck `true`, and
+  //   2. Server-normalized `res.href !== detected` or fetch errors never trigger polling loops.
+  const canParseLink = Boolean(!isLocked && !hasPendingAttachments && !replyTo && onSendLink);
+  const detectedLinkUrl = useMemo(() => {
+    if (!canParseLink) return "";
+    const match = draft.match(/https?:\/\/[^\s<>"{}|\\^`[\]]+/i);
+    return match ? match[0].replace(/[),.;!?]+$/, "") : "";
+  }, [canParseLink, draft]);
+  detectedLinkUrlRef.current = detectedLinkUrl || null;
+
+  useEffect(() => {
+    if (!detectedLinkUrl) {
+      setLinkPreview(null);
+      setLinkPreviewLoading(false);
+      setDismissedLinkUrl(null);
+      lastFetchedLinkUrlRef.current = null;
+      return;
+    }
+    if (detectedLinkUrl === dismissedLinkUrl) {
+      setLinkPreview(null);
+      setLinkPreviewLoading(false);
+      return;
+    }
+    if (detectedLinkUrl === lastFetchedLinkUrlRef.current) {
+      return;
+    }
+    let cancelled = false;
+    let inFlight = false;
+    const targetUrl = detectedLinkUrl;
+    const timer = window.setTimeout(() => {
+      inFlight = true;
+      lastFetchedLinkUrlRef.current = targetUrl;
+      setLinkPreviewLoading(true);
+      void bridge
+        .parseLink(targetUrl)
+        .then((res) => {
+          inFlight = false;
+          if (!cancelled) {
+            setLinkPreview(res);
+          }
+        })
+        .catch(() => {
+          inFlight = false;
+          if (!cancelled) {
+            setLinkPreview(null);
+          }
+        })
+        .finally(() => {
+          inFlight = false;
+          if (!cancelled) {
+            setLinkPreviewLoading(false);
+          }
+        });
+    }, 450);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      if (inFlight) {
+        if (lastFetchedLinkUrlRef.current === targetUrl) {
+          lastFetchedLinkUrlRef.current = null;
+        }
+        setLinkPreviewLoading(false);
+      }
+    };
+  }, [detectedLinkUrl, dismissedLinkUrl]);
+
   const handleSubmit = async () => {
     const submitThreadKey = threadKeyRef.current;
     if (hasPendingAttachments && onSendAttachment) {
@@ -1802,6 +1920,8 @@ export function Composer({
     emojiHoverSuppressedUntilRef.current = Date.now() + 450;
     setSending(true);
     const rawText = draft;
+    const activeUrgency = urgency;
+    const activePreview = !replyTo ? linkPreview : null;
     const convertedText = emojiStyle === "retro" ? convertRetroShortcutsToEmoji(rawText) : rawText;
     const { text: finalText, mentions: outgoingMentions } = buildOutgoingMentions(
       convertedText,
@@ -1815,18 +1935,34 @@ export function Composer({
     setCompletedMentions([]);
     setDtUndoOriginalDraft(null);
     setDtUndoOriginalMentions([]);
+    setUrgency(0);
+    setLinkPreview(null);
+    setLinkPreviewLoading(false);
+    setDismissedLinkUrl(null);
+    lastFetchedLinkUrlRef.current = null;
     resetDraftTranslateState();
     try {
-      const ok = await onSendText(
-        finalText || convertedText,
-        outgoingMentions.length > 0 ? outgoingMentions : undefined,
-      );
+      const ok =
+        activePreview && onSendLink
+          ? await onSendLink(
+              finalText || convertedText,
+              activePreview,
+              outgoingMentions.length > 0 ? outgoingMentions : undefined,
+              activeUrgency || undefined,
+            )
+          : await onSendText(
+              finalText || convertedText,
+              outgoingMentions.length > 0 ? outgoingMentions : undefined,
+              activeUrgency || undefined,
+            );
       if (ok === false && threadKeyRef.current === submitThreadKey) {
         setDraft((cur) => (cur ? cur : rawText));
+        setUrgency(activeUrgency);
       }
     } catch {
       if (threadKeyRef.current === submitThreadKey) {
         setDraft((cur) => (cur ? cur : rawText));
+        setUrgency(activeUrgency);
       }
     } finally {
       setSending(false);
@@ -1994,6 +2130,69 @@ export function Composer({
             onClick={onCancelReply}
             title={t("cancel")}
             aria-label={t("cancel")}
+            className="rounded-lg p-1 hover:opacity-80"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {!replyTo && !hasPendingAttachments && (linkPreviewLoading || linkPreview) && (
+        <div
+          className="flex items-center justify-between gap-2.5 px-4 py-2 text-[12.5px]"
+          style={{
+            borderBottom: "1px solid var(--border-subtle)",
+            background: "var(--bg-sidebar)",
+          }}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            {linkPreview?.thumb ? (
+              <RelayImage
+                src={linkPreview.thumb}
+                alt={linkPreview.title || "Link preview"}
+                className="h-10 w-10 shrink-0 rounded-lg object-cover"
+              />
+            ) : (
+              <div
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg"
+                style={{ background: "var(--card-bg)", color: "var(--accent)" }}
+              >
+                {linkPreviewLoading ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Link2 className="h-4 w-4" />
+                )}
+              </div>
+            )}
+            <div className="min-w-0 flex-1">
+              {linkPreviewLoading && !linkPreview ? (
+                <div style={{ color: "var(--text-secondary)" }}>{t("linkPreviewLoading")}</div>
+              ) : linkPreview ? (
+                <>
+                  <div className="truncate font-semibold" style={{ color: "var(--text-primary)" }}>
+                    {linkPreview.title || linkPreview.href}
+                  </div>
+                  {(linkPreview.desc || linkPreview.src) && (
+                    <div className="truncate text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+                      {linkPreview.desc || linkPreview.src}
+                    </div>
+                  )}
+                </>
+              ) : null}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const dismissTarget = detectedLinkUrlRef.current || linkPreview?.href || null;
+              if (dismissTarget) {
+                setDismissedLinkUrl(dismissTarget);
+              }
+              setLinkPreview(null);
+              setLinkPreviewLoading(false);
+            }}
+            title={t("linkPreviewDismiss")}
+            aria-label={t("linkPreviewDismiss")}
             className="rounded-lg p-1 hover:opacity-80"
           >
             <X className="h-4 w-4" />
@@ -3090,6 +3289,44 @@ export function Composer({
             </button>
           )}
 
+          {!isLocked && (
+            <button
+              type="button"
+              data-testid="composer-urgency-btn"
+              onClick={() => setUrgency((prev) => ((prev + 1) % 3) as 0 | 1 | 2)}
+              title={`${t("urgencyPickerTitle")}: ${
+                urgency === 2
+                  ? t("urgencyUrgent")
+                  : urgency === 1
+                    ? t("urgencyImportant")
+                    : t("urgencyNormal")
+              }`}
+              aria-label={t("urgencyPickerTitle")}
+              className="hover-surface inline-flex items-center gap-1 rounded-lg px-2 py-2 text-xs font-semibold transition"
+              style={{
+                color:
+                  urgency === 2
+                    ? "#ef4444"
+                    : urgency === 1
+                      ? "#d97706"
+                      : "var(--text-secondary)",
+                background:
+                  urgency === 2
+                    ? "rgba(239, 68, 68, 0.14)"
+                    : urgency === 1
+                      ? "rgba(245, 158, 11, 0.16)"
+                      : undefined,
+              }}
+            >
+              <AlertTriangle className="h-4 w-4" />
+              {urgency > 0 && (
+                <span className="hidden text-[11px] @[540px]:inline">
+                  {urgency === 2 ? t("urgencyUrgent") : t("urgencyImportant")}
+                </span>
+              )}
+            </button>
+          )}
+
           {utilityItems.length === 1 && (
             <button
               type="button"
@@ -3158,6 +3395,13 @@ export function Composer({
               const val = e.target.value;
               setDraft(val);
               syncCursorFromEl(e.currentTarget);
+              if (val.trim().length > 0 && onTypingActivity) {
+                const now = Date.now();
+                if (now - lastTypingSentRef.current >= 4000) {
+                  lastTypingSentRef.current = now;
+                  onTypingActivity();
+                }
+              }
             }}
             onFocus={(e) => {
               syncCursorFromEl(e.currentTarget);

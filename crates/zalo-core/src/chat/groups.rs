@@ -31,6 +31,12 @@ pub fn parse_group_settings_from_info(info: &Value) -> Option<GroupSettingsDto> 
         .and_then(unwrap_json_field)?;
     let map = setting_val.as_object()?;
     let flag = |key: &str| map.get(key).and_then(value_as_bool).unwrap_or(false);
+    let num = |key: &str| map.get(key).and_then(value_as_i64).unwrap_or(0);
+    let raw_blocked = map
+        .get("blocked_members")
+        .or_else(|| info.get("blocked_members"))
+        .or_else(|| map.get("blockedMembers"));
+    let blocked_members = clean_dedup_member_ids(&collect_id_list(raw_blocked), None);
     Some(GroupSettingsDto {
         block_name: flag("blockName"),
         sign_admin_msg: flag("signAdminMsg"),
@@ -41,6 +47,10 @@ pub fn parse_group_settings_from_info(info: &Value) -> Option<GroupSettingsDto> 
         lock_create_poll: flag("lockCreatePoll"),
         lock_send_msg: flag("lockSendMsg"),
         lock_view_member: flag("lockViewMember"),
+        bann_feature: num("bannFeature"),
+        dirty_media: num("dirtyMedia"),
+        ban_duration: num("banDuration"),
+        blocked_members,
     })
 }
 
@@ -330,10 +340,10 @@ pub fn build_update_group_settings_body(
         ("lockCreatePoll", json!(b(settings.lock_create_poll))),
         ("lockSendMsg", json!(b(settings.lock_send_msg))),
         ("lockViewMember", json!(b(settings.lock_view_member))),
-        ("bannFeature", json!(0)),
-        ("dirtyMedia", json!(0)),
-        ("banDuration", json!(0)),
-        ("blocked_members", json!([])),
+        ("bannFeature", json!(settings.bann_feature)),
+        ("dirtyMedia", json!(settings.dirty_media)),
+        ("banDuration", json!(settings.ban_duration)),
+        ("blocked_members", json!(settings.blocked_members)),
         ("grid", json!(clean_gid)),
         ("imei", json!(imei)),
     ])
@@ -697,7 +707,28 @@ pub async fn update_group_settings(
     if clean_gid.is_empty() {
         anyhow::bail!("Mã nhóm không hợp lệ");
     }
-    let body = build_update_group_settings_body(clean_gid, settings, &session.imei);
+    let mut effective = settings.clone();
+    if effective.blocked_members.is_empty()
+        && effective.ban_duration == 0
+        && effective.bann_feature == 0
+        && effective.dirty_media == 0
+    {
+        if let Ok((info_map, _)) =
+            crate::chat::threads::fetch_group_profiles(session, &[clean_gid.to_string()]).await
+        {
+            if let Some(existing) = info_map
+                .get(clean_gid)
+                .or_else(|| info_map.get(group_id))
+                .and_then(parse_group_settings_from_info)
+            {
+                effective.bann_feature = existing.bann_feature;
+                effective.dirty_media = existing.dirty_media;
+                effective.ban_duration = existing.ban_duration;
+                effective.blocked_members = existing.blocked_members;
+            }
+        }
+    }
+    let body = build_update_group_settings_body(clean_gid, &effective, &session.imei);
     let resp = get_protocol_hosts(session, "group", "api/group/setting/update", &body).await?;
     parse_group_action_response(&resp, clean_gid, "Không thể cập nhật cài đặt nhóm")
 }
@@ -832,6 +863,7 @@ mod tests {
                 lock_create_poll: true,
                 lock_send_msg: false,
                 lock_view_member: true,
+                ..Default::default()
             })
         );
 
@@ -860,6 +892,7 @@ mod tests {
                 lock_create_poll: false,
                 lock_send_msg: true,
                 lock_view_member: false,
+                ..Default::default()
             })
         );
 
@@ -1064,7 +1097,7 @@ mod tests {
             Some(SessionError::Expired { code: 600 })
         ));
 
-        // Update settings payload must contain all 15 wire fields.
+        // Update settings payload must contain all 15 wire fields and preserve moderation fields.
         let settings = GroupSettingsDto {
             block_name: true,
             sign_admin_msg: false,
@@ -1075,6 +1108,10 @@ mod tests {
             lock_create_poll: true,
             lock_send_msg: true,
             lock_view_member: false,
+            bann_feature: 1,
+            dirty_media: 1,
+            ban_duration: 86400,
+            blocked_members: vec!["555".into(), "666".into()],
         };
         let settings_body = build_update_group_settings_body("888", &settings, "imei-3");
         let obj_map = settings_body.as_object().unwrap();
@@ -1088,10 +1125,10 @@ mod tests {
         assert_eq!(settings_body["lockCreatePoll"], 1);
         assert_eq!(settings_body["lockSendMsg"], 1);
         assert_eq!(settings_body["lockViewMember"], 0);
-        assert_eq!(settings_body["bannFeature"], 0);
-        assert_eq!(settings_body["dirtyMedia"], 0);
-        assert_eq!(settings_body["banDuration"], 0);
-        assert_eq!(settings_body["blocked_members"], json!([]));
+        assert_eq!(settings_body["bannFeature"], 1);
+        assert_eq!(settings_body["dirtyMedia"], 1);
+        assert_eq!(settings_body["banDuration"], 86400);
+        assert_eq!(settings_body["blocked_members"], json!(["555", "666"]));
         assert_eq!(settings_body["grid"], "888");
         assert_eq!(settings_body["imei"], "imei-3");
     }

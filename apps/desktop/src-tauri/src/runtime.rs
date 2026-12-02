@@ -111,6 +111,7 @@ pub struct AppState {
     pub approved_attachment_paths: Arc<std::sync::Mutex<VecDeque<PathBuf>>>,
     pub staged_raw_uploads: Arc<std::sync::Mutex<HashMap<String, StagedRawUpload>>>,
     pub upload_cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub recent_reaction_cli_ids: Arc<std::sync::Mutex<VecDeque<String>>>,
     pub ai_config: Arc<Mutex<AiConfig>>,
     pub zeroclaw_acp: ZeroClawAcpManager,
     pub zeroclaw_install_lock: Arc<Mutex<()>>,
@@ -127,6 +128,88 @@ impl std::ops::Deref for AppState {
 
     fn deref(&self) -> &Self::Target {
         &self.account
+    }
+}
+
+pub(crate) fn record_own_reaction_cli_id_in_buf(buf: &mut VecDeque<String>, cli_id: &str) {
+    let clean = cli_id.trim();
+    if clean.is_empty() || clean == "0" {
+        return;
+    }
+    let key = format!("own:{clean}");
+    if buf.iter().any(|existing| existing == &key) {
+        return;
+    }
+    if buf.len() >= 512 {
+        buf.pop_front();
+    }
+    buf.push_back(key);
+}
+
+pub(crate) fn forget_own_reaction_cli_id_in_buf(buf: &mut VecDeque<String>, cli_id: &str) {
+    let clean = cli_id.trim();
+    if clean.is_empty() || clean == "0" {
+        return;
+    }
+    let key = format!("own:{clean}");
+    buf.retain(|existing| existing != &key);
+}
+
+/// Check whether an incoming WS reaction event `(event_cli_id, target_msg_id)` should be
+/// skipped (either because `event_cli_id` was pre-registered by our own local send before HTTP
+/// dispatch, or because `(event_cli_id, target_msg_id)` was already processed on a prior WS
+/// delivery). Keying replay dedup by `(event_cli_id, target_msg_id)` ensures multi-entry album
+/// reactions sharing a single outer `cliMsgId` apply to EVERY target photo instead of dropping
+/// entries 2..N.
+pub(crate) fn should_skip_ws_reaction_event_in_buf(
+    buf: &mut VecDeque<String>,
+    event_cli_id: &str,
+    target_msg_id: &str,
+) -> bool {
+    let clean_cli = event_cli_id.trim();
+    if clean_cli.is_empty() || clean_cli == "0" {
+        return false;
+    }
+    let own_key = format!("own:{clean_cli}");
+    if buf.iter().any(|existing| existing == &own_key) {
+        return true;
+    }
+    let ev_key = format!("ev:{clean_cli}::{}", target_msg_id.trim());
+    if buf.iter().any(|existing| existing == &ev_key) {
+        return true;
+    }
+    if buf.len() >= 512 {
+        buf.pop_front();
+    }
+    buf.push_back(ev_key);
+    false
+}
+
+impl AppState {
+    /// Pre-register our own outgoing reaction `cliMsgId` BEFORE sending HTTP so a fast WS echo
+    /// arriving ahead of HTTP 200 is reliably deduplicated (matching Zalo PC `waitForMessageId`).
+    pub fn record_own_reaction_cli_id(&self, cli_id: &str) {
+        let mut buf = self
+            .recent_reaction_cli_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        record_own_reaction_cli_id_in_buf(&mut buf, cli_id);
+    }
+
+    pub fn forget_own_reaction_cli_id(&self, cli_id: &str) {
+        let mut buf = self
+            .recent_reaction_cli_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        forget_own_reaction_cli_id_in_buf(&mut buf, cli_id);
+    }
+
+    pub fn should_skip_ws_reaction_event(&self, event_cli_id: &str, target_msg_id: &str) -> bool {
+        let mut buf = self
+            .recent_reaction_cli_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        should_skip_ws_reaction_event_in_buf(&mut buf, event_cli_id, target_msg_id)
     }
 }
 
@@ -862,6 +945,7 @@ pub(crate) struct WsThreadSyncOutcome {
     pub alias_updates: Vec<(String, String)>,
     pub threads_touched: bool,
     pub resync_archived: bool,
+    pub resync_labels: bool,
 }
 
 fn parse_sync_i64(v: &serde_json::Value) -> Option<i64> {
@@ -1104,6 +1188,9 @@ pub(crate) fn apply_ws_thread_sync_action(
                 }
             }
         }
+        "label_convers" => {
+            out.resync_labels = true;
+        }
         _ => {}
     }
 
@@ -1254,6 +1341,7 @@ pub(crate) async fn restart_ws_worker(
                         Vec::new();
                     let mut orphaned_media_paths: Vec<String> = Vec::new();
                     let mut voip_events = Vec::new();
+                    let mut typing_events: Vec<zalo_core::chat::TypingEventDto> = Vec::new();
                     let mut read_synced_events: Vec<(String, bool)> = Vec::new();
                     let mut social_events: Vec<SocialWsEventDto> = Vec::new();
                     let mut poll_updated_events: Vec<(String, Option<i64>)> = Vec::new();
@@ -1262,6 +1350,7 @@ pub(crate) async fn restart_ws_worker(
                     let mut alias_cache_updates: Vec<(String, String)> = Vec::new();
                     let mut threads_touched = false;
                     let mut resync_archived = false;
+                    let mut resync_labels = false;
                     let mut gdrive_mutation_touched = false;
                     {
                         let mut store = store_arc.lock().await;
@@ -1734,6 +1823,9 @@ pub(crate) async fn restart_ws_worker(
                                     if res.resync_archived {
                                         resync_archived = true;
                                     }
+                                    if res.resync_labels {
+                                        resync_labels = true;
+                                    }
                                     if !res.social_events.is_empty() {
                                         social_events.extend(res.social_events);
                                     }
@@ -1745,22 +1837,43 @@ pub(crate) async fn restart_ws_worker(
                                     thread_id,
                                     msg_id,
                                     cli_msg_id,
+                                    event_cli_msg_id,
                                     actor_id,
                                     emoji,
                                     me,
                                     removed,
+                                    count,
                                 } => {
-                                    if let Ok(Some(updated)) = store.apply_reaction_event(
-                                        &thread_id,
-                                        &msg_id,
-                                        cli_msg_id.as_deref(),
-                                        actor_id.as_deref(),
-                                        emoji.as_deref(),
-                                        me,
-                                        removed,
-                                    ) {
-                                        let _ = app.emit("core://message-updated", &updated);
+                                    // Deduplicate our own locally-applied reaction echo (pre-registered before HTTP
+                                    // send) and exact `(event_cli_msg_id, msg_id)` WS redeliveries, while preserving
+                                    // multi-entry album reactions and peer/cross-device multi-tap increments!
+                                    let already_seen = event_cli_msg_id
+                                        .as_deref()
+                                        .zip(app.try_state::<AppState>())
+                                        .is_some_and(|(ecid, st)| {
+                                            st.should_skip_ws_reaction_event(ecid, &msg_id)
+                                        });
+                                    if !already_seen {
+                                        if let Ok(Some(updated)) =
+                                            store.apply_reaction_event_with_count(
+                                                &thread_id,
+                                                &msg_id,
+                                                cli_msg_id.as_deref(),
+                                                actor_id.as_deref(),
+                                                emoji.as_deref(),
+                                                me,
+                                                removed,
+                                                count,
+                                                !removed,
+                                            )
+                                        {
+                                            gdrive_mutation_touched = true;
+                                            let _ = app.emit("core://message-updated", &updated);
+                                        }
                                     }
+                                }
+                                WsParsedAction::Typing(ev) => {
+                                    typing_events.push(ev);
                                 }
                                 WsParsedAction::Voip(v) => voip_events.push(v),
                                 WsParsedAction::SocialEvent {
@@ -1861,6 +1974,12 @@ pub(crate) async fn restart_ws_worker(
                     }
                     for v in voip_events {
                         call_mgr.feed_ws_voip(&v).await;
+                    }
+                    for ev in typing_events {
+                        let _ = app.emit("core://typing", &ev);
+                    }
+                    if resync_labels {
+                        let _ = app.emit("core://labels-updated", ());
                     }
                     for (thread_id, is_unread) in read_synced_events {
                         let _ = app.emit(
@@ -2382,6 +2501,7 @@ mod tests {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         }
     }
 
@@ -2640,6 +2760,7 @@ mod tests {
             reactions: vec![],
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         };
         store.upsert_message(&msg_fe).unwrap();
         let del_fe = apply_ws_deleted_action(

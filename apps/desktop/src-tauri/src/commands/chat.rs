@@ -1,5 +1,6 @@
 //! Authentication, thread management, messaging, reminders, polls, stickers, GIFs, contact cards, search, and schedules.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -428,9 +429,22 @@ pub(crate) async fn auth_logout(app: AppHandle, state: State<'_, AppState>) -> R
         handle.abort();
     }
     *state.active_thread_id.lock().await = None;
-    {
+    let prev_sess_opt = {
         let mut sess = state.session.lock().await;
+        let prev = if sess.is_authenticated() {
+            Some(sess.clone_shallow())
+        } else {
+            None
+        };
         *sess = Session::new_with_relay(sess.relay.clone()).map_err(|e| e.to_string())?;
+        prev
+    };
+    if let Some(prev_sess) = prev_sess_opt {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            zalo_core::login::logout(&prev_sess),
+        )
+        .await;
     }
     state.account.bump_epoch();
     bump_all_ai_session_epochs(&state.ai_session_epochs).await;
@@ -495,6 +509,22 @@ pub(crate) async fn threads_sync(
             .map(|t| (t, remote.pinned_synced, remote.is_remote_read_authoritative(&t.id)))
             .collect();
         let _ = store.upsert_threads_synced_batch(&batch);
+        if remote.archived_synced {
+            let _ = store.reconcile_archived_threads(&remote.archived_ids);
+            if remote.archived_version > 0 {
+                let _ = store.set_meta_string(
+                    "remote_archived_version",
+                    &remote.archived_version.to_string(),
+                );
+            }
+        }
+        if remote.hidden_synced {
+            let _ = store.reconcile_hidden_threads(&remote.hidden_ids);
+            let _ = store.sync_remote_hidden_pin_md5(remote.hidden_pin_md5.as_deref());
+        }
+        if remote.muted_synced {
+            let _ = store.reconcile_muted_threads(&remote.muted_map);
+        }
         let inserted = store
             .insert_missing_messages_batch(&remote.last_messages)
             .unwrap_or_default();
@@ -804,23 +834,48 @@ pub(crate) async fn thread_toggle_archive(
     thread_id: String,
     archived: bool,
 ) -> Result<(), String> {
-    {
+    let (kind, archived_ver) = {
         let store = state.store.lock().await;
         store
             .set_thread_archived(&thread_id, archived)
             .map_err(|e| e.to_string())?;
-    }
+        let kind = store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct);
+        let ver = store
+            .get_meta_string("remote_archived_version")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        (kind, ver)
+    };
     emit_core_delta(
         &app,
         &state.account,
         vec![CoreDeltaOp::ThreadPatch {
-            thread_id,
+            thread_id: thread_id.clone(),
             patch: ThreadDeltaPatch {
                 is_archived: Some(archived),
                 ..Default::default()
             },
         }],
     );
+    let store_arc = state.store.clone();
+    let tid = thread_id.clone();
+    spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+        match threads::update_archived_chat(&sess, &tid, kind, archived, archived_ver).await {
+            Ok(new_ver) if new_ver > 0 => {
+                let store = store_arc.lock().await;
+                let _ = store.set_meta_string("remote_archived_version", &new_ver.to_string());
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    });
     Ok(())
 }
 
@@ -831,7 +886,7 @@ pub(crate) async fn thread_toggle_hidden(
     thread_id: String,
     hidden: bool,
 ) -> Result<(), String> {
-    {
+    let kind = {
         let store = state.store.lock().await;
         if hidden && !store.has_hidden_pin().map_err(|e| e.to_string())? {
             return Err("Chưa đặt mã PIN 4 số cho trò chuyện ẩn".to_string());
@@ -839,18 +894,32 @@ pub(crate) async fn thread_toggle_hidden(
         store
             .set_thread_hidden(&thread_id, hidden)
             .map_err(|e| e.to_string())?;
-    }
+        store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
     emit_core_delta(
         &app,
         &state.account,
         vec![CoreDeltaOp::ThreadPatch {
-            thread_id,
+            thread_id: thread_id.clone(),
             patch: ThreadDeltaPatch {
                 is_hidden: Some(hidden),
                 ..Default::default()
             },
         }],
     );
+    let tid = thread_id.clone();
+    spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+        let pair = vec![(tid, kind)];
+        if hidden {
+            threads::update_hidden_chats(&sess, &pair, &[]).await
+        } else {
+            threads::update_hidden_chats(&sess, &[], &pair).await
+        }
+    });
     Ok(())
 }
 
@@ -889,11 +958,19 @@ pub(crate) async fn hidden_pin_has(state: State<'_, AppState>) -> Result<bool, S
 
 #[tauri::command]
 pub(crate) async fn hidden_pin_set(
+    app: AppHandle,
     state: State<'_, AppState>,
     pin: String,
 ) -> Result<(), String> {
-    let store = state.store.lock().await;
-    store.set_hidden_pin(&pin).map_err(|e| e.to_string())
+    {
+        let store = state.store.lock().await;
+        store.set_hidden_pin(&pin).map_err(|e| e.to_string())?;
+    }
+    let pin_clone = pin.clone();
+    spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+        threads::update_hidden_pin_remote(&sess, &pin_clone).await
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -907,14 +984,24 @@ pub(crate) async fn hidden_pin_verify(
 
 #[tauri::command]
 pub(crate) async fn hidden_pin_change(
+    app: AppHandle,
     state: State<'_, AppState>,
     current_pin: String,
     new_pin: String,
 ) -> Result<bool, String> {
-    let store = state.store.lock().await;
-    store
-        .change_hidden_pin(&current_pin, &new_pin)
-        .map_err(|e| e.to_string())
+    let ok = {
+        let store = state.store.lock().await;
+        store
+            .change_hidden_pin(&current_pin, &new_pin)
+            .map_err(|e| e.to_string())?
+    };
+    if ok {
+        let pin_clone = new_pin.clone();
+        spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+            threads::update_hidden_pin_remote(&sess, &pin_clone).await
+        });
+    }
+    Ok(ok)
 }
 
 #[tauri::command]
@@ -941,6 +1028,9 @@ pub(crate) async fn hidden_pin_reset(
             .collect();
         emit_core_delta(&app, &state.account, ops);
     }
+    spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+        threads::reset_hidden_pin_remote(&sess).await
+    });
     Ok(unhidden)
 }
 
@@ -955,11 +1045,21 @@ pub(crate) async fn thread_delete_history(
         return Err("Mã hội thoại không hợp lệ".to_string());
     }
     let cleared_before_ts = chrono_now_ms();
-    let orphaned_paths = {
+    let (orphaned_paths, kind, last_msg) = {
         let mut store = state.store.lock().await;
-        store
+        let kind = store
+            .get_thread_kind(&tid)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct);
+        let last_msg = store
+            .load_messages(&tid, None, 1)
+            .ok()
+            .and_then(|v| v.into_iter().last());
+        let orphans = store
             .clear_and_delete_thread(&tid, cleared_before_ts)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        (orphans, kind, last_msg)
     };
     if !orphaned_paths.is_empty() {
         let vault = state.media_vault.read().await.clone();
@@ -978,6 +1078,10 @@ pub(crate) async fn thread_delete_history(
     state.scheduler.notify_changed();
     let _ = app.emit("core://schedule-updated", ());
     state.gdrive.notify_sync();
+    let tid_remote = tid.clone();
+    spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+        threads::delete_conversation_remote(&sess, &tid_remote, kind, last_msg.as_ref()).await
+    });
     Ok(())
 }
 
@@ -995,8 +1099,8 @@ pub(crate) async fn thread_get_details(
                 .ok()
                 .flatten()
                 .unwrap_or(ThreadKind::Direct);
-            let (media, files) = reader.list_thread_media(&tid, 60).unwrap_or_default();
-            let links = reader.list_thread_links(&tid, 60).unwrap_or_default();
+            let (media, files) = reader.list_thread_media(&tid, 500).unwrap_or_default();
+            let links = reader.list_thread_links(&tid, 500).unwrap_or_default();
             let known = if kind == ThreadKind::Group {
                 reader.resolve_known_profiles().unwrap_or_default()
             } else {
@@ -1050,8 +1154,157 @@ pub(crate) async fn folders_list(state: State<'_, AppState>) -> Result<Vec<ChatF
     store.list_chat_folders().map_err(|e| e.to_string())
 }
 
+fn extract_remote_label_version(resp: &serde_json::Value) -> Option<i64> {
+    let parse_ver = |v: &serde_json::Value| -> Option<i64> {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            .filter(|&n| n > 0)
+    };
+    if let Some(data) = resp.get("data") {
+        if let Some(ver) = data
+            .get("version")
+            .or_else(|| data.get("lastUpdateTime"))
+            .and_then(parse_ver)
+        {
+            return Some(ver);
+        }
+    }
+    resp.get("version")
+        .or_else(|| resp.get("lastUpdateTime"))
+        .and_then(parse_ver)
+}
+
+pub(crate) fn extract_created_remote_label_id(
+    resp: &serde_json::Value,
+    expected_name: &str,
+    existing_remote_ids: &HashSet<String>,
+) -> Option<String> {
+    let parse_id = |v: &serde_json::Value| -> Option<String> {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "0")
+            .map(str::to_string)
+            .or_else(|| v.as_i64().filter(|&n| n > 0).map(|n| n.to_string()))
+    };
+    let data = resp.get("data").unwrap_or(resp);
+    if let Some(id) = data
+        .get("id")
+        .or_else(|| data.get("labelId"))
+        .and_then(parse_id)
+    {
+        return Some(id);
+    }
+    if let Some(info) = data.get("labelInfo") {
+        let parsed_info;
+        let info_node = match info {
+            serde_json::Value::String(s) => {
+                parsed_info = serde_json::from_str::<serde_json::Value>(s.trim()).ok();
+                parsed_info.as_ref().unwrap_or(info)
+            }
+            other => other,
+        };
+        if let Some(id) = info_node
+            .get("id")
+            .or_else(|| info_node.get("labelId"))
+            .and_then(parse_id)
+        {
+            return Some(id);
+        }
+    }
+    if let Some(ld) = data.get("labelData") {
+        // Match Zalo PC `_parseLabelData`: `labelData` can be a JSON string or raw value,
+        // and either a single label object or an array containing all account labels.
+        let parsed_owned;
+        let resolved = match ld {
+            serde_json::Value::String(s) => {
+                parsed_owned = serde_json::from_str::<serde_json::Value>(s.trim()).ok();
+                parsed_owned.as_ref()
+            }
+            other => Some(other),
+        };
+        let items: Vec<&serde_json::Value> = match resolved {
+            Some(serde_json::Value::Array(a)) => a.iter().collect(),
+            Some(obj @ serde_json::Value::Object(_)) => vec![obj],
+            _ => Vec::new(),
+        };
+        if !items.is_empty() {
+            let expected_norm = expected_name.trim().to_lowercase();
+            let extract_entry = |entry: &serde_json::Value| -> Option<(String, String)> {
+                let id = entry
+                    .get("id")
+                    .or_else(|| entry.get("labelId"))
+                    .and_then(parse_id)?;
+                let name = entry
+                    .get("text")
+                    .or_else(|| entry.get("name"))
+                    .or_else(|| entry.get("labelName"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_lowercase())
+                    .unwrap_or_default();
+                Some((id, name))
+            };
+            let candidates: Vec<(String, String)> =
+                items.into_iter().filter_map(extract_entry).collect();
+            if let Some((id, _)) = candidates.iter().find(|(id, name)| {
+                !existing_remote_ids.contains(id)
+                    && !expected_norm.is_empty()
+                    && name == &expected_norm
+            }) {
+                return Some(id.clone());
+            }
+            if let Some((id, _)) = candidates
+                .iter()
+                .rev()
+                .find(|(id, _)| !existing_remote_ids.contains(id))
+            {
+                return Some(id.clone());
+            }
+            if !expected_norm.is_empty() {
+                if let Some((id, _)) = candidates
+                    .iter()
+                    .rev()
+                    .find(|(_, name)| name == &expected_norm)
+                {
+                    return Some(id.clone());
+                }
+            }
+            if candidates.len() == 1 {
+                return Some(candidates[0].0.clone());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_label_wire_conversation_ids(
+    store: &zalo_core::store::MessageStore,
+    thread_ids: &[String],
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(thread_ids.len());
+    let mut seen = HashSet::new();
+    for tid in thread_ids {
+        let trimmed = tid.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_group = trimmed.starts_with('g')
+            || trimmed.starts_with('G')
+            || store
+                .get_thread_kind(trimmed)
+                .ok()
+                .flatten()
+                .is_some_and(|k| k == ThreadKind::Group);
+        let wire_id = threads::format_label_conversation_id(trimmed, is_group);
+        if !wire_id.is_empty() && seen.insert(wire_id.clone()) {
+            out.push(wire_id);
+        }
+    }
+    out
+}
+
 #[tauri::command]
 pub(crate) async fn folder_save(
+    app: AppHandle,
     state: State<'_, AppState>,
     mut folder: ChatFolderDto,
 ) -> Result<Vec<ChatFolderDto>, String> {
@@ -1066,33 +1319,213 @@ pub(crate) async fn folder_save(
     if folder.icon.trim().is_empty() {
         folder.icon = "folder".to_string();
     }
-    let store = state.store.lock().await;
-    store.save_chat_folder(&folder).map_err(|e| e.to_string())?;
-    store.list_chat_folders().map_err(|e| e.to_string())
+    let (
+        all_folders,
+        all_folders_wire,
+        label_ver,
+        prev_folder,
+        new_wire_convs,
+        prev_wire_convs,
+        existing_remote_ids,
+    ) = {
+        let store = state.store.lock().await;
+        let before_list = store.list_chat_folders().unwrap_or_default();
+        let prev = before_list.iter().find(|f| f.id == folder.id).cloned();
+        let prev_wire = prev
+            .as_ref()
+            .map(|p| resolve_label_wire_conversation_ids(&store, &p.thread_ids))
+            .unwrap_or_default();
+        let existing_rids: HashSet<String> = before_list
+            .iter()
+            .filter_map(|f| f.remote_label_id.clone())
+            .collect();
+        store.save_chat_folder(&folder).map_err(|e| e.to_string())?;
+        let list = store.list_chat_folders().map_err(|e| e.to_string())?;
+        let new_wire = resolve_label_wire_conversation_ids(&store, &folder.thread_ids);
+        let wire_list: Vec<ChatFolderDto> = list
+            .iter()
+            .map(|f| {
+                let mut cloned = f.clone();
+                cloned.thread_ids = resolve_label_wire_conversation_ids(&store, &f.thread_ids);
+                cloned
+            })
+            .collect();
+        let ver = store
+            .get_meta_string("remote_label_version")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        (list, wire_list, ver, prev, new_wire, prev_wire, existing_rids)
+    };
+    let has_any_remote_label = !existing_remote_ids.is_empty();
+
+    let is_simple_label_folder = folder.include_kinds.is_empty()
+        && folder.excluded_thread_ids.is_empty()
+        && !folder.only_unread
+        && !folder.exclude_muted;
+
+    if let Some(rid) = folder.remote_label_id.clone() {
+        let prev_set: HashSet<String> = prev_wire_convs.iter().cloned().collect();
+        let new_set: HashSet<String> = new_wire_convs.iter().cloned().collect();
+        let add_conversations: Vec<String> = new_wire_convs
+            .iter()
+            .filter(|id| !prev_set.contains(*id))
+            .cloned()
+            .collect();
+        let remove_conversations: Vec<String> = prev_wire_convs
+            .iter()
+            .filter(|id| !new_set.contains(*id))
+            .cloned()
+            .collect();
+        let offset = all_folders
+            .iter()
+            .position(|f| f.id == folder.id)
+            .unwrap_or(0) as i64;
+        let text = folder.name.clone();
+        let color = folder.color.clone();
+        let store_arc = state.store.clone();
+        spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+            let manage_action = threads::LabelManageAction::Update {
+                id: rid,
+                text,
+                color,
+                offset,
+                add_conversations,
+                remove_conversations,
+            };
+            match threads::manage_conversation_label(&sess, &manage_action).await {
+                Ok(resp) => {
+                    if let Some(new_ver) = extract_remote_label_version(&resp) {
+                        let store = store_arc.lock().await;
+                        let _ = store.set_meta_string("remote_label_version", &new_ver.to_string());
+                    }
+                    Ok(())
+                }
+                Err(e) if expired_code(&e).is_some() => Err(e),
+                Err(_) => {
+                    let new_ver =
+                        threads::update_conversation_labels(&sess, &all_folders_wire, label_ver)
+                            .await?;
+                    if new_ver > 0 {
+                        let store = store_arc.lock().await;
+                        let _ = store.set_meta_string("remote_label_version", &new_ver.to_string());
+                    }
+                    Ok(())
+                }
+            }
+        });
+    } else if prev_folder.is_none()
+        && is_simple_label_folder
+        && (has_any_remote_label || label_ver > 0 || folder.id.starts_with("label-"))
+    {
+        let mut created_folder = folder.clone();
+        let store_arc = state.store.clone();
+        let app_for_emit = app.clone();
+        spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+            let resp = threads::manage_conversation_label(
+                &sess,
+                &threads::LabelManageAction::Add {
+                    text: created_folder.name.clone(),
+                    color: created_folder.color.clone(),
+                    emoji: None,
+                    add_conversations: new_wire_convs,
+                },
+            )
+            .await?;
+            let store = store_arc.lock().await;
+            if let Some(new_ver) = extract_remote_label_version(&resp) {
+                let _ = store.set_meta_string("remote_label_version", &new_ver.to_string());
+            }
+            if let Some(new_rid) =
+                extract_created_remote_label_id(&resp, &created_folder.name, &existing_remote_ids)
+            {
+                created_folder.remote_label_id = Some(new_rid);
+                let _ = store.save_chat_folder(&created_folder);
+                drop(store);
+                let _ = app_for_emit.emit("core://threads-updated", ());
+            }
+            Ok(())
+        });
+    }
+    Ok(all_folders)
 }
 
 #[tauri::command]
 pub(crate) async fn folder_delete(
+    app: AppHandle,
     state: State<'_, AppState>,
     folder_id: String,
 ) -> Result<Vec<ChatFolderDto>, String> {
-    let store = state.store.lock().await;
-    store
-        .delete_chat_folder(&folder_id)
-        .map_err(|e| e.to_string())?;
-    store.list_chat_folders().map_err(|e| e.to_string())
+    let (remote_id, list) = {
+        let store = state.store.lock().await;
+        let existing = store.list_chat_folders().unwrap_or_default();
+        let rid = existing
+            .into_iter()
+            .find(|f| f.id == folder_id)
+            .and_then(|f| f.remote_label_id);
+        store
+            .delete_chat_folder(&folder_id)
+            .map_err(|e| e.to_string())?;
+        let list = store.list_chat_folders().map_err(|e| e.to_string())?;
+        (rid, list)
+    };
+    if let Some(rid) = remote_id {
+        let store_arc = state.store.clone();
+        spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+            let resp = threads::manage_conversation_label(
+                &sess,
+                &threads::LabelManageAction::Delete {
+                    label_ids: vec![rid],
+                },
+            )
+            .await?;
+            if let Some(new_ver) = extract_remote_label_version(&resp) {
+                let store = store_arc.lock().await;
+                let _ = store.set_meta_string("remote_label_version", &new_ver.to_string());
+            }
+            Ok(())
+        });
+    }
+    Ok(list)
 }
 
 #[tauri::command]
 pub(crate) async fn folders_reorder(
+    app: AppHandle,
     state: State<'_, AppState>,
     ordered_ids: Vec<String>,
 ) -> Result<Vec<ChatFolderDto>, String> {
-    let store = state.store.lock().await;
-    store
-        .reorder_chat_folders(&ordered_ids)
-        .map_err(|e| e.to_string())?;
-    store.list_chat_folders().map_err(|e| e.to_string())
+    let list = {
+        let store = state.store.lock().await;
+        store
+            .reorder_chat_folders(&ordered_ids)
+            .map_err(|e| e.to_string())?;
+        store.list_chat_folders().map_err(|e| e.to_string())?
+    };
+    let remote_order: Vec<(String, i64)> = list
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, f)| f.remote_label_id.clone().map(|rid| (rid, idx as i64)))
+        .collect();
+    if !remote_order.is_empty() {
+        let store_arc = state.store.clone();
+        spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+            let resp = threads::manage_conversation_label(
+                &sess,
+                &threads::LabelManageAction::Reorder {
+                    ordered: remote_order,
+                },
+            )
+            .await?;
+            if let Some(new_ver) = extract_remote_label_version(&resp) {
+                let store = store_arc.lock().await;
+                let _ = store.set_meta_string("remote_label_version", &new_ver.to_string());
+            }
+            Ok(())
+        });
+    }
+    Ok(list)
 }
 
 #[tauri::command]
@@ -1107,8 +1540,8 @@ pub(crate) async fn folders_sync_remote_labels(
         }
         sess.clone_shallow()
     };
-    let remote = match threads::fetch_remote_labels(&sess_snapshot).await {
-        Ok(list) => list,
+    let synced = match threads::fetch_remote_labels_with_version(&sess_snapshot).await {
+        Ok(res) => res,
         Err(e) => {
             if let Some(code) = expired_code(&e) {
                 let reason = format!(
@@ -1129,8 +1562,11 @@ pub(crate) async fn folders_sync_remote_labels(
         }
     };
     let store = state.store.lock().await;
+    if synced.version > 0 {
+        let _ = store.set_meta_string("remote_label_version", &synced.version.to_string());
+    }
     let existing = store.list_chat_folders().unwrap_or_default();
-    for mut rf in remote {
+    for mut rf in synced.folders {
         if let Some(old) = existing
             .iter()
             .find(|f| f.remote_label_id.is_some() && f.remote_label_id == rf.remote_label_id)
@@ -1235,6 +1671,7 @@ pub(crate) async fn reminder_create(
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: Some(format!("teza-reminder:{meta}")),
+            ..Default::default()
         }
     };
     persist_and_emit_sent_message(&app, &state, msg).await
@@ -1314,6 +1751,7 @@ pub(crate) async fn poll_create(
                     content: content.clone(),
                     votes: 0,
                     voted: false,
+                    voters: Vec::new(),
                 })
                 .collect(),
             allow_multi,
@@ -1339,6 +1777,7 @@ pub(crate) async fn poll_create(
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: Some(format!("teza-poll:{poll_json}")),
+            ..Default::default()
         }
     };
     let persist_result = {
@@ -2421,12 +2860,14 @@ pub(crate) async fn message_send_text(
     thread_id: String,
     text: String,
     mentions: Option<Vec<messaging::OutgoingMention>>,
+    urgency: Option<u8>,
 ) -> Result<MessageDto, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("Tin nhắn không được để trống".into());
     }
     let shifted_mentions = shift_mentions_for_trimmed_start(&text, mentions);
+    let clean_urgency = urgency.filter(|u| matches!(u, 1 | 2)).unwrap_or(0);
     let kind = {
         let store = state.store.lock().await;
         store
@@ -2441,12 +2882,13 @@ pub(crate) async fn message_send_text(
     };
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_text_with_mentions(
+        match messaging::send_text_with_options(
             &sess_snapshot,
             &thread_id,
             kind,
             trimmed,
             &shifted_mentions,
+            clean_urgency,
         )
         .await
         {
@@ -2478,6 +2920,17 @@ pub(crate) async fn message_send_text(
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            mentions: shifted_mentions
+                .iter()
+                .map(|m| zalo_core::chat::MessageMention {
+                    uid: m.uid.clone(),
+                    pos: m.pos,
+                    len: m.len,
+                    kind: i32::from(m.mention_type),
+                })
+                .collect(),
+            urgency: clean_urgency,
+            ..Default::default()
         }
     };
 
@@ -2519,12 +2972,14 @@ pub(crate) async fn message_send_quote(
     mentions: Option<Vec<messaging::OutgoingMention>>,
     quoted_msg_type: Option<String>,
     quoted_attach_json: Option<String>,
+    urgency: Option<u8>,
 ) -> Result<MessageDto, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("Tin nhắn không được để trống".into());
     }
     let shifted_mentions = shift_mentions_for_trimmed_start(&text, mentions);
+    let clean_urgency = urgency.filter(|u| matches!(u, 1 | 2)).unwrap_or(0);
     let (kind, quoted) = {
         let store = state.store.lock().await;
         let kind = store
@@ -2549,7 +3004,7 @@ pub(crate) async fn message_send_quote(
     };
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_quote_with_meta(
+        match messaging::send_quote_with_options(
             &sess_snapshot,
             &thread_id,
             kind,
@@ -2558,6 +3013,7 @@ pub(crate) async fn message_send_quote(
             &shifted_mentions,
             effective_msg_type.as_deref(),
             effective_attach_json.as_deref(),
+            clean_urgency,
         )
         .await
         {
@@ -2593,6 +3049,17 @@ pub(crate) async fn message_send_quote(
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            mentions: shifted_mentions
+                .iter()
+                .map(|m| zalo_core::chat::MessageMention {
+                    uid: m.uid.clone(),
+                    pos: m.pos,
+                    len: m.len,
+                    kind: i32::from(m.mention_type),
+                })
+                .collect(),
+            urgency: clean_urgency,
+            ..Default::default()
         }
     };
 
@@ -2748,6 +3215,7 @@ pub(crate) async fn message_forward(
             reactions: Vec::new(),
             attachment_url: clean_fb_url,
             attachment_name: clean_fb_name,
+            ..Default::default()
         },
     };
 
@@ -2760,20 +3228,59 @@ pub(crate) async fn message_forward(
         sess.clone_shallow()
     };
 
+    // Fast path (Phase B4): Try native Zalo PC server-side `/api/{message,group}/forward` first
+    // (zero download / zero re-upload). Falls through to local re-upload if unsupported or failed.
+    if sess_snapshot.is_authenticated()
+        && messaging::build_native_forward_msg_type_and_info(&src).is_some()
+    {
+        match messaging::forward_message_native(&sess_snapshot, &target_tid, target_kind, &src).await
+        {
+            Ok(forwarded) => {
+                let saved = persist_and_emit_sent_message(&app, &state, forwarded).await?;
+                let _ = app.emit("core://threads-updated", ());
+                return Ok(saved);
+            }
+            Err(e) => {
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                eprintln!(
+                    "[teza][forward] native server forward fell back to re-upload (msg_type={}, target={target_tid}): {e}",
+                    src.msg_type
+                );
+            }
+        }
+    }
+
     let mt_lower = src.msg_type.trim().to_ascii_lowercase();
     let is_sticker = matches!(
         mt_lower.as_str(),
-        "chat.sticker" | "sticker" | "5" | "35" | "36"
+        "chat.sticker" | "sticker" | "4" | "13" | "35" | "36"
     ) || mt_lower.contains("sticker");
 
     // Branch A — Sticker
     if is_sticker {
-        if let Some((cate_id, sticker_id)) = messaging::parse_sticker_ids_from_message(
-            src.attachment_name.as_deref(),
-            src.attachment_url.as_deref(),
-        ) {
+        if let Some((cate_id, sticker_id, sticker_type)) =
+            messaging::parse_sticker_ids_and_type_from_message(
+                src.attachment_name.as_deref(),
+                src.attachment_url.as_deref(),
+            )
+        {
             let cid = u64::try_from(cate_id).unwrap_or(0);
             let sid = u64::try_from(sticker_id).unwrap_or(0);
+            let stype = u64::try_from(sticker_type).unwrap_or(1).max(1);
             if sid > 0 {
                 let msg = if sess_snapshot.is_authenticated() {
                     match messaging::send_sticker(
@@ -2782,7 +3289,7 @@ pub(crate) async fn message_forward(
                         target_kind,
                         sid,
                         cid,
-                        1,
+                        stype,
                     )
                     .await
                     {
@@ -2825,6 +3332,7 @@ pub(crate) async fn message_forward(
                         attachment_url: sticker_image_url(sid, cid)
                             .or_else(|| src.attachment_url.clone()),
                         attachment_name: Some(format!("sticker_{cid}_{sid}.png")),
+                        ..Default::default()
                     }
                 };
                 return persist_and_emit_sent_message(&app, &state, msg).await;
@@ -3185,6 +3693,7 @@ pub(crate) async fn message_forward(
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         }
     };
 
@@ -3227,22 +3736,30 @@ pub(crate) async fn message_react(
                 == Some(canonical_emoji.as_str()))
     });
     if sess_snapshot.is_authenticated() {
-        if let Err(e) = messaging::send_reaction(
+        let client_id = messaging::next_reaction_client_id();
+        let client_id_str = client_id.to_string();
+        state.record_own_reaction_cli_id(&client_id_str);
+        match messaging::send_reaction_using_client_id(
             &sess_snapshot,
             &msg.thread_id,
             kind,
             &msg,
             &canonical_emoji,
             remove,
+            client_id,
         )
         .await
         {
-            if let Some(code) = expired_code(&e) {
-                let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
-                clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, reason.clone(), true).await;
-                return Err(reason);
+            Ok(_) => {}
+            Err(e) => {
+                state.forget_own_reaction_cli_id(&client_id_str);
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+                    clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, reason.clone(), true).await;
+                    return Err(reason);
+                }
+                return Err(format!("Thả cảm xúc thất bại: {e}"));
             }
-            return Err(format!("Thả cảm xúc thất bại: {e}"));
         }
     }
     let mut store = state.store.lock().await;
@@ -3258,6 +3775,8 @@ pub(crate) async fn message_react(
         )
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Không cập nhật được cảm xúc".to_string())?;
+    drop(store);
+    state.gdrive.notify_sync();
     let _ = app.emit("core://message-updated", &updated);
     Ok(updated)
 }
@@ -3287,6 +3806,16 @@ pub(crate) async fn message_recall(
         sess.clone_shallow()
     };
     if sess_snapshot.is_authenticated() {
+        let max_undo_secs = sess_snapshot.sharefile_limits().effective_time_undomsg_secs();
+        if msg.ts > 0 && max_undo_secs > 0 {
+            let age_secs = (chrono_now_ms() - msg.ts).max(0) as u64 / 1000;
+            if age_secs > max_undo_secs {
+                let hours = (max_undo_secs / 3600).max(1);
+                return Err(format!(
+                    "Đã quá thời hạn thu hồi tin nhắn ({hours} giờ). Bạn chỉ có thể xóa ở phía mình."
+                ));
+            }
+        }
         if let Err(e) = messaging::recall_message(&sess_snapshot, &thread_id, kind, &msg).await {
             if let Some(code) = expired_code(&e) {
                 let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
@@ -3437,16 +3966,549 @@ pub(crate) async fn message_toggle_pin(
     msg_id: String,
     pinned: bool,
 ) -> Result<MessageDto, String> {
-    let updated = {
+    let (updated, kind) = {
         let store = state.store.lock().await;
-        store
+        let kind = store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct);
+        let updated = store
             .set_message_pinned(&thread_id, &msg_id, pinned)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Không tìm thấy tin nhắn để ghim".to_string())?
+            .ok_or_else(|| "Không tìm thấy tin nhắn để ghim".to_string())?;
+        (updated, kind)
     };
     let _ = app.emit("core://message-updated", &updated);
     state.gdrive.notify_sync();
+    let tid = thread_id.clone();
+    let msg_clone = updated.clone();
+    spawn_best_effort_thread_sync(app, &state, move |sess| async move {
+        threads::sync_pin_message(&sess, &tid, kind, &msg_clone, pinned).await
+    });
     Ok(updated)
+}
+
+/// Multi-recipient native forward (`POST /api/{message,group}/mforward`, zero re-upload).
+#[tauri::command]
+pub(crate) async fn messages_forward_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_thread_id: String,
+    source_msg_id: String,
+    target_thread_ids: Vec<String>,
+) -> Result<Vec<MessageDto>, String> {
+    let src_tid = source_thread_id.trim();
+    let src_mid = source_msg_id.trim();
+    if src_tid.is_empty() || src_mid.is_empty() || target_thread_ids.is_empty() {
+        return Err("Thiếu thông tin chuyển tiếp".into());
+    }
+    let (src, targets) = {
+        let store = state.store.lock().await;
+        let src = store
+            .get_message(src_tid, src_mid)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Không tìm thấy tin nhắn gốc".to_string())?;
+        let mut t = Vec::new();
+        for tid in &target_thread_ids {
+            let clean = tid.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let kind = store
+                .get_thread_kind(clean)
+                .ok()
+                .flatten()
+                .unwrap_or(ThreadKind::Direct);
+            t.push((clean.to_string(), kind));
+        }
+        (src, t)
+    };
+    if src.is_recalled {
+        return Err("Không thể chuyển tiếp tin nhắn đã thu hồi".into());
+    }
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    let mut sent = Vec::new();
+    let mut succeeded_tids: HashSet<String> = HashSet::new();
+    let mut last_err: Option<String> = None;
+    let can_native = messaging::build_multi_forward_msg_type_and_info(&src).is_some()
+        || messaging::build_native_forward_msg_type_and_info(&src).is_some();
+    if sess_snapshot.is_authenticated() && can_native {
+        match messaging::mforward_message_native(&sess_snapshot, &targets, &src).await {
+            Ok(batch_res) => {
+                for (tid, item) in batch_res {
+                    match item {
+                        Ok(m) => {
+                            match persist_and_emit_sent_message(&app, &state, m).await {
+                                Ok(saved) => {
+                                    succeeded_tids.insert(tid);
+                                    sent.push(saved);
+                                }
+                                Err(e) => {
+                                    last_err = Some(e);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(code) = expired_code(&e) {
+                                let reason = format!(
+                                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                                );
+                                clear_expired_session(
+                                    &app,
+                                    &state.session,
+                                    Some(&state.ws_task),
+                                    &state.paths,
+                                    reason.clone(),
+                                    true,
+                                )
+                                .await;
+                                return Err(reason);
+                            }
+                            last_err = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                last_err = Some(e.to_string());
+            }
+        }
+    }
+    // Fallback per missing/failed target ONLY via `message_forward`
+    for (tid, _) in targets {
+        if succeeded_tids.contains(&tid) {
+            continue;
+        }
+        match message_forward(
+            app.clone(),
+            state.clone(),
+            src_tid.to_string(),
+            src_mid.to_string(),
+            tid.clone(),
+            Some(src.text.clone()),
+            Some(src.msg_type.clone()),
+            src.attachment_url.clone(),
+            src.attachment_name.clone(),
+        )
+        .await
+        {
+            Ok(m) => {
+                succeeded_tids.insert(tid);
+                sent.push(m);
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    if sent.is_empty() {
+        return Err(last_err.unwrap_or_else(|| "Chuyển tiếp tin nhắn thất bại".into()));
+    }
+    let _ = app.emit("core://threads-updated", ());
+    Ok(sent)
+}
+
+#[tauri::command]
+pub(crate) async fn contact_set_alias(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    user_id: String,
+    alias: String,
+) -> Result<(), String> {
+    let clean_uid = user_id.trim().to_string();
+    if clean_uid.is_empty() {
+        return Err("Mã người dùng không hợp lệ".into());
+    }
+    let clean_alias = alias.trim().to_string();
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if sess_snapshot.is_authenticated() {
+        let res = if clean_alias.is_empty() {
+            threads::remove_alias(&sess_snapshot, &clean_uid).await
+        } else {
+            threads::update_alias(&sess_snapshot, &clean_uid, &clean_alias).await
+        };
+        if let Err(e) = res {
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            return Err(format!("Cập nhật tên gợi nhớ thất bại: {e}"));
+        }
+    }
+    if !clean_alias.is_empty() {
+        let store = state.store.lock().await;
+        let _ = store.set_thread_title(&clean_uid, &clean_alias);
+        drop(store);
+        emit_core_delta(
+            &app,
+            &state.account,
+            vec![CoreDeltaOp::ThreadPatch {
+                thread_id: clean_uid,
+                patch: ThreadDeltaPatch {
+                    title: Some(clean_alias),
+                    ..Default::default()
+                },
+            }],
+        );
+    } else {
+        // Restore the friend's original display name in local SQLite `threads.title` so
+        // the deleted alias never stays stuck in UI.
+        let mut restored_name: Option<String> = None;
+        if sess_snapshot.is_authenticated() {
+            if let Ok(profile) =
+                threads::fetch_user_profile(&sess_snapshot, &clean_uid, &HashMap::new()).await
+            {
+                let candidate = if !profile.zalo_name.trim().is_empty() {
+                    profile.zalo_name.trim().to_string()
+                } else {
+                    profile.display_name.trim().to_string()
+                };
+                if !candidate.is_empty() && candidate != clean_uid {
+                    restored_name = Some(candidate);
+                }
+            }
+        }
+        if restored_name.is_none() {
+            let store = state.store.lock().await;
+            if let Ok(recent_msgs) = store.load_messages(&clean_uid, None, 30) {
+                restored_name = recent_msgs
+                    .into_iter()
+                    .rev()
+                    .find(|m| !m.is_outgoing && !m.sender_name.trim().is_empty() && m.sender_name.trim() != clean_uid)
+                    .map(|m| m.sender_name.trim().to_string());
+            }
+        }
+        if let Some(orig_name) = restored_name {
+            let store = state.store.lock().await;
+            let _ = store.set_thread_title(&clean_uid, &orig_name);
+            drop(store);
+            emit_core_delta(
+                &app,
+                &state.account,
+                vec![CoreDeltaOp::ThreadPatch {
+                    thread_id: clean_uid,
+                    patch: ThreadDeltaPatch {
+                        title: Some(orig_name),
+                        ..Default::default()
+                    },
+                }],
+            );
+        }
+        let _ = app.emit("core://threads-updated", ());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn link_parse(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<zalo_core::chat::LinkPreviewDto, String> {
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if !sess_snapshot.is_authenticated() {
+        return Err("Chưa đăng nhập".into());
+    }
+    messaging::parse_link(&sess_snapshot, &url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub(crate) async fn message_send_link(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    text: String,
+    preview: zalo_core::chat::LinkPreviewDto,
+    mentions: Option<Vec<messaging::OutgoingMention>>,
+    urgency: Option<u8>,
+) -> Result<MessageDto, String> {
+    let shifted_mentions = shift_mentions_for_trimmed_start(&text, mentions);
+    let clean_urgency = urgency.filter(|u| matches!(u, 1 | 2)).unwrap_or(0);
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    let msg = if sess_snapshot.is_authenticated() {
+        match messaging::send_link_message(
+            &sess_snapshot,
+            &thread_id,
+            kind,
+            text.trim(),
+            &preview,
+            &shifted_mentions,
+            clean_urgency,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Gửi liên kết thất bại: {e}"));
+            }
+        }
+    } else {
+        let now_ms = chrono_now_ms();
+        MessageDto {
+            msg_id: format!("local-{now_ms}"),
+            cli_msg_id: None,
+            thread_id: thread_id.clone(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: if text.trim().is_empty() {
+                preview.href.clone()
+            } else {
+                text.trim().to_string()
+            },
+            msg_type: "chat.link".into(),
+            ts: now_ms,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: Some(preview.href.clone()),
+            attachment_name: Some(preview.title.clone()),
+            urgency: clean_urgency,
+            thumb_url: (!preview.thumb.trim().is_empty()).then(|| preview.thumb.clone()),
+            ..Default::default()
+        }
+    };
+    persist_and_emit_sent_message(&app, &state, msg).await
+}
+
+#[tauri::command]
+pub(crate) async fn typing_send(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<(), String> {
+    let tid = thread_id.trim().to_string();
+    if tid.is_empty() {
+        return Ok(());
+    }
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .get_thread_kind(&tid)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if sess_snapshot.is_authenticated() {
+        let _ = messaging::send_typing(&sess_snapshot, &tid, kind).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn message_tap_reaction(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    msg_id: String,
+    emoji: String,
+) -> Result<MessageDto, String> {
+    let canonical_emoji = zalo_core::chat::parser::canonicalize_reaction_emoji(&emoji)
+        .unwrap_or_else(|| emoji.trim().to_string());
+    if canonical_emoji.is_empty() {
+        return Err("Biểu tượng cảm xúc không hợp lệ".to_string());
+    }
+    let (kind, msg) = {
+        let store = state.store.lock().await;
+        let msg = store
+            .get_message_by_ids(&thread_id, &msg_id, None)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Không tìm thấy tin nhắn".to_string())?;
+        let kind = store
+            .get_thread_kind(&msg.thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct);
+        (kind, msg)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if sess_snapshot.is_authenticated() {
+        let client_id = messaging::next_reaction_client_id();
+        let client_id_str = client_id.to_string();
+        state.record_own_reaction_cli_id(&client_id_str);
+        match messaging::send_reaction_using_client_id(
+            &sess_snapshot,
+            &msg.thread_id,
+            kind,
+            &msg,
+            &canonical_emoji,
+            false,
+            client_id,
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(e) => {
+                state.forget_own_reaction_cli_id(&client_id_str);
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Thả cảm xúc thất bại: {e}"));
+            }
+        }
+    }
+    let mut store = state.store.lock().await;
+    let updated = store
+        .tap_reaction(&msg.thread_id, &msg.msg_id, &canonical_emoji)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Không cập nhật được cảm xúc".to_string())?;
+    drop(store);
+    state.gdrive.notify_sync();
+    let _ = app.emit("core://message-updated", &updated);
+    Ok(updated)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub(crate) async fn messages_search_thread(
+    state: State<'_, AppState>,
+    thread_id: String,
+    query: String,
+    sender_id: Option<String>,
+    from_ts: Option<i64>,
+    to_ts: Option<i64>,
+    min_urgency: Option<u8>,
+    limit: Option<usize>,
+) -> Result<Vec<MessageDto>, String> {
+    let reader = state.store_reader.read().await.clone();
+    let lim = limit.unwrap_or(80).clamp(1, 300);
+    tokio::task::spawn_blocking(move || {
+        reader
+            .search_thread_messages(
+                &thread_id,
+                &query,
+                sender_id.as_deref(),
+                from_ts,
+                to_ts,
+                min_urgency,
+                lim,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn thread_fetch_media_store(
+    state: State<'_, AppState>,
+    thread_id: String,
+    media_type: String,
+    limit: Option<u32>,
+    last_id: Option<String>,
+) -> Result<zalo_core::chat::MediaStorePageDto, String> {
+    let tid = thread_id.trim().to_string();
+    if tid.is_empty() {
+        return Ok(zalo_core::chat::MediaStorePageDto::default());
+    }
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .get_thread_kind(&tid)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if !sess_snapshot.is_authenticated() {
+        return Ok(zalo_core::chat::MediaStorePageDto::default());
+    }
+    threads::fetch_media_store(
+        &sess_snapshot,
+        &tid,
+        kind,
+        &media_type,
+        limit.unwrap_or(50),
+        last_id.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3454,13 +4516,13 @@ pub(crate) async fn stickers_list(state: State<'_, AppState>) -> Result<Vec<mess
     let recent: Vec<messaging::StickerItem> = {
         let store = state.store.lock().await;
         store
-            .list_recent_stickers(40)
+            .list_recent_stickers_with_types(40)
             .unwrap_or_default()
             .into_iter()
-            .map(|(id, cate_id, url)| messaging::StickerItem {
+            .map(|(id, cate_id, sticker_type, url)| messaging::StickerItem {
                 id,
                 cate_id,
-                sticker_type: 1,
+                sticker_type,
                 url,
                 category: "Gần đây".into(),
             })
@@ -3575,6 +4637,7 @@ pub(crate) async fn message_send_sticker(
             reactions: Vec::new(),
             attachment_url: sticker_image_url(sticker_id, cate_id),
             attachment_name: Some(format!("sticker_{cate_id}_{sticker_id}.png")),
+            ..Default::default()
         }
     };
 
@@ -3701,6 +4764,7 @@ pub(crate) async fn message_send_gif(
             reactions: Vec::new(),
             attachment_url: Some(clean_url),
             attachment_name: Some("teza-gif.gif".into()),
+            ..Default::default()
         };
         return persist_and_emit_sent_message(&app, &state, msg).await;
     }
@@ -3710,6 +4774,7 @@ pub(crate) async fn message_send_gif(
         host_offset: attempt_idx,
         allow_single_shot_fallback: attempt_idx >= 2,
         client_id,
+        album: None,
     };
 
     let sent = match messaging::send_gif_from_url_with_options(
@@ -3872,6 +4937,7 @@ pub(crate) async fn message_send_contact_card(
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: Some(format!("teza-card:{meta}")),
+            ..Default::default()
         }
     };
 
@@ -4136,6 +5202,7 @@ mod tests {
             reactions: Vec::new(),
             attachment_url: Some("https://f5-zpg-r.zdn.vn/a.jpg".into()),
             attachment_name: Some("a.jpg".into()),
+            ..Default::default()
         };
 
         // Stored non-text msg_type wins over generic fallback; valid JSON object passes through.

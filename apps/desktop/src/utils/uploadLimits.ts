@@ -16,6 +16,8 @@ const BYTES_PER_KB = 1024;
 const BYTES_PER_MB = 1024 * 1024;
 const BYTES_PER_GB = 1024 * 1024 * 1024;
 
+export const DEFAULT_TIME_UNDOMSG_SECS = 86_400;
+
 export interface ShareFileLimitsDto {
   max_size_mb: number;
   max_bytes: number;
@@ -24,6 +26,7 @@ export interface ShareFileLimitsDto {
   restricted_ext: string[];
   max_size_photo_mb?: number;
   enable_new_endpoint_upload_photo?: boolean;
+  time_undomsg_secs?: number;
 }
 
 export const DEFAULT_SHARE_FILE_LIMITS: ShareFileLimitsDto = {
@@ -160,6 +163,14 @@ export function normalizeShareFileLimits(
 
   if (typeof raw.enable_new_endpoint_upload_photo === "boolean") {
     normalized.enable_new_endpoint_upload_photo = raw.enable_new_endpoint_upload_photo;
+  }
+
+  if (
+    typeof raw.time_undomsg_secs === "number" &&
+    Number.isFinite(raw.time_undomsg_secs) &&
+    raw.time_undomsg_secs > 0
+  ) {
+    normalized.time_undomsg_secs = Math.floor(raw.time_undomsg_secs);
   }
 
   return normalized;

@@ -17,7 +17,7 @@ use crate::chat::parser::{
     clean_group_id, normalize_media_url, pick_str, sticker_image_url, PhotoUploadDoneEvent,
     VoiceUploadDoneEvent,
 };
-use crate::chat::{MessageDto, QuoteRef, ThreadKind};
+use crate::chat::{LinkPreviewDto, MessageDto, MessageMention, PhotoAlbumBundle, QuoteRef, ThreadKind};
 use crate::session::{Session, SessionError, ShareFileLimits};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -573,7 +573,12 @@ pub async fn send_sticker(
         quote: None,
         reactions: Vec::new(),
         attachment_url: sticker_image_url(sticker_id, cate_id),
-        attachment_name: Some(format!("sticker_{cate_id}_{sticker_id}.png")),
+        attachment_name: Some(if sticker_type > 1 {
+            format!("sticker_{cate_id}_{sticker_id}_t{sticker_type}.png")
+        } else {
+            format!("sticker_{cate_id}_{sticker_id}.png")
+        }),
+        ..Default::default()
     })
 }
 
@@ -790,6 +795,7 @@ pub async fn send_contact_card(
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: Some(format!("teza-card:{meta}")),
+        ..Default::default()
     })
 }
 
@@ -1250,6 +1256,7 @@ pub async fn send_gif_from_url_with_options(
                             reactions: Vec::new(),
                             attachment_url: Some(normalized_gif_url),
                             attachment_name: Some(file_name.clone()),
+                            ..Default::default()
                         };
                         return Ok(SentGifResult {
                             message,
@@ -1428,8 +1435,10 @@ pub fn extract_forward_caption(
     }
 
     let mt = msg_type.trim().to_ascii_lowercase();
-    if matches!(mt.as_str(), "chat.sticker" | "sticker" | "5" | "35" | "36")
-        || mt.contains("sticker")
+    if matches!(
+        mt.as_str(),
+        "chat.sticker" | "sticker" | "4" | "13" | "35" | "36"
+    ) || mt.contains("sticker")
     {
         return String::new();
     }
@@ -1462,13 +1471,13 @@ pub fn extract_forward_caption(
     raw.to_string()
 }
 
-/// Parses `(cate_id, sticker_id)` from `attachment_name` matching `sticker_{cid}_{sid}.*`
-/// (with `sid > 0`), or extracts `eid={sid}` / `/thumb/{sid}.png` from `attachment_url`
-/// (with `cate_id = 0` when unknown).
-pub fn parse_sticker_ids_from_message(
+/// Parses `(cate_id, sticker_id, sticker_type)` from `attachment_name` matching
+/// `sticker_{cid}_{sid}.*` or `sticker_{cid}_{sid}_t{stype}.*` (with `sid > 0`), or extracts
+/// `eid={sid}` / `/thumb/{sid}.png` from `attachment_url` (defaulting `cate_id = 0`, `sticker_type = 1`).
+pub fn parse_sticker_ids_and_type_from_message(
     attachment_name: Option<&str>,
     attachment_url: Option<&str>,
-) -> Option<(i64, i64)> {
+) -> Option<(i64, i64, i64)> {
     if let Some(name) = attachment_name.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(rest) = name.strip_prefix("sticker_") {
             let stem = rest.split('.').next().unwrap_or(rest);
@@ -1476,7 +1485,13 @@ pub fn parse_sticker_ids_from_message(
             if let (Some(cid_s), Some(sid_s)) = (parts.next(), parts.next()) {
                 if let (Ok(cid), Ok(sid)) = (cid_s.parse::<i64>(), sid_s.parse::<i64>()) {
                     if cid >= 0 && sid > 0 {
-                        return Some((cid, sid));
+                        let stype = parts
+                            .next()
+                            .and_then(|p| p.strip_prefix('t'))
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .filter(|&v| v > 0)
+                            .unwrap_or(1);
+                        return Some((cid, sid, stype));
                     }
                 }
             }
@@ -1491,7 +1506,7 @@ pub fn parse_sticker_ids_from_message(
                     if k.eq_ignore_ascii_case("eid") {
                         if let Ok(sid) = v.trim().parse::<i64>() {
                             if sid > 0 {
-                                return Some((0, sid));
+                                return Some((0, sid, 1));
                             }
                         }
                     }
@@ -1504,7 +1519,7 @@ pub fn parse_sticker_ids_from_message(
                 if let Some(stem) = after_thumb.split('.').next() {
                     if let Ok(sid) = stem.trim().parse::<i64>() {
                         if sid > 0 {
-                            return Some((0, sid));
+                            return Some((0, sid, 1));
                         }
                     }
                 }
@@ -1513,6 +1528,17 @@ pub fn parse_sticker_ids_from_message(
     }
 
     None
+}
+
+/// Parses `(cate_id, sticker_id)` from `attachment_name` matching `sticker_{cid}_{sid}.*`
+/// (with `sid > 0`), or extracts `eid={sid}` / `/thumb/{sid}.png` from `attachment_url`
+/// (with `cate_id = 0` when unknown).
+pub fn parse_sticker_ids_from_message(
+    attachment_name: Option<&str>,
+    attachment_url: Option<&str>,
+) -> Option<(i64, i64)> {
+    parse_sticker_ids_and_type_from_message(attachment_name, attachment_url)
+        .map(|(cid, sid, _)| (cid, sid))
 }
 
 /// Returns `true` when the message represents a real forwardable media/file attachment
@@ -1566,7 +1592,8 @@ pub fn is_forwardable_media_message(
                 | "call"
                 | "chat.sticker"
                 | "sticker"
-                | "5"
+                | "4"
+                | "13"
                 | "35"
                 | "36"
         )
@@ -1585,9 +1612,11 @@ pub fn is_forwardable_media_message(
         "chat.photo"
             | "photo"
             | "2"
+            | "11"
             | "32"
             | "chat.gif"
             | "gif"
+            | "7"
             | "49"
             | "chat.file"
             | "share.file"
@@ -1597,7 +1626,7 @@ pub fn is_forwardable_media_message(
             | "chat.video"
             | "chat.video.msg"
             | "video"
-            | "4"
+            | "18"
             | "44"
             | "chat.voice"
             | "voice"
@@ -1606,6 +1635,8 @@ pub fn is_forwardable_media_message(
             | "3"
             | "31"
             | "chat.doodle"
+            | "doodle"
+            | "5"
             | "37"
     ) || mt.contains("photo")
         || mt.contains("gif")
@@ -1911,6 +1942,26 @@ fn build_group_mention_body(
     ])
 }
 
+fn attach_urgency_metadata(body: &mut Value, urgency: u8) {
+    if matches!(urgency, 1 | 2) {
+        if let Some(m) = body.as_object_mut() {
+            m.insert("metaData".to_string(), json!({ "urgency": urgency }));
+        }
+    }
+}
+
+fn outgoing_to_message_mentions(mentions: &[OutgoingMention]) -> Vec<MessageMention> {
+    mentions
+        .iter()
+        .map(|m| MessageMention {
+            uid: m.uid.clone(),
+            pos: m.pos,
+            len: m.len,
+            kind: i32::from(m.mention_type),
+        })
+        .collect()
+}
+
 pub async fn send_text_with_mentions(
     session: &Session,
     thread_id: &str,
@@ -1918,21 +1969,29 @@ pub async fn send_text_with_mentions(
     text: &str,
     mentions: &[OutgoingMention],
 ) -> Result<MessageDto> {
+    send_text_with_options(session, thread_id, kind, text, mentions, 0).await
+}
+
+pub async fn send_text_with_options(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    text: &str,
+    mentions: &[OutgoingMention],
+    urgency: u8,
+) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
     let client_id = next_client_id();
     let is_group = kind == ThreadKind::Group;
-    let clean_mentions = if is_group {
-        sanitize_outgoing_mentions(text, mentions)
-    } else {
-        Vec::new()
-    };
+    let clean_mentions = sanitize_outgoing_mentions(text, mentions);
     let mention_info_json = if !clean_mentions.is_empty() {
         Some(serde_json::to_string(&clean_mentions)?)
     } else {
         None
     };
+    let clean_urgency = if matches!(urgency, 1 | 2) { urgency } else { 0 };
 
     let send_once = |url: String, body: Value| async move {
         let params = session.encoded_params(&body)?;
@@ -1946,8 +2005,9 @@ pub async fn send_text_with_mentions(
         let grid = clean_group_id(thread_id);
         let group_host = session.domains.group.trim_end_matches('/');
         if let Some(ref mention_info) = mention_info_json {
-            let mention_body =
+            let mut mention_body =
                 build_group_mention_body(grid, text, mention_info, client_id, &session.imei);
+            attach_urgency_metadata(&mut mention_body, clean_urgency);
             let mention_url = format!("{group_host}/api/group/mention?{}", session.common_params());
             match send_once(mention_url, mention_body).await {
                 Ok(ok) => (ok, client_id),
@@ -1956,7 +2016,7 @@ pub async fn send_text_with_mentions(
                         return Err(first_err);
                     }
                     // Reuse `client_id` so Zalo server-side deduplication prevents duplicate pings.
-                    let fallback_body = obj(&[
+                    let mut fallback_body = obj(&[
                         ("grid", json!(grid)),
                         ("message", json!(text)),
                         ("mentionInfo", json!(mention_info)),
@@ -1965,13 +2025,14 @@ pub async fn send_text_with_mentions(
                         ("ttl", json!(0)),
                         ("imei", json!(session.imei)),
                     ]);
+                    attach_urgency_metadata(&mut fallback_body, clean_urgency);
                     let fallback_url =
                         format!("{group_host}/api/group/sendmsg?{}", session.common_params());
                     (send_once(fallback_url, fallback_body).await?, client_id)
                 }
             }
         } else {
-            let body = obj(&[
+            let mut body = obj(&[
                 ("grid", json!(grid)),
                 ("message", json!(text)),
                 ("clientId", json!(client_id)),
@@ -1979,18 +2040,25 @@ pub async fn send_text_with_mentions(
                 ("ttl", json!(0)),
                 ("imei", json!(session.imei)),
             ]);
+            attach_urgency_metadata(&mut body, clean_urgency);
             let url = format!("{group_host}/api/group/sendmsg?{}", session.common_params());
             (send_once(url, body).await?, client_id)
         }
     } else {
         let host = resolve_chat_host(session);
-        let body = obj(&[
+        let mut body = obj(&[
             ("toid", json!(thread_id)),
             ("message", json!(text)),
             ("clientId", json!(client_id)),
             ("imei", json!(session.imei)),
             ("ttl", json!(0)),
         ]);
+        if let Some(ref mention_info) = mention_info_json {
+            if let Some(m) = body.as_object_mut() {
+                m.insert("mentionInfo".to_string(), json!(mention_info));
+            }
+        }
+        attach_urgency_metadata(&mut body, clean_urgency);
         let url = format!("{host}/api/message/sms?{}", session.common_params());
         (send_once(url, body).await?, client_id)
     };
@@ -2016,6 +2084,9 @@ pub async fn send_text_with_mentions(
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: None,
+        mentions: outgoing_to_message_mentions(&clean_mentions),
+        urgency: clean_urgency,
+        ..Default::default()
     })
 }
 
@@ -2196,23 +2267,46 @@ pub async fn send_quote_with_meta(
     quoted_msg_type: Option<&str>,
     quoted_attach_json: Option<&str>,
 ) -> Result<MessageDto> {
+    send_quote_with_options(
+        session,
+        thread_id,
+        kind,
+        text,
+        quoted,
+        mentions,
+        quoted_msg_type,
+        quoted_attach_json,
+        0,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_quote_with_options(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    text: &str,
+    quoted: &MessageDto,
+    mentions: &[OutgoingMention],
+    quoted_msg_type: Option<&str>,
+    quoted_attach_json: Option<&str>,
+    urgency: u8,
+) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
     let client_id = next_client_id();
     let is_group = kind == ThreadKind::Group;
-    let clean_mentions = if is_group {
-        sanitize_outgoing_mentions(text, mentions)
-    } else {
-        Vec::new()
-    };
+    let clean_mentions = sanitize_outgoing_mentions(text, mentions);
     let mention_info_json = if !clean_mentions.is_empty() {
         Some(serde_json::to_string(&clean_mentions)?)
     } else {
         None
     };
+    let clean_urgency = if matches!(urgency, 1 | 2) { urgency } else { 0 };
 
-    let (ep, body) = build_quote_request_body(
+    let (ep, mut body) = build_quote_request_body(
         &session.profile.uid,
         &session.imei,
         thread_id,
@@ -2224,6 +2318,7 @@ pub async fn send_quote_with_meta(
         quoted_attach_json,
         client_id,
     );
+    attach_urgency_metadata(&mut body, clean_urgency);
     let url = if is_group {
         format!(
             "{}{ep}?{}",
@@ -2265,6 +2360,9 @@ pub async fn send_quote_with_meta(
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: None,
+        mentions: outgoing_to_message_mentions(&clean_mentions),
+        urgency: clean_urgency,
+        ..Default::default()
     })
 }
 
@@ -2471,6 +2569,10 @@ fn reaction_candidate_hosts(session: &Session) -> Vec<String> {
     hosts
 }
 
+pub fn next_reaction_client_id() -> u64 {
+    next_client_id()
+}
+
 pub async fn send_reaction(
     session: &Session,
     thread_id: &str,
@@ -2479,10 +2581,40 @@ pub async fn send_reaction(
     emoji: &str,
     remove: bool,
 ) -> Result<()> {
+    send_reaction_with_client_id(session, thread_id, kind, msg, emoji, remove)
+        .await
+        .map(|_| ())
+}
+
+pub async fn send_reaction_with_client_id(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    msg: &MessageDto,
+    emoji: &str,
+    remove: bool,
+) -> Result<u64> {
+    let client_id = next_client_id();
+    send_reaction_using_client_id(session, thread_id, kind, msg, emoji, remove, client_id).await
+}
+
+pub async fn send_reaction_using_client_id(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    msg: &MessageDto,
+    emoji: &str,
+    remove: bool,
+    client_id: u64,
+) -> Result<u64> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
-    let now = next_client_id();
+    let now = if client_id > 0 {
+        client_id
+    } else {
+        next_client_id()
+    };
     let (path, body) =
         build_reaction_request_payload(thread_id, kind, msg, emoji, remove, &session.imei, now)?;
     let params = session.encoded_params(&body)?;
@@ -2495,7 +2627,8 @@ pub async fn send_reaction(
             Ok(raw) => {
                 let dec = session.maybe_decrypt(raw, session.session_key_bytes());
                 if dec.is_object() {
-                    return check_error_code(&dec);
+                    check_error_code(&dec)?;
+                    return Ok(now);
                 }
                 last_err = anyhow::anyhow!("Phản hồi không hợp lệ từ máy chủ cảm xúc");
             }
@@ -2702,7 +2835,7 @@ async fn read_chunk_exact<R: AsyncRead + Unpin>(reader: &mut R, max_len: usize) 
 }
 
 /// Configuration for end-to-end attachment upload/send retries and file-host rotation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct AttachmentSendOptions {
     /// Automatic retries after the initial attempt (e.g. `2` => up to 3 total attempts).
     pub max_retries: usize,
@@ -2713,6 +2846,8 @@ pub struct AttachmentSendOptions {
     /// Optional caller-provided `clientId` to reuse across outbox retries (only regenerated if
     /// Zalo responds with `DuplicateNeedsNewClientId`).
     pub client_id: Option<u64>,
+    /// Optional grouped photo album metadata (`groupLayoutId`, `totalItemInGroup`, `idInGroup`, `isGroupLayout`).
+    pub album: Option<PhotoAlbumBundle>,
 }
 
 impl Default for AttachmentSendOptions {
@@ -2722,6 +2857,7 @@ impl Default for AttachmentSendOptions {
             host_offset: 0,
             allow_single_shot_fallback: true,
             client_id: None,
+            album: None,
         }
     }
 }
@@ -3641,7 +3777,6 @@ async fn wait_for_async_photo_done(
     wait_for_async_photo_done_cancellable(None, photo_id, timeout, None, None).await
 }
 
-#[cfg(test)]
 static NEXT_VOICE_WAITER_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
@@ -3694,7 +3829,6 @@ impl AsyncVoiceDoneRegistry {
         }
     }
 
-    #[cfg(test)]
     fn take_or_register(
         &mut self,
         file_id: &str,
@@ -3709,6 +3843,44 @@ impl AsyncVoiceDoneRegistry {
         let (tx, rx) = oneshot::channel();
         self.pending.entry(fid.to_string()).or_default().push((token, tx));
         Err((token, rx))
+    }
+
+    fn cancel_waiter(&mut self, file_id: &str, token: u64) {
+        let fid = file_id.trim();
+        if let Some(list) = self.pending.get_mut(fid) {
+            list.retain(|(t, _)| *t != token);
+            if list.is_empty() {
+                self.pending.remove(fid);
+            }
+        }
+    }
+}
+
+async fn wait_for_async_voice_done(
+    file_id: &str,
+    timeout: Duration,
+) -> Result<VoiceUploadDoneEvent> {
+    let fid = file_id.trim();
+    if fid.is_empty() || fid == "-1" || fid == "0" {
+        anyhow::bail!("fileId voice không hợp lệ");
+    }
+    let reg_res = {
+        let mut reg = async_voice_done_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reg.take_or_register(fid)
+    };
+    match reg_res {
+        Ok(ev) => Ok(ev),
+        Err((token, rx)) => match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(ev)) => Ok(ev),
+            _ => {
+                if let Ok(mut reg) = async_voice_done_registry().lock() {
+                    reg.cancel_waiter(fid, token);
+                }
+                anyhow::bail!("Hết thời gian chờ voice_aac_success (fileId={fid})")
+            }
+        },
     }
 }
 
@@ -3762,12 +3934,13 @@ fn is_upload_chunk_finished(data_node: &Value, is_photo: bool) -> bool {
 }
 
 /// Build Zalo PC `RawFile::buildSendChunksInfo` chunk query params (`{ totalChunk, fileName,
-/// clientId, totalSize, imei, chunkId, grid|toid }` — omitting bogus `isE2EE` and `jxl`).
-fn build_upload_chunk_params(
+/// clientId, totalSize, imei, chunkId, grid|toid [, fileType] }` — omitting bogus `isE2EE` and `jxl`).
+fn build_upload_chunk_params_for_endpoint(
     ctx: &UploadTarget<'_>,
     imei: &str,
     total_chunks: usize,
     chunk_id: usize,
+    upload_ep: &str,
 ) -> Value {
     let mut m = Map::new();
     m.insert("totalChunk".into(), json!(total_chunks));
@@ -3776,12 +3949,30 @@ fn build_upload_chunk_params(
     m.insert("totalSize".into(), json!(ctx.total_size));
     m.insert("imei".into(), json!(imei));
     m.insert("chunkId".into(), json!(chunk_id));
+    if upload_ep.contains("/voice/upload") {
+        let file_type = if ctx.file_name.to_ascii_lowercase().ends_with(".amr") {
+            "amr"
+        } else {
+            "aac"
+        };
+        m.insert("fileType".into(), json!(file_type));
+    }
     if ctx.is_group {
         m.insert("grid".into(), json!(ctx.target));
     } else {
         m.insert("toid".into(), json!(ctx.target));
     }
     Value::Object(m)
+}
+
+#[cfg(test)]
+fn build_upload_chunk_params(
+    ctx: &UploadTarget<'_>,
+    imei: &str,
+    total_chunks: usize,
+    chunk_id: usize,
+) -> Value {
+    build_upload_chunk_params_for_endpoint(ctx, imei, total_chunks, chunk_id, "")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3834,7 +4025,13 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
             h.update(&chunk);
         }
 
-        let params_val = build_upload_chunk_params(ctx, &session.imei, total_chunks, idx + 1);
+        let params_val = build_upload_chunk_params_for_endpoint(
+            ctx,
+            &session.imei,
+            total_chunks,
+            idx + 1,
+            upload_ep,
+        );
         let params = session.encoded_params(&params_val)?;
         let url = format!(
             "{}{upload_ep}?{}&params={params}&type={}",
@@ -3937,6 +4134,7 @@ fn build_photo_original_send_payload(
     width: u32,
     height: u32,
     imei: &str,
+    album: Option<&PhotoAlbumBundle>,
 ) -> Value {
     let mut send_obj = Map::new();
     send_obj.insert("photoId".into(), photo_id_val);
@@ -3969,6 +4167,26 @@ fn build_photo_original_send_payload(
     if photo_urls.thumb_size > 0 {
         send_obj.insert("thumbSize".into(), json!(photo_urls.thumb_size));
     }
+    if let Some(bundle) = album {
+        let glid = bundle.group_layout_id.trim();
+        if !glid.is_empty() && bundle.total_item_in_group > 1 {
+            let glid_val = glid
+                .parse::<i64>()
+                .map(|n| json!(n))
+                .unwrap_or_else(|_| json!(glid));
+            send_obj.insert("groupLayoutId".into(), glid_val.clone());
+            send_obj.insert("totalItemInGroup".into(), json!(bundle.total_item_in_group));
+            send_obj.insert("idInGroup".into(), json!(bundle.id_in_group));
+            send_obj.insert(
+                "isGroupLayout".into(),
+                json!(if bundle.is_group_layout { 1 } else { 0 }),
+            );
+            send_obj.insert(
+                "extMsgProp".into(),
+                json!(json!({ "groupMediaMsg": { "groupLayoutId": glid_val } }).to_string()),
+            );
+        }
+    }
     send_obj.insert("language".into(), json!("vi"));
     send_obj.insert("zsource".into(), json!(-1));
     send_obj.insert("imei".into(), json!(imei));
@@ -3985,6 +4203,7 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     send_host: &str,
     chunk_size: usize,
     allow_single_shot_fallback: bool,
+    album: Option<&PhotoAlbumBundle>,
     cancel: Option<&AtomicBool>,
     on_progress: Option<UploadProgressFn<'_>>,
     reader: &mut R,
@@ -4119,6 +4338,7 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
             width,
             height,
             &session.imei,
+            album,
         );
         let params = session.encoded_params(&send_payload)?;
         let url = format!("{send_host_clean}{send_ep}?{}", session.common_params());
@@ -4209,6 +4429,13 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     let final_url = normalize_media_url(&raw_final_url);
 
     let is_gif = ctx.mime == "image/gif";
+    let thumb_url = sent_urls
+        .as_ref()
+        .map(|u| normalize_media_url(&u.thumb_url))
+        .filter(|s| !s.is_empty());
+    let group_layout_id = album
+        .filter(|b| !b.group_layout_id.trim().is_empty() && b.total_item_in_group > 1)
+        .map(|b| b.group_layout_id.trim().to_string());
     Ok(MessageDto {
         msg_id,
         cli_msg_id: Some(ctx.client_id.to_string()),
@@ -4237,6 +4464,9 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         reactions: Vec::new(),
         attachment_url: if final_url.is_empty() { None } else { Some(final_url) },
         attachment_name: Some(ctx.file_name.to_string()),
+        group_layout_id,
+        thumb_url,
+        ..Default::default()
     })
 }
 
@@ -4449,6 +4679,7 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
         reactions: Vec::new(),
         attachment_url: if final_url.is_empty() { None } else { Some(final_url) },
         attachment_name: Some(ctx.file_name.to_string()),
+        ..Default::default()
     })
 }
 
@@ -4552,6 +4783,7 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
                 send_host,
                 chunk_size,
                 allow_fallback,
+                opts.album.as_ref(),
                 cancel,
                 on_progress,
                 reader,
@@ -4869,7 +5101,7 @@ pub async fn send_attachment_bytes(
 }
 
 /// Build `(endpoint_path, body_json)` for Zalo's native voice message forward API
-/// (`msgType = 3`), following `zca-js` `sendVoice.ts`.
+/// (`msgType = 3`), following Zalo PC 26.11.12 / `zca-js`.
 pub fn build_voice_forward_payload(
     thread_id: &str,
     kind: ThreadKind,
@@ -4878,12 +5110,30 @@ pub fn build_voice_forward_payload(
     client_id: u64,
     imei: &str,
 ) -> (&'static str, Value) {
-    let msg_info = json!({
-        "voiceUrl": voice_url,
-        "m4aUrl": voice_url,
-        "fileSize": file_size,
-    });
-    let msg_info_str = msg_info.to_string();
+    build_voice_forward_payload_with_duration(
+        thread_id, kind, voice_url, voice_url, file_size, None, client_id, imei,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_voice_forward_payload_with_duration(
+    thread_id: &str,
+    kind: ThreadKind,
+    voice_url: &str,
+    m4a_url: &str,
+    file_size: u64,
+    duration_ms: Option<u64>,
+    client_id: u64,
+    imei: &str,
+) -> (&'static str, Value) {
+    let mut info = Map::new();
+    info.insert("voiceUrl".into(), json!(voice_url));
+    info.insert("m4aUrl".into(), json!(m4a_url));
+    info.insert("fileSize".into(), json!(file_size));
+    if let Some(dur) = duration_ms.filter(|&d| d > 0) {
+        info.insert("duration".into(), json!(dur));
+    }
+    let msg_info_str = Value::Object(info).to_string();
     let is_group = kind == ThreadKind::Group;
     let mut body_map = Map::new();
     body_map.insert("ttl".into(), json!(0));
@@ -4902,13 +5152,24 @@ pub fn build_voice_forward_payload(
     }
 }
 
-/// Upload `.m4a` AAC-LC voice bytes via `asyncfile/upload` + WS `file_done`,
+/// Upload `.m4a` AAC-LC voice bytes via Zalo PC 26.11.12 `/api/{message,group}/voice/upload` +
+/// WS `voice_aac_success` (falling back to `asyncfile/upload` + `file_done`),
 /// then dispatch a native Zalo voice message (`msgType = 3`) via `/api/{message,group}/forward`.
 pub async fn send_voice_bytes(
     session: &Session,
     thread_id: &str,
     kind: ThreadKind,
     audio_bytes: &[u8],
+) -> Result<MessageDto> {
+    send_voice_bytes_with_duration(session, thread_id, kind, audio_bytes, None).await
+}
+
+pub async fn send_voice_bytes_with_duration(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    audio_bytes: &[u8],
+    duration_ms: Option<u64>,
 ) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -4925,7 +5186,12 @@ pub async fn send_voice_bytes(
     }
 
     let is_group = kind == ThreadKind::Group;
-    let upload_ep = if is_group {
+    let voice_upload_ep = if is_group {
+        "/api/group/voice/upload"
+    } else {
+        "/api/message/voice/upload"
+    };
+    let asyncfile_upload_ep = if is_group {
         "/api/group/asyncfile/upload"
     } else {
         "/api/message/asyncfile/upload"
@@ -4933,127 +5199,175 @@ pub async fn send_voice_bytes(
     let total_size = audio_bytes.len() as u64;
     let chunk_size = session.sharefile_limits().effective_chunk_size();
 
-    let mut uploaded: Option<(String, u64, String)> = None;
+    let mut uploaded: Option<(String, u64, String, String)> = None;
     let mut last_upload_err: Option<anyhow::Error> = None;
-    let upload_attempts = hosts.len().clamp(1, 2);
     let mut active_client_id = next_client_id();
-    for attempt in 0..upload_attempts {
-        let file_host = &hosts[attempt % hosts.len()];
-        let ctx = UploadTarget::new_with_host_and_client_id(
-            file_host,
-            clean_tid,
-            is_group,
-            "voice.m4a",
-            "audio/mp4",
-            total_size,
-            "",
-            active_client_id,
-        );
-        let mut cursor = std::io::Cursor::new(audio_bytes);
-        match stream_chunks_upload(
-            session,
-            &mut cursor,
-            &ctx,
-            upload_ep,
-            false,
-            chunk_size,
-            None,
-            None,
-            None,
-        )
-        .await
-        {
-            Ok(upload_res) => {
-                let data_node = upload_res
-                    .response
-                    .get("data")
-                    .unwrap_or(&upload_res.response);
-                let file_id = pick_str(data_node, &["fileId", "file_id"])
-                    .filter(|id| is_valid_upload_id(Some(id.as_str())));
-                let http_file_url = extract_file_url_from_upload_response(
-                    file_id.as_deref(),
-                    &upload_res.response,
-                )
-                .unwrap_or_default();
-                let resolved_url = if !http_file_url.is_empty() {
-                    Ok(http_file_url)
-                } else if let Some(fid) = file_id {
-                    if upload_res.is_duplicate {
-                        let cached = async_file_done_registry()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take_recent(&fid);
-                        if let Some(url) = cached {
-                            Ok(url)
+
+    // First attempt native Zalo PC `/voice/upload` + WS `voice_aac_success`, then fallback to `/asyncfile/upload`.
+    for &(upload_ep, is_native_voice_ep) in &[(voice_upload_ep, true), (asyncfile_upload_ep, false)] {
+        if uploaded.is_some() {
+            break;
+        }
+        let upload_attempts = if is_native_voice_ep {
+            1
+        } else {
+            hosts.len().clamp(1, 2)
+        };
+        for attempt in 0..upload_attempts {
+            let file_host = &hosts[attempt % hosts.len()];
+            let ctx = UploadTarget::new_with_host_and_client_id(
+                file_host,
+                clean_tid,
+                is_group,
+                "voice.m4a",
+                "audio/mp4",
+                total_size,
+                "",
+                active_client_id,
+            );
+            let mut cursor = std::io::Cursor::new(audio_bytes);
+            match stream_chunks_upload(
+                session,
+                &mut cursor,
+                &ctx,
+                upload_ep,
+                false,
+                chunk_size,
+                None,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(upload_res) => {
+                    let data_node = upload_res
+                        .response
+                        .get("data")
+                        .unwrap_or(&upload_res.response);
+                    let file_id = pick_str(data_node, &["fileId", "file_id"])
+                        .filter(|id| is_valid_upload_id(Some(id.as_str())));
+                    let http_file_url = extract_file_url_from_upload_response(
+                        file_id.as_deref(),
+                        &upload_res.response,
+                    )
+                    .unwrap_or_default();
+                    let resolved: Result<(String, String)> = if !http_file_url.is_empty() {
+                        Ok((http_file_url.clone(), http_file_url))
+                    } else if let Some(fid) = file_id {
+                        if is_native_voice_ep {
+                            let done_timeout = Duration::from_secs(12);
+                            match wait_for_async_voice_done(&fid, done_timeout).await {
+                                Ok(ev) => {
+                                    let primary = if !ev.aac_url.is_empty() {
+                                        ev.aac_url.clone()
+                                    } else {
+                                        ev.amr_url.clone()
+                                    };
+                                    let amr = if !ev.amr_url.is_empty() {
+                                        ev.amr_url
+                                    } else {
+                                        primary.clone()
+                                    };
+                                    Ok((amr, primary))
+                                }
+                                Err(_) => {
+                                    // Also check if server replied via `file_done` instead of `voice_aac_success`.
+                                    let cached = async_file_done_registry()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .take_recent(&fid);
+                                    if let Some(url) = cached {
+                                        Ok((url.clone(), url))
+                                    } else {
+                                        Err(anyhow::anyhow!(
+                                            "voice/upload không nhận được voice_aac_success"
+                                        ))
+                                    }
+                                }
+                            }
+                        } else if upload_res.is_duplicate {
+                            let cached = async_file_done_registry()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take_recent(&fid);
+                            if let Some(url) = cached {
+                                Ok((url.clone(), url))
+                            } else {
+                                match wait_for_async_file_done_cancellable(
+                                    Some(session),
+                                    &fid,
+                                    Duration::from_secs(3),
+                                    upload_res.last_chunk.as_ref(),
+                                    None,
+                                )
+                                .await
+                                {
+                                    Ok(url) => Ok((url.clone(), url)),
+                                    Err(e) if is_fatal_replay_error(&e) => Err(e),
+                                    Err(_) => Err(DuplicateNeedsNewClientId {
+                                        client_id: ctx.client_id,
+                                        is_photo: false,
+                                    }
+                                    .into()),
+                                }
+                            }
                         } else {
-                            match wait_for_async_file_done_cancellable(
+                            let done_timeout = compute_async_file_done_timeout(total_size);
+                            wait_for_async_file_done_cancellable(
                                 Some(session),
                                 &fid,
-                                Duration::from_secs(3),
+                                done_timeout,
                                 upload_res.last_chunk.as_ref(),
                                 None,
                             )
                             .await
-                            {
-                                Ok(url) => Ok(url),
-                                Err(e) if is_fatal_replay_error(&e) => Err(e),
-                                Err(_) => Err(DuplicateNeedsNewClientId {
-                                    client_id: ctx.client_id,
-                                    is_photo: false,
-                                }
-                                .into()),
-                            }
+                            .map(|u| (u.clone(), u))
                         }
                     } else {
-                        let done_timeout = compute_async_file_done_timeout(total_size);
-                        wait_for_async_file_done_cancellable(
-                            Some(session),
-                            &fid,
-                            done_timeout,
-                            upload_res.last_chunk.as_ref(),
-                            None,
-                        )
-                        .await
-                    }
-                } else {
-                    Err(anyhow::anyhow!(
-                        "Máy chủ không trả về fileId hợp lệ sau khi tải tin nhắn thoại lên"
-                    ))
-                };
-                match resolved_url {
-                    Ok(voice_url) if !voice_url.trim().is_empty() => {
-                        uploaded = Some((file_host.clone(), ctx.client_id, voice_url));
-                        break;
-                    }
-                    Ok(_) => {
-                        last_upload_err = Some(anyhow::anyhow!(
-                            "Không nhận được đường dẫn tin nhắn thoại từ máy chủ"
-                        ));
-                    }
-                    Err(e) => {
-                        if is_non_retryable_attachment_error(&e) {
-                            return Err(e);
+                        Err(anyhow::anyhow!(
+                            "Máy chủ không trả về fileId hợp lệ sau khi tải tin nhắn thoại lên"
+                        ))
+                    };
+                    match resolved {
+                        Ok((voice_url, m4a_url)) if !m4a_url.trim().is_empty() => {
+                            uploaded = Some((file_host.clone(), ctx.client_id, voice_url, m4a_url));
+                            break;
                         }
-                        if e.downcast_ref::<DuplicateNeedsNewClientId>().is_some() {
-                            active_client_id = next_client_id();
+                        Ok(_) => {
+                            last_upload_err = Some(anyhow::anyhow!(
+                                "Không nhận được đường dẫn tin nhắn thoại từ máy chủ"
+                            ));
                         }
-                        last_upload_err = Some(e);
+                        Err(e) => {
+                            if is_non_retryable_attachment_error(&e) {
+                                return Err(e);
+                            }
+                            if e.downcast_ref::<DuplicateNeedsNewClientId>().is_some()
+                                || is_native_voice_ep
+                            {
+                                active_client_id = next_client_id();
+                            }
+                            last_upload_err = Some(e);
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                if is_non_retryable_attachment_error(&e) {
-                    return Err(e);
+                Err(e) => {
+                    if is_non_retryable_attachment_error(&e) {
+                        return Err(e);
+                    }
+                    if is_native_voice_ep {
+                        active_client_id = next_client_id();
+                    }
+                    last_upload_err = Some(e);
                 }
-                last_upload_err = Some(e);
             }
-        }
-        if attempt + 1 < upload_attempts {
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            if attempt + 1 < upload_attempts {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
         }
     }
 
-    let (primary_host, client_id, voice_url) = match uploaded {
+    let (primary_host, client_id, voice_url, m4a_url) = match uploaded {
         Some(v) => v,
         None => {
             return Err(last_upload_err.unwrap_or_else(|| {
@@ -5062,11 +5376,13 @@ pub async fn send_voice_bytes(
         }
     };
 
-    let (forward_ep, forward_body) = build_voice_forward_payload(
+    let (forward_ep, forward_body) = build_voice_forward_payload_with_duration(
         clean_tid,
         kind,
         &voice_url,
+        &m4a_url,
         total_size,
+        duration_ms,
         client_id,
         &session.imei,
     );
@@ -5132,7 +5448,7 @@ pub async fn send_voice_bytes(
         .get("data")
         .and_then(|d| pick_str(d, &["msgId", "globalMsgId"]))
         .unwrap_or_else(|| client_id.to_string());
-    let final_url = normalize_media_url(&voice_url);
+    let final_url = normalize_media_url(&m4a_url);
 
     Ok(MessageDto {
         msg_id,
@@ -5154,7 +5470,1322 @@ pub async fn send_voice_bytes(
             Some(final_url)
         },
         attachment_name: Some("voice.m4a".into()),
+        duration_ms: duration_ms.filter(|&d| d > 0),
+        ..Default::default()
     })
+}
+
+/// Video metadata passed when uploading a native Zalo video message (`msgType = 5`).
+#[derive(Debug, Clone, Default)]
+pub struct VideoSendMeta {
+    pub duration_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub thumb_bytes: Option<Vec<u8>>,
+    pub thumb_mime: Option<String>,
+    pub caption: String,
+    pub client_id: Option<u64>,
+}
+
+pub fn is_video_extension(file_name: &str) -> bool {
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv" | "m4v" | "avi")
+}
+
+/// Build `(endpoint_path, body_json)` for Zalo's native video forward API (`msgType = 5`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_video_forward_payload(
+    thread_id: &str,
+    kind: ThreadKind,
+    video_url: &str,
+    thumb_url: &str,
+    duration_ms: u64,
+    width: u32,
+    height: u32,
+    file_size: u64,
+    title: &str,
+    client_id: u64,
+    imei: &str,
+) -> (&'static str, Value) {
+    let w = if width > 0 { width } else { 1280 };
+    let h = if height > 0 { height } else { 720 };
+    let props = json!({
+        "color": -1,
+        "size": -1,
+        "type": 1003,
+        "subType": 0,
+        "ext": {
+            "sSrcType": -1,
+            "sSrcStr": "",
+            "msg_warning_type": 0,
+        }
+    });
+    let msg_info = json!({
+        "videoUrl": video_url,
+        "thumbUrl": thumb_url,
+        "duration": duration_ms.max(1),
+        "width": w,
+        "height": h,
+        "fileSize": file_size,
+        "properties": props.to_string(),
+        "title": title,
+        "videoRotation": 0,
+    });
+    let is_group = kind == ThreadKind::Group;
+    let mut body_map = Map::new();
+    body_map.insert("ttl".into(), json!(0));
+    body_map.insert("msgType".into(), json!(5));
+    body_map.insert("zsource".into(), json!(-1));
+    body_map.insert("clientId".into(), json!(client_id.to_string()));
+    body_map.insert("imei".into(), json!(imei));
+    body_map.insert("msgInfo".into(), json!(msg_info.to_string()));
+    if is_group {
+        body_map.insert("grid".into(), json!(clean_group_id(thread_id)));
+        body_map.insert("visibility".into(), json!(0));
+        ("/api/group/forward", Value::Object(body_map))
+    } else {
+        body_map.insert("toId".into(), json!(thread_id.trim()));
+        ("/api/message/forward", Value::Object(body_map))
+    }
+}
+
+/// Upload a video file via Zalo PC 26.11.12 `/api/{message,group}/video/file/upload` (+ optional
+/// thumbnail via `/api/{message,group}/video/thumb/upload`) and dispatch as native `chat.video.msg`
+/// (`msgType = 5`) via `/api/{message,group}/forward`.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_video_file_with_progress<F>(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    path: &Path,
+    file_name: &str,
+    meta: VideoSendMeta,
+    cancel: Option<Arc<AtomicBool>>,
+    on_progress: F,
+) -> Result<MessageDto>
+where
+    F: Fn(u64, u64, &str) + Send + Sync,
+{
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    if is_upload_cancelled(cancel.as_deref()) {
+        anyhow::bail!(UPLOAD_CANCELLED_ERR);
+    }
+    let clean_tid = thread_id.trim();
+    if clean_tid.is_empty() {
+        anyhow::bail!("Thiếu mã hội thoại");
+    }
+    let fs_meta = tokio::fs::metadata(path).await?;
+    if !fs_meta.is_file() {
+        anyhow::bail!("Đường dẫn video không hợp lệ");
+    }
+    let total_size = fs_meta.len();
+    let limits = session.sharefile_limits();
+    validate_attachment_size_with_limits(total_size, &limits)?;
+
+    let effective_name = Path::new(file_name.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .or_else(|| path.file_name().and_then(|n| n.to_str()))
+        .unwrap_or("video.mp4");
+    let mime = mime_from_extension(effective_name);
+    let hosts = file_candidate_hosts(session);
+    if hosts.is_empty() {
+        anyhow::bail!("Không có máy chủ tải video khả dụng");
+    }
+    let is_group = kind == ThreadKind::Group;
+    let video_upload_ep = if is_group {
+        "/api/group/video/file/upload"
+    } else {
+        "/api/message/video/file/upload"
+    };
+    let fallback_upload_ep = if is_group {
+        "/api/group/asyncfile/upload"
+    } else {
+        "/api/message/asyncfile/upload"
+    };
+    let thumb_upload_ep = if is_group {
+        "/api/group/video/thumb/upload"
+    } else {
+        "/api/message/video/thumb/upload"
+    };
+    let chunk_size = limits.effective_chunk_size();
+
+    let mut uploaded: Option<(String, u64, String)> = None;
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut active_client_id = meta.client_id.filter(|&c| c > 0).unwrap_or_else(next_client_id);
+
+    let upload_attempts = hosts.len().clamp(1, 3);
+    for (ep_idx, &upload_ep) in [video_upload_ep, fallback_upload_ep].iter().enumerate() {
+        if uploaded.is_some() {
+            break;
+        }
+        let ep_attempts = if ep_idx == 0 {
+            upload_attempts
+        } else {
+            hosts.len().clamp(1, 2)
+        };
+        for attempt in 0..ep_attempts {
+            if is_upload_cancelled(cancel.as_deref()) {
+                anyhow::bail!(UPLOAD_CANCELLED_ERR);
+            }
+            let file_host = &hosts[(attempt + ep_idx) % hosts.len()];
+            let ctx = UploadTarget::new_with_host_and_client_id(
+                file_host,
+                clean_tid,
+                is_group,
+                effective_name,
+                mime,
+                total_size,
+                &meta.caption,
+                active_client_id,
+            );
+            let mut file = tokio::fs::File::open(path).await?;
+            match stream_chunks_upload(
+                session,
+                &mut file,
+                &ctx,
+                upload_ep,
+                false,
+                chunk_size,
+                None,
+                cancel.as_deref(),
+                Some(&on_progress),
+            )
+            .await
+            {
+                Ok(up_res) => {
+                    let data_node = up_res.response.get("data").unwrap_or(&up_res.response);
+                    let file_id = pick_str(data_node, &["fileId", "file_id"])
+                        .filter(|id| is_valid_upload_id(Some(id.as_str())));
+                    let http_url =
+                        extract_file_url_from_upload_response(file_id.as_deref(), &up_res.response)
+                            .unwrap_or_default();
+                    let resolved = if !http_url.is_empty() {
+                        Ok(http_url)
+                    } else if let Some(fid) = file_id {
+                        let done_timeout = compute_async_file_done_timeout(total_size);
+                        wait_for_async_file_done_cancellable(
+                            Some(session),
+                            &fid,
+                            done_timeout,
+                            up_res.last_chunk.as_ref(),
+                            cancel.as_deref(),
+                        )
+                        .await
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "Máy chủ không trả về fileId hợp lệ khi tải video"
+                        ))
+                    };
+                    match resolved {
+                        Ok(vurl) if !vurl.trim().is_empty() => {
+                            uploaded = Some((file_host.clone(), ctx.client_id, vurl));
+                            break;
+                        }
+                        Ok(_) => {
+                            last_err = Some(anyhow::anyhow!("Không nhận được URL video từ máy chủ"));
+                        }
+                        Err(e) => {
+                            if is_non_retryable_attachment_error(&e) {
+                                return Err(e);
+                            }
+                            active_client_id = next_client_id();
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if is_non_retryable_attachment_error(&e) {
+                        return Err(e);
+                    }
+                    active_client_id = next_client_id();
+                    last_err = Some(e);
+                }
+            }
+        }
+    }
+
+    let (primary_host, client_id, video_url) = match uploaded {
+        Some(v) => v,
+        None => {
+            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Không thể tải video lên máy chủ")));
+        }
+    };
+
+    // Optional thumbnail upload via `/api/{message,group}/video/thumb/upload`.
+    let mut thumb_url = String::new();
+    if let Some(ref thumb_bytes) = meta.thumb_bytes {
+        if !thumb_bytes.is_empty() && thumb_bytes.len() <= 5 * 1024 * 1024 {
+            let thumb_mime = meta
+                .thumb_mime
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("image/jpeg");
+            let thumb_client_id = next_client_id();
+            let thumb_ctx = UploadTarget::new_with_host_and_client_id(
+                &primary_host,
+                clean_tid,
+                is_group,
+                "thumb.jpg",
+                thumb_mime,
+                thumb_bytes.len() as u64,
+                "",
+                thumb_client_id,
+            );
+            let mut cursor = std::io::Cursor::new(thumb_bytes.as_slice());
+            if let Ok(t_res) = stream_chunks_upload(
+                session,
+                &mut cursor,
+                &thumb_ctx,
+                thumb_upload_ep,
+                true,
+                chunk_size,
+                None,
+                cancel.as_deref(),
+                None,
+            )
+            .await
+            {
+                let d = t_res.response.get("data").unwrap_or(&t_res.response);
+                if let Some(u) = pick_str(d, &["hdUrl", "normalUrl", "thumbUrl", "oriUrl", "url"])
+                {
+                    thumb_url = u;
+                } else if let Some(pid) = pick_str(d, &["photoId", "fileId"])
+                    .filter(|id| is_valid_upload_id(Some(id.as_str())))
+                {
+                    if let Ok(ev) = wait_for_async_photo_done_cancellable(
+                        Some(session),
+                        &pid,
+                        Duration::from_secs(10),
+                        t_res.last_chunk.as_ref(),
+                        cancel.as_deref(),
+                    )
+                    .await
+                    {
+                        thumb_url = if !ev.thumb_url.is_empty() {
+                            ev.thumb_url
+                        } else if !ev.org_url.is_empty() {
+                            ev.org_url
+                        } else {
+                            ev.hd_url
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    let (forward_ep, forward_body) = build_video_forward_payload(
+        clean_tid,
+        kind,
+        &video_url,
+        &thumb_url,
+        meta.duration_ms,
+        meta.width,
+        meta.height,
+        total_size,
+        meta.caption.trim(),
+        client_id,
+        &session.imei,
+    );
+    let params = session.encoded_params(&forward_body)?;
+    let form_body = format!("params={params}");
+
+    let mut ordered_hosts = Vec::with_capacity(hosts.len());
+    ordered_hosts.push(primary_host);
+    for h in hosts {
+        if !ordered_hosts.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
+            ordered_hosts.push(h);
+        }
+    }
+
+    let mut dec_opt: Option<Value> = None;
+    let mut last_send_err: Option<anyhow::Error> = None;
+    for host in ordered_hosts {
+        let url = format!(
+            "{}{forward_ep}?{}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.post_form_idempotent(&url, form_body.clone()).await {
+            Ok(raw) => {
+                let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                match check_error_code(&dec) {
+                    Ok(()) => {
+                        dec_opt = Some(dec);
+                        break;
+                    }
+                    Err(e) => {
+                        if matches!(
+                            e.downcast_ref::<SessionError>(),
+                            Some(SessionError::Expired { .. })
+                        ) {
+                            return Err(e);
+                        }
+                        last_send_err = Some(e);
+                    }
+                }
+            }
+            Err(e) => {
+                if matches!(
+                    e.downcast_ref::<SessionError>(),
+                    Some(SessionError::Expired { .. })
+                ) {
+                    return Err(e);
+                }
+                last_send_err = Some(e);
+            }
+        }
+    }
+
+    let dec = match dec_opt {
+        Some(v) => v,
+        None => {
+            return Err(last_send_err
+                .unwrap_or_else(|| anyhow::anyhow!("Không thể gửi video qua Zalo")));
+        }
+    };
+
+    let msg_id = dec
+        .get("data")
+        .and_then(|d| pick_str(d, &["msgId", "globalMsgId"]))
+        .unwrap_or_else(|| client_id.to_string());
+    let final_video_url = normalize_media_url(&video_url);
+    let final_thumb_url = normalize_media_url(&thumb_url);
+
+    Ok(MessageDto {
+        msg_id,
+        cli_msg_id: Some(client_id.to_string()),
+        thread_id: clean_tid.to_string(),
+        sender_id: session.profile.uid.clone(),
+        sender_name: "Bạn".into(),
+        text: if meta.caption.trim().is_empty() {
+            "[Video]".into()
+        } else {
+            meta.caption.trim().to_string()
+        },
+        msg_type: "chat.video.msg".into(),
+        ts: client_id as i64,
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: if final_video_url.is_empty() {
+            None
+        } else {
+            Some(final_video_url)
+        },
+        attachment_name: Some(effective_name.to_string()),
+        duration_ms: if meta.duration_ms > 0 {
+            Some(meta.duration_ms)
+        } else {
+            None
+        },
+        thumb_url: if final_thumb_url.is_empty() {
+            None
+        } else {
+            Some(final_thumb_url)
+        },
+        ..Default::default()
+    })
+}
+
+/// Percent-encode non-ASCII and unsafe URI characters while preserving RFC 3986 structural
+/// delimiters and already-valid `%XX` escape triplets (matching Zalo PC `encodeURI`).
+pub fn encode_link_uri(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[i + 1] as char);
+            out.push(bytes[i + 2] as char);
+            i += 3;
+            continue;
+        }
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_'
+                    | b'.'
+                    | b'!'
+                    | b'~'
+                    | b'*'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b';'
+                    | b'/'
+                    | b'?'
+                    | b':'
+                    | b'@'
+                    | b'&'
+                    | b'='
+                    | b'+'
+                    | b'$'
+                    | b','
+                    | b'#'
+            );
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Parse a URL via Zalo PC 26.11.12 `GET /api/message/parselink` (cmd 11285) to obtain rich OpenGraph metadata.
+pub async fn parse_link(session: &Session, raw_url: &str) -> Result<LinkPreviewDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_link = raw_url.trim();
+    if clean_link.is_empty()
+        || (!clean_link.starts_with("http://") && !clean_link.starts_with("https://"))
+    {
+        anyhow::bail!("URL không hợp lệ");
+    }
+    let encoded_link = encode_link_uri(clean_link);
+    let body = obj(&[
+        ("link", json!(encoded_link)),
+        ("version", json!(1)),
+        ("imei", json!(session.imei)),
+    ]);
+    let params = session.encoded_params(&body)?;
+    let hosts = file_candidate_hosts(session);
+    for host in hosts {
+        let url = format!(
+            "{}/api/message/parselink?{}&params={params}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        if let Ok(raw) = session.get_json(&url).await {
+            let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+            if check_error_code(&dec).is_ok() {
+                let data = dec.get("data").unwrap_or(&dec);
+                let data_obj = match data {
+                    Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+                    other => other.clone(),
+                };
+                let href = pick_str(&data_obj, &["href", "link", "url"])
+                    .unwrap_or_else(|| clean_link.to_string());
+                let title = pick_str(&data_obj, &["title"]).unwrap_or_default();
+                let desc = pick_str(&data_obj, &["desc", "description"]).unwrap_or_default();
+                let src = pick_str(&data_obj, &["src", "source"]).unwrap_or_default();
+                let thumb = pick_str(&data_obj, &["thumb", "thumbUrl", "image"])
+                    .map(|u| normalize_media_url(&u))
+                    .unwrap_or_default();
+                let link_type = data_obj
+                    .get("type")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let media_json = data_obj
+                    .get("media")
+                    .map(|m| match m {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default();
+                return Ok(LinkPreviewDto {
+                    href,
+                    title,
+                    desc,
+                    src,
+                    thumb,
+                    link_type,
+                    media_json,
+                });
+            }
+        }
+    }
+    anyhow::bail!("Không thể phân tích liên kết")
+}
+
+/// Send a rich link message via Zalo PC 26.11.12 `POST /api/message/link` (1-1) or `/api/group/sendlink` (group).
+#[allow(clippy::too_many_arguments)]
+pub async fn send_link_message(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    text: &str,
+    preview: &LinkPreviewDto,
+    mentions: &[OutgoingMention],
+    urgency: u8,
+) -> Result<MessageDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let client_id = next_client_id();
+    let is_group = kind == ThreadKind::Group;
+    let clean_mentions = sanitize_outgoing_mentions(text, mentions);
+    let mention_info = if !clean_mentions.is_empty() {
+        serde_json::to_string(&clean_mentions)?
+    } else {
+        String::new()
+    };
+    let clean_urgency = if matches!(urgency, 1 | 2) { urgency } else { 0 };
+    let msg_text = if text.trim().is_empty() {
+        preview.href.clone()
+    } else {
+        text.trim().to_string()
+    };
+    let title = if preview.title.trim().is_empty() {
+        preview.href.clone()
+    } else {
+        preview.title.trim().to_string()
+    };
+    let mut body_map = Map::new();
+    body_map.insert("msg".into(), json!(msg_text));
+    body_map.insert("href".into(), json!(preview.href));
+    body_map.insert("src".into(), json!(preview.src));
+    body_map.insert("title".into(), json!(title));
+    body_map.insert("desc".into(), json!(preview.desc));
+    body_map.insert("language".into(), json!("vi"));
+    body_map.insert("thumb".into(), json!(preview.thumb));
+    body_map.insert("type".into(), json!(preview.link_type));
+    body_map.insert(
+        "media".into(),
+        json!(if preview.media_json.trim().is_empty() {
+            "{}"
+        } else {
+            preview.media_json.as_str()
+        }),
+    );
+    body_map.insert("clientId".into(), json!(client_id));
+    body_map.insert("mentionInfo".into(), json!(mention_info));
+    body_map.insert("imei".into(), json!(session.imei));
+    body_map.insert("ttl".into(), json!(0));
+    let url = if is_group {
+        body_map.insert("grid".into(), json!(clean_group_id(thread_id)));
+        body_map.insert("visibility".into(), json!(0));
+        format!(
+            "{}/api/group/sendlink?{}",
+            session.domains.group.trim_end_matches('/'),
+            session.common_params()
+        )
+    } else {
+        body_map.insert("toId".into(), json!(thread_id.trim()));
+        format!(
+            "{}/api/message/link?{}",
+            resolve_chat_host(session),
+            session.common_params()
+        )
+    };
+    let mut body = Value::Object(body_map);
+    attach_urgency_metadata(&mut body, clean_urgency);
+    let params = session.encoded_params(&body)?;
+    let raw = session.post_form(&url, format!("params={params}")).await?;
+    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+    check_error_code(&dec)?;
+
+    let msg_id = dec
+        .get("data")
+        .and_then(|d| pick_str(d, &["msgId", "globalMsgId"]))
+        .unwrap_or_else(|| client_id.to_string());
+
+    let display_text = if preview.desc.trim().is_empty() {
+        if msg_text.contains(&preview.href) {
+            msg_text
+        } else {
+            format!("{msg_text}\n{}", preview.href)
+        }
+    } else if msg_text == preview.href {
+        format!("{title}\n{}\n{}", preview.desc.trim(), preview.href)
+    } else {
+        format!("{msg_text}\n{title}\n{}", preview.href)
+    };
+
+    Ok(MessageDto {
+        msg_id,
+        cli_msg_id: Some(client_id.to_string()),
+        thread_id: thread_id.to_string(),
+        sender_id: session.profile.uid.clone(),
+        sender_name: "Bạn".into(),
+        text: display_text,
+        msg_type: "chat.link".into(),
+        ts: client_id as i64,
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: Some(preview.href.clone()),
+        attachment_name: Some(title),
+        mentions: outgoing_to_message_mentions(&clean_mentions),
+        urgency: clean_urgency,
+        thumb_url: if preview.thumb.trim().is_empty() {
+            None
+        } else {
+            Some(preview.thumb.clone())
+        },
+        ..Default::default()
+    })
+}
+
+fn default_media_forward_properties_json() -> String {
+    json!({
+        "color": -1,
+        "size": -1,
+        "type": 1003,
+        "subType": 0,
+        "ext": {
+            "sSrcType": -1,
+            "sSrcStr": "",
+            "msg_warning_type": 0,
+        }
+    })
+    .to_string()
+}
+
+/// Build Zalo PC 26.11.12 single-recipient native media forward `(msgType, msgInfo)` for
+/// `POST /api/{message,group}/forward` (media types `1..=5` ONLY: FILE, PHOTO, VOICE, GIF, VIDEO).
+/// Text, sticker, and link messages are NOT supported by `/forward` and must use `/mforward`
+/// (`build_multi_forward_msg_type_and_info`) or direct `send_text` / `send_sticker` / `send_link_message`.
+pub fn build_native_forward_msg_type_and_info(msg: &MessageDto) -> Option<(i32, Value)> {
+    let mt = msg.msg_type.trim().to_ascii_lowercase();
+    let url = msg
+        .attachment_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+    let thumb = msg
+        .thumb_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+
+    if matches!(mt.as_str(), "chat.photo" | "photo" | "2" | "11" | "32" | "chat.doodle" | "5" | "37") {
+        let photo_url = url?;
+        let caption = extract_forward_caption(&msg.msg_type, &msg.text, msg.attachment_name.as_deref());
+        let photo_id = if msg.msg_id.trim().is_empty() {
+            "0"
+        } else {
+            msg.msg_id.trim()
+        };
+        let mut info = json!({
+            "photoId": photo_id,
+            "title": caption,
+            "oriUrl": photo_url,
+            "thumbUrl": thumb.unwrap_or(photo_url),
+            "hdUrl": photo_url,
+            "normalUrl": photo_url,
+            "width": "",
+            "height": "",
+            "properties": default_media_forward_properties_json(),
+        });
+        if let Some(ref glid) = msg.group_layout_id {
+            if let Some(m) = info.as_object_mut() {
+                m.insert("groupLayoutId".into(), json!(glid));
+            }
+        }
+        return Some((2, info));
+    }
+
+    if matches!(mt.as_str(), "chat.gif" | "gif" | "7" | "49") {
+        let gif_url = url?;
+        let caption = extract_forward_caption(&msg.msg_type, &msg.text, msg.attachment_name.as_deref());
+        return Some((
+            4,
+            json!({
+                "href": gif_url,
+                "thumbUrl": thumb.unwrap_or(gif_url),
+                "hdUrl": gif_url,
+                "width": Value::Null,
+                "height": Value::Null,
+                "msg": caption,
+            }),
+        ));
+    }
+
+    if matches!(mt.as_str(), "chat.video" | "chat.video.msg" | "video" | "18" | "44") {
+        let video_url = url?;
+        let caption = extract_forward_caption(&msg.msg_type, &msg.text, msg.attachment_name.as_deref());
+        return Some((
+            5,
+            json!({
+                "videoUrl": video_url,
+                "thumbUrl": thumb.unwrap_or(""),
+                "duration": msg.duration_ms.unwrap_or(0).max(1),
+                "width": Value::Null,
+                "height": Value::Null,
+                "fileSize": Value::Null,
+                "properties": default_media_forward_properties_json(),
+                "videoRotation": 0,
+                "title": caption,
+            }),
+        ));
+    }
+
+    if matches!(mt.as_str(), "chat.voice" | "voice" | "chat.audio" | "audio" | "3" | "31") {
+        let voice_url = url?;
+        return Some((
+            3,
+            json!({
+                "voiceUrl": voice_url,
+                "m4aUrl": voice_url,
+                "duration": msg.duration_ms.unwrap_or(0).max(1),
+            }),
+        ));
+    }
+
+    if matches!(mt.as_str(), "chat.file" | "share.file" | "file" | "19" | "46") {
+        let file_url = url?;
+        let file_name = msg
+            .attachment_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("teza-"))
+            .unwrap_or("attachment.bin");
+        let ext = Path::new(file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        return Some((
+            1,
+            json!({
+                "url": file_url,
+                "fileName": file_name,
+                "extension": ext,
+                "checksum": "",
+                "size": 0,
+            }),
+        ));
+    }
+
+    None
+}
+
+/// Build Zalo PC 26.11.12 multi-recipient forward `(MSG_TYPE_MULTI_FW, msgInfo)` for
+/// `POST /api/{message,group}/mforward`, using string codes `"1"` (TEXT), `"2"` (STICKER), `"3"` (LINK).
+pub fn build_multi_forward_msg_type_and_info(msg: &MessageDto) -> Option<(&'static str, Value)> {
+    let mt = msg.msg_type.trim().to_ascii_lowercase();
+    let url = msg
+        .attachment_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+    let thumb = msg
+        .thumb_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+
+    if matches!(mt.as_str(), "chat.sticker" | "sticker" | "4" | "13" | "35" | "36")
+        || mt.contains("sticker")
+    {
+        let (cid, sid, stype) = parse_sticker_ids_and_type_from_message(
+            msg.attachment_name.as_deref(),
+            msg.attachment_url.as_deref(),
+        )?;
+        return Some((
+            "2",
+            json!({
+                "emoId": sid,
+                "catId": cid,
+                "type": stype,
+                "extInfo": "",
+            }),
+        ));
+    }
+
+    if matches!(mt.as_str(), "chat.link" | "link" | "40") {
+        let href = url?;
+        let title = msg
+            .attachment_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(href);
+        return Some((
+            "3",
+            json!({
+                "link": href,
+                "linkTitle": title,
+                "linkDesc": "",
+                "linkThumb": thumb.unwrap_or(""),
+                "linkType": 0,
+                "extData": "{}",
+                "message": msg.text,
+            }),
+        ));
+    }
+
+    if matches!(mt.as_str(), "chat.text" | "webchat" | "text" | "1") && !msg.text.trim().is_empty() {
+        return Some((
+            "1",
+            json!({
+                "message": msg.text,
+            }),
+        ));
+    }
+
+    None
+}
+
+/// Extract server-assigned `msgId`s from a Zalo `mforward` response (`data.success[]`), indexed
+/// both by `clientId` and by normalized recipient ID (`toUid` / `grid`).
+pub fn parse_mforward_success_ids(
+    dec: &Value,
+) -> (
+    std::collections::HashMap<String, String>,
+    std::collections::HashMap<String, String>,
+) {
+    let mut by_client_id = std::collections::HashMap::new();
+    let mut by_target_id = std::collections::HashMap::new();
+    let data_owned;
+    let data = match dec.get("data") {
+        Some(Value::String(s)) => {
+            data_owned = serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
+            &data_owned
+        }
+        Some(v) => v,
+        None => dec,
+    };
+    let success_arr = data
+        .get("success")
+        .and_then(Value::as_array)
+        .or_else(|| dec.get("success").and_then(Value::as_array));
+    let Some(items) = success_arr else {
+        return (by_client_id, by_target_id);
+    };
+    for entry in items {
+        let Some(msg_id) = pick_str(entry, &["msgId", "globalMsgId", "gMsgId", "msg_id"])
+            .filter(|s| !s.is_empty() && s != "0")
+        else {
+            continue;
+        };
+        if let Some(cid) = pick_str(entry, &["clientId", "cliMsgId", "client_id"])
+            .filter(|s| !s.is_empty() && s != "0")
+        {
+            by_client_id.insert(cid, msg_id.clone());
+        }
+        if let Some(tid) = pick_str(entry, &["grid", "toUid", "toId", "userId", "uid", "idTo"])
+            .map(|s| clean_group_id(&s).trim().to_string())
+            .filter(|s| !s.is_empty() && s != "0")
+        {
+            by_target_id.insert(tid, msg_id);
+        }
+    }
+    (by_client_id, by_target_id)
+}
+
+async fn forward_text_sticker_or_link_single(
+    session: &Session,
+    target_thread_id: &str,
+    target_kind: ThreadKind,
+    msg: &MessageDto,
+) -> Result<MessageDto> {
+    let mt = msg.msg_type.trim().to_ascii_lowercase();
+    if matches!(mt.as_str(), "chat.sticker" | "sticker" | "4" | "13" | "35" | "36")
+        || mt.contains("sticker")
+    {
+        if let Some((cid, sid, stype)) = parse_sticker_ids_and_type_from_message(
+            msg.attachment_name.as_deref(),
+            msg.attachment_url.as_deref(),
+        ) {
+            return send_sticker(
+                session,
+                target_thread_id,
+                target_kind,
+                sid.max(0) as u64,
+                cid.max(0) as u64,
+                stype.max(0) as u64,
+            )
+            .await;
+        }
+    }
+    if matches!(mt.as_str(), "chat.link" | "link" | "40") {
+        if let Some(href) = msg
+            .attachment_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        {
+            let title = msg
+                .attachment_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(href)
+                .to_string();
+            let preview = LinkPreviewDto {
+                href: href.to_string(),
+                title,
+                desc: String::new(),
+                src: String::new(),
+                thumb: msg.thumb_url.clone().unwrap_or_default(),
+                link_type: 0,
+                media_json: String::new(),
+            };
+            return send_link_message(
+                session,
+                target_thread_id,
+                target_kind,
+                &msg.text,
+                &preview,
+                &[],
+                0,
+            )
+            .await;
+        }
+    }
+    if !msg.text.trim().is_empty() {
+        return send_text(session, target_thread_id, target_kind, &msg.text).await;
+    }
+    anyhow::bail!("Tin nhắn không hỗ trợ chuyển tiếp trực tiếp qua máy chủ")
+}
+
+/// Forward a single message natively via Zalo PC 26.11.12 `POST /api/{message,group}/forward` (zero re-upload).
+pub async fn forward_message_native(
+    session: &Session,
+    target_thread_id: &str,
+    target_kind: ThreadKind,
+    msg: &MessageDto,
+) -> Result<MessageDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let Some((msg_type_code, msg_info)) = build_native_forward_msg_type_and_info(msg) else {
+        anyhow::bail!("Tin nhắn không hỗ trợ chuyển tiếp trực tiếp qua máy chủ");
+    };
+    let client_id = next_client_id();
+    let is_group = target_kind == ThreadKind::Group;
+    let mut body = Map::new();
+    body.insert("ttl".into(), json!(0));
+    body.insert("msgType".into(), json!(msg_type_code));
+    body.insert("zsource".into(), json!(-1));
+    body.insert("clientId".into(), json!(client_id.to_string()));
+    body.insert("imei".into(), json!(session.imei));
+    body.insert("msgInfo".into(), json!(msg_info.to_string()));
+    let ep = if is_group {
+        body.insert("grid".into(), json!(clean_group_id(target_thread_id)));
+        body.insert("visibility".into(), json!(0));
+        "/api/group/forward"
+    } else {
+        body.insert("toId".into(), json!(target_thread_id.trim()));
+        "/api/message/forward"
+    };
+
+    let hosts = file_candidate_hosts(session);
+    let params = session.encoded_params(&Value::Object(body))?;
+    let form_body = format!("params={params}");
+    let mut last_err = None;
+    for host in hosts {
+        let url = format!(
+            "{}{ep}?{}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.post_form_idempotent(&url, form_body.clone()).await {
+            Ok(raw) => {
+                let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                match check_error_code(&dec) {
+                    Ok(()) => {
+                        let new_msg_id = dec
+                            .get("data")
+                            .and_then(|d| pick_str(d, &["msgId", "globalMsgId"]))
+                            .unwrap_or_else(|| client_id.to_string());
+                        return Ok(MessageDto {
+                            msg_id: new_msg_id,
+                            cli_msg_id: Some(client_id.to_string()),
+                            thread_id: target_thread_id.to_string(),
+                            sender_id: session.profile.uid.clone(),
+                            sender_name: "Bạn".into(),
+                            text: msg.text.clone(),
+                            msg_type: msg.msg_type.clone(),
+                            ts: client_id as i64,
+                            is_outgoing: true,
+                            is_recalled: false,
+                            is_pinned: false,
+                            quote: None,
+                            reactions: Vec::new(),
+                            attachment_url: msg.attachment_url.clone(),
+                            attachment_name: msg.attachment_name.clone(),
+                            duration_ms: msg.duration_ms,
+                            thumb_url: msg.thumb_url.clone(),
+                            ..Default::default()
+                        });
+                    }
+                    Err(e) => {
+                        if matches!(
+                            e.downcast_ref::<SessionError>(),
+                            Some(SessionError::Expired { .. })
+                        ) {
+                            return Err(e);
+                        }
+                        last_err = Some(e);
+                    }
+                }
+            }
+            Err(e) => {
+                if matches!(
+                    e.downcast_ref::<SessionError>(),
+                    Some(SessionError::Expired { .. })
+                ) {
+                    return Err(e);
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Chuyển tiếp trực tiếp thất bại")))
+}
+
+/// Multi-recipient native server forward (`POST /api/message/mforward` & `/api/group/mforward`
+/// for TEXT `"1"`, STICKER `"2"`, LINK `"3"`), dispatching single-target text/sticker/link via
+/// `send_text`/`send_sticker`/`send_link_message` and media messages via `/api/{message,group}/forward`.
+pub async fn mforward_message_native(
+    session: &Session,
+    targets: &[(String, ThreadKind)],
+    msg: &MessageDto,
+) -> Result<Vec<(String, Result<MessageDto>)>> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+
+    let mut results: Vec<(String, Result<MessageDto>)> = Vec::with_capacity(targets.len());
+
+    // 1. TEXT ("1"), STICKER ("2"), LINK ("3"): use `/mforward` when batching multiple targets,
+    //    or direct `send_text`/`send_sticker`/`send_link_message` for single target / per-target fallback.
+    if let Some((multi_msg_type, msg_info)) = build_multi_forward_msg_type_and_info(msg) {
+        if targets.len() <= 1 {
+            for (tid, kind) in targets {
+                let res = forward_text_sticker_or_link_single(session, tid, *kind, msg).await;
+                results.push((tid.clone(), res));
+            }
+            return Ok(results);
+        }
+
+        let mut direct_targets: Vec<(String, ThreadKind, u64)> = Vec::new();
+        let mut group_targets: Vec<(String, ThreadKind, u64)> = Vec::new();
+        for (tid, kind) in targets {
+            let cid = next_client_id();
+            if *kind == ThreadKind::Group {
+                group_targets.push((tid.clone(), *kind, cid));
+            } else {
+                direct_targets.push((tid.clone(), *kind, cid));
+            }
+        }
+
+        let hosts = file_candidate_hosts(session);
+        let mforward_batch = |is_group: bool, batch: Vec<(String, ThreadKind, u64)>| {
+            let hosts = hosts.clone();
+            let msg_info_str = msg_info.to_string();
+            async move {
+                let mut out: Vec<(String, Result<MessageDto>)> = Vec::new();
+                if batch.is_empty() {
+                    return Ok(out);
+                }
+                if batch.len() == 1 {
+                    let (tid, kind, _) = &batch[0];
+                    let res = forward_text_sticker_or_link_single(session, tid, *kind, msg).await;
+                    out.push((tid.clone(), res));
+                    return Ok(out);
+                }
+                let mut body = Map::new();
+                body.insert("msgType".into(), json!(multi_msg_type));
+                body.insert("totalIds".into(), json!(batch.len()));
+                body.insert("msgInfo".into(), json!(msg_info_str));
+                body.insert("ttl".into(), json!(0));
+                body.insert("zsource".into(), json!(-1));
+                let ep = if is_group {
+                    let grids: Vec<Value> = batch
+                        .iter()
+                        .map(|(tid, _, cid)| {
+                            json!({
+                                "grid": clean_group_id(tid),
+                                "clientId": cid.to_string(),
+                                "visibility": 0,
+                                "ttl": 0,
+                            })
+                        })
+                        .collect();
+                    body.insert("grids".into(), json!(grids));
+                    "/api/group/mforward"
+                } else {
+                    let to_ids: Vec<Value> = batch
+                        .iter()
+                        .map(|(tid, _, cid)| {
+                            json!({
+                                "toUid": tid.trim(),
+                                "clientId": cid.to_string(),
+                                "ttl": 0,
+                            })
+                        })
+                        .collect();
+                    body.insert("toIds".into(), json!(to_ids));
+                    body.insert("imei".into(), json!(session.imei));
+                    "/api/message/mforward"
+                };
+                let mut success_maps: Option<(
+                    std::collections::HashMap<String, String>,
+                    std::collections::HashMap<String, String>,
+                )> = None;
+                let mut expired_err: Option<anyhow::Error> = None;
+                if let Ok(params) = session.encoded_params(&Value::Object(body)) {
+                    let form_body = format!("params={params}");
+                    for host in &hosts {
+                        let url = format!(
+                            "{}{ep}?{}",
+                            host.trim_end_matches('/'),
+                            session.common_params()
+                        );
+                        match session.post_form_idempotent(&url, form_body.clone()).await {
+                            Ok(raw) => {
+                                let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                                match check_error_code(&dec) {
+                                    Ok(()) => {
+                                        let maps = parse_mforward_success_ids(&dec);
+                                        if !maps.0.is_empty() || !maps.1.is_empty() {
+                                            success_maps = Some(maps);
+                                        }
+                                        break;
+                                    }
+                                    Err(e)
+                                        if matches!(
+                                            e.downcast_ref::<SessionError>(),
+                                            Some(SessionError::Expired { .. })
+                                        ) =>
+                                    {
+                                        expired_err = Some(e);
+                                        break;
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.downcast_ref::<SessionError>(),
+                                    Some(SessionError::Expired { .. })
+                                ) =>
+                            {
+                                expired_err = Some(e);
+                                break;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                if let Some(exp) = expired_err {
+                    return Err(exp);
+                }
+                for (tid, kind, cid) in batch {
+                    let matched_msg_id = success_maps.as_ref().and_then(|(by_cid, by_tid)| {
+                        by_cid
+                            .get(&cid.to_string())
+                            .or_else(|| by_tid.get(clean_group_id(&tid).trim()))
+                            .or_else(|| by_tid.get(tid.trim()))
+                            .cloned()
+                    });
+                    if let Some(server_msg_id) = matched_msg_id {
+                        out.push((
+                            tid.clone(),
+                            Ok(MessageDto {
+                                msg_id: server_msg_id,
+                                cli_msg_id: Some(cid.to_string()),
+                                thread_id: tid,
+                                sender_id: session.profile.uid.clone(),
+                                sender_name: "Bạn".into(),
+                                text: msg.text.clone(),
+                                msg_type: msg.msg_type.clone(),
+                                ts: cid as i64,
+                                is_outgoing: true,
+                                is_recalled: false,
+                                is_pinned: false,
+                                quote: None,
+                                reactions: Vec::new(),
+                                attachment_url: msg.attachment_url.clone(),
+                                attachment_name: msg.attachment_name.clone(),
+                                duration_ms: msg.duration_ms,
+                                thumb_url: msg.thumb_url.clone(),
+                                ..Default::default()
+                            }),
+                        ));
+                    } else {
+                        let res = forward_text_sticker_or_link_single(session, &tid, kind, msg).await;
+                        out.push((tid, res));
+                    }
+                }
+                Ok::<_, anyhow::Error>(out)
+            }
+        };
+
+        results.extend(mforward_batch(false, direct_targets).await?);
+        results.extend(mforward_batch(true, group_targets).await?);
+        return Ok(results);
+    }
+
+    // 2. Media types (FILE=1, PHOTO=2, VOICE=3, GIF=4, VIDEO=5): dispatch via `/api/{message,group}/forward`.
+    if build_native_forward_msg_type_and_info(msg).is_some() {
+        for (tid, kind) in targets {
+            let res = forward_message_native(session, tid, *kind, msg).await;
+            results.push((tid.clone(), res));
+        }
+        return Ok(results);
+    }
+
+    anyhow::bail!("Tin nhắn không hỗ trợ chuyển tiếp trực tiếp qua máy chủ")
+}
+
+/// Send a typing indicator to a conversation (`POST /api/message/typing` or `/api/group/typing`).
+pub async fn send_typing(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+) -> Result<()> {
+    if !session.is_authenticated() || kind == ThreadKind::Cloud {
+        return Ok(());
+    }
+    let clean_tid = thread_id.trim();
+    if clean_tid.is_empty() || clean_tid == session.profile.send2me_id {
+        return Ok(());
+    }
+    let (url, body) = if kind == ThreadKind::Group {
+        (
+            format!(
+                "{}/api/group/typing?{}",
+                session.domains.group.trim_end_matches('/'),
+                session.common_params()
+            ),
+            obj(&[
+                ("grid", json!(clean_group_id(clean_tid))),
+                ("imei", json!(session.imei)),
+            ]),
+        )
+    } else {
+        (
+            format!(
+                "{}/api/message/typing?{}",
+                resolve_chat_host(session),
+                session.common_params()
+            ),
+            obj(&[
+                ("toid", json!(clean_tid)),
+                ("destType", json!(3)),
+                ("imei", json!(session.imei)),
+            ]),
+        )
+    };
+    let params = session.encoded_params(&body)?;
+    let _ = session.post_form(&url, format!("params={params}")).await?;
+    Ok(())
 }
 
 pub(crate) fn detect_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -5481,6 +7112,7 @@ mod tests {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         };
 
         // 1. Verify all 6 primary palette emojis + aliases + custom emoji
@@ -5725,12 +7357,17 @@ mod tests {
             "chat.video",
             "chat.video.msg",
             "chat.voice",
+            "chat.doodle",
             "2",
             "3",
-            "4",
+            "5",
+            "7",
+            "11",
+            "18",
             "19",
             "31",
             "32",
+            "37",
             "44",
             "46",
             "49",
@@ -5760,7 +7397,8 @@ mod tests {
             "chat.text",
             "webchat",
             "chat.sticker",
-            "5",
+            "4",
+            "13",
             "36",
             "group.action",
         ] {
@@ -6521,6 +8159,7 @@ mod tests {
             1920,
             1080,
             "imei-photo-dm",
+            None,
         );
         assert_eq!(dm["photoId"], json!(987_654_321_u64));
         assert!(dm["photoId"].is_u64());
@@ -6575,6 +8214,7 @@ mod tests {
             1280,
             720,
             "imei-photo-grp",
+            None,
         );
         assert_eq!(group["photoId"], json!("112233445566"));
         assert!(group["photoId"].is_string());
@@ -6731,6 +8371,7 @@ mod tests {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         };
 
         // Text quote: qmsgType == 1, no qmsgAttach
@@ -6991,5 +8632,277 @@ mod tests {
         gif[6..8].copy_from_slice(&400u16.to_le_bytes());
         gif[8..10].copy_from_slice(&300u16.to_le_bytes());
         assert_eq!(detect_image_dimensions(&gif), Some((400, 300)));
+    }
+
+    #[test]
+    fn phase_b_video_payload_native_forward_and_sticker_type_parsing() {
+        // Video extension detector
+        assert!(is_video_extension("demo.MP4"));
+        assert!(is_video_extension("clip.mov"));
+        assert!(is_video_extension("rec.webm"));
+        assert!(!is_video_extension("photo.jpg"));
+        assert!(!is_video_extension("voice.m4a"));
+
+        // Native video forward payload for direct & group threads
+        let (ep_dm, body_dm) = build_video_forward_payload(
+            "10001",
+            ThreadKind::Direct,
+            "https://v.zdn.vn/clip.mp4",
+            "https://t.zdn.vn/thumb.jpg",
+            15_000,
+            1920,
+            1080,
+            4_200_000,
+            "Demo video",
+            1770000111222,
+            "imei-test",
+        );
+        assert_eq!(ep_dm, "/api/message/forward");
+        assert_eq!(body_dm["msgType"], 5);
+        assert_eq!(body_dm["toId"], "10001");
+        let msg_info_dm: Value =
+            serde_json::from_str(body_dm["msgInfo"].as_str().unwrap()).unwrap();
+        assert_eq!(msg_info_dm["videoUrl"], "https://v.zdn.vn/clip.mp4");
+        assert_eq!(msg_info_dm["thumbUrl"], "https://t.zdn.vn/thumb.jpg");
+        assert_eq!(msg_info_dm["duration"], 15_000);
+        assert_eq!(msg_info_dm["width"], 1920);
+        assert_eq!(msg_info_dm["height"], 1080);
+
+        let (ep_grp, body_grp) = build_video_forward_payload(
+            "g90001",
+            ThreadKind::Group,
+            "https://v.zdn.vn/clip.mp4",
+            "https://t.zdn.vn/thumb.jpg",
+            8_000,
+            0,
+            0,
+            1_000_000,
+            "",
+            1770000111223,
+            "imei-test",
+        );
+        assert_eq!(ep_grp, "/api/group/forward");
+        assert_eq!(body_grp["grid"], "90001");
+
+        // Sticker cate/id/type parsing preserves animated type `_t7`
+        assert_eq!(
+            parse_sticker_ids_and_type_from_message(Some("sticker_1002_2005_t7.png"), None),
+            Some((1002, 2005, 7))
+        );
+        assert_eq!(
+            parse_sticker_ids_and_type_from_message(Some("sticker_1002_2005.png"), None),
+            Some((1002, 2005, 1))
+        );
+
+        // Native server-side single `/forward` mapping across media msg types (P1-1)
+        let video_msg = MessageDto {
+            msg_type: "chat.video".into(),
+            attachment_url: Some("https://v.zdn.vn/a.mp4".into()),
+            thumb_url: Some("https://t.zdn.vn/a.jpg".into()),
+            duration_ms: Some(9_500),
+            ..Default::default()
+        };
+        let (v_type, v_info) = build_native_forward_msg_type_and_info(&video_msg).unwrap();
+        assert_eq!(v_type, 5);
+        assert_eq!(v_info["videoUrl"], "https://v.zdn.vn/a.mp4");
+        assert_eq!(v_info["duration"], 9_500);
+        assert_eq!(v_info["videoRotation"], 0);
+        assert!(v_info.get("width").is_some());
+        assert!(v_info.get("height").is_some());
+        assert!(v_info.get("fileSize").is_some());
+        assert!(v_info["properties"].is_string());
+
+        // Zero-duration video clamps to >= 1 matching Zalo PC `duration || 1`
+        let zero_vid = MessageDto {
+            msg_type: "chat.video".into(),
+            attachment_url: Some("https://v.zdn.vn/z.mp4".into()),
+            duration_ms: Some(0),
+            ..Default::default()
+        };
+        let (_, z_info) = build_native_forward_msg_type_and_info(&zero_vid).unwrap();
+        assert_eq!(z_info["duration"], 1);
+        let (_, z_fwd) = build_video_forward_payload(
+            "1001",
+            ThreadKind::Direct,
+            "https://v.zdn.vn/z.mp4",
+            "",
+            0,
+            0,
+            0,
+            512,
+            "",
+            1234,
+            "imei",
+        );
+        let z_fwd_info: Value = serde_json::from_str(z_fwd["msgInfo"].as_str().unwrap()).unwrap();
+        assert_eq!(z_fwd_info["duration"], 1);
+
+        let voice_msg = MessageDto {
+            msg_type: "chat.voice".into(),
+            attachment_url: Some("https://v.zdn.vn/a.m4a".into()),
+            duration_ms: Some(4_200),
+            ..Default::default()
+        };
+        let (vo_type, vo_info) = build_native_forward_msg_type_and_info(&voice_msg).unwrap();
+        assert_eq!(vo_type, 3);
+        assert_eq!(vo_info["voiceUrl"], "https://v.zdn.vn/a.m4a");
+
+        // FILE (1), PHOTO (2), GIF (4) schemas aligned with Zalo PC 26.11.12
+        let file_msg = MessageDto {
+            msg_type: "chat.file".into(),
+            attachment_url: Some("https://f.zdn.vn/report.pdf".into()),
+            attachment_name: Some("report.pdf".into()),
+            ..Default::default()
+        };
+        let (f_type, f_info) = build_native_forward_msg_type_and_info(&file_msg).unwrap();
+        assert_eq!(f_type, 1);
+        assert_eq!(f_info["url"], "https://f.zdn.vn/report.pdf");
+        assert_eq!(f_info["fileName"], "report.pdf");
+        assert_eq!(f_info["extension"], "pdf");
+        assert!(f_info.get("checksum").is_some());
+        assert!(f_info.get("size").is_some());
+
+        let photo_msg = MessageDto {
+            msg_id: "99887766".into(),
+            msg_type: "chat.photo".into(),
+            attachment_url: Some("https://p.zdn.vn/pic.jpg".into()),
+            thumb_url: Some("https://p.zdn.vn/pic_t.jpg".into()),
+            ..Default::default()
+        };
+        let (p_type, p_info) = build_native_forward_msg_type_and_info(&photo_msg).unwrap();
+        assert_eq!(p_type, 2);
+        assert_eq!(p_info["photoId"], "99887766");
+        assert!(p_info.get("width").is_some());
+        assert!(p_info.get("height").is_some());
+        assert!(p_info["properties"].is_string());
+
+        let gif_msg = MessageDto {
+            msg_type: "chat.gif".into(),
+            attachment_url: Some("https://g.zdn.vn/fun.gif".into()),
+            thumb_url: Some("https://g.zdn.vn/fun_t.jpg".into()),
+            text: "haha".into(),
+            ..Default::default()
+        };
+        let (g_type, g_info) = build_native_forward_msg_type_and_info(&gif_msg).unwrap();
+        assert_eq!(g_type, 4);
+        assert_eq!(g_info["href"], "https://g.zdn.vn/fun.gif");
+        assert_eq!(g_info["thumbUrl"], "https://g.zdn.vn/fun_t.jpg");
+        assert_eq!(g_info["hdUrl"], "https://g.zdn.vn/fun.gif");
+        assert_eq!(g_info["msg"], "haha");
+
+        // P0-3: TEXT, STICKER, LINK are NOT sent to single `/forward` (returns None),
+        // and instead use string codes "1", "2", "3" on `/mforward`.
+        let text_msg = MessageDto {
+            msg_type: "chat.text".into(),
+            text: "Xin chao".into(),
+            ..Default::default()
+        };
+        assert!(build_native_forward_msg_type_and_info(&text_msg).is_none());
+        let (t_code, t_info) = build_multi_forward_msg_type_and_info(&text_msg).unwrap();
+        assert_eq!(t_code, "1");
+        assert_eq!(t_info["message"], "Xin chao");
+
+        let sticker_msg = MessageDto {
+            msg_type: "chat.sticker".into(),
+            attachment_name: Some("sticker_1002_2005_t7.png".into()),
+            ..Default::default()
+        };
+        assert!(build_native_forward_msg_type_and_info(&sticker_msg).is_none());
+        let (s_code, s_info) = build_multi_forward_msg_type_and_info(&sticker_msg).unwrap();
+        assert_eq!(s_code, "2");
+        assert_eq!(s_info["catId"], 1002);
+        assert_eq!(s_info["emoId"], 2005);
+        assert_eq!(s_info["type"], 7);
+
+        let link_msg = MessageDto {
+            msg_type: "chat.link".into(),
+            text: "https://example.com/news".into(),
+            attachment_url: Some("https://example.com/news".into()),
+            attachment_name: Some("Headline".into()),
+            ..Default::default()
+        };
+        assert!(build_native_forward_msg_type_and_info(&link_msg).is_none());
+        let (l_type, l_info) = build_multi_forward_msg_type_and_info(&link_msg).unwrap();
+        assert_eq!(l_type, "3");
+        assert_eq!(l_info["link"], "https://example.com/news");
+        assert_eq!(l_info["linkTitle"], "Headline");
+        assert!(l_info.get("linkType").is_some());
+        assert!(l_info.get("extData").is_some());
+
+        // P0-3: `parse_mforward_success_ids` extracts real server msgId from `data.success[]`
+        let mf_resp = json!({
+            "error_code": 0,
+            "data": {
+                "success": [
+                    { "clientId": "1770001", "toUid": "u1", "msgId": "88001122" },
+                    { "clientId": "1770002", "grid": "g900", "msgId": 88001123 }
+                ],
+                "failed": [
+                    { "clientId": "1770003", "toUid": "u3", "errorCode": 500 }
+                ]
+            }
+        });
+        let (by_cid, by_tid) = parse_mforward_success_ids(&mf_resp);
+        assert_eq!(by_cid.get("1770001").map(String::as_str), Some("88001122"));
+        assert_eq!(by_cid.get("1770002").map(String::as_str), Some("88001123"));
+        assert_eq!(by_tid.get("900").map(String::as_str), Some("88001123"));
+        assert!(!by_cid.contains_key("1770003"));
+
+        // P1-2: voice upload chunk params include `fileType: "aac"` / `"amr"`
+        let aac_ctx = UploadTarget::new_with_host_and_client_id(
+            "https://files-wpa.chat.zalo.me",
+            "1001",
+            false,
+            "voice.m4a",
+            "audio/mp4",
+            1024,
+            "",
+            177000001,
+        );
+        let aac_params = build_upload_chunk_params_for_endpoint(
+            &aac_ctx,
+            "imei-v",
+            1,
+            1,
+            "/api/message/voice/upload",
+        );
+        assert_eq!(aac_params["fileType"], "aac");
+
+        let amr_ctx = UploadTarget::new_with_host_and_client_id(
+            "https://files-wpa.chat.zalo.me",
+            "9001",
+            true,
+            "memo.amr",
+            "audio/amr",
+            1024,
+            "",
+            177000002,
+        );
+        let amr_params = build_upload_chunk_params_for_endpoint(
+            &amr_ctx,
+            "imei-v",
+            1,
+            1,
+            "/api/group/voice/upload",
+        );
+        assert_eq!(amr_params["fileType"], "amr");
+        let regular_params = build_upload_chunk_params_for_endpoint(
+            &aac_ctx,
+            "imei-v",
+            1,
+            1,
+            "/api/message/asyncfile/upload",
+        );
+        assert!(regular_params.get("fileType").is_none());
+
+        // P1-6: `encode_link_uri` percent-encodes non-ASCII & spaces without double-encoding `%XX`
+        assert_eq!(
+            encode_link_uri("https://vi.wikipedia.org/wiki/Hà Nội?q=café 100%25"),
+            "https://vi.wikipedia.org/wiki/H%C3%A0%20N%E1%BB%99i?q=caf%C3%A9%20100%25"
+        );
+        assert_eq!(
+            encode_link_uri("https://example.com/path?a=1&b=2#top"),
+            "https://example.com/path?a=1&b=2#top"
+        );
     }
 }

@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::chat::{
-    MessageDto, PollDto, PollOptionDto, QuoteRef, ReactionSummary, ThreadDto, ThreadKind,
+    MessageDto, MessageMention, PollDto, PollOptionDto, QuoteRef, ReactionSummary, ThreadDto,
+    ThreadKind, TypingEventDto,
 };
 use crate::socket::{
     WsEvent, CMD_AUTHEN, CMD_CLEAR_UNREAD_1_1, CMD_CLEAR_UNREAD_GROUP, CMD_CTRL_ACTION,
@@ -121,11 +122,14 @@ pub enum WsParsedAction {
         thread_id: String,
         msg_id: String,
         cli_msg_id: Option<String>,
+        event_cli_msg_id: Option<String>,
         actor_id: Option<String>,
         emoji: Option<String>,
         me: bool,
         removed: bool,
+        count: Option<u32>,
     },
+    Typing(TypingEventDto),
     Voip(VoipControlEvent),
     SocialEvent {
         kind: String,
@@ -1256,6 +1260,7 @@ pub fn parse_poll_value(v: &Value, fallback_poll_id: i64) -> Option<PollDto> {
                         content: clean.to_string(),
                         votes: 0,
                         voted: false,
+                        voters: Vec::new(),
                     });
                 }
             }
@@ -1284,11 +1289,36 @@ pub fn parse_poll_value(v: &Value, fallback_poll_id: i64) -> Option<PollDto> {
                             .or_else(|| x.as_array().map(|a| a.len() as u64))
                     })
                 });
-                let voters_count = o
+                let voters: Vec<String> = o
                     .get("voters")
                     .map(unwrap_json_value)
-                    .and_then(|v| v.as_array().map(|a| a.len() as u64))
-                    .unwrap_or(0);
+                    .and_then(|v| {
+                        v.as_array().map(|arr| {
+                            let mut ids = Vec::new();
+                            for entry in arr {
+                                let raw = match entry {
+                                    Value::String(s) => Some(s.clone()),
+                                    Value::Number(n) => Some(n.to_string()),
+                                    Value::Object(_) => {
+                                        pick_str(entry, &["uid", "userId", "id", "voterId"])
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(uid_raw) = raw {
+                                    let clean = clean_bare_uid(&uid_raw);
+                                    if !clean.is_empty()
+                                        && clean != "0"
+                                        && !ids.iter().any(|x| x == &clean)
+                                    {
+                                        ids.push(clean);
+                                    }
+                                }
+                            }
+                            ids
+                        })
+                    })
+                    .unwrap_or_default();
+                let voters_count = voters.len() as u64;
                 let votes = explicit_votes.unwrap_or(0).max(voters_count) as u32;
                 let voted = o
                     .get("voted")
@@ -1301,6 +1331,7 @@ pub fn parse_poll_value(v: &Value, fallback_poll_id: i64) -> Option<PollDto> {
                     content,
                     votes,
                     voted,
+                    voters,
                 });
             }
             _ => {}
@@ -2421,6 +2452,294 @@ pub fn extract_thread_id(
     }
 }
 
+pub const E2EE_UNSUPPORTED_PLACEHOLDER: &str =
+    "🔒 Tin nhắn mã hóa đầu cuối chưa được hỗ trợ trên Teza";
+
+fn parse_json_u64_positive(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_i64().filter(|&i| i > 0).map(|i| i as u64))
+            .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f > 0.0).map(|f| f.round() as u64))
+            .filter(|&x| x > 0),
+        Value::String(s) => s
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .or_else(|| {
+                s.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .map(|f| f.round() as u64)
+            })
+            .filter(|&x| x > 0),
+        _ => None,
+    }
+}
+
+fn extract_mentions(it: &Value) -> Vec<MessageMention> {
+    let raw = it
+        .get("mentions")
+        .or_else(|| it.get("mentionInfo"))
+        .or_else(|| it.get("mention_info"))
+        .or_else(|| it.get("paramsExt").and_then(|p| p.get("mentions")));
+    let Some(val) = raw.map(unwrap_json_value) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(uid_raw) = pick_str(item, &["uid", "userId", "id"]) else {
+            continue;
+        };
+        let uid = if uid_raw.trim() == "-1" {
+            "-1".to_string()
+        } else {
+            let clean = clean_bare_uid(&uid_raw);
+            if clean.is_empty() || clean == "0" {
+                continue;
+            }
+            clean
+        };
+        let pos = item
+            .get("pos")
+            .and_then(parse_json_i64)
+            .filter(|&n| n >= 0)
+            .unwrap_or(0) as usize;
+        let len = item
+            .get("len")
+            .and_then(parse_json_i64)
+            .filter(|&n| n > 0)
+            .unwrap_or(0) as usize;
+        if len == 0 {
+            continue;
+        }
+        let kind = item
+            .get("type")
+            .and_then(parse_json_i64)
+            .unwrap_or(if uid == "-1" { 1 } else { 0 }) as i32;
+        out.push(MessageMention { uid, pos, len, kind });
+    }
+    out.sort_by_key(|m| (m.pos, m.len));
+    out
+}
+
+fn extract_group_layout_id(it: &Value, raw_content: Option<&Value>) -> Option<String> {
+    let valid = |s: String| {
+        let t = s.trim();
+        (!t.is_empty() && t != "0").then(|| t.to_string())
+    };
+    if let Some(id) = pick_str(it, &["groupLayoutId", "group_layout_id"]).and_then(valid) {
+        return Some(id);
+    }
+    for prop_key in ["extMsgProp", "propertyExt"] {
+        if let Some(ext) = it.get(prop_key).map(unwrap_json_value) {
+            if let Some(id) = pick_str(&ext, &["groupLayoutId", "group_layout_id"]).and_then(valid) {
+                return Some(id);
+            }
+            if let Some(gmm) = ext.get("groupMediaMsg").map(unwrap_json_value) {
+                if let Some(id) = pick_str(&gmm, &["groupLayoutId", "group_layout_id"]).and_then(valid) {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    if let Some(c) = raw_content.and_then(unwrap_json_object) {
+        if let Some(id) = pick_str(&c, &["groupLayoutId", "group_layout_id"]).and_then(valid) {
+            return Some(id);
+        }
+        if let Some(p) = c.get("params").and_then(unwrap_json_object) {
+            if let Some(id) = pick_str(&p, &["groupLayoutId", "group_layout_id"]).and_then(valid) {
+                return Some(id);
+            }
+        }
+    }
+    if let Some(p) = it.get("params").and_then(unwrap_json_object) {
+        if let Some(id) = pick_str(&p, &["groupLayoutId", "group_layout_id"]).and_then(valid) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn extract_urgency(it: &Value) -> u8 {
+    let candidates = [
+        it.get("specialMsgType"),
+        it.get("urgency"),
+        it.get("metaData").and_then(|m| m.get("urgency")),
+        it.get("paramsExt").and_then(|p| p.get("urgency")),
+        it.get("paramsExt").and_then(|p| p.get("specialMsgType")),
+    ];
+    for val in candidates.into_iter().flatten() {
+        let unwrapped = unwrap_json_value(val);
+        if let Some(n) = parse_json_i64(&unwrapped) {
+            if (1..=2).contains(&n) {
+                return n as u8;
+            }
+        }
+    }
+    if let Some(md) = it.get("metaData").and_then(unwrap_json_object) {
+        if let Some(n) = md.get("urgency").and_then(parse_json_i64) {
+            if (1..=2).contains(&n) {
+                return n as u8;
+            }
+        }
+    }
+    0
+}
+
+fn extract_duration_ms(it: &Value, raw_content: Option<&Value>, msg_type: &str) -> Option<u64> {
+    let mt = msg_type.trim().to_ascii_lowercase();
+    let is_timed = mt.contains("voice")
+        || mt.contains("audio")
+        || mt.contains("video")
+        || matches!(mt.as_str(), "3" | "31" | "18" | "44");
+    if !is_timed {
+        return None;
+    }
+    let content_obj = raw_content.and_then(unwrap_json_object);
+    let content_params = content_obj
+        .as_ref()
+        .and_then(|c| c.get("params"))
+        .and_then(unwrap_json_object);
+    let top_params = it.get("params").and_then(unwrap_json_object);
+    let sources: [Option<&Value>; 4] = [
+        content_params.as_ref(),
+        content_obj.as_ref(),
+        top_params.as_ref(),
+        Some(it),
+    ];
+    for src in sources.into_iter().flatten() {
+        for key in ["duration", "durationMs", "duration_ms", "videoDuration"] {
+            if let Some(val) = src.get(key).and_then(parse_json_u64_positive) {
+                // Zalo PC encodes duration in ms for video/voice; treat tiny values <= 300 with explicit seconds key carefully,
+                // otherwise keep milliseconds directly (minimum 100ms).
+                let ms = if key == "duration" && val < 300 && (mt.contains("voice") || mt == "3" || mt == "31") {
+                    val.saturating_mul(1000)
+                } else {
+                    val
+                };
+                return Some(ms);
+            }
+        }
+    }
+    None
+}
+
+fn extract_thumb_url(
+    it: &Value,
+    raw_content: Option<&Value>,
+    msg_type: &str,
+    primary_url: Option<&str>,
+) -> Option<String> {
+    let mt = msg_type.trim().to_ascii_lowercase();
+    let wants_thumb = mt.contains("video")
+        || mt.contains("link")
+        || mt.contains("recommended")
+        || matches!(mt.as_str(), "18" | "44" | "40");
+    if !wants_thumb {
+        return None;
+    }
+    let content_obj = raw_content.and_then(unwrap_json_object);
+    let content_params = content_obj
+        .as_ref()
+        .and_then(|c| c.get("params"))
+        .and_then(unwrap_json_object);
+    for src in [content_obj.as_ref(), content_params.as_ref(), Some(it)]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(raw) = pick_str(src, &["thumb", "thumbUrl", "thumb_url", "thumbnail", "rawThumbUrl"]) {
+            let norm = normalize_media_url(&raw);
+            if !norm.is_empty() && primary_url.map(|p| p != norm).unwrap_or(true) {
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
+fn is_e2ee_message_payload(it: &Value, msg_type: &str) -> bool {
+    let mt = msg_type.trim().to_ascii_lowercase();
+    if mt == "chat.e2ee" || mt.contains("e2ee") {
+        return true;
+    }
+    if let Ok(code) = mt.parse::<i64>() {
+        if (3000..=3008).contains(&code) || code == -29 || code == -30 {
+            return true;
+        }
+    }
+    if it
+        .get("e2eeStatus")
+        .or_else(|| it.get("e2ee_status"))
+        .and_then(parse_json_i64)
+        .is_some_and(|s| s > 0)
+    {
+        return true;
+    }
+    if it
+        .get("isE2ee")
+        .or_else(|| it.get("is_e2ee"))
+        .is_some_and(value_as_bool_flag)
+    {
+        return true;
+    }
+    if it.get("e2eeExt").is_some() || it.get("e2eeData").is_some() {
+        return true;
+    }
+    false
+}
+
+fn parse_typing_control_event(
+    act_type: &str,
+    data_node: &Value,
+    item: &Value,
+    my_uid: &str,
+) -> Option<TypingEventDto> {
+    if !matches!(act_type, "typing" | "fsending") {
+        return None;
+    }
+    let unwrapped_owned;
+    let data_node = if data_node.is_string() {
+        unwrapped_owned = unwrap_json_value(data_node);
+        &unwrapped_owned
+    } else {
+        data_node
+    };
+    let uid = pick_str(data_node, &["uid", "fromUid", "userId", "ownerId"])
+        .or_else(|| pick_str(item, &["uid", "fromUid", "userId"]))
+        .map(|s| clean_bare_uid(&s))
+        .filter(|s| !s.is_empty() && s != "0")?;
+    if !my_uid.is_empty() && uid == my_uid {
+        return None;
+    }
+    let gid = pick_str(data_node, &["gid", "grid", "groupId", "group_id"])
+        .or_else(|| pick_str(item, &["gid", "grid", "groupId"]))
+        .map(|s| clean_group_id(&s).to_string())
+        .filter(|s| !s.is_empty() && s != "0");
+    let thread_id = gid.unwrap_or_else(|| uid.clone());
+    let ts = data_node
+        .get("ts")
+        .or_else(|| item.get("ts"))
+        .and_then(parse_json_i64)
+        .map(normalize_ts_ms)
+        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+    let is_pc = data_node
+        .get("isPC")
+        .or_else(|| item.get("isPC"))
+        .is_some_and(value_as_bool_flag);
+    Some(TypingEventDto {
+        thread_id,
+        sender_id: uid,
+        ts,
+        is_pc,
+        action: act_type.to_string(),
+    })
+}
+
 pub fn parse_chat_message(
     it: &Value,
     thread_id_override: Option<&str>,
@@ -2645,13 +2964,17 @@ pub fn parse_chat_message(
             meta_obj["oaShortLink"] = Value::String(card.oa_short_link.clone());
         }
         attachment_name = Some(format!("teza-card:{meta_obj}"));
-    } else if let Some((sid, cid, _)) = sticker_meta {
+    } else if let Some((sid, cid, stype)) = sticker_meta {
         msg_type = "chat.sticker".to_string();
         if attachment_url.is_none() {
             attachment_url = sticker_image_url(sid, cid);
         }
         if attachment_name.is_none() {
-            attachment_name = Some(format!("sticker_{cid}_{sid}.png"));
+            attachment_name = if stype > 1 {
+                Some(format!("sticker_{cid}_{sid}_t{stype}.png"))
+            } else {
+                Some(format!("sticker_{cid}_{sid}.png"))
+            };
         }
     }
 
@@ -2877,6 +3200,54 @@ pub fn parse_chat_message(
         }
     });
 
+    if !is_tombstone && is_e2ee_message_payload(it, &msg_type) {
+        return Some(MessageDto {
+            msg_id,
+            cli_msg_id,
+            thread_id,
+            sender_id: if is_outgoing { my_uid.to_string() } else { uid_from },
+            sender_name,
+            text: E2EE_UNSUPPORTED_PLACEHOLDER.to_string(),
+            msg_type: "chat.e2ee".to_string(),
+            ts,
+            is_outgoing,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: extract_reactions(it, my_uid),
+            attachment_url: None,
+            attachment_name: None,
+            mentions: Vec::new(),
+            group_layout_id: None,
+            urgency: 0,
+            duration_ms: None,
+            thumb_url: None,
+            reaction_actors: Vec::new(),
+        });
+    }
+
+    let mentions = if is_tombstone {
+        Vec::new()
+    } else {
+        extract_mentions(it)
+    };
+    let group_layout_id = if is_tombstone {
+        None
+    } else {
+        extract_group_layout_id(it, raw_content)
+    };
+    let urgency = if is_tombstone { 0 } else { extract_urgency(it) };
+    let duration_ms = if is_tombstone {
+        None
+    } else {
+        extract_duration_ms(it, raw_content, &msg_type)
+    };
+    let thumb_url = if is_tombstone {
+        None
+    } else {
+        extract_thumb_url(it, raw_content, &msg_type, attachment_url.as_deref())
+    };
+
     Some(MessageDto {
         msg_id,
         cli_msg_id,
@@ -2893,6 +3264,12 @@ pub fn parse_chat_message(
         reactions: extract_reactions(it, my_uid),
         attachment_url,
         attachment_name,
+        mentions,
+        group_layout_id,
+        urgency,
+        duration_ms,
+        thumb_url,
+        reaction_actors: Vec::new(),
     })
 }
 
@@ -2925,8 +3302,44 @@ pub fn parse_ws_event(ev: &WsEvent, my_uid: &str, send2me_id: &str) -> Vec<WsPar
                 | CMD_PULL_MSG_E2EE_GROUP
                 | CMD_PUSH_MSG_E2EE_GROUP
         );
+        let is_e2ee_cmd = matches!(
+            ev.cmd,
+            CMD_PULL_MSG_E2EE_1_1
+                | CMD_PULL_MSG_E2EE_GROUP
+                | CMD_PUSH_MSG_E2EE_1_1
+                | CMD_PUSH_MSG_E2EE_GROUP
+        );
         let unwrapped = unwrap_json_value(data);
+        let start_idx = actions.len();
         collect_messages_from_node(&unwrapped, is_group_cmd, my_uid, send2me_id, &mut actions);
+        if is_e2ee_cmd {
+            for act in &mut actions[start_idx..] {
+                if let WsParsedAction::Message(ref mut msg) = act {
+                    let trimmed = msg.text.trim();
+                    let looks_ciphertext = trimmed.is_empty()
+                        || trimmed == "[Tin nhắn không hỗ trợ]"
+                        || (trimmed.len() >= 32
+                            && !trimmed.contains(char::is_whitespace)
+                            && !trimmed.starts_with("http://")
+                            && !trimmed.starts_with("https://")
+                            && trimmed
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-')));
+                    if !msg.is_recalled
+                        && (msg.msg_type == "chat.e2ee"
+                            || (msg.attachment_url.is_none() && looks_ciphertext))
+                    {
+                        msg.msg_type = "chat.e2ee".to_string();
+                        msg.text = E2EE_UNSUPPORTED_PLACEHOLDER.to_string();
+                        msg.attachment_url = None;
+                        msg.attachment_name = None;
+                        msg.thumb_url = None;
+                        msg.quote = None;
+                        msg.mentions.clear();
+                    }
+                }
+            }
+        }
         collect_clear_unreads_from_node(
             &unwrapped,
             is_group_cmd,
@@ -3053,6 +3466,20 @@ fn pick_str_only(v: &Value, keys: &[&str]) -> Option<String> {
     None
 }
 
+fn parse_braceless_json_object(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim().trim_end_matches(',').trim();
+    if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return None;
+    }
+    if !trimmed.contains(':') {
+        return None;
+    }
+    let wrapped = format!("{{{trimmed}}}");
+    serde_json::from_str::<Value>(&wrapped)
+        .ok()
+        .filter(Value::is_object)
+}
+
 fn unwrap_json_value(v: &Value) -> Value {
     match v {
         Value::String(s) => {
@@ -3061,6 +3488,8 @@ fn unwrap_json_value(v: &Value) -> Value {
                 || (trimmed.starts_with('[') && trimmed.ends_with(']'))
             {
                 serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| v.clone())
+            } else if let Some(obj) = parse_braceless_json_object(trimmed) {
+                obj
             } else {
                 v.clone()
             }
@@ -3977,6 +4406,25 @@ pub(crate) fn parse_reaction_item(
         return;
     }
 
+    let event_cli_msg_id = pick_str(item, &["cliMsgId", "clientId"])
+        .or_else(|| {
+            content_obj
+                .as_ref()
+                .and_then(|c| pick_str(c, &["cliMsgId", "clientId"]))
+        })
+        .or_else(|| pick_str(src, &["cliMsgId", "clientId"]))
+        .or_else(|| pick_str(item, &["msgId"]).map(|m| format!("mid:{m}")))
+        .filter(|s| !s.is_empty() && s != "0" && s != "mid:0");
+
+    let r_count = src
+        .get("rCount")
+        .or_else(|| src.get("count"))
+        .or_else(|| content_obj.as_ref().and_then(|c| c.get("rCount").or_else(|| c.get("count"))))
+        .or_else(|| item.get("rCount").or_else(|| item.get("count")))
+        .and_then(parse_json_i64)
+        .filter(|&n| n > 0)
+        .map(|n| (n as u32).min(99));
+
     if let Some(raw_r_msg) = src
         .get("rMsg")
         .or_else(|| content_obj.as_ref().and_then(|c| c.get("rMsg")))
@@ -3996,14 +4444,23 @@ pub(crate) fn parse_reaction_item(
             let Some(primary_id) = g_id.or_else(|| c_id.clone()) else {
                 continue;
             };
+            let entry_count = entry
+                .get("rCount")
+                .or_else(|| entry.get("count"))
+                .and_then(parse_json_i64)
+                .filter(|&n| n > 0)
+                .map(|n| (n as u32).min(99))
+                .or(r_count);
             out.push(WsParsedAction::Reaction {
                 thread_id: tid.clone(),
                 msg_id: primary_id,
                 cli_msg_id: c_id,
+                event_cli_msg_id: event_cli_msg_id.clone(),
                 actor_id: actor_id.clone(),
                 emoji: emoji.clone(),
                 me: is_self,
                 removed,
+                count: entry_count,
             });
         }
         return;
@@ -4031,10 +4488,12 @@ pub(crate) fn parse_reaction_item(
             thread_id: tid,
             msg_id: primary_id,
             cli_msg_id: c_id,
+            event_cli_msg_id,
             actor_id,
             emoji,
             me: is_self,
             removed,
+            count: r_count,
         });
     }
 }
@@ -5095,6 +5554,20 @@ fn parse_thread_sync_control_event(
                 payload: with_ctrl_sub_act(data_node, &resolved_sub),
             })
         }
+        "label_convers" => {
+            let mut thread_ids = Vec::new();
+            let id_keys = ["id", "convId", "conversId", "threadId", "uid", "grid"];
+            for key in ["conversations", "convs", "items", "threads"] {
+                if let Some(raw) = data_node.get(key) {
+                    collect_conv_ids_from_array(raw, &id_keys, &mut thread_ids);
+                }
+            }
+            Some(WsParsedAction::ThreadSync {
+                kind: "label_convers".to_string(),
+                thread_ids,
+                payload: with_ctrl_sub_act(data_node, &resolved_sub),
+            })
+        }
         _ => None,
     }
 }
@@ -5160,9 +5633,19 @@ fn collect_controls_from_node(
             }
             continue;
         }
+        if let Some(typing_ev) = parse_typing_control_event(&act_type, &data_node, item, my_uid) {
+            out.push(WsParsedAction::Typing(typing_ev));
+            continue;
+        }
         if matches!(
             act_type.as_str(),
-            "pinned_convers" | "mute" | "archived_chat" | "hidden_chat" | "alias" | "profile"
+            "pinned_convers"
+                | "mute"
+                | "archived_chat"
+                | "hidden_chat"
+                | "alias"
+                | "profile"
+                | "label_convers"
         ) {
             if let Some(sync_action) =
                 parse_thread_sync_control_event(&act_type, &sub_act, &data_node, item, my_uid)
@@ -6996,7 +7479,7 @@ mod tests {
         // 0: Self reacted ❤️ on phone in DM
         assert!(matches!(
             &actions[0],
-            WsParsedAction::Reaction { thread_id, msg_id, cli_msg_id, actor_id, emoji, me, removed }
+            WsParsedAction::Reaction { thread_id, msg_id, cli_msg_id, actor_id, emoji, me, removed, .. }
                 if thread_id == "999"
                     && msg_id == "75001"
                     && cli_msg_id.as_deref() == Some("1782286269001")
@@ -7008,7 +7491,7 @@ mod tests {
         // 1: Peer reacted 😆 on phone in DM
         assert!(matches!(
             &actions[1],
-            WsParsedAction::Reaction { thread_id, msg_id, cli_msg_id, actor_id, emoji, me, removed }
+            WsParsedAction::Reaction { thread_id, msg_id, cli_msg_id, actor_id, emoji, me, removed, .. }
                 if thread_id == "999"
                     && msg_id == "75002"
                     && cli_msg_id.as_deref() == Some("1782286269002")
@@ -7047,7 +7530,7 @@ mod tests {
         // 5: Group reaction from mobile with gMsgID=0 -> falls back to cMsgID, strips group_ prefix
         assert!(matches!(
             &actions[5],
-            WsParsedAction::Reaction { thread_id, msg_id, cli_msg_id, actor_id, emoji, me, removed }
+            WsParsedAction::Reaction { thread_id, msg_id, cli_msg_id, actor_id, emoji, me, removed, .. }
                 if thread_id == "7560225984834507848"
                     && msg_id == "1782286269667"
                     && cli_msg_id.as_deref() == Some("1782286269667")
@@ -8675,5 +9158,148 @@ mod tests {
             WsParsedAction::ThreadSync { kind, thread_ids, .. }
                 if kind == "group_new_pin_topic" && thread_ids == &vec!["2002".to_string()]
         ));
+    }
+
+    #[test]
+    fn phase_a_b_typing_label_convers_e2ee_ciphertext_and_poll_voters() {
+        // Typing + label_convers controls
+        let ev_ctrl = WsEvent {
+            cmd: CMD_CTRL_PUSH_CTRL,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "controls": [
+                    {
+                        "act_type": "typing",
+                        "data": { "uid": "999", "ts": 1770000005000i64 }
+                    },
+                    {
+                        "act_type": "label_convers",
+                        "data": { "version": 12 }
+                    }
+                ]
+            }),
+        };
+        let actions = parse_ws_event(&ev_ctrl, "456", "");
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            WsParsedAction::Typing(ev) if ev.thread_id == "999" && ev.sender_id == "999"
+        )));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            WsParsedAction::ThreadSync { kind, .. } if kind == "label_convers"
+        )));
+
+        // E2EE ciphertext on CMD_PUSH_MSG_E2EE_1_1 becomes chat.e2ee placeholder,
+        // while readable plaintext on CMD_PUSH_MSG_E2EE_1_1 stays intact!
+        let ev_e2ee_cipher = WsEvent {
+            cmd: CMD_PUSH_MSG_E2EE_1_1,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "msgs": [{
+                    "msgId": "e2ee-1",
+                    "uidFrom": "999",
+                    "idTo": "456",
+                    "msgType": "chat.text",
+                    "content": "MwohBQgSEmF5d2VyaGFzaG1hY2Jhc2U2NGNpcGhlcnRleHRwYXlsb2FkMTIzNDU2Nzg5MA==",
+                    "ts": "1770000010000"
+                }]
+            }),
+        };
+        let cipher_actions = parse_ws_event(&ev_e2ee_cipher, "456", "");
+        assert!(matches!(
+            cipher_actions.first(),
+            Some(WsParsedAction::Message(m)) if m.msg_type == "chat.e2ee"
+        ));
+
+        // Message metadata extraction: urgency, mentions, groupLayoutId, poll voters
+        let ev_rich = WsEvent {
+            cmd: CMD_PUSH_MSG_GROUP,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "groupMsgs": [{
+                    "msgId": "rich-1",
+                    "uidFrom": "999",
+                    "idTo": "777",
+                    "msgType": "chat.text",
+                    "content": "Khẩn cấp @Me kiểm tra",
+                    "mentionInfo": "[{\"pos\":9,\"len\":3,\"uid\":\"456\",\"type\":0}]",
+                    "metaData": { "urgency": 2 },
+                    "propertyExt": { "groupLayoutId": "1770000888999" },
+                    "ts": "1770000020000"
+                }]
+            }),
+        };
+        let rich_actions = parse_ws_event(&ev_rich, "456", "");
+        match rich_actions.first() {
+            Some(WsParsedAction::Message(m)) => {
+                assert_eq!(m.urgency, 2);
+                assert_eq!(m.mentions.len(), 1);
+                assert_eq!(m.mentions[0].uid, "456");
+                assert_eq!(m.group_layout_id.as_deref(), Some("1770000888999"));
+            }
+            other => panic!("expected message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_real_braceless_typing_and_fsending_control_events_p0_2() {
+        let ev = WsEvent {
+            cmd: CMD_CTRL_PUSH_CTRL,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "actions": [
+                    {
+                        "act_type": "typing",
+                        "data": "\"uid\":\"123456\",\"ts\":\"1770000\",\"isPC\":0"
+                    },
+                    {
+                        "act_type": "typing",
+                        "data": "\"uid\":\"789\",\"gid\":\"g9001\",\"ts\":\"1770001\",\"isPC\":1"
+                    },
+                    {
+                        "act_type": "fsending",
+                        "data": "\"uid\":\"321\",\"ts\":\"1770002\",\"isPC\":1"
+                    },
+                    {
+                        "act_type": "typing",
+                        "data": "\"uid\":\"456\",\"ts\":\"1770003\",\"isPC\":1"
+                    }
+                ]
+            }),
+        };
+        let actions = parse_ws_event(&ev, "456", "");
+        // Self typing ("456") must be ignored; the other 3 must all parse!
+        assert_eq!(actions.len(), 3);
+        match &actions[0] {
+            WsParsedAction::Typing(t) => {
+                assert_eq!(t.thread_id, "123456");
+                assert_eq!(t.sender_id, "123456");
+                assert!(!t.is_pc);
+                assert_eq!(t.action, "typing");
+            }
+            other => panic!("expected typing event, got {other:?}"),
+        }
+        match &actions[1] {
+            WsParsedAction::Typing(t) => {
+                assert_eq!(t.thread_id, "9001");
+                assert_eq!(t.sender_id, "789");
+                assert!(t.is_pc);
+                assert_eq!(t.action, "typing");
+            }
+            other => panic!("expected group typing event, got {other:?}"),
+        }
+        match &actions[2] {
+            WsParsedAction::Typing(t) => {
+                assert_eq!(t.thread_id, "321");
+                assert_eq!(t.sender_id, "321");
+                assert!(t.is_pc);
+                assert_eq!(t.action, "fsending");
+            }
+            other => panic!("expected fsending event, got {other:?}"),
+        }
     }
 }

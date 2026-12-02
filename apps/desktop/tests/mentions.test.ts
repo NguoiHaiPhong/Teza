@@ -660,3 +660,38 @@ test("buildOutgoingMentions resolves exact UTF-16 pos/len/uid/type for Vietnames
     { pos: 10, len: 16, uid: "842918273645123456", type: 0 },
   ]);
 });
+
+test("tokenizeMentions prefers structured server mentions (pos/len/uid) even when member renamed/left or candidates empty", () => {
+  // Member renamed from "Old Nick" to "New Name" or left group (not in candidates)
+  const tokens = tokenizeMentions(
+    "Xin chào @Old Nick và @All nhé!",
+    [{ id: "u-999", name: "Completely Different" }],
+    {
+      structuredMentions: [
+        { pos: 9, len: 9, uid: "u-renamed", type: 0 },
+        { pos: 22, len: 4, uid: "-1", type: 1 },
+      ],
+    },
+  );
+  assert.deepEqual(tokens, [
+    { kind: "text", text: "Xin chào " },
+    { kind: "mention", text: "@Old Nick", userId: "u-renamed", displayName: undefined },
+    { kind: "text", text: " và " },
+    { kind: "mention", text: "@All", userId: null, isAll: true },
+    { kind: "text", text: " nhé!" },
+  ]);
+
+  // Out-of-bounds / overlapping structured mentions are safely skipped without corrupting text
+  const resilient = tokenizeMentions("Hi @An!", [{ id: "u1", name: "An" }], {
+    structuredMentions: [
+      { pos: 3, len: 3, uid: "u1", type: 0 },
+      { pos: 4, len: 10, uid: "u-overlap", type: 0 },
+      { pos: 99, len: 5, uid: "u-oob", type: 0 },
+    ],
+  });
+  assert.deepEqual(resilient, [
+    { kind: "text", text: "Hi " },
+    { kind: "mention", text: "@An", userId: "u1", displayName: "An" },
+    { kind: "text", text: "!" },
+  ]);
+});

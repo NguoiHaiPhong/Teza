@@ -12,6 +12,7 @@ use crate::chat::parser::normalize_ts_ms;
 use crate::chat::strip_vi_accents;
 
 const CURRENT_SCHEMA_VERSION: &str = "5";
+const MIGRATED_V5_RICH_MSG_COLS_KEY: &str = "migrated_v5_rich_msg_cols_v1";
 const HIDDEN_CHAT_PIN_META_KEY: &str = "hidden_chat_pin_v1";
 const HIDDEN_CHAT_PIN_AAD: &[u8] = b"meta:hidden_chat_pin_v1";
 
@@ -244,6 +245,11 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
             reaction_actors_json TEXT NOT NULL DEFAULT '',
             updated_ts INTEGER NOT NULL DEFAULT 0,
             index_mask INTEGER NOT NULL DEFAULT 0,
+            mentions_json TEXT NOT NULL DEFAULT '',
+            group_layout_id TEXT NOT NULL DEFAULT '',
+            urgency INTEGER NOT NULL DEFAULT 0,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            thumb_url TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (thread_id, msg_id)
         );
         CREATE INDEX IF NOT EXISTS hist.idx_messages_thread_ts
@@ -372,6 +378,11 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
     ensure_column_on_conn(conn, "hist", "messages", "reaction_actors_json", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column_on_conn(conn, "hist", "messages", "updated_ts", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column_on_conn(conn, "hist", "messages", "index_mask", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column_on_conn(conn, "hist", "messages", "mentions_json", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column_on_conn(conn, "hist", "messages", "group_layout_id", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column_on_conn(conn, "hist", "messages", "urgency", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column_on_conn(conn, "hist", "messages", "duration_ms", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column_on_conn(conn, "hist", "messages", "thumb_url", "TEXT NOT NULL DEFAULT ''")?;
     Ok(())
 }
 
@@ -484,7 +495,8 @@ impl MessageStore {
                         | "schema_version"
                         | "migrated_legacy_plaintext_v1"
                         | "backfilled_index_mask_v1"
-                        | "backfilled_recalled_updated_ts_v1" => continue,
+                        | "backfilled_recalled_updated_ts_v1"
+                        | "migrated_v5_rich_msg_cols_v1" => continue,
                         "keep_recalled_messages" => {
                             keep_recalled = !matches!(
                                 v.trim().to_ascii_lowercase().as_str(),
@@ -1215,6 +1227,7 @@ impl MessageStore {
                 ("fixed_outgoing_unread_v1", "1"),
                 ("backfill_read_watermarks_v1", "1"),
                 ("repaired_inflated_unread_v1", "1"),
+                (MIGRATED_V5_RICH_MSG_COLS_KEY, "1"),
             ] {
                 tx.execute(
                     "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES (?1, ?2)",
@@ -1337,7 +1350,8 @@ impl MessageStore {
                  'key_check',
                  'backfilled_recalled_updated_ts_v1',
                  'backfilled_index_mask_v1',
-                 'repaired_inflated_unread_v1'
+                 'repaired_inflated_unread_v1',
+                 'migrated_v5_rich_msg_cols_v1'
              )",
         ) {
             Ok(s) => s,
@@ -1356,6 +1370,7 @@ impl MessageStore {
         let mut has_recalled_bf = false;
         let mut has_mask_bf = false;
         let mut has_unread_repair = false;
+        let mut has_rich_msg_cols = false;
 
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
@@ -1367,6 +1382,7 @@ impl MessageStore {
                 "backfilled_recalled_updated_ts_v1" => has_recalled_bf = v == "1",
                 "backfilled_index_mask_v1" => has_mask_bf = v == "1",
                 "repaired_inflated_unread_v1" => has_unread_repair = v == "1",
+                MIGRATED_V5_RICH_MSG_COLS_KEY => has_rich_msg_cols = v == "1",
                 _ => {}
             }
         }
@@ -1377,6 +1393,7 @@ impl MessageStore {
             || !has_recalled_bf
             || !has_mask_bf
             || !has_unread_repair
+            || !has_rich_msg_cols
         {
             return Ok(false);
         }
@@ -1398,6 +1415,26 @@ impl MessageStore {
             .context("Không mở được tệp lịch sử v5 (sai khóa hoặc dữ liệu bị hỏng)")?;
         if hist_ok == 0 {
             return Ok(false);
+        }
+        // Belt-and-suspenders: verify all 5 rich message columns exist on `hist.messages`
+        // before accepting the fast path so pre-migration v5 DBs always run `ensure_column_on_conn`.
+        {
+            let mut col_stmt = self.conn.prepare("PRAGMA hist.table_info(messages)")?;
+            let cols: std::collections::HashSet<String> = col_stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            for required in [
+                "mentions_json",
+                "group_layout_id",
+                "urgency",
+                "duration_ms",
+                "thumb_url",
+            ] {
+                if !cols.contains(required) {
+                    return Ok(false);
+                }
+            }
         }
         self.backfill_missing_schedule_anchor_days()?;
         Ok(true)
@@ -1578,6 +1615,7 @@ impl MessageStore {
             ("normalized_ts_ms_v1", "1"),
             ("fixed_outgoing_unread_v1", "1"),
             ("backfill_read_watermarks_v1", "1"),
+            (MIGRATED_V5_RICH_MSG_COLS_KEY, "1"),
         ] {
             self.conn.execute(
                 "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES (?1, ?2)",

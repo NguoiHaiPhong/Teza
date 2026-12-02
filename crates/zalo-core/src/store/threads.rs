@@ -46,6 +46,20 @@ fn verify_hidden_pin_hash(encoded: &str, pin: &str) -> bool {
     if validate_four_digit_pin(pin).is_err() {
         return false;
     }
+    if let Some(expected_md5) = encoded.strip_prefix("md5:") {
+        let actual = crate::crypto::md5_hex(pin);
+        let a = actual.as_bytes();
+        let b = expected_md5.trim().to_ascii_lowercase();
+        let b = b.as_bytes();
+        if a.len() != 32 || b.len() != 32 {
+            return false;
+        }
+        let mut diff = 0u8;
+        for i in 0..32 {
+            diff |= a[i] ^ b[i];
+        }
+        return diff == 0;
+    }
     let mut parts = encoded.split(':');
     let Some(ver) = parts.next() else {
         return false;
@@ -1257,6 +1271,146 @@ impl MessageStore {
         Ok(())
     }
 
+    pub fn set_thread_title(&self, thread_id: &str, new_title: &str) -> Result<()> {
+        let tid = thread_id.trim();
+        let clean = new_title.trim();
+        if tid.is_empty() || clean.is_empty() {
+            return Ok(());
+        }
+        let aad = thread_aad(tid);
+        let enc_title = self.cipher.encrypt_str(&aad, clean)?;
+        self.conn.execute(
+            "UPDATE threads SET title = ?2, title_norm = '' WHERE id = ?1",
+            params![tid, enc_title],
+        )?;
+        Ok(())
+    }
+
+    /// Authoritatively reconcile remote muted conversation state from `/api/social/profile/getmute`.
+    /// Clears `is_muted` / `muted_until_ts` on threads absent from `muted_map` so unmuting from
+    /// another device syncs cleanly.
+    pub fn reconcile_muted_threads(
+        &mut self,
+        muted_map: &std::collections::HashMap<String, i64>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("SELECT id, is_muted, muted_until_ts FROM threads")?;
+            let rows: Vec<(String, i64, i64)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            drop(stmt);
+            let mut upd = tx.prepare(
+                "UPDATE threads SET is_muted = ?2, muted_until_ts = ?3 WHERE id = ?1",
+            )?;
+            for (tid, cur_muted, cur_until) in rows {
+                let raw = tid.strip_prefix('g').unwrap_or(&tid);
+                let g_alt = format!("g{raw}");
+                let matched_until = muted_map
+                    .get(&tid)
+                    .or_else(|| muted_map.get(raw))
+                    .or_else(|| muted_map.get(&g_alt))
+                    .copied();
+                if let Some(remote_until) = matched_until {
+                    let norm_until = normalize_ts_ms(remote_until);
+                    if cur_muted == 0 || cur_until != norm_until {
+                        upd.execute(params![tid, 1_i64, norm_until])?;
+                    }
+                } else if cur_muted != 0 || cur_until != 0 {
+                    upd.execute(params![tid, 0_i64, 0_i64])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Authoritatively reconcile remote archived conversation IDs from `/api/archivedchat/list`.
+    pub fn reconcile_archived_threads(
+        &mut self,
+        archived_ids: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("SELECT id, is_archived FROM threads")?;
+            let rows: Vec<(String, i64)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            drop(stmt);
+            let mut upd = tx.prepare("UPDATE threads SET is_archived = ?2 WHERE id = ?1")?;
+            for (tid, cur_archived) in rows {
+                let raw = tid.strip_prefix('g').unwrap_or(&tid);
+                let g_alt = format!("g{raw}");
+                let want = (archived_ids.contains(&tid)
+                    || archived_ids.contains(raw)
+                    || archived_ids.contains(&g_alt)) as i64;
+                if cur_archived != want {
+                    upd.execute(params![tid, want])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Authoritatively reconcile remote hidden conversation IDs from `/api/hiddenconvers/get-all`.
+    pub fn reconcile_hidden_threads(
+        &mut self,
+        hidden_ids: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("SELECT id, is_hidden FROM threads")?;
+            let rows: Vec<(String, i64)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            drop(stmt);
+            let mut upd = tx.prepare("UPDATE threads SET is_hidden = ?2 WHERE id = ?1")?;
+            for (tid, cur_hidden) in rows {
+                let raw = tid.strip_prefix('g').unwrap_or(&tid);
+                let g_alt = format!("g{raw}");
+                let want = (hidden_ids.contains(&tid)
+                    || hidden_ids.contains(raw)
+                    || hidden_ids.contains(&g_alt)) as i64;
+                if cur_hidden != want {
+                    upd.execute(params![tid, want])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Sync the server-provided MD5 hash of the hidden-chat PIN when local PIN isn't set yet
+    /// (or was previously synced as MD5 and changed remotely).
+    pub fn sync_remote_hidden_pin_md5(&self, remote_pin_md5: Option<&str>) -> Result<()> {
+        let clean = remote_pin_md5
+            .map(str::trim)
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|s| s.to_ascii_lowercase());
+        let Some(md5_hex) = clean else {
+            return Ok(());
+        };
+        let existing = self.load_hidden_pin_record()?;
+        let should_write = match existing.as_deref() {
+            None => true,
+            Some(rec) => rec.starts_with("md5:") && rec != format!("md5:{md5_hex}"),
+        };
+        if should_write {
+            let encoded = format!("md5:{md5_hex}");
+            let enc_val = self.cipher.encrypt_str(HIDDEN_CHAT_PIN_AAD, &encoded)?;
+            self.conn.execute(
+                "INSERT INTO store_meta (k, v) VALUES (?1, ?2)
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                params![HIDDEN_CHAT_PIN_META_KEY, enc_val],
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn load_hidden_pin_record_with_conn(
         conn: &Connection,
         cipher: &DbCipher,
@@ -1507,7 +1661,7 @@ impl MessageStore {
         let row: (i64, i64, i64) = self.conn.query_row(
             "SELECT
                 COUNT(*),
-                COALESCE(SUM(CASE WHEN attachment_url IS NOT NULL AND attachment_url != '' AND LOWER(msg_type) NOT IN ('chat.sticker', 'sticker', '5', '35', '36') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN attachment_url IS NOT NULL AND attachment_url != '' AND LOWER(msg_type) NOT IN ('chat.sticker', 'sticker', '4', '13', '35', '36') THEN 1 ELSE 0 END), 0),
                 COALESCE(MAX(ts), 0)
              FROM messages
              WHERE thread_id = ?1 AND is_recalled = 0",

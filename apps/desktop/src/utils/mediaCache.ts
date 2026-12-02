@@ -191,6 +191,24 @@ export function buildTezaMediaUrl(
   return `${base}?${params.join("&")}`;
 }
 
+/**
+ * Build a token-authenticated `teza-media` URL for an approved local attachment path
+ * so HTML5 `<video>` can probe duration/dimensions/poster frame without FFmpeg.
+ */
+export async function buildTezaLocalAttachmentUrl(
+  filePath: string,
+  platform?: string,
+): Promise<string | null> {
+  const clean = filePath.trim();
+  if (!clean || !isTauri()) return null;
+  const token = await getMediaProtocolToken();
+  if (!token) return null;
+  const base = isWindowsPlatform(platform)
+    ? "http://teza-media.localhost/local-attachment"
+    : "teza-media://localhost/local-attachment";
+  return `${base}?path=${encodeURIComponent(clean)}&t=${encodeURIComponent(token)}`;
+}
+
 export function sanitizeUrlForLog(raw?: string | null): string {
   const normalized = normalizeMediaRequestUrl(raw);
   if (!normalized) return "(empty)";
@@ -216,7 +234,7 @@ export function extractLinkHost(raw?: string | null): string {
 
 export function isExplicitFileMessageType(msgType?: string | null): boolean {
   const t = (msgType ?? "").trim().toLowerCase();
-  return t.includes("file") || t === "19" || t === "share.file";
+  return t.includes("file") || t === "19" || t === "46" || t === "share.file";
 }
 
 export function isExternalLinkMessageType(msgType?: string | null): boolean {
@@ -227,6 +245,7 @@ export function isExternalLinkMessageType(msgType?: string | null): boolean {
     t === "link" ||
     t === "link.preview" ||
     t === "38" ||
+    t === "40" ||
     t.endsWith(".link") ||
     t === "chat.url" ||
     t === "share.url" ||
@@ -236,6 +255,7 @@ export function isExternalLinkMessageType(msgType?: string | null): boolean {
     t === "chat.location" ||
     t === "chat.location.new" ||
     t === "location" ||
+    t === "17" ||
     t === "43" ||
     t === "chat.recommended" ||
     t === "recommended" ||
@@ -344,7 +364,7 @@ export function classifyDrawerFileAction(msg: {
   }
   const t = (msg.msg_type ?? "").trim().toLowerCase();
   const isDownloadableType =
-    isExplicitFileMessageType(msg.msg_type) || t.includes("voice") || t === "3";
+    isExplicitFileMessageType(msg.msg_type) || t.includes("voice") || t === "3" || t === "31";
   if (isDownloadableType) {
     return isRemoteMediaUrl(url) || isDataUrl(url) ? "save_file" : "jump";
   }

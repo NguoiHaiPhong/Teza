@@ -47,13 +47,16 @@ export const DEFAULT_BLOCKED_STICKERS_CONFIG: BlockedStickersConfig = {
 
 const VALID_DISPLAY_MODES = new Set<BlockedStickerDisplayMode>(["collapse", "hide"]);
 const VALID_RULE_KINDS = new Set<BlockedStickerKind>(["sticker", "category"]);
-const STICKER_FILENAME_RE = /^sticker_(\d+)_(\d+)(?:\.[a-z0-9]+)?$/i;
+const STICKER_FILENAME_RE = /^sticker_(\d+)_(\d+)(?:_t\d+)?(?:\.[a-z0-9]+)?$/i;
 const POSITIVE_INT_RE = /^[1-9]\d*$/;
 const DIGITS_RE = /^\d+$/;
 
 export function isStickerMsgType(msgType: string | null | undefined): boolean {
   const t = (msgType ?? "").trim().toLowerCase();
-  return Boolean(t) && (t.includes("sticker") || t === "5" || t === "35" || t === "36");
+  return (
+    Boolean(t) &&
+    (t.includes("sticker") || t === "4" || t === "13" || t === "35" || t === "36")
+  );
 }
 
 function parsePositiveIntString(raw: string | null | undefined): string | null {

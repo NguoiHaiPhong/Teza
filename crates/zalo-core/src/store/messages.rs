@@ -7,8 +7,104 @@ use super::{
     translation_aad, DbCipher, ImageDownloadContext, IncomingSeenMeta, MessageStore,
 };
 use crate::chat::parser::{canonicalize_reaction_emoji, clean_group_id, normalize_ts_ms};
-use crate::chat::{strip_vi_accents, MessageDto, PollDto, QuoteRef, ReactionSummary};
+use crate::chat::{
+    strip_vi_accents, MessageDto, MessageMention, PollDto, QuoteRef, ReactionActorSummary,
+    ReactionSummary,
+};
 use crate::translate::TranslationResult;
+
+/// Per-actor reaction counts: `actor_key ("__me__" | "u:<uid>") -> { canonical_emoji -> tap_count }`.
+type ReactionActorsMap = BTreeMap<String, BTreeMap<String, u32>>;
+
+fn parse_reaction_actors_json(plain: &str) -> ReactionActorsMap {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(plain) else {
+        return BTreeMap::new();
+    };
+    let Some(obj) = val.as_object() else {
+        return BTreeMap::new();
+    };
+    let mut out: ReactionActorsMap = BTreeMap::new();
+    for (actor_key, entry) in obj {
+        match entry {
+            serde_json::Value::String(emoji_raw) => {
+                if let Some(canon) = canonicalize_reaction_emoji(emoji_raw) {
+                    *out.entry(actor_key.clone()).or_default().entry(canon).or_insert(0) += 1;
+                }
+            }
+            serde_json::Value::Object(emoji_map) => {
+                let inner = out.entry(actor_key.clone()).or_default();
+                for (emoji_raw, cnt_val) in emoji_map {
+                    let cnt = cnt_val.as_u64().unwrap_or(1).clamp(1, 999) as u32;
+                    if let Some(canon) = canonicalize_reaction_emoji(emoji_raw) {
+                        let e = inner.entry(canon).or_insert(0);
+                        *e = e.saturating_add(cnt).min(999);
+                    }
+                }
+                if inner.is_empty() {
+                    out.remove(actor_key);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn reaction_actors_to_summaries(actors: &ReactionActorsMap) -> Vec<ReactionActorSummary> {
+    let mut out = Vec::new();
+    for (actor_key, emoji_counts) in actors {
+        let me = actor_key == "__me__";
+        let actor_id = if me {
+            "me".to_string()
+        } else {
+            actor_key
+                .strip_prefix("u:")
+                .unwrap_or(actor_key)
+                .to_string()
+        };
+        for (emoji, &count) in emoji_counts {
+            if count > 0 {
+                out.push(ReactionActorSummary {
+                    actor_id: actor_id.clone(),
+                    emoji: emoji.clone(),
+                    count,
+                    me,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn summaries_to_reaction_actors_map(
+    summaries: &[ReactionActorSummary],
+) -> ReactionActorsMap {
+    let mut out: ReactionActorsMap = BTreeMap::new();
+    for s in summaries {
+        if s.count == 0 {
+            continue;
+        }
+        let Some(canon) = canonicalize_reaction_emoji(&s.emoji) else {
+            continue;
+        };
+        let key = if s.me || s.actor_id.eq_ignore_ascii_case("me") || s.actor_id == "__me__" {
+            "__me__".to_string()
+        } else {
+            let trimmed = s.actor_id.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                continue;
+            }
+            if trimmed.starts_with("u:") {
+                trimmed.to_string()
+            } else {
+                format!("u:{trimmed}")
+            }
+        };
+        let entry = out.entry(key).or_default().entry(canon).or_insert(0);
+        *entry = (*entry).max(s.count.min(999));
+    }
+    out
+}
 
 /// `(ts, sender_norm, text_norm, orphaned_media_paths)` emitted when a message row is persisted.
 type UpsertMessageRowOutput = (i64, String, String, Vec<String>);
@@ -115,7 +211,7 @@ pub fn compute_message_index_mask(
                 | "chat.recommended"
                 | "chat.ecard"
         )
-        || matches!(mt_trimmed, "4" | "5" | "17" | "35" | "36" | "38" | "40" | "43");
+        || matches!(mt_trimmed, "4" | "13" | "17" | "35" | "36" | "38" | "40" | "43");
 
     if !excluded_media_type {
         if let Some(raw_url) = attachment_url.map(str::trim).filter(|s| !s.is_empty()) {
@@ -130,8 +226,12 @@ pub fn compute_message_index_mask(
                             .any(|ext| url_lower.contains(ext));
                     let is_photo = !is_video
                         && (mt_lower.contains("photo")
+                            || mt_lower.contains("doodle")
                             || mt_trimmed == "2"
+                            || mt_trimmed == "5"
+                            || mt_trimmed == "11"
                             || mt_trimmed == "32"
+                            || mt_trimmed == "37"
                             || mt_trimmed == "7"
                             || mt_trimmed == "49"
                             || mt_lower.contains("gif")
@@ -667,11 +767,39 @@ impl MessageStore {
             .unwrap_or("");
         let keep_existing_on_recall_flag = preserve_existing_content_on_recall as i64;
         let keep_recalled_flag = keep_recalled as i64;
+        let enc_mentions = if strip_recall_attachments || m.mentions.is_empty() {
+            String::new()
+        } else {
+            let mj = serde_json::to_string(&m.mentions).unwrap_or_default();
+            if mj.is_empty() || mj == "[]" {
+                String::new()
+            } else {
+                cipher.encrypt_str(&aad, &mj)?
+            }
+        };
+        let group_layout_id = if strip_recall_attachments {
+            ""
+        } else {
+            m.group_layout_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "0")
+                .unwrap_or("")
+        };
+        let urgency = i64::from(m.urgency);
+        let duration_ms = m.duration_ms.unwrap_or(0) as i64;
+        let enc_thumb_url = if strip_recall_attachments {
+            String::new()
+        } else if let Some(tu) = m.thumb_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cipher.encrypt_str(&aad, tu)?
+        } else {
+            String::new()
+        };
 
         let mut upsert_stmt = tx.prepare_cached(
             r#"
-            INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, text_norm, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, updated_ts, index_mask)
-            VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19, ?22)
+            INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, text_norm, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, updated_ts, index_mask, mentions_json, group_layout_id, urgency, duration_ms, thumb_url)
+            VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19, ?22, ?24, ?25, ?26, ?27, ?28)
             ON CONFLICT(thread_id, msg_id) DO UPDATE SET
                 text = CASE
                     WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?20 = 1 THEN messages.text
@@ -714,7 +842,26 @@ impl MessageStore {
                     THEN ?17
                     ELSE messages.updated_ts
                 END,
-                index_mask = ?23
+                index_mask = ?23,
+                mentions_json = CASE
+                    WHEN ?21 = 0 AND (messages.is_recalled = 1 OR excluded.is_recalled = 1) THEN ''
+                    WHEN excluded.mentions_json != '' THEN excluded.mentions_json
+                    ELSE messages.mentions_json
+                END,
+                group_layout_id = CASE
+                    WHEN excluded.group_layout_id != '' THEN excluded.group_layout_id
+                    ELSE messages.group_layout_id
+                END,
+                urgency = MAX(messages.urgency, excluded.urgency),
+                duration_ms = CASE
+                    WHEN excluded.duration_ms > 0 THEN excluded.duration_ms
+                    ELSE messages.duration_ms
+                END,
+                thumb_url = CASE
+                    WHEN ?21 = 0 AND (messages.is_recalled = 1 OR excluded.is_recalled = 1) THEN ''
+                    WHEN excluded.thumb_url != '' THEN excluded.thumb_url
+                    ELSE messages.thumb_url
+                END
             "#,
         )?;
         upsert_stmt.execute(params![
@@ -741,6 +888,11 @@ impl MessageStore {
             keep_recalled_flag,
             insert_index_mask,
             merged_index_mask,
+            enc_mentions,
+            group_layout_id,
+            urgency,
+            duration_ms,
+            enc_thumb_url,
         ])?;
         drop(upsert_stmt);
         fts_upsert_row_in_tx(tx, &m.thread_id, &m.msg_id, ts, &sender_norm, &fts_text_norm)?;
@@ -1022,7 +1174,8 @@ impl MessageStore {
         let mut out: Vec<MessageDto> = Vec::new();
         let mut stmt = tx.prepare(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing,
-                    is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+                    is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id,
+                    mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
              FROM messages
              WHERE thread_id = ?1
                AND (index_mask & 64) != 0
@@ -1365,6 +1518,49 @@ impl MessageStore {
         let reactions: Vec<ReactionSummary> =
             serde_json::from_str(&reactions_json).unwrap_or_default();
 
+        let raw_mentions: String = row.get(15).unwrap_or_default();
+        let mentions: Vec<MessageMention> = if raw_mentions.trim().is_empty() {
+            Vec::new()
+        } else {
+            cipher
+                .decrypt_or_legacy(&aad, &raw_mentions)
+                .ok()
+                .and_then(|p| serde_json::from_str::<Vec<MessageMention>>(&p).ok())
+                .unwrap_or_default()
+        };
+        let raw_layout: String = row.get(16).unwrap_or_default();
+        let group_layout_id = {
+            let trimmed = raw_layout.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let urgency = (row.get::<_, i64>(17).unwrap_or(0).clamp(0, 255)) as u8;
+        let raw_dur: i64 = row.get(18).unwrap_or(0);
+        let duration_ms = (raw_dur > 0).then_some(raw_dur as u64);
+        let raw_thumb: String = row.get(19).unwrap_or_default();
+        let thumb_url = if raw_thumb.trim().is_empty() {
+            None
+        } else {
+            cipher
+                .decrypt_or_legacy(&aad, &raw_thumb)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let raw_actors: String = row.get(20).unwrap_or_default();
+        let reaction_actors = if raw_actors.trim().is_empty() {
+            Vec::new()
+        } else {
+            cipher
+                .decrypt_or_legacy(&aad, &raw_actors)
+                .ok()
+                .map(|plain| reaction_actors_to_summaries(&parse_reaction_actors_json(&plain)))
+                .unwrap_or_default()
+        };
+
         Ok(MessageDto {
             msg_id,
             cli_msg_id,
@@ -1381,6 +1577,12 @@ impl MessageStore {
             reactions,
             attachment_url,
             attachment_name,
+            mentions,
+            group_layout_id,
+            urgency,
+            duration_ms,
+            thumb_url,
+            reaction_actors,
         })
     }
 
@@ -1416,7 +1618,7 @@ impl MessageStore {
         let mut msgs = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
              FROM messages WHERE thread_id = ?1 AND msg_id = ?2 LIMIT 1",
             params![thread_id, msg_id],
         )?;
@@ -1610,7 +1812,7 @@ impl MessageStore {
                     return Ok(Some(m));
                 }
                 let mut by_cli = self.query_messages(
-                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
                      FROM messages WHERE thread_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
                     params![*tid, clean_mid],
                 )?;
@@ -1620,7 +1822,7 @@ impl MessageStore {
             }
             if let Some(cid) = clean_cid {
                 let mut by_cli = self.query_messages(
-                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
                      FROM messages WHERE thread_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
                     params![*tid, cid],
                 )?;
@@ -1644,7 +1846,7 @@ impl MessageStore {
         if let Some(ts_val) = ts_probe {
             for tid in &tid_candidates {
                 let mut by_ts = self.query_messages(
-                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
                      FROM messages WHERE thread_id = ?1 AND ts = ?2 AND cli_msg_id = '' LIMIT 1",
                     params![*tid, ts_val],
                 )?;
@@ -2249,7 +2451,7 @@ impl MessageStore {
         self.get_message(thread_id, msg_id)
     }
 
-    fn load_reaction_actors(&self, thread_id: &str, msg_id: &str) -> BTreeMap<String, String> {
+    fn load_reaction_actors(&self, thread_id: &str, msg_id: &str) -> ReactionActorsMap {
         let raw: Option<String> = self
             .conn
             .query_row(
@@ -2267,11 +2469,7 @@ impl MessageStore {
         let Ok(plain) = self.cipher.decrypt_or_legacy(&aad, &stored) else {
             return BTreeMap::new();
         };
-        let raw_map = serde_json::from_str::<BTreeMap<String, String>>(&plain).unwrap_or_default();
-        raw_map
-            .into_iter()
-            .filter_map(|(k, v)| canonicalize_reaction_emoji(&v).map(|canon| (k, canon)))
-            .collect()
+        parse_reaction_actors_json(&plain)
     }
 
     fn save_message_reactions(
@@ -2279,7 +2477,7 @@ impl MessageStore {
         thread_id: &str,
         msg_id: &str,
         reactions: &[ReactionSummary],
-        actors: &BTreeMap<String, String>,
+        actors: &ReactionActorsMap,
     ) -> Result<()> {
         let aad = msg_aad(thread_id, msg_id);
         let reactions_json =
@@ -2323,6 +2521,35 @@ impl MessageStore {
         me: bool,
         removed: bool,
     ) -> Result<Option<MessageDto>> {
+        self.apply_reaction_event_with_count(
+            thread_id,
+            msg_id,
+            cli_msg_id,
+            actor_id,
+            emoji,
+            me,
+            removed,
+            None,
+            false,
+        )
+    }
+
+    /// Apply a reaction update supporting both single-tap toggle/switch semantics (preserving
+    /// WS echo idempotency) and Zalo multi-tap counts (`❤️ x5`) when `tap_count` is supplied
+    /// by server or `allow_multi_tap` is explicitly requested by the user.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_reaction_event_with_count(
+        &mut self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: Option<&str>,
+        actor_id: Option<&str>,
+        emoji: Option<&str>,
+        me: bool,
+        removed: bool,
+        tap_count: Option<u32>,
+        allow_multi_tap: bool,
+    ) -> Result<Option<MessageDto>> {
         let Some(mut msg) = self.get_message_by_ids(thread_id, msg_id, cli_msg_id)? else {
             return Ok(None);
         };
@@ -2341,11 +2568,35 @@ impl MessageStore {
         if removed {
             let mut changed = normalized_changed;
             if me {
-                let prev_me = actors.remove("__me__");
-                if prev_me.is_some() {
+                let removed_entries: Vec<(String, u32)> = if let Some(ref target) = canonical_emoji {
+                    let mut out = Vec::new();
+                    if let Some(map) = actors.get_mut("__me__") {
+                        if let Some(cnt) = map.remove(target) {
+                            out.push((target.clone(), cnt));
+                        }
+                        if map.is_empty() {
+                            actors.remove("__me__");
+                        }
+                    }
+                    out
+                } else {
+                    actors
+                        .remove("__me__")
+                        .map(|m| m.into_iter().collect())
+                        .unwrap_or_default()
+                };
+                if !removed_entries.is_empty() {
                     changed = true;
-                }
-                if let Some(pos) = msg.reactions.iter().position(|r| {
+                    for (em, cnt) in &removed_entries {
+                        if let Some(pos) = msg.reactions.iter().position(|r| r.emoji == *em) {
+                            msg.reactions[pos].me = false;
+                            msg.reactions[pos].count = msg.reactions[pos].count.saturating_sub(*cnt);
+                            if msg.reactions[pos].count == 0 {
+                                msg.reactions.remove(pos);
+                            }
+                        }
+                    }
+                } else if let Some(pos) = msg.reactions.iter().position(|r| {
                     r.me && canonical_emoji
                         .as_deref()
                         .is_none_or(|target| r.emoji == target)
@@ -2358,12 +2609,48 @@ impl MessageStore {
                     changed = true;
                 }
             } else {
-                let tracked_prev = actor_key.as_deref().and_then(|k| actors.remove(k));
-                if tracked_prev.is_some() {
+                let removed_entries: Vec<(String, u32)> = if let Some(ref ak) = actor_key {
+                    if let Some(ref target) = canonical_emoji {
+                        let mut out = Vec::new();
+                        if let Some(map) = actors.get_mut(ak) {
+                            if let Some(cnt) = map.remove(target) {
+                                out.push((target.clone(), cnt));
+                            }
+                            if map.is_empty() {
+                                actors.remove(ak);
+                            }
+                        }
+                        out
+                    } else {
+                        actors
+                            .remove(ak)
+                            .map(|m| m.into_iter().collect())
+                            .unwrap_or_default()
+                    }
+                } else {
+                    Vec::new()
+                };
+                if !removed_entries.is_empty() {
                     changed = true;
-                }
-                let target_opt = tracked_prev.or(canonical_emoji);
-                if let Some(target) = target_opt {
+                    for (em, cnt) in &removed_entries {
+                        if let Some(pos) = msg
+                            .reactions
+                            .iter()
+                            .position(|r| r.emoji == *em && r.count > u32::from(r.me))
+                        {
+                            let me_floor = actors
+                                .get("__me__")
+                                .and_then(|m| m.get(em))
+                                .copied()
+                                .unwrap_or_else(|| u32::from(msg.reactions[pos].me));
+                            let next = msg.reactions[pos].count.saturating_sub(*cnt).max(me_floor);
+                            msg.reactions[pos].count = next;
+                            if msg.reactions[pos].count == 0 {
+                                msg.reactions.remove(pos);
+                            }
+                        }
+                    }
+                } else if let Some(target) = canonical_emoji {
                     if let Some(pos) = msg
                         .reactions
                         .iter()
@@ -2380,8 +2667,6 @@ impl MessageStore {
                     .iter()
                     .rposition(|r| r.count > u32::from(r.me))
                 {
-                    // Peer unreact without rIcon (Zalo sends rIcon="" & rType=-1) for a reaction
-                    // that predated per-actor tracking: decrement the peer's non-self reaction.
                     msg.reactions[pos].count = msg.reactions[pos].count.saturating_sub(1);
                     if msg.reactions[pos].count == 0 {
                         msg.reactions.remove(pos);
@@ -2390,6 +2675,7 @@ impl MessageStore {
                 }
             }
 
+            msg.reaction_actors = reaction_actors_to_summaries(&actors);
             if changed {
                 self.save_message_reactions(&msg.thread_id, &msg.msg_id, &msg.reactions, &actors)?;
             }
@@ -2397,77 +2683,225 @@ impl MessageStore {
         }
 
         let Some(target) = canonical_emoji else {
+            msg.reaction_actors = reaction_actors_to_summaries(&actors);
             if normalized_changed {
                 self.save_message_reactions(&msg.thread_id, &msg.msg_id, &msg.reactions, &actors)?;
             }
             return Ok(Some(msg));
         };
 
+        let mut delta_to_add: u32 = 1;
         if me {
-            if msg.reactions.iter().any(|r| r.emoji == target && r.me) {
-                if normalized_changed
-                    || actors.get("__me__").map(String::as_str) != Some(target.as_str())
-                {
-                    actors.insert("__me__".to_string(), target);
-                    self.save_message_reactions(
-                        &msg.thread_id,
-                        &msg.msg_id,
-                        &msg.reactions,
-                        &actors,
-                    )?;
+            let cur_me_for_target = actors
+                .get("__me__")
+                .and_then(|m| m.get(&target))
+                .copied()
+                .unwrap_or(0);
+            let target_already_me = msg.reactions.iter().any(|r| r.emoji == target && r.me);
+
+            if allow_multi_tap || tap_count.is_some_and(|c| c > cur_me_for_target.max(1)) {
+                let prev = if cur_me_for_target > 0 {
+                    cur_me_for_target
+                } else if target_already_me {
+                    1
+                } else {
+                    0
+                };
+                let desired = if let Some(c) = tap_count.filter(|&c| c > 1) {
+                    c.clamp(1, 99)
+                } else {
+                    prev.saturating_add(1).min(99)
+                };
+                if desired <= prev {
+                    if cur_me_for_target == 0 && target_already_me {
+                        actors
+                            .entry("__me__".to_string())
+                            .or_default()
+                            .insert(target, prev);
+                        msg.reaction_actors = reaction_actors_to_summaries(&actors);
+                        self.save_message_reactions(
+                            &msg.thread_id,
+                            &msg.msg_id,
+                            &msg.reactions,
+                            &actors,
+                        )?;
+                    } else {
+                        msg.reaction_actors = reaction_actors_to_summaries(&actors);
+                        if normalized_changed {
+                            self.save_message_reactions(
+                                &msg.thread_id,
+                                &msg.msg_id,
+                                &msg.reactions,
+                                &actors,
+                            )?;
+                        }
+                    }
+                    return Ok(Some(msg));
                 }
-                return Ok(Some(msg));
-            }
-            if let Some(prev_pos) = msg.reactions.iter().position(|r| r.me) {
-                msg.reactions[prev_pos].me = false;
-                msg.reactions[prev_pos].count = msg.reactions[prev_pos].count.saturating_sub(1);
-                if msg.reactions[prev_pos].count == 0 {
-                    msg.reactions.remove(prev_pos);
+                delta_to_add = desired.saturating_sub(prev);
+                actors
+                    .entry("__me__".to_string())
+                    .or_default()
+                    .insert(target.clone(), desired);
+            } else {
+                if target_already_me {
+                    let needs_actor_sync = cur_me_for_target == 0;
+                    if normalized_changed || needs_actor_sync {
+                        actors
+                            .entry("__me__".to_string())
+                            .or_default()
+                            .insert(target, 1);
+                        msg.reaction_actors = reaction_actors_to_summaries(&actors);
+                        self.save_message_reactions(
+                            &msg.thread_id,
+                            &msg.msg_id,
+                            &msg.reactions,
+                            &actors,
+                        )?;
+                    } else {
+                        msg.reaction_actors = reaction_actors_to_summaries(&actors);
+                    }
+                    return Ok(Some(msg));
                 }
-            }
-            actors.insert("__me__".to_string(), target.clone());
-        } else if let Some(ref ak) = actor_key {
-            if actors.get(ak).map(String::as_str) == Some(target.as_str()) {
-                if normalized_changed {
-                    self.save_message_reactions(
-                        &msg.thread_id,
-                        &msg.msg_id,
-                        &msg.reactions,
-                        &actors,
-                    )?;
-                }
-                return Ok(Some(msg));
-            }
-            if let Some(prev_emoji) = actors.get(ak).cloned() {
-                if let Some(prev_pos) = msg
-                    .reactions
-                    .iter()
-                    .position(|r| r.emoji == prev_emoji && r.count > u32::from(r.me))
-                {
-                    msg.reactions[prev_pos].count =
-                        msg.reactions[prev_pos].count.saturating_sub(1);
+                // Switch reaction when single-tapping a different emoji via `toggle_reaction` / legacy echo
+                let prev_entries: Vec<(String, u32)> = actors
+                    .remove("__me__")
+                    .map(|m| m.into_iter().collect())
+                    .unwrap_or_default();
+                if !prev_entries.is_empty() {
+                    for (prev_em, prev_cnt) in prev_entries {
+                        if let Some(prev_pos) = msg.reactions.iter().position(|r| r.emoji == prev_em) {
+                            msg.reactions[prev_pos].me = false;
+                            msg.reactions[prev_pos].count =
+                                msg.reactions[prev_pos].count.saturating_sub(prev_cnt);
+                            if msg.reactions[prev_pos].count == 0 {
+                                msg.reactions.remove(prev_pos);
+                            }
+                        }
+                    }
+                } else if let Some(prev_pos) = msg.reactions.iter().position(|r| r.me) {
+                    msg.reactions[prev_pos].me = false;
+                    msg.reactions[prev_pos].count = msg.reactions[prev_pos].count.saturating_sub(1);
                     if msg.reactions[prev_pos].count == 0 {
                         msg.reactions.remove(prev_pos);
                     }
                 }
+                let count_val = tap_count.unwrap_or(1).clamp(1, 99);
+                delta_to_add = count_val;
+                actors
+                    .entry("__me__".to_string())
+                    .or_default()
+                    .insert(target.clone(), count_val);
             }
-            actors.insert(ak.clone(), target.clone());
+        } else if let Some(ref ak) = actor_key {
+            let cur_for_target = actors
+                .get(ak)
+                .and_then(|m| m.get(&target))
+                .copied()
+                .unwrap_or(0);
+            if let Some(desired_raw) = tap_count.filter(|&c| c > 1) {
+                let desired = desired_raw.clamp(1, 99);
+                if desired <= cur_for_target {
+                    msg.reaction_actors = reaction_actors_to_summaries(&actors);
+                    if normalized_changed {
+                        self.save_message_reactions(&msg.thread_id, &msg.msg_id, &msg.reactions, &actors)?;
+                    }
+                    return Ok(Some(msg));
+                }
+                delta_to_add = desired.saturating_sub(cur_for_target);
+                actors
+                    .entry(ak.clone())
+                    .or_default()
+                    .insert(target.clone(), desired);
+            } else if cur_for_target > 0 {
+                if allow_multi_tap {
+                    let next = cur_for_target.saturating_add(1).min(99);
+                    delta_to_add = next.saturating_sub(cur_for_target);
+                    actors.entry(ak.clone()).or_default().insert(target.clone(), next);
+                } else {
+                    msg.reaction_actors = reaction_actors_to_summaries(&actors);
+                    if normalized_changed {
+                        self.save_message_reactions(
+                            &msg.thread_id,
+                            &msg.msg_id,
+                            &msg.reactions,
+                            &actors,
+                        )?;
+                    }
+                    return Ok(Some(msg));
+                }
+            } else {
+                // Peer switching to a different single reaction (when !allow_multi_tap)
+                if !allow_multi_tap {
+                    if let Some(prev_map) = actors.remove(ak) {
+                        for (prev_emoji, prev_cnt) in prev_map {
+                            if let Some(prev_pos) = msg
+                                .reactions
+                                .iter()
+                                .position(|r| r.emoji == prev_emoji && r.count > u32::from(r.me))
+                            {
+                                let me_floor = actors
+                                    .get("__me__")
+                                    .and_then(|m| m.get(&prev_emoji))
+                                    .copied()
+                                    .unwrap_or_else(|| u32::from(msg.reactions[prev_pos].me));
+                                msg.reactions[prev_pos].count = msg.reactions[prev_pos]
+                                    .count
+                                    .saturating_sub(prev_cnt)
+                                    .max(me_floor);
+                                if msg.reactions[prev_pos].count == 0 {
+                                    msg.reactions.remove(prev_pos);
+                                }
+                            }
+                        }
+                    }
+                }
+                actors
+                    .entry(ak.clone())
+                    .or_default()
+                    .insert(target.clone(), 1);
+            }
         }
 
         if let Some(existing) = msg.reactions.iter_mut().find(|r| r.emoji == target) {
-            existing.count += 1;
+            existing.count = existing.count.saturating_add(delta_to_add);
             if me {
                 existing.me = true;
             }
         } else {
             msg.reactions.push(ReactionSummary {
                 emoji: target,
-                count: 1,
+                count: delta_to_add.max(1),
                 me,
             });
         }
+        msg.reaction_actors = reaction_actors_to_summaries(&actors);
         self.save_message_reactions(&msg.thread_id, &msg.msg_id, &msg.reactions, &actors)?;
         Ok(Some(msg))
+    }
+
+    /// Increment my reaction count on a message by 1 (Zalo multi-tap `❤️ x5`).
+    pub fn tap_reaction(
+        &mut self,
+        thread_id: &str,
+        msg_id: &str,
+        emoji: &str,
+    ) -> Result<Option<MessageDto>> {
+        let Some(msg) = self.get_message_by_ids(thread_id, msg_id, None)? else {
+            return Ok(None);
+        };
+        let target = canonicalize_reaction_emoji(emoji).unwrap_or_else(|| emoji.trim().to_string());
+        self.apply_reaction_event_with_count(
+            &msg.thread_id,
+            &msg.msg_id,
+            msg.cli_msg_id.as_deref(),
+            None,
+            Some(&target),
+            true,
+            false,
+            None,
+            true,
+        )
     }
 
     pub fn toggle_reaction(
@@ -2578,7 +3012,7 @@ impl MessageStore {
         let media_rows = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
              FROM messages
              WHERE thread_id = ?1
                AND is_recalled = 0
@@ -2590,7 +3024,7 @@ impl MessageStore {
         let file_rows = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
              FROM messages
              WHERE thread_id = ?1
                AND is_recalled = 0
@@ -2639,7 +3073,7 @@ impl MessageStore {
         let rows = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
              FROM messages
              WHERE thread_id = ?1
                AND is_recalled = 0
@@ -2669,14 +3103,25 @@ impl MessageStore {
 
 
     pub fn list_recent_stickers(&self, limit: usize) -> Result<Vec<(u64, u64, String)>> {
+        Ok(self
+            .list_recent_stickers_with_types(limit)?
+            .into_iter()
+            .map(|(id, cate_id, _stype, url)| (id, cate_id, url))
+            .collect())
+    }
+
+    pub fn list_recent_stickers_with_types(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(u64, u64, u64, String)>> {
         let scan_limit = limit.saturating_mul(5).max(150) as i64;
         let rows = self.query_messages(
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
              FROM messages
              WHERE is_recalled = 0
                AND attachment_url IS NOT NULL
                AND attachment_url != ''
-               AND LOWER(msg_type) IN ('chat.sticker', 'sticker', '5', '35', '36')
+               AND LOWER(msg_type) IN ('chat.sticker', 'sticker', '4', '13', '35', '36')
              ORDER BY ts DESC, msg_id DESC
              LIMIT ?1",
             params![scan_limit],
@@ -2692,12 +3137,19 @@ impl MessageStore {
             };
             let mut cate_id = 0_u64;
             let mut sticker_id = 0_u64;
+            let mut sticker_type = 1_u64;
             if let Some(name) = m.attachment_name.as_deref() {
                 if let Some(rest) = name.strip_prefix("sticker_") {
-                    let parts: Vec<&str> = rest.split(['_', '.']).collect();
+                    let stem = rest.split('.').next().unwrap_or(rest);
+                    let parts: Vec<&str> = stem.split('_').collect();
                     if parts.len() >= 2 {
                         cate_id = parts[0].parse().unwrap_or(0);
                         sticker_id = parts[1].parse().unwrap_or(0);
+                        if parts.len() >= 3 {
+                            if let Some(t_str) = parts[2].strip_prefix('t') {
+                                sticker_type = t_str.parse::<u64>().ok().filter(|&v| v > 0).unwrap_or(1);
+                            }
+                        }
                     }
                 }
             }
@@ -2717,10 +3169,29 @@ impl MessageStore {
                 }
             }
             if sticker_id > 0 && seen.insert(sticker_id) {
-                out.push((sticker_id, cate_id, url));
+                out.push((sticker_id, cate_id, sticker_type, url));
             }
         }
         Ok(out)
+    }
+
+    pub fn get_meta_string(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT v FROM store_meta WHERE k = ?1 LIMIT 1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_meta_string(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO store_meta (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     /// Return recent unique GIFs sent or received across conversations `(msg_id, url, title)`.
@@ -2729,7 +3200,7 @@ impl MessageStore {
         // Note: `attachment_url` and `attachment_name` are encrypted at rest in SQLite,
         // so filter `chat.gif`/`chat.photo` candidates in SQL and inspect decrypted URLs/names in Rust.
         let rows = self.query_messages(
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
              FROM messages
              WHERE is_recalled = 0
                AND attachment_url IS NOT NULL
@@ -2791,7 +3262,7 @@ impl MessageStore {
         let mut msgs = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
              FROM messages
              WHERE thread_id = ?1
                AND is_recalled = 0
@@ -2821,7 +3292,7 @@ impl MessageStore {
             Some(cutoff_id) if before_ts.is_some() => Self::query_messages_with_conn(
                 conn,
                 cipher,
-                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
                  FROM messages
                  WHERE thread_id = ?1 AND (ts, msg_id) < (?2, ?3)
                  ORDER BY ts DESC, msg_id DESC
@@ -2831,7 +3302,7 @@ impl MessageStore {
             _ => Self::query_messages_with_conn(
                 conn,
                 cipher,
-                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
                  FROM messages
                  WHERE thread_id = ?1 AND ts < ?2
                  ORDER BY ts DESC, msg_id DESC
@@ -2905,7 +3376,7 @@ impl MessageStore {
             let mut before = Self::query_messages_with_conn(
                 conn,
                 cipher,
-                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
                  FROM messages WHERE thread_id = ?1 AND ts < ?2
                  ORDER BY ts DESC, msg_id DESC LIMIT ?3",
                 params![thread_id, target_ts, context_before as i64],
@@ -2920,7 +3391,7 @@ impl MessageStore {
         let mut after = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
              FROM messages WHERE thread_id = ?1 AND ts >= ?2
              ORDER BY ts ASC, msg_id ASC LIMIT ?3",
             params![thread_id, target_ts, fetch_after],
@@ -3026,6 +3497,7 @@ mod tests {
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         }
     }
 

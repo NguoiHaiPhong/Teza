@@ -45,19 +45,23 @@ pub struct ShareFileLimitsDto {
     pub restricted_ext: Vec<String>,
     pub max_size_photo_mb: u64,
     pub enable_new_endpoint_upload_photo: bool,
+    pub time_undomsg_secs: u64,
 }
 
 impl From<ShareFileLimits> for ShareFileLimitsDto {
     fn from(limits: ShareFileLimits) -> Self {
         let norm = limits.normalized();
+        let max_bytes = norm.max_bytes();
+        let time_undomsg_secs = norm.effective_time_undomsg_secs();
         Self {
             max_size_mb: norm.max_size_mb,
-            max_bytes: norm.max_bytes(),
+            max_bytes,
             chunk_size_bytes: norm.chunk_size_bytes,
             max_file: norm.max_file,
             restricted_ext: norm.restricted_ext,
             max_size_photo_mb: norm.max_size_photo_mb,
             enable_new_endpoint_upload_photo: norm.enable_new_endpoint_upload_photo,
+            time_undomsg_secs,
         }
     }
 }
@@ -152,6 +156,7 @@ pub(crate) fn local_demo_attachment_message(
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: Some(file_name.to_string()),
+        ..Default::default()
     }
 }
 
@@ -1136,6 +1141,7 @@ pub(crate) async fn message_send_attachment_path(
     attempt: Option<usize>,
     upload_id: Option<String>,
     client_id: Option<u64>,
+    album: Option<zalo_core::chat::PhotoAlbumBundle>,
 ) -> Result<MessageDto, String> {
     if file_path.trim().is_empty() {
         return Err("Đường dẫn tệp trống".into());
@@ -1184,6 +1190,7 @@ pub(crate) async fn message_send_attachment_path(
         host_offset: attempt_idx,
         allow_single_shot_fallback: attempt_idx >= 2,
         client_id,
+        album,
     };
 
     let progress_cb = make_upload_progress_callback(
@@ -1351,6 +1358,395 @@ pub(crate) async fn message_send_attachment_path(
     )
     .await?;
 
+    Ok(saved)
+}
+
+fn is_video_file_name(name: &str) -> bool {
+    Path::new(name.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp4" | "mov" | "webm" | "mkv" | "m4v" | "avi"
+            )
+        })
+}
+
+fn decode_video_thumb_base64(thumb_base64: Option<&str>) -> (Option<Vec<u8>>, Option<String>) {
+    let Some(raw_b64) = thumb_base64.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    let (mime_hint, payload) = if let Some(rest) = raw_b64.strip_prefix("data:") {
+        if let Some((hdr, b64)) = rest.split_once(";base64,") {
+            (Some(hdr.to_string()), b64)
+        } else {
+            (None, raw_b64)
+        }
+    } else {
+        (None, raw_b64)
+    };
+    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(payload) {
+        if !decoded.is_empty() && decoded.len() <= 5 * 1024 * 1024 {
+            return (
+                Some(decoded),
+                mime_hint.or_else(|| Some("image/jpeg".to_string())),
+            );
+        }
+    }
+    (None, None)
+}
+
+fn parse_ffmpeg_probe_output(stderr: &str) -> (u64, u32, u32) {
+    let mut duration_ms: u64 = 0;
+    let mut width: u32 = 0;
+    let mut height: u32 = 0;
+    for line in stderr.lines() {
+        if duration_ms == 0 {
+            if let Some(idx) = line.find("Duration:") {
+                let rest = line[idx + "Duration:".len()..].trim();
+                let token = rest.split(',').next().unwrap_or("").trim();
+                let parts: Vec<&str> = token.split(':').collect();
+                if parts.len() == 3 {
+                    if let (Ok(h), Ok(m), Ok(s)) = (
+                        parts[0].trim().parse::<f64>(),
+                        parts[1].trim().parse::<f64>(),
+                        parts[2].trim().parse::<f64>(),
+                    ) {
+                        let total_ms = ((h * 3600.0 + m * 60.0 + s) * 1000.0).round();
+                        if total_ms.is_finite() && total_ms > 0.0 {
+                            duration_ms = total_ms as u64;
+                        }
+                    }
+                }
+            }
+        }
+        if width == 0 && line.contains("Video:") {
+            for seg in line.split([',', ' ', '[', ']']) {
+                let s = seg.trim();
+                if let Some((w_str, h_str)) = s.split_once('x') {
+                    if let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>()) {
+                        if (16..=16384).contains(&w) && (16..=16384).contains(&h) {
+                            width = w;
+                            height = h;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (duration_ms, width, height)
+}
+
+async fn probe_video_meta_with_ffmpeg(video_path: &Path) -> Option<(u64, u32, u32)> {
+    let ffmpeg = resolve_ffmpeg_executable()?;
+    let mut cmd = tokio::process::Command::new(ffmpeg);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let output = cmd
+        .arg("-hide_banner")
+        .arg("-i")
+        .arg(video_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .ok()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let parsed = parse_ffmpeg_probe_output(&stderr);
+    if parsed.0 > 0 || (parsed.1 > 0 && parsed.2 > 0) {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+async fn extract_video_thumb_with_ffmpeg(video_path: &Path) -> Option<Vec<u8>> {
+    let ffmpeg = resolve_ffmpeg_executable()?;
+    let tmp_path = std::env::temp_dir().join(format!(
+        "teza-vthumb-{}-{}.jpg",
+        std::process::id(),
+        chrono_now_ms()
+    ));
+    // Try 0.5s first to avoid black fade-in frames, then fall back to 0.0s for short (<0.5s) clips.
+    for seek_pos in ["00:00:00.500", "00:00:00.000"] {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let mut cmd = tokio::process::Command::new(&ffmpeg);
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let Ok(status) = cmd
+            .arg("-y")
+            .arg("-ss")
+            .arg(seek_pos)
+            .arg("-i")
+            .arg(video_path)
+            .arg("-frames:v")
+            .arg("1")
+            .arg("-vf")
+            .arg("scale='min(480,iw)':-2")
+            .arg("-q:v")
+            .arg("4")
+            .arg(&tmp_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+        else {
+            break;
+        };
+        if status.success() {
+            if let Ok(bytes) = tokio::fs::read(&tmp_path).await {
+                if !bytes.is_empty() {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub(crate) async fn message_send_video(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    file_path: String,
+    caption: String,
+    duration_ms: Option<u64>,
+    width: Option<u32>,
+    height: Option<u32>,
+    thumb_base64: Option<String>,
+    upload_id: Option<String>,
+    client_id: Option<u64>,
+) -> Result<MessageDto, String> {
+    if file_path.trim().is_empty() {
+        return Err("Đường dẫn video trống".into());
+    }
+    let path = {
+        let approved = state
+            .approved_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        validate_approved_attachment_path(&approved, Path::new(&file_path))?
+    };
+
+    let auth_epoch = state.account.current_epoch();
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    let limits = sess_snapshot.sharefile_limits();
+    let meta = attachment_meta_from_path_with_limits(&path, &limits)?;
+
+    let clean_upload_id = upload_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let (cancel_guard, cancel_flag) = if let Some(ref uid) = clean_upload_id {
+        let (guard, flag) =
+            UploadCancelGuard::register(state.upload_cancel_flags.clone(), uid.clone()).await;
+        (Some(guard), Some(flag))
+    } else {
+        (None, None)
+    };
+
+    let kind = {
+        let store = state.store.lock().await;
+        store
+            .get_thread_kind(&thread_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ThreadKind::Direct)
+    };
+
+    let (mut thumb_bytes, mut thumb_mime) = decode_video_thumb_base64(thumb_base64.as_deref());
+    let mut eff_duration_ms = duration_ms.unwrap_or(0);
+    let mut eff_width = width.unwrap_or(0);
+    let mut eff_height = height.unwrap_or(0);
+
+    if eff_duration_ms == 0 || eff_width == 0 || eff_height == 0 {
+        if let Some((ff_dur, ff_w, ff_h)) = probe_video_meta_with_ffmpeg(&path).await {
+            if eff_duration_ms == 0 && ff_dur > 0 {
+                eff_duration_ms = ff_dur;
+            }
+            if eff_width == 0 && ff_w > 0 {
+                eff_width = ff_w;
+            }
+            if eff_height == 0 && ff_h > 0 {
+                eff_height = ff_h;
+            }
+        }
+    }
+    if thumb_bytes.is_none() {
+        if let Some(ff_thumb) = extract_video_thumb_with_ffmpeg(&path).await {
+            thumb_bytes = Some(ff_thumb);
+            thumb_mime = Some("image/jpeg".to_string());
+        }
+    }
+
+    let video_meta = messaging::VideoSendMeta {
+        duration_ms: eff_duration_ms.max(1),
+        width: eff_width,
+        height: eff_height,
+        thumb_bytes,
+        thumb_mime,
+        caption: caption.clone(),
+        client_id: client_id.filter(|&c| c > 0),
+    };
+
+    let progress_cb = make_upload_progress_callback(
+        app.clone(),
+        clean_upload_id,
+        thread_id.clone(),
+        meta.file_name.clone(),
+    );
+
+    let send_result = if sess_snapshot.is_authenticated() {
+        messaging::send_video_file_with_progress(
+            &sess_snapshot,
+            &thread_id,
+            kind,
+            &path,
+            &meta.file_name,
+            video_meta,
+            cancel_flag,
+            progress_cb,
+        )
+        .await
+    } else {
+        let now_ms = chrono_now_ms();
+        Ok(MessageDto {
+            msg_id: format!("local-{now_ms}"),
+            cli_msg_id: client_id.filter(|&c| c > 0).map(|c| c.to_string()),
+            thread_id: thread_id.clone(),
+            sender_id: "me".into(),
+            sender_name: "Bạn".into(),
+            text: if caption.trim().is_empty() {
+                "[Video]".into()
+            } else {
+                caption.trim().to_string()
+            },
+            msg_type: "chat.video.msg".into(),
+            ts: now_ms,
+            is_outgoing: true,
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: None,
+            attachment_name: Some(meta.file_name.clone()),
+            duration_ms: Some(video_meta.duration_ms),
+            ..Default::default()
+        })
+    };
+
+    if let Some(guard) = cancel_guard {
+        guard.cleanup().await;
+    }
+
+    let msg = match send_result {
+        Ok(m) => m,
+        Err(e) => {
+            if messaging::is_upload_cancelled_error(&e) {
+                return Err(messaging::UPLOAD_CANCELLED_ERR.to_string());
+            }
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            return Err(format!("Gửi video thất bại: {e}"));
+        }
+    };
+
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Phiên đăng nhập đã thay đổi, hủy lưu video.".into());
+    }
+
+    let vault = state.media_vault.read().await.clone();
+    let media_kind = infer_media_kind_for_attachment(&meta.file_name, &msg.msg_type);
+    let mime = infer_mime_from_filename_and_bytes(&meta.file_name, None);
+    let url_opt = msg.attachment_url.clone();
+    let tid = msg.thread_id.clone();
+    let mid = msg.msg_id.clone();
+    let orig_name = msg
+        .attachment_name
+        .clone()
+        .or_else(|| Some(meta.file_name.clone()));
+
+    let ingest_sync = meta.size_bytes <= 25 * 1024 * 1024;
+    if ingest_sync {
+        if let Ok(obj) = vault
+            .ingest_local_file(
+                &state.store,
+                &path,
+                media_kind,
+                mime,
+                url_opt.as_deref(),
+                Some((tid.as_str(), mid.as_str())),
+                orig_name.as_deref(),
+            )
+            .await
+        {
+            if state.account.current_epoch() == auth_epoch && obj.cloud_file_id.is_none() {
+                state.gdrive.notify_sync();
+            }
+        }
+        if state.account.current_epoch() != auth_epoch {
+            return Err("Phiên đăng nhập đã thay đổi, hủy lưu video.".into());
+        }
+        let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
+        let _ = app.emit("core://threads-updated", ());
+        return Ok(saved);
+    }
+
+    let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
+    let store_arc = state.store.clone();
+    let gdrive_arc = state.gdrive.clone();
+    let account_epoch_arc = state.account.account_epoch.clone();
+    tauri::async_runtime::spawn(async move {
+        if account_epoch_arc.load(Ordering::Acquire) != auth_epoch {
+            return;
+        }
+        if let Ok(obj) = vault
+            .ingest_local_file(
+                &store_arc,
+                &path,
+                media_kind,
+                mime,
+                url_opt.as_deref(),
+                Some((tid.as_str(), mid.as_str())),
+                orig_name.as_deref(),
+            )
+            .await
+        {
+            if account_epoch_arc.load(Ordering::Acquire) == auth_epoch
+                && obj.cloud_file_id.is_none()
+            {
+                gdrive_arc.notify_sync();
+            }
+        }
+    });
+    let _ = app.emit("core://threads-updated", ());
     Ok(saved)
 }
 
@@ -1644,7 +2040,7 @@ pub(crate) async fn message_send_voice(
     if tid_trimmed.is_empty() {
         return Err("Thiếu mã hội thoại".into());
     }
-    let _ = (mime_type.trim(), duration_ms);
+    let _ = mime_type.trim();
     let auth_epoch = state.account.current_epoch();
 
     let raw_bytes = decode_voice_base64(&audio_base64)?;
@@ -1680,7 +2076,15 @@ pub(crate) async fn message_send_voice(
     };
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_voice_bytes(&sess_snapshot, &tid_trimmed, kind, &m4a_bytes).await {
+        match messaging::send_voice_bytes_with_duration(
+            &sess_snapshot,
+            &tid_trimmed,
+            kind,
+            &m4a_bytes,
+            duration_ms,
+        )
+        .await
+        {
             Ok(m) => m,
             Err(e) => {
                 eprintln!(
@@ -1723,6 +2127,8 @@ pub(crate) async fn message_send_voice(
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: Some("voice.m4a".into()),
+            duration_ms: duration_ms.filter(|&d| d > 0),
+            ..Default::default()
         }
     };
 
@@ -1990,6 +2396,7 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
         host_offset: attempt,
         allow_single_shot_fallback: attempt >= 2,
         client_id,
+        album: None,
     };
 
     let send_result = if sess_snapshot.is_authenticated() {
@@ -2434,6 +2841,11 @@ pub(crate) async fn raw_attachment_stage_send(
     client_id: Option<u64>,
     progress_upload_id: Option<String>,
     keep_on_error: Option<bool>,
+    album: Option<zalo_core::chat::PhotoAlbumBundle>,
+    video_duration_ms: Option<u64>,
+    video_width: Option<u32>,
+    video_height: Option<u32>,
+    video_thumb_base64: Option<String>,
 ) -> Result<MessageDto, String> {
     let tid_trimmed = thread_id.trim().to_string();
     if tid_trimmed.is_empty() {
@@ -2524,11 +2936,13 @@ pub(crate) async fn raw_attachment_stage_send(
     .await;
 
     let attempt_idx = attempt.unwrap_or(0);
+    let is_video_staged = album.is_none() && is_video_file_name(&staged_file_name);
     let send_opts = messaging::AttachmentSendOptions {
         max_retries: 0,
         host_offset: attempt_idx,
         allow_single_shot_fallback: attempt_idx >= 2,
         client_id,
+        album,
     };
 
     let progress_cb = make_upload_progress_callback(
@@ -2538,7 +2952,72 @@ pub(crate) async fn raw_attachment_stage_send(
         staged_file_name.clone(),
     );
 
-    let send_result = if sess_snapshot.is_authenticated() {
+    let send_result = if is_video_staged {
+        let (mut thumb_bytes, mut thumb_mime) =
+            decode_video_thumb_base64(video_thumb_base64.as_deref());
+        let mut eff_duration_ms = video_duration_ms.unwrap_or(0);
+        let mut eff_width = video_width.unwrap_or(0);
+        let mut eff_height = video_height.unwrap_or(0);
+        if eff_duration_ms == 0 || eff_width == 0 || eff_height == 0 {
+            if let Some((ff_dur, ff_w, ff_h)) = probe_video_meta_with_ffmpeg(&staged_path).await {
+                if eff_duration_ms == 0 && ff_dur > 0 {
+                    eff_duration_ms = ff_dur;
+                }
+                if eff_width == 0 && ff_w > 0 {
+                    eff_width = ff_w;
+                }
+                if eff_height == 0 && ff_h > 0 {
+                    eff_height = ff_h;
+                }
+            }
+        }
+        if thumb_bytes.is_none() {
+            if let Some(ff_thumb) = extract_video_thumb_with_ffmpeg(&staged_path).await {
+                thumb_bytes = Some(ff_thumb);
+                thumb_mime = Some("image/jpeg".to_string());
+            }
+        }
+        let video_meta = messaging::VideoSendMeta {
+            duration_ms: eff_duration_ms.max(1),
+            width: eff_width,
+            height: eff_height,
+            thumb_bytes,
+            thumb_mime,
+            caption: caption.clone(),
+            client_id: client_id.filter(|&c| c > 0),
+        };
+        if sess_snapshot.is_authenticated() {
+            messaging::send_video_file_with_progress(
+                &sess_snapshot,
+                &tid_trimmed,
+                kind,
+                &staged_path,
+                &staged_file_name,
+                video_meta,
+                Some(cancel_flag),
+                progress_cb,
+            )
+            .await
+        } else {
+            Ok(MessageDto {
+                msg_id: format!("local-video-{}", chrono_now_ms()),
+                thread_id: tid_trimmed.clone(),
+                sender_id: "me".into(),
+                sender_name: "Bạn".into(),
+                text: if caption.trim().is_empty() {
+                    "[Video]".into()
+                } else {
+                    caption.trim().to_string()
+                },
+                msg_type: "chat.video.msg".into(),
+                ts: chrono_now_ms(),
+                is_outgoing: true,
+                attachment_name: Some(staged_file_name.clone()),
+                duration_ms: Some(video_meta.duration_ms),
+                ..Default::default()
+            })
+        }
+    } else if sess_snapshot.is_authenticated() {
         messaging::send_attachment_file_named_with_progress(
             &sess_snapshot,
             &tid_trimmed,
@@ -2805,12 +3284,12 @@ pub(crate) async fn rebind_media_vault_unlocked(
 pub(crate) fn classify_ws_auto_cache_kind(msg_type: &str) -> Option<&'static str> {
     let lower = msg_type.trim().to_ascii_lowercase();
     match lower.as_str() {
-        "chat.photo" | "photo" | "2" | "chat.gif" | "gif" | "chat.sticker" | "sticker" | "5" => {
-            Some("image")
-        }
-        "chat.voice" | "voice" | "3" => Some("audio"),
-        "chat.video" | "video" | "chat.video.msg" | "4" => Some("video"),
-        "chat.file" | "file" | "19" | "share.file" => Some("file"),
+        "chat.photo" | "photo" | "2" | "11" | "32" | "chat.doodle" | "doodle" | "5" | "37"
+        | "chat.gif" | "gif" | "7" | "49" | "chat.sticker" | "sticker" | "4" | "13" | "35"
+        | "36" => Some("image"),
+        "chat.voice" | "voice" | "chat.audio" | "audio" | "3" | "31" => Some("audio"),
+        "chat.video" | "video" | "chat.video.msg" | "18" | "44" => Some("video"),
+        "chat.file" | "file" | "19" | "46" | "share.file" => Some("file"),
         _ => None,
     }
 }
@@ -3299,6 +3778,222 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
         return;
     }
 
+    if request.uri().path() == "/local-attachment" {
+        let mut raw_path = String::new();
+        let mut token = String::new();
+        if let Some(q) = request.uri().query() {
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    match k {
+                        "path" => raw_path = decode_query_component(v),
+                        "t" => token = decode_query_component(v),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let state = ctx.app_handle().state::<AppState>();
+        if token.is_empty()
+            || !constant_time_eq(token.as_bytes(), state.media_protocol_token.as_bytes())
+        {
+            responder.respond(build_media_error_response(
+                403,
+                "Forbidden",
+                cors_origin.as_deref(),
+                None,
+            ));
+            return;
+        }
+        let approved_path = {
+            let approved = state
+                .approved_attachment_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            validate_approved_attachment_path(&approved, Path::new(&raw_path))
+        };
+        let valid_path = match approved_path {
+            Ok(p) => p,
+            Err(_) => {
+                responder.respond(build_media_error_response(
+                    403,
+                    "Attachment path not approved",
+                    cors_origin.as_deref(),
+                    None,
+                ));
+                return;
+            }
+        };
+        let range_hdr = request
+            .headers()
+            .get("range")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        tauri::async_runtime::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+            let Ok(meta) = tokio::fs::metadata(&valid_path).await else {
+                responder.respond(build_media_error_response(
+                    404,
+                    "File not found",
+                    cors_origin.as_deref(),
+                    None,
+                ));
+                return;
+            };
+            if !meta.is_file() {
+                responder.respond(build_media_error_response(
+                    403,
+                    "Attachment is not a regular file",
+                    cors_origin.as_deref(),
+                    None,
+                ));
+                return;
+            }
+            let total = meta.len();
+            let with_no_store = |mut resp: tauri::http::Response<Vec<u8>>| {
+                resp.headers_mut().insert(
+                    tauri::http::header::CACHE_CONTROL,
+                    tauri::http::HeaderValue::from_static("no-store"),
+                );
+                resp
+            };
+            let file_name = valid_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment.bin");
+            let mime = infer_mime_from_filename_and_bytes(file_name, None);
+            if is_forbidden_svg_mime(mime) {
+                responder.respond(build_media_error_response(
+                    415,
+                    "SVG media is not supported",
+                    cors_origin.as_deref(),
+                    None,
+                ));
+                return;
+            }
+            const MAX_LOCAL_RANGE_BYTES: u64 = 4 * 1024 * 1024;
+            if let Some(ref rh) = range_hdr {
+                match parse_http_byte_range(rh, total) {
+                    ParsedByteRange::Valid {
+                        start,
+                        end_inclusive,
+                    } => {
+                        let capped_end = end_inclusive.min(start.saturating_add(MAX_LOCAL_RANGE_BYTES - 1));
+                        let want_len = capped_end - start + 1;
+                        let body = if is_head {
+                            Vec::new()
+                        } else {
+                            let Ok(mut f) = tokio::fs::File::open(&valid_path).await else {
+                                responder.respond(build_media_error_response(
+                                    500,
+                                    "Failed to open attachment",
+                                    cors_origin.as_deref(),
+                                    None,
+                                ));
+                                return;
+                            };
+                            if f.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+                                responder.respond(build_media_error_response(
+                                    500,
+                                    "Failed to seek attachment",
+                                    cors_origin.as_deref(),
+                                    None,
+                                ));
+                                return;
+                            }
+                            let mut buf = Vec::with_capacity(want_len.min(MAX_LOCAL_RANGE_BYTES) as usize);
+                            if f.take(want_len).read_to_end(&mut buf).await.is_err() {
+                                responder.respond(build_media_error_response(
+                                    500,
+                                    "Failed to read attachment",
+                                    cors_origin.as_deref(),
+                                    None,
+                                ));
+                                return;
+                            }
+                            buf
+                        };
+                        let slice_len = if is_head { want_len } else { body.len() as u64 };
+                        let actual_end = if slice_len == 0 {
+                            start
+                        } else {
+                            start + slice_len - 1
+                        };
+                        responder.respond(with_no_store(build_media_success_response(
+                            206,
+                            mime,
+                            slice_len,
+                            Some(format!("bytes {start}-{actual_end}/{total}")),
+                            None,
+                            cors_origin.as_deref(),
+                            body,
+                        )));
+                        return;
+                    }
+                    ParsedByteRange::Unsatisfiable => {
+                        let cr = format!("bytes */{total}");
+                        responder.respond(build_media_error_response(
+                            416,
+                            "Range Not Satisfiable",
+                            cors_origin.as_deref(),
+                            Some(&cr),
+                        ));
+                        return;
+                    }
+                    ParsedByteRange::Ignore => {}
+                }
+            }
+            // Non-range request: serve first chunk up to 4 MiB or full file if <= 4 MiB (206 if truncated).
+            let want_len = total.min(MAX_LOCAL_RANGE_BYTES);
+            let body = if is_head {
+                Vec::new()
+            } else {
+                let Ok(f) = tokio::fs::File::open(&valid_path).await else {
+                    responder.respond(build_media_error_response(
+                        500,
+                        "Failed to open attachment",
+                        cors_origin.as_deref(),
+                        None,
+                    ));
+                    return;
+                };
+                let mut buf = Vec::with_capacity(want_len as usize);
+                if f.take(want_len).read_to_end(&mut buf).await.is_err() {
+                    responder.respond(build_media_error_response(
+                        500,
+                        "Failed to read attachment",
+                        cors_origin.as_deref(),
+                        None,
+                    ));
+                    return;
+                }
+                buf
+            };
+            let slice_len = if is_head { want_len } else { body.len() as u64 };
+            if total > MAX_LOCAL_RANGE_BYTES && slice_len > 0 {
+                responder.respond(with_no_store(build_media_success_response(
+                    206,
+                    mime,
+                    slice_len,
+                    Some(format!("bytes 0-{}/{total}", slice_len - 1)),
+                    None,
+                    cors_origin.as_deref(),
+                    body,
+                )));
+            } else {
+                responder.respond(with_no_store(build_media_success_response(
+                    200,
+                    mime,
+                    slice_len,
+                    None,
+                    None,
+                    cors_origin.as_deref(),
+                    body,
+                )));
+            }
+        });
+        return;
+    }
+
     let params = match parse_teza_media_query(request.uri()) {
         Ok(p) => p,
         Err((status, msg)) => {
@@ -3776,6 +4471,7 @@ mod tests {
             restricted_ext: vec![".EXE".into(), "bat".into(), "exe".into()],
             max_size_photo_mb: 250,
             enable_new_endpoint_upload_photo: true,
+            time_undomsg_secs: 86_400,
         });
         assert_eq!(dto.max_size_mb, 1024);
         assert_eq!(dto.max_bytes, 1024 * 1024 * 1024);
@@ -3816,6 +4512,7 @@ mod tests {
             restricted_ext: vec!["exe".into()],
             max_size_photo_mb: 10,
             enable_new_endpoint_upload_photo: false,
+            time_undomsg_secs: 86_400,
         };
         let err = attachment_meta_from_path_with_limits(&exe, &limits).unwrap_err();
         assert!(err.contains(".exe"));
@@ -4078,5 +4775,25 @@ mod tests {
         let guard2 = ActiveStagedSendGuard::try_acquire("concurrent-stage-1").unwrap();
         assert!(!guard2.release_and_take_deferred_abort());
         drop(guard2);
+    }
+
+    #[test]
+    fn video_filename_detection_and_ffmpeg_probe_parser_p0_5() {
+        assert!(is_video_file_name("clip.MP4"));
+        assert!(is_video_file_name("capture.mov"));
+        assert!(is_video_file_name("screen.webm"));
+        assert!(!is_video_file_name("photo.jpg"));
+        assert!(!is_video_file_name("doc.pdf"));
+
+        let sample_stderr = "\
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'demo.mp4':
+  Duration: 00:01:23.45, start: 0.000000, bitrate: 1842 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709), 1920x1080 [SAR 1:1 DAR 16:9], 1700 kb/s, 30 fps
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 128 kb/s
+";
+        let (dur_ms, w, h) = parse_ffmpeg_probe_output(sample_stderr);
+        assert_eq!(dur_ms, 83_450);
+        assert_eq!(w, 1920);
+        assert_eq!(h, 1080);
     }
 }

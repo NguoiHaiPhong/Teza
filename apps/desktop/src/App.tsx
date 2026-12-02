@@ -36,6 +36,7 @@ import {
   Eye,
   EyeOff,
   FileText,
+  Filter,
   Flame,
   Folder,
   FolderPlus,
@@ -52,6 +53,7 @@ import {
   Menu,
   MessageSquare,
   MessagesSquare,
+  Pencil,
   Phone,
   Pin,
   PinOff,
@@ -88,6 +90,7 @@ import {
   resetBuzzStreak,
 } from "./utils/buzz";
 import {
+  buildTezaLocalAttachmentUrl,
   classifyDrawerFileAction,
   isDataImageUrl,
   normalizeMediaRequestUrl,
@@ -301,6 +304,19 @@ import {
   removeUploadProgress,
   upsertUploadProgress,
 } from "./utils/uploadLimits";
+import {
+  applyFolderUnreadFilter,
+  countUnreadThreadsInFolder,
+  resolveAppRailFolderClick,
+  supportsFolderKeyUnreadFilter,
+} from "./utils/folderUnreadFilter";
+import {
+  extractVideoMetaFromFile,
+  extractVideoMetaFromUrl,
+  formatMediaDuration,
+  isVideoFileName,
+  type ExtractedVideoMeta,
+} from "./utils/videoMeta";
 import type { VoiceRecordingResult } from "./components/VoiceRecorderBar";
 import { buildComposerMentionMembers, isPlaceholderMemberName } from "./utils/mentions";
 import {
@@ -341,6 +357,8 @@ import type {
   ConnectionStatus,
   DownloadProgressDto,
   FolderFilter,
+  LinkPreviewDto,
+  MediaStoreItemDto,
   MessageDto,
   MonitorInfoDto,
   NotificationPrefs,
@@ -348,6 +366,7 @@ import type {
   OutgoingMention,
   PasscodeConfig,
   PendingAttachment,
+  PhotoAlbumBundle,
   RailDisplayMode,
   RelayConfigSummary,
   SavedFileResultDto,
@@ -360,11 +379,17 @@ import type {
   ThreadDto,
   ThreadMemberDto,
   TranslateConfigSummary,
+  TypingEventDto,
   UploadProgressEntry,
   UserProfileDto,
 } from "./types";
 
 const AI_AUTO_PROBE_COMPLETED_KEY = "teza.aiAutoProbeCompleted";
+
+function getDraftsStorageKey(uid?: string | null): string {
+  const clean = (uid ?? "").trim();
+  return clean ? `litechat.drafts.${clean}` : "litechat.drafts";
+}
 
 function isUploadCancelledError(err: unknown): boolean {
   const raw = err instanceof Error ? err.message : String(err ?? "");
@@ -549,6 +574,15 @@ export default function App() {
   const [toastError, setToastError] = useState<string | null>(null);
 
   const [folder, setFolder] = useState<string>("priority");
+  const [folderUnreadOnly, setFolderUnreadOnly] = useState<boolean>(false);
+  const folderUnreadOnlyRef = useRef<boolean>(false);
+  folderUnreadOnlyRef.current = folderUnreadOnly;
+  const [unreadFilterPreservedId, setUnreadFilterPreservedId] = useState<string | null>(null);
+  const [deleteForEveryoneTarget, setDeleteForEveryoneTarget] = useState<{
+    threadId: string;
+    msg: MessageDto;
+  } | null>(null);
+  const [deleteForEveryoneBusy, setDeleteForEveryoneBusy] = useState(false);
   const [customFolders, setCustomFolders] = useState<ChatFolderDto[]>([]);
   const [folderModalOpen, setFolderModalOpen] = useState(false);
   const [editingFolder, setEditingFolder] = useState<ChatFolderDto | null>(null);
@@ -613,6 +647,28 @@ export default function App() {
   const [detailsTab, setDetailsTab] = useState<"media" | "files" | "links">("media");
   const [drawerLimits, setDrawerLimits] = useState({ media: 18, files: 20, links: 25 });
   const [drawerMemberQuery, setDrawerMemberQuery] = useState("");
+  const [drawerMediaQuery, setDrawerMediaQuery] = useState("");
+  const [aliasEditing, setAliasEditing] = useState(false);
+  const [aliasDraft, setAliasDraft] = useState("");
+  const [aliasSaving, setAliasSaving] = useState(false);
+  const [serverMediaStore, setServerMediaStore] = useState<{
+    threadId: string;
+    tab: "media" | "files" | "links";
+    items: MediaStoreItemDto[];
+    hasMore: boolean;
+    lastId: string | null;
+    loading: boolean;
+  }>({
+    threadId: "",
+    tab: "media",
+    items: [],
+    hasMore: false,
+    lastId: null,
+    loading: false,
+  });
+  const [typingByThread, setTypingByThread] = useState<
+    Record<string, Array<{ senderId: string; ts: number }>>
+  >({});
   const [threadMenu, setThreadMenu] = useState<{ thread: ThreadDto; x: number; y: number } | null>(
     null,
   );
@@ -791,6 +847,12 @@ export default function App() {
   );
   const [inChatSearchOpen, setInChatSearchOpen] = useState(false);
   const [inChatSearchQuery, setInChatSearchQuery] = useState("");
+  const [inChatSearchSender, setInChatSearchSender] = useState("");
+  const [inChatSearchFromDate, setInChatSearchFromDate] = useState("");
+  const [inChatSearchToDate, setInChatSearchToDate] = useState("");
+  const [inChatSearchUrgentOnly, setInChatSearchUrgentOnly] = useState(false);
+  const [inChatDeepResults, setInChatDeepResults] = useState<MessageDto[] | null>(null);
+  const [inChatSearchBusy, setInChatSearchBusy] = useState(false);
   const [inChatMatchIdx, setInChatMatchIdx] = useState(0);
   const [unreadDividerCount, setUnreadDividerCount] = useState(0);
   const [unreadWatermarkTs, setUnreadWatermarkTs] = useState(0);
@@ -1014,6 +1076,7 @@ export default function App() {
         clientId?: number;
         normalizedBytes?: Uint8Array;
         normalizedFileName?: string;
+        album?: PhotoAlbumBundle | null;
       },
     ) => Promise<MessageDto | false>
   >(async () => false);
@@ -1091,6 +1154,7 @@ export default function App() {
       friendRequestsOpen ||
       Boolean(leaveGroupTarget) ||
       Boolean(deleteThreadTarget) ||
+      Boolean(deleteForEveryoneTarget) ||
       Boolean(hiddenPinModal) ||
       createGroupOpen ||
       addMembersOpen ||
@@ -1369,12 +1433,93 @@ export default function App() {
       draftsPersistTimerRef.current = null;
     }
     try {
+      const uid = myProfileRef.current?.uid;
+      const key = getDraftsStorageKey(uid);
       const entries = Object.entries(draftsSnapshotRef.current).slice(-80);
-      localStorage.setItem("litechat.drafts", JSON.stringify(Object.fromEntries(entries)));
+      localStorage.setItem(key, JSON.stringify(Object.fromEntries(entries)));
     } catch {
       // Ignore storage quota errors
     }
   }, []);
+
+  const loadedDraftsUidRef = useRef<string | null>(null);
+  useEffect(() => {
+    const uid = myProfile?.uid?.trim() || "";
+    if (!uid || loadedDraftsUidRef.current === uid) return;
+    loadedDraftsUidRef.current = uid;
+    try {
+      const scopedKey = getDraftsStorageKey(uid);
+      const raw = localStorage.getItem(scopedKey);
+      if (raw !== null) {
+        const parsed = JSON.parse(raw) as Record<string, string>;
+        if (parsed && typeof parsed === "object") {
+          draftsSnapshotRef.current = parsed;
+          setDraftsByThread(parsed);
+          return;
+        }
+      }
+      // First login after upgrade: migrate legacy unscoped drafts once and clear legacy key
+      const legacy = localStorage.getItem("litechat.drafts");
+      if (legacy) {
+        const parsed = JSON.parse(legacy) as Record<string, string>;
+        if (parsed && typeof parsed === "object") {
+          draftsSnapshotRef.current = parsed;
+          setDraftsByThread(parsed);
+          localStorage.setItem(scopedKey, legacy);
+          localStorage.removeItem("litechat.drafts");
+          return;
+        }
+      }
+    } catch {
+      // Ignore malformed storage
+    }
+    draftsSnapshotRef.current = {};
+    setDraftsByThread({});
+  }, [myProfile?.uid]);
+
+  const prevFolderKeyRef = useRef(folder);
+  useEffect(() => {
+    if (prevFolderKeyRef.current !== folder) {
+      prevFolderKeyRef.current = folder;
+      setFolderUnreadOnly(false);
+      setUnreadFilterPreservedId(null);
+    } else if (!supportsFolderKeyUnreadFilter(folder)) {
+      setFolderUnreadOnly(false);
+      setUnreadFilterPreservedId(null);
+    }
+  }, [folder]);
+
+  useEffect(() => {
+    if (!folderUnreadOnly) {
+      setUnreadFilterPreservedId(null);
+    }
+  }, [folderUnreadOnly]);
+
+  useEffect(() => {
+    if (filterText.trim().length > 0 && folderUnreadOnly) {
+      setFolderUnreadOnly(false);
+      setUnreadFilterPreservedId(null);
+    }
+  }, [filterText, folderUnreadOnly]);
+
+  const hasActiveTypers = Object.keys(typingByThread).length > 0;
+  useEffect(() => {
+    if (!hasActiveTypers) return;
+    const timer = window.setInterval(() => {
+      const cutoff = Date.now() - 10_000;
+      setTypingByThread((prev) => {
+        let changed = false;
+        const next: Record<string, Array<{ senderId: string; ts: number }>> = {};
+        for (const [tid, list] of Object.entries(prev)) {
+          const kept = list.filter((e) => e.ts >= cutoff);
+          if (kept.length !== list.length) changed = true;
+          if (kept.length > 0) next[tid] = kept;
+        }
+        return changed ? next : prev;
+      });
+    }, 2_000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveTypers]);
 
   useEffect(() => {
     window.addEventListener("beforeunload", flushDraftsToStorage);
@@ -2419,6 +2564,9 @@ export default function App() {
     setLeaveGroupError(null);
     setDeleteThreadTarget(null);
     setDeleteThreadBusy(false);
+    setDeleteForEveryoneTarget(null);
+    setDeleteForEveryoneBusy(false);
+    setUnreadFilterPreservedId(null);
     setDeleteThreadError(null);
     setKickTarget(null);
     setKickBusy(false);
@@ -2443,6 +2591,29 @@ export default function App() {
     setThreads([]);
     setCustomFolders([]);
     setFolder("priority");
+    setFolderUnreadOnly(false);
+    setTypingByThread({});
+    setInChatSearchOpen(false);
+    setInChatSearchQuery("");
+    setInChatSearchSender("");
+    setInChatSearchFromDate("");
+    setInChatSearchToDate("");
+    setInChatSearchUrgentOnly(false);
+    setInChatDeepResults(null);
+    setAliasEditing(false);
+    setAliasDraft("");
+    setDrawerMediaQuery("");
+    setServerMediaStore({
+      threadId: "",
+      tab: "media",
+      items: [],
+      hasMore: false,
+      lastId: null,
+      loading: false,
+    });
+    loadedDraftsUidRef.current = null;
+    draftsSnapshotRef.current = {};
+    setDraftsByThread({});
     setHasHiddenPin(false);
     setHiddenPinSearchMatched(false);
     setHiddenPinModal(null);
@@ -3696,6 +3867,7 @@ export default function App() {
     setKickTarget((prev) => (prev?.groupId === groupId ? null : prev));
     setLeaveGroupTarget((prev) => (prev?.id === groupId ? null : prev));
     setDeleteThreadTarget((prev) => (prev?.id === groupId ? null : prev));
+    setDeleteForEveryoneTarget((prev) => (prev?.threadId === groupId ? null : prev));
     aiStreamStore.deleteSummary(groupId);
     setThreadAutoTranslate((prev) => {
       if (!(groupId in prev)) return prev;
@@ -4053,6 +4225,11 @@ export default function App() {
       if (next.folder !== folderRef.current) {
         folderRef.current = next.folder;
         setFolder(next.folder);
+        setUnreadFilterPreservedId(null);
+      } else if (folderUnreadOnlyRef.current) {
+        // Preserve a thread selected while unread-only filtering is active so marking it
+        // read does not abruptly remove it from the sidebar.
+        setUnreadFilterPreservedId(tid);
       }
       if (opts?.forceScroll || next.shouldScrollSidebar) {
         pendingSidebarScrollIdRef.current = tid;
@@ -4213,6 +4390,18 @@ export default function App() {
         }),
         listen<MessageDto>("core://message-new", (ev) => {
           const msg = ev.payload;
+          if (!msg.is_outgoing && msg.sender_id) {
+            setTypingByThread((prev) => {
+              const list = prev[msg.thread_id];
+              if (!list || list.length === 0) return prev;
+              const kept = list.filter((e) => e.senderId !== msg.sender_id);
+              if (kept.length === list.length) return prev;
+              const next = { ...prev };
+              if (kept.length === 0) delete next[msg.thread_id];
+              else next[msg.thread_id] = kept;
+              return next;
+            });
+          }
           if (msg.is_live === true && msg.ts > 1_000_000_000_000) {
             serverClockOffsetMsRef.current = msg.ts - Date.now();
           }
@@ -4585,6 +4774,28 @@ export default function App() {
         }),
         listen("core://threads-updated", () => {
           scheduleRefreshLocalThreads();
+        }),
+        bridge.onTyping((ev: TypingEventDto) => {
+          if (!ev?.thread_id || !ev.sender_id) return;
+          if (ev.sender_id === myProfileRef.current?.uid) return;
+          const nowTs = Date.now();
+          setTypingByThread((prev) => {
+            const cur = prev[ev.thread_id] ?? [];
+            const filtered = cur.filter(
+              (entry) => entry.senderId !== ev.sender_id && nowTs - entry.ts < 10_000,
+            );
+            return {
+              ...prev,
+              [ev.thread_id]: [...filtered, { senderId: ev.sender_id, ts: nowTs }],
+            };
+          });
+        }),
+        bridge.onLabelsUpdated(() => {
+          if (!authedRef.current) return;
+          void bridge
+            .syncRemoteLabelFolders()
+            .then((updated) => setCustomFolders(updated))
+            .catch(() => undefined);
         }),
         bridge.onCoreDelta((envelope) => {
           const report = chatStore.applyCoreDelta(envelope);
@@ -5052,6 +5263,20 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [deleteThreadTarget, deleteThreadBusy, effectiveLocked]);
+
+  useEffect(() => {
+    if (!deleteForEveryoneTarget || effectiveLocked) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e) || e.defaultPrevented) return;
+      if (e.key === "Escape" && !deleteForEveryoneBusy) {
+        e.preventDefault();
+        e.stopPropagation();
+        setDeleteForEveryoneTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [deleteForEveryoneTarget, deleteForEveryoneBusy, effectiveLocked]);
 
   useEffect(() => {
     setKickTarget(null);
@@ -5776,6 +6001,42 @@ export default function App() {
     [threads],
   );
 
+  const canFilterCurrentFolderUnread = useMemo(
+    () => supportsFolderKeyUnreadFilter(folder),
+    [folder],
+  );
+
+  const folderBaseThreads = useMemo(
+    () => filterThreadsByFolder(nonHiddenThreads, folder, customFolders, muteTickNow),
+    [nonHiddenThreads, folder, customFolders, muteTickNow],
+  );
+
+  const activeFolderUnreadCount = useMemo(
+    () => countUnreadThreadsInFolder(folderBaseThreads),
+    [folderBaseThreads],
+  );
+
+  const labelsByThreadId = useMemo(() => {
+    const map = new Map<string, ChatFolderDto[]>();
+    for (const cf of customFolders) {
+      if (!cf.remote_label_id) continue;
+      for (const rawTid of cf.thread_ids) {
+        const keys = rawTid.startsWith("g")
+          ? [rawTid, rawTid.slice(1)]
+          : [rawTid, `g${rawTid}`];
+        for (const k of keys) {
+          const arr = map.get(k);
+          if (arr) {
+            if (!arr.some((x) => x.id === cf.id)) arr.push(cf);
+          } else {
+            map.set(k, [cf]);
+          }
+        }
+      }
+    }
+    return map;
+  }, [customFolders]);
+
   const visibleThreads = useMemo(() => {
     const q = filterText.trim();
     if (hiddenPinSearchMatched && isValidHiddenPin(q)) {
@@ -5784,21 +6045,27 @@ export default function App() {
     const byFolder =
       q && (folder === "priority" || folder === "all")
         ? nonHiddenThreads
-        : filterThreadsByFolder(nonHiddenThreads, folder, customFolders, muteTickNow);
+        : folderBaseThreads;
     const base = q
       ? byFolder.filter((t) =>
           matchesSearchQuery(`${t.title}\n${t.last_preview}\n${t.id}`, q),
         )
       : [...byFolder];
-    return base.sort(compareThreads);
+    const sorted = base.sort(compareThreads);
+    if (!q && folderUnreadOnly && canFilterCurrentFolderUnread) {
+      return applyFolderUnreadFilter(sorted, true, unreadFilterPreservedId);
+    }
+    return sorted;
   }, [
     nonHiddenThreads,
+    folderBaseThreads,
     hiddenThreads,
     hiddenPinSearchMatched,
     folder,
-    customFolders,
     filterText,
-    muteTickNow,
+    folderUnreadOnly,
+    canFilterCurrentFolderUnread,
+    unreadFilterPreservedId,
   ]);
   visibleThreadsRef.current = visibleThreads;
 
@@ -5850,9 +6117,88 @@ export default function App() {
     ],
   );
 
+  const hasInChatSearchCriteria =
+    inChatSearchQuery.trim().length > 0 ||
+    Boolean(inChatSearchSender) ||
+    Boolean(inChatSearchFromDate) ||
+    Boolean(inChatSearchToDate) ||
+    inChatSearchUrgentOnly;
+
+  useEffect(() => {
+    setAliasEditing(false);
+    setAliasDraft("");
+    setDrawerMediaQuery("");
+    setInChatSearchSender("");
+    setInChatSearchFromDate("");
+    setInChatSearchToDate("");
+    setInChatSearchUrgentOnly(false);
+    setInChatDeepResults(null);
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (!inChatSearchOpen || !selectedId || !hasInChatSearchCriteria) {
+      setInChatDeepResults(null);
+      setInChatSearchBusy(false);
+      return;
+    }
+    let cancelled = false;
+    setInChatSearchBusy(true);
+    const timer = window.setTimeout(() => {
+      const fromTs = inChatSearchFromDate
+        ? parseLocalDateToStartMs(inChatSearchFromDate)
+        : null;
+      const toStart = inChatSearchToDate
+        ? parseLocalDateToStartMs(inChatSearchToDate)
+        : null;
+      const toTs = toStart !== null ? toStart + 86_400_000 - 1 : null;
+      void bridge
+        .searchThreadMessages(selectedId, inChatSearchQuery.trim(), {
+          senderId: inChatSearchSender || null,
+          fromTs,
+          toTs,
+          minUrgency: inChatSearchUrgentOnly ? 1 : null,
+          limit: 120,
+        })
+        .then((rows) => {
+          if (cancelled) return;
+          const sorted = [...rows].sort((a, b) => a.ts - b.ts);
+          setInChatDeepResults(sorted);
+        })
+        .catch(() => {
+          if (!cancelled) setInChatDeepResults(null);
+        })
+        .finally(() => {
+          if (!cancelled) setInChatSearchBusy(false);
+        });
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    inChatSearchOpen,
+    selectedId,
+    hasInChatSearchCriteria,
+    inChatSearchQuery,
+    inChatSearchSender,
+    inChatSearchFromDate,
+    inChatSearchToDate,
+    inChatSearchUrgentOnly,
+  ]);
+
   const inChatMatches = useMemo(() => {
+    if (!inChatSearchOpen || !hasInChatSearchCriteria) return [];
+    if (inChatDeepResults !== null) {
+      return inChatDeepResults.map((m) => m.msg_id);
+    }
     const q = inChatSearchQuery.trim();
-    if (!inChatSearchOpen || !q) return [];
+    const fromTs = inChatSearchFromDate
+      ? parseLocalDateToStartMs(inChatSearchFromDate)
+      : null;
+    const toStart = inChatSearchToDate
+      ? parseLocalDateToStartMs(inChatSearchToDate)
+      : null;
+    const toTs = toStart !== null ? toStart + 86_400_000 - 1 : null;
     return messages
       .filter((m) => {
         if (m.is_recalled) {
@@ -5864,6 +6210,11 @@ export default function App() {
             !m.quote;
           if (isTombstone) return false;
         }
+        if (inChatSearchSender && m.sender_id !== inChatSearchSender) return false;
+        if (fromTs !== null && m.ts < fromTs) return false;
+        if (toTs !== null && m.ts > toTs) return false;
+        if (inChatSearchUrgentOnly && (m.urgency ?? 0) < 1) return false;
+        if (!q) return true;
         let extra = "";
         if (m.attachment_name) {
           if (m.attachment_name.startsWith("teza-poll:")) {
@@ -5881,7 +6232,17 @@ export default function App() {
         return matchesSearchQuery(`${m.text}\n${m.sender_name}\n${extra}`, q);
       })
       .map((m) => m.msg_id);
-  }, [inChatSearchOpen, inChatSearchQuery, messages]);
+  }, [
+    inChatSearchOpen,
+    hasInChatSearchCriteria,
+    inChatDeepResults,
+    inChatSearchQuery,
+    inChatSearchSender,
+    inChatSearchFromDate,
+    inChatSearchToDate,
+    inChatSearchUrgentOnly,
+    messages,
+  ]);
 
   const inChatActiveMatchId =
     inChatMatches.length > 0
@@ -5896,8 +6257,12 @@ export default function App() {
     }
   }, [inChatMatches, inChatMatchIdx]);
 
+  const lastDeepJumpMatchRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!inChatActiveMatchId) return;
+    if (!inChatActiveMatchId) {
+      lastDeepJumpMatchRef.current = null;
+      return;
+    }
     const el = document.getElementById(`msg-${inChatActiveMatchId}`);
     if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -5909,8 +6274,11 @@ export default function App() {
             ?.scrollIntoView({ behavior: "auto", block: "center" });
         });
       });
+    } else if (lastDeepJumpMatchRef.current !== inChatActiveMatchId) {
+      lastDeepJumpMatchRef.current = inChatActiveMatchId;
+      void jumpToMsg(inChatActiveMatchId);
     }
-  }, [inChatActiveMatchId, scrollVirtualToMsgId]);
+  }, [inChatActiveMatchId, scrollVirtualToMsgId, jumpToMsg]);
 
   const visibleMessages = useMemo(() => {
     if (blockedStickersCfg.mode !== "hide" || blockedStickersCfg.rules.length === 0) {
@@ -6137,6 +6505,30 @@ export default function App() {
   );
   hasActiveWebAppRef.current = Boolean(activeWebApp);
 
+  const webAppHubVisible = Boolean(webAppsCfg.enabled && webAppHubOpen);
+
+  const handleRailFolderClick = useCallback(
+    (targetFolderKey: string) => {
+      const overlayOpen = Boolean(activeWebApp || webAppHubVisible || aiChatOpen);
+      const res = resolveAppRailFolderClick({
+        targetFolderKey,
+        currentFolderKey: folder,
+        overlayOpen,
+        currentUnreadOnly: folderUnreadOnly,
+      });
+      leaveWebApps();
+      if (aiChatOpen) setAiChatOpen(false);
+      prevFolderKeyRef.current = res.nextFolderKey;
+      setFolder(res.nextFolderKey);
+      setFolderUnreadOnly(res.nextUnreadOnly);
+      setUnreadFilterPreservedId(null);
+      if (res.shouldScrollToTop) {
+        sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    },
+    [activeWebApp, webAppHubVisible, aiChatOpen, folder, folderUnreadOnly, leaveWebApps],
+  );
+
   const chatStageVisible = Boolean(
     authed &&
       selectedId &&
@@ -6218,6 +6610,7 @@ export default function App() {
       friendRequestsOpen ||
       Boolean(leaveGroupTarget) ||
       Boolean(deleteThreadTarget) ||
+      Boolean(deleteForEveryoneTarget) ||
       translateModalOpen ||
       updateModalOpen ||
       profileUid ||
@@ -6804,7 +7197,9 @@ export default function App() {
       text: string,
       quoteTarget: MessageDto | null,
       mentions?: OutgoingMention[],
+      urgency?: number,
     ): Promise<boolean> => {
+      const normalizedUrgency = urgency === 1 || urgency === 2 ? urgency : 0;
       const tempId = `opt-${Date.now()}-${++outboxSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
       const quoteSnap = quoteTarget
         ? {
@@ -6829,12 +7224,14 @@ export default function App() {
         attachment_url: null,
         attachment_name: null,
         send_status: "sending",
+        urgency: normalizedUrgency,
       };
       commitOutbox(
         upsertOutboxEntry(outboxByThreadRef.current, {
           msg: optimistic,
           quoteTarget,
           mentions,
+          urgency: normalizedUrgency,
         }),
       );
       if (selectedIdRef.current === targetThreadId) {
@@ -6844,8 +7241,19 @@ export default function App() {
       void (async () => {
         try {
           const msg = quoteTarget
-            ? await bridge.sendQuote(targetThreadId, text, quoteTarget, mentions)
-            : await bridge.sendText(targetThreadId, text, mentions);
+            ? await bridge.sendQuote(
+                targetThreadId,
+                text,
+                quoteTarget,
+                mentions,
+                normalizedUrgency || undefined,
+              )
+            : await bridge.sendText(
+                targetThreadId,
+                text,
+                mentions,
+                normalizedUrgency || undefined,
+              );
           if (!authedRef.current) return;
           commitOutbox(removeOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId).next);
           if (selectedIdRef.current === targetThreadId) {
@@ -6909,6 +7317,7 @@ export default function App() {
   const handleSendText = async (
     text: string,
     mentions?: OutgoingMention[],
+    urgency?: number,
   ): Promise<boolean> => {
     if (!selectedId) return false;
     const q = replyTo;
@@ -6916,8 +7325,45 @@ export default function App() {
     setUnreadDividerCount(0);
     setUnreadWatermarkTs(0);
     completeMarkReadForThread(selectedId);
-    return await sendTextInternal(selectedId, text, q, mentions);
+    return await sendTextInternal(selectedId, text, q, mentions, urgency);
   };
+
+  const handleSendLink = useCallback(
+    async (
+      text: string,
+      preview: LinkPreviewDto,
+      mentions?: OutgoingMention[],
+      urgency?: number,
+    ): Promise<boolean> => {
+      const targetThreadId = selectedIdRef.current;
+      if (!targetThreadId) return false;
+      setReplyTo(null);
+      setUnreadDividerCount(0);
+      setUnreadWatermarkTs(0);
+      completeMarkReadForThread(targetThreadId);
+      try {
+        const msg = await bridge.sendLinkMessage(
+          targetThreadId,
+          text,
+          preview,
+          mentions,
+          urgency,
+        );
+        if (!authedRef.current) return false;
+        if (selectedIdRef.current === targetThreadId) {
+          setMessages((prev) => upsertMsg(prev, msg));
+          setDetailsRefreshTick((n) => n + 1);
+          setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
+        }
+        setThreads((prev) => bumpThreadList(prev, msg, false));
+        return true;
+      } catch (err) {
+        showError(err);
+        return false;
+      }
+    },
+    [completeMarkReadForThread, showError],
+  );
 
   const handleSendThreadReply = useCallback(
     async (
@@ -6970,6 +7416,7 @@ export default function App() {
           clientId: retryClientId,
           normalizedBytes: savedAtt.normalizedBytes,
           normalizedFileName: savedAtt.normalizedFileName,
+          album: savedAtt.album ?? null,
         });
         if (isRevocableBlobUrl(savedAtt.ownedPreviewUrl)) {
           URL.revokeObjectURL(savedAtt.ownedPreviewUrl);
@@ -6997,7 +7444,13 @@ export default function App() {
               text: failedMsg.quote.snippet,
             }
           : null);
-      void sendTextInternal(failedMsg.thread_id, failedMsg.text, quoteTarget, removed?.mentions);
+      void sendTextInternal(
+        failedMsg.thread_id,
+        failedMsg.text,
+        quoteTarget,
+        removed?.mentions,
+        removed?.urgency ?? failedMsg.urgency,
+      );
     },
     [commitOutbox, removeLocalThreadLink, sendTextInternal],
   );
@@ -7082,10 +7535,10 @@ export default function App() {
         continue;
       }
       const msgTypeLower = m.msg_type.toLowerCase();
-      if (msgTypeLower.includes("voice") || m.msg_type === "3") continue;
+      if (msgTypeLower.includes("voice") || m.msg_type === "3" || m.msg_type === "31") continue;
       const isVid =
         msgTypeLower.includes("video") ||
-        m.msg_type === "4" ||
+        m.msg_type === "18" ||
         m.msg_type === "44" ||
         /^data:video\//i.test(norm);
       if (isVid) {
@@ -7101,7 +7554,14 @@ export default function App() {
       if (
         msgTypeLower.includes("photo") ||
         msgTypeLower.includes("gif") ||
+        msgTypeLower.includes("doodle") ||
         m.msg_type === "2" ||
+        m.msg_type === "5" ||
+        m.msg_type === "7" ||
+        m.msg_type === "11" ||
+        m.msg_type === "32" ||
+        m.msg_type === "37" ||
+        m.msg_type === "49" ||
         isDataImageUrl(norm) ||
         /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(norm)
       ) {
@@ -7273,6 +7733,23 @@ export default function App() {
     [showError],
   );
 
+  const handleTapReaction = useCallback(
+    (target: MessageDto, emoji: string) => {
+      const threadId = target.thread_id || selectedIdRef.current;
+      const canonicalEmoji = normalizeReactionEmoji(emoji);
+      if (!threadId || !canonicalEmoji || target.is_recalled || target.send_status) return;
+      void bridge
+        .tapReaction(threadId, target.msg_id, canonicalEmoji)
+        .then((updated) => {
+          if (selectedIdRef.current === updated.thread_id) {
+            setMessages((list) => reconcileUpdatedMessage(list, updated));
+          }
+        })
+        .catch(showError);
+    },
+    [showError],
+  );
+
   const handleRecallMessage = useCallback(
     (target: MessageDto) => {
       if (!selectedId) return;
@@ -7308,6 +7785,35 @@ export default function App() {
     },
     [selectedId, showError, refreshPinnedMessages],
   );
+
+  const handleDeleteForEveryone = useCallback(
+    (target: MessageDto) => {
+      if (!selectedId) return;
+      setDeleteForEveryoneTarget({ threadId: selectedId, msg: target });
+    },
+    [selectedId],
+  );
+
+  const handleConfirmDeleteForEveryone = useCallback(async () => {
+    const pending = deleteForEveryoneTarget;
+    if (!pending || deleteForEveryoneBusy) return;
+    setDeleteForEveryoneBusy(true);
+    try {
+      await bridge.deleteMessageLocal(pending.threadId, pending.msg.msg_id, false);
+      if (selectedIdRef.current === pending.threadId) {
+        setMessages((list) => list.filter((x) => x.msg_id !== pending.msg.msg_id));
+        setDetailsRefreshTick((n) => n + 1);
+        if (pinnedMsgIdsRef.current.has(pending.msg.msg_id)) {
+          void refreshPinnedMessages(pending.threadId);
+        }
+      }
+      setDeleteForEveryoneTarget(null);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setDeleteForEveryoneBusy(false);
+    }
+  }, [deleteForEveryoneTarget, deleteForEveryoneBusy, showError, refreshPinnedMessages]);
 
   const handleTogglePinMessage = useCallback(
     (target: MessageDto) => {
@@ -7652,6 +8158,293 @@ export default function App() {
     [activeThread, threadDetails],
   );
 
+  useEffect(() => {
+    const supportsServerMediaStore =
+      activeThread && (activeThread.kind === "group" || activeThread.kind === "cloud");
+    if (!drawerOpen || !authed || !supportsServerMediaStore) {
+      setServerMediaStore({
+        threadId: "",
+        tab: detailsTab,
+        items: [],
+        hasMore: false,
+        lastId: null,
+        loading: false,
+      });
+      return;
+    }
+    const tid = activeThread.id;
+    const tab = detailsTab;
+    const apiType = tab === "files" ? "file" : tab === "links" ? "link" : "media";
+    let cancelled = false;
+    setServerMediaStore({
+      threadId: tid,
+      tab,
+      items: [],
+      hasMore: false,
+      lastId: null,
+      loading: true,
+    });
+    void bridge
+      .fetchMediaStore(tid, apiType, 50, null)
+      .then((page) => {
+        if (cancelled) return;
+        setServerMediaStore({
+          threadId: tid,
+          tab,
+          items: page.items ?? [],
+          hasMore: Boolean(page.has_more && page.last_id),
+          lastId: page.last_id ?? null,
+          loading: false,
+        });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setServerMediaStore((prev) =>
+            prev.threadId === tid && prev.tab === tab ? { ...prev, loading: false } : prev,
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [drawerOpen, authed, activeThread?.id, activeThread?.kind, detailsTab]);
+
+  const handleLoadMoreMediaStore = useCallback(() => {
+    if (
+      !activeThread ||
+      serverMediaStore.loading ||
+      !serverMediaStore.hasMore ||
+      !serverMediaStore.lastId
+    ) {
+      return;
+    }
+    const tid = activeThread.id;
+    const tab = detailsTab;
+    const apiType = tab === "files" ? "file" : tab === "links" ? "link" : "media";
+    const cursor = serverMediaStore.lastId;
+    setServerMediaStore((prev) => ({ ...prev, loading: true }));
+    void bridge
+      .fetchMediaStore(tid, apiType, 50, cursor)
+      .then((page) => {
+        setServerMediaStore((prev) => {
+          if (prev.threadId !== tid || prev.tab !== tab) return prev;
+          const seen = new Set(prev.items.map((x) => x.global_msg_id || x.id || x.src_url));
+          const appended = (page.items ?? []).filter((x) => {
+            const k = x.global_msg_id || x.id || x.src_url;
+            if (!k || seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          });
+          return {
+            ...prev,
+            items: [...prev.items, ...appended],
+            hasMore: Boolean(page.has_more && page.last_id && page.last_id !== cursor),
+            lastId: page.last_id ?? null,
+            loading: false,
+          };
+        });
+      })
+      .catch(() => {
+        setServerMediaStore((prev) => ({ ...prev, loading: false }));
+      });
+  }, [activeThread, detailsTab, serverMediaStore]);
+
+  const drawerMediaItems = useMemo(() => {
+    const local = activeThreadDetails?.media_items ?? [];
+    const srv =
+      activeThread && serverMediaStore.threadId === activeThread.id && serverMediaStore.tab === "media"
+        ? serverMediaStore.items
+        : [];
+    const seen = new Set<string>();
+    const out: MessageDto[] = [];
+    for (const item of local) {
+      const k = item.msg_id || item.attachment_url || "";
+      if (k) seen.add(k);
+      out.push(item);
+    }
+    for (const s of srv) {
+      const msgKey = s.global_msg_id || s.id;
+      const k = msgKey || s.src_url || "";
+      if (!k || seen.has(k) || !s.src_url) continue;
+      seen.add(k);
+      out.push({
+        msg_id: msgKey || `srv-media-${s.ts}-${out.length}`,
+        thread_id: activeThread?.id ?? "",
+        sender_id: s.owner_id,
+        sender_name: "",
+        text: s.title || s.file_name || "",
+        msg_type:
+          s.sub_type === 2 || s.media_type.toLowerCase() === "video"
+            ? "chat.video"
+            : "chat.photo",
+        ts: s.ts,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: null,
+        reactions: [],
+        attachment_url: s.src_url,
+        attachment_name: s.file_name || s.title || null,
+        thumb_url: s.thumb_url || null,
+        duration_ms: s.duration_ms || null,
+      });
+    }
+    const q = drawerMediaQuery.trim();
+    if (!q) return out;
+    return out.filter((item) =>
+      matchesSearchQuery(`${item.attachment_name || ""}\n${item.text || ""}`, q),
+    );
+  }, [activeThread, activeThreadDetails?.media_items, serverMediaStore, drawerMediaQuery]);
+
+  const drawerFileItems = useMemo(() => {
+    const local = activeThreadDetails?.file_items ?? [];
+    const srv =
+      activeThread && serverMediaStore.threadId === activeThread.id && serverMediaStore.tab === "files"
+        ? serverMediaStore.items
+        : [];
+    const seen = new Set<string>();
+    const out: MessageDto[] = [];
+    for (const item of local) {
+      const k = item.msg_id || item.attachment_url || "";
+      if (k) seen.add(k);
+      out.push(item);
+    }
+    for (const s of srv) {
+      const msgKey = s.global_msg_id || s.id;
+      const k = msgKey || s.src_url || "";
+      if (!k || seen.has(k) || !s.src_url) continue;
+      seen.add(k);
+      out.push({
+        msg_id: msgKey || `srv-file-${s.ts}-${out.length}`,
+        thread_id: activeThread?.id ?? "",
+        sender_id: s.owner_id,
+        sender_name: "",
+        text: s.file_name || s.title || s.src_url,
+        msg_type: "share.file",
+        ts: s.ts,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: null,
+        reactions: [],
+        attachment_url: s.src_url,
+        attachment_name: s.file_name || s.title || null,
+      });
+    }
+    const q = drawerMediaQuery.trim();
+    if (!q) return out;
+    return out.filter((item) =>
+      matchesSearchQuery(`${item.attachment_name || ""}\n${item.text || ""}`, q),
+    );
+  }, [activeThread, activeThreadDetails?.file_items, serverMediaStore, drawerMediaQuery]);
+
+  const drawerLinkItems = useMemo(() => {
+    const local = activeThreadDetails?.link_items ?? [];
+    const srv =
+      activeThread && serverMediaStore.threadId === activeThread.id && serverMediaStore.tab === "links"
+        ? serverMediaStore.items
+        : [];
+    const seen = new Set<string>();
+    const out: MessageDto[] = [];
+    for (const item of local) {
+      const k = item.msg_id || item.attachment_url || item.text || "";
+      if (k) seen.add(k);
+      out.push(item);
+    }
+    for (const s of srv) {
+      const msgKey = s.global_msg_id || s.id;
+      const k = msgKey || s.src_url || "";
+      if (!k || seen.has(k) || !s.src_url) continue;
+      seen.add(k);
+      out.push({
+        msg_id: msgKey || `srv-link-${s.ts}-${out.length}`,
+        thread_id: activeThread?.id ?? "",
+        sender_id: s.owner_id,
+        sender_name: "",
+        text: s.src_url,
+        msg_type: "chat.link",
+        ts: s.ts,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: null,
+        reactions: [],
+        attachment_url: s.src_url,
+        attachment_name: s.title || s.file_name || s.src_url,
+        thumb_url: s.thumb_url || null,
+      });
+    }
+    const q = drawerMediaQuery.trim();
+    if (!q) return out;
+    return out.filter((item) =>
+      matchesSearchQuery(`${item.attachment_name || ""}\n${item.text || ""}\n${item.attachment_url || ""}`, q),
+    );
+  }, [activeThread, activeThreadDetails?.link_items, serverMediaStore, drawerMediaQuery]);
+
+  const formatTypingForThread = useCallback(
+    (thread: ThreadDto): string | null => {
+      const typers = typingByThread[thread.id];
+      if (!typers || typers.length === 0) return null;
+      if (thread.kind === "direct") {
+        return t("typingDirect");
+      }
+      if (typers.length === 1) {
+        const sid = typers[0].senderId;
+        const memberName =
+          groupMembersCache[thread.id]?.find((m) => m.id === sid)?.name ||
+          (activeThreadDetails?.thread_id === thread.id
+            ? activeThreadDetails.members.find((m) => m.id === sid)?.name
+            : undefined) ||
+          threads.find((th) => th.id === sid)?.title ||
+          "";
+        return memberName ? t("typingSingle", { name: memberName }) : t("typingDirect");
+      }
+      return t("typingMany", { count: typers.length });
+    },
+    [typingByThread, groupMembersCache, activeThreadDetails, threads, t],
+  );
+
+  const handleSaveAlias = useCallback(async () => {
+    if (!activeThread || activeThread.kind !== "direct" || aliasSaving) return;
+    const nextAlias = aliasDraft.trim();
+    setAliasSaving(true);
+    try {
+      await bridge.setContactAlias(activeThread.id, nextAlias);
+      setAliasEditing(false);
+      scheduleRefreshLocalThreads();
+      showSocialNotice(
+        nextAlias ? tRef.current("contactAliasSaved") : tRef.current("contactAliasCleared"),
+        "success",
+      );
+    } catch (err) {
+      showError(err);
+    } finally {
+      setAliasSaving(false);
+    }
+  }, [activeThread, aliasDraft, aliasSaving, scheduleRefreshLocalThreads, showSocialNotice, showError]);
+
+  const inChatSenderOptions = useMemo(() => {
+    if (!activeThread) return [];
+    const map = new Map<string, string>();
+    if (myProfile?.uid) {
+      map.set(myProfile.uid, myProfile.display_name || "Bạn");
+    }
+    if (activeThread.kind === "direct") {
+      map.set(activeThread.id, activeThread.title);
+    } else if (activeThread.kind === "group") {
+      const members = activeThreadDetails?.members ?? groupMembersCache[activeThread.id] ?? [];
+      for (const m of members) {
+        if (m.id) map.set(m.id, m.name || m.id);
+      }
+    }
+    for (const m of messages) {
+      if (m.sender_id && !map.has(m.sender_id)) {
+        map.set(m.sender_id, m.sender_name || m.sender_id);
+      }
+    }
+    return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
+  }, [activeThread, myProfile, activeThreadDetails?.members, groupMembersCache, messages]);
+
   const activeMentionMembers = useMemo<ThreadMemberDto[]>(() => {
     if (!activeThread || activeThread.kind !== "group") return [];
     if (activeThreadDetails && activeThreadDetails.members.length > 0) {
@@ -7947,6 +8740,7 @@ export default function App() {
         clientId?: number;
         normalizedBytes?: Uint8Array;
         normalizedFileName?: string;
+        album?: PhotoAlbumBundle | null;
       },
     ): Promise<MessageDto | false> => {
       const targetThreadId = opts?.threadId || selectedIdRef.current;
@@ -7959,6 +8753,7 @@ export default function App() {
       const clientId = opts?.clientId ?? generateStableClientId();
       const tempId = `opt-att-${Date.now()}-${++outboxSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
       const initialFileName = opts?.normalizedFileName || att.fileName;
+      const isVideoAtt = !att.isImage && isVideoFileName(initialFileName);
       const ownedPreviewUrl =
         att.kind === "raw" && att.isImage ? URL.createObjectURL(att.file) : null;
       const optimistic: MessageDto = {
@@ -7969,10 +8764,12 @@ export default function App() {
         sender_name: "Bạn",
         text: att.isImage
           ? cleanCaption || "[Hình ảnh]"
-          : cleanCaption
-            ? `[Tập tin] ${initialFileName}\n${cleanCaption}`
-            : `[Tập tin] ${initialFileName}`,
-        msg_type: att.isImage ? "chat.photo" : "chat.file",
+          : isVideoAtt
+            ? cleanCaption || `[Video] ${initialFileName}`
+            : cleanCaption
+              ? `[Tập tin] ${initialFileName}\n${cleanCaption}`
+              : `[Tập tin] ${initialFileName}`,
+        msg_type: att.isImage ? "chat.photo" : isVideoAtt ? "chat.video" : "chat.file",
         ts: nextOptimisticTs(),
         is_outgoing: true,
         is_recalled: false,
@@ -7982,6 +8779,7 @@ export default function App() {
         attachment_url: ownedPreviewUrl,
         attachment_name: initialFileName,
         send_status: "sending",
+        group_layout_id: opts?.album?.group_layout_id ?? null,
       };
 
       commitOutbox(
@@ -7995,6 +8793,7 @@ export default function App() {
             rootMsgId: opts?.rootMsgId,
             normalizedBytes: opts?.normalizedBytes,
             normalizedFileName: opts?.normalizedFileName,
+            album: opts?.album ?? null,
           },
         }),
       );
@@ -8034,6 +8833,28 @@ export default function App() {
             let activeClientId = clientId;
             let cachedRawBytes: Uint8Array | null = opts?.normalizedBytes ?? null;
             let effectiveFileName = opts?.normalizedFileName || att.fileName;
+            let extractedVideoMeta: ExtractedVideoMeta | null = null;
+            if (isVideoAtt) {
+              try {
+                if (att.kind === "raw") {
+                  extractedVideoMeta = await extractVideoMetaFromFile(att.file);
+                } else if (att.kind === "path") {
+                  const localUrl = await buildTezaLocalAttachmentUrl(att.path);
+                  if (localUrl) {
+                    extractedVideoMeta = await extractVideoMetaFromUrl(localUrl);
+                  }
+                }
+              } catch {
+                extractedVideoMeta = null;
+              }
+              if (
+                !authedRef.current ||
+                reconciledOutboxIdsRef.current.has(tempId) ||
+                !findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)
+              ) {
+                return;
+              }
+            }
             if (att.kind === "raw" && !cachedRawBytes) {
               const rawBytes = new Uint8Array(await att.file.arrayBuffer());
               if (att.isImage) {
@@ -8133,6 +8954,25 @@ export default function App() {
             const msg = await runAttachmentSendWithAutoRetry(
               async (attempt) => {
                 if (att.kind === "path" && !cachedRawBytes) {
+                  if (isVideoAtt) {
+                    return bridge.sendVideo(targetThreadId, att.path, caption, {
+                      durationMs:
+                        extractedVideoMeta && extractedVideoMeta.durationMs > 0
+                          ? extractedVideoMeta.durationMs
+                          : undefined,
+                      width:
+                        extractedVideoMeta && extractedVideoMeta.width > 0
+                          ? extractedVideoMeta.width
+                          : undefined,
+                      height:
+                        extractedVideoMeta && extractedVideoMeta.height > 0
+                          ? extractedVideoMeta.height
+                          : undefined,
+                      thumbBase64: extractedVideoMeta?.thumbBase64 ?? null,
+                      uploadId,
+                      clientId: activeClientId,
+                    });
+                  }
                   return bridge.sendAttachmentPath(
                     targetThreadId,
                     att.path,
@@ -8140,6 +8980,7 @@ export default function App() {
                     attempt,
                     uploadId,
                     activeClientId,
+                    opts?.album ?? null,
                   );
                 }
                 return bridge.sendRawAttachment(
@@ -8152,6 +8993,8 @@ export default function App() {
                   uploadId,
                   activeClientId,
                   stagedUploadRef,
+                  opts?.album ?? null,
+                  isVideoAtt ? extractedVideoMeta : null,
                 );
               },
               {
@@ -9647,8 +10490,12 @@ export default function App() {
             onTogglePin={handleTogglePinMessage}
             onReply={handleReplyMessage}
             onReact={handleReactMessage}
+            onTapReaction={handleTapReaction}
             onRecall={handleRecallMessage}
             onDeleteLocal={handleDeleteLocalMessage}
+            onDeleteForEveryone={handleDeleteForEveryone}
+            canDeleteForEveryone={activeThread.kind === "group" && canManageActivePolls}
+            timeUndoMsgSecs={shareFileLimits.time_undomsg_secs}
             onJumpToMsg={handleJumpToMsgVoid}
             onOpenImage={openLightboxForUrl}
             onOpenVideoPip={handleOpenMediaVideoPip}
@@ -9703,8 +10550,11 @@ export default function App() {
       handleTogglePinMessage,
       handleReplyMessage,
       handleReactMessage,
+      handleTapReaction,
       handleRecallMessage,
       handleDeleteLocalMessage,
+      handleDeleteForEveryone,
+      shareFileLimits.time_undomsg_secs,
       openLightboxForUrl,
       handleOpenProfileModal,
       handleForwardSingle,
@@ -10265,21 +11115,27 @@ export default function App() {
         <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto px-1.5 py-1.5">
           {visibleBuiltInFolders.map((item) => {
             const Icon = item.icon;
-            const active = !activeWebApp && !webAppHubOpen && folder === item.id;
+            const active = !activeWebApp && !webAppHubVisible && !aiChatOpen && folder === item.id;
+            const folderDisplayedInSidebar = !activeWebApp && !webAppHubVisible && folder === item.id;
+            const supportsUnread = supportsFolderKeyUnreadFilter(item.id);
+            const unreadFilterActive = folderDisplayedInSidebar && folderUnreadOnly && supportsUnread;
             const badge =
               item.id === "all"
                 ? 0
                 : countFolderUnread(threads, item.id, customFolders, muteTickNow);
             const itemLabel = t(item.labelKey);
+            const itemTitle =
+              active && supportsUnread
+                ? unreadFilterActive
+                  ? t("railUnreadHintActive", { label: itemLabel })
+                  : t("railUnreadHintClickToFilter", { label: itemLabel })
+                : itemLabel;
             const isTextOnly = railDisplayMode === "text-only";
             return (
               <button
                 key={item.id}
-                onClick={() => {
-                  leaveWebApps();
-                  setFolder(item.id);
-                }}
-                title={itemLabel}
+                onClick={() => handleRailFolderClick(item.id)}
+                title={itemTitle}
                 className={`tf-rail-btn ${active ? "tf-rail-btn-active" : ""} relative flex w-full shrink-0 rounded-xl ${
                   railDisplayMode === "icon-only"
                     ? "flex-col items-center justify-center py-2.5"
@@ -10290,6 +11146,7 @@ export default function App() {
                 style={{
                   background: active ? "var(--rail-active-bg)" : undefined,
                   color: active ? "var(--rail-text-active)" : "var(--rail-text)",
+                  boxShadow: unreadFilterActive ? "inset 0 0 0 1.5px var(--accent)" : undefined,
                 }}
               >
                 {!isTextOnly && <Icon className="h-5 w-5 shrink-0" />}
@@ -10302,6 +11159,19 @@ export default function App() {
                     }
                   >
                     {itemLabel}
+                  </span>
+                )}
+                {unreadFilterActive && (
+                  <span
+                    aria-hidden="true"
+                    className={
+                      isTextOnly
+                        ? "inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full"
+                        : "absolute bottom-1 right-1 inline-flex h-3.5 w-3.5 items-center justify-center rounded-full"
+                    }
+                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                  >
+                    <Filter className="h-2 w-2" />
                   </span>
                 )}
                 {badge > 0 && (
@@ -10326,18 +11196,20 @@ export default function App() {
 
           {customFolders.map((cf) => {
             const sel = `custom:${cf.id}`;
-            const active = !activeWebApp && !webAppHubOpen && folder === sel;
+            const active = !activeWebApp && !webAppHubVisible && !aiChatOpen && folder === sel;
+            const folderDisplayedInSidebar = !activeWebApp && !webAppHubVisible && folder === sel;
+            const unreadFilterActive = folderDisplayedInSidebar && folderUnreadOnly;
             const badge = countFolderUnread(threads, sel, customFolders, muteTickNow);
             const isTextOnly = railDisplayMode === "text-only";
+            const cfTitle = active
+              ? `${unreadFilterActive ? t("railUnreadHintActive", { label: cf.name }) : t("railUnreadHintClickToFilter", { label: cf.name })} · ${t("folderRightClickHint")}`
+              : `${cf.name} (${t("folderRightClickHint")})`;
             return (
               <button
                 key={cf.id}
                 type="button"
-                title={`${cf.name} (${t("folderRightClickHint")})`}
-                onClick={() => {
-                  leaveWebApps();
-                  setFolder(sel);
-                }}
+                title={cfTitle}
+                onClick={() => handleRailFolderClick(sel)}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
@@ -10354,6 +11226,7 @@ export default function App() {
                 style={{
                   background: active ? "var(--rail-active-bg)" : undefined,
                   color: active ? "var(--rail-text-active)" : "var(--rail-text)",
+                  boxShadow: unreadFilterActive ? "inset 0 0 0 1.5px var(--accent)" : undefined,
                 }}
               >
                 {!isTextOnly && renderFolderIcon(cf.icon, "h-5 w-5 shrink-0")}
@@ -10366,6 +11239,19 @@ export default function App() {
                     }
                   >
                     {cf.name}
+                  </span>
+                )}
+                {unreadFilterActive && (
+                  <span
+                    aria-hidden="true"
+                    className={
+                      isTextOnly
+                        ? "inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full"
+                        : "absolute bottom-1 right-1 inline-flex h-3.5 w-3.5 items-center justify-center rounded-full"
+                    }
+                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                  >
+                    <Filter className="h-2 w-2" />
                   </span>
                 )}
                 {badge > 0 && (
@@ -10878,6 +11764,31 @@ export default function App() {
                 </span>
               </button>
             )}
+            {!filterText.trim() &&
+              !hiddenPinSearchMatched &&
+              canFilterCurrentFolderUnread &&
+              !folderUnreadOnly &&
+              activeFolderUnreadCount > 0 && (
+                <div className="mt-2 flex items-center justify-start">
+                  <button
+                    type="button"
+                    data-testid="unread-quick-toggle-pill"
+                    onClick={() => {
+                      setFolderUnreadOnly(true);
+                      sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+                    }}
+                    className="hover-menu inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-semibold transition"
+                    style={{
+                      background: "var(--accent-soft)",
+                      color: "var(--accent)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <Filter className="h-3 w-3 shrink-0" />
+                    <span>{t("unreadFilterQuickPill", { count: activeFolderUnreadCount })}</span>
+                  </button>
+                </div>
+              )}
           </div>
         )}
 
@@ -10973,12 +11884,62 @@ export default function App() {
             </div>
           )}
 
+          {folderUnreadOnly &&
+            canFilterCurrentFolderUnread &&
+            !filterText.trim() &&
+            !hiddenPinSearchMatched && (
+              <div
+                data-testid="unread-filter-banner"
+                className="mb-2 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
+                style={{
+                  background: "var(--accent-soft)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                {layout.mode === "compact" ? (
+                  <button
+                    type="button"
+                    onClick={() => setFolderUnreadOnly(false)}
+                    title={t("unreadFilterShowAll")}
+                    className="flex w-full items-center justify-center py-0.5"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    <Filter className="h-4 w-4" />
+                  </button>
+                ) : (
+                  <>
+                    <div
+                      className="flex min-w-0 items-center gap-1.5 font-semibold"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      <Filter className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">
+                        {t("unreadFilterBanner", { count: activeFolderUnreadCount })}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setFolderUnreadOnly(false)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 font-medium transition hover:opacity-85"
+                      style={{ background: "var(--bg-panel-solid)", color: "var(--text-primary)" }}
+                    >
+                      <span>{t("unreadFilterShowAll")}</span>
+                      <X className="h-3 w-3" />
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+
           {(showTezaAiCard ||
             pendingAiApprovals.length > 0 ||
             aiIsStreaming ||
             aiUnreadCompletedCount > 0) &&
             (folder === "priority" || folder === "all") &&
-            !filterText.trim() && (
+            !filterText.trim() &&
+            (!folderUnreadOnly ||
+              pendingAiApprovals.length > 0 ||
+              aiUnreadCompletedCount > 0) && (
             layout.mode === "compact" ? (
               <button
                 type="button"
@@ -11145,7 +12106,10 @@ export default function App() {
             )
           )}
 
-          {(folder === "priority" || folder === "all") && !filterText.trim() && archivedThreads.length > 0 && (
+          {(folder === "priority" || folder === "all") &&
+            !filterText.trim() &&
+            !folderUnreadOnly &&
+            archivedThreads.length > 0 && (
             layout.mode === "compact" ? (
               <button
                 type="button"
@@ -11214,19 +12178,51 @@ export default function App() {
           )}
 
           {visibleThreads.length === 0 ? (
-            <div className="px-4 py-12 text-center text-[13px]" style={{ color: "var(--text-secondary)" }}>
-              {layout.mode === "compact"
-                ? t("emptyCompact")
-                : hiddenPinSearchMatched
-                  ? t("emptyHiddenThreads")
-                  : filterText.trim()
-                    ? t("emptySearch")
-                    : folder === "archived"
-                      ? t("emptyArchived")
-                      : folder === "low_priority"
-                        ? t("emptyLowPriority")
-                        : t("emptyThreads")}
-            </div>
+            folderUnreadOnly &&
+            canFilterCurrentFolderUnread &&
+            !filterText.trim() &&
+            !hiddenPinSearchMatched &&
+            layout.mode !== "compact" ? (
+              <div
+                data-testid="unread-filter-empty"
+                className="flex flex-col items-center gap-2 px-4 py-12 text-center"
+              >
+                <div
+                  className="flex h-10 w-10 items-center justify-center rounded-full"
+                  style={{ background: "var(--bg-surface)", color: "var(--accent)" }}
+                >
+                  <CheckCheck className="h-5 w-5" />
+                </div>
+                <div className="text-[13.5px] font-semibold" style={{ color: "var(--text-primary)" }}>
+                  {t("unreadFilterEmptyTitle")}
+                </div>
+                <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                  {t("unreadFilterEmptyDesc")}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setFolderUnreadOnly(false)}
+                  className="mt-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-85"
+                  style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                >
+                  {t("unreadFilterShowAll")}
+                </button>
+              </div>
+            ) : (
+              <div className="px-4 py-12 text-center text-[13px]" style={{ color: "var(--text-secondary)" }}>
+                {layout.mode === "compact"
+                  ? t("emptyCompact")
+                  : hiddenPinSearchMatched
+                    ? t("emptyHiddenThreads")
+                    : filterText.trim()
+                      ? t("emptySearch")
+                      : folder === "archived"
+                        ? t("emptyArchived")
+                        : folder === "low_priority"
+                          ? t("emptyLowPriority")
+                          : t("emptyThreads")}
+              </div>
+            )
           ) : (
             visibleThreads.slice(0, threadRenderLimit).map((thread) => {
               const active = !aiChatOpen && thread.id === selectedId;
@@ -11408,6 +12404,26 @@ export default function App() {
                             {t("archivedBadge")}
                           </span>
                         )}
+                        {(labelsByThreadId.get(thread.id) ?? []).slice(0, 2).map((lbl) => (
+                          <span
+                            key={lbl.id}
+                            title={lbl.name}
+                            className="inline-flex max-w-[78px] shrink-0 items-center gap-0.5 truncate rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
+                            style={{
+                              background: active
+                                ? "rgba(255,255,255,0.2)"
+                                : lbl.color
+                                  ? `${lbl.color}22`
+                                  : "var(--accent-soft)",
+                              color: active
+                                ? "var(--text-on-active)"
+                                : lbl.color || "var(--accent)",
+                            }}
+                          >
+                            <Tag className="h-2.5 w-2.5 shrink-0" />
+                            <span className="truncate">{lbl.name}</span>
+                          </span>
+                        ))}
                       </span>
                       <div
                         className="flex shrink-0 items-center gap-1 text-xs"
@@ -11444,39 +12460,50 @@ export default function App() {
                       </div>
                     </div>
                     <div className="mt-0.5 flex items-center justify-between gap-2">
-                      <span
-                        className={`truncate text-[13.5px] ${unread ? "font-medium" : ""}`}
-                        style={{
-                          color: active
-                            ? "var(--text-secondary-on-active)"
-                            : unread
-                              ? "var(--text-primary)"
-                              : "var(--text-secondary)",
-                        }}
-                      >
-                        {hasFailedOutbox ? (
-                          <>
-                            <span
-                              style={{
-                                color: active ? "var(--text-on-active)" : "var(--danger-text)",
-                                fontWeight: 600,
-                              }}
-                            >
-                              {t("sendFailedPrefix")}{" "}
-                            </span>
-                            {failedPreviewText || thread.last_preview || fallbackPreview}
-                          </>
-                        ) : draftText && !active ? (
-                          <>
-                            <span style={{ color: "var(--danger-text)", fontWeight: 600 }}>
-                              {t("draftPrefix")}{" "}
-                            </span>
-                            {draftText}
-                          </>
-                        ) : (
-                          thread.last_preview || fallbackPreview
-                        )}
-                      </span>
+                      {(() => {
+                        const typingLabel = formatTypingForThread(thread);
+                        return (
+                          <span
+                            className={`truncate text-[13.5px] ${typingLabel ? "font-medium italic" : unread ? "font-medium" : ""}`}
+                            style={{
+                              color: typingLabel
+                                ? active
+                                  ? "var(--text-on-active)"
+                                  : "var(--accent)"
+                                : active
+                                  ? "var(--text-secondary-on-active)"
+                                  : unread
+                                    ? "var(--text-primary)"
+                                    : "var(--text-secondary)",
+                            }}
+                          >
+                            {typingLabel ? (
+                              typingLabel
+                            ) : hasFailedOutbox ? (
+                              <>
+                                <span
+                                  style={{
+                                    color: active ? "var(--text-on-active)" : "var(--danger-text)",
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  {t("sendFailedPrefix")}{" "}
+                                </span>
+                                {failedPreviewText || thread.last_preview || fallbackPreview}
+                              </>
+                            ) : draftText && !active ? (
+                              <>
+                                <span style={{ color: "var(--danger-text)", fontWeight: 600 }}>
+                                  {t("draftPrefix")}{" "}
+                                </span>
+                                {draftText}
+                              </>
+                            ) : (
+                              thread.last_preview || fallbackPreview
+                            )}
+                          </span>
+                        );
+                      })()}
                       <div className="flex shrink-0 items-center gap-1">
                         {hasFailedOutbox && (
                           <span
@@ -11861,21 +12888,33 @@ export default function App() {
                       </button>
                     )}
                   </div>
-                  <p className="text-[13px]" style={{ color: "var(--text-secondary)" }}>
-                    {activeThread.kind === "group"
-                      ? (() => {
-                          const cnt =
-                            activeThreadDetails?.total_members ||
-                            groupMembersCache[activeThread.id]?.length ||
-                            0;
-                          return cnt > 0
-                            ? t("groupMembersLine", { count: cnt })
-                            : t("groupChatLabel");
-                        })()
-                      : activeThread.kind === "cloud"
-                        ? t("myCloudShort")
-                        : t("directChatLabel")}
-                  </p>
+                  {(() => {
+                    const activeTypingLabel = formatTypingForThread(activeThread);
+                    return (
+                      <p
+                        className={`text-[13px] ${activeTypingLabel ? "font-medium italic" : ""}`}
+                        style={{
+                          color: activeTypingLabel ? "var(--accent)" : "var(--text-secondary)",
+                        }}
+                      >
+                        {activeTypingLabel
+                          ? activeTypingLabel
+                          : activeThread.kind === "group"
+                            ? (() => {
+                                const cnt =
+                                  activeThreadDetails?.total_members ||
+                                  groupMembersCache[activeThread.id]?.length ||
+                                  0;
+                                return cnt > 0
+                                  ? t("groupMembersLine", { count: cnt })
+                                  : t("groupChatLabel");
+                              })()
+                            : activeThread.kind === "cloud"
+                              ? t("myCloudShort")
+                              : t("directChatLabel")}
+                      </p>
+                    );
+                  })()}
                 </div>
               </div>
               <div className="flex items-center gap-2">
@@ -12126,77 +13165,174 @@ export default function App() {
 
             {inChatSearchOpen && (
               <div
-                className="flex shrink-0 items-center gap-2 px-4 py-2 text-[13.5px]"
+                className="flex shrink-0 flex-col gap-1.5 px-4 py-2 text-[13.5px]"
                 style={{
                   background: "var(--bg-surface)",
                   borderBottom: "1px solid var(--border-subtle)",
                 }}
               >
-                <Search className="h-4 w-4 shrink-0" style={{ color: "var(--text-secondary)" }} />
-                <input
-                  ref={inChatSearchInputRef}
-                  value={inChatSearchQuery}
-                  onChange={(e) => {
-                    setInChatSearchQuery(e.target.value);
-                    setInChatMatchIdx(0);
-                  }}
-                  onKeyDown={(e) => {
-                    if (isImeComposingEvent(e)) return;
-                    if (e.key === "Escape") {
-                      e.preventDefault();
-                      setInChatSearchOpen(false);
-                      setInChatSearchQuery("");
-                    } else if (e.key === "Enter" && inChatMatches.length > 0) {
-                      e.preventDefault();
-                      setInChatMatchIdx((i) =>
-                        e.shiftKey
-                          ? (i - 1 + inChatMatches.length) % inChatMatches.length
-                          : (i + 1) % inChatMatches.length,
-                      );
+                <div className="flex items-center gap-2">
+                  <Search className="h-4 w-4 shrink-0" style={{ color: "var(--text-secondary)" }} />
+                  <input
+                    ref={inChatSearchInputRef}
+                    value={inChatSearchQuery}
+                    onChange={(e) => {
+                      setInChatSearchQuery(e.target.value);
+                      setInChatMatchIdx(0);
+                    }}
+                    onKeyDown={(e) => {
+                      if (isImeComposingEvent(e)) return;
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        setInChatSearchOpen(false);
+                        setInChatSearchQuery("");
+                      } else if (e.key === "Enter" && inChatMatches.length > 0) {
+                        e.preventDefault();
+                        setInChatMatchIdx((i) =>
+                          e.shiftKey
+                            ? (i - 1 + inChatMatches.length) % inChatMatches.length
+                            : (i + 1) % inChatMatches.length,
+                        );
+                      }
+                    }}
+                    placeholder={t("searchInChatPlaceholder")}
+                    className="min-w-0 flex-1 bg-transparent text-[14px] outline-none"
+                  />
+                  {inChatSearchBusy && (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin opacity-70" />
+                  )}
+                  {hasInChatSearchCriteria && (
+                    <span className="shrink-0 text-xs font-mono" style={{ color: "var(--text-secondary)" }}>
+                      {inChatMatches.length > 0
+                        ? `${Math.min(inChatMatchIdx, inChatMatches.length - 1) + 1}/${inChatMatches.length}`
+                        : "0/0"}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={inChatMatches.length === 0}
+                    onClick={() =>
+                      setInChatMatchIdx(
+                        (i) => (i - 1 + inChatMatches.length) % inChatMatches.length,
+                      )
                     }
-                  }}
-                  placeholder={t("searchInChatPlaceholder")}
-                  className="min-w-0 flex-1 bg-transparent text-[14px] outline-none"
-                />
-                {inChatSearchQuery.trim() && (
-                  <span className="shrink-0 text-xs font-mono" style={{ color: "var(--text-secondary)" }}>
-                    {inChatMatches.length > 0
-                      ? `${Math.min(inChatMatchIdx, inChatMatches.length - 1) + 1}/${inChatMatches.length}`
-                      : "0/0"}
-                  </span>
-                )}
-                <button
-                  type="button"
-                  disabled={inChatMatches.length === 0}
-                  onClick={() =>
-                    setInChatMatchIdx(
-                      (i) => (i - 1 + inChatMatches.length) % inChatMatches.length,
-                    )
-                  }
-                  title="Kết quả trước"
-                  className="hover-menu rounded p-1 disabled:opacity-35"
-                >
-                  <ChevronUp className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  disabled={inChatMatches.length === 0}
-                  onClick={() =>
-                    setInChatMatchIdx((i) => (i + 1) % inChatMatches.length)
-                  }
-                  title="Kết quả sau"
-                  className="hover-menu rounded p-1 disabled:opacity-35"
-                >
-                  <ChevronDown className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setInChatSearchOpen(false)}
-                  title="Đóng tìm kiếm (Esc)"
-                  className="hover-menu rounded p-1"
-                >
-                  <X className="h-4 w-4" />
-                </button>
+                    title="Kết quả trước"
+                    className="hover-menu rounded p-1 disabled:opacity-35"
+                  >
+                    <ChevronUp className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={inChatMatches.length === 0}
+                    onClick={() =>
+                      setInChatMatchIdx((i) => (i + 1) % inChatMatches.length)
+                    }
+                    title="Kết quả sau"
+                    className="hover-menu rounded p-1 disabled:opacity-35"
+                  >
+                    <ChevronDown className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInChatSearchOpen(false)}
+                    title="Đóng tìm kiếm (Esc)"
+                    className="hover-menu rounded p-1"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <select
+                    value={inChatSearchSender}
+                    onChange={(e) => {
+                      setInChatSearchSender(e.target.value);
+                      setInChatMatchIdx(0);
+                    }}
+                    className="max-w-[160px] rounded-md px-2 py-1 text-xs outline-none"
+                    style={{
+                      background: "var(--bg-panel-solid)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <option value="">{t("searchFilterAllSenders")}</option>
+                    {inChatSenderOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.name}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="date"
+                    value={inChatSearchFromDate}
+                    onChange={(e) => {
+                      setInChatSearchFromDate(e.target.value);
+                      setInChatMatchIdx(0);
+                    }}
+                    title={t("searchFilterFromDate")}
+                    aria-label={t("searchFilterFromDate")}
+                    className="rounded-md px-1.5 py-0.5 text-xs outline-none"
+                    style={{
+                      background: "var(--bg-panel-solid)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }}
+                  />
+                  <span className="opacity-50">–</span>
+                  <input
+                    type="date"
+                    value={inChatSearchToDate}
+                    onChange={(e) => {
+                      setInChatSearchToDate(e.target.value);
+                      setInChatMatchIdx(0);
+                    }}
+                    title={t("searchFilterToDate")}
+                    aria-label={t("searchFilterToDate")}
+                    className="rounded-md px-1.5 py-0.5 text-xs outline-none"
+                    style={{
+                      background: "var(--bg-panel-solid)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInChatSearchUrgentOnly((v) => !v);
+                      setInChatMatchIdx(0);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition"
+                    style={{
+                      background: inChatSearchUrgentOnly
+                        ? "rgba(239,68,68,0.16)"
+                        : "var(--bg-panel-solid)",
+                      border: "1px solid var(--border-subtle)",
+                      color: inChatSearchUrgentOnly ? "#ef4444" : "var(--text-secondary)",
+                    }}
+                  >
+                    <AlertCircle className="h-3 w-3" />
+                    <span>{t("searchFilterUrgentOnly")}</span>
+                  </button>
+                  {(inChatSearchSender ||
+                    inChatSearchFromDate ||
+                    inChatSearchToDate ||
+                    inChatSearchUrgentOnly) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInChatSearchSender("");
+                        setInChatSearchFromDate("");
+                        setInChatSearchToDate("");
+                        setInChatSearchUrgentOnly(false);
+                        setInChatMatchIdx(0);
+                      }}
+                      className="rounded-md px-2 py-1 text-xs font-medium hover:underline"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      {t("searchFilterClear")}
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -12554,7 +13690,15 @@ export default function App() {
                 onSendVoice={handleSendVoice}
                 onCancelReply={() => setReplyTo(null)}
                 onSendText={handleSendText}
-                onSendAttachment={handleSendAttachment}
+                onSendLink={handleSendLink}
+                onSendAttachment={(att, caption, album) =>
+                  handleSendAttachment(att, caption, { album })
+                }
+                onTypingActivity={
+                  activeThread.kind !== "cloud"
+                    ? () => void bridge.sendTyping(activeThread.id)
+                    : undefined
+                }
                 onBuzz={handleSendBuzz}
                 onOpenReminder={
                   activeThread.kind !== "cloud" ? () => setCreateReminderOpen(true) : undefined
@@ -12779,7 +13923,65 @@ export default function App() {
                 size="lg"
               />
             )}
-            <div className="mt-2 text-[15.5px] font-semibold">{activeThread.title}</div>
+            {aliasEditing && activeThread.kind === "direct" ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleSaveAlias();
+                }}
+                className="mt-2 flex w-full items-center gap-1.5"
+              >
+                <input
+                  value={aliasDraft}
+                  onChange={(e) => setAliasDraft(e.target.value)}
+                  placeholder={t("contactAliasPlaceholder")}
+                  disabled={aliasSaving}
+                  autoFocus
+                  className="min-w-0 flex-1 rounded-lg px-2.5 py-1 text-xs outline-none"
+                  style={{
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                />
+                <button
+                  type="submit"
+                  disabled={aliasSaving}
+                  className="rounded-lg px-2 py-1 text-xs font-semibold transition hover:opacity-85 disabled:opacity-50"
+                  style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                >
+                  {aliasSaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  disabled={aliasSaving}
+                  onClick={() => setAliasEditing(false)}
+                  className="rounded-lg p-1 text-xs transition hover:opacity-85"
+                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </form>
+            ) : (
+              <div className="mt-2 flex items-center justify-center gap-1.5">
+                <div className="text-[15.5px] font-semibold">{activeThread.title}</div>
+                {activeThread.kind === "direct" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAliasDraft(activeThread.title);
+                      setAliasEditing(true);
+                    }}
+                    title={t("contactAliasEditBtn")}
+                    aria-label={t("contactAliasEditBtn")}
+                    className="hover-menu rounded-md p-1 transition"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
             <div className="text-[13px]" style={{ color: "var(--text-secondary)" }}>
               {activeThread.kind === "group"
                 ? activeThreadDetails?.total_members
@@ -13193,7 +14395,7 @@ export default function App() {
                   }}
                 >
                   <ImageIcon className="h-3.5 w-3.5" />
-                  {t("tabMedia", { count: activeThreadDetails?.media_items.length ?? 0 })}
+                  {t("tabMedia", { count: drawerMediaItems.length })}
                 </button>
                 <button
                   type="button"
@@ -13205,7 +14407,7 @@ export default function App() {
                   }}
                 >
                   <FileText className="h-3.5 w-3.5" />
-                  {t("tabFiles", { count: activeThreadDetails?.file_items.length ?? 0 })}
+                  {t("tabFiles", { count: drawerFileItems.length })}
                 </button>
                 <button
                   type="button"
@@ -13217,21 +14419,44 @@ export default function App() {
                   }}
                 >
                   <Link2 className="h-3.5 w-3.5" />
-                  {t("tabLinks", { count: activeThreadDetails?.link_items?.length ?? 0 })}
+                  {t("tabLinks", { count: drawerLinkItems.length })}
                 </button>
               </div>
 
+              <div
+                className="mb-2 flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs"
+                style={{ background: "var(--bg-surface)" }}
+              >
+                <Search className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                <input
+                  value={drawerMediaQuery}
+                  onChange={(e) => setDrawerMediaQuery(e.target.value)}
+                  placeholder={t("mediaStoreSearchPlaceholder")}
+                  className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+                />
+                {drawerMediaQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setDrawerMediaQuery("")}
+                    className="rounded p-0.5 opacity-60 hover:opacity-100"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+
               {detailsTab === "media" ? (
-                activeThreadDetails && activeThreadDetails.media_items.length > 0 ? (
+                drawerMediaItems.length > 0 ? (
                   <div>
                   <div className="grid grid-cols-3 gap-1.5">
-                    {activeThreadDetails.media_items.slice(0, drawerLimits.media).map((item) => {
+                    {drawerMediaItems.slice(0, drawerLimits.media).map((item) => {
                       const tLower = item.msg_type.toLowerCase();
                       const isVid =
                         tLower.includes("video") ||
-                        tLower === "4" ||
+                        tLower === "18" ||
                         tLower === "44" ||
                         /\.(mp4|mov|webm)(\?|$)/i.test(item.attachment_url || "");
+                      const durLabel = isVid ? formatMediaDuration(item.duration_ms) : "";
                       return (
                         <button
                           key={item.msg_id}
@@ -13257,13 +14482,30 @@ export default function App() {
                           className="relative aspect-square overflow-hidden rounded-lg bg-black/25"
                         >
                           {isVid ? (
-                            <div className="flex h-full w-full flex-col items-center justify-center gap-1 bg-slate-900/80 p-1 text-white">
-                              <span className="flex h-8 w-8 items-center justify-center rounded-full bg-white/20">
+                            <div className="relative flex h-full w-full flex-col items-center justify-center gap-1 bg-slate-900/80 p-1 text-white">
+                              {item.thumb_url && (
+                                <RelayImage
+                                  src={item.thumb_url}
+                                  threadId={item.thread_id}
+                                  msgId={item.msg_id}
+                                  alt={item.attachment_name || "Video"}
+                                  referrerPolicy="no-referrer"
+                                  className="absolute inset-0 h-full w-full object-cover opacity-80"
+                                  loading="lazy"
+                                />
+                              )}
+                              <span className="relative z-10 flex h-8 w-8 items-center justify-center rounded-full bg-black/50">
                                 <Play className="h-4 w-4 fill-white" />
                               </span>
-                              <span className="max-w-full truncate text-[10px] opacity-80">
-                                {item.attachment_name || "Video"}
-                              </span>
+                              {durLabel ? (
+                                <span className="absolute bottom-1 right-1 z-10 rounded bg-black/70 px-1 py-0.5 text-[9.5px] font-semibold">
+                                  {durLabel}
+                                </span>
+                              ) : (
+                                <span className="relative z-10 max-w-full truncate text-[10px] opacity-85">
+                                  {item.attachment_name || "Video"}
+                                </span>
+                              )}
                             </div>
                           ) : (
                             item.attachment_url && (
@@ -13282,7 +14524,7 @@ export default function App() {
                       );
                     })}
                   </div>
-                  {activeThreadDetails.media_items.length > drawerLimits.media && (
+                  {drawerMediaItems.length > drawerLimits.media && (
                     <button
                       type="button"
                       onClick={() =>
@@ -13292,18 +14534,20 @@ export default function App() {
                       style={{ color: "var(--accent)", background: "var(--bg-surface)" }}
                     >
                       {t("drawerShowMoreBtn", {
-                        count: activeThreadDetails.media_items.length - drawerLimits.media,
+                        count: drawerMediaItems.length - drawerLimits.media,
                       })}
                     </button>
                   )}
                   </div>
                 ) : (
-                  <div className="py-4 text-center text-xs opacity-60">{t("noMediaYet")}</div>
+                  <div className="py-4 text-center text-xs opacity-60">
+                    {drawerMediaQuery.trim() ? t("mediaStoreEmpty") : t("noMediaYet")}
+                  </div>
                 )
               ) : detailsTab === "files" ? (
-                activeThreadDetails && activeThreadDetails.file_items.length > 0 ? (
+                drawerFileItems.length > 0 ? (
                 <div className="space-y-1.5">
-                  {activeThreadDetails.file_items.slice(0, drawerLimits.files).map((item) => {
+                  {drawerFileItems.slice(0, drawerLimits.files).map((item) => {
                     const drawerAction = classifyDrawerFileAction(item);
                     const normalizedUrl = normalizeMediaRequestUrl(item.attachment_url);
                     return (
@@ -13347,7 +14591,7 @@ export default function App() {
                       </button>
                     );
                   })}
-                  {activeThreadDetails.file_items.length > drawerLimits.files && (
+                  {drawerFileItems.length > drawerLimits.files && (
                     <button
                       type="button"
                       onClick={() =>
@@ -13357,18 +14601,23 @@ export default function App() {
                       style={{ color: "var(--accent)", background: "var(--bg-surface)" }}
                     >
                       {t("drawerShowMoreBtn", {
-                        count: activeThreadDetails.file_items.length - drawerLimits.files,
+                        count: drawerFileItems.length - drawerLimits.files,
                       })}
                     </button>
                   )}
                 </div>
                 ) : (
-                  <div className="py-4 text-center text-xs opacity-60">{t("noFilesYet")}</div>
+                  <div className="py-4 text-center text-xs opacity-60">
+                    {drawerMediaQuery.trim() ? t("mediaStoreEmpty") : t("noFilesYet")}
+                  </div>
                 )
-              ) : activeThreadDetails && (activeThreadDetails.link_items?.length ?? 0) > 0 ? (
+              ) : drawerLinkItems.length > 0 ? (
                 <div className="space-y-1.5">
-                  {activeThreadDetails.link_items.slice(0, drawerLimits.links).map((item) => {
-                    const url = extractFirstUrl(item.text) || extractFirstUrl(item.attachment_name || "");
+                  {drawerLinkItems.slice(0, drawerLimits.links).map((item) => {
+                    const url =
+                      extractFirstUrl(item.text) ||
+                      extractFirstUrl(item.attachment_url || "") ||
+                      extractFirstUrl(item.attachment_name || "");
                     return (
                       <div
                         key={item.msg_id}
@@ -13382,7 +14631,7 @@ export default function App() {
                           className="min-w-0 flex-1 text-left transition hover:opacity-85"
                         >
                           <div className="truncate font-medium" style={{ color: "var(--accent)" }}>
-                            {url || item.text}
+                            {item.attachment_name || url || item.text}
                           </div>
                           <div className="truncate text-[11px] opacity-75">
                             {item.sender_name || t("msgFallbackLabel")} · {formatThreadTime(item.ts, lang)}
@@ -13407,7 +14656,7 @@ export default function App() {
                       </div>
                     );
                   })}
-                  {activeThreadDetails.link_items.length > drawerLimits.links && (
+                  {drawerLinkItems.length > drawerLimits.links && (
                     <button
                       type="button"
                       onClick={() =>
@@ -13417,14 +14666,38 @@ export default function App() {
                       style={{ color: "var(--accent)", background: "var(--bg-surface)" }}
                     >
                       {t("drawerShowMoreBtn", {
-                        count: activeThreadDetails.link_items.length - drawerLimits.links,
+                        count: drawerLinkItems.length - drawerLimits.links,
                       })}
                     </button>
                   )}
                 </div>
               ) : (
-                <div className="py-4 text-center text-xs opacity-60">{t("noLinksYet")}</div>
+                <div className="py-4 text-center text-xs opacity-60">
+                  {drawerMediaQuery.trim() ? t("mediaStoreEmpty") : t("noLinksYet")}
+                </div>
               )}
+
+              {(activeThread.kind === "group" || activeThread.kind === "cloud") &&
+                serverMediaStore.threadId === activeThread.id &&
+                serverMediaStore.tab === detailsTab &&
+                (serverMediaStore.loading || serverMediaStore.hasMore) && (
+                  <button
+                    type="button"
+                    disabled={serverMediaStore.loading}
+                    onClick={handleLoadMoreMediaStore}
+                    className="hover-surface mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-center text-xs font-medium transition disabled:opacity-60"
+                    style={{ color: "var(--accent)", background: "var(--bg-surface)" }}
+                  >
+                    {serverMediaStore.loading ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>{t("mediaStoreLoading")}</span>
+                      </>
+                    ) : (
+                      <span>{t("mediaStoreLoadMore")}</span>
+                    )}
+                  </button>
+                )}
             </div>
           </div>
 
@@ -13934,32 +15207,88 @@ export default function App() {
             onForwardTo={async (targetThreadIds, msgs) => {
               try {
                 let forwardedCount = 0;
+                const succeededTargets = new Set<string>();
                 let refreshedActive = false;
-                for (const targetThreadId of targetThreadIds) {
-                  let forwardedAnyForTarget = false;
+                let lastForwardErr: unknown = null;
+                if (targetThreadIds.length > 1) {
                   for (const msg of msgs) {
                     if (msg.is_recalled) continue;
-                    const sent = await bridge.forwardMessage(
-                      msg.thread_id || selectedIdRef.current || selectedId || "",
-                      msg.msg_id,
-                      targetThreadId,
-                      {
-                        text: msg.text,
-                        msgType: msg.msg_type,
-                        attachmentUrl: msg.attachment_url,
-                        attachmentName: msg.attachment_name,
-                      },
+                    const srcTid = msg.thread_id || selectedIdRef.current || selectedId || "";
+                    const batchSucceededTids = new Set<string>();
+                    try {
+                      const batchSent = await bridge.forwardMessageBatch(
+                        srcTid,
+                        msg.msg_id,
+                        targetThreadIds,
+                      );
+                      for (const sent of batchSent) {
+                        batchSucceededTids.add(sent.thread_id);
+                        succeededTargets.add(sent.thread_id);
+                        forwardedCount += 1;
+                        setThreads((prev) => bumpThreadList(prev, sent, false));
+                        if (sent.thread_id === selectedIdRef.current) {
+                          setMessages((prev) => upsertMsg(prev, sent));
+                          refreshedActive = true;
+                        }
+                      }
+                    } catch (err) {
+                      lastForwardErr = err;
+                    }
+                    // Fall back ONLY for targets missing from `batchSent` (never silently drop partial failures).
+                    const missingTargets = targetThreadIds.filter(
+                      (tid) => !batchSucceededTids.has(tid),
                     );
-                    forwardedAnyForTarget = true;
-                    forwardedCount += 1;
-                    setThreads((prev) => bumpThreadList(prev, sent, false));
-                    if (targetThreadId === selectedIdRef.current) {
-                      setMessages((prev) => upsertMsg(prev, sent));
+                    for (const targetThreadId of missingTargets) {
+                      try {
+                        const sent = await bridge.forwardMessage(srcTid, msg.msg_id, targetThreadId, {
+                          text: msg.text,
+                          msgType: msg.msg_type,
+                          attachmentUrl: msg.attachment_url,
+                          attachmentName: msg.attachment_name,
+                        });
+                        succeededTargets.add(targetThreadId);
+                        forwardedCount += 1;
+                        setThreads((prev) => bumpThreadList(prev, sent, false));
+                        if (targetThreadId === selectedIdRef.current) {
+                          setMessages((prev) => upsertMsg(prev, sent));
+                          refreshedActive = true;
+                        }
+                      } catch (err) {
+                        lastForwardErr = err;
+                      }
                     }
                   }
-                  if (forwardedAnyForTarget && targetThreadId === selectedIdRef.current) {
-                    refreshedActive = true;
+                } else {
+                  for (const targetThreadId of targetThreadIds) {
+                    let forwardedAnyForTarget = false;
+                    for (const msg of msgs) {
+                      if (msg.is_recalled) continue;
+                      const sent = await bridge.forwardMessage(
+                        msg.thread_id || selectedIdRef.current || selectedId || "",
+                        msg.msg_id,
+                        targetThreadId,
+                        {
+                          text: msg.text,
+                          msgType: msg.msg_type,
+                          attachmentUrl: msg.attachment_url,
+                          attachmentName: msg.attachment_name,
+                        },
+                      );
+                      forwardedAnyForTarget = true;
+                      succeededTargets.add(targetThreadId);
+                      forwardedCount += 1;
+                      setThreads((prev) => bumpThreadList(prev, sent, false));
+                      if (targetThreadId === selectedIdRef.current) {
+                        setMessages((prev) => upsertMsg(prev, sent));
+                      }
+                    }
+                    if (forwardedAnyForTarget && targetThreadId === selectedIdRef.current) {
+                      refreshedActive = true;
+                    }
                   }
+                }
+                if (forwardedCount === 0) {
+                  throw lastForwardErr ?? new Error("Chuyển tiếp tin nhắn thất bại");
                 }
                 if (refreshedActive) {
                   setDetailsRefreshTick((n) => n + 1);
@@ -13967,11 +15296,14 @@ export default function App() {
                 }
                 setSelectMode(false);
                 setSelectedMsgIds(new Set());
-                if (forwardedCount > 0) {
-                  showSocialNotice(
-                    tRef.current("forwardSuccessToast", { count: targetThreadIds.length }),
-                    "success",
-                  );
+                showSocialNotice(
+                  tRef.current("forwardSuccessToast", {
+                    count: Math.max(1, succeededTargets.size),
+                  }),
+                  "success",
+                );
+                if (lastForwardErr && succeededTargets.size < targetThreadIds.length) {
+                  showError(lastForwardErr);
                 }
                 return true;
               } catch (err) {
@@ -14151,6 +15483,77 @@ export default function App() {
                   <LogOut className="h-3.5 w-3.5" />
                 )}
                 <span>{t("groupLeaveBtn")}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteForEveryoneTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+          onClick={() => {
+            if (!deleteForEveryoneBusy) {
+              setDeleteForEveryoneTarget(null);
+            }
+          }}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-2xl p-5 shadow-2xl"
+            style={{
+              background: "var(--bg-panel-solid)",
+              border: "1px solid var(--border-subtle)",
+              color: "var(--text-primary)",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2 font-semibold">
+                <Trash2 className="h-4 w-4 shrink-0 text-rose-500" />
+                <span className="truncate text-[15px]">{t("deleteForEveryone")}</span>
+              </div>
+              <button
+                type="button"
+                disabled={deleteForEveryoneBusy}
+                onClick={() => setDeleteForEveryoneTarget(null)}
+                className="hover-menu rounded-lg p-1 transition disabled:opacity-50"
+                style={{ color: "var(--text-secondary)" }}
+                title={t("close")}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="mt-3 text-[13px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              {t("deleteForEveryoneConfirm")}
+            </p>
+
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleteForEveryoneBusy}
+                onClick={() => setDeleteForEveryoneTarget(null)}
+                className="hover-menu rounded-xl px-4 py-2 text-xs font-medium transition disabled:opacity-50"
+                style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}
+              >
+                {t("socialCancelBtn")}
+              </button>
+              <button
+                type="button"
+                disabled={deleteForEveryoneBusy}
+                onClick={() => void handleConfirmDeleteForEveryone()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-rose-500 disabled:opacity-50"
+              >
+                {deleteForEveryoneBusy ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {deleteForEveryoneBusy ? t("deleteThreadDeletingBtn") : t("deleteForEveryone")}
+                </span>
               </button>
             </div>
           </div>

@@ -799,6 +799,11 @@ pub const DEFAULT_SHAREFILE_MAX_FILE: usize = 10;
 pub const DEFAULT_MAX_SIZE_PHOTO_MB: u64 = 10;
 pub const MIN_MAX_SIZE_PHOTO_MB: u64 = 1;
 pub const MAX_MAX_SIZE_PHOTO_MB: u64 = 100;
+pub const DEFAULT_TIME_UNDOMSG_SECS: u64 = 86_400;
+
+fn default_time_undomsg_secs() -> u64 {
+    DEFAULT_TIME_UNDOMSG_SECS
+}
 
 fn default_sharefile_max_size_mb() -> u64 {
     DEFAULT_SHAREFILE_MAX_SIZE_MB
@@ -867,6 +872,8 @@ pub struct ShareFileLimits {
     pub max_size_photo_mb: u64,
     #[serde(default)]
     pub enable_new_endpoint_upload_photo: bool,
+    #[serde(default = "default_time_undomsg_secs")]
+    pub time_undomsg_secs: u64,
 }
 
 impl Default for ShareFileLimits {
@@ -878,6 +885,7 @@ impl Default for ShareFileLimits {
             restricted_ext: Vec::new(),
             max_size_photo_mb: DEFAULT_MAX_SIZE_PHOTO_MB,
             enable_new_endpoint_upload_photo: false,
+            time_undomsg_secs: DEFAULT_TIME_UNDOMSG_SECS,
         }
     }
 }
@@ -898,6 +906,15 @@ impl ShareFileLimits {
     pub fn effective_max_size_photo_mb(&self) -> u64 {
         self.max_size_photo_mb
             .clamp(MIN_MAX_SIZE_PHOTO_MB, MAX_MAX_SIZE_PHOTO_MB)
+    }
+
+    /// Message recall window in seconds (`settings.chat.time_undomsg`, default 24h = 86,400s).
+    pub fn effective_time_undomsg_secs(&self) -> u64 {
+        if self.time_undomsg_secs == 0 {
+            DEFAULT_TIME_UNDOMSG_SECS
+        } else {
+            self.time_undomsg_secs
+        }
     }
 
     /// Effective upload chunk size in bytes, clamped to `64_000..=8 MiB`.
@@ -941,6 +958,11 @@ impl ShareFileLimits {
             restricted_ext,
             max_size_photo_mb: self.effective_max_size_photo_mb(),
             enable_new_endpoint_upload_photo: self.enable_new_endpoint_upload_photo,
+            time_undomsg_secs: if self.time_undomsg_secs == 0 {
+                DEFAULT_TIME_UNDOMSG_SECS
+            } else {
+                self.time_undomsg_secs
+            },
         }
     }
 
@@ -1091,6 +1113,38 @@ impl ShareFileLimits {
                 .and_then(parse_bool_flag)
             {
                 self.enable_new_endpoint_upload_photo = enabled;
+                applied = true;
+            }
+        }
+
+        let chat_cfg_val = settings_objs
+            .iter()
+            .find_map(|settings| {
+                settings
+                    .get("chat")
+                    .and_then(parse_json_object_or_str)
+                    .map(std::borrow::Cow::into_owned)
+            })
+            .or_else(|| {
+                features_obj.as_ref().and_then(|features| {
+                    features
+                        .get("chat")
+                        .and_then(parse_json_object_or_str)
+                        .map(std::borrow::Cow::into_owned)
+                })
+            })
+            .or_else(|| {
+                data.get("chat")
+                    .and_then(parse_json_object_or_str)
+                    .map(std::borrow::Cow::into_owned)
+            });
+
+        if let Some(chat_cfg) = chat_cfg_val {
+            if let Some(secs) = chat_cfg
+                .get("time_undomsg")
+                .and_then(parse_positive_u64)
+            {
+                self.time_undomsg_secs = secs;
                 applied = true;
             }
         }
@@ -4017,6 +4071,7 @@ mod tests {
             restricted_ext: vec![".EXE".into(), "  .bat ".into(), "exe".into(), ".".into()],
             max_size_photo_mb: 0,
             enable_new_endpoint_upload_photo: false,
+            time_undomsg_secs: 0,
         };
         assert_eq!(low.max_bytes(), 1024 * 1024);
         assert_eq!(low.effective_chunk_size(), 64_000);
@@ -4036,6 +4091,7 @@ mod tests {
             restricted_ext: Vec::new(),
             max_size_photo_mb: 500,
             enable_new_endpoint_upload_photo: true,
+            time_undomsg_secs: DEFAULT_TIME_UNDOMSG_SECS,
         };
         assert_eq!(high.max_bytes(), 1024 * 1024 * 1024);
         assert_eq!(high.effective_chunk_size(), 8_388_608);

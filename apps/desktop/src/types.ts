@@ -45,6 +45,7 @@ export interface PollOptionDto {
   content: string;
   votes: number;
   voted: boolean;
+  voters?: string[];
 }
 
 export interface PollDto {
@@ -137,6 +138,10 @@ export interface GroupSettingsDto {
   lock_create_poll: boolean;
   lock_send_msg: boolean;
   lock_view_member: boolean;
+  bann_feature?: number;
+  dirty_media?: number;
+  ban_duration?: number;
+  blocked_members?: string[];
 }
 
 export interface ThreadDetailsDto {
@@ -219,6 +224,70 @@ export interface ReactionSummary {
   me: boolean;
 }
 
+export interface MessageMention {
+  uid: string;
+  pos: number;
+  len: number;
+  type?: number;
+}
+
+export interface ReactionActorSummary {
+  actor_id: string;
+  emoji: string;
+  count: number;
+  me: boolean;
+}
+
+export interface LinkPreviewDto {
+  href: string;
+  src: string;
+  title: string;
+  desc: string;
+  thumb: string;
+  media_json: string;
+  link_type: number;
+}
+
+export interface TypingEventDto {
+  thread_id: string;
+  sender_id: string;
+  ts: number;
+  is_pc: boolean;
+  action: string;
+}
+
+export interface PhotoAlbumBundle {
+  group_layout_id: string;
+  total_item_in_group: number;
+  id_in_group: number;
+  is_group_layout: boolean;
+}
+
+export interface MediaStoreItemDto {
+  id: string;
+  global_msg_id: string;
+  client_msg_id: string;
+  thread_id: string;
+  owner_id: string;
+  media_type: string;
+  sub_type: number;
+  src_url: string;
+  thumb_url: string;
+  file_name: string;
+  title: string;
+  file_size: number;
+  duration_ms?: number | null;
+  width?: number | null;
+  height?: number | null;
+  ts: number;
+}
+
+export interface MediaStorePageDto {
+  items: MediaStoreItemDto[];
+  has_more: boolean;
+  last_id: string | null;
+}
+
 export interface MessageDto {
   msg_id: string;
   cli_msg_id?: string | null;
@@ -235,6 +304,12 @@ export interface MessageDto {
   reactions: ReactionSummary[];
   attachment_url: string | null;
   attachment_name: string | null;
+  mentions?: MessageMention[];
+  group_layout_id?: string | null;
+  urgency?: number;
+  duration_ms?: number | null;
+  thumb_url?: string | null;
+  reaction_actors?: ReactionActorSummary[];
   is_live?: boolean;
   suppress_unread?: boolean;
   send_status?: "sending" | "failed";

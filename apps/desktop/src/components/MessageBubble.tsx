@@ -8,6 +8,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  AlertTriangle,
   Ban,
   BarChart3,
   CalendarClock,
@@ -44,12 +45,13 @@ import {
   Search,
   Trash2,
   User,
+  Users,
   Video,
   X,
   Zap,
 } from "lucide-react";
 import { bridge } from "../bridge";
-import type { ConnectionStatus, MessageDto, PollDto, ThreadKind } from "../types";
+import type { ConnectionStatus, MessageDto, MessageMention, PollDto, ThreadKind } from "../types";
 import { useI18n } from "../i18n";
 import {
   extractStickerIdentity,
@@ -114,8 +116,11 @@ import {
   type PointLike,
   type PopoverLayout,
 } from "../utils/reactionPicker";
-import { RelayAudio, RelayImage, RelayVideo } from "./RelayImage";
+import { RelayImage, RelayVideo } from "./RelayImage";
 import { ThreadAvatar } from "./ThreadAvatar";
+import { VoiceWaveformPlayer } from "./VoiceWaveformPlayer";
+import { DEFAULT_TIME_UNDOMSG_SECS } from "../utils/uploadLimits";
+import { formatMediaDuration } from "../utils/videoMeta";
 
 export interface MessageTranslationState {
   text?: string;
@@ -147,8 +152,12 @@ interface Props {
   onTogglePin?: (msg: MessageDto) => void;
   onReply: (msg: MessageDto) => void;
   onReact: (msg: MessageDto, emoji: string) => void;
+  onTapReaction?: (msg: MessageDto, emoji: string) => void;
   onRecall: (msg: MessageDto) => void;
   onDeleteLocal: (msg: MessageDto) => void;
+  onDeleteForEveryone?: (msg: MessageDto) => void;
+  canDeleteForEveryone?: boolean;
+  timeUndoMsgSecs?: number;
   onJumpToMsg: (msgId: string) => void;
   onOpenImage: (url: string, title: string, opts?: { threadId?: string; msgId?: string }) => void;
   onOpenVideoPip?: (opts: {
@@ -260,7 +269,7 @@ function isStickerMessage(msg: MessageDto, normalizedUrl: string): boolean {
   const t = msg.msg_type.toLowerCase();
   return (
     !!normalizedUrl &&
-    (t.includes("sticker") || t === "5" || t === "35" || t === "36")
+    (t.includes("sticker") || t === "4" || t === "13" || t === "35" || t === "36")
   );
 }
 
@@ -268,7 +277,7 @@ function isVoiceAttachment(msg: MessageDto, normalizedUrl: string): boolean {
   const t = msg.msg_type.toLowerCase();
   return (
     (isRemoteMediaUrl(normalizedUrl) || /^data:audio\//i.test(normalizedUrl)) &&
-    (t.includes("voice") || t === "3")
+    (t.includes("voice") || t.includes("audio") || t === "3" || t === "31")
   );
 }
 
@@ -276,7 +285,7 @@ function isVideoAttachment(msg: MessageDto, normalizedUrl: string): boolean {
   const t = msg.msg_type.toLowerCase();
   return (
     (isRemoteMediaUrl(normalizedUrl) || /^data:video\//i.test(normalizedUrl)) &&
-    (t.includes("video") || t === "4" || t === "44")
+    (t.includes("video") || t === "18" || t === "44")
   );
 }
 
@@ -431,8 +440,9 @@ function renderMentionsAndSearch(
   onCopyError?: (err: unknown) => void,
   lookupPhoneTitle?: string,
   copyPhoneTitle?: string,
+  structuredMentions?: readonly MessageMention[],
 ) {
-  const tokens = tokenizeMentions(text, mentionMembers, { allowAll });
+  const tokens = tokenizeMentions(text, mentionMembers, { allowAll, structuredMentions });
   return tokens.map((tok, idx) => {
     if (tok.kind === "mention") {
       const color = isOutgoing ? "var(--link-out)" : "var(--accent)";
@@ -495,31 +505,49 @@ function renderLinkedText(
   onCopyError?: (err: unknown) => void,
   lookupPhoneTitle?: string,
   copyPhoneTitle?: string,
+  structuredMentions?: readonly MessageMention[],
 ) {
   const parts = splitTextLinks(text);
-  return parts.map((part, idx) =>
-    part.url ? (
-      <a
-        key={idx}
-        href={part.url}
-        target="_blank"
-        rel="noreferrer"
-        onClick={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          if (selectMode) return;
-          if (onOpenExternal) {
-            onOpenExternal(part.url!);
-          } else {
-            void bridge.openExternalUrl(part.url!);
-          }
-        }}
-        className="underline underline-offset-2 hover:opacity-80"
-        style={{ color: isOutgoing ? "var(--link-out)" : "var(--link-in)" }}
-      >
-        {part.text}
-      </a>
-    ) : (
+  let cursorOffset = 0;
+  return parts.map((part, idx) => {
+    const partStart = cursorOffset;
+    cursorOffset += part.text.length;
+    const partEnd = cursorOffset;
+    if (part.url) {
+      return (
+        <a
+          key={idx}
+          href={part.url}
+          target="_blank"
+          rel="noreferrer"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (selectMode) return;
+            if (onOpenExternal) {
+              onOpenExternal(part.url!);
+            } else {
+              void bridge.openExternalUrl(part.url!);
+            }
+          }}
+          className="underline underline-offset-2 hover:opacity-80"
+          style={{ color: isOutgoing ? "var(--link-out)" : "var(--link-in)" }}
+        >
+          {part.text}
+        </a>
+      );
+    }
+    const localMentions =
+      structuredMentions && structuredMentions.length > 0
+        ? structuredMentions
+            .filter((m) => m.pos >= partStart && m.pos < partEnd)
+            .map((m) => ({
+              ...m,
+              pos: m.pos - partStart,
+              len: Math.min(m.len, partEnd - m.pos),
+            }))
+        : undefined;
+    return (
       <span key={idx}>
         {renderMentionsAndSearch(
           part.text,
@@ -536,10 +564,11 @@ function renderLinkedText(
           onCopyError,
           lookupPhoneTitle,
           copyPhoneTitle,
+          localMentions,
         )}
       </span>
-    ),
-  );
+    );
+  });
 }
 
 function isImageAttachment(msg: MessageDto, normalizedUrl: string): boolean {
@@ -548,7 +577,18 @@ function isImageAttachment(msg: MessageDto, normalizedUrl: string): boolean {
   if (isExternalLinkMessage(msg)) return false;
   if (isExternalWebPageUrl(normalizedUrl)) return false;
   const t = msg.msg_type.toLowerCase();
-  if (t.includes("photo") || t === "2" || t.includes("gif")) {
+  if (
+    t.includes("photo") ||
+    t === "2" ||
+    t === "11" ||
+    t === "32" ||
+    t.includes("doodle") ||
+    t === "5" ||
+    t === "37" ||
+    t.includes("gif") ||
+    t === "7" ||
+    t === "49"
+  ) {
     return (
       isRemoteMediaUrl(normalizedUrl) ||
       isDataImageUrl(normalizedUrl) ||
@@ -582,8 +622,12 @@ export const MessageBubble = memo(function MessageBubble({
   onTogglePin,
   onReply,
   onReact,
+  onTapReaction,
   onRecall,
   onDeleteLocal,
+  onDeleteForEveryone,
+  canDeleteForEveryone = false,
+  timeUndoMsgSecs = DEFAULT_TIME_UNDOMSG_SECS,
   onJumpToMsg,
   onOpenImage,
   onOpenVideoPip,
@@ -623,6 +667,9 @@ export const MessageBubble = memo(function MessageBubble({
   const [hoverActionsVisible, setHoverActionsVisible] = useState(false);
   const [reactionSearch, setReactionSearch] = useState("");
   const [recentReactions, setRecentReactions] = useState<string[]>([]);
+  const [reactionWhoOpen, setReactionWhoOpen] = useState(false);
+  const [reactionWhoTab, setReactionWhoTab] = useState<string>("__all__");
+  const [expandedPollVoters, setExpandedPollVoters] = useState<Record<number, boolean>>({});
   const moreReactBtnRef = useRef<HTMLButtonElement | null>(null);
   const hoverShowTimerRef = useRef<number | null>(null);
   const hoverHideTimerRef = useRef<number | null>(null);
@@ -812,13 +859,18 @@ export const MessageBubble = memo(function MessageBubble({
     !isImageLikeExternalFallback
       ? normalizedAttachmentUrl
       : "");
+  const normalizedThumbUrl = normalizeMediaRequestUrl(msg.thumb_url);
+  const isE2eeUnsupported =
+    !isRecalledTombstoneOnly && msg.msg_type.trim().toLowerCase() === "chat.e2ee";
+  const urgencyLevel = !msg.is_recalled && (msg.urgency === 1 || msg.urgency === 2) ? msg.urgency : 0;
   const externalLinkThumbUrl =
-    isExternalLinkType &&
-    Boolean(externalLinkTargetUrl) &&
-    isRemoteMediaUrl(normalizedAttachmentUrl) &&
-    normalizedAttachmentUrl !== externalLinkTargetUrl &&
-    !mediaError
-      ? normalizedAttachmentUrl
+    isExternalLinkType && Boolean(externalLinkTargetUrl) && !mediaError
+      ? normalizedThumbUrl && isRemoteMediaUrl(normalizedThumbUrl)
+        ? normalizedThumbUrl
+        : isRemoteMediaUrl(normalizedAttachmentUrl) &&
+            normalizedAttachmentUrl !== externalLinkTargetUrl
+          ? normalizedAttachmentUrl
+          : ""
       : "";
   const isExternalLinkCard =
     !isRecalledTombstoneOnly &&
@@ -1854,8 +1906,40 @@ export const MessageBubble = memo(function MessageBubble({
                   : msg.is_outgoing
                     ? "1px solid var(--bubble-out-border)"
                     : "1px solid var(--bubble-in-border)",
+          borderLeft:
+            urgencyLevel === 2
+              ? "3.5px solid #ef4444"
+              : urgencyLevel === 1
+                ? "3.5px solid #f59e0b"
+                : undefined,
         }}
       >
+        {urgencyLevel > 0 && (
+          <div
+            className="mb-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-bold uppercase tracking-wide"
+            style={{
+              background:
+                urgencyLevel === 2 ? "rgba(239, 68, 68, 0.18)" : "rgba(245, 158, 11, 0.2)",
+              color: urgencyLevel === 2 ? "#ef4444" : "#d97706",
+            }}
+          >
+            <AlertTriangle className="h-3 w-3 shrink-0" />
+            <span>{urgencyLevel === 2 ? t("urgencyUrgent") : t("urgencyImportant")}</span>
+          </div>
+        )}
+
+        {isE2eeUnsupported && (
+          <div
+            className="mb-1 flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-[12.5px] italic"
+            style={{
+              background: "var(--card-bg)",
+              color: "var(--text-secondary)",
+            }}
+          >
+            <Lock className="h-3.5 w-3.5 shrink-0 opacity-80" />
+            <span>{t("e2eeUnsupportedNotice")}</span>
+          </div>
+        )}
         {showArchivedRecalledBody && (
           <div
             className="mb-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
@@ -1922,15 +2006,15 @@ export const MessageBubble = memo(function MessageBubble({
         )}
 
         {isVoice && normalizedAttachmentUrl && (
-          <RelayAudio
+          <VoiceWaveformPlayer
             key={mediaRetryKey}
-            controls
-            preload="metadata"
             src={normalizedAttachmentUrl}
             threadId={msg.thread_id}
             msgId={msg.msg_id}
+            durationMs={msg.duration_ms}
+            isOutgoing={msg.is_outgoing}
+            speedTitle={t("voiceSpeedTitle")}
             onFallbackFail={() => setMediaError(true)}
-            className="mb-1 max-w-full"
           />
         )}
 
@@ -1940,12 +2024,18 @@ export const MessageBubble = memo(function MessageBubble({
               key={mediaRetryKey}
               controls
               preload="metadata"
+              poster={normalizedThumbUrl || undefined}
               src={normalizedAttachmentUrl}
               threadId={msg.thread_id}
               msgId={msg.msg_id}
               onFallbackFail={() => setMediaError(true)}
               className="max-h-72 w-full rounded-xl bg-black/40"
             />
+            {Boolean(msg.duration_ms && msg.duration_ms > 0) && (
+              <span className="pointer-events-none absolute left-2 top-2 z-10 rounded-md bg-black/70 px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums text-white backdrop-blur-xs">
+                {formatMediaDuration(msg.duration_ms)}
+              </span>
+            )}
             {onOpenVideoPip && !selectMode && (
               <button
                 type="button"
@@ -2508,6 +2598,50 @@ export const MessageBubble = memo(function MessageBubble({
                               {totalVotes > 0 ? ` (${pct}%)` : ""}
                             </span>
                           </div>
+                          {!pollData.is_anonymous && opt.voters && opt.voters.length > 0 && (
+                            <div
+                              className="relative mt-1 flex flex-wrap items-center gap-1 text-[10.5px]"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {(expandedPollVoters[opt.id]
+                                ? opt.voters
+                                : opt.voters.slice(0, 3)
+                              ).map((vid) => {
+                                const label =
+                                  vid === currentUserId
+                                    ? t("youLabel")
+                                    : mentionMembers.find((m) => m.id === vid)?.name || vid;
+                                return (
+                                  <span
+                                    key={vid}
+                                    className="max-w-[110px] truncate rounded-full px-1.5 py-0.5"
+                                    style={{ background: "var(--chip-bg)" }}
+                                  >
+                                    {label}
+                                  </span>
+                                );
+                              })}
+                              {opt.voters.length > 3 && (
+                                <span
+                                  role="button"
+                                  tabIndex={0}
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    setExpandedPollVoters((prev) => ({
+                                      ...prev,
+                                      [opt.id]: !prev[opt.id],
+                                    }));
+                                  }}
+                                  className="cursor-pointer font-semibold hover:underline"
+                                  style={{ color: "var(--accent)" }}
+                                >
+                                  {expandedPollVoters[opt.id]
+                                    ? t("pollVotersHide")
+                                    : `+${opt.voters.length - 3}`}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </button>
                       );
                     })
@@ -2993,23 +3127,25 @@ export const MessageBubble = memo(function MessageBubble({
                 isRecalledTombstoneOnly ? "italic opacity-65" : ""
               } ${replaceWithTranslation && translation?.loading ? "opacity-75" : ""}`}
             >
-              {renderLinkedText(
-                renderedDisplayText,
-                msg.is_outgoing,
-                emojiStyle,
-                mentionMembers,
-                onOpenProfile,
-                selectMode,
-                t("viewMemberProfileTitle"),
-                highlightQuery,
-                isPureEmoticon,
-                threadKind === "group",
-                handleOpenExternalLink,
-                onLookupPhone,
-                onCopyError,
-                t("lookupPhoneAction"),
-                t("copyPhoneNumber"),
-              )}
+              {!isE2eeUnsupported &&
+                renderLinkedText(
+                  renderedDisplayText,
+                  msg.is_outgoing,
+                  emojiStyle,
+                  mentionMembers,
+                  onOpenProfile,
+                  selectMode,
+                  t("viewMemberProfileTitle"),
+                  highlightQuery,
+                  isPureEmoticon,
+                  threadKind === "group",
+                  handleOpenExternalLink,
+                  onLookupPhone,
+                  onCopyError,
+                  t("lookupPhoneAction"),
+                  t("copyPhoneNumber"),
+                  !isReplaced && renderedDisplayText === msg.text ? msg.mentions : undefined,
+                )}
               {useInlineMeta && (
                 <span
                   aria-hidden="true"
@@ -3103,24 +3239,11 @@ export const MessageBubble = memo(function MessageBubble({
         ) : (
           <div className="mt-0.5 flex items-center justify-end gap-2">
             {visibleReactions.length > 0 && (
-              <div className="mr-auto flex flex-wrap gap-1">
+              <div className="relative mr-auto flex flex-wrap items-center gap-1">
                 {visibleReactions.map((r) => (
-                  <button
+                  <div
                     key={r.emoji}
-                    type="button"
-                    disabled={!canInteractReactions}
-                    aria-pressed={r.me}
-                    title={
-                      r.me
-                        ? t("reactToggleRemoveTitle")
-                        : t("reactWithTitle", { emoji: r.emoji })
-                    }
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (!canInteractReactions) return;
-                      onReact(msg, r.emoji);
-                    }}
-                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[13px] transition hover:opacity-85 disabled:cursor-default disabled:hover:opacity-100"
+                    className="inline-flex items-center overflow-hidden rounded-full text-[13px]"
                     style={{
                       background: r.me ? "var(--accent-soft)" : "var(--chip-bg)",
                       border: r.me ? "1px solid var(--accent)" : "1px solid var(--chip-border)",
@@ -3128,10 +3251,142 @@ export const MessageBubble = memo(function MessageBubble({
                       fontWeight: r.me ? 600 : undefined,
                     }}
                   >
-                    <EmojiGlyph emoji={r.emoji} size={16} animated={false} />
-                    <span>{r.count}</span>
-                  </button>
+                    <button
+                      type="button"
+                      disabled={!canInteractReactions}
+                      aria-pressed={r.me}
+                      title={
+                        r.me
+                          ? t("reactToggleRemoveTitle")
+                          : t("reactWithTitle", { emoji: r.emoji })
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!canInteractReactions) return;
+                        onReact(msg, r.emoji);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 transition hover:opacity-85 disabled:cursor-default disabled:hover:opacity-100"
+                    >
+                      <EmojiGlyph emoji={r.emoji} size={16} animated={false} />
+                      <span>{r.count}</span>
+                    </button>
+                    {r.me && onTapReaction && canInteractReactions && (
+                      <button
+                        type="button"
+                        title={t("reactionTapHint")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onTapReaction(msg, r.emoji);
+                        }}
+                        className="border-l px-1.5 py-0.5 text-[11px] font-bold transition hover:bg-black/10"
+                        style={{ borderColor: "var(--accent)" }}
+                      >
+                        +
+                      </button>
+                    )}
+                  </div>
                 ))}
+                {msg.reaction_actors && msg.reaction_actors.length > 0 && (
+                  <button
+                    type="button"
+                    title={t("reactionWhoTitle", {
+                      count: visibleReactions.reduce((sum, item) => sum + item.count, 0),
+                    })}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setReactionWhoTab("__all__");
+                      setReactionWhoOpen((prev) => !prev);
+                    }}
+                    className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[11px] opacity-75 transition hover:opacity-100"
+                    style={{
+                      background: "var(--chip-bg)",
+                      border: "1px solid var(--chip-border)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    <Users className="h-3 w-3" />
+                  </button>
+                )}
+                {reactionWhoOpen && msg.reaction_actors && msg.reaction_actors.length > 0 && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute bottom-full left-0 z-30 mb-1.5 w-60 rounded-xl p-2.5 text-left shadow-xl"
+                    style={{
+                      background: "var(--bg-sidebar)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-semibold">
+                      <span>
+                        {t("reactionWhoTitle", {
+                          count: visibleReactions.reduce((sum, item) => sum + item.count, 0),
+                        })}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setReactionWhoOpen(false)}
+                        className="rounded p-0.5 opacity-70 hover:opacity-100"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="mb-2 flex flex-wrap gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setReactionWhoTab("__all__")}
+                        className="rounded-full px-2 py-0.5 text-[11px] font-medium"
+                        style={{
+                          background:
+                            reactionWhoTab === "__all__" ? "var(--accent-soft)" : "var(--chip-bg)",
+                          color: reactionWhoTab === "__all__" ? "var(--accent)" : undefined,
+                        }}
+                      >
+                        {t("reactionAllTab")}
+                      </button>
+                      {visibleReactions.map((vr) => (
+                        <button
+                          key={vr.emoji}
+                          type="button"
+                          onClick={() => setReactionWhoTab(vr.emoji)}
+                          className="inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px]"
+                          style={{
+                            background:
+                              reactionWhoTab === vr.emoji ? "var(--accent-soft)" : "var(--chip-bg)",
+                            color: reactionWhoTab === vr.emoji ? "var(--accent)" : undefined,
+                          }}
+                        >
+                          <EmojiGlyph emoji={vr.emoji} size={13} animated={false} />
+                          <span>{vr.count}</span>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="max-h-40 space-y-1 overflow-y-auto text-[12px]">
+                      {msg.reaction_actors
+                        .filter(
+                          (a) => reactionWhoTab === "__all__" || a.emoji === reactionWhoTab,
+                        )
+                        .map((a, idx) => {
+                          const actorLabel = a.me
+                            ? t("youLabel")
+                            : mentionMembers.find((m) => m.id === a.actor_id)?.name || a.actor_id;
+                          return (
+                            <div
+                              key={`${a.actor_id}-${a.emoji}-${idx}`}
+                              className="flex items-center justify-between gap-2 rounded-lg px-1.5 py-1"
+                              style={{ background: "var(--card-bg)" }}
+                            >
+                              <span className="truncate font-medium">{actorLabel}</span>
+                              <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] tabular-nums">
+                                <EmojiGlyph emoji={a.emoji} size={14} animated={false} />
+                                {a.count > 1 && <span>×{a.count}</span>}
+                              </span>
+                            </div>
+                          );
+                        })}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
             {replaceWithTranslation && translation?.loading && (
@@ -3405,18 +3660,38 @@ export const MessageBubble = memo(function MessageBubble({
                 <Ban className="h-3.5 w-3.5 shrink-0" /> {t("blockedStickerHidePackInChat")}
               </button>
             )}
-            {msg.is_outgoing && !msg.is_recalled && !msg.send_status && (
-              <button
-                onClick={() => {
-                  onRecall(msg);
-                  setMenuPos(null);
-                }}
-                className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
-                style={{ color: "var(--status-warn-text)" }}
-              >
-                <RotateCcw className="h-3.5 w-3.5" /> {t("recallMessage")}
-              </button>
-            )}
+            {msg.is_outgoing &&
+              !msg.is_recalled &&
+              !msg.send_status &&
+              (!msg.ts ||
+                Date.now() - (msg.ts > 1e12 ? msg.ts : msg.ts * 1000) <=
+                  (timeUndoMsgSecs > 0 ? timeUndoMsgSecs : DEFAULT_TIME_UNDOMSG_SECS) * 1000) && (
+                <button
+                  onClick={() => {
+                    onRecall(msg);
+                    setMenuPos(null);
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+                  style={{ color: "var(--status-warn-text)" }}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" /> {t("recallMessage")}
+                </button>
+              )}
+            {canDeleteForEveryone &&
+              onDeleteForEveryone &&
+              !msg.is_recalled &&
+              !msg.send_status && (
+                <button
+                  onClick={() => {
+                    onDeleteForEveryone(msg);
+                    setMenuPos(null);
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+                  style={{ color: "var(--danger-text)" }}
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> {t("deleteForEveryone")}
+                </button>
+              )}
             {(!msg.send_status || msg.send_status === "failed" || !discardDisabled) && (
               <button
                 onClick={() => {

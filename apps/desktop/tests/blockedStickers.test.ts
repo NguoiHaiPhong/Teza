@@ -55,9 +55,12 @@ function makeMemoryStorage() {
 test("extractStickerIdentity parses attachment_name, query eid, /thumb/ path, and fallbackUrl safely", () => {
   assert.equal(isStickerMsgType("chat.sticker"), true);
   assert.equal(isStickerMsgType("sticker"), true);
-  assert.equal(isStickerMsgType("5"), true);
+  assert.equal(isStickerMsgType("4"), true);
+  assert.equal(isStickerMsgType("13"), true);
   assert.equal(isStickerMsgType("35"), true);
   assert.equal(isStickerMsgType("36"), true);
+  assert.equal(isStickerMsgType("5"), false);
+  assert.equal(isStickerMsgType("chat.doodle"), false);
   assert.equal(isStickerMsgType("chat.photo"), false);
   assert.equal(isStickerMsgType("chat.text"), false);
 
@@ -89,7 +92,7 @@ test("extractStickerIdentity parses attachment_name, query eid, /thumb/ path, an
   assert.deepEqual(
     extractStickerIdentity(
       makeStickerMsg({
-        msg_type: "5",
+        msg_type: "4",
         attachment_name: null,
         attachment_url:
           "HTTPS://Stickers.Example.Invalid/webpc?size=130&EID=777&catId=42#preview",
@@ -498,10 +501,12 @@ test("loadBlockedStickersConfig and saveBlockedStickersConfig round-trip cleanly
   );
 });
 
-test("isStickerMsgType excludes sticker types 5, 35, 36 case-insensitively and hide-mode filtering preserves grouping & unread divider", () => {
+test("isStickerMsgType matches sticker types 4, 13, 35, 36 (not doodle 5) case-insensitively and hide-mode filtering preserves grouping & unread divider", () => {
+  assert.equal(isStickerMsgType("4"), true);
+  assert.equal(isStickerMsgType("13"), true);
   assert.equal(isStickerMsgType("35"), true);
   assert.equal(isStickerMsgType("36"), true);
-  assert.equal(isStickerMsgType("5"), true);
+  assert.equal(isStickerMsgType("5"), false);
   assert.equal(isStickerMsgType("CHAT.STICKER"), true);
   assert.equal(isStickerMsgType("chat.photo"), false);
   assert.equal(isStickerMsgType("2"), false);

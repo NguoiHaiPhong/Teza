@@ -507,6 +507,7 @@ fn pick_latest_incoming_for_seen_selects_newest_server_incoming_with_msg_type() 
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         }
     };
 
@@ -610,6 +611,7 @@ fn message_sync_sig_detects_reaction_emoji_count_and_me_changes() {
         }],
         attachment_url: None,
         attachment_name: None,
+        ..Default::default()
     };
     let mut switched = base.clone();
     switched.reactions[0].emoji = "❤️".into();
@@ -1445,12 +1447,14 @@ fn upsert_incoming_message_dedupes_optimistic_poll_and_merges_sparse_payload() {
                 content: "Phở".into(),
                 votes: 0,
                 voted: false,
+                voters: Vec::new(),
             },
             PollOptionDto {
                 id: 12,
                 content: "Bún chả".into(),
                 votes: 0,
                 voted: false,
+                voters: Vec::new(),
             },
         ],
         allow_multi: true,
@@ -1478,6 +1482,7 @@ fn upsert_incoming_message_dedupes_optimistic_poll_and_merges_sparse_payload() {
             "teza-poll:{}",
             serde_json::to_string(&optimistic_poll).unwrap()
         )),
+        ..Default::default()
     };
     assert_eq!(super::real_poll_id_for_dedupe(&optimistic_msg), None);
     store.upsert_message(&optimistic_msg).unwrap();
@@ -1512,6 +1517,7 @@ fn upsert_incoming_message_dedupes_optimistic_poll_and_merges_sparse_payload() {
             "teza-poll:{}",
             serde_json::to_string(&sparse_server_poll).unwrap()
         )),
+        ..Default::default()
     };
     assert_eq!(super::real_poll_id_for_dedupe(&real_msg), Some(777));
     super::upsert_incoming_message(&mut store, &mut real_msg).unwrap();
@@ -1555,12 +1561,14 @@ fn apply_poll_update_to_store_finds_by_poll_id_merges_partial_and_locks() {
                 content: "9h".into(),
                 votes: 1,
                 voted: true,
+                voters: Vec::new(),
             },
             PollOptionDto {
                 id: 2,
                 content: "14h".into(),
                 votes: 0,
                 voted: false,
+                voters: Vec::new(),
             },
         ],
         allow_multi: true,
@@ -1588,6 +1596,7 @@ fn apply_poll_update_to_store_finds_by_poll_id_merges_partial_and_locks() {
             "teza-poll:{}",
             serde_json::to_string(&initial_poll).unwrap()
         )),
+        ..Default::default()
     };
     store.upsert_message(&msg).unwrap();
 
@@ -1601,18 +1610,21 @@ fn apply_poll_update_to_store_finds_by_poll_id_merges_partial_and_locks() {
                 content: "9h".into(),
                 votes: 2,
                 voted: true,
+                voters: Vec::new(),
             },
             PollOptionDto {
                 id: 2,
                 content: "14h".into(),
                 votes: 1,
                 voted: false,
+                voters: Vec::new(),
             },
             PollOptionDto {
                 id: 3,
                 content: "16h".into(),
                 votes: 1,
                 voted: true,
+                voters: Vec::new(),
             },
         ],
         allow_multi: false,
@@ -1693,6 +1705,7 @@ fn poll_create_reverse_order_race_merges_into_existing_real_ws_row_without_dupli
             "teza-poll:{}",
             serde_json::to_string(&sparse_ws_poll).unwrap()
         )),
+        ..Default::default()
     };
     super::upsert_incoming_message(&mut store, &mut ws_real_msg).unwrap();
 
@@ -1706,12 +1719,14 @@ fn poll_create_reverse_order_race_merges_into_existing_real_ws_row_without_dupli
                 content: "Đà Lạt".into(),
                 votes: 0,
                 voted: false,
+                voters: Vec::new(),
             },
             PollOptionDto {
                 id: 52,
                 content: "Vũng Tàu".into(),
                 votes: 0,
                 voted: false,
+                voters: Vec::new(),
             },
         ],
         allow_multi: true,
@@ -1739,6 +1754,7 @@ fn poll_create_reverse_order_race_merges_into_existing_real_ws_row_without_dupli
             "teza-poll:{}",
             serde_json::to_string(&created_poll).unwrap()
         )),
+        ..Default::default()
     };
 
     let result =
@@ -1779,12 +1795,14 @@ fn poll_create_reverse_order_race_merges_into_existing_real_ws_row_without_dupli
                 content: "Có".into(),
                 votes: 0,
                 voted: false,
+                voters: Vec::new(),
             },
             PollOptionDto {
                 id: 62,
                 content: "Không".into(),
                 votes: 0,
                 voted: false,
+                voters: Vec::new(),
             },
         ],
         allow_multi: false,
@@ -1812,6 +1830,7 @@ fn poll_create_reverse_order_race_merges_into_existing_real_ws_row_without_dupli
             "teza-poll:{}",
             serde_json::to_string(&normal_poll).unwrap()
         )),
+        ..Default::default()
     };
     match super::persist_created_poll_message_in_store(&mut store, normal_msg).unwrap() {
         super::PollCreatePersistResult::InsertedNew { msg, .. } => {
@@ -1937,12 +1956,14 @@ fn upsert_incoming_message_merges_real_vs_real_poll_votes_in_place() {
                 content: "19h".into(),
                 votes: 1,
                 voted: true,
+                voters: Vec::new(),
             },
             PollOptionDto {
                 id: 2,
                 content: "20h".into(),
                 votes: 0,
                 voted: false,
+                voters: Vec::new(),
             },
         ],
         allow_multi: false,
@@ -1970,6 +1991,7 @@ fn upsert_incoming_message_merges_real_vs_real_poll_votes_in_place() {
             "teza-poll:{}",
             serde_json::to_string(&original_poll).unwrap()
         )),
+        ..Default::default()
     };
 
     let first_was_updated =
@@ -1989,12 +2011,14 @@ fn upsert_incoming_message_merges_real_vs_real_poll_votes_in_place() {
                 content: "19h".into(),
                 votes: 1,
                 voted: true,
+                voters: Vec::new(),
             },
             PollOptionDto {
                 id: 2,
                 content: "20h".into(),
                 votes: 2,
                 voted: false,
+                voters: Vec::new(),
             },
         ],
         allow_multi: false,
@@ -2022,6 +2046,7 @@ fn upsert_incoming_message_merges_real_vs_real_poll_votes_in_place() {
             "teza-poll:{}",
             serde_json::to_string(&vote_poll).unwrap()
         )),
+        ..Default::default()
     };
 
     let second_was_updated =
@@ -2247,6 +2272,7 @@ fn ws_message_fallback_title_rejects_raw_and_suffixed_uids_while_preserving_real
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: None,
+            ..Default::default()
         }
     };
 
@@ -2676,6 +2702,7 @@ fn ws_duplicate_replay_and_unread_watermark_suppress_inflation_and_flicker() {
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: None,
+        ..Default::default()
     };
 
     // Unchanged replay (or replay with raw numeric sender_name fallback) -> duplicate skip
@@ -2734,5 +2761,112 @@ fn ws_duplicate_replay_and_unread_watermark_suppress_inflation_and_flicker() {
             1_700_000_050_000,
         ),
         (true, false)
+    );
+}
+
+#[test]
+fn ws_reaction_dedup_pre_registers_own_echo_and_preserves_multi_entry_albums() {
+    let mut buf = std::collections::VecDeque::new();
+
+    // Pre-registering our own outgoing cliMsgId before HTTP send skips fast WS echoes
+    // across single or multi-entry album messages.
+    super::record_own_reaction_cli_id_in_buf(&mut buf, "177000111");
+    assert!(super::should_skip_ws_reaction_event_in_buf(
+        &mut buf,
+        "177000111",
+        "msg-a"
+    ));
+    assert!(super::should_skip_ws_reaction_event_in_buf(
+        &mut buf,
+        "177000111",
+        "msg-b"
+    ));
+
+    // If HTTP send fails, forgetting the pre-registered own cliMsgId allows server truth if echoed.
+    super::record_own_reaction_cli_id_in_buf(&mut buf, "177000222");
+    super::forget_own_reaction_cli_id_in_buf(&mut buf, "177000222");
+    assert!(!super::should_skip_ws_reaction_event_in_buf(
+        &mut buf,
+        "177000222",
+        "msg-a"
+    ));
+
+    // A peer's multi-entry album reaction shares one outer `cliMsgId` across multiple target msg_ids:
+    // every target photo must be processed, while an exact redelivery of the same (cliMsgId, msg_id) is skipped!
+    assert!(!super::should_skip_ws_reaction_event_in_buf(
+        &mut buf,
+        "177000333",
+        "album-photo-1"
+    ));
+    assert!(!super::should_skip_ws_reaction_event_in_buf(
+        &mut buf,
+        "177000333",
+        "album-photo-2"
+    ));
+    assert!(super::should_skip_ws_reaction_event_in_buf(
+        &mut buf,
+        "177000333",
+        "album-photo-1"
+    ));
+    assert!(super::should_skip_ws_reaction_event_in_buf(
+        &mut buf,
+        "177000333",
+        "album-photo-2"
+    ));
+}
+
+#[test]
+fn extract_created_remote_label_id_handles_single_object_and_multi_label_arrays() {
+    let mut existing = std::collections::HashSet::new();
+    existing.insert("10".to_string());
+    existing.insert("20".to_string());
+
+    // 1. Multi-label array response containing existing labels + newly created label at the end
+    let resp_multi = serde_json::json!({
+        "error_code": 0,
+        "data": {
+            "version": 5,
+            "labelData": "[{\"id\":10,\"text\":\"Work\"},{\"id\":20,\"text\":\"Friends\"},{\"id\":42,\"text\":\"VIP\"}]"
+        }
+    });
+    assert_eq!(
+        super::extract_created_remote_label_id(&resp_multi, "VIP", &existing).as_deref(),
+        Some("42")
+    );
+
+    // 2. Single JSON object in `labelData` (both stringified and raw object forms per Zalo PC `_parseLabelData`)
+    let resp_single_str = serde_json::json!({
+        "error_code": 0,
+        "data": {
+            "labelData": "{\"id\":77,\"text\":\"Family\"}"
+        }
+    });
+    assert_eq!(
+        super::extract_created_remote_label_id(&resp_single_str, "Family", &existing).as_deref(),
+        Some("77")
+    );
+    let resp_single_obj = serde_json::json!({
+        "error_code": 0,
+        "data": {
+            "labelData": { "id": 88, "text": "Urgent" }
+        }
+    });
+    assert_eq!(
+        super::extract_created_remote_label_id(&resp_single_obj, "Urgent", &existing).as_deref(),
+        Some("88")
+    );
+
+    // 3. Direct `data.id` and JSON-stringified `data.labelInfo`
+    let resp_direct = serde_json::json!({ "data": { "id": 91 } });
+    assert_eq!(
+        super::extract_created_remote_label_id(&resp_direct, "Direct", &existing).as_deref(),
+        Some("91")
+    );
+    let resp_info_str = serde_json::json!({
+        "data": { "labelInfo": "{\"id\":95,\"text\":\"Support\"}" }
+    });
+    assert_eq!(
+        super::extract_created_remote_label_id(&resp_info_str, "Support", &existing).as_deref(),
+        Some("95")
     );
 }

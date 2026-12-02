@@ -1,4 +1,4 @@
-import type { OutgoingMention } from "../types.ts";
+import type { MessageMention, OutgoingMention } from "../types.ts";
 
 export const MENTION_ALL_ID = "__all__";
 
@@ -580,6 +580,7 @@ function pushText(out: MentionToken[], s: string) {
 
 export interface TokenizeMentionsOptions {
   allowAll?: boolean;
+  structuredMentions?: readonly MessageMention[];
 }
 
 export interface ExtractCompletedMentionSpansOptions {
@@ -721,6 +722,75 @@ export function tokenizeMentions(
 ): MentionToken[] {
   if (!input) return [];
   const allowAll = options?.allowAll ?? true;
+  const structured = options?.structuredMentions;
+
+  // Authoritative path (Bug #5): Render Zalo's exact positional `mentions` metadata first so
+  // mentions remain highlighted & clickable even if a member renamed themselves or left the group.
+  if (structured && structured.length > 0) {
+    const candidateById = new Map<string, string>();
+    for (const c of candidates) {
+      const cid = c.id.trim();
+      const cname = c.name.trim();
+      if (cid && cname && !candidateById.has(cid)) {
+        candidateById.set(cid, cname);
+      }
+    }
+    const sorted = [...structured]
+      .filter(
+        (m) =>
+          Number.isFinite(m.pos) &&
+          Number.isFinite(m.len) &&
+          m.pos >= 0 &&
+          m.len > 0 &&
+          m.pos < input.length,
+      )
+      .sort((a, b) => a.pos - b.pos || b.len - a.len);
+
+    if (sorted.length > 0) {
+      const out: MentionToken[] = [];
+      let cursor = 0;
+      for (const m of sorted) {
+        if (m.pos < cursor) continue;
+        const start = m.pos;
+        const end = Math.min(input.length, m.pos + m.len);
+        if (end <= start) continue;
+        if (start > cursor) {
+          pushText(out, input.slice(cursor, start));
+        }
+        const spanText = input.slice(start, end);
+        const rawUid = (m.uid ?? "").trim();
+        const isAll = rawUid === "-1" || rawUid === MENTION_ALL_ID || m.type === 1;
+        if (isAll) {
+          if (allowAll) {
+            out.push({
+              kind: "mention",
+              text: spanText,
+              userId: null,
+              isAll: true,
+            });
+          } else {
+            pushText(out, spanText);
+          }
+        } else {
+          const cleanUid = rawUid || null;
+          out.push({
+            kind: "mention",
+            text: spanText,
+            userId: cleanUid,
+            displayName: cleanUid ? candidateById.get(cleanUid) : undefined,
+          });
+        }
+        cursor = end;
+      }
+      if (cursor < input.length) {
+        pushText(out, input.slice(cursor));
+      }
+      if (out.length > 0) {
+        return out;
+      }
+    }
+  }
+
   const text = input.normalize("NFC");
 
   const prepared = candidates

@@ -56,8 +56,10 @@ import type {
   GroupSettingsDto,
   KickGroupMembersResultDto,
   LeaveGroupResultDto,
+  LinkPreviewDto,
   LocalApiConfigDto,
   LocalApiStatusDto,
+  MediaStorePageDto,
   MediaVaultConfigDto,
   MediaVaultStatsDto,
   MessageDto,
@@ -67,6 +69,7 @@ import type {
   PendingGroupMemberDto,
   PendingGroupMembersResultDto,
   PendingReviewItemResultDto,
+  PhotoAlbumBundle,
   PollDto,
   RelayConfigSummary,
   RelayConfigUpdate,
@@ -85,6 +88,7 @@ import type {
   TranslateConfigUpdate,
   TranslateProvider,
   TranslationResult,
+  TypingEventDto,
   UpdateApiClientInput,
   UpdateScheduledMessageInput,
   UploadProgressPayload,
@@ -1329,6 +1333,7 @@ export const bridge = {
     threadId: string,
     text: string,
     mentions?: OutgoingMention[],
+    urgency?: number,
   ): Promise<MessageDto> {
     if (!isTauri()) {
       const msg: MessageDto = {
@@ -1346,6 +1351,7 @@ export const bridge = {
         reactions: [],
         attachment_url: null,
         attachment_name: null,
+        urgency: urgency === 1 || urgency === 2 ? urgency : 0,
       };
       DEMO_MESSAGES[threadId] = [...(DEMO_MESSAGES[threadId] ?? []), msg];
       touchDemoThread(threadId, msg.text, msg.ts);
@@ -1355,6 +1361,7 @@ export const bridge = {
       threadId,
       text,
       mentions: mentions && mentions.length > 0 ? mentions : null,
+      urgency: urgency === 1 || urgency === 2 ? urgency : null,
     });
   },
   async sendQuote(
@@ -1362,6 +1369,7 @@ export const bridge = {
     text: string,
     quoted: MessageDto,
     mentions?: OutgoingMention[],
+    urgency?: number,
   ): Promise<MessageDto> {
     if (!isTauri()) {
       const msg: MessageDto = {
@@ -1383,6 +1391,7 @@ export const bridge = {
         reactions: [],
         attachment_url: null,
         attachment_name: null,
+        urgency: urgency === 1 || urgency === 2 ? urgency : 0,
       };
       DEMO_MESSAGES[threadId] = [...(DEMO_MESSAGES[threadId] ?? []), msg];
       touchDemoThread(threadId, msg.text, msg.ts);
@@ -1429,6 +1438,7 @@ export const bridge = {
       mentions: mentions && mentions.length > 0 ? mentions : null,
       quotedMsgType: quoted.msg_type?.trim() || null,
       quotedAttachJson,
+      urgency: urgency === 1 || urgency === 2 ? urgency : null,
     });
   },
   async forwardMessage(
@@ -1496,6 +1506,42 @@ export const bridge = {
       fallbackAttachmentUrl: fallback?.attachmentUrl ?? null,
       fallbackAttachmentName: fallback?.attachmentName ?? null,
     });
+  },
+  async forwardMessageBatch(
+    sourceThreadId: string,
+    sourceMsgId: string,
+    targetThreadIds: string[],
+  ): Promise<MessageDto[]> {
+    if (!isTauri()) {
+      const out: MessageDto[] = [];
+      for (const tid of targetThreadIds) {
+        out.push(await this.forwardMessage(sourceThreadId, sourceMsgId, tid));
+      }
+      return out;
+    }
+    return invoke<MessageDto[]>("messages_forward_batch", {
+      sourceThreadId,
+      sourceMsgId,
+      targetThreadIds,
+    });
+  },
+  async tapReaction(threadId: string, msgId: string, emoji: string): Promise<MessageDto> {
+    if (!isTauri()) {
+      const list = DEMO_MESSAGES[threadId] ?? [];
+      const target = list.find((m) => m.msg_id === msgId);
+      if (!target) throw new Error("Message not found");
+      const reactions = target.reactions.map((r) => ({ ...r }));
+      const clicked = reactions.find((r) => r.emoji === emoji);
+      if (clicked) {
+        clicked.count = Math.min(99, clicked.count + 1);
+        clicked.me = true;
+      } else {
+        reactions.push({ emoji, count: 1, me: true });
+      }
+      target.reactions = reactions;
+      return { ...target, reactions: [...target.reactions] };
+    }
+    return invoke<MessageDto>("message_tap_reaction", { threadId, msgId, emoji });
   },
   async reactMessage(threadId: string, msgId: string, emoji: string): Promise<MessageDto> {
     if (!isTauri()) {
@@ -1606,6 +1652,7 @@ export const bridge = {
     attempt = 0,
     uploadId?: string,
     clientId?: number | null,
+    album?: PhotoAlbumBundle | null,
   ): Promise<MessageDto> {
     if (!isTauri()) {
       const fileName = filePath.split(/[\\/]/).pop() || "attachment.bin";
@@ -1630,6 +1677,7 @@ export const bridge = {
         reactions: [],
         attachment_url: null,
         attachment_name: fileName,
+        group_layout_id: album?.group_layout_id ?? null,
       };
       DEMO_MESSAGES[threadId] = [...(DEMO_MESSAGES[threadId] ?? []), msg];
       touchDemoThread(threadId, msg.text, msg.ts);
@@ -1642,6 +1690,57 @@ export const bridge = {
       attempt,
       uploadId: uploadId ?? null,
       clientId: clientId ?? null,
+      album: album ?? null,
+    });
+  },
+  async sendVideo(
+    threadId: string,
+    filePath: string,
+    caption: string,
+    opts?: {
+      durationMs?: number;
+      width?: number;
+      height?: number;
+      thumbBase64?: string | null;
+      uploadId?: string;
+      clientId?: number | null;
+    },
+  ): Promise<MessageDto> {
+    if (!isTauri()) {
+      const fileName = filePath.split(/[\\/]/).pop() || "video.mp4";
+      const msg: MessageDto = {
+        msg_id: `preview-vid-${Date.now()}`,
+        cli_msg_id: opts?.clientId ? String(opts.clientId) : null,
+        thread_id: threadId,
+        sender_id: "me",
+        sender_name: "Bạn",
+        text: caption.trim() || "[Video]",
+        msg_type: "chat.video.msg",
+        ts: Date.now(),
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: null,
+        reactions: [],
+        attachment_url: null,
+        attachment_name: fileName,
+        duration_ms: opts?.durationMs ?? null,
+        thumb_url: opts?.thumbBase64 ?? null,
+      };
+      DEMO_MESSAGES[threadId] = [...(DEMO_MESSAGES[threadId] ?? []), msg];
+      touchDemoThread(threadId, msg.text, msg.ts);
+      return msg;
+    }
+    return invoke<MessageDto>("message_send_video", {
+      threadId,
+      filePath,
+      caption,
+      durationMs: opts?.durationMs ?? null,
+      width: opts?.width ?? null,
+      height: opts?.height ?? null,
+      thumbBase64: opts?.thumbBase64 ?? null,
+      uploadId: opts?.uploadId ?? null,
+      clientId: opts?.clientId ?? null,
     });
   },
   async sendVoiceMessage(
@@ -1694,6 +1793,13 @@ export const bridge = {
     uploadId?: string,
     clientId?: number | null,
     stagedUploadRef?: { stageId: string | null },
+    album?: PhotoAlbumBundle | null,
+    videoMeta?: {
+      durationMs?: number;
+      width?: number;
+      height?: number;
+      thumbBase64?: string | null;
+    } | null,
   ): Promise<MessageDto> {
     if (bytes.byteLength === 0) {
       throw new Error("Tệp đính kèm rỗng (0 byte)");
@@ -1701,6 +1807,7 @@ export const bridge = {
     if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
       throw new Error(`Tệp vượt quá giới hạn ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB`);
     }
+    const isVideo = /\.(mp4|mov|webm|mkv|m4v|avi)$/i.test(fileName.trim());
     if (!isTauri()) {
       const isImage = /\.(png|jpe?g|jfif|webp|gif|bmp)$/i.test(fileName);
       const msg: MessageDto = {
@@ -1711,10 +1818,12 @@ export const bridge = {
         sender_name: "Bạn",
         text: isImage
           ? caption.trim() || "[Hình ảnh]"
-          : caption.trim()
-            ? `[Tập tin] ${fileName}\n${caption.trim()}`
-            : `[Tập tin] ${fileName}`,
-        msg_type: isImage ? "chat.photo" : "chat.file",
+          : isVideo
+            ? caption.trim() || "[Video]"
+            : caption.trim()
+              ? `[Tập tin] ${fileName}\n${caption.trim()}`
+              : `[Tập tin] ${fileName}`,
+        msg_type: isImage ? "chat.photo" : isVideo ? "chat.video.msg" : "chat.file",
         ts: Date.now(),
         is_outgoing: true,
         is_recalled: false,
@@ -1723,12 +1832,16 @@ export const bridge = {
         reactions: [],
         attachment_url: previewUrl ?? null,
         attachment_name: fileName,
+        duration_ms: isVideo ? Math.max(1, videoMeta?.durationMs ?? 0) : null,
+        thumb_url: isVideo ? (videoMeta?.thumbBase64 ?? null) : null,
       };
       DEMO_MESSAGES[threadId] = [...(DEMO_MESSAGES[threadId] ?? []), msg];
       touchDemoThread(threadId, msg.text, msg.ts);
       return msg;
     }
-    if (bytes.byteLength <= RAW_IPC_SINGLE_SHOT_MAX_BYTES) {
+    // Never send videos via single-shot base64 attachment fallback — always stage so
+    // `raw_attachment_stage_send` routes them through native `chat.video` (`msgType = 5`).
+    if (!album && !isVideo && bytes.byteLength <= RAW_IPC_SINGLE_SHOT_MAX_BYTES) {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       return invoke<MessageDto>("message_send_base64_attachment", {
         threadId,
@@ -1777,6 +1890,11 @@ export const bridge = {
         clientId: clientId ?? null,
         progressUploadId: uploadId ?? null,
         keepOnError: Boolean(stagedUploadRef),
+        album: album ?? null,
+        videoDurationMs: videoMeta?.durationMs && videoMeta.durationMs > 0 ? videoMeta.durationMs : null,
+        videoWidth: videoMeta?.width && videoMeta.width > 0 ? videoMeta.width : null,
+        videoHeight: videoMeta?.height && videoMeta.height > 0 ? videoMeta.height : null,
+        videoThumbBase64: videoMeta?.thumbBase64 ?? null,
       });
       if (stagedUploadRef) {
         stagedUploadRef.stageId = null;
@@ -4624,6 +4742,137 @@ export const bridge = {
     }
     return listen<CoreDeltaEnvelope>("core://delta", (event) => {
       handler(event.payload);
+    });
+  },
+  async setContactAlias(userId: string, alias: string): Promise<void> {
+    if (!isTauri()) {
+      const t = DEMO_THREADS.find((item) => item.id === userId);
+      if (t && alias.trim()) {
+        t.title = alias.trim();
+      }
+      return;
+    }
+    return invoke("contact_set_alias", { userId, alias });
+  },
+  async parseLink(url: string): Promise<LinkPreviewDto> {
+    if (!isTauri()) {
+      const parsed = new URL(url);
+      return {
+        href: url,
+        src: parsed.hostname,
+        title: parsed.hostname,
+        desc: url,
+        thumb: "",
+        media_json: "{}",
+        link_type: 0,
+      };
+    }
+    return invoke<LinkPreviewDto>("link_parse", { url });
+  },
+  async sendLinkMessage(
+    threadId: string,
+    text: string,
+    preview: LinkPreviewDto,
+    mentions?: OutgoingMention[],
+    urgency?: number,
+  ): Promise<MessageDto> {
+    if (!isTauri()) {
+      const msg: MessageDto = {
+        msg_id: `preview-link-${Date.now()}`,
+        thread_id: threadId,
+        sender_id: "me",
+        sender_name: "Bạn",
+        text: text.trim() || preview.href,
+        msg_type: "chat.link",
+        ts: Date.now(),
+        is_outgoing: true,
+        is_recalled: false,
+        is_pinned: false,
+        quote: null,
+        reactions: [],
+        attachment_url: preview.href,
+        attachment_name: preview.title || preview.href,
+        thumb_url: preview.thumb || null,
+        urgency: urgency === 1 || urgency === 2 ? urgency : 0,
+      };
+      DEMO_MESSAGES[threadId] = [...(DEMO_MESSAGES[threadId] ?? []), msg];
+      touchDemoThread(threadId, msg.text, msg.ts);
+      return msg;
+    }
+    return invoke<MessageDto>("message_send_link", {
+      threadId,
+      text,
+      preview,
+      mentions: mentions && mentions.length > 0 ? mentions : null,
+      urgency: urgency === 1 || urgency === 2 ? urgency : null,
+    });
+  },
+  async sendTyping(threadId: string): Promise<void> {
+    if (!isTauri()) return;
+    await invoke("typing_send", { threadId }).catch(() => undefined);
+  },
+  async onTyping(handler: (ev: TypingEventDto) => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<TypingEventDto>("core://typing", (event) => {
+      handler(event.payload);
+    });
+  },
+  async onLabelsUpdated(handler: () => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen("core://labels-updated", () => {
+      handler();
+    });
+  },
+  async searchThreadMessages(
+    threadId: string,
+    query: string,
+    opts?: {
+      senderId?: string | null;
+      fromTs?: number | null;
+      toTs?: number | null;
+      minUrgency?: number | null;
+      limit?: number;
+    },
+  ): Promise<MessageDto[]> {
+    if (!isTauri()) {
+      const q = query.trim();
+      const rows = DEMO_MESSAGES[threadId] ?? [];
+      return rows.filter((m) => {
+        if (m.is_recalled) return false;
+        if (opts?.senderId && m.sender_id !== opts.senderId) return false;
+        if (opts?.fromTs && m.ts < opts.fromTs) return false;
+        if (opts?.toTs && m.ts > opts.toTs) return false;
+        if (opts?.minUrgency && (m.urgency ?? 0) < opts.minUrgency) return false;
+        if (q && !matchesSearchQuery(`${m.text}\n${m.sender_name}\n${m.attachment_name ?? ""}`, q)) {
+          return false;
+        }
+        return true;
+      });
+    }
+    return invoke<MessageDto[]>("messages_search_thread", {
+      threadId,
+      query,
+      senderId: opts?.senderId ?? null,
+      fromTs: opts?.fromTs ?? null,
+      toTs: opts?.toTs ?? null,
+      minUrgency: opts?.minUrgency ?? null,
+      limit: opts?.limit ?? 80,
+    });
+  },
+  async fetchMediaStore(
+    threadId: string,
+    mediaType: "media" | "file" | "link",
+    limit = 50,
+    lastId?: string | null,
+  ): Promise<MediaStorePageDto> {
+    if (!isTauri()) {
+      return { items: [], has_more: false, last_id: null };
+    }
+    return invoke<MediaStorePageDto>("thread_fetch_media_store", {
+      threadId,
+      mediaType,
+      limit,
+      lastId: lastId ?? null,
     });
   },
 };

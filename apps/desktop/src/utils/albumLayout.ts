@@ -66,18 +66,19 @@ function defaultDayKey(ts: number): string {
 
 function isStickerOrAnimatedGif(msg: MessageDto, normalizedUrl: string): boolean {
   const t = (msg.msg_type || "").toLowerCase();
-  if (t.includes("sticker") || t === "5" || t === "35" || t === "36") return true;
-  if (t.includes("gif") || /\.gif(\?|$)/i.test(normalizedUrl)) return true;
+  if (t.includes("sticker") || t === "4" || t === "13" || t === "35" || t === "36") return true;
+  if (t.includes("gif") || t === "7" || t === "49" || /\.gif(\?|$)/i.test(normalizedUrl)) return true;
   return false;
 }
 
 /**
- * Returns `true` when `msg` is a standalone, finalized, captionless photo eligible
+ * Returns `true` when `msg` is a standalone, finalized photo eligible
  * to be grouped into a multi-photo mosaic album.
  */
 export function isAlbumPhotoCandidate(
   msg: MessageDto,
   replyCount = 0,
+  allowCaptionForGroupedLayout = false,
 ): boolean {
   if (
     msg.is_recalled ||
@@ -97,8 +98,9 @@ export function isAlbumPhotoCandidate(
   if (
     t.includes("voice") ||
     t === "3" ||
+    t === "31" ||
     t.includes("video") ||
-    t === "4" ||
+    t === "18" ||
     t === "44"
   ) {
     return false;
@@ -107,6 +109,11 @@ export function isAlbumPhotoCandidate(
   const isPhotoUrl =
     t.includes("photo") ||
     t === "2" ||
+    t === "11" ||
+    t === "32" ||
+    t.includes("doodle") ||
+    t === "5" ||
+    t === "37" ||
     isDataImageUrl(normalizedUrl) ||
     (isRemoteMediaUrl(normalizedUrl) && /\.(png|jpe?g|webp|bmp)(\?|$)/i.test(normalizedUrl));
 
@@ -115,18 +122,23 @@ export function isAlbumPhotoCandidate(
     return false;
   }
 
-  // Only merge captionless photos so captioned images preserve their text cleanly.
-  if (getDisplayBodyText(msg).trim().length > 0) {
+  // Only merge captionless photos under the 90s heuristic, unless explicitly linked via Zalo `group_layout_id`.
+  if (!allowCaptionForGroupedLayout && getDisplayBodyText(msg).trim().length > 0) {
     return false;
   }
 
   return true;
 }
 
+function normalizedGroupLayoutId(msg: MessageDto): string | null {
+  const raw = (msg.group_layout_id ?? "").trim();
+  return raw && raw !== "0" ? raw : null;
+}
+
 /**
  * Walk a chronological timeline and fold runs of 2..10 consecutive eligible photos
- * from the same sender (within 90s, same day, without crossing unread dividers)
- * into balanced album mosaic entries.
+ * from the same sender — prioritizing Zalo's real `group_layout_id` metadata first
+ * and falling back to the 90s same-day heuristic — into balanced album mosaic entries.
  */
 export function groupTimelineEntries(
   messages: readonly MessageDto[],
@@ -144,7 +156,12 @@ export function groupTimelineEntries(
   while (i < messages.length) {
     const start = messages[i];
     const startReplyCount = replyCountByMsg?.[start.msg_id] ?? 0;
-    if (!isAlbumPhotoCandidate(start, startReplyCount)) {
+    const startLayoutId = normalizedGroupLayoutId(start);
+    const nextLayoutId =
+      i + 1 < messages.length ? normalizedGroupLayoutId(messages[i + 1]) : null;
+    const isExplicitLayoutGroup = Boolean(startLayoutId && nextLayoutId === startLayoutId);
+
+    if (!isAlbumPhotoCandidate(start, startReplyCount, isExplicitLayoutGroup)) {
       entries.push({ kind: "message", msg: start, index: i });
       i += 1;
       continue;
@@ -156,11 +173,22 @@ export function groupTimelineEntries(
       const prev = run[run.length - 1];
       const cand = messages[j];
       if (firstUnreadMsgId && cand.msg_id === firstUnreadMsgId) break;
-      if (dayKeyFn(prev.ts) !== dayKeyFn(cand.ts)) break;
       if (cand.sender_id !== prev.sender_id || cand.is_outgoing !== prev.is_outgoing) break;
-      if (cand.ts - prev.ts > ALBUM_GROUP_WINDOW_MS || cand.ts < prev.ts) break;
+
+      const candLayoutId = normalizedGroupLayoutId(cand);
+      const sameExplicitLayout = Boolean(startLayoutId && candLayoutId === startLayoutId);
+      if (isExplicitLayoutGroup) {
+        // Explicit Zalo `groupLayoutId` group only merges members sharing the exact layout ID.
+        if (!sameExplicitLayout) break;
+      } else {
+        // Never absorb an explicitly-grouped album member into an unrelated heuristic run.
+        if (candLayoutId) break;
+        if (dayKeyFn(prev.ts) !== dayKeyFn(cand.ts)) break;
+        if (cand.ts - prev.ts > ALBUM_GROUP_WINDOW_MS || cand.ts < prev.ts) break;
+      }
+
       const candReplyCount = replyCountByMsg?.[cand.msg_id] ?? 0;
-      if (!isAlbumPhotoCandidate(cand, candReplyCount)) break;
+      if (!isAlbumPhotoCandidate(cand, candReplyCount, sameExplicitLayout)) break;
 
       run.push(cand);
       j += 1;

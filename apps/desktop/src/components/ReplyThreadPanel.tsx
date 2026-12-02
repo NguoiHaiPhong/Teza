@@ -275,7 +275,8 @@ export function ReplyThreadPanel({
   const rootTypeLower = rootMessage.msg_type.toLowerCase();
   const rootIsSticker =
     rootTypeLower.includes("sticker") ||
-    rootTypeLower === "5" ||
+    rootTypeLower === "4" ||
+    rootTypeLower === "13" ||
     rootTypeLower === "35" ||
     rootTypeLower === "36";
   const isRootImage =
@@ -283,6 +284,11 @@ export function ReplyThreadPanel({
     !rootIsSticker &&
     (rootTypeLower.includes("photo") ||
       rootTypeLower === "2" ||
+      rootTypeLower === "11" ||
+      rootTypeLower === "32" ||
+      rootTypeLower.includes("doodle") ||
+      rootTypeLower === "5" ||
+      rootTypeLower === "37" ||
       rootMessage.attachment_url.startsWith("data:image/") ||
       /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(rootMessage.attachment_url));
 

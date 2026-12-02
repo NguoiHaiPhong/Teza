@@ -172,6 +172,54 @@ pub async fn refresh_server_info(session: &mut Session) -> Result<()> {
     Ok(())
 }
 
+fn build_logout_url(host: &str, common_params: &str, imei: &str, computer_name: &str, unix_secs: i64) -> String {
+    format!(
+        "{}/api/login/logOut?{common_params}&time={unix_secs}&client_version={ZPW_VER}&type={ZPW_TYPE}&imei={}&computer_name={}",
+        host.trim_end_matches('/'),
+        urlencode(imei),
+        urlencode(computer_name),
+    )
+}
+
+/// Notify Zalo's auth server to terminate the PC web session (`GET /api/login/logOut`, cmd `11135`).
+/// Best-effort: returns `Ok(())` when any auth host acknowledges or when the session is already expired.
+pub async fn logout(session: &Session) -> Result<()> {
+    if !session.is_authenticated() {
+        return Ok(());
+    }
+    let unix_secs = chrono::Utc::now().timestamp();
+    let common = session.common_params();
+    let hosts = [session.domains.auth.as_str(), session.domains.wpa_chat.as_str()];
+    let mut last_err = anyhow::anyhow!("logOut thất bại trên tất cả máy chủ");
+
+    for host in hosts {
+        if host.is_empty() {
+            continue;
+        }
+        let url = build_logout_url(host, &common, &session.imei, &session.computer_name, unix_secs);
+        match session.get_json(&url).await {
+            Ok(resp) => {
+                let dec = session.maybe_decrypt(resp, session.session_key_bytes());
+                let code = dec.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+                eprintln!("[litechat][login] logOut {host} -> error_code={code}");
+                if code == 0 || crate::session::is_session_expired_code(code) {
+                    return Ok(());
+                }
+                let msg = dec
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                last_err = anyhow::anyhow!("logOut lỗi {code}: {msg}");
+            }
+            Err(e) => {
+                eprintln!("[litechat][login] logOut {host} -> err={e}");
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
 /// Complete authentication after QR confirmation or verify an existing session on startup.
 pub async fn complete_login(session: &mut Session) -> Result<()> {
     let mut resp = get_login_info(session).await?;
@@ -228,5 +276,22 @@ mod tests {
         assert!(url.contains("bkt=-1"));
         assert!(url.contains(&format!("signkey={expected_sig}")));
         assert!(!url.contains("nretry="));
+    }
+
+    #[test]
+    fn build_logout_url_targets_api_login_logout_with_client_version_and_imei() {
+        let url = build_logout_url(
+            "https://wpa.zaloapp.com/",
+            "zpw_ver=697&zpw_type=30",
+            "imei-123",
+            "Teza PC",
+            1_770_000_000,
+        );
+        assert!(url.starts_with("https://wpa.zaloapp.com/api/login/logOut?zpw_ver=697&zpw_type=30"));
+        assert!(url.contains("&time=1770000000"));
+        assert!(url.contains(&format!("&client_version={ZPW_VER}")));
+        assert!(url.contains(&format!("&type={ZPW_TYPE}")));
+        assert!(url.contains("&imei=imei-123"));
+        assert!(url.contains("&computer_name=Teza%20PC"));
     }
 }

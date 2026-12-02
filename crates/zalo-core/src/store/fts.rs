@@ -349,4 +349,275 @@ impl MessageStore {
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
         Self::search_messages_with_conn(&self.conn, &self.cipher, query, limit)
     }
+
+    /// Deep FTS5 + metadata search scoped to a single thread, supporting optional keyword query,
+    /// sender ID filter, date range (`from_ts`..=`to_ts` ms), and minimum urgency level (`1`/`2`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn search_thread_messages_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        thread_id: &str,
+        query: &str,
+        sender_id: Option<&str>,
+        from_ts: Option<i64>,
+        to_ts: Option<i64>,
+        min_urgency: Option<u8>,
+        limit: usize,
+    ) -> Result<Vec<MessageDto>> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let safe_limit = limit.clamp(1, 500);
+        let sender_filter = sender_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let from_ms = from_ts.filter(|&v| v > 0);
+        let to_ms = to_ts.filter(|&v| v > 0);
+        let min_urg = min_urgency.filter(|&v| v > 0);
+
+        let clean = strip_vi_accents(query);
+        let mut raw_tokens: Vec<String> = Vec::new();
+        for w in clean.split(|c: char| c.is_whitespace() || c == '"' || c.is_control()) {
+            let trimmed = w.trim_matches(|c: char| !c.is_alphanumeric());
+            if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
+                continue;
+            }
+            if !raw_tokens.iter().any(|existing| existing == trimmed) {
+                raw_tokens.push(trimmed.to_string());
+                if raw_tokens.len() >= 32 {
+                    break;
+                }
+            }
+        }
+
+        if raw_tokens.is_empty() && sender_filter.is_none() && from_ms.is_none() && to_ms.is_none() && min_urg.is_none() {
+            return Ok(Vec::new());
+        }
+
+        let matches_meta = |msg: &MessageDto| -> bool {
+            if msg.is_recalled {
+                return false;
+            }
+            if let Some(f) = from_ms {
+                if msg.ts < f {
+                    return false;
+                }
+            }
+            if let Some(t) = to_ms {
+                if msg.ts > t {
+                    return false;
+                }
+            }
+            if let Some(u) = min_urg {
+                if msg.urgency < u {
+                    return false;
+                }
+            }
+            if let Some(sf) = sender_filter {
+                let matched = if sf.eq_ignore_ascii_case("me") {
+                    msg.is_outgoing
+                } else {
+                    msg.sender_id == sf || msg.sender_name.eq_ignore_ascii_case(sf)
+                };
+                if !matched {
+                    return false;
+                }
+            }
+            true
+        };
+
+        // Case 1: No keyword tokens — scan thread rows directly with ts/urgency SQL filters.
+        if raw_tokens.is_empty() {
+            let scan_limit = if sender_filter.is_some() {
+                (safe_limit * 6).min(3000) as i64
+            } else {
+                safe_limit as i64
+            };
+            let mut sql = String::from(
+                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+                 FROM messages
+                 WHERE thread_id = ?1 AND is_recalled = 0",
+            );
+            let mut sql_params: Vec<rusqlite::types::Value> =
+                vec![rusqlite::types::Value::Text(tid.to_string())];
+            if let Some(f) = from_ms {
+                sql_params.push(rusqlite::types::Value::Integer(f));
+                sql.push_str(&format!(" AND ts >= ?{}", sql_params.len()));
+            }
+            if let Some(t) = to_ms {
+                sql_params.push(rusqlite::types::Value::Integer(t));
+                sql.push_str(&format!(" AND ts <= ?{}", sql_params.len()));
+            }
+            if let Some(u) = min_urg {
+                sql_params.push(rusqlite::types::Value::Integer(i64::from(u)));
+                sql.push_str(&format!(" AND urgency >= ?{}", sql_params.len()));
+            }
+            sql_params.push(rusqlite::types::Value::Integer(scan_limit));
+            sql.push_str(&format!(" ORDER BY ts DESC, msg_id DESC LIMIT ?{}", sql_params.len()));
+
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
+            let mut results = Vec::new();
+            while let Some(row) = rows.next()? {
+                let msg = Self::decrypt_raw_message_tuple_with_cipher(cipher, row)?;
+                if matches_meta(&msg) {
+                    results.push(msg);
+                    if results.len() >= safe_limit {
+                        break;
+                    }
+                }
+            }
+            return Ok(results);
+        }
+
+        // Case 2: Keyword search scoped to `thread_id` via persistent encrypted FTS5 (+ CJK/Choseong fallback).
+        let is_cjk_or_hangul = contains_cjk_or_hangul(&clean);
+        let has_choseong_token = raw_tokens.iter().any(|t| is_korean_choseong_query(t));
+        let candidate_cap = if sender_filter.is_some() || min_urg.is_some() {
+            (safe_limit * 6).min(2000)
+        } else {
+            (safe_limit * 2).min(1000)
+        };
+
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut ranked: Vec<(i64, String)> = Vec::new();
+
+        let fts_tokens: Vec<String> = raw_tokens.iter().map(|t| format!("\"{t}\"*")).collect();
+        let fts_query = fts_tokens.join(" ");
+        {
+            let mut sql = String::from(
+                "SELECT msg_id, CAST(ts AS INTEGER)
+                 FROM hist.messages_fts
+                 WHERE messages_fts MATCH ?1 AND thread_id = ?2",
+            );
+            let mut sql_params: Vec<rusqlite::types::Value> = vec![
+                rusqlite::types::Value::Text(fts_query),
+                rusqlite::types::Value::Text(tid.to_string()),
+            ];
+            if let Some(f) = from_ms {
+                sql_params.push(rusqlite::types::Value::Integer(f));
+                sql.push_str(&format!(" AND CAST(ts AS INTEGER) >= ?{}", sql_params.len()));
+            }
+            if let Some(t) = to_ms {
+                sql_params.push(rusqlite::types::Value::Integer(t));
+                sql.push_str(&format!(" AND CAST(ts AS INTEGER) <= ?{}", sql_params.len()));
+            }
+            sql_params.push(rusqlite::types::Value::Integer(candidate_cap as i64));
+            sql.push_str(&format!(
+                " ORDER BY CAST(ts AS INTEGER) DESC LIMIT ?{}",
+                sql_params.len()
+            ));
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
+            while let Some(r) = rows.next()? {
+                let mid: String = r.get(0)?;
+                let ts: i64 = r.get(1)?;
+                if seen.insert(mid.clone()) {
+                    ranked.push((ts, mid));
+                }
+            }
+        }
+
+        if (is_cjk_or_hangul || has_choseong_token || ranked.len() < safe_limit)
+            && !raw_tokens.is_empty()
+        {
+            let (choseong_tokens, plain_tokens): (Vec<&String>, Vec<&String>) = raw_tokens
+                .iter()
+                .partition(|t| is_korean_choseong_query(t));
+            let mut sql_params: Vec<rusqlite::types::Value> =
+                vec![rusqlite::types::Value::Text(tid.to_string())];
+            let mut clauses = vec!["thread_id = ?1".to_string()];
+            if let Some(f) = from_ms {
+                sql_params.push(rusqlite::types::Value::Integer(f));
+                clauses.push(format!("CAST(ts AS INTEGER) >= ?{}", sql_params.len()));
+            }
+            if let Some(t) = to_ms {
+                sql_params.push(rusqlite::types::Value::Integer(t));
+                clauses.push(format!("CAST(ts AS INTEGER) <= ?{}", sql_params.len()));
+            }
+            for tok in &plain_tokens {
+                sql_params.push(rusqlite::types::Value::Text((*tok).clone()));
+                let idx = sql_params.len();
+                clauses.push(format!(
+                    "(INSTR(text_norm, ?{idx}) > 0 OR INSTR(sender_name, ?{idx}) > 0)"
+                ));
+            }
+            let sql = format!(
+                "SELECT msg_id, CAST(ts AS INTEGER), sender_name, text_norm
+                 FROM hist.messages_fts
+                 WHERE {}
+                 ORDER BY CAST(ts AS INTEGER) DESC
+                 LIMIT {}",
+                clauses.join(" AND "),
+                candidate_cap
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
+            while let Some(r) = rows.next()? {
+                let mid: String = r.get(0)?;
+                let ts: i64 = r.get(1)?;
+                if !choseong_tokens.is_empty() {
+                    let sender_norm: String = r.get(2)?;
+                    let text_norm: String = r.get(3)?;
+                    let sender_cho = extract_korean_choseong(&sender_norm);
+                    let text_cho = extract_korean_choseong(&text_norm);
+                    let all_match = choseong_tokens.iter().all(|tok| {
+                        text_norm.contains(tok.as_str())
+                            || sender_norm.contains(tok.as_str())
+                            || text_cho.contains(tok.as_str())
+                            || sender_cho.contains(tok.as_str())
+                    });
+                    if !all_match {
+                        continue;
+                    }
+                }
+                if seen.insert(mid.clone()) {
+                    ranked.push((ts, mid));
+                    if ranked.len() >= candidate_cap {
+                        break;
+                    }
+                }
+            }
+        }
+
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        let mut results = Vec::new();
+        for (_ts, mid) in ranked {
+            if let Some(msg) = Self::get_message_with_conn(conn, cipher, tid, &mid)? {
+                if matches_meta(&msg) {
+                    results.push(msg);
+                    if results.len() >= safe_limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_thread_messages(
+        &self,
+        thread_id: &str,
+        query: &str,
+        sender_id: Option<&str>,
+        from_ts: Option<i64>,
+        to_ts: Option<i64>,
+        min_urgency: Option<u8>,
+        limit: usize,
+    ) -> Result<Vec<MessageDto>> {
+        Self::search_thread_messages_with_conn(
+            &self.conn,
+            &self.cipher,
+            thread_id,
+            query,
+            sender_id,
+            from_ts,
+            to_ts,
+            min_urgency,
+            limit,
+        )
+    }
 }

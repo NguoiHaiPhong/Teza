@@ -144,3 +144,48 @@ test("computeAlbumMosaicLayout produces balanced grids with exact outer-edge cor
   assert.deepEqual(three.tiles[1].corners, { tl: false, tr: true, br: false, bl: false });
   assert.deepEqual(three.tiles[2].corners, { tl: false, tr: false, br: true, bl: false });
 });
+
+test("groupTimelineEntries groups photos sharing group_layout_id even across >90s gaps or captions, and never merges different group_layout_ids", () => {
+  const t0 = new Date(2026, 4, 10, 12, 0, 0).getTime();
+  const msgs: MessageDto[] = [
+    mkPhoto({
+      msg_id: "gl1",
+      ts: t0,
+      text: "Bộ ảnh sự kiện",
+      group_layout_id: "1770000123456",
+    }),
+    mkPhoto({
+      msg_id: "gl2",
+      ts: t0 + ALBUM_GROUP_WINDOW_MS + 60_000, // >90s later, same album id
+      text: "[Hình ảnh]",
+      group_layout_id: "1770000123456",
+    }),
+    mkPhoto({
+      msg_id: "gl3",
+      ts: t0 + ALBUM_GROUP_WINDOW_MS + 61_000, // 1s later, DIFFERENT album id
+      text: "[Hình ảnh]",
+      group_layout_id: "1770000999999",
+    }),
+    mkPhoto({
+      msg_id: "gl4",
+      ts: t0 + ALBUM_GROUP_WINDOW_MS + 62_000,
+      text: "[Hình ảnh]",
+      group_layout_id: "1770000999999",
+    }),
+  ];
+
+  const entries = groupTimelineEntries(msgs);
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].kind, "album");
+  assert.equal(entries[1].kind, "album");
+  if (entries[0].kind === "album" && entries[1].kind === "album") {
+    assert.deepEqual(
+      entries[0].messages.map((m) => m.msg_id),
+      ["gl1", "gl2"],
+    );
+    assert.deepEqual(
+      entries[1].messages.map((m) => m.msg_id),
+      ["gl3", "gl4"],
+    );
+  }
+});

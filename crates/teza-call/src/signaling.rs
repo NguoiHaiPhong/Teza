@@ -242,7 +242,7 @@ pub fn generate_call_session() -> CallResult<String> {
 
 const ZALO_PC_CALL_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) \
-     Zalo/26.10.11 Chrome/122.0.6261.95 Electron/29.1.5 Safari/537.36";
+     Zalo/26.11.12 Chrome/122.0.6261.95 Electron/29.1.5 Safari/537.36";
 
 /// Generate an official 69-character PC `imei` (`uuid_v4 + "-" + md5(userAgent)`).
 pub fn official_call_imei() -> CallResult<String> {

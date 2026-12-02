@@ -77,6 +77,7 @@ use fts::{
 use local_api::sanitize_allowed_thread_ids;
 use messages::{
     fold_poll_dto, merge_contact_card_attachment_name, parse_poll_dto_from_attachment_name,
+    summaries_to_reaction_actors_map,
 };
 use schedules::local_day_of_month;
 use threads::is_placeholder_thread_title;
@@ -436,6 +437,32 @@ impl MessageStoreReader {
 
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
         self.with_conn(|conn| MessageStore::search_messages_with_conn(conn, &self.cipher, query, limit))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_thread_messages(
+        &self,
+        thread_id: &str,
+        query: &str,
+        sender_id: Option<&str>,
+        from_ts: Option<i64>,
+        to_ts: Option<i64>,
+        min_urgency: Option<u8>,
+        limit: usize,
+    ) -> Result<Vec<MessageDto>> {
+        self.with_conn(|conn| {
+            MessageStore::search_thread_messages_with_conn(
+                conn,
+                &self.cipher,
+                thread_id,
+                query,
+                sender_id,
+                from_ts,
+                to_ts,
+                min_urgency,
+                limit,
+            )
+        })
     }
 }
 

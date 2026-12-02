@@ -17,8 +17,8 @@ use crate::chat::parser::{
 use crate::chat::{
     AddGroupMembersResultDto, ChatFolderDto, FriendActionResultDto, FriendRequestItemDto,
     FriendRequestsListDto, GroupDetailsResult, KickGroupMembersResultDto, LeaveGroupResultDto,
-    MessageDto, MutualGroupDto, PollDto, PollOptionDto, ReactionSummary, ThreadDto, ThreadKind,
-    ThreadMemberDto, UserProfileDto,
+    MediaStoreItemDto, MediaStorePageDto, MessageDto, MutualGroupDto, PollDto, PollOptionDto,
+    ReactionSummary, ThreadDto, ThreadKind, ThreadMemberDto, UserProfileDto,
 };
 use crate::session::{is_session_expired_code, Session, SessionError};
 
@@ -27,6 +27,22 @@ pub(super) fn ensure_not_expired(resp: &Value) -> Result<()> {
         if is_session_expired_code(code) {
             return Err(SessionError::Expired { code }.into());
         }
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_error_code_zero(resp: &Value, context_label: &str) -> Result<()> {
+    ensure_not_expired(resp)?;
+    if let Some(code) = resp.get("error_code").and_then(value_as_i64) {
+        if code != 0 {
+            let msg = pick_str(resp, &["error_message", "message"])
+                .unwrap_or_else(|| format!("Mã lỗi {code}"));
+            anyhow::bail!("{context_label} (mã {code}): {msg}");
+        }
+        return Ok(());
+    }
+    if !resp.is_object() {
+        anyhow::bail!("{context_label}: phản hồi máy chủ không hợp lệ");
     }
     Ok(())
 }
@@ -293,7 +309,7 @@ async fn fetch_group_profiles_batch(
     Ok(false)
 }
 
-async fn fetch_group_profiles(
+pub(super) async fn fetch_group_profiles(
     session: &Session,
     group_ids: &[String],
 ) -> Result<(Map<String, Value>, HashSet<String>)> {
@@ -1408,65 +1424,6 @@ fn conversation_and_chat_hosts(session: &Session) -> Vec<String> {
     hosts
 }
 
-async fn fetch_direct_uids_from_conv_endpoint(
-    session: &Session,
-    path: &str,
-    body: &Value,
-) -> Result<Vec<String>> {
-    if !session.is_authenticated() {
-        return Ok(Vec::new());
-    }
-    let hosts = conversation_and_chat_hosts(session);
-    if hosts.is_empty() {
-        return Ok(Vec::new());
-    }
-    let params = session
-        .encoded_params(body)
-        .map(|p| format!("params={p}"))
-        .unwrap_or_else(|_| Session::plain_params(body));
-    let clean_path = path.trim_start_matches('/');
-    let mut last_err: Option<anyhow::Error> = None;
-    for host in &hosts {
-        let url = format!(
-            "{}/{clean_path}?{}&{params}",
-            host.trim_end_matches('/'),
-            session.common_params()
-        );
-        match session.get_json(&url).await {
-            Ok(raw) => {
-                let resp =
-                    unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-                ensure_not_expired(&resp)?;
-                let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
-                if code == 0 {
-                    return Ok(parse_direct_thread_ids_from_conv_list(&resp));
-                }
-                last_err = Some(anyhow::anyhow!("{clean_path} error_code={code}"));
-            }
-            Err(e) if is_expired_err(&e) => return Err(e),
-            Err(e) => last_err = Some(e),
-        }
-    }
-    if let Some(err) = last_err {
-        return Err(err);
-    }
-    Ok(Vec::new())
-}
-
-async fn fetch_archived_direct_uids(session: &Session) -> Result<Vec<String>> {
-    if !session.is_authenticated() {
-        return Ok(Vec::new());
-    }
-    let body = build_archived_chat_list_body(&session.imei);
-    let params = session.encoded_params(&body)?;
-    let path_and_query =
-        build_archived_chat_list_path_and_query(&session.common_params(), &params);
-    let raw = session.get_endpoint("label", &path_and_query).await?;
-    let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-    ensure_not_expired(&resp)?;
-    Ok(parse_direct_thread_ids_from_conv_list(&resp))
-}
-
 /// Fetch all archived conversation IDs (both direct UIDs and `g{group_id}` group IDs)
 /// from `/api/archivedchat/list` — matching Zalo PC `ArchivedChatManager.forceGetArchivedChatList`
 /// triggered on WS `cmd=601` `archived_chat` `act: "update"`.
@@ -1588,9 +1545,559 @@ fn parse_all_thread_ids_from_archived_list_strict(resp: &Value) -> Result<Vec<St
     Ok(out)
 }
 
-async fn fetch_hidden_direct_uids(session: &Session) -> Result<Vec<String>> {
+#[derive(Debug, Clone, Default)]
+pub struct ArchivedChatsSync {
+    pub all_ids: HashSet<String>,
+    pub direct_ids: Vec<String>,
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HiddenChatsSync {
+    pub all_ids: HashSet<String>,
+    pub direct_ids: Vec<String>,
+    pub pin_md5: Option<String>,
+}
+
+fn parse_archived_chats_full(resp: &Value) -> Result<ArchivedChatsSync> {
+    let all = parse_all_thread_ids_from_archived_list_strict(resp)?;
+    let data_owned = resp.get("data").and_then(unwrap_json_field);
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let inner_owned = data.get("data").and_then(unwrap_json_field);
+    let effective = inner_owned.as_ref().unwrap_or(data);
+    let version = effective
+        .get("version")
+        .or_else(|| data.get("version"))
+        .and_then(value_as_i64)
+        .unwrap_or(0);
+    let direct_ids = parse_direct_thread_ids_from_conv_list(resp);
+    let mut all_ids = HashSet::new();
+    for id in all {
+        let bare = clean_group_id(&id).to_string();
+        all_ids.insert(id);
+        if !bare.is_empty() {
+            all_ids.insert(bare);
+        }
+    }
+    for id in &direct_ids {
+        all_ids.insert(id.clone());
+    }
+    Ok(ArchivedChatsSync {
+        all_ids,
+        direct_ids,
+        version,
+    })
+}
+
+async fn fetch_archived_chats_full(session: &Session) -> Result<ArchivedChatsSync> {
+    if !session.is_authenticated() {
+        return Ok(ArchivedChatsSync::default());
+    }
+    let body = build_archived_chat_list_body(&session.imei);
+    let params = session.encoded_params(&body)?;
+    let path_and_query =
+        build_archived_chat_list_path_and_query(&session.common_params(), &params);
+    let raw = session.get_endpoint("label", &path_and_query).await?;
+    let decrypted = session.maybe_decrypt_strict(raw, Some(session.session_key_bytes()))?;
+    let resp = unwrap_data_str(decrypted);
+    ensure_not_expired(&resp)?;
+    parse_archived_chats_full(&resp)
+}
+
+/// Update archived status on Zalo server (`POST {label}/api/archivedchat/update`, cmd `12077`).
+/// `archived = true` -> `actionType = 0` (add), `archived = false` -> `actionType = 1` (remove).
+/// Returns the new server version when present.
+pub async fn update_archived_chat(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    archived: bool,
+    version: i64,
+) -> Result<i64> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let is_group = kind == ThreadKind::Group;
+    let clean_id = if is_group {
+        clean_group_id(thread_id).trim().to_string()
+    } else {
+        clean_uid(thread_id)
+    };
+    if clean_id.is_empty() {
+        anyhow::bail!("Mã cuộc trò chuyện không hợp lệ");
+    }
+    let body = obj(&[
+        ("ids", json!([{ "id": clean_id, "type": if is_group { 1 } else { 0 } }])),
+        ("version", json!(version)),
+        ("actionType", json!(if archived { 0 } else { 1 })),
+        ("imei", json!(session.imei)),
+    ]);
+    let params = session.encoded_params(&body)?;
+    let hosts = session.domains.candidates("label");
+    let mut last_err: Option<anyhow::Error> = None;
+    for host in hosts {
+        let url = format!(
+            "{}/api/archivedchat/update?{}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.post_form(&url, format!("params={params}")).await {
+            Ok(raw) => {
+                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                ensure_not_expired(&resp)?;
+                let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
+                if code == 0 {
+                    let data = resp.get("data").unwrap_or(&resp);
+                    let new_ver = data
+                        .get("version")
+                        .and_then(value_as_i64)
+                        .unwrap_or(version);
+                    return Ok(new_ver);
+                }
+                let msg = pick_str(&resp, &["error_message", "message"])
+                    .unwrap_or_else(|| format!("archivedchat/update lỗi {code}"));
+                last_err = Some(anyhow::anyhow!("{msg}"));
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("archivedchat/update thất bại")))
+}
+
+fn parse_hidden_chats_full(resp: &Value) -> Result<HiddenChatsSync> {
+    if let Some(code) = resp.get("error_code").and_then(value_as_i64) {
+        if code != 0 {
+            anyhow::bail!("hiddenconvers/get-all error_code={code}");
+        }
+    }
+    let data_owned = resp.get("data").and_then(unwrap_json_field);
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let inner_owned = data.get("data").and_then(unwrap_json_field);
+    let effective = inner_owned.as_ref().unwrap_or(data);
+
+    let pin_md5 = pick_str(effective, &["pin", "pinCode", "pin_code"])
+        .or_else(|| pick_str(data, &["pin", "pinCode", "pin_code"]))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let mut all_ids = HashSet::new();
+    let mut direct_ids = Vec::new();
+    let mut seen_direct = HashSet::new();
+    let mut push_entry = |entry: &Value| {
+        let (raw_id, is_group) = match entry {
+            Value::String(s) => (Some(s.trim().to_string()), false),
+            Value::Number(n) => (Some(n.to_string()), false),
+            Value::Object(_) => {
+                let grp = is_group_flag(entry)
+                    || entry.get("is_group").and_then(value_as_bool) == Some(true)
+                    || entry.get("type").and_then(value_as_i64) == Some(1)
+                    || entry.get("grid").is_some()
+                    || entry.get("groupId").is_some();
+                let id = pick_str(
+                    entry,
+                    &["thread_id", "threadId", "id", "grid", "groupId", "uid", "userId"],
+                );
+                (id, grp)
+            }
+            _ => (None, false),
+        };
+        let Some(raw) = raw_id else {
+            return;
+        };
+        let t = raw.trim();
+        if t.is_empty() || t == "0" || t == "-1" {
+            return;
+        }
+        if is_group || t.starts_with("group_") || t.starts_with('g') || t.starts_with('G') {
+            let bare = clean_group_id(t).trim().to_string();
+            if !bare.is_empty() && bare != "0" {
+                all_ids.insert(format!("g{bare}"));
+                all_ids.insert(bare);
+            }
+        } else {
+            let clean = clean_uid(t);
+            if !clean.is_empty() && clean != "0" {
+                all_ids.insert(clean.clone());
+                if is_numeric_direct_uid(&clean) && seen_direct.insert(clean.clone()) {
+                    direct_ids.push(clean);
+                }
+            }
+        }
+    };
+
+    for key in ["threads", "hiddenConvers", "hidden_convers", "items", "conversations", "list"] {
+        if let Some(raw) = effective.get(key) {
+            let unwrapped = unwrap_json_field(raw);
+            let val = unwrapped.as_ref().unwrap_or(raw);
+            if let Some(arr) = val.as_array() {
+                for entry in arr {
+                    push_entry(entry);
+                }
+            }
+        }
+    }
+    if let Some(arr) = effective.as_array() {
+        for entry in arr {
+            push_entry(entry);
+        }
+    }
+    Ok(HiddenChatsSync {
+        all_ids,
+        direct_ids,
+        pin_md5,
+    })
+}
+
+async fn fetch_hidden_chats_full(session: &Session) -> Result<HiddenChatsSync> {
+    if !session.is_authenticated() {
+        return Ok(HiddenChatsSync::default());
+    }
     let body = obj(&[("imei", json!(session.imei))]);
-    fetch_direct_uids_from_conv_endpoint(session, "api/hiddenconvers/get-all", &body).await
+    let hosts = conversation_and_chat_hosts(session);
+    let params = session
+        .encoded_params(&body)
+        .map(|p| format!("params={p}"))
+        .unwrap_or_else(|_| Session::plain_params(&body));
+    let mut last_err: Option<anyhow::Error> = None;
+    for host in &hosts {
+        let url = format!(
+            "{}/api/hiddenconvers/get-all?{}&{params}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.get_json(&url).await {
+            Ok(raw) => {
+                let resp =
+                    unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                ensure_not_expired(&resp)?;
+                match parse_hidden_chats_full(&resp) {
+                    Ok(sync) => return Ok(sync),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("hiddenconvers/get-all thất bại")))
+}
+
+/// Add/remove hidden conversations on Zalo server (`POST /api/hiddenconvers/add-remove`, cmd `10049`).
+pub async fn update_hidden_chats(
+    session: &Session,
+    add_threads: &[(String, ThreadKind)],
+    del_threads: &[(String, ThreadKind)],
+) -> Result<()> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let fmt_list = |items: &[(String, ThreadKind)]| -> Value {
+        let arr: Vec<Value> = items
+            .iter()
+            .filter_map(|(tid, kind)| {
+                let is_group = *kind == ThreadKind::Group;
+                let clean = if is_group {
+                    clean_group_id(tid).trim().to_string()
+                } else {
+                    clean_uid(tid)
+                };
+                if clean.is_empty() {
+                    None
+                } else {
+                    Some(json!({ "thread_id": clean, "is_group": if is_group { 1 } else { 0 } }))
+                }
+            })
+            .collect();
+        Value::Array(arr)
+    };
+    let add_json = serde_json::to_string(&fmt_list(add_threads))?;
+    let del_json = serde_json::to_string(&fmt_list(del_threads))?;
+    let body = obj(&[
+        ("add_threads", json!(add_json)),
+        ("del_threads", json!(del_json)),
+        ("imei", json!(session.imei)),
+    ]);
+    let params = session.encoded_params(&body)?;
+    let hosts = conversation_and_chat_hosts(session);
+    let mut last_err: Option<anyhow::Error> = None;
+    for host in &hosts {
+        let url = format!(
+            "{}/api/hiddenconvers/add-remove?{}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.post_form(&url, format!("params={params}")).await {
+            Ok(raw) => {
+                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                ensure_not_expired(&resp)?;
+                let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
+                if code == 0 {
+                    return Ok(());
+                }
+                let msg = pick_str(&resp, &["error_message", "message"])
+                    .unwrap_or_else(|| format!("hiddenconvers/add-remove lỗi {code}"));
+                last_err = Some(anyhow::anyhow!("{msg}"));
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("hiddenconvers/add-remove thất bại")))
+}
+
+/// Update hidden-chat 4-digit PIN on Zalo server (`GET /api/hiddenconvers/update-pin`, cmd `10050`).
+/// Wire format sends `md5(pin)` in `new_pin`.
+pub async fn update_hidden_pin_remote(session: &Session, pin_4_digits: &str) -> Result<()> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let pin_md5 = crate::crypto::md5_hex(pin_4_digits);
+    let body = obj(&[("new_pin", json!(pin_md5)), ("imei", json!(session.imei))]);
+    let params = session.encoded_params(&body)?;
+    let hosts = conversation_and_chat_hosts(session);
+    let mut last_err: Option<anyhow::Error> = None;
+    for host in &hosts {
+        let url = format!(
+            "{}/api/hiddenconvers/update-pin?{}&params={params}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.get_json(&url).await {
+            Ok(raw) => {
+                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                ensure_not_expired(&resp)?;
+                let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
+                if code == 0 {
+                    return Ok(());
+                }
+                let msg = pick_str(&resp, &["error_message", "message"])
+                    .unwrap_or_else(|| format!("hiddenconvers/update-pin lỗi {code}"));
+                last_err = Some(anyhow::anyhow!("{msg}"));
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("hiddenconvers/update-pin thất bại")))
+}
+
+/// Reset hidden-chat PIN on Zalo server (`GET /api/hiddenconvers/reset`, cmd `10051`).
+pub async fn reset_hidden_pin_remote(session: &Session) -> Result<()> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let hosts = conversation_and_chat_hosts(session);
+    let mut last_err: Option<anyhow::Error> = None;
+    for host in &hosts {
+        let url = format!(
+            "{}/api/hiddenconvers/reset?{}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.get_json(&url).await {
+            Ok(raw) => {
+                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                ensure_not_expired(&resp)?;
+                let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
+                if code == 0 {
+                    return Ok(());
+                }
+                let msg = pick_str(&resp, &["error_message", "message"])
+                    .unwrap_or_else(|| format!("hiddenconvers/reset lỗi {code}"));
+                last_err = Some(anyhow::anyhow!("{msg}"));
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("hiddenconvers/reset thất bại")))
+}
+
+fn parse_muted_conversations_response(resp: &Value, now_ms: i64) -> Result<HashMap<String, i64>> {
+    if let Some(code) = resp.get("error_code").and_then(value_as_i64) {
+        if code != 0 {
+            anyhow::bail!("profile/getmute error_code={code}");
+        }
+    }
+    let data_owned = resp.get("data").and_then(unwrap_json_field);
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let mut out: HashMap<String, i64> = HashMap::new();
+
+    let mut parse_entries = |entries: &[Value], is_group: bool| {
+        for item in entries {
+            let Some(raw_id) = pick_str(item, &["id", "threadId", "grid", "uid", "userId"]) else {
+                continue;
+            };
+            let clean = if is_group {
+                clean_group_id(&raw_id).trim().to_string()
+            } else {
+                clean_uid(&raw_id)
+            };
+            if clean.is_empty() || clean == "0" {
+                continue;
+            }
+            let duration = item.get("duration").and_then(value_as_i64).unwrap_or(-1);
+            let start_time = item
+                .get("startTime")
+                .or_else(|| item.get("start_time"))
+                .and_then(value_as_i64)
+                .unwrap_or(0);
+            let system_time = item
+                .get("systemTime")
+                .or_else(|| item.get("system_time"))
+                .and_then(value_as_i64)
+                .unwrap_or(0);
+            let current_time = item
+                .get("currentTime")
+                .or_else(|| item.get("current_time"))
+                .and_then(value_as_i64)
+                .unwrap_or(0);
+            // duration == -1 => permanently muted (muted_until_ts = 0);
+            // duration > 0 => timed mute:
+            //   - if startTime > 0: expires at startTime + duration
+            //   - else if systemTime > 0: elapsed = currentTime - systemTime (when currentTime > 0),
+            //     remaining = duration - elapsed -> expires at now + remaining (or systemTime + duration)
+            //   - else fallback to currentTime (or now) + duration.
+            let muted_until_ms = if duration < 0 {
+                0_i64
+            } else if duration == 0 {
+                continue;
+            } else {
+                let dur_ms = duration.saturating_mul(1000);
+                if start_time > 0 {
+                    let until = normalize_ts_ms(start_time).saturating_add(dur_ms);
+                    if until <= now_ms {
+                        continue;
+                    }
+                    until
+                } else if system_time > 0 {
+                    let sys_ms = normalize_ts_ms(system_time);
+                    if current_time > 0 {
+                        let cur_ms = normalize_ts_ms(current_time);
+                        let elapsed_ms = cur_ms.saturating_sub(sys_ms);
+                        let remaining_ms = dur_ms.saturating_sub(elapsed_ms);
+                        if remaining_ms <= 0 {
+                            continue;
+                        }
+                        now_ms.saturating_add(remaining_ms)
+                    } else {
+                        let until = sys_ms.saturating_add(dur_ms);
+                        if until <= now_ms {
+                            continue;
+                        }
+                        until
+                    }
+                } else {
+                    let base_ms = if current_time > 0 {
+                        normalize_ts_ms(current_time)
+                    } else {
+                        now_ms
+                    };
+                    let until = base_ms.saturating_add(dur_ms);
+                    if until <= now_ms {
+                        continue;
+                    }
+                    until
+                }
+            };
+            out.insert(clean.clone(), muted_until_ms);
+            if is_group {
+                out.insert(format!("g{clean}"), muted_until_ms);
+            }
+        }
+    };
+
+    for key in ["chatEntries", "chat_entries"] {
+        if let Some(arr) = data.get(key).and_then(Value::as_array) {
+            parse_entries(arr, false);
+        }
+    }
+    for key in ["groupChatEntries", "group_chat_entries"] {
+        if let Some(arr) = data.get(key).and_then(Value::as_array) {
+            parse_entries(arr, true);
+        }
+    }
+    Ok(out)
+}
+
+/// Fetch all muted 1-1 and group conversations (`GET {profile}/api/social/profile/getmute`, cmd `11280`).
+pub async fn fetch_muted_conversations(session: &Session) -> Result<HashMap<String, i64>> {
+    if !session.is_authenticated() {
+        return Ok(HashMap::new());
+    }
+    let body = obj(&[("imei", json!(session.imei))]);
+    let params = session.encoded_params(&body)?;
+    let path_and_query = format!(
+        "/api/social/profile/getmute?{}&params={params}",
+        session.common_params()
+    );
+    let raw = session.get_endpoint("profile", &path_and_query).await?;
+    let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+    ensure_not_expired(&resp)?;
+    parse_muted_conversations_response(&resp, chrono::Utc::now().timestamp_millis())
+}
+
+/// Set/update a contact's alias/nickname on Zalo server (`GET {alias}/api/alias/update`, cmd `12201`).
+pub async fn update_alias(session: &Session, friend_id: &str, alias: &str) -> Result<()> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_fid = clean_uid(friend_id);
+    let clean_alias = alias.trim();
+    if clean_fid.is_empty() {
+        anyhow::bail!("Mã người dùng không hợp lệ");
+    }
+    if clean_alias.is_empty() {
+        return remove_alias(session, &clean_fid).await;
+    }
+    let body = obj(&[
+        ("friendId", json!(clean_fid)),
+        ("alias", json!(clean_alias)),
+        ("imei", json!(session.imei)),
+    ]);
+    let params = session.encoded_params(&body)?;
+    let path_and_query = format!(
+        "/api/alias/update?{}&params={params}",
+        session.common_params()
+    );
+    let raw = session.get_endpoint("alias", &path_and_query).await?;
+    let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+    ensure_not_expired(&resp)?;
+    let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
+    if code != 0 {
+        let msg = pick_str(&resp, &["error_message", "message"])
+            .unwrap_or_else(|| format!("alias/update lỗi {code}"));
+        anyhow::bail!("{msg}");
+    }
+    Ok(())
+}
+
+/// Remove a contact's alias/nickname on Zalo server (`GET {alias}/api/alias/remove`, cmd `12202`).
+pub async fn remove_alias(session: &Session, friend_id: &str) -> Result<()> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_fid = clean_uid(friend_id);
+    if clean_fid.is_empty() {
+        anyhow::bail!("Mã người dùng không hợp lệ");
+    }
+    let body = obj(&[("friendId", json!(clean_fid))]);
+    let params = session.encoded_params(&body)?;
+    let path_and_query = format!(
+        "/api/alias/remove?{}&params={params}",
+        session.common_params()
+    );
+    let raw = session.get_endpoint("alias", &path_and_query).await?;
+    let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+    ensure_not_expired(&resp)?;
+    let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
+    if code != 0 {
+        let msg = pick_str(&resp, &["error_message", "message"])
+            .unwrap_or_else(|| format!("alias/remove lỗi {code}"));
+        anyhow::bail!("{msg}");
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1712,14 +2219,24 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
         }
     }
 
-    let (last_msgs_res, aliases_res, unread_res, pinned_res, labels_res, archived_res, hidden_res) = tokio::join!(
+    let (
+        last_msgs_res,
+        aliases_res,
+        unread_res,
+        pinned_res,
+        labels_res,
+        archived_res,
+        hidden_res,
+        muted_res,
+    ) = tokio::join!(
         get_last_msgs(session),
         fetch_alias_map(session),
         fetch_unread_marks_split(session),
         fetch_pinned_thread_ids_split(session),
         fetch_remote_label_direct_uids(session),
-        fetch_archived_direct_uids(session),
-        fetch_hidden_direct_uids(session),
+        fetch_archived_chats_full(session),
+        fetch_hidden_chats_full(session),
+        fetch_muted_conversations(session),
     );
 
     let last_msgs_opt = match last_msgs_res {
@@ -1767,20 +2284,28 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
             Vec::new()
         }
     };
-    let archived_direct_ids = match archived_res {
-        Ok(ids) => ids,
+    let (archived_synced, archived_sync) = match archived_res {
+        Ok(s) => (true, s),
         Err(e) if is_expired_err(&e) => return Err(e),
         Err(e) => {
-            eprintln!("[litechat][threads] fetch_archived_direct_uids failed: {e}");
-            Vec::new()
+            eprintln!("[litechat][threads] fetch_archived_chats_full failed: {e}");
+            (false, ArchivedChatsSync::default())
         }
     };
-    let hidden_direct_ids = match hidden_res {
-        Ok(ids) => ids,
+    let (hidden_synced, hidden_sync) = match hidden_res {
+        Ok(s) => (true, s),
         Err(e) if is_expired_err(&e) => return Err(e),
         Err(e) => {
-            eprintln!("[litechat][threads] fetch_hidden_direct_uids failed: {e}");
-            Vec::new()
+            eprintln!("[litechat][threads] fetch_hidden_chats_full failed: {e}");
+            (false, HiddenChatsSync::default())
+        }
+    };
+    let (muted_synced, muted_map) = match muted_res {
+        Ok(m) => (true, m),
+        Err(e) if is_expired_err(&e) => return Err(e),
+        Err(e) => {
+            eprintln!("[litechat][threads] fetch_muted_conversations failed: {e}");
+            (false, HashMap::new())
         }
     };
 
@@ -1792,8 +2317,8 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
         &direct_pinned_ids,
         &aliases,
         &label_direct_ids,
-        &archived_direct_ids,
-        &hidden_direct_ids,
+        &archived_sync.direct_ids,
+        &hidden_sync.direct_ids,
     );
 
     // Separate direct non-friend / unresolved thread UIDs from group sender UIDs so direct
@@ -1928,6 +2453,44 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
         }
     }
 
+    if archived_synced {
+        for t in &mut threads {
+            let bare = clean_group_id(&t.id);
+            if archived_sync.all_ids.contains(&t.id)
+                || archived_sync.all_ids.contains(bare)
+                || archived_sync.all_ids.contains(&format!("g{bare}"))
+            {
+                t.is_archived = true;
+            }
+        }
+    }
+
+    if hidden_synced {
+        for t in &mut threads {
+            let bare = clean_group_id(&t.id);
+            if hidden_sync.all_ids.contains(&t.id)
+                || hidden_sync.all_ids.contains(bare)
+                || hidden_sync.all_ids.contains(&format!("g{bare}"))
+            {
+                t.is_hidden = true;
+            }
+        }
+    }
+
+    if muted_synced {
+        for t in &mut threads {
+            let bare = clean_group_id(&t.id);
+            if let Some(&until_ms) = muted_map
+                .get(&t.id)
+                .or_else(|| muted_map.get(bare))
+                .or_else(|| muted_map.get(&format!("g{bare}")))
+            {
+                t.is_muted = true;
+                t.muted_until_ts = until_ms;
+            }
+        }
+    }
+
     for t in &mut threads {
         if t.kind == ThreadKind::Direct {
             if let Some(p) = extra_profiles.get(&t.id) {
@@ -2044,6 +2607,14 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
         pinned_synced,
         remote_read_known,
         last_messages,
+        archived_synced,
+        archived_ids: archived_sync.all_ids,
+        archived_version: archived_sync.version,
+        hidden_synced,
+        hidden_ids: hidden_sync.all_ids,
+        hidden_pin_md5: hidden_sync.pin_md5,
+        muted_synced,
+        muted_map,
     })
 }
 
@@ -2067,6 +2638,14 @@ pub struct SyncedThreads {
     pub pinned_synced: bool,
     pub remote_read_known: HashSet<String>,
     pub last_messages: Vec<MessageDto>,
+    pub archived_synced: bool,
+    pub archived_ids: HashSet<String>,
+    pub archived_version: i64,
+    pub hidden_synced: bool,
+    pub hidden_ids: HashSet<String>,
+    pub hidden_pin_md5: Option<String>,
+    pub muted_synced: bool,
+    pub muted_map: HashMap<String, i64>,
 }
 
 impl SyncedThreads {
@@ -2398,9 +2977,22 @@ pub fn parse_pinned_board_response(
             };
             let msg_id = pick_str(
                 &params_obj,
-                &["msgId", "globalMsgId", "cliMsgId", "clientMsgId", "id"],
+                &[
+                    "msgId",
+                    "globalMsgId",
+                    "global_msg_id",
+                    "cliMsgId",
+                    "clientMsgId",
+                    "client_msg_id",
+                    "id",
+                ],
             )
-            .or_else(|| pick_str(&item, &["msgId", "globalMsgId", "cliMsgId", "id", "topicId"]))
+            .or_else(|| {
+                pick_str(
+                    &item,
+                    &["msgId", "globalMsgId", "global_msg_id", "cliMsgId", "id", "topicId"],
+                )
+            })
             .unwrap_or_default();
             if msg_id.is_empty() {
                 continue;
@@ -2465,8 +3057,8 @@ pub fn parse_pinned_board_response(
                 .unwrap_or(0);
             let ts = normalize_ts_ms(raw_ts);
             let is_outgoing = !self_uid.is_empty() && sender_id == self_uid;
-            let cli_msg_id = pick_str(&params_obj, &["cliMsgId", "clientMsgId"])
-                .or_else(|| pick_str(&item, &["cliMsgId", "clientMsgId"]))
+            let cli_msg_id = pick_str(&params_obj, &["cliMsgId", "clientMsgId", "client_msg_id"])
+                .or_else(|| pick_str(&item, &["cliMsgId", "clientMsgId", "client_msg_id"]))
                 .filter(|s| s != "0");
             MessageDto {
                 msg_id,
@@ -2484,6 +3076,7 @@ pub fn parse_pinned_board_response(
                 reactions: Vec::new(),
                 attachment_url,
                 attachment_name,
+                ..Default::default()
             }
         };
         if !self_uid.is_empty() && dto.sender_id == self_uid {
@@ -3295,9 +3888,8 @@ pub fn build_group_details_from_info(
 ) -> GroupDetailsResult {
     let (creator_id, admin_ids, ordered_ids, total_members) =
         extract_group_roles_and_member_ids(info);
-    let sample_ids: Vec<String> = ordered_ids.into_iter().take(100).collect();
 
-    let members = sample_ids
+    let members = ordered_ids
         .into_iter()
         .map(|uid| {
             let p = profiles.get(&uid);
@@ -3369,9 +3961,8 @@ pub async fn fetch_group_details(
     };
 
     let (_, _, ordered_ids, _) = extract_group_roles_and_member_ids(info);
-    let sample_ids: Vec<String> = ordered_ids.into_iter().take(100).collect();
     let mut profiles = Map::new();
-    for chunk in sample_ids.chunks(50) {
+    for chunk in ordered_ids.chunks(50) {
         if let Ok(mp) = get_mini_profiles(session, chunk).await {
             for (k, v) in mp {
                 profiles.insert(k, v);
@@ -3563,16 +4154,20 @@ pub async fn fetch_mutual_groups(
     if !session.is_authenticated() || target_uid.trim().is_empty() || group_threads.is_empty() {
         return Vec::new();
     }
-    let slice: Vec<&ThreadDto> = group_threads.iter().take(60).collect();
-    let clean_ids: Vec<String> = slice
+    let clean_ids: Vec<String> = group_threads
         .iter()
         .map(|t| clean_group_id(&t.id).to_string())
         .collect();
-    let Ok((info_map, _)) = fetch_group_profiles(session, &clean_ids).await else {
-        return Vec::new();
-    };
+    let mut info_map = Map::new();
+    for chunk in clean_ids.chunks(50) {
+        if let Ok((partial, _)) = fetch_group_profiles(session, chunk).await {
+            for (k, v) in partial {
+                info_map.insert(k, v);
+            }
+        }
+    }
     let mut out = Vec::new();
-    for t in slice {
+    for t in group_threads {
         let clean = clean_group_id(&t.id);
         let Some(info) = info_map.get(clean).or_else(|| info_map.get(&t.id)) else {
             continue;
@@ -3860,9 +4455,27 @@ pub fn parse_remote_labels_response(resp: &Value) -> Vec<ChatFolderDto> {
     out
 }
 
-pub async fn fetch_remote_labels(session: &Session) -> Result<Vec<ChatFolderDto>> {
+#[derive(Debug, Clone, Default)]
+pub struct RemoteLabelsSync {
+    pub folders: Vec<ChatFolderDto>,
+    pub version: i64,
+}
+
+pub fn parse_remote_labels_with_version(resp: &Value) -> RemoteLabelsSync {
+    let folders = parse_remote_labels_response(resp);
+    let version = unwrap_history_data_node(resp)
+        .and_then(|d| {
+            d.get("version")
+                .or_else(|| d.get("lastUpdateTime"))
+                .and_then(value_as_i64)
+        })
+        .unwrap_or(0);
+    RemoteLabelsSync { folders, version }
+}
+
+pub async fn fetch_remote_labels_with_version(session: &Session) -> Result<RemoteLabelsSync> {
     if !session.is_authenticated() {
-        return Ok(Vec::new());
+        return Ok(RemoteLabelsSync::default());
     }
     let body = obj(&[("imei", json!(session.imei))]);
     let params = session.encoded_params(&body)?;
@@ -3870,7 +4483,994 @@ pub async fn fetch_remote_labels(session: &Session) -> Result<Vec<ChatFolderDto>
     let raw = session.get_endpoint("label", &path_and_query).await?;
     let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
     ensure_not_expired(&resp)?;
-    Ok(parse_remote_labels_response(&resp))
+    Ok(parse_remote_labels_with_version(&resp))
+}
+
+pub async fn fetch_remote_labels(session: &Session) -> Result<Vec<ChatFolderDto>> {
+    Ok(fetch_remote_labels_with_version(session).await?.folders)
+}
+
+#[derive(Debug, Clone)]
+pub enum LabelManageAction {
+    Add {
+        text: String,
+        color: String,
+        emoji: Option<String>,
+        add_conversations: Vec<String>,
+    },
+    Update {
+        id: String,
+        text: String,
+        color: String,
+        offset: i64,
+        add_conversations: Vec<String>,
+        remove_conversations: Vec<String>,
+    },
+    Delete {
+        label_ids: Vec<String>,
+    },
+    Reorder {
+        ordered: Vec<(String, i64)>,
+    },
+}
+
+/// Format a conversation ID for Zalo `convlabel` payloads, preserving any existing `"g"` prefix
+/// and adding `"g"` for group conversations when needed.
+pub fn format_label_conversation_id(thread_id: &str, is_group: bool) -> String {
+    let trimmed = thread_id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with('g') || trimmed.starts_with('G') {
+        return format!("g{}", trimmed[1..].trim());
+    }
+    if is_group {
+        format!("g{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn build_update_labels_body(
+    folders: &[ChatFolderDto],
+    version: i64,
+    imei: &str,
+) -> Value {
+    let items: Vec<Value> = folders
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, f)| {
+            let rid = f.remote_label_id.as_deref()?;
+            let id_val = rid
+                .parse::<i64>()
+                .map(|n| json!(n))
+                .unwrap_or_else(|_| json!(rid));
+            let color = if f.color.trim().is_empty() {
+                "#0068FF"
+            } else {
+                f.color.trim()
+            };
+            // Preserve `"g"` prefix on group conversation IDs verbatim.
+            let convs: Vec<String> = f
+                .thread_ids
+                .iter()
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect();
+            Some(json!({
+                "id": id_val,
+                "text": f.name,
+                "color": color,
+                "offset": idx as i64,
+                "conversations": convs,
+            }))
+        })
+        .collect();
+    let label_data = serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string());
+    obj(&[
+        ("labelData", json!(label_data)),
+        ("version", json!(version.max(0))),
+        ("imei", json!(imei)),
+    ])
+}
+
+/// Sync the full conversation-label table to Zalo via `POST /api/convlabel/update`.
+/// Returns the updated server label version when reported, or `Err` on non-zero `error_code` (e.g. `230`).
+pub async fn update_conversation_labels(
+    session: &Session,
+    folders: &[ChatFolderDto],
+    version: i64,
+) -> Result<i64> {
+    if !session.is_authenticated() {
+        return Ok(version);
+    }
+    let body = build_update_labels_body(folders, version, &session.imei);
+    let params = session.encoded_params(&body)?;
+    let hosts = session.domains.candidates("label");
+    let mut last_err: Option<anyhow::Error> = None;
+    for host in hosts {
+        let url = format!(
+            "{}/api/convlabel/update?{}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.post_form(&url, format!("params={params}")).await {
+            Ok(raw) => {
+                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                ensure_error_code_zero(&resp, "Không thể đồng bộ nhãn hội thoại")?;
+                let new_ver = unwrap_history_data_node(&resp)
+                    .and_then(|d| {
+                        d.get("version")
+                            .or_else(|| d.get("lastUpdateTime"))
+                            .and_then(value_as_i64)
+                    })
+                    .unwrap_or(version + 1);
+                return Ok(new_ver);
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Không thể đồng bộ nhãn hội thoại")))
+}
+
+pub fn build_manage_label_request(action: &LabelManageAction, imei: &str) -> (&'static str, Value) {
+    match action {
+        LabelManageAction::Add {
+            text,
+            color,
+            emoji,
+            add_conversations,
+        } => {
+            let mut info = Map::new();
+            info.insert("text".to_string(), json!(text));
+            info.insert(
+                "color".to_string(),
+                json!(if color.trim().is_empty() {
+                    "#0068FF"
+                } else {
+                    color.trim()
+                }),
+            );
+            if let Some(em) = emoji.as_deref().filter(|s| !s.trim().is_empty()) {
+                info.insert("emoji".to_string(), json!(em));
+            }
+            // Match Zalo PC `_serializeRequestPayload`: JSON-stringify `labelInfo` before encrypting outer `params`,
+            // and preserve `"g"` prefix on group conversation IDs in `add`.
+            let label_info_str = Value::Object(info).to_string();
+            let add_list: Vec<String> = add_conversations
+                .iter()
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect();
+            (
+                "/api/convlabel/manage/add",
+                obj(&[
+                    ("labelInfo", json!(label_info_str)),
+                    ("add", json!(add_list)),
+                    ("imei", json!(imei)),
+                ]),
+            )
+        }
+        LabelManageAction::Update {
+            id,
+            text,
+            color,
+            offset,
+            add_conversations,
+            remove_conversations,
+        } => {
+            let id_val = id
+                .parse::<i64>()
+                .map(|n| json!(n))
+                .unwrap_or_else(|_| json!(id));
+            let label_info_str = json!({
+                "id": id_val,
+                "text": text,
+                "color": if color.trim().is_empty() { "#0068FF" } else { color.trim() },
+                "offset": offset,
+            })
+            .to_string();
+            let add_list: Vec<String> = add_conversations
+                .iter()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+            let remove_list: Vec<String> = remove_conversations
+                .iter()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+            (
+                "/api/convlabel/manage/update",
+                obj(&[
+                    ("labelInfo", json!(label_info_str)),
+                    ("add", json!(add_list)),
+                    ("remove", json!(remove_list)),
+                    ("imei", json!(imei)),
+                ]),
+            )
+        }
+        LabelManageAction::Delete { label_ids } => {
+            let ids: Vec<Value> = label_ids
+                .iter()
+                .map(|id| {
+                    id.parse::<i64>()
+                        .map(|n| json!(n))
+                        .unwrap_or_else(|_| json!(id))
+                })
+                .collect();
+            (
+                "/api/convlabel/manage/delete",
+                obj(&[("labelIds", json!(ids)), ("imei", json!(imei))]),
+            )
+        }
+        LabelManageAction::Reorder { ordered } => {
+            let ls: Vec<Value> = ordered
+                .iter()
+                .map(|(id, offset)| {
+                    let id_val = id
+                        .parse::<i64>()
+                        .map(|n| json!(n))
+                        .unwrap_or_else(|_| json!(id));
+                    json!({ "id": id_val, "offset": offset })
+                })
+                .collect();
+            // Match Zalo PC `_serializeRequestPayload`: JSON-stringify `lsLabelInfo`.
+            let ls_str = serde_json::to_string(&ls).unwrap_or_else(|_| "[]".to_string());
+            (
+                "/api/convlabel/manage/reorder",
+                obj(&[("lsLabelInfo", json!(ls_str)), ("imei", json!(imei))]),
+            )
+        }
+    }
+}
+
+/// Incremental Zalo PC 26.11.12 label mutation (`POST /api/convlabel/manage/{add,update,delete,reorder}`).
+/// Returns `Err` when server reports a non-zero `error_code` (e.g. version conflict `230`).
+pub async fn manage_conversation_label(
+    session: &Session,
+    action: &LabelManageAction,
+) -> Result<Value> {
+    if !session.is_authenticated() {
+        return Ok(Value::Null);
+    }
+    let (endpoint, body) = build_manage_label_request(action, &session.imei);
+    let params = session.encoded_params(&body)?;
+    let hosts = session.domains.candidates("label");
+    let mut last_err: Option<anyhow::Error> = None;
+    for host in hosts {
+        let url = format!(
+            "{}{endpoint}?{}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.post_form(&url, format!("params={params}")).await {
+            Ok(raw) => {
+                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                ensure_error_code_zero(&resp, "Không thể cập nhật nhãn hội thoại")?;
+                return Ok(resp);
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Không thể cập nhật nhãn hội thoại")))
+}
+
+fn friend_board_service_hosts(session: &Session) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for h in session.domains.candidates("friend_board") {
+        push_unique_host(&mut hosts, &h);
+    }
+    for h in session.domains.candidates("friendboard") {
+        push_unique_host(&mut hosts, &h);
+    }
+    push_unique_host(&mut hosts, crate::endpoints::FRIEND_BOARD);
+    hosts
+}
+
+fn build_pin_message_topic_params(msg: &MessageDto) -> String {
+    let cli_id = msg
+        .cli_msg_id
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "0")
+        .unwrap_or(&msg.msg_id);
+    let mut params = Map::new();
+    params.insert("client_msg_id".to_string(), json!(cli_id));
+    params.insert("global_msg_id".to_string(), json!(msg.msg_id));
+    params.insert("senderUid".to_string(), json!(msg.sender_id));
+    params.insert("senderName".to_string(), json!(msg.sender_name));
+    params.insert("title".to_string(), json!(msg.text));
+    params.insert(
+        "msg_type".to_string(),
+        json!(super::messaging::quote_cli_msg_type(&msg.msg_type)),
+    );
+    if let Some(ref thumb) = msg.thumb_url {
+        params.insert("thumb".to_string(), json!(thumb));
+    }
+    if let Some(ref url) = msg.attachment_url {
+        params.insert("oriUrl".to_string(), json!(url));
+    }
+    if let Some(ref name) = msg.attachment_name {
+        params.insert("fileName".to_string(), json!(name));
+    }
+    Value::Object(params).to_string()
+}
+
+fn find_matching_board_topic(resp: &Value, msg_id: &str, cli_msg_id: Option<&str>) -> (i64, Option<(String, i64)>) {
+    let Some(data) = unwrap_history_data_node(resp) else {
+        return (0, None);
+    };
+    let version = data
+        .get("boardVersion")
+        .or_else(|| data.get("version"))
+        .and_then(value_as_i64)
+        .unwrap_or(0);
+    let mut items: Vec<&Value> = Vec::new();
+    if let Some(arr) = data.get("items").and_then(Value::as_array) {
+        items.extend(arr.iter());
+    }
+    if let Some(arr) = data.get("data").and_then(Value::as_array) {
+        items.extend(arr.iter());
+    }
+    if let Some(arr) = data.as_array() {
+        items.extend(arr.iter());
+    }
+    for entry in items {
+        let node = entry.get("data").unwrap_or(entry);
+        let params_obj = match node.get("params") {
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+            Some(v) if v.is_object() => v.clone(),
+            _ => Value::Null,
+        };
+        let topic_id = pick_str(node, &["id", "topicId"])
+            .or_else(|| pick_str(entry, &["id", "topicId"]));
+        let topic_type = node
+            .get("type")
+            .or_else(|| entry.get("boardType"))
+            .and_then(value_as_i64)
+            .unwrap_or(2);
+        let cand_global = pick_str(&params_obj, &["global_msg_id", "globalMsgId", "msgId"])
+            .or_else(|| pick_str(node, &["global_msg_id", "globalMsgId", "msgId"]));
+        let cand_cli = pick_str(&params_obj, &["client_msg_id", "clientMsgId", "cliMsgId"])
+            .or_else(|| pick_str(node, &["client_msg_id", "clientMsgId", "cliMsgId"]));
+        let matches_global = cand_global.as_deref() == Some(msg_id);
+        let matches_cli = cand_cli.as_deref() == Some(msg_id)
+            || cli_msg_id.is_some_and(|c| cand_cli.as_deref() == Some(c) || cand_global.as_deref() == Some(c));
+        let matches_topic = topic_id.as_deref() == Some(msg_id);
+        if matches_global || matches_cli || matches_topic {
+            if let Some(tid) = topic_id {
+                return (version, Some((tid, topic_type)));
+            }
+        }
+    }
+    (version, None)
+}
+
+/// Pin a message in a group via `POST /api/board/topic/createv2` (`pinAct: 1`, `type: 2`).
+pub async fn pin_group_message(
+    session: &Session,
+    group_id: &str,
+    msg: &MessageDto,
+) -> Result<()> {
+    if !session.is_authenticated() {
+        return Ok(());
+    }
+    let clean = clean_group_id(group_id);
+    let hosts = group_board_service_hosts(session);
+    let body = obj(&[
+        ("grid", json!(clean)),
+        ("type", json!(2)),
+        ("color", json!(-16777216)),
+        ("emoji", json!("")),
+        ("startTime", json!(-1)),
+        ("duration", json!(-1)),
+        ("params", json!(build_pin_message_topic_params(msg))),
+        ("repeat", json!(0)),
+        ("src", json!(-1)),
+        ("imei", json!(session.imei)),
+        ("pinAct", json!(1)),
+    ]);
+    let resp = post_form_across_hosts(session, &hosts, "api/board/topic/createv2", &body).await?;
+    ensure_not_expired(&resp)?;
+    Ok(())
+}
+
+/// Unpin a message in a group via `/api/board/unpinv2` (falling back to `/api/board/multi_unpin`).
+pub async fn unpin_group_message(
+    session: &Session,
+    group_id: &str,
+    msg_id: &str,
+    cli_msg_id: Option<&str>,
+) -> Result<()> {
+    if !session.is_authenticated() {
+        return Ok(());
+    }
+    let clean = clean_group_id(group_id);
+    let hosts = group_board_service_hosts(session);
+    let list_body = build_board_list_body(clean, &session.imei);
+    let mut board_version = 0_i64;
+    let mut matched_topic: Option<(String, i64)> = None;
+    if let Ok(params) = session.encoded_params(&list_body) {
+        for host in &hosts {
+            let url = format!(
+                "{}/api/board/list?{}&params={params}",
+                host.trim_end_matches('/'),
+                session.common_params()
+            );
+            if let Ok(raw) = session.get_json(&url).await {
+                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                ensure_not_expired(&resp)?;
+                let (ver, found) = find_matching_board_topic(&resp, msg_id, cli_msg_id);
+                if ver > 0 {
+                    board_version = ver;
+                }
+                if found.is_some() {
+                    matched_topic = found;
+                    break;
+                }
+                if resp.get("error_code").and_then(value_as_i64) == Some(0) {
+                    break;
+                }
+            }
+        }
+    }
+    let (topic_id, topic_type) = matched_topic.unwrap_or_else(|| (msg_id.to_string(), 2));
+    let topic_obj = json!({ "topicId": topic_id, "topicType": topic_type });
+    let unpin_body = obj(&[
+        ("grid", json!(clean)),
+        ("topic", topic_obj.clone()),
+        ("boardVersion", json!(board_version)),
+        ("imei", json!(session.imei)),
+    ]);
+    let mut last_err: Option<anyhow::Error> = None;
+    if let Ok(params) = session.encoded_params(&unpin_body) {
+        for host in &hosts {
+            let url = format!(
+                "{}/api/board/unpinv2?{}&params={params}",
+                host.trim_end_matches('/'),
+                session.common_params()
+            );
+            match session.get_json(&url).await {
+                Ok(raw) => {
+                    let resp =
+                        unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                    match ensure_error_code_zero(&resp, "Bỏ ghim tin nhắn nhóm thất bại") {
+                        Ok(()) => return Ok(()),
+                        Err(e) if is_expired_err(&e) => return Err(e),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                Err(e) if is_expired_err(&e) => return Err(e),
+                Err(e) => last_err = Some(e),
+            }
+        }
+    }
+    let multi_body = obj(&[
+        ("grid", json!(clean)),
+        ("topics", json!([topic_obj])),
+        ("boardVersion", json!(board_version)),
+        ("imei", json!(session.imei)),
+    ]);
+    if let Ok(params) = session.encoded_params(&multi_body) {
+        for host in &hosts {
+            let url = format!(
+                "{}/api/board/multi_unpin?{}&params={params}",
+                host.trim_end_matches('/'),
+                session.common_params()
+            );
+            match session.get_json(&url).await {
+                Ok(raw) => {
+                    let resp =
+                        unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                    match ensure_error_code_zero(&resp, "Bỏ ghim tin nhắn nhóm thất bại") {
+                        Ok(()) => return Ok(()),
+                        Err(e) if is_expired_err(&e) => return Err(e),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                Err(e) if is_expired_err(&e) => return Err(e),
+                Err(e) => last_err = Some(e),
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Bỏ ghim tin nhắn nhóm thất bại")))
+}
+
+async fn fetch_friendboard_version_and_topic(
+    session: &Session,
+    hosts: &[String],
+    conv_id: &str,
+    msg_id: Option<&str>,
+    cli_msg_id: Option<&str>,
+) -> Result<(i64, Option<(String, i64)>)> {
+    let list_body = obj(&[
+        ("conversationId", json!(conv_id)),
+        ("version", json!(0)),
+        ("imei", json!(session.imei)),
+    ]);
+    let mut version = 0_i64;
+    let mut matched_topic: Option<(String, i64)> = None;
+    if let Ok(params) = session.encoded_params(&list_body) {
+        for host in hosts {
+            let url = format!(
+                "{}/api/friendboard/list?{}&params={params}",
+                host.trim_end_matches('/'),
+                session.common_params()
+            );
+            if let Ok(raw) = session.get_json(&url).await {
+                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                ensure_not_expired(&resp)?;
+                let (ver, found) =
+                    find_matching_board_topic(&resp, msg_id.unwrap_or(""), cli_msg_id);
+                if ver > 0 {
+                    version = ver;
+                }
+                if msg_id.is_some() && found.is_some() {
+                    matched_topic = found;
+                    break;
+                }
+                if resp.get("error_code").and_then(value_as_i64) == Some(0) {
+                    break;
+                }
+            }
+        }
+    }
+    Ok((version, matched_topic))
+}
+
+/// Pin a message in a 1-1 or Cloud chat via `GET /api/friendboard/create`.
+pub async fn pin_friend_message(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    msg: &MessageDto,
+) -> Result<()> {
+    if !session.is_authenticated() {
+        return Ok(());
+    }
+    let conv_id = if kind == ThreadKind::Cloud || thread_id == session.profile.send2me_id {
+        session.profile.send2me_id.as_str()
+    } else {
+        thread_id
+    };
+    if conv_id.is_empty() {
+        return Ok(());
+    }
+    let hosts = friend_board_service_hosts(session);
+    let (board_version, _) =
+        fetch_friendboard_version_and_topic(session, &hosts, conv_id, None, None).await?;
+    let body = obj(&[
+        ("conversationId", json!(conv_id)),
+        (
+            "topic",
+            json!({
+                "color": -16777216,
+                "duration": -1,
+                "emoji": "",
+                "params": build_pin_message_topic_params(msg),
+                "repeat": 0,
+                "startTime": -1,
+                "type": 2,
+                "pinAct": 1,
+                "src": -1,
+            }),
+        ),
+        ("version", json!(board_version)),
+        ("lang", json!("vi")),
+    ]);
+    let params = session.encoded_params(&body)?;
+    let mut last_err: Option<anyhow::Error> = None;
+    for host in &hosts {
+        let url = format!(
+            "{}/api/friendboard/create?{}&params={params}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.get_json(&url).await {
+            Ok(raw) => {
+                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                match ensure_error_code_zero(&resp, "Ghim tin nhắn thất bại") {
+                    Ok(()) => return Ok(()),
+                    Err(e) if is_expired_err(&e) => return Err(e),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Ghim tin nhắn thất bại")))
+}
+
+/// Unpin a message in a 1-1 or Cloud chat via `GET /api/friendboard/multi_unpin`.
+pub async fn unpin_friend_message(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    msg_id: &str,
+    cli_msg_id: Option<&str>,
+) -> Result<()> {
+    if !session.is_authenticated() {
+        return Ok(());
+    }
+    let conv_id = if kind == ThreadKind::Cloud || thread_id == session.profile.send2me_id {
+        session.profile.send2me_id.as_str()
+    } else {
+        thread_id
+    };
+    if conv_id.is_empty() {
+        return Ok(());
+    }
+    let hosts = friend_board_service_hosts(session);
+    let (version, matched_topic) = fetch_friendboard_version_and_topic(
+        session,
+        &hosts,
+        conv_id,
+        Some(msg_id),
+        cli_msg_id,
+    )
+    .await?;
+    let (topic_id, topic_type) = matched_topic.unwrap_or_else(|| (msg_id.to_string(), 2));
+    let unpin_body = obj(&[
+        ("conversationId", json!(conv_id)),
+        (
+            "topics",
+            json!([{ "topicId": topic_id, "topicType": topic_type }]),
+        ),
+        ("version", json!(version)),
+        ("lang", json!("vi")),
+    ]);
+    let params = session.encoded_params(&unpin_body)?;
+    let mut last_err: Option<anyhow::Error> = None;
+    for host in &hosts {
+        let url = format!(
+            "{}/api/friendboard/multi_unpin?{}&params={params}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.get_json(&url).await {
+            Ok(raw) => {
+                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                match ensure_error_code_zero(&resp, "Bỏ ghim tin nhắn thất bại") {
+                    Ok(()) => return Ok(()),
+                    Err(e) if is_expired_err(&e) => return Err(e),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Bỏ ghim tin nhắn thất bại")))
+}
+
+/// Unified pin/unpin message sync across Group, Direct, and Cloud conversations.
+pub async fn sync_pin_message(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    msg: &MessageDto,
+    pin: bool,
+) -> Result<()> {
+    match (kind, pin) {
+        (ThreadKind::Group, true) => pin_group_message(session, thread_id, msg).await,
+        (ThreadKind::Group, false) => {
+            unpin_group_message(session, thread_id, &msg.msg_id, msg.cli_msg_id.as_deref()).await
+        }
+        (_, true) => pin_friend_message(session, thread_id, kind, msg).await,
+        (_, false) => {
+            unpin_friend_message(
+                session,
+                thread_id,
+                kind,
+                &msg.msg_id,
+                msg.cli_msg_id.as_deref(),
+            )
+            .await
+        }
+    }
+}
+
+pub fn build_delete_conversation_body(
+    thread_id: &str,
+    kind: ThreadKind,
+    last_msg: Option<&MessageDto>,
+    my_uid: &str,
+    send2me_id: &str,
+    imei: &str,
+    action_cli_msg_id: i64,
+) -> (&'static str, &'static str, Value) {
+    let (owner_id, last_cli, last_global) = if let Some(m) = last_msg {
+        let owner = if m.is_outgoing {
+            my_uid.to_string()
+        } else if !m.sender_id.is_empty() {
+            m.sender_id.clone()
+        } else {
+            clean_group_id(thread_id).to_string()
+        };
+        let cli = m
+            .cli_msg_id
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "0")
+            .unwrap_or(&m.msg_id)
+            .to_string();
+        (owner, cli, m.msg_id.clone())
+    } else {
+        (my_uid.to_string(), action_cli_msg_id.to_string(), "0".to_string())
+    };
+    let conver = json!({
+        "ownerId": owner_id,
+        "cliMsgId": last_cli,
+        "globalMsgId": last_global,
+    });
+    let action_cli_str = action_cli_msg_id.to_string();
+    if kind == ThreadKind::Group {
+        (
+            "group",
+            "/api/group/deleteconver",
+            obj(&[
+                ("grid", json!(clean_group_id(thread_id))),
+                ("cliMsgId", json!(action_cli_str)),
+                ("conver", conver),
+                ("onlyMe", json!(1)),
+                ("imei", json!(imei)),
+            ]),
+        )
+    } else {
+        let toid = if kind == ThreadKind::Cloud || thread_id == send2me_id {
+            send2me_id
+        } else {
+            thread_id
+        };
+        (
+            "chat",
+            "/api/message/deleteconver",
+            obj(&[
+                ("toid", json!(toid)),
+                ("cliMsgId", json!(action_cli_str)),
+                ("conver", conver),
+                ("onlyMe", json!(1)),
+                ("imei", json!(imei)),
+            ]),
+        )
+    }
+}
+
+/// Delete a conversation remotely on Zalo server (`POST /api/message/deleteconver` or `/api/group/deleteconver`).
+/// Skips remote call cleanly (`Ok(())`) when no valid server-backed last message exists instead of fabricating `globalMsgId: "0"`.
+pub async fn delete_conversation_remote(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    last_msg: Option<&MessageDto>,
+) -> Result<()> {
+    if !session.is_authenticated() {
+        return Ok(());
+    }
+    let valid_last_msg = last_msg.filter(|m| {
+        let mid = m.msg_id.trim();
+        !mid.is_empty()
+            && mid != "0"
+            && !mid.starts_with("local-")
+            && !mid.starts_with("out_")
+            && !mid.starts_with("opt-")
+    });
+    let Some(last_msg_ref) = valid_last_msg else {
+        return Ok(());
+    };
+    let action_cli = chrono::Utc::now().timestamp_millis();
+    let (service, endpoint, body) = build_delete_conversation_body(
+        thread_id,
+        kind,
+        Some(last_msg_ref),
+        &session.profile.uid,
+        &session.profile.send2me_id,
+        &session.imei,
+        action_cli,
+    );
+    let params = session.encoded_params(&body)?;
+    let hosts = session.domains.candidates(service);
+    let mut last_err: Option<anyhow::Error> = None;
+    for host in hosts {
+        let url = format!(
+            "{}{endpoint}?{}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.post_form(&url, format!("params={params}")).await {
+            Ok(raw) => {
+                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                match ensure_error_code_zero(&resp, "Không thể xóa hội thoại trên máy chủ") {
+                    Ok(()) => return Ok(()),
+                    Err(e) if is_expired_err(&e) => return Err(e),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Không thể xóa hội thoại trên máy chủ")))
+}
+
+pub fn parse_media_store_response(
+    resp: &Value,
+    fallback_thread_id: &str,
+    fallback_media_type: &str,
+) -> MediaStorePageDto {
+    let Some(data) = unwrap_history_data_node(resp) else {
+        return MediaStorePageDto::default();
+    };
+    let raw_items = data
+        .get("items")
+        .or_else(|| data.get("data"))
+        .and_then(Value::as_array)
+        .cloned()
+        .or_else(|| data.as_array().cloned())
+        .unwrap_or_default();
+
+    let mut items = Vec::with_capacity(raw_items.len());
+    for entry in raw_items {
+        let id = pick_str(&entry, &["id", "global_msg_id", "globalMsgId", "client_msg_id"])
+            .unwrap_or_default();
+        let global_msg_id =
+            pick_str(&entry, &["global_msg_id", "globalMsgId", "msgId"]).unwrap_or_else(|| id.clone());
+        let client_msg_id =
+            pick_str(&entry, &["client_msg_id", "clientMsgId", "cliMsgId"]).unwrap_or_default();
+        let src_url = pick_str(
+            &entry,
+            &["src_url", "srcUrl", "oriUrl", "hdUrl", "url", "href", "src"],
+        )
+            .map(|u| normalize_media_url(&u))
+            .unwrap_or_default();
+        let thumb_url = pick_str(&entry, &["thumb_url", "thumbUrl", "thumb"])
+            .map(|u| normalize_media_url(&u))
+            .unwrap_or_default();
+        if id.is_empty() && src_url.is_empty() && thumb_url.is_empty() {
+            continue;
+        }
+        let media_type = pick_str(&entry, &["type", "media_type", "mediaType"])
+            .unwrap_or_else(|| fallback_media_type.to_string());
+        let sub_type = entry
+            .get("sub_type")
+            .or_else(|| entry.get("subType"))
+            .and_then(value_as_i64)
+            .unwrap_or(0);
+        let file_name = pick_str(&entry, &["file_name", "fileName", "name"]).unwrap_or_default();
+        let title = pick_str(&entry, &["title", "desc", "description"]).unwrap_or_default();
+        let file_size = entry
+            .get("file_size")
+            .or_else(|| entry.get("fileSize"))
+            .and_then(value_as_i64)
+            .filter(|&v| v > 0)
+            .map(|v| v as u64)
+            .unwrap_or(0);
+        let duration_ms = entry
+            .get("duration")
+            .or_else(|| entry.get("duration_ms"))
+            .and_then(value_as_i64)
+            .filter(|&v| v > 0)
+            .map(|v| v as u64);
+        let width = entry
+            .get("width")
+            .and_then(value_as_i64)
+            .filter(|&v| v > 0)
+            .map(|v| v as u32);
+        let height = entry
+            .get("height")
+            .and_then(value_as_i64)
+            .filter(|&v| v > 0)
+            .map(|v| v as u32);
+        let raw_ts = entry
+            .get("created_time")
+            .or_else(|| entry.get("createdTime"))
+            .or_else(|| entry.get("ts"))
+            .and_then(value_as_i64)
+            .unwrap_or(0);
+        let ts = if raw_ts > 0 { normalize_ts_ms(raw_ts) } else { 0 };
+        let owner_id = pick_str(&entry, &["owner_id", "ownerId", "uidFrom"]).unwrap_or_default();
+        let thread_id = pick_str(&entry, &["group_id", "groupId"])
+            .unwrap_or_else(|| fallback_thread_id.to_string());
+        items.push(MediaStoreItemDto {
+            id: if id.is_empty() { global_msg_id.clone() } else { id },
+            global_msg_id,
+            client_msg_id,
+            thread_id,
+            owner_id,
+            media_type,
+            sub_type,
+            src_url,
+            thumb_url,
+            file_name,
+            title,
+            file_size,
+            duration_ms,
+            width,
+            height,
+            ts,
+        });
+    }
+
+    let has_more = data
+        .get("has_more")
+        .or_else(|| data.get("hasMore"))
+        .and_then(value_as_bool)
+        .unwrap_or(false);
+    let last_id = pick_str(&data, &["last_id", "lastId"])
+        .or_else(|| items.last().map(|i| i.id.clone()).filter(|s| !s.is_empty()));
+
+    MediaStorePageDto {
+        items,
+        has_more,
+        last_id,
+    }
+}
+
+/// Fetch full server-side Media / File / Link storage for a conversation via
+/// `GET /api/mediastore/list` (cmd 11841) or `GET /api/media/oneone/list` (cmd 12220 for Cloud).
+pub async fn fetch_media_store(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    media_type: &str,
+    limit: u32,
+    last_id: Option<&str>,
+) -> Result<MediaStorePageDto> {
+    if !session.is_authenticated() {
+        return Ok(MediaStorePageDto::default());
+    }
+    let mt = match media_type.trim().to_ascii_lowercase().as_str() {
+        "file" | "files" => "file",
+        "link" | "links" => "link",
+        _ => "media",
+    };
+    let is_cloud = kind == ThreadKind::Cloud
+        || (!session.profile.send2me_id.is_empty() && thread_id == session.profile.send2me_id);
+    // Zalo PC only supports server MediaStore for Group (`/api/mediastore/list`) and My Cloud (`/api/media/oneone/list`).
+    // 1-1 Direct chats do not use server MediaStore and rely on local indexed media.
+    if !is_cloud && kind != ThreadKind::Group {
+        return Ok(MediaStorePageDto::default());
+    }
+    let lim = limit.clamp(10, 100);
+    let mut body = Map::new();
+    body.insert("media_type".to_string(), json!(mt));
+    body.insert("limit".to_string(), json!(lim));
+    if let Some(lid) = last_id.map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("last_id".to_string(), json!(lid));
+    }
+    let (service_key, endpoint) = if is_cloud {
+        ("media_store_send2me", "/api/media/oneone/list")
+    } else {
+        body.insert(
+            "group_id".to_string(),
+            json!(clean_group_id(thread_id)),
+        );
+        body.insert("imei".to_string(), json!(session.imei));
+        ("media_store", "/api/mediastore/list")
+    };
+    let hosts = session.domains.candidates(service_key);
+    if hosts.is_empty() {
+        return Ok(MediaStorePageDto::default());
+    }
+    let params = session.encoded_params(&Value::Object(body))?;
+    for host in hosts {
+        let url = format!(
+            "{}{}?{}&params={params}",
+            host.trim_end_matches('/'),
+            endpoint,
+            session.common_params()
+        );
+        if let Ok(raw) = session.get_json(&url).await {
+            let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+            ensure_not_expired(&resp)?;
+            if resp.get("error_code").and_then(value_as_i64) == Some(0) {
+                return Ok(parse_media_store_response(&resp, thread_id, mt));
+            }
+        }
+    }
+    Ok(MediaStorePageDto::default())
 }
 
 fn format_pin_conv_id(thread_id: &str, kind: ThreadKind) -> String {
@@ -5242,6 +6842,7 @@ pub async fn create_reminder(
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: Some(format!("teza-reminder:{meta}")),
+        ..Default::default()
     })
 }
 
@@ -5367,7 +6968,21 @@ pub fn merge_poll_dto(existing: &PollDto, incoming: &PollDto) -> PollDto {
         "Bình chọn".to_string()
     };
     let options = if !incoming.options.is_empty() {
-        incoming.options.clone()
+        incoming
+            .options
+            .iter()
+            .map(|inc| {
+                let mut merged = inc.clone();
+                if merged.voters.is_empty() {
+                    if let Some(ex) = existing.options.iter().find(|o| o.id == inc.id) {
+                        if !ex.voters.is_empty() && inc.votes == ex.votes {
+                            merged.voters = ex.voters.clone();
+                        }
+                    }
+                }
+                merged
+            })
+            .collect()
     } else {
         existing.options.clone()
     };
@@ -5480,6 +7095,7 @@ pub async fn create_poll(
                 content: c.clone(),
                 votes: 0,
                 voted: false,
+                voters: Vec::new(),
             })
             .collect(),
         allow_multi,
@@ -5527,6 +7143,7 @@ pub async fn create_poll(
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: Some(format!("teza-poll:{poll_json}")),
+        ..Default::default()
     })
 }
 
@@ -6972,12 +8589,14 @@ mod tests {
                     content: "Phòng A".into(),
                     votes: 3,
                     voted: true,
+                    voters: Vec::new(),
                 },
                 PollOptionDto {
                     id: 11,
                     content: "Phòng B".into(),
                     votes: 1,
                     voted: false,
+                    voters: Vec::new(),
                 },
             ],
             allow_multi: true,
@@ -7779,5 +9398,214 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(parsed, vec!["1001", "g2002", "3003"]);
+    }
+
+    #[test]
+    fn parse_hidden_chats_full_and_media_store_response_and_logout_url() {
+        let hidden = parse_hidden_chats_full(&json!({
+            "error_code": 0,
+            "data": {
+                "pin": "81dc9bdb52d04dc20036dbd8313ed055",
+                "threads": [
+                    { "thread_id": "1001", "is_group": 0 },
+                    { "thread_id": "2002", "is_group": 1 }
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            hidden.pin_md5.as_deref(),
+            Some("81dc9bdb52d04dc20036dbd8313ed055")
+        );
+        assert!(hidden.all_ids.contains("1001"));
+        assert!(hidden.all_ids.contains("g2002"));
+
+        let page = parse_media_store_response(
+            &json!({
+                "error_code": 0,
+                "data": {
+                    "hasMore": 1,
+                    "lastId": "cursor-42",
+                    "items": [
+                        {
+                            "id": "ms-1",
+                            "globalMsgId": "gm-1",
+                            "clientMsgId": "cm-1",
+                            "ownerId": "u1",
+                            "type": "video",
+                            "src": "https://v.zdn.vn/1.mp4",
+                            "thumb": "https://t.zdn.vn/1.jpg",
+                            "title": "clip.mp4",
+                            "duration": 9500,
+                            "createdTime": 1770000100000i64
+                        },
+                        {
+                            "id": "ms-2",
+                            "globalMsgId": "gm-2",
+                            "ownerId": "u2",
+                            "type": "photo",
+                            "src": "https://p.zdn.vn/2.jpg",
+                            "createdTime": 1770000200000i64
+                        }
+                    ]
+                }
+            }),
+            "g2002",
+            "media",
+        );
+        assert!(page.has_more);
+        assert_eq!(page.last_id.as_deref(), Some("cursor-42"));
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].media_type, "video");
+        assert_eq!(page.items[0].duration_ms, Some(9500));
+        assert_eq!(page.items[0].thumb_url, "https://t.zdn.vn/1.jpg");
+        assert_eq!(page.items[1].global_msg_id, "gm-2");
+    }
+
+    #[test]
+    fn label_requests_stringify_payloads_preserve_group_prefix_and_check_errors_p0_4() {
+        let folder = ChatFolderDto {
+            id: "label-1".into(),
+            name: "Khách VIP".into(),
+            icon: "tag".into(),
+            color: "#FF5733".into(),
+            thread_ids: vec!["1001".into(), "g9001".into()],
+            excluded_thread_ids: vec![],
+            include_kinds: vec![],
+            only_unread: false,
+            exclude_muted: false,
+            position: 0,
+            remote_label_id: Some("1".into()),
+        };
+        let upd_body = build_update_labels_body(&[folder], 7, "imei-l");
+        let label_data_str = upd_body["labelData"].as_str().expect("labelData string");
+        let parsed: Value = serde_json::from_str(label_data_str).unwrap();
+        assert_eq!(parsed[0]["conversations"], json!(["1001", "g9001"]));
+
+        let (add_ep, add_body) = build_manage_label_request(
+            &LabelManageAction::Add {
+                text: "Work".into(),
+                color: "#0068FF".into(),
+                emoji: Some("🔥".into()),
+                add_conversations: vec!["1001".into(), "g9001".into()],
+            },
+            "imei-l",
+        );
+        assert_eq!(add_ep, "/api/convlabel/manage/add");
+        assert!(add_body["labelInfo"].is_string());
+        let add_info: Value = serde_json::from_str(add_body["labelInfo"].as_str().unwrap()).unwrap();
+        assert_eq!(add_info["text"], "Work");
+        assert_eq!(add_body["add"], json!(["1001", "g9001"]));
+
+        let (edit_ep, edit_body) = build_manage_label_request(
+            &LabelManageAction::Update {
+                id: "5".into(),
+                text: "Work 2".into(),
+                color: "#0068FF".into(),
+                offset: 1,
+                add_conversations: vec!["g9002".into()],
+                remove_conversations: vec!["g9001".into()],
+            },
+            "imei-l",
+        );
+        assert_eq!(edit_ep, "/api/convlabel/manage/update");
+        assert!(edit_body["labelInfo"].is_string());
+        assert_eq!(edit_body["add"], json!(["g9002"]));
+        assert_eq!(edit_body["remove"], json!(["g9001"]));
+
+        let (reorder_ep, reorder_body) = build_manage_label_request(
+            &LabelManageAction::Reorder {
+                ordered: vec![("5".into(), 0), ("1".into(), 1)],
+            },
+            "imei-l",
+        );
+        assert_eq!(reorder_ep, "/api/convlabel/manage/reorder");
+        assert!(reorder_body["lsLabelInfo"].is_string());
+        let ls_val: Value =
+            serde_json::from_str(reorder_body["lsLabelInfo"].as_str().unwrap()).unwrap();
+        assert_eq!(ls_val[0]["id"], 5);
+        assert_eq!(ls_val[0]["offset"], 0);
+
+        // Non-zero error_code (e.g. version conflict 230) must return Err
+        assert!(ensure_error_code_zero(
+            &json!({ "error_code": 230, "error_message": "version mismatch" }),
+            "label sync"
+        )
+        .is_err());
+        assert!(ensure_error_code_zero(&json!({ "error_code": 0, "data": {} }), "label sync").is_ok());
+
+        // format_label_conversation_id preserves existing `g` and adds `g` for groups
+        assert_eq!(format_label_conversation_id("g9001", true), "g9001");
+        assert_eq!(format_label_conversation_id("9001", true), "g9001");
+        assert_eq!(format_label_conversation_id("1001", false), "1001");
+    }
+
+    #[test]
+    fn pin_topic_uses_int_msg_type_and_deleteconver_uses_string_cli_msg_id_p1_7_10() {
+        let msg = MessageDto {
+            msg_id: "5550001".into(),
+            cli_msg_id: Some("177000555".into()),
+            thread_id: "g9001".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Important".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_770_005_550_000,
+            is_outgoing: true,
+            ..Default::default()
+        };
+        let pin_params: Value = serde_json::from_str(&build_pin_message_topic_params(&msg)).unwrap();
+        assert_eq!(pin_params["msg_type"], 1);
+        assert!(pin_params["msg_type"].is_i64());
+
+        let (_, ep, del_body) = build_delete_conversation_body(
+            "g9001",
+            ThreadKind::Group,
+            Some(&msg),
+            "u1",
+            "s2m",
+            "imei-d",
+            1770009999,
+        );
+        assert_eq!(ep, "/api/group/deleteconver");
+        assert_eq!(del_body["cliMsgId"], "1770009999");
+        assert!(del_body["cliMsgId"].is_string());
+    }
+
+    #[test]
+    fn parse_muted_conversations_uses_system_time_remainder_when_start_time_zero_p1_9() {
+        let now_sec = chrono::Utc::now().timestamp();
+        let resp = json!({
+            "error_code": 0,
+            "data": {
+                "chatEntries": [
+                    {
+                        "id": "1001",
+                        "duration": 3600,
+                        "startTime": 0,
+                        "systemTime": now_sec - 600,
+                        "currentTime": now_sec
+                    },
+                    {
+                        "id": "1002",
+                        "duration": 3600,
+                        "startTime": 0,
+                        "systemTime": now_sec - 4000,
+                        "currentTime": now_sec
+                    }
+                ],
+                "groupChatEntries": []
+            }
+        });
+        let map = parse_muted_conversations_response(&resp, now_sec * 1000).unwrap();
+        let until_ms = *map.get("1001").expect("active timed mute should be kept");
+        let expected_ms = (now_sec + 3000) * 1000;
+        assert!(
+            (until_ms - expected_ms).abs() < 5_000,
+            "expected ~3000s remaining (not full 3600s), got delta {}ms",
+            until_ms - expected_ms
+        );
+        // Expired mute (elapsed 4000s > duration 3600s) must be omitted
+        assert!(!map.contains_key("1002"));
     }
 }
