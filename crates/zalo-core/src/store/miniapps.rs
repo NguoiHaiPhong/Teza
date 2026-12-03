@@ -138,7 +138,10 @@ fn normalize_thread_id(thread_id: Option<&str>) -> Result<String> {
 }
 
 fn normalize_sha256(raw: &str) -> Result<String> {
-    let clean = normalize_non_empty(raw, "sha256", MAX_MINIAPP_ID_LEN)?;
+    let clean = normalize_non_empty(raw, "sha256", 64)?;
+    if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("sha256 không hợp lệ (phải gồm đúng 64 ký tự hex)");
+    }
     Ok(clean.to_ascii_lowercase())
 }
 
@@ -695,6 +698,9 @@ impl MessageStore {
             normalize_optional_field(&record.submitted_by, "submitted_by", MAX_MINIAPP_ID_LEN)?;
         let approved_by =
             normalize_optional_field(&record.approved_by, "approved_by", MAX_MINIAPP_ID_LEN)?;
+        if status == MINIAPP_BINDING_APPROVED && approved_by.is_empty() {
+            bail!("Bản duyệt Mini App nhóm (status = 'approved') bắt buộc phải có approved_by");
+        }
         let reject_reason = sanitize_reason(&record.reject_reason);
         let manifest_json = validate_json_payload(
             &record.manifest_json,
@@ -716,7 +722,33 @@ impl MessageStore {
             now
         };
 
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT status, sha256
+                 FROM main.miniapp_group_bindings
+                 WHERE group_id = ?1 AND app_id = ?2 AND version = ?3
+                 LIMIT 1",
+                params![group_id, app_id, version],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((existing_status, existing_sha256)) = existing {
+            if existing_status == MINIAPP_BINDING_APPROVED {
+                if !existing_sha256.eq_ignore_ascii_case(&sha256) {
+                    bail!(
+                        "Không thể thay đổi SHA-256 của bản Mini App nhóm đã duyệt ({app_id}@{version}); hãy thu hồi/gỡ bản cũ hoặc tăng phiên bản"
+                    );
+                }
+                if status == MINIAPP_BINDING_PENDING {
+                    bail!(
+                        "Không thể hạ trạng thái bản Mini App nhóm đã duyệt ({app_id}@{version}) về 'pending'; hãy thu hồi/gỡ bản cũ hoặc tăng phiên bản"
+                    );
+                }
+            }
+        }
+
+        tx.execute(
             "INSERT INTO main.miniapp_group_bindings
                 (group_id, app_id, version, sha256, status, submitted_by, approved_by, reject_reason, manifest_json, package_path, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
@@ -744,6 +776,7 @@ impl MessageStore {
                 updated_at,
             ],
         )?;
+        tx.commit()?;
 
         self.get_miniapp_group_binding(&group_id, &app_id, &version)?
             .context("Không đọc lại được bản ghi Mini App nhóm sau khi lưu")

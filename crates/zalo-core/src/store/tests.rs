@@ -11354,11 +11354,13 @@ fn miniapps_installs_permissions_and_group_drivers_crud() {
     // 1. Installs CRUD + preserving installed_at on update + purge_data
     let manifest_v1 = r#"{"schemaVersion":1,"id":"vn.teza.notes","name":"Notes","version":"1.0.0"}"#;
     let manifest_v2 = r#"{"schemaVersion":1,"id":"vn.teza.notes","name":"Notes","version":"1.1.0"}"#;
+    let sha_v1 = "aa11bb22aa11bb22aa11bb22aa11bb22aa11bb22aa11bb22aa11bb22aa11bb22";
+    let sha_v2 = "cc33dd44cc33dd44cc33dd44cc33dd44cc33dd44cc33dd44cc33dd44cc33dd44";
     let inserted = store
         .upsert_miniapp_install(&MiniAppInstallRecord {
             app_id: "vn.teza.notes".into(),
             version: "1.0.0".into(),
-            sha256: "AA11BB22".into(),
+            sha256: sha_v1.to_uppercase(),
             scope: "personal".into(),
             source: "builtin".into(),
             manifest_json: manifest_v1.into(),
@@ -11367,7 +11369,7 @@ fn miniapps_installs_permissions_and_group_drivers_crud() {
             updated_at: 1_700_000_100_000,
         })
         .unwrap();
-    assert_eq!(inserted.sha256, "aa11bb22");
+    assert_eq!(inserted.sha256, sha_v1);
     assert!(inserted.enabled);
     assert_eq!(inserted.installed_at, 1_700_000_100_000);
 
@@ -11375,7 +11377,7 @@ fn miniapps_installs_permissions_and_group_drivers_crud() {
         .upsert_miniapp_install(&MiniAppInstallRecord {
             app_id: "vn.teza.notes".into(),
             version: "1.1.0".into(),
-            sha256: "cc33dd44".into(),
+            sha256: sha_v2.into(),
             scope: "both".into(),
             source: "local".into(),
             manifest_json: manifest_v2.into(),
@@ -11395,7 +11397,7 @@ fn miniapps_installs_permissions_and_group_drivers_crud() {
     assert!(!fetched.enabled);
     assert_eq!(store.list_miniapp_installs().unwrap().len(), 1);
 
-    // Invalid scope or invalid JSON manifest rejected
+    // Invalid scope, invalid JSON manifest, or malformed sha256 rejected
     assert!(store
         .upsert_miniapp_install(&MiniAppInstallRecord {
             scope: "invalid_scope".into(),
@@ -11408,6 +11410,22 @@ fn miniapps_installs_permissions_and_group_drivers_crud() {
             ..inserted.clone()
         })
         .is_err());
+    for bad_sha in [
+        "AA11BB22",
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+    ] {
+        assert!(
+            store
+                .upsert_miniapp_install(&MiniAppInstallRecord {
+                    sha256: bad_sha.into(),
+                    ..inserted.clone()
+                })
+                .is_err(),
+            "malformed sha256 {bad_sha:?} must be rejected"
+        );
+    }
 
     // 2. Permissions CRUD + per-thread override resolution
     store
@@ -11631,15 +11649,88 @@ fn miniapps_group_bindings_approval_rejection_revocation_and_sha256_lock() {
     assert!(approved.reject_reason.is_empty());
     assert_eq!(approved.created_at, 1_700_000_000_000);
 
+    // P1-1: Direct upsert with status="approved" and empty approved_by MUST fail
+    assert!(store
+        .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+            version: "1.0.1".into(),
+            status: MINIAPP_BINDING_APPROVED.into(),
+            approved_by: String::new(),
+            ..approved.clone()
+        })
+        .is_err());
+
+    // P1-1: Approved binding's SHA-256 is immutable on upsert (cannot tamper in-place)
+    let tampered_sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    assert!(store
+        .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+            sha256: tampered_sha.into(),
+            ..approved.clone()
+        })
+        .is_err());
+
+    // P1-1: Colliding resubmission MUST NOT demote an approved binding back to pending
+    assert!(store
+        .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+            status: MINIAPP_BINDING_PENDING.into(),
+            approved_by: String::new(),
+            ..approved.clone()
+        })
+        .is_err());
+
+    // Approved record remains completely intact after rejected mutation attempts
+    let still_approved = store
+        .get_miniapp_group_binding("g-hr", "vn.teza.overtime", "1.0.0")
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_approved.status, MINIAPP_BINDING_APPROVED);
+    assert_eq!(still_approved.sha256, good_sha);
+    assert_eq!(still_approved.approved_by, "u-admin-1");
+
+    // Idempotent metadata update (same sha256, still approved) succeeds cleanly
+    let cached = store
+        .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+            package_path: "groups/g-hr/approved/overtime-1.0.0.teza-app".into(),
+            ..approved.clone()
+        })
+        .unwrap();
+    assert_eq!(cached.package_path, "groups/g-hr/approved/overtime-1.0.0.teza-app");
+
+    // Bumping version to 1.0.1 with new sha256 as pending succeeds cleanly
+    let v101 = store
+        .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+            version: "1.0.1".into(),
+            sha256: tampered_sha.into(),
+            status: MINIAPP_BINDING_PENDING.into(),
+            approved_by: String::new(),
+            ..approved.clone()
+        })
+        .unwrap();
+    assert_eq!(v101.version, "1.0.1");
+    assert_eq!(v101.status, MINIAPP_BINDING_PENDING);
+
+    // P1-2: Malformed sha256 rejected on group binding upsert & approval
+    assert!(store
+        .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+            version: "1.0.2".into(),
+            sha256: "not-a-sha256".into(),
+            status: MINIAPP_BINDING_PENDING.into(),
+            approved_by: String::new(),
+            ..approved.clone()
+        })
+        .is_err());
+    assert!(store
+        .approve_miniapp_group_binding("g-hr", "vn.teza.overtime", "1.0.1", "shorthex", "u-admin-1")
+        .is_err());
+
     // Filter queries
     assert_eq!(
         store.list_miniapp_group_bindings("g-hr", Some(MINIAPP_BINDING_APPROVED)).unwrap().len(),
         1
     );
-    assert!(store
-        .list_miniapp_group_bindings("g-hr", Some(MINIAPP_BINDING_PENDING))
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        store.list_miniapp_group_bindings("g-hr", Some(MINIAPP_BINDING_PENDING)).unwrap().len(),
+        1
+    );
 
     // Revoke clears approved_by
     let revoked = store
@@ -11649,11 +11740,11 @@ fn miniapps_group_bindings_approval_rejection_revocation_and_sha256_lock() {
     assert!(revoked.approved_by.is_empty());
     assert_eq!(revoked.reject_reason, "Ngừng dùng bản cũ");
 
-    // Delete bindings for app
+    // Delete bindings for app (removes both 1.0.0 and 1.0.1)
     let removed = store
         .delete_miniapp_group_bindings_for_app("g-hr", "vn.teza.overtime")
         .unwrap();
-    assert_eq!(removed, 1);
+    assert_eq!(removed, 2);
     assert!(store.list_miniapp_group_bindings("g-hr", None).unwrap().is_empty());
 }
 
