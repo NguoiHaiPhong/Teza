@@ -7,6 +7,7 @@ mod delta;
 mod file_dialog;
 mod local_api;
 mod mcp_bridge;
+pub(crate) mod miniapps;
 mod notify_popup;
 mod runtime;
 mod scheduler;
