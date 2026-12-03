@@ -8,16 +8,18 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
+use zalo_core::chat::autodelete;
 use zalo_core::chat::board;
 use zalo_core::chat::messaging;
 use zalo_core::chat::parser::{
     clean_group_id, format_thread_preview, is_raw_numeric_id, pick_str, sticker_image_url,
 };
+use zalo_core::chat::quick_messages;
 use zalo_core::chat::threads;
 use zalo_core::chat::{
     BoardListDto, BoardTopicItemDto, BoardUpdatedDto, ChatFolderDto, FolderFilter,
-    GroupActionResultDto, MessageDto, PollDto, ReminderRsvpListDto, TextStyleSpanDto,
-    ThreadDetailsDto, ThreadDto, ThreadKind,
+    GroupActionResultDto, MessageDto, PollDto, QuickMessageItemDto, QuickMessageListDto,
+    ReminderRsvpListDto, TextStyleSpanDto, ThreadDetailsDto, ThreadDto, ThreadKind,
 };
 use zalo_core::data_dir::StoragePaths;
 use zalo_core::media_vault::MediaVault;
@@ -157,6 +159,38 @@ fn spawn_authenticated_background_boot(
                                 &store_arc,
                             )
                             .await;
+                    }
+                }
+
+                // Best-effort initial sync of disappearing-message (TTL) settings per thread.
+                if is_same_epoch() {
+                    if let Ok(ttl_map) = autodelete::get_autodelete_convers(&sess_snapshot).await {
+                        if is_same_epoch() {
+                            let changed = {
+                                let mut store = store_arc.lock().await;
+                                store.sync_threads_ttl_map(&ttl_map).unwrap_or_default()
+                            };
+                            if !changed.is_empty() {
+                                let mut ops = Vec::with_capacity(changed.len());
+                                for (tid, ttl_ms) in changed {
+                                    let _ = app_bg.emit(
+                                        "core://thread-ttl-updated",
+                                        serde_json::json!({
+                                            "thread_id": tid,
+                                            "ttl_ms": ttl_ms,
+                                        }),
+                                    );
+                                    ops.push(CoreDeltaOp::ThreadPatch {
+                                        thread_id: tid,
+                                        patch: ThreadDeltaPatch {
+                                            ttl_ms: Some(ttl_ms),
+                                            ..Default::default()
+                                        },
+                                    });
+                                }
+                                emit_core_delta_for_app(&app_bg, ops);
+                            }
+                        }
                     }
                 }
             }
@@ -3610,13 +3644,15 @@ pub(crate) async fn message_send_text(
     let shifted_mentions = shift_mentions_for_trimmed_start(&text, mentions);
     let clean_text_styles = shift_text_styles_for_trimmed_text(&text, trimmed, text_styles);
     let clean_urgency = urgency.filter(|u| matches!(u, 1 | 2)).unwrap_or(0);
-    let kind = {
+    let (kind, thread_ttl_ms) = {
         let store = state.store.lock().await;
-        store
+        let kind = store
             .get_thread_kind(&thread_id)
             .ok()
             .flatten()
-            .unwrap_or(ThreadKind::Direct)
+            .unwrap_or(ThreadKind::Direct);
+        let ttl = store.get_thread_ttl(&thread_id).unwrap_or(0);
+        (kind, ttl)
     };
     let sess_snapshot = {
         let sess = state.session.lock().await;
@@ -3624,7 +3660,7 @@ pub(crate) async fn message_send_text(
     };
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_text_with_styles(
+        match messaging::send_text_with_styles_and_ttl(
             &sess_snapshot,
             &thread_id,
             kind,
@@ -3632,6 +3668,7 @@ pub(crate) async fn message_send_text(
             &shifted_mentions,
             clean_urgency,
             clean_text_styles.as_deref(),
+            thread_ttl_ms,
         )
         .await
         {
@@ -3674,6 +3711,7 @@ pub(crate) async fn message_send_text(
                 .collect(),
             urgency: clean_urgency,
             text_styles: clean_text_styles,
+            ttl_ms: thread_ttl_ms,
             ..Default::default()
         }
     };
@@ -3726,18 +3764,19 @@ pub(crate) async fn message_send_quote(
     let shifted_mentions = shift_mentions_for_trimmed_start(&text, mentions);
     let clean_text_styles = shift_text_styles_for_trimmed_text(&text, trimmed, text_styles);
     let clean_urgency = urgency.filter(|u| matches!(u, 1 | 2)).unwrap_or(0);
-    let (kind, quoted) = {
+    let (kind, thread_ttl_ms, quoted) = {
         let store = state.store.lock().await;
         let kind = store
             .get_thread_kind(&thread_id)
             .ok()
             .flatten()
             .unwrap_or(ThreadKind::Direct);
+        let ttl = store.get_thread_ttl(&thread_id).unwrap_or(0);
         let quoted = store
             .get_message_by_ids(&thread_id, &quoted_msg_id, None)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Không tìm thấy tin nhắn gốc để trích dẫn".to_string())?;
-        (kind, quoted)
+        (kind, ttl, quoted)
     };
     let (effective_msg_type, effective_attach_json) = resolve_quote_send_meta(
         &quoted,
@@ -3750,7 +3789,7 @@ pub(crate) async fn message_send_quote(
     };
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_quote_with_styles(
+        match messaging::send_quote_with_styles_and_ttl(
             &sess_snapshot,
             &thread_id,
             kind,
@@ -3761,6 +3800,7 @@ pub(crate) async fn message_send_quote(
             effective_attach_json.as_deref(),
             clean_urgency,
             clean_text_styles.as_deref(),
+            thread_ttl_ms,
         )
         .await
         {
@@ -3807,6 +3847,7 @@ pub(crate) async fn message_send_quote(
                 .collect(),
             urgency: clean_urgency,
             text_styles: clean_text_styles,
+            ttl_ms: thread_ttl_ms,
             ..Default::default()
         }
     };
@@ -3875,7 +3916,7 @@ pub(crate) async fn message_forward(
     let src_tid = source_thread_id.trim();
     let src_mid = source_msg_id.trim();
 
-    let (stored_src, target_kind, source_media_rec) = {
+    let (stored_src, target_kind, target_ttl_ms, source_media_rec) = {
         let store = state.store.lock().await;
         let src = if !src_tid.is_empty() && !src_mid.is_empty() {
             store.get_message(src_tid, src_mid).ok().flatten()
@@ -3887,6 +3928,7 @@ pub(crate) async fn message_forward(
             .ok()
             .flatten()
             .unwrap_or(ThreadKind::Direct);
+        let ttl = store.get_thread_ttl(&target_tid).unwrap_or(0);
         let mm = if !src_tid.is_empty() && !src_mid.is_empty() {
             store
                 .get_message_media_record(src_tid, src_mid, "primary")
@@ -3895,7 +3937,7 @@ pub(crate) async fn message_forward(
         } else {
             None
         };
-        (src, kind, mm)
+        (src, kind, ttl, mm)
     };
 
     let clean_fb_text = fallback_text
@@ -3981,7 +4023,14 @@ pub(crate) async fn message_forward(
     if sess_snapshot.is_authenticated()
         && messaging::build_native_forward_msg_type_and_info(&src).is_some()
     {
-        match messaging::forward_message_native(&sess_snapshot, &target_tid, target_kind, &src).await
+        match messaging::forward_message_native_with_ttl(
+            &sess_snapshot,
+            &target_tid,
+            target_kind,
+            &src,
+            target_ttl_ms,
+        )
+        .await
         {
             Ok(forwarded) => {
                 let saved = persist_and_emit_sent_message(&app, &state, forwarded).await?;
@@ -4031,13 +4080,14 @@ pub(crate) async fn message_forward(
             let stype = u64::try_from(sticker_type).unwrap_or(1).max(1);
             if sid > 0 {
                 let msg = if sess_snapshot.is_authenticated() {
-                    match messaging::send_sticker(
+                    match messaging::send_sticker_with_ttl(
                         &sess_snapshot,
                         &target_tid,
                         target_kind,
                         sid,
                         cid,
                         stype,
+                        target_ttl_ms,
                     )
                     .await
                     {
@@ -4295,7 +4345,7 @@ pub(crate) async fn message_forward(
             None
         };
 
-        let msg = match messaging::send_attachment_file_named(
+        let msg = match messaging::send_attachment_file_named_with_options_and_ttl(
             &sess_snapshot,
             &target_tid,
             target_kind,
@@ -4303,6 +4353,8 @@ pub(crate) async fn message_forward(
             &resolved_name,
             &real_caption,
             force_image,
+            messaging::AttachmentSendOptions::default(),
+            target_ttl_ms,
         )
         .await
         {
@@ -4402,7 +4454,18 @@ pub(crate) async fn message_forward(
     }
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_text(&sess_snapshot, &target_tid, target_kind, forward_text).await {
+        match messaging::send_text_with_styles_and_ttl(
+            &sess_snapshot,
+            &target_tid,
+            target_kind,
+            forward_text,
+            &[],
+            0,
+            None,
+            target_ttl_ms,
+        )
+        .await
+        {
             Ok(m) => m,
             Err(e) => {
                 if let Some(code) = expired_code(&e) {
@@ -4796,7 +4859,8 @@ pub(crate) async fn messages_forward_batch(
                 .ok()
                 .flatten()
                 .unwrap_or(ThreadKind::Direct);
-            t.push((clean.to_string(), kind));
+            let ttl = store.get_thread_ttl(clean).unwrap_or(0);
+            t.push((clean.to_string(), kind, ttl));
         }
         (src, t)
     };
@@ -4813,7 +4877,7 @@ pub(crate) async fn messages_forward_batch(
     let can_native = messaging::build_multi_forward_msg_type_and_info(&src).is_some()
         || messaging::build_native_forward_msg_type_and_info(&src).is_some();
     if sess_snapshot.is_authenticated() && can_native {
-        match messaging::mforward_message_native(&sess_snapshot, &targets, &src).await {
+        match messaging::mforward_message_native_with_ttls(&sess_snapshot, &targets, &src).await {
             Ok(batch_res) => {
                 for (tid, item) in batch_res {
                     match item {
@@ -4870,7 +4934,7 @@ pub(crate) async fn messages_forward_batch(
         }
     }
     // Fallback per missing/failed target ONLY via `message_forward`
-    for (tid, _) in targets {
+    for (tid, _, _) in targets {
         if succeeded_tids.contains(&tid) {
             continue;
         }
@@ -5043,20 +5107,22 @@ pub(crate) async fn message_send_link(
     let shifted_mentions = shift_mentions_for_trimmed_start(&text, mentions);
     let shifted_styles = shift_text_styles_for_trimmed_text(&text, trimmed, text_styles);
     let clean_urgency = urgency.filter(|u| matches!(u, 1 | 2)).unwrap_or(0);
-    let kind = {
+    let (kind, thread_ttl_ms) = {
         let store = state.store.lock().await;
-        store
+        let kind = store
             .get_thread_kind(&thread_id)
             .ok()
             .flatten()
-            .unwrap_or(ThreadKind::Direct)
+            .unwrap_or(ThreadKind::Direct);
+        let ttl = store.get_thread_ttl(&thread_id).unwrap_or(0);
+        (kind, ttl)
     };
     let sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
     };
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_link_message_with_styles(
+        match messaging::send_link_message_with_styles_and_ttl(
             &sess_snapshot,
             &thread_id,
             kind,
@@ -5065,6 +5131,7 @@ pub(crate) async fn message_send_link(
             &shifted_mentions,
             clean_urgency,
             shifted_styles.as_deref(),
+            thread_ttl_ms,
         )
         .await
         {
@@ -5375,13 +5442,15 @@ pub(crate) async fn message_send_sticker(
     cate_id: u64,
     sticker_type: u64,
 ) -> Result<MessageDto, String> {
-    let kind = {
+    let (kind, thread_ttl_ms) = {
         let store = state.store.lock().await;
-        store
+        let kind = store
             .get_thread_kind(&thread_id)
             .ok()
             .flatten()
-            .unwrap_or(ThreadKind::Direct)
+            .unwrap_or(ThreadKind::Direct);
+        let ttl = store.get_thread_ttl(&thread_id).unwrap_or(0);
+        (kind, ttl)
     };
     let sess_snapshot = {
         let sess = state.session.lock().await;
@@ -5389,13 +5458,14 @@ pub(crate) async fn message_send_sticker(
     };
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_sticker(
+        match messaging::send_sticker_with_ttl(
             &sess_snapshot,
             &thread_id,
             kind,
             sticker_id,
             cate_id,
             sticker_type,
+            thread_ttl_ms,
         )
         .await
         {
@@ -5437,6 +5507,7 @@ pub(crate) async fn message_send_sticker(
             reactions: Vec::new(),
             attachment_url: sticker_image_url(sticker_id, cate_id),
             attachment_name: Some(format!("sticker_{cate_id}_{sticker_id}.png")),
+            ttl_ms: thread_ttl_ms,
             ..Default::default()
         }
     };
@@ -5529,13 +5600,15 @@ pub(crate) async fn message_send_gif(
     let clean_caption = caption.unwrap_or_default();
     let attempt_idx = attempt.unwrap_or(0);
 
-    let kind = {
+    let (kind, thread_ttl_ms) = {
         let store = state.store.lock().await;
-        store
+        let kind = store
             .get_thread_kind(&tid_trimmed)
             .ok()
             .flatten()
-            .unwrap_or(ThreadKind::Direct)
+            .unwrap_or(ThreadKind::Direct);
+        let ttl = store.get_thread_ttl(&tid_trimmed).unwrap_or(0);
+        (kind, ttl)
     };
     let sess_snapshot = {
         let sess = state.session.lock().await;
@@ -5564,6 +5637,7 @@ pub(crate) async fn message_send_gif(
             reactions: Vec::new(),
             attachment_url: Some(clean_url),
             attachment_name: Some("teza-gif.gif".into()),
+            ttl_ms: thread_ttl_ms,
             ..Default::default()
         };
         return persist_and_emit_sent_message(&app, &state, msg).await;
@@ -5577,7 +5651,7 @@ pub(crate) async fn message_send_gif(
         album: None,
     };
 
-    let sent = match messaging::send_gif_from_url_with_options(
+    let sent = match messaging::send_gif_from_url_with_ttl(
         &sess_snapshot,
         &tid_trimmed,
         kind,
@@ -5585,6 +5659,7 @@ pub(crate) async fn message_send_gif(
         &clean_title,
         &clean_caption,
         send_opts,
+        thread_ttl_ms,
     )
     .await
     {
@@ -5656,13 +5731,15 @@ pub(crate) async fn message_send_contact_card(
     if clean_uid.is_empty() {
         return Err("Thiếu thông tin người dùng cho danh thiếp".into());
     }
-    let kind = {
+    let (kind, thread_ttl_ms) = {
         let store = state.store.lock().await;
-        store
+        let kind = store
             .get_thread_kind(&thread_id)
             .ok()
             .flatten()
-            .unwrap_or(ThreadKind::Direct)
+            .unwrap_or(ThreadKind::Direct);
+        let ttl = store.get_thread_ttl(&thread_id).unwrap_or(0);
+        (kind, ttl)
     };
     let sess_snapshot = {
         let sess = state.session.lock().await;
@@ -5670,7 +5747,7 @@ pub(crate) async fn message_send_contact_card(
     };
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_contact_card(
+        match messaging::send_contact_card_with_ttl(
             &sess_snapshot,
             &thread_id,
             kind,
@@ -5678,6 +5755,7 @@ pub(crate) async fn message_send_contact_card(
             display_name.as_deref().unwrap_or(""),
             avatar.as_deref().unwrap_or(""),
             phone_number.as_deref(),
+            thread_ttl_ms,
         )
         .await
         {
@@ -5737,6 +5815,7 @@ pub(crate) async fn message_send_contact_card(
             reactions: Vec::new(),
             attachment_url: None,
             attachment_name: Some(format!("teza-card:{meta}")),
+            ttl_ms: thread_ttl_ms,
             ..Default::default()
         }
     };
@@ -5968,6 +6047,601 @@ pub(crate) async fn schedule_send_now(
     Ok(updated)
 }
 
+async fn ensure_quick_message_host(state: &State<'_, AppState>, sess_snapshot: &mut Session) {
+    if !sess_snapshot.domains.candidates("quick_message").is_empty() {
+        return;
+    }
+    if zalo_core::login::refresh_server_info(sess_snapshot)
+        .await
+        .is_ok()
+    {
+        let mut live = state.session.lock().await;
+        if live.is_authenticated() {
+            merge_refreshed_server_info(&mut live, sess_snapshot);
+            let _ = live.save_to_file(&state.paths.session_file());
+        }
+    }
+}
+
+async fn load_approved_quick_message_image(
+    state: &State<'_, AppState>,
+    raw_path: &str,
+) -> Result<(String, Vec<u8>), String> {
+    let trimmed = raw_path.trim();
+    let canonical = {
+        let approved = state
+            .approved_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        validate_approved_attachment_path(&approved, Path::new(trimmed))?
+    };
+    let file_name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("quick_message.jpg")
+        .to_string();
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|e| format!("Không thể đọc thông tin tệp ảnh: {e}"))?;
+    if !meta.is_file() {
+        return Err("Đường dẫn được chọn không phải tệp hợp lệ".into());
+    }
+    if meta.len() == 0 {
+        return Err("Tệp ảnh trống".into());
+    }
+    if meta.len() > quick_messages::MAX_QUICK_MESSAGE_PHOTO_BYTES as u64 {
+        return Err("Ảnh đính kèm tin nhắn nhanh vượt quá giới hạn 10 MB".into());
+    }
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(&canonical))
+        .await
+        .map_err(|e| format!("Không thể đọc tệp ảnh: {e}"))?
+        .map_err(|e| format!("Không thể đọc tệp ảnh: {e}"))?;
+    Ok((file_name, bytes))
+}
+
+#[tauri::command]
+pub(crate) async fn quick_messages_list(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force_refresh: Option<bool>,
+) -> Result<QuickMessageListDto, String> {
+    let cached = {
+        let store = state.store.lock().await;
+        store
+            .get_quick_messages()
+            .unwrap_or(QuickMessageListDto {
+                version: 0,
+                items: Vec::new(),
+            })
+    };
+    let mut sess_snapshot = {
+        let sess = state.session.lock().await;
+        if !sess.is_authenticated() {
+            return Ok(cached);
+        }
+        sess.clone_shallow()
+    };
+
+    ensure_quick_message_host(&state, &mut sess_snapshot).await;
+    let force = force_refresh.unwrap_or(false);
+    let req_version = if force { 0 } else { cached.version };
+
+    match quick_messages::fetch_quick_messages(&sess_snapshot, req_version).await {
+        Ok(quick_messages::QuickMessagesFetchOutcome::Updated(list)) => {
+            let stored = {
+                let mut store = state.store.lock().await;
+                store
+                    .replace_quick_messages(&list)
+                    .map_err(|e| e.to_string())?;
+                store.get_quick_messages().unwrap_or(list)
+            };
+            let _ = app.emit("core://quick-messages-updated", &stored);
+            Ok(stored)
+        }
+        Ok(quick_messages::QuickMessagesFetchOutcome::UpToDate) => Ok(cached),
+        Err(e) => {
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            if !force && (cached.version > 0 || !cached.items.is_empty()) {
+                return Ok(cached);
+            }
+            Err(format!("Không thể tải danh sách tin nhắn nhanh: {e}"))
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn quick_message_create(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    keyword: String,
+    title: String,
+    image_path: Option<String>,
+) -> Result<QuickMessageItemDto, String> {
+    let has_image = image_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|p| !p.is_empty());
+    let clean_kw = quick_messages::normalize_and_validate_keyword(&keyword)
+        .map_err(|e| e.to_string())?;
+    let clean_title = quick_messages::validate_quick_message_body(&title, has_image)
+        .map_err(|e| e.to_string())?;
+
+    let mut sess_snapshot = {
+        let sess = state.session.lock().await;
+        if !sess.is_authenticated() {
+            return Err("Chưa đăng nhập".into());
+        }
+        sess.clone_shallow()
+    };
+
+    {
+        let store = state.store.lock().await;
+        if let Ok(existing) = store.get_quick_messages() {
+            if existing.items.len() >= quick_messages::MAX_QUICK_MESSAGES {
+                return Err(format!(
+                    "Đã đạt giới hạn tối đa {} mẫu tin nhắn nhanh",
+                    quick_messages::MAX_QUICK_MESSAGES
+                ));
+            }
+        }
+    }
+
+    ensure_quick_message_host(&state, &mut sess_snapshot).await;
+
+    let mut media_items = Vec::new();
+    if let Some(raw_path) = image_path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        let (file_name, bytes) = load_approved_quick_message_image(&state, raw_path).await?;
+        let uploaded = match quick_messages::upload_quick_message_photo(
+            &sess_snapshot,
+            &file_name,
+            &bytes,
+        )
+        .await
+        {
+            Ok(item) => item,
+            Err(e) => {
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Không thể tải ảnh tin nhắn nhanh: {e}"));
+            }
+        };
+        media_items.push(uploaded);
+    }
+
+    let (created, version) = match quick_messages::create_quick_message(
+        &sess_snapshot,
+        &clean_kw,
+        &clean_title,
+        &media_items,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            return Err(e.to_string());
+        }
+    };
+
+    let updated_list = {
+        let mut store = state.store.lock().await;
+        let _ = store.upsert_quick_message_items(std::slice::from_ref(&created), version);
+        store.get_quick_messages().ok()
+    };
+    if let Some(list) = updated_list {
+        let _ = app.emit("core://quick-messages-updated", &list);
+    }
+    Ok(created)
+}
+
+#[tauri::command]
+pub(crate) async fn quick_message_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: i64,
+    keyword: String,
+    title: String,
+    image_path: Option<String>,
+    keep_existing_media: Option<bool>,
+) -> Result<QuickMessageItemDto, String> {
+    if item_id <= 0 {
+        return Err("Mã mẫu tin nhắn nhanh không hợp lệ".into());
+    }
+    let mut sess_snapshot = {
+        let sess = state.session.lock().await;
+        if !sess.is_authenticated() {
+            return Err("Chưa đăng nhập".into());
+        }
+        sess.clone_shallow()
+    };
+
+    let raw_image_path = image_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+
+    let mut media_items = if raw_image_path.is_some() {
+        Vec::new()
+    } else if keep_existing_media.unwrap_or(false) {
+        let store = state.store.lock().await;
+        store
+            .get_quick_message_by_id(item_id)
+            .ok()
+            .flatten()
+            .map(|it| it.media_items)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let will_have_media = raw_image_path.is_some() || !media_items.is_empty();
+    let clean_kw = quick_messages::normalize_and_validate_keyword(&keyword)
+        .map_err(|e| e.to_string())?;
+    let clean_title = quick_messages::validate_quick_message_body(&title, will_have_media)
+        .map_err(|e| e.to_string())?;
+
+    ensure_quick_message_host(&state, &mut sess_snapshot).await;
+
+    if let Some(img_path) = raw_image_path {
+        let (file_name, bytes) = load_approved_quick_message_image(&state, img_path).await?;
+        let uploaded = match quick_messages::upload_quick_message_photo(
+            &sess_snapshot,
+            &file_name,
+            &bytes,
+        )
+        .await
+        {
+            Ok(item) => item,
+            Err(e) => {
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(format!("Không thể tải ảnh tin nhắn nhanh: {e}"));
+            }
+        };
+        media_items.push(uploaded);
+    }
+
+    let (updated, version) = match quick_messages::update_quick_message(
+        &sess_snapshot,
+        item_id,
+        &clean_kw,
+        &clean_title,
+        &media_items,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            return Err(e.to_string());
+        }
+    };
+
+    let updated_list = {
+        let mut store = state.store.lock().await;
+        let _ = store.upsert_quick_message_items(std::slice::from_ref(&updated), version);
+        store.get_quick_messages().ok()
+    };
+    if let Some(list) = updated_list {
+        let _ = app.emit("core://quick-messages-updated", &list);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+pub(crate) async fn quick_message_delete(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_ids: Vec<i64>,
+) -> Result<QuickMessageListDto, String> {
+    let clean_ids: Vec<i64> = item_ids.into_iter().filter(|&id| id > 0).collect();
+    if clean_ids.is_empty() {
+        return Err("Chưa chọn mẫu tin nhắn nhanh cần xóa".into());
+    }
+    let mut sess_snapshot = {
+        let sess = state.session.lock().await;
+        if !sess.is_authenticated() {
+            return Err("Chưa đăng nhập".into());
+        }
+        sess.clone_shallow()
+    };
+
+    ensure_quick_message_host(&state, &mut sess_snapshot).await;
+
+    let (deleted_ids, version) =
+        match quick_messages::delete_quick_messages(&sess_snapshot, &clean_ids).await {
+            Ok(res) => res,
+            Err(e) => {
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &app,
+                        &state.session,
+                        Some(&state.ws_task),
+                        &state.paths,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
+                    return Err(reason);
+                }
+                return Err(e.to_string());
+            }
+        };
+
+    let updated_list = {
+        let mut store = state.store.lock().await;
+        let _ = store.delete_quick_message_items(&deleted_ids, version);
+        store
+            .get_quick_messages()
+            .unwrap_or(QuickMessageListDto {
+                version: version.unwrap_or(0),
+                items: Vec::new(),
+            })
+    };
+    let _ = app.emit("core://quick-messages-updated", &updated_list);
+    Ok(updated_list)
+}
+
+#[tauri::command]
+pub(crate) async fn autodelete_get_convers(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force_refresh: Option<bool>,
+) -> Result<HashMap<String, i64>, String> {
+    let cached = {
+        let store = state.store.lock().await;
+        store.list_thread_ttls().unwrap_or_default()
+    };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        if !sess.is_authenticated() {
+            return Ok(cached);
+        }
+        sess.clone_shallow()
+    };
+
+    let force = force_refresh.unwrap_or(false);
+    match autodelete::get_autodelete_convers(&sess_snapshot).await {
+        Ok(remote_map) => {
+            let (changed, mut result_map) = {
+                let mut store = state.store.lock().await;
+                let changed = store.sync_threads_ttl_map(&remote_map).unwrap_or_default();
+                let stored = store.list_thread_ttls().unwrap_or_default();
+                (changed, stored)
+            };
+            for (k, v) in remote_map {
+                if v > 0
+                    && !result_map.contains_key(&k)
+                    && !result_map.contains_key(&format!("g{k}"))
+                {
+                    result_map.insert(k, v);
+                }
+            }
+            if !changed.is_empty() {
+                let mut ops = Vec::with_capacity(changed.len());
+                for (tid, ttl_ms) in changed {
+                    let _ = app.emit(
+                        "core://thread-ttl-updated",
+                        serde_json::json!({
+                            "thread_id": tid,
+                            "ttl_ms": ttl_ms,
+                        }),
+                    );
+                    ops.push(CoreDeltaOp::ThreadPatch {
+                        thread_id: tid,
+                        patch: ThreadDeltaPatch {
+                            ttl_ms: Some(ttl_ms),
+                            ..Default::default()
+                        },
+                    });
+                }
+                emit_core_delta(&app, &state, ops);
+            }
+            Ok(result_map)
+        }
+        Err(e) => {
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            if !force {
+                return Ok(cached);
+            }
+            Err(format!("Không thể tải cài đặt tin nhắn tự xóa: {e}"))
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn thread_set_ttl(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    ttl_ms: i64,
+) -> Result<ThreadDto, String> {
+    let valid_ttl = autodelete::validate_ttl_ms(ttl_ms).map_err(|e| e.to_string())?;
+    let trimmed_id = thread_id.trim().to_string();
+    if trimmed_id.is_empty() {
+        return Err("Mã hội thoại không hợp lệ".into());
+    }
+
+    let (sess_snapshot, send2me_id) = {
+        let sess = state.session.lock().await;
+        if !sess.is_authenticated() {
+            return Err("Chưa đăng nhập".into());
+        }
+        (sess.clone_shallow(), sess.profile.send2me_id.clone())
+    };
+
+    let existing_thread = {
+        let store = state.store.lock().await;
+        store.get_thread_by_id(&trimmed_id).ok().flatten()
+    };
+
+    let kind = existing_thread.as_ref().map(|t| t.kind).unwrap_or_else(|| {
+        if trimmed_id.starts_with('g') || trimmed_id.starts_with("group_") {
+            ThreadKind::Group
+        } else {
+            ThreadKind::Direct
+        }
+    });
+    if kind == ThreadKind::Cloud || (!send2me_id.is_empty() && trimmed_id == send2me_id) {
+        return Err("Không hỗ trợ tin nhắn tự xóa cho Cloud của tôi".into());
+    }
+
+    if let Err(e) =
+        autodelete::update_autodelete_convers(&sess_snapshot, &trimmed_id, kind, valid_ttl).await
+    {
+        if let Some(code) = expired_code(&e) {
+            let reason = format!(
+                "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+            );
+            clear_expired_session(
+                &app,
+                &state.session,
+                Some(&state.ws_task),
+                &state.paths,
+                reason.clone(),
+                true,
+            )
+            .await;
+            return Err(reason);
+        }
+        return Err(e.to_string());
+    }
+
+    let updated = {
+        let store = state.store.lock().await;
+        let _ = store.set_thread_ttl(&trimmed_id, valid_ttl);
+        store
+            .get_thread_by_id(&trimmed_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| ThreadDto {
+                id: trimmed_id.clone(),
+                title: trimmed_id.clone(),
+                original_name: String::new(),
+                alias: String::new(),
+                avatar: String::new(),
+                kind,
+                last_preview: String::new(),
+                last_ts: 0,
+                unread_count: 0,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+                is_hidden: false,
+                is_low_priority: false,
+                ttl_ms: valid_ttl,
+            })
+    };
+
+    let _ = app.emit(
+        "core://thread-ttl-updated",
+        serde_json::json!({
+            "thread_id": updated.id,
+            "ttl_ms": updated.ttl_ms,
+        }),
+    );
+    emit_core_delta(
+        &app,
+        &state,
+        vec![CoreDeltaOp::ThreadPatch {
+            thread_id: updated.id.clone(),
+            patch: ThreadDeltaPatch {
+                ttl_ms: Some(updated.ttl_ms),
+                ..Default::default()
+            },
+        }],
+    );
+
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6144,6 +6818,7 @@ mod tests {
                 is_archived: false,
                 is_hidden: false,
                 is_low_priority: false,
+                ttl_ms: 0,
             })
             .unwrap();
         // Existing synthetic optimistic reminder with older ts

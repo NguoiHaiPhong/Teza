@@ -46,6 +46,7 @@ import {
   Repeat,
   RotateCcw,
   Search,
+  Timer,
   Trash2,
   User,
   Video,
@@ -63,6 +64,7 @@ import type {
   ThreadKind,
 } from "../types";
 import { validateZaloGroupInviteUrl } from "../utils/qrSvg";
+import { formatTtlLabel, formatTtlRemaining } from "../utils/ttl";
 import { useI18n } from "../i18n";
 import {
   extractStickerIdentity,
@@ -2134,10 +2136,24 @@ export const MessageBubble = memo(function MessageBubble({
       msg.send_status !== "failed" &&
       !(replyCount > 0 && onOpenThread),
   );
+  const msgTtlMs = !msg.is_recalled && (msg.ttl_ms ?? 0) > 0 ? msg.ttl_ms! : 0;
+  const msgTtlTooltip = useMemo(() => {
+    if (msgTtlMs <= 0) return "";
+    const duration = formatTtlLabel(msgTtlMs, lang);
+    const nowMs = Date.now();
+    const msgMs = msg.ts < 1_000_000_000_000 ? msg.ts * 1000 : msg.ts;
+    if (msgMs > 0 && msgMs + msgTtlMs <= nowMs) {
+      return t("ttlMessageExpiredTooltip", { duration });
+    }
+    const remaining = formatTtlRemaining(msg.ts, msgTtlMs, nowMs, lang);
+    return t("ttlMessageTooltip", { duration, remaining: remaining || duration });
+  }, [msgTtlMs, msg.ts, lang, t]);
+
   const inlineMetaWidthPx =
     48 +
     (msg.is_outgoing && !msg.is_recalled ? (isSeen ? 18 : 16) : 0) +
-    (msg.is_pinned ? 16 : 0);
+    (msg.is_pinned ? 16 : 0) +
+    (msgTtlMs > 0 ? 16 : 0);
 
   const timestampEl = (
     <span
@@ -2156,6 +2172,15 @@ export const MessageBubble = memo(function MessageBubble({
             className="h-3 w-3 rotate-45"
             style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
           />
+        </span>
+      )}
+      {msgTtlMs > 0 && (
+        <span
+          data-testid="msg-ttl-indicator"
+          title={msgTtlTooltip}
+          className="inline-flex items-center opacity-80"
+        >
+          <Timer className="h-3 w-3" />
         </span>
       )}
       <span>{formatClock(msg.ts)}</span>

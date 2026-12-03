@@ -14,6 +14,7 @@ export type SettingsSearchTabId =
   | "storage"
   | "network"
   | "account"
+  | "zalo-privacy"
   | "system";
 
 export interface SettingsSearchEntry {
@@ -468,6 +469,53 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
       "uid",
       "계정",
       "로그아웃",
+    ],
+  },
+  {
+    id: "appearance-quick-messages",
+    tab: "appearance",
+    tabLabelKey: "tabAppearance",
+    titleKey: "qmSettingsHeading",
+    descKey: "qmSettingsDesc",
+    keywords: [
+      "quick message",
+      "quick messages",
+      "tin nhan nhanh",
+      "shortcut",
+      "phim tat",
+      "slash",
+      "template",
+      "mau tin nhan",
+      "빠른 메시지",
+    ],
+  },
+
+  // Zalo Privacy
+  {
+    id: "zalo-privacy-settings",
+    tab: "zalo-privacy",
+    tabLabelKey: "tabZaloPrivacy",
+    titleKey: "zaloPrivacyHeading",
+    descKey: "zaloPrivacySyncBanner",
+    keywords: [
+      "zalo privacy",
+      "quyen rieng tu",
+      "birthday",
+      "ngay sinh",
+      "online status",
+      "trang thai truy cap",
+      "seen",
+      "da xem",
+      "stranger",
+      "nguoi la",
+      "call",
+      "cuoc goi",
+      "qr",
+      "phone",
+      "so dien thoai",
+      "recommend",
+      "goi y ket ban",
+      "개인정보",
     ],
   },
 

@@ -16,6 +16,7 @@ const MIGRATED_V5_RICH_MSG_COLS_KEY: &str = "migrated_v5_rich_msg_cols_v1";
 const MIGRATED_V5_TEXT_STYLES_COL_KEY: &str = "migrated_v5_text_styles_col_v1";
 const MIGRATED_V5_MINIAPP_TABLES_KEY: &str = "migrated_v5_miniapp_tables_v1";
 const MIGRATED_V5_CONTACTS_INDEX_KEY: &str = "migrated_v5_contacts_index_v1";
+const MIGRATED_V5_PHASE3_QM_TTL_KEY: &str = "migrated_v5_phase3_qm_ttl_v1";
 const HIDDEN_CHAT_PIN_META_KEY: &str = "hidden_chat_pin_v1";
 const HIDDEN_CHAT_PIN_AAD: &[u8] = b"meta:hidden_chat_pin_v1";
 
@@ -104,7 +105,8 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
             muted_until_ts INTEGER NOT NULL DEFAULT 0,
             is_archived INTEGER NOT NULL DEFAULT 0,
             is_hidden INTEGER NOT NULL DEFAULT 0,
-            is_low_priority INTEGER NOT NULL DEFAULT 0
+            is_low_priority INTEGER NOT NULL DEFAULT 0,
+            ttl_ms INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS main.idx_threads_sort
             ON threads(is_pinned DESC, last_ts DESC);
@@ -293,6 +295,18 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
             hub_url TEXT NOT NULL DEFAULT '',
             updated_at INTEGER NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS main.quick_messages (
+            id INTEGER PRIMARY KEY,
+            keyword TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            msg_type INTEGER NOT NULL DEFAULT 0,
+            created_time INTEGER NOT NULL DEFAULT 0,
+            last_modified INTEGER NOT NULL DEFAULT 0,
+            media_json TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE INDEX IF NOT EXISTS main.idx_quick_messages_last_modified
+            ON quick_messages(last_modified DESC, id DESC);
         "#,
     )?;
 
@@ -325,6 +339,7 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
             duration_ms INTEGER NOT NULL DEFAULT 0,
             thumb_url TEXT NOT NULL DEFAULT '',
             text_styles_json TEXT,
+            ttl_ms INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (thread_id, msg_id)
         );
         CREATE INDEX IF NOT EXISTS hist.idx_messages_thread_ts
@@ -451,6 +466,7 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
     ensure_column_on_conn(conn, "main", "threads", "is_archived", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column_on_conn(conn, "main", "threads", "is_hidden", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column_on_conn(conn, "main", "threads", "is_low_priority", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column_on_conn(conn, "main", "threads", "ttl_ms", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column_on_conn(conn, "hist", "messages", "cli_msg_id", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column_on_conn(conn, "hist", "messages", "reaction_actors_json", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column_on_conn(conn, "hist", "messages", "updated_ts", "INTEGER NOT NULL DEFAULT 0")?;
@@ -461,6 +477,12 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
     ensure_column_on_conn(conn, "hist", "messages", "duration_ms", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column_on_conn(conn, "hist", "messages", "thumb_url", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column_on_conn(conn, "hist", "messages", "text_styles_json", "TEXT")?;
+    ensure_column_on_conn(conn, "hist", "messages", "ttl_ms", "INTEGER NOT NULL DEFAULT 0")?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS hist.idx_messages_ttl_expiry
+            ON messages(ts, ttl_ms)
+            WHERE ttl_ms > 0;",
+    )?;
     Ok(())
 }
 
@@ -1312,6 +1334,7 @@ impl MessageStore {
                 (MIGRATED_V5_TEXT_STYLES_COL_KEY, "1"),
                 (MIGRATED_V5_MINIAPP_TABLES_KEY, "1"),
                 (MIGRATED_V5_CONTACTS_INDEX_KEY, "1"),
+                (MIGRATED_V5_PHASE3_QM_TTL_KEY, "1"),
             ] {
                 tx.execute(
                     "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES (?1, ?2)",
@@ -1438,7 +1461,8 @@ impl MessageStore {
                  'migrated_v5_rich_msg_cols_v1',
                  'migrated_v5_text_styles_col_v1',
                  'migrated_v5_miniapp_tables_v1',
-                 'migrated_v5_contacts_index_v1'
+                 'migrated_v5_contacts_index_v1',
+                 'migrated_v5_phase3_qm_ttl_v1'
              )",
         ) {
             Ok(s) => s,
@@ -1461,6 +1485,7 @@ impl MessageStore {
         let mut has_text_styles_col = false;
         let mut has_miniapp_tables = false;
         let mut has_contacts_index = false;
+        let mut has_phase3_qm_ttl = false;
 
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
@@ -1476,6 +1501,7 @@ impl MessageStore {
                 MIGRATED_V5_TEXT_STYLES_COL_KEY => has_text_styles_col = v == "1",
                 MIGRATED_V5_MINIAPP_TABLES_KEY => has_miniapp_tables = v == "1",
                 MIGRATED_V5_CONTACTS_INDEX_KEY => has_contacts_index = v == "1",
+                MIGRATED_V5_PHASE3_QM_TTL_KEY => has_phase3_qm_ttl = v == "1",
                 _ => {}
             }
         }
@@ -1490,6 +1516,7 @@ impl MessageStore {
             || !has_text_styles_col
             || !has_miniapp_tables
             || !has_contacts_index
+            || !has_phase3_qm_ttl
         {
             return Ok(false);
         }
@@ -1512,7 +1539,7 @@ impl MessageStore {
         if hist_ok == 0 {
             return Ok(false);
         }
-        // Belt-and-suspenders: verify `original_name` & `alias` columns exist on `main.threads`
+        // Belt-and-suspenders: verify `original_name`, `alias`, & `ttl_ms` columns exist on `main.threads`
         // so existing v5 DBs always run `ensure_column_on_conn`.
         {
             let mut tcol_stmt = self.conn.prepare("PRAGMA main.table_info(threads)")?;
@@ -1520,13 +1547,13 @@ impl MessageStore {
                 .query_map([], |row| row.get::<_, String>(1))?
                 .filter_map(std::result::Result::ok)
                 .collect();
-            for required in ["original_name", "alias"] {
+            for required in ["original_name", "alias", "ttl_ms"] {
                 if !tcols.contains(required) {
                     return Ok(false);
                 }
             }
         }
-        // Belt-and-suspenders: verify all rich message columns (including `text_styles_json`)
+        // Belt-and-suspenders: verify all rich message columns (including `text_styles_json` & `ttl_ms`)
         // exist on `hist.messages` before accepting the fast path so pre-migration v5/v6 DBs
         // always run `ensure_column_on_conn`.
         {
@@ -1542,14 +1569,16 @@ impl MessageStore {
                 "duration_ms",
                 "thumb_url",
                 "text_styles_json",
+                "ttl_ms",
             ] {
                 if !cols.contains(required) {
                     return Ok(false);
                 }
             }
         }
-        // Belt-and-suspenders: verify all Mini Apps metadata tables and `group_member_index` exist
-        // in `main` before accepting the fast path so existing v5 DBs always run `init_v5_schema_on_conn`.
+        // Belt-and-suspenders: verify all Mini Apps metadata tables, `group_member_index`, and
+        // `quick_messages` exist in `main` before accepting the fast path so existing v5 DBs
+        // always run `init_v5_schema_on_conn`.
         {
             let mut tbl_stmt = self
                 .conn
@@ -1566,6 +1595,7 @@ impl MessageStore {
                 "miniapp_group_drivers",
                 "seen_reaction_events",
                 "group_member_index",
+                "quick_messages",
             ] {
                 if !tables.contains(required) {
                     return Ok(false);
@@ -1795,6 +1825,7 @@ impl MessageStore {
             (MIGRATED_V5_TEXT_STYLES_COL_KEY, "1"),
             (MIGRATED_V5_MINIAPP_TABLES_KEY, "1"),
             (MIGRATED_V5_CONTACTS_INDEX_KEY, "1"),
+            (MIGRATED_V5_PHASE3_QM_TTL_KEY, "1"),
         ] {
             self.conn.execute(
                 "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES (?1, ?2)",

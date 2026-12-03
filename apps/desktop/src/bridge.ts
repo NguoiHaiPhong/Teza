@@ -115,6 +115,8 @@ import type {
   PhotoAlbumBundle,
   PollDto,
   PresenceUpdatedEvent,
+  QuickMessageItemDto,
+  QuickMessageListDto,
   RegionCaptureDto,
   RegionOverlayLabelsDto,
   RelayConfigSummary,
@@ -143,6 +145,7 @@ import type {
   UserProfileDto,
   WebAppAccountDto,
   WebAppAccountInput,
+  ZaloPrivacySettingsDto,
   ZeroClawInstallProgressDto,
 } from "./types";
 import {
@@ -551,6 +554,134 @@ const DEMO_MINIAPP_COMPOSER_INSERT_LISTENERS = new Set<(ev: MiniAppComposerInser
 const DEMO_MINIAPP_POST_SUMMARY_LISTENERS = new Set<(ev: MiniAppChatPostSummaryEvent) => void>();
 const DEMO_MINIAPP_TOAST_LISTENERS = new Set<(ev: MiniAppToastEvent) => void>();
 const DEMO_MINIAPP_GROUP_UPDATED_LISTENERS = new Set<(ev: MiniAppGroupUpdatedEvent) => void>();
+
+// ==================== Phase 3 Demo State (A2, A5, B9) ====================
+
+let DEMO_QUICK_MESSAGES_VERSION = 1;
+let DEMO_QUICK_MESSAGES_NEXT_ID = 1003;
+let DEMO_QUICK_MESSAGES: QuickMessageItemDto[] = [
+  {
+    id: 1001,
+    keyword: "chao",
+    title: "Xin chào! Mình có thể hỗ trợ gì cho bạn hôm nay?",
+    msg_type: 0,
+    created_time: DEMO_MINIAPP_INIT_TS - 86_400_000,
+    last_modified: DEMO_MINIAPP_INIT_TS - 86_400_000,
+    media_items: [],
+  },
+  {
+    id: 1002,
+    keyword: "camon",
+    title: "Cảm ơn bạn rất nhiều! Mình đã nhận được thông tin và sẽ phản hồi sớm nhất.",
+    msg_type: 0,
+    created_time: DEMO_MINIAPP_INIT_TS - 43_200_000,
+    last_modified: DEMO_MINIAPP_INIT_TS - 43_200_000,
+    media_items: [],
+  },
+];
+
+let DEMO_SELF_PROFILE: UserProfileDto = {
+  uid: "me",
+  display_name: "Bạn (Teza Demo)",
+  account_name: "Bạn (Teza Demo)",
+  avatar: "",
+  cover: "",
+  status: "Đang hoạt động trên Teza (Chế độ xem trước)",
+  gender: 0,
+  sdob: "15/08/1995",
+  phone_number: "",
+  is_friend: null,
+  is_blocked: false,
+  is_self: true,
+  mutual_groups: [],
+  local_message_count: 0,
+  local_media_count: 0,
+  last_interaction_ts: 0,
+};
+
+let DEMO_PRIVACY_SETTINGS: ZaloPrivacySettingsDto = {
+  view_birthday: 1,
+  show_online_status: 1,
+  display_seen_status: 1,
+  receive_message: 1,
+  accept_stranger_call: 2,
+  add_friend_via_phone: 1,
+  add_friend_via_qr: 1,
+  add_friend_via_group: 1,
+  add_friend_via_contact: 1,
+  display_on_recommend_friend: 1,
+  setting_show_stranger_msg_directly: 1,
+  raw: {
+    view_birthday: 1,
+    show_online_status: 1,
+    display_seen_status: 1,
+    receive_message: 1,
+    accept_stranger_call: 2,
+    add_friend_via_phone: 1,
+    add_friend_via_qr: 1,
+    add_friend_via_group: 1,
+    add_friend_via_contact: 1,
+    display_on_recommend_friend: 1,
+    setting_show_stranger_msg_directly: 1,
+  },
+};
+
+const DEMO_QUICK_MESSAGES_LISTENERS = new Set<(ev: QuickMessageListDto) => void>();
+const DEMO_THREAD_TTL_LISTENERS = new Set<(ev: { thread_id: string; ttl_ms: number }) => void>();
+const DEMO_MESSAGES_EXPIRED_LISTENERS = new Set<
+  (ev: { thread_ids: string[]; deleted_count: number }) => void
+>();
+const DEMO_PROFILE_UPDATED_LISTENERS = new Set<(ev: UserProfileDto) => void>();
+const DEMO_PRIVACY_SETTINGS_LISTENERS = new Set<(ev: ZaloPrivacySettingsDto) => void>();
+
+function emitDemoQuickMessagesUpdated() {
+  const snapshot: QuickMessageListDto = {
+    version: DEMO_QUICK_MESSAGES_VERSION,
+    items: DEMO_QUICK_MESSAGES.map((item) => ({
+      ...item,
+      media_items: item.media_items.map((m) => ({ ...m })),
+    })),
+  };
+  for (const fn of DEMO_QUICK_MESSAGES_LISTENERS) {
+    try {
+      fn(snapshot);
+    } catch {
+      // Ignore demo listener error
+    }
+  }
+}
+
+function emitDemoThreadTtlUpdated(threadId: string, ttlMs: number) {
+  for (const fn of DEMO_THREAD_TTL_LISTENERS) {
+    try {
+      fn({ thread_id: threadId, ttl_ms: ttlMs });
+    } catch {
+      // Ignore demo listener error
+    }
+  }
+}
+
+function emitDemoProfileUpdated(profile: UserProfileDto) {
+  const snap = { ...profile };
+  for (const fn of DEMO_PROFILE_UPDATED_LISTENERS) {
+    try {
+      fn(snap);
+    } catch {
+      // Ignore demo listener error
+    }
+  }
+}
+
+function emitDemoPrivacySettingsUpdated(settings: ZaloPrivacySettingsDto) {
+  const snap = { ...settings, raw: { ...settings.raw } };
+  for (const fn of DEMO_PRIVACY_SETTINGS_LISTENERS) {
+    try {
+      fn(snap);
+    } catch {
+      // Ignore demo listener error
+    }
+  }
+}
 
 let DEMO_MINIAPP_STORE_SOURCES: MiniAppStoreSourceDto[] = [
   {
@@ -1808,6 +1939,9 @@ export const bridge = {
   },
   async getUserProfile(userId: string): Promise<UserProfileDto> {
     if (!isTauri()) {
+      if (userId === "cloud-me" || userId === "me") {
+        return { ...DEMO_SELF_PROFILE, uid: userId, is_self: true };
+      }
       const t = DEMO_THREADS.find((x) => x.id === userId);
       const groupMember = Object.values(DEMO_GROUP_MEMBERS)
         .flatMap((g) => g.members)
@@ -7209,6 +7343,363 @@ export const bridge = {
     return invoke<MiniAppStoreInstallResultDto>("miniapp_create_from_files", {
       files: input.files,
       targetGroupId: input.targetGroupId ?? null,
+    });
+  },
+
+  // ==================== Phase 3: Quick Messages (A2), TTL (A5), Profile & Privacy (B9) ====================
+
+  async pickImageFile(title?: string): Promise<string | null> {
+    if (!isTauri()) {
+      return new Promise<string | null>((resolve) => {
+        if (typeof document === "undefined") {
+          resolve(null);
+          return;
+        }
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = "image/png,image/jpeg,image/webp";
+        let settled = false;
+        const finish = (val: string | null) => {
+          if (settled) return;
+          settled = true;
+          resolve(val);
+        };
+        input.onchange = () => {
+          const file = input.files?.[0];
+          if (!file) {
+            finish(null);
+            return;
+          }
+          const reader = new FileReader();
+          reader.onload = () => {
+            finish(typeof reader.result === "string" ? reader.result : null);
+          };
+          reader.onerror = () => finish(null);
+          reader.readAsDataURL(file);
+        };
+        input.oncancel = () => finish(null);
+        input.click();
+      });
+    }
+    return invoke<string | null>("pick_image_file", { title: title ?? null });
+  },
+
+  async quickMessagesList(forceRefresh?: boolean): Promise<QuickMessageListDto> {
+    if (!isTauri()) {
+      return {
+        version: DEMO_QUICK_MESSAGES_VERSION,
+        items: DEMO_QUICK_MESSAGES.map((item) => ({
+          ...item,
+          media_items: item.media_items.map((m) => ({ ...m })),
+        })),
+      };
+    }
+    return invoke<QuickMessageListDto>("quick_messages_list", {
+      forceRefresh: forceRefresh ?? false,
+    });
+  },
+
+  async quickMessageCreate(
+    keyword: string,
+    title: string,
+    imagePath?: string | null,
+  ): Promise<QuickMessageItemDto> {
+    if (!isTauri()) {
+      const cleanKw = keyword.trim().replace(/^\/+/, "");
+      const cleanTitle = title.trim();
+      if (!cleanKw || cleanKw.length > 20) {
+        throw new Error("Từ khóa phải từ 1 đến 20 ký tự.");
+      }
+      if (DEMO_QUICK_MESSAGES.length >= 50) {
+        throw new Error("Đã đạt giới hạn tối đa 50 tin nhắn nhanh.");
+      }
+      if (
+        DEMO_QUICK_MESSAGES.some(
+          (item) => item.keyword.toLowerCase() === cleanKw.toLowerCase(),
+        )
+      ) {
+        throw new Error("Từ khóa đã tồn tại (mã lỗi 820).");
+      }
+      const now = Date.now();
+      const hasMedia = Boolean(imagePath && imagePath.trim());
+      const created: QuickMessageItemDto = {
+        id: DEMO_QUICK_MESSAGES_NEXT_ID++,
+        keyword: cleanKw,
+        title: cleanTitle,
+        msg_type: hasMedia ? 1 : 0,
+        created_time: now,
+        last_modified: now,
+        media_items: hasMedia
+          ? [
+              {
+                type: 1,
+                photo_id: now,
+                title: cleanTitle,
+                preview_thumb: imagePath!,
+                raw_url: imagePath!,
+                thumb_url: imagePath!,
+                normal_url: imagePath!,
+                hd_url: imagePath!,
+              },
+            ]
+          : [],
+      };
+      DEMO_QUICK_MESSAGES = [created, ...DEMO_QUICK_MESSAGES];
+      DEMO_QUICK_MESSAGES_VERSION += 1;
+      emitDemoQuickMessagesUpdated();
+      return { ...created, media_items: created.media_items.map((m) => ({ ...m })) };
+    }
+    return invoke<QuickMessageItemDto>("quick_message_create", {
+      keyword,
+      title,
+      imagePath: imagePath ?? null,
+    });
+  },
+
+  async quickMessageUpdate(
+    itemId: number,
+    keyword: string,
+    title: string,
+    imagePath?: string | null,
+    keepExistingMedia?: boolean,
+  ): Promise<QuickMessageItemDto> {
+    if (!isTauri()) {
+      const idx = DEMO_QUICK_MESSAGES.findIndex((item) => item.id === itemId);
+      if (idx < 0) {
+        throw new Error(`Không tìm thấy tin nhắn nhanh #${itemId}`);
+      }
+      const cleanKw = keyword.trim().replace(/^\/+/, "");
+      const cleanTitle = title.trim();
+      if (!cleanKw || cleanKw.length > 20) {
+        throw new Error("Từ khóa phải từ 1 đến 20 ký tự.");
+      }
+      if (
+        DEMO_QUICK_MESSAGES.some(
+          (item) =>
+            item.id !== itemId && item.keyword.toLowerCase() === cleanKw.toLowerCase(),
+        )
+      ) {
+        throw new Error("Từ khóa đã tồn tại (mã lỗi 820).");
+      }
+      const existing = DEMO_QUICK_MESSAGES[idx];
+      const now = Date.now();
+      let mediaItems = existing.media_items;
+      if (imagePath && imagePath.trim()) {
+        mediaItems = [
+          {
+            type: 1,
+            photo_id: now,
+            title: cleanTitle,
+            preview_thumb: imagePath,
+            raw_url: imagePath,
+            thumb_url: imagePath,
+            normal_url: imagePath,
+            hd_url: imagePath,
+          },
+        ];
+      } else if (!keepExistingMedia) {
+        mediaItems = [];
+      }
+      const updated: QuickMessageItemDto = {
+        ...existing,
+        keyword: cleanKw,
+        title: cleanTitle,
+        msg_type: mediaItems.length > 0 ? 1 : 0,
+        last_modified: now,
+        media_items: mediaItems,
+      };
+      DEMO_QUICK_MESSAGES = DEMO_QUICK_MESSAGES.map((item, i) => (i === idx ? updated : item));
+      DEMO_QUICK_MESSAGES_VERSION += 1;
+      emitDemoQuickMessagesUpdated();
+      return { ...updated, media_items: updated.media_items.map((m) => ({ ...m })) };
+    }
+    return invoke<QuickMessageItemDto>("quick_message_update", {
+      itemId,
+      keyword,
+      title,
+      imagePath: imagePath ?? null,
+      keepExistingMedia: keepExistingMedia ?? false,
+    });
+  },
+
+  async quickMessageDelete(itemIds: number[]): Promise<QuickMessageListDto> {
+    if (!isTauri()) {
+      const idSet = new Set(itemIds);
+      DEMO_QUICK_MESSAGES = DEMO_QUICK_MESSAGES.filter((item) => !idSet.has(item.id));
+      DEMO_QUICK_MESSAGES_VERSION += 1;
+      emitDemoQuickMessagesUpdated();
+      return {
+        version: DEMO_QUICK_MESSAGES_VERSION,
+        items: DEMO_QUICK_MESSAGES.map((item) => ({
+          ...item,
+          media_items: item.media_items.map((m) => ({ ...m })),
+        })),
+      };
+    }
+    return invoke<QuickMessageListDto>("quick_message_delete", { itemIds });
+  },
+
+  async autodeleteGetConvers(forceRefresh?: boolean): Promise<Record<string, number>> {
+    if (!isTauri()) {
+      const out: Record<string, number> = {};
+      for (const th of DEMO_THREADS) {
+        if ((th.ttl_ms ?? 0) > 0) {
+          out[th.id] = th.ttl_ms!;
+        }
+      }
+      return out;
+    }
+    return invoke<Record<string, number>>("autodelete_get_convers", {
+      forceRefresh: forceRefresh ?? false,
+    });
+  },
+
+  async threadSetTtl(threadId: string, ttlMs: number): Promise<ThreadDto> {
+    if (!isTauri()) {
+      const idx = DEMO_THREADS.findIndex((t) => t.id === threadId);
+      if (idx < 0) {
+        throw new Error(`Không tìm thấy hội thoại ${threadId}`);
+      }
+      const next: ThreadDto = { ...DEMO_THREADS[idx], ttl_ms: ttlMs };
+      DEMO_THREADS[idx] = next;
+      emitDemoThreadTtlUpdated(threadId, ttlMs);
+      return { ...next };
+    }
+    return invoke<ThreadDto>("thread_set_ttl", { threadId, ttlMs });
+  },
+
+  async profileUpdate(name: string, gender: 0 | 1, dob: string): Promise<UserProfileDto> {
+    if (!isTauri()) {
+      const cleanName = name.trim();
+      if (!cleanName) throw new Error("Tên hiển thị không được để trống.");
+      const m = dob.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      const sdob = m ? `${m[3]}/${m[2]}/${m[1]}` : dob.trim();
+      DEMO_SELF_PROFILE = {
+        ...DEMO_SELF_PROFILE,
+        display_name: cleanName,
+        account_name: cleanName,
+        gender,
+        sdob,
+      };
+      emitDemoProfileUpdated(DEMO_SELF_PROFILE);
+      return { ...DEMO_SELF_PROFILE };
+    }
+    return invoke<UserProfileDto>("profile_update", { name, gender, dob });
+  },
+
+  async profileUpdateStatus(status: string): Promise<UserProfileDto> {
+    if (!isTauri()) {
+      DEMO_SELF_PROFILE = {
+        ...DEMO_SELF_PROFILE,
+        status: status.trim(),
+      };
+      emitDemoProfileUpdated(DEMO_SELF_PROFILE);
+      return { ...DEMO_SELF_PROFILE };
+    }
+    return invoke<UserProfileDto>("profile_update_status", { status });
+  },
+
+  async profileUploadAvatar(imagePath: string): Promise<UserProfileDto> {
+    if (!isTauri()) {
+      DEMO_SELF_PROFILE = {
+        ...DEMO_SELF_PROFILE,
+        avatar: imagePath,
+      };
+      emitDemoProfileUpdated(DEMO_SELF_PROFILE);
+      return { ...DEMO_SELF_PROFILE };
+    }
+    return invoke<UserProfileDto>("profile_upload_avatar", { imagePath });
+  },
+
+  async privacySettingsGet(): Promise<ZaloPrivacySettingsDto> {
+    if (!isTauri()) {
+      return { ...DEMO_PRIVACY_SETTINGS, raw: { ...DEMO_PRIVACY_SETTINGS.raw } };
+    }
+    return invoke<ZaloPrivacySettingsDto>("privacy_settings_get");
+  },
+
+  async privacySettingsUpdate(key: string, value: number): Promise<ZaloPrivacySettingsDto> {
+    if (!isTauri()) {
+      const nextRaw = { ...DEMO_PRIVACY_SETTINGS.raw, [key]: value };
+      DEMO_PRIVACY_SETTINGS = {
+        ...DEMO_PRIVACY_SETTINGS,
+        [key]: value,
+        raw: nextRaw,
+      } as ZaloPrivacySettingsDto;
+      emitDemoPrivacySettingsUpdated(DEMO_PRIVACY_SETTINGS);
+      return { ...DEMO_PRIVACY_SETTINGS, raw: { ...DEMO_PRIVACY_SETTINGS.raw } };
+    }
+    return invoke<ZaloPrivacySettingsDto>("privacy_settings_update", { key, value });
+  },
+
+  async onQuickMessagesUpdated(
+    cb: (data: QuickMessageListDto) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      DEMO_QUICK_MESSAGES_LISTENERS.add(cb);
+      return () => {
+        DEMO_QUICK_MESSAGES_LISTENERS.delete(cb);
+      };
+    }
+    return listen<QuickMessageListDto>("core://quick-messages-updated", (event) => {
+      cb(event.payload);
+    });
+  },
+
+  async onThreadTtlUpdated(
+    cb: (data: { thread_id: string; ttl_ms: number }) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      DEMO_THREAD_TTL_LISTENERS.add(cb);
+      return () => {
+        DEMO_THREAD_TTL_LISTENERS.delete(cb);
+      };
+    }
+    return listen<{ thread_id: string; ttl_ms: number }>("core://thread-ttl-updated", (event) => {
+      cb(event.payload);
+    });
+  },
+
+  async onMessagesExpired(
+    cb: (data: { thread_ids: string[]; deleted_count: number }) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      DEMO_MESSAGES_EXPIRED_LISTENERS.add(cb);
+      return () => {
+        DEMO_MESSAGES_EXPIRED_LISTENERS.delete(cb);
+      };
+    }
+    return listen<{ thread_ids: string[]; deleted_count: number }>(
+      "core://messages-expired",
+      (event) => {
+        cb(event.payload);
+      },
+    );
+  },
+
+  async onProfileUpdated(cb: (data: UserProfileDto) => void): Promise<() => void> {
+    if (!isTauri()) {
+      DEMO_PROFILE_UPDATED_LISTENERS.add(cb);
+      return () => {
+        DEMO_PROFILE_UPDATED_LISTENERS.delete(cb);
+      };
+    }
+    return listen<UserProfileDto>("core://profile-updated", (event) => {
+      cb(event.payload);
+    });
+  },
+
+  async onPrivacySettingsUpdated(
+    cb: (data: ZaloPrivacySettingsDto) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      DEMO_PRIVACY_SETTINGS_LISTENERS.add(cb);
+      return () => {
+        DEMO_PRIVACY_SETTINGS_LISTENERS.delete(cb);
+      };
+    }
+    return listen<ZaloPrivacySettingsDto>("core://privacy-settings-updated", (event) => {
+      cb(event.payload);
     });
   },
 };

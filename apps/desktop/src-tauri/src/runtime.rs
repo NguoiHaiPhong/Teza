@@ -18,8 +18,11 @@ use zalo_core::chat::parser::{
     clean_group_id, format_thread_preview, is_raw_numeric_id, normalize_avatar_url,
     normalize_ts_ms, parse_ws_event, pick_str, WsParsedAction,
 };
+use zalo_core::chat::profile_settings;
 use zalo_core::chat::threads;
-use zalo_core::chat::{ChatFolderDto, MessageDto, ThreadDto, ThreadKind};
+use zalo_core::chat::{
+    ChatFolderDto, MessageDto, QuickMessageListDto, ThreadDto, ThreadKind,
+};
 use zalo_core::data_dir::StoragePaths;
 use zalo_core::media_vault::MediaVault;
 use zalo_core::relay::RelayConfig;
@@ -1613,6 +1616,10 @@ pub(crate) async fn restart_ws_worker(
                     let mut resync_archived = false;
                     let mut resync_labels = false;
                     let mut gdrive_mutation_touched = false;
+                    let mut quick_messages_updated: Option<QuickMessageListDto> = None;
+                    let mut thread_ttl_updates: Vec<(String, i64)> = Vec::new();
+                    let mut self_profile_refresh_needed = false;
+                    let mut privacy_settings_delta: HashMap<String, i32> = HashMap::new();
                     {
                         let mut store = store_arc.lock().await;
                         let mut unresolved_direct_cache: Option<
@@ -2360,10 +2367,156 @@ pub(crate) async fn restart_ws_worker(
                                 WsParsedAction::BoardUpdated(ev) => {
                                     board_updated_events.push(ev);
                                 }
+                                WsParsedAction::QuickMessageSync {
+                                    act,
+                                    items,
+                                    deleted_ids,
+                                    version,
+                                } => {
+                                    let updated_list = if act == "delete" {
+                                        store.delete_quick_message_items(&deleted_ids, version).ok()
+                                    } else {
+                                        store.upsert_quick_message_items(&items, version).ok()
+                                    };
+                                    if let Some(list) = updated_list {
+                                        quick_messages_updated = Some(list);
+                                    }
+                                }
+                                WsParsedAction::ThreadTtlUpdated {
+                                    thread_id,
+                                    ttl_ms,
+                                    ..
+                                } => {
+                                    let resolved_tid = resolve_stored_thread_id(&store, &thread_id);
+                                    let _ = store.set_thread_ttl(&resolved_tid, ttl_ms);
+                                    thread_ttl_updates.push((resolved_tid, ttl_ms.max(0)));
+                                    threads_touched = true;
+                                }
+                                WsParsedAction::SelfProfileUpdated { .. } => {
+                                    self_profile_refresh_needed = true;
+                                }
+                                WsParsedAction::PrivacySettingsUpdated { updates } => {
+                                    for (k, v) in updates {
+                                        privacy_settings_delta.insert(k, v);
+                                    }
+                                }
                                 WsParsedAction::FileUploadDone { .. }
                                 | WsParsedAction::PhotoUploadDone(_)
                                 | WsParsedAction::VoiceUploadDone(_) => {}
                             }
+                        }
+                    }
+                    if let Some(list) = quick_messages_updated {
+                        let _ = app.emit("core://quick-messages-updated", &list);
+                    }
+                    if !thread_ttl_updates.is_empty() {
+                        let mut ttl_delta_ops = Vec::with_capacity(thread_ttl_updates.len());
+                        for (tid, ttl_ms) in thread_ttl_updates {
+                            let _ = app.emit(
+                                "core://thread-ttl-updated",
+                                serde_json::json!({
+                                    "thread_id": tid,
+                                    "ttl_ms": ttl_ms,
+                                }),
+                            );
+                            ttl_delta_ops.push(CoreDeltaOp::ThreadPatch {
+                                thread_id: tid,
+                                patch: ThreadDeltaPatch {
+                                    ttl_ms: Some(ttl_ms),
+                                    ..Default::default()
+                                },
+                            });
+                        }
+                        emit_core_delta_for_app(&app, ttl_delta_ops);
+                    }
+                    if self_profile_refresh_needed {
+                        let expected_epoch = app
+                            .try_state::<AppState>()
+                            .map(|st| st.account.current_epoch());
+                        let sess_bg_opt = {
+                            let sess = sess_arc_for_ws.lock().await;
+                            if sess.is_authenticated() {
+                                Some(sess.clone_shallow())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(sess_bg) = sess_bg_opt {
+                            let app_bg = app.clone();
+                            let sess_arc_bg = sess_arc_for_ws.clone();
+                            let paths_bg = paths.clone();
+                            tokio::spawn(async move {
+                                if let Ok(profile) =
+                                    profile_settings::fetch_self_profile_me_v2(&sess_bg).await
+                                {
+                                    if let Some(exp) = expected_epoch {
+                                        let cur = app_bg
+                                            .try_state::<AppState>()
+                                            .map(|st| st.account.current_epoch());
+                                        if cur != Some(exp) {
+                                            return;
+                                        }
+                                    }
+                                    {
+                                        let mut live = sess_arc_bg.lock().await;
+                                        if live.is_authenticated() {
+                                            let mut changed = false;
+                                            if !profile.display_name.trim().is_empty()
+                                                && live.profile.display_name != profile.display_name
+                                            {
+                                                live.profile.display_name =
+                                                    profile.display_name.clone();
+                                                changed = true;
+                                            }
+                                            if !profile.avatar.trim().is_empty()
+                                                && live.profile.avatar != profile.avatar
+                                            {
+                                                live.profile.avatar = profile.avatar.clone();
+                                                changed = true;
+                                            }
+                                            if changed {
+                                                let _ = live.save_to_file(&paths_bg.session_file());
+                                            }
+                                        }
+                                    }
+                                    let _ = app_bg.emit("core://profile-updated", &profile);
+                                }
+                            });
+                        }
+                    }
+                    if !privacy_settings_delta.is_empty() {
+                        let expected_epoch = app
+                            .try_state::<AppState>()
+                            .map(|st| st.account.current_epoch());
+                        let sess_bg_opt = {
+                            let sess = sess_arc_for_ws.lock().await;
+                            if sess.is_authenticated() {
+                                Some(sess.clone_shallow())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(sess_bg) = sess_bg_opt {
+                            let app_bg = app.clone();
+                            tokio::spawn(async move {
+                                let mut dto =
+                                    profile_settings::get_privacy_settings(&sess_bg)
+                                        .await
+                                        .unwrap_or_default();
+                                profile_settings::merge_privacy_settings(
+                                    &mut dto,
+                                    &privacy_settings_delta,
+                                );
+                                if let Some(exp) = expected_epoch {
+                                    let cur = app_bg
+                                        .try_state::<AppState>()
+                                        .map(|st| st.account.current_epoch());
+                                    if cur != Some(exp) {
+                                        return;
+                                    }
+                                }
+                                let _ = app_bg.emit("core://privacy-settings-updated", &dto);
+                            });
                         }
                     }
                     if !reaction_updated_msgs.is_empty() {
@@ -2792,6 +2945,77 @@ pub(crate) async fn graceful_shutdown_services(state: &AppState) {
     state.call_mgr.teardown_for_session(None, &state.session).await;
 }
 
+pub(crate) const TTL_PURGE_INTERVAL_SECS: u64 = 60;
+
+/// Periodic sweep that removes expired disappearing messages (`ttl_ms > 0 AND ts + ttl_ms <= now_ms`),
+/// refreshes affected thread previews, unlinks orphaned media files, and notifies the frontend only
+/// when at least one message was purged.
+pub(crate) async fn run_expired_messages_purge_pass(app: &AppHandle, state: &AppState) {
+    let now_ms = chrono_now_ms();
+    if now_ms <= 0 {
+        return;
+    }
+
+    let purge_outcome = {
+        let mut store = state.store.lock().await;
+        match store.purge_expired_messages(now_ms) {
+            Ok((thread_ids, deleted_count, orphaned_paths)) => {
+                let mut refreshed_threads = Vec::with_capacity(thread_ids.len());
+                if deleted_count > 0 {
+                    for tid in &thread_ids {
+                        if let Ok(Some(t)) = store.get_thread_by_id(tid) {
+                            refreshed_threads.push(t);
+                        }
+                    }
+                }
+                Ok((thread_ids, deleted_count, orphaned_paths, refreshed_threads))
+            }
+            Err(err) => Err(err),
+        }
+    };
+
+    match purge_outcome {
+        Ok((thread_ids, deleted_count, mut orphaned_paths, refreshed_threads)) => {
+            if !orphaned_paths.is_empty() {
+                orphaned_paths.sort();
+                orphaned_paths.dedup();
+                let vault = state.media_vault.read().await.clone();
+                vault.unlink_rel_paths(&orphaned_paths).await;
+            }
+            if deleted_count > 0 {
+                let _ = app.emit(
+                    "core://messages-expired",
+                    serde_json::json!({
+                        "thread_ids": thread_ids,
+                        "deleted_count": deleted_count,
+                    }),
+                );
+                let _ = app.emit("core://threads-updated", ());
+                if refreshed_threads.is_empty() {
+                    emit_core_delta_for_app(app, vec![CoreDeltaOp::ThreadsInvalidate]);
+                } else {
+                    let ops = refreshed_threads
+                        .into_iter()
+                        .map(|t| CoreDeltaOp::ThreadPatch {
+                            thread_id: t.id,
+                            patch: ThreadDeltaPatch {
+                                last_preview: Some(t.last_preview),
+                                last_ts: Some(t.last_ts),
+                                ..Default::default()
+                            },
+                        })
+                        .collect();
+                    emit_core_delta_for_app(app, ops);
+                }
+                state.gdrive.notify_sync();
+            }
+        }
+        Err(err) => {
+            eprintln!("[teza][ttl] expired message purge failed: {err}");
+        }
+    }
+}
+
 pub(crate) fn extract_invoke_body_bytes<'a>(
     body: &'a InvokeBody,
     max_bytes: usize,
@@ -3017,6 +3241,7 @@ mod tests {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
         }
     }
 

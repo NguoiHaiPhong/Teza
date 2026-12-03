@@ -15,6 +15,21 @@ pub fn pick_single_file(owner_hwnd: Option<usize>) -> Result<Option<PathBuf>, St
     }
 }
 
+pub fn pick_image_file(
+    owner_hwnd: Option<usize>,
+    title: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::run_open_image_dialog(owner_hwnd, title)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (owner_hwnd, title);
+        Err("Chọn ảnh bản địa hiện chỉ hỗ trợ Windows".into())
+    }
+}
+
 pub fn pick_multiple_files(owner_hwnd: Option<usize>) -> Result<Vec<PathBuf>, String> {
     #[cfg(target_os = "windows")]
     {
@@ -2184,6 +2199,63 @@ mod win32 {
         } else {
             Ok(Some(chosen))
         }
+    }
+
+    pub fn run_open_image_dialog(
+        owner_hwnd: Option<usize>,
+        title_override: Option<&str>,
+    ) -> Result<Option<PathBuf>, String> {
+        let filter_str =
+            "Hình ảnh (*.png;*.jpg;*.jpeg;*.webp)\0*.png;*.jpg;*.jpeg;*.webp\0\0";
+        let filter: Vec<u16> = filter_str.encode_utf16().collect();
+        let title_str = title_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Chọn hình ảnh");
+        let title: Vec<u16> = format!("{title_str}\0").encode_utf16().collect();
+        let mut file_buf = vec![0u16; 32_768];
+
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: owner_hwnd.map(|h| h as *mut c_void).unwrap_or(null_mut()),
+            h_instance: null_mut(),
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: null(),
+            lpstr_title: title.as_ptr(),
+            flags: OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_EXPLORER,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: null(),
+            l_cust_data: 0,
+            lpfn_hook: null_mut(),
+            lp_template_name: null(),
+            pv_reserved: null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok == 0 {
+            let err_code = unsafe { CommDlgExtendedError() };
+            if err_code == 0 {
+                return Ok(None);
+            }
+            return Err(format!("Hộp thoại chọn ảnh lỗi (mã {err_code})"));
+        }
+
+        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let path_str = String::from_utf16(&file_buf[..end]).map_err(|e| e.to_string())?;
+        if path_str.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PathBuf::from(path_str)))
     }
 
     pub(super) fn parse_multiselect_utf16_buffer(buf: &[u16]) -> Result<Vec<PathBuf>, String> {

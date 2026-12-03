@@ -262,3 +262,7 @@ pub(super) fn api_audit_aad(id: i64) -> Vec<u8> {
 pub(super) fn api_idem_aad(client_id: &str, idem_key: &str) -> Vec<u8> {
     format!("api_idem:{client_id}:{idem_key}").into_bytes()
 }
+
+pub(super) fn quick_message_aad(id: i64) -> Vec<u8> {
+    format!("quick_msg:{id}").into_bytes()
+}

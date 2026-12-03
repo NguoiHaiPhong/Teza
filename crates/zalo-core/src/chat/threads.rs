@@ -339,6 +339,7 @@ pub async fn get_friends(session: &Session) -> Result<Vec<ThreadDto>> {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
         });
     }
 
@@ -518,6 +519,7 @@ pub async fn get_groups_with_member_uids(
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
         });
     }
 
@@ -2803,6 +2805,7 @@ fn materialize_discovered_direct_threads(
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
         });
         created.push(uid);
     }
@@ -4278,6 +4281,7 @@ pub fn apply_last_msgs_to_threads_with_ids(
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
         });
     }
 
@@ -4829,6 +4833,34 @@ pub async fn fetch_group_details(
     ))
 }
 
+/// Returns `true` when `sdob` is an unmasked, valid full calendar date (`DD/MM/YYYY` or `YYYY-MM-DD`).
+pub fn is_valid_full_calendar_sdob(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('*') || trimmed.contains('•') {
+        return false;
+    }
+    chrono::NaiveDate::parse_from_str(trimmed, "%d/%m/%Y").is_ok()
+        || chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_ok()
+}
+
+/// Convert a non-zero Zalo Unix `dob` timestamp in seconds (including pre-1970 negative epochs)
+/// into `DD/MM/YYYY` using UTC+7 (`Asia/Ho_Chi_Minh`, matching Zalo VN birthday timestamps).
+pub fn format_dob_unix_secs_to_sdob(dob_sec: i64) -> Option<String> {
+    if dob_sec == 0 || !(-2_208_988_800..=4_102_444_800).contains(&dob_sec) {
+        return None;
+    }
+    let tz = chrono::FixedOffset::east_opt(7 * 3600)?;
+    let dt = chrono::DateTime::from_timestamp(dob_sec, 0)?;
+    Some(dt.with_timezone(&tz).format("%d/%m/%Y").to_string())
+}
+
+/// Convert an ISO `YYYY-MM-DD` date string into Zalo's display `DD/MM/YYYY` `sdob` format.
+pub fn format_iso_dob_to_sdob(iso_dob: &str) -> Option<String> {
+    chrono::NaiveDate::parse_from_str(iso_dob.trim(), "%Y-%m-%d")
+        .ok()
+        .map(|d| d.format("%d/%m/%Y").to_string())
+}
+
 pub fn build_user_profile_dto(
     clean_uid_str: &str,
     remote_val: Option<&Value>,
@@ -4860,9 +4892,18 @@ pub fn build_user_profile_dto(
     let gender = rv
         .and_then(|v| v.get("gender").and_then(Value::as_u64))
         .map(|g| g as u8);
-    let sdob = rv
+    let mut sdob = rv
         .and_then(|v| pick_str(v, &["sdob", "dobStr"]))
         .unwrap_or_default();
+    if !is_valid_full_calendar_sdob(&sdob) {
+        if let Some(formatted) = rv
+            .and_then(|v| v.get("dob"))
+            .and_then(value_as_i64)
+            .and_then(format_dob_unix_secs_to_sdob)
+        {
+            sdob = formatted;
+        }
+    }
     let phone_number = rv
         .and_then(|v| pick_str(v, &["phoneNumber", "phone"]))
         .unwrap_or_default();
@@ -8894,6 +8935,7 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             },
@@ -8913,6 +8955,7 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             },
@@ -8932,6 +8975,7 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             },
@@ -9003,6 +9047,7 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             },
@@ -9022,6 +9067,7 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             },
@@ -9371,6 +9417,7 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             },
@@ -9390,6 +9437,7 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             },
@@ -9409,6 +9457,7 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             },
@@ -9428,6 +9477,7 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             },
@@ -10513,6 +10563,7 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             },
@@ -10532,6 +10583,7 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             },
@@ -10678,6 +10730,7 @@ mod tests {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         }];
@@ -11832,5 +11885,66 @@ mod tests {
             uid,
             t0 + FRIEND_ONLINES_404_COOLDOWN
         ));
+    }
+
+    #[test]
+    fn build_user_profile_dto_falls_back_to_dob_timestamp_when_sdob_missing_or_masked() {
+        let known = HashMap::new();
+
+        // 1995-08-15 00:00:00 +07:00 == 1995-08-14 17:00:00 UTC == 808419600
+        let masked_self = json!({
+            "displayName": "Tester",
+            "sdob": "**/**/****",
+            "dob": 808_419_600_i64,
+        });
+        let dto_masked =
+            build_user_profile_dto("1001", Some(&masked_self), "1001", "", "", &known);
+        assert_eq!(dto_masked.sdob, "15/08/1995");
+
+        // Bullet-masked sdob with string dob
+        let bullet_masked = json!({
+            "displayName": "Tester",
+            "sdob": "••/••/••••",
+            "dob": "808419600",
+        });
+        let dto_bullet =
+            build_user_profile_dto("1001", Some(&bullet_masked), "1001", "", "", &known);
+        assert_eq!(dto_bullet.sdob, "15/08/1995");
+
+        // Pre-1970 negative Unix timestamp: 1960-05-20 00:00:00 +07:00 == -303548400
+        let pre_1970 = json!({
+            "displayName": "Senior",
+            "sdob": "",
+            "dob": -303_548_400_i64,
+        });
+        let dto_pre_1970 =
+            build_user_profile_dto("1002", Some(&pre_1970), "1002", "", "", &known);
+        assert_eq!(dto_pre_1970.sdob, "20/05/1960");
+
+        // Zero dob preserves partial/masked sdob without fabricating 1970-01-01
+        let hidden_peer = json!({
+            "displayName": "Peer",
+            "sdob": "15/08",
+            "dob": 0,
+        });
+        let dto_hidden =
+            build_user_profile_dto("2001", Some(&hidden_peer), "1001", "", "", &known);
+        assert_eq!(dto_hidden.sdob, "15/08");
+
+        // Valid full calendar sdob is preserved directly
+        let explicit_sdob = json!({
+            "displayName": "Explicit",
+            "sdob": "12/03/1998",
+            "dob": 808_419_600_i64,
+        });
+        let dto_explicit =
+            build_user_profile_dto("2002", Some(&explicit_sdob), "1001", "", "", &known);
+        assert_eq!(dto_explicit.sdob, "12/03/1998");
+
+        assert_eq!(
+            format_iso_dob_to_sdob("1995-08-15").as_deref(),
+            Some("15/08/1995")
+        );
+        assert!(format_iso_dob_to_sdob("not-a-date").is_none());
     }
 }

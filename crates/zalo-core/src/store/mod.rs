@@ -10,6 +10,7 @@ mod local_api;
 mod media;
 mod messages;
 mod miniapps;
+mod quick_messages;
 mod schedules;
 mod schema;
 mod threads;

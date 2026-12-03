@@ -258,8 +258,8 @@ impl MessageStore {
         };
         let mut stmt = conn.prepare_cached(
             r#"
-            INSERT INTO threads (id, title, title_norm, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority)
-            VALUES (?1, ?2, '', ?22, ?23, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?15, ?16, ?17, ?18, ?20, ?21)
+            INSERT INTO threads (id, title, title_norm, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms)
+            VALUES (?1, ?2, '', ?22, ?23, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?15, ?16, ?17, ?18, ?20, ?21, ?26)
             ON CONFLICT(id) DO UPDATE SET
                 title = CASE
                     WHEN ?25 = 0 THEN excluded.title
@@ -302,7 +302,11 @@ impl MessageStore {
                 muted_until_ts = MAX(threads.muted_until_ts, excluded.muted_until_ts),
                 is_archived = MAX(threads.is_archived, excluded.is_archived),
                 is_hidden = MAX(threads.is_hidden, excluded.is_hidden),
-                is_low_priority = MAX(threads.is_low_priority, excluded.is_low_priority)
+                is_low_priority = MAX(threads.is_low_priority, excluded.is_low_priority),
+                ttl_ms = CASE
+                    WHEN excluded.ttl_ms > 0 THEN excluded.ttl_ms
+                    ELSE threads.ttl_ms
+                END
             "#,
         )?;
         stmt.execute(params![
@@ -331,6 +335,7 @@ impl MessageStore {
             enc_alias,
             orig_fallback,
             alias_empty,
+            t.ttl_ms.max(0),
         ])?;
         Ok(())
     }
@@ -365,13 +370,13 @@ impl MessageStore {
         offset: usize,
     ) -> Result<(Vec<ThreadDto>, bool)> {
         let base_sql = match folder {
-            FolderFilter::All => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::Priority => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority = 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::LowPriority => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority != 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::Unread => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE unread_count > 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::Direct => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'direct' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::Group => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'group' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::Cloud => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'cloud' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::All => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms FROM threads ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Priority => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority = 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::LowPriority => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority != 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Unread => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms FROM threads WHERE unread_count > 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Direct => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms FROM threads WHERE kind = 'direct' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Group => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms FROM threads WHERE kind = 'group' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Cloud => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms FROM threads WHERE kind = 'cloud' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
         };
         if let Some(0) = limit {
             return Ok((Vec::new(), false));
@@ -395,6 +400,7 @@ impl MessageStore {
             archived: i64,
             hidden: i64,
             low_priority: i64,
+            ttl_ms: i64,
         }
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawThreadRow> {
             Ok(RawThreadRow {
@@ -415,6 +421,7 @@ impl MessageStore {
                 archived: row.get::<_, i64>(14)?,
                 hidden: row.get::<_, i64>(15)?,
                 low_priority: row.get::<_, i64>(16)?,
+                ttl_ms: row.get::<_, i64>(17).unwrap_or(0),
             })
         };
 
@@ -462,6 +469,7 @@ impl MessageStore {
             archived,
             hidden,
             low_priority,
+            ttl_ms,
         } in raw_rows
         {
             let aad = thread_aad(&id);
@@ -497,6 +505,7 @@ impl MessageStore {
                 is_archived: archived != 0,
                 is_hidden: hidden != 0,
                 is_low_priority: low_priority != 0,
+                ttl_ms: ttl_ms.max(0),
             });
         }
         Ok((out, has_more))
@@ -812,11 +821,12 @@ impl MessageStore {
             archived: i64,
             hidden: i64,
             low_priority: i64,
+            ttl_ms: i64,
         }
         let row: Option<RawThreadRow> = self
             .conn
             .query_row(
-                "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority
+                "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms
                  FROM threads WHERE id = ?1 LIMIT 1",
                 params![thread_id],
                 |row| {
@@ -838,6 +848,7 @@ impl MessageStore {
                         archived: row.get(14)?,
                         hidden: row.get(15)?,
                         low_priority: row.get(16)?,
+                        ttl_ms: row.get::<_, i64>(17).unwrap_or(0),
                     })
                 },
             )
@@ -860,6 +871,7 @@ impl MessageStore {
             archived,
             hidden,
             low_priority,
+            ttl_ms,
         }) = row
         else {
             return Ok(None);
@@ -897,7 +909,97 @@ impl MessageStore {
             is_archived: archived != 0,
             is_hidden: hidden != 0,
             is_low_priority: low_priority != 0,
+            ttl_ms: ttl_ms.max(0),
         }))
+    }
+
+    pub fn get_thread_ttl(&self, thread_id: &str) -> Result<i64> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(0);
+        }
+        let ttl: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT ttl_ms FROM threads WHERE id = ?1 LIMIT 1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(ttl.unwrap_or(0).max(0))
+    }
+
+    pub fn set_thread_ttl(&self, thread_id: &str, ttl_ms: i64) -> Result<Option<ThreadDto>> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(None);
+        }
+        let safe_ttl = ttl_ms.max(0);
+        self.conn.execute(
+            "UPDATE threads SET ttl_ms = ?2 WHERE id = ?1",
+            params![tid, safe_ttl],
+        )?;
+        self.get_thread_row(tid)
+    }
+
+    pub fn list_thread_ttls(&self) -> Result<std::collections::HashMap<String, i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, ttl_ms FROM threads WHERE ttl_ms > 0")?;
+        let mut rows = stmt.query([])?;
+        let mut map = std::collections::HashMap::new();
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let ttl: i64 = r.get(1)?;
+            if ttl > 0 {
+                map.insert(id, ttl);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Reconcile `main.threads.ttl_ms` against the authoritative server map from
+    /// `/api/conv/autodelete/getConvers` (resetting threads not in `authoritative_map` to `0`).
+    /// Returns `(thread_id, new_ttl_ms)` pairs for rows whose value changed.
+    pub fn sync_threads_ttl_map(
+        &mut self,
+        authoritative_map: &std::collections::HashMap<String, i64>,
+    ) -> Result<Vec<(String, i64)>> {
+        let tx = self.conn.transaction()?;
+        let existing: Vec<(String, String, i64)> = {
+            let mut stmt = tx.prepare("SELECT id, kind, ttl_ms FROM main.threads")?;
+            let out = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2).unwrap_or(0),
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
+        let mut changed = Vec::new();
+        {
+            let mut upd = tx.prepare("UPDATE main.threads SET ttl_ms = ?2 WHERE id = ?1")?;
+            for (id, kind, cur_ttl) in existing {
+                let mut resolved = authoritative_map.get(&id).copied();
+                if resolved.is_none() && kind == "group" {
+                    let bare = id.strip_prefix('g').unwrap_or(&id);
+                    resolved = authoritative_map
+                        .get(bare)
+                        .copied()
+                        .or_else(|| authoritative_map.get(&format!("g{bare}")).copied());
+                }
+                let next_ttl = resolved.unwrap_or(0).max(0);
+                if next_ttl != cur_ttl.max(0) {
+                    upd.execute(params![id, next_ttl])?;
+                    changed.push((id, next_ttl));
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// Updates thread preview & unread counters, returning `true` when a brand-new thread row
@@ -974,6 +1076,7 @@ impl MessageStore {
                 is_archived: false,
                 is_hidden: false,
                 is_low_priority: false,
+                ttl_ms: 0,
             })?;
             return Ok(true);
         }
@@ -1227,6 +1330,7 @@ impl MessageStore {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
         };
         self.upsert_thread_inner(&dto, false, false, true)?;
         Ok(dto)

@@ -69,6 +69,7 @@ import {
   Sparkles,
   Star,
   Tag,
+  Timer,
   Trash2,
   UploadCloud,
   User,
@@ -94,10 +95,15 @@ import {
 import {
   buildTezaLocalAttachmentUrl,
   classifyDrawerFileAction,
+  fetchCachedMediaDataUrl,
   isDataImageUrl,
+  isDataUrl,
   normalizeMediaRequestUrl,
   setRelayMediaRouting,
 } from "./utils/mediaCache";
+import { extFromMime } from "./utils/clipboardParse";
+import { getQuickMessageImageUrl } from "./utils/quickMessages";
+import { formatTtlLabel, TTL_PRESETS } from "./utils/ttl";
 import { playMessageSound, showDesktopNotification } from "./utils/notify";
 import {
   isExplicitPointerClick,
@@ -391,6 +397,7 @@ import type {
   PasscodeConfig,
   PendingAttachment,
   PhotoAlbumBundle,
+  QuickMessageItemDto,
   RailDisplayMode,
   RelayConfigSummary,
   SavedFileResultDto,
@@ -502,6 +509,9 @@ const MediaVideoPip = lazy(() =>
 );
 const NavDrawer = lazy(() =>
   import("./components/NavDrawer").then((m) => ({ default: m.NavDrawer })),
+);
+const QuickMessagesModal = lazy(() =>
+  import("./components/QuickMessagesModal").then((m) => ({ default: m.QuickMessagesModal })),
 );
 const QuickSearchModal = lazy(() =>
   import("./components/QuickSearchModal").then((m) => ({ default: m.QuickSearchModal })),
@@ -903,6 +913,12 @@ export default function App() {
   const [passcodeCfg, setPasscodeCfg] = useState<PasscodeConfig>(() => loadPasscodeConfig());
   const [isLocked, setIsLocked] = useState<boolean>(() => loadPasscodeConfig().enabled);
   const [threadMenuFoldersExpanded, setThreadMenuFoldersExpanded] = useState(false);
+  const [threadMenuTtlExpanded, setThreadMenuTtlExpanded] = useState(false);
+  const [quickMessages, setQuickMessages] = useState<QuickMessageItemDto[]>([]);
+  const [quickMessagesLoading, setQuickMessagesLoading] = useState(false);
+  const [quickMessagesModalOpen, setQuickMessagesModalOpen] = useState(false);
+  const [threadTtlSavingId, setThreadTtlSavingId] = useState<string | null>(null);
+  const drawerTtlSectionRef = useRef<HTMLDivElement | null>(null);
   const [railDisplayMode, setRailDisplayMode] = useState<RailDisplayMode>(() => {
     const raw = localStorage.getItem("teza.railDisplayMode");
     return raw === "icon-only" || raw === "text-only" ? raw : "icon-text";
@@ -1274,6 +1290,7 @@ export default function App() {
       settingsOpen ||
       navDrawerOpen ||
       folderModalOpen ||
+      quickMessagesModalOpen ||
       quickSearchOpen ||
       findUserOpen ||
       friendRequestsOpen ||
@@ -1343,7 +1360,7 @@ export default function App() {
       ? Math.max(8, threadMenu.y)
       : Math.max(8, Math.min(threadMenu.y - menuH, vh - menuH - 8));
     setThreadMenuTop(top);
-  }, [threadMenu, threadMenuFoldersExpanded]);
+  }, [threadMenu, threadMenuFoldersExpanded, threadMenuTtlExpanded]);
 
   useEffect(() => {
     if (aiChatOpen || pendingAiApprovals.length === 0) return;
@@ -2789,6 +2806,11 @@ export default function App() {
     detailsInFlightRef.current = null;
     setThreadMenu(null);
     setThreadMenuFoldersExpanded(false);
+    setThreadMenuTtlExpanded(false);
+    setQuickMessages([]);
+    setQuickMessagesLoading(false);
+    setQuickMessagesModalOpen(false);
+    setThreadTtlSavingId(null);
     setShowScrollDown(false);
     setUnreadBelow(0);
     setActiveDownloads([]);
@@ -4074,6 +4096,22 @@ export default function App() {
       threadsListGenRef.current += 1;
       setThreads(list);
       void bridge
+        .autodeleteGetConvers(true)
+        .then((ttlMap) => {
+          if (!authedRef.current || !ttlMap) return;
+          setThreads((prev) => {
+            let changed = false;
+            const next = prev.map((th) => {
+              const nextTtl = ttlMap[th.id] ?? 0;
+              if ((th.ttl_ms ?? 0) === nextTtl) return th;
+              changed = true;
+              return { ...th, ttl_ms: nextTtl };
+            });
+            return changed ? next : prev;
+          });
+        })
+        .catch(() => undefined);
+      void bridge
         .hasHiddenPin()
         .then(setHasHiddenPin)
         .catch(() => undefined);
@@ -4125,6 +4163,22 @@ export default function App() {
       setSidebarMutualEpoch((n) => n + 1);
       threadsListGenRef.current += 1;
       setThreads(list);
+      void bridge
+        .autodeleteGetConvers(true)
+        .then((ttlMap) => {
+          if (!authedRef.current || !ttlMap) return;
+          setThreads((prev) => {
+            let changed = false;
+            const next = prev.map((th) => {
+              const nextTtl = ttlMap[th.id] ?? 0;
+              if ((th.ttl_ms ?? 0) === nextTtl) return th;
+              changed = true;
+              return { ...th, ttl_ms: nextTtl };
+            });
+            return changed ? next : prev;
+          });
+        })
+        .catch(() => undefined);
       void bridge
         .hasHiddenPin()
         .then(setHasHiddenPin)
@@ -5510,16 +5564,166 @@ export default function App() {
     void refreshFriendRequestsCount();
   }, [authed, refreshFriendRequestsCount]);
 
+  const refreshQuickMessages = useCallback(async (force = false) => {
+    if (!authedRef.current) return;
+    setQuickMessagesLoading(true);
+    try {
+      const res = await bridge.quickMessagesList(force);
+      if (!authedRef.current) return;
+      setQuickMessages(res.items ?? []);
+    } catch {
+      // Non-blocking best-effort quick messages hydration
+    } finally {
+      setQuickMessagesLoading(false);
+    }
+  }, []);
+
+  const hydrateThreadTtls = useCallback(async (force = false) => {
+    if (!authedRef.current) return;
+    try {
+      const ttlMap = await bridge.autodeleteGetConvers(force);
+      if (!authedRef.current || !ttlMap) return;
+      setThreads((prev) => {
+        let changed = false;
+        const next = prev.map((th) => {
+          const nextTtl = ttlMap[th.id] ?? 0;
+          if ((th.ttl_ms ?? 0) === nextTtl) return th;
+          changed = true;
+          return { ...th, ttl_ms: nextTtl };
+        });
+        return changed ? next : prev;
+      });
+    } catch {
+      // Non-blocking best-effort TTL hydration
+    }
+  }, [setThreads]);
+
+  const handleSetThreadTtl = useCallback(
+    async (threadId: string, ttlMs: number) => {
+      if (!authedRef.current || !threadId) return;
+      setThreadTtlSavingId(threadId);
+      try {
+        const updated = await bridge.threadSetTtl(threadId, ttlMs);
+        const appliedTtl = updated?.ttl_ms ?? ttlMs;
+        if (!chatStore.patchThread(threadId, { ttl_ms: appliedTtl })) {
+          setThreads((prev) =>
+            prev.map((th) => (th.id === threadId ? { ...th, ttl_ms: appliedTtl } : th)),
+          );
+        }
+        showSocialNotice(
+          appliedTtl > 0
+            ? tRef.current("ttlUpdatedToast", {
+                duration: formatTtlLabel(appliedTtl, lang),
+              })
+            : tRef.current("ttlDisabledToast"),
+          "success",
+        );
+      } catch (err) {
+        showError(err);
+      } finally {
+        setThreadTtlSavingId((cur) => (cur === threadId ? null : cur));
+      }
+    },
+    [lang, setThreads, showError, showSocialNotice],
+  );
+
+  const handleSelfProfileUpdated = useCallback((updated: UserProfileDto) => {
+    if (!updated) return;
+    setMyProfile((prev) => {
+      if (!prev) {
+        return {
+          uid: updated.uid,
+          display_name: updated.display_name || updated.account_name || updated.uid,
+          avatar: updated.avatar || "",
+        };
+      }
+      if (!updated.is_self && prev.uid !== updated.uid) return prev;
+      return {
+        ...prev,
+        display_name: updated.display_name || prev.display_name,
+        avatar: updated.avatar || prev.avatar,
+      };
+    });
+  }, []);
+
+  const handleJumpToDrawerTtl = useCallback(() => {
+    setDrawerStack([]);
+    setDrawerOpen(true);
+    window.setTimeout(() => {
+      const target = drawerTtlSectionRef.current;
+      if (!target) return;
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.classList.remove("teza-setting-highlight");
+      void target.offsetWidth;
+      target.classList.add("teza-setting-highlight");
+      window.setTimeout(() => {
+        target.classList.remove("teza-setting-highlight");
+      }, 1800);
+    }, 80);
+  }, []);
+
+  const handleInsertQuickMessageFromModal = useCallback(
+    (item: QuickMessageItemDto) => {
+      const targetTid = selectedIdRef.current;
+      if (!targetTid) return;
+      if (item.title) {
+        const cur = draftsSnapshotRef.current[targetTid] ?? "";
+        const merged = mergeComposerInsertText(cur, item.title, "append");
+        setDraftForThread(targetTid, merged);
+      }
+      const mediaUrl = getQuickMessageImageUrl(item);
+      if (mediaUrl) {
+        void (async () => {
+          try {
+            const dataUrl = isDataUrl(mediaUrl)
+              ? mediaUrl
+              : await fetchCachedMediaDataUrl(mediaUrl);
+            const res = await fetch(dataUrl);
+            const blob = await res.blob();
+            const mime = blob.type && blob.type.startsWith("image/") ? blob.type : "image/jpeg";
+            const ext = extFromMime(mime) || "jpg";
+            const safeBase =
+              item.keyword.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32) || "quick_message";
+            const file = new File([blob], `qm_${safeBase}.${ext}`, { type: mime });
+            const previewUrl = URL.createObjectURL(file);
+            addPendingAttachments([
+              {
+                id: `qm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                kind: "raw",
+                file,
+                fileName: file.name,
+                sizeBytes: file.size,
+                isImage: true,
+                previewUrl,
+              },
+            ]);
+          } catch (err) {
+            showError(err);
+          }
+        })();
+      }
+    },
+    [addPendingAttachments, setDraftForThread, showError],
+  );
+
   useEffect(() => {
     if (!authed) return;
     const timer = window.setTimeout(() => {
       void refreshGroupInvitesCount();
       void refreshOnlineStatuses();
+      void refreshQuickMessages(false);
+      void hydrateThreadTtls(false);
     }, 350);
     return () => {
       window.clearTimeout(timer);
     };
-  }, [authed, refreshGroupInvitesCount, refreshOnlineStatuses]);
+  }, [
+    authed,
+    refreshGroupInvitesCount,
+    refreshOnlineStatuses,
+    refreshQuickMessages,
+    hydrateThreadTtls,
+  ]);
 
   useEffect(() => {
     const q = filterText.trim();
@@ -5741,6 +5945,101 @@ export default function App() {
   }, [authed]);
 
   useEffect(() => {
+    if (!authed) return;
+    let cancelled = false;
+    let unlistenQuickMessages: (() => void) | null = null;
+    let unlistenThreadTtl: (() => void) | null = null;
+    let unlistenMessagesExpired: (() => void) | null = null;
+    let unlistenProfileUpdated: (() => void) | null = null;
+
+    void bridge
+      .onQuickMessagesUpdated((data) => {
+        if (cancelled) return;
+        setQuickMessages(data?.items ?? []);
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenQuickMessages = fn;
+        }
+      })
+      .catch(() => undefined);
+
+    void bridge
+      .onThreadTtlUpdated((ev) => {
+        if (cancelled || !ev?.thread_id) return;
+        const nextTtl = Number(ev.ttl_ms) || 0;
+        if (!chatStore.patchThread(ev.thread_id, { ttl_ms: nextTtl })) {
+          setThreads((prev) =>
+            prev.map((th) => (th.id === ev.thread_id ? { ...th, ttl_ms: nextTtl } : th)),
+          );
+        }
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenThreadTtl = fn;
+        }
+      })
+      .catch(() => undefined);
+
+    void bridge
+      .onMessagesExpired((ev) => {
+        if (cancelled || !ev || ev.deleted_count <= 0) return;
+        const affected = ev.thread_ids ?? [];
+        const curTid = selectedIdRef.current;
+        if (curTid && affected.includes(curTid)) {
+          void bridge
+            .loadMessages(curTid, undefined, false)
+            .then((page) => {
+              if (cancelled || selectedIdRef.current !== curTid) return;
+              setMessages(
+                mergeOutboxIntoMessages(
+                  curTid,
+                  dedupeOptimisticPollMessages(page.messages),
+                  outboxByThreadRef.current,
+                ),
+              );
+              setHasMoreHistory(page.has_more);
+            })
+            .catch(() => undefined);
+        }
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenMessagesExpired = fn;
+        }
+      })
+      .catch(() => undefined);
+
+    void bridge
+      .onProfileUpdated((updated) => {
+        if (cancelled || !updated) return;
+        handleSelfProfileUpdated(updated);
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenProfileUpdated = fn;
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+      unlistenQuickMessages?.();
+      unlistenThreadTtl?.();
+      unlistenMessagesExpired?.();
+      unlistenProfileUpdated?.();
+    };
+  }, [authed, handleSelfProfileUpdated, setMessages, setThreads]);
+
+  useEffect(() => {
     if (!leaveGroupTarget || effectiveLocked) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (isImeComposingEvent(e) || e.defaultPrevented) return;
@@ -5882,6 +6181,7 @@ export default function App() {
 
   useEffect(() => {
     setThreadMenuFoldersExpanded(false);
+    setThreadMenuTtlExpanded(false);
     if (!threadMenu) return;
     const close = () => setThreadMenu(null);
     const onScroll = (e: Event) => {
@@ -7333,6 +7633,7 @@ export default function App() {
       miniAppQuickBuilderCtx.open ||
       settingsOpen ||
       folderModalOpen ||
+      quickMessagesModalOpen ||
       quickSearchOpen ||
       findUserOpen ||
       friendRequestsOpen ||
@@ -12342,6 +12643,8 @@ export default function App() {
               setEditingFolder(null);
               setFolderModalOpen(true);
             }}
+            quickMessagesCount={quickMessages.length}
+            onOpenQuickMessages={() => setQuickMessagesModalOpen(true)}
             webAppsCfg={webAppsCfg}
             onWebAppsCfgChange={handleWebAppsCfgChange}
             onOpenWebApp={handleActivateWebApp}
@@ -14900,6 +15203,24 @@ export default function App() {
                               <span>{t("hiddenBadge")}</span>
                             </button>
                           )}
+                          {activeThread.kind !== "cloud" && (activeThread.ttl_ms ?? 0) > 0 && (
+                            <button
+                              type="button"
+                              data-testid="chat-header-ttl-badge"
+                              onClick={handleJumpToDrawerTtl}
+                              title={t("ttlHeaderBadgeTitle", {
+                                duration: formatTtlLabel(activeThread.ttl_ms!, lang),
+                              })}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold transition hover:opacity-85"
+                              style={{
+                                background: "var(--accent-soft)",
+                                color: "var(--accent)",
+                              }}
+                            >
+                              <Timer className="h-3 w-3 shrink-0" />
+                              <span>{formatTtlLabel(activeThread.ttl_ms!, lang, true)}</span>
+                            </button>
+                          )}
                         </div>
                         <p
                           className={`flex items-center gap-1.5 text-[13px] ${activeTypingLabel ? "font-medium italic" : ""}`}
@@ -15868,6 +16189,8 @@ export default function App() {
                   setScheduledInitialThreadId(activeThread.id);
                   setScheduledModalOpen(true);
                 }}
+                quickMessages={quickMessages}
+                onOpenQuickMessagesModal={() => setQuickMessagesModalOpen(true)}
                 draftTranslateConfig={draftTranslateConfig}
                 onOpenTranslateSettings={() => setTranslateModalOpen(true)}
                 onOpenAiSettings={() => {
@@ -16008,6 +16331,7 @@ export default function App() {
                 onOpenGroup={handleOpenMutualGroup}
                 onStartChat={handleStartChatFromProfile}
                 onRelationshipChanged={handleRelationshipChanged}
+                onProfileUpdated={handleSelfProfileUpdated}
               />
             </Suspense>
           ) : activeDrawerFrame?.kind === "mutual_groups" ? (
@@ -16378,6 +16702,72 @@ export default function App() {
           )}
 
           <div className="mt-4 flex-1 overflow-y-auto pr-0.5">
+            {activeThread.kind !== "cloud" && (
+              <div
+                ref={drawerTtlSectionRef}
+                data-testid="drawer-ttl-section"
+                className="mb-4 rounded-xl p-3 transition"
+                style={{
+                  background: "var(--bg-surface)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-semibold">
+                    <Timer
+                      className="h-4 w-4 shrink-0"
+                      style={{
+                        color:
+                          (activeThread.ttl_ms ?? 0) > 0
+                            ? "var(--accent)"
+                            : "var(--text-secondary)",
+                      }}
+                    />
+                    <span className="truncate">{t("ttlSectionTitle")}</span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {threadTtlSavingId === activeThread.id && (
+                      <Loader2
+                        className="h-3.5 w-3.5 animate-spin"
+                        style={{ color: "var(--accent)" }}
+                      />
+                    )}
+                    <select
+                      data-testid="drawer-ttl-select"
+                      aria-label={t("ttlSectionTitle")}
+                      value={activeThread.ttl_ms ?? 0}
+                      disabled={threadTtlSavingId === activeThread.id || effectiveLocked}
+                      onChange={(e) => {
+                        const nextMs = Number(e.target.value) || 0;
+                        void handleSetThreadTtl(activeThread.id, nextMs);
+                      }}
+                      className="rounded-lg px-2 py-1 text-xs font-medium outline-none disabled:opacity-50"
+                      style={{
+                        background: "var(--bg-sidebar)",
+                        border: "1px solid var(--border-subtle)",
+                        color:
+                          (activeThread.ttl_ms ?? 0) > 0
+                            ? "var(--accent)"
+                            : "var(--text-primary)",
+                      }}
+                    >
+                      {TTL_PRESETS.map((preset) => (
+                        <option key={preset} value={preset}>
+                          {preset === 0 ? t("ttlOff") : formatTtlLabel(preset, lang)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <p
+                  className="mt-1.5 text-[11px] leading-relaxed"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {t("ttlSectionDesc")}
+                </p>
+              </div>
+            )}
+
             {activeThread.kind === "group" && (
               <div className="mb-4">
                 <div className="mb-2 flex items-center justify-between gap-2">
@@ -17288,6 +17678,83 @@ export default function App() {
               </>
             )}
           </button>
+          {threadMenu.thread.kind !== "cloud" && (
+            <div>
+              <button
+                type="button"
+                data-testid="thread-menu-ttl-toggle"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setThreadMenuTtlExpanded((v) => !v);
+                }}
+                className="hover-menu flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[13.5px]"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <Timer
+                    className="h-3.5 w-3.5 shrink-0"
+                    style={{
+                      color:
+                        (threadMenu.thread.ttl_ms ?? 0) > 0
+                          ? "var(--accent)"
+                          : undefined,
+                    }}
+                  />
+                  <span className="truncate">{t("ttlContextMenuLabel")}</span>
+                </span>
+                <span className="flex shrink-0 items-center gap-1">
+                  <span
+                    className="rounded px-1.5 py-0.5 text-[10.5px] font-semibold"
+                    style={{
+                      background:
+                        (threadMenu.thread.ttl_ms ?? 0) > 0
+                          ? "var(--accent-soft)"
+                          : "var(--bg-surface)",
+                      color:
+                        (threadMenu.thread.ttl_ms ?? 0) > 0
+                          ? "var(--accent)"
+                          : "var(--text-secondary)",
+                    }}
+                  >
+                    {formatTtlLabel(threadMenu.thread.ttl_ms ?? 0, lang, true)}
+                  </span>
+                  {threadMenuTtlExpanded ? (
+                    <ChevronUp className="h-3.5 w-3.5 opacity-70" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5 opacity-70" />
+                  )}
+                </span>
+              </button>
+              {threadMenuTtlExpanded && (
+                <div className="flex flex-wrap gap-1 px-3 pb-2 pt-0.5">
+                  {TTL_PRESETS.map((preset) => {
+                    const currentTtl = threadMenu.thread.ttl_ms ?? 0;
+                    const isSelected = currentTtl === preset;
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        data-testid={`thread-menu-ttl-${preset}`}
+                        disabled={threadTtlSavingId === threadMenu.thread.id}
+                        onClick={() => {
+                          const targetId = threadMenu.thread.id;
+                          setThreadMenu(null);
+                          void handleSetThreadTtl(targetId, preset);
+                        }}
+                        className="hover-menu inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition disabled:opacity-50"
+                        style={{
+                          background: isSelected ? "var(--accent)" : "var(--bg-surface)",
+                          color: isSelected ? "var(--text-on-accent)" : "var(--text-primary)",
+                        }}
+                      >
+                        {isSelected && <Check className="h-3 w-3 shrink-0" />}
+                        <span>{formatTtlLabel(preset, lang, true)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
           <div className="my-1 h-px" style={{ background: "var(--border-subtle)" }} />
           {customFolders.length > 3 && (
             <button
@@ -17694,6 +18161,21 @@ export default function App() {
         </Suspense>
       )}
 
+      {quickMessagesModalOpen && (
+        <Suspense fallback={null}>
+          <QuickMessagesModal
+            open={quickMessagesModalOpen}
+            isLocked={effectiveLocked}
+            items={quickMessages}
+            loading={quickMessagesLoading}
+            onRefresh={refreshQuickMessages}
+            onItemsChange={setQuickMessages}
+            onSelectInsert={activeThread ? handleInsertQuickMessageFromModal : undefined}
+            onClose={() => setQuickMessagesModalOpen(false)}
+          />
+        </Suspense>
+      )}
+
       {profileUid && (
         <Suspense fallback={null}>
           <UserProfileModal
@@ -17708,6 +18190,7 @@ export default function App() {
             onOpenGroup={handleOpenMutualGroup}
             onStartChat={handleStartChatFromProfile}
             onRelationshipChanged={handleRelationshipChanged}
+            onProfileUpdated={handleSelfProfileUpdated}
           />
         </Suspense>
       )}

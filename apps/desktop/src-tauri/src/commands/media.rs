@@ -189,6 +189,36 @@ pub(crate) async fn pick_attachment_file(
 }
 
 #[tauri::command]
+pub(crate) async fn pick_image_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
+    let owner_hwnd = main_window_hwnd(&app);
+    let selected =
+        tokio::task::spawn_blocking(move || file_dialog::pick_image_file(owner_hwnd, title.as_deref()))
+            .await
+            .map_err(|e| format!("Lỗi tác vụ chọn hình ảnh: {e}"))??;
+    let Some(path) = selected else {
+        return Ok(None);
+    };
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("Không đọc được tệp ảnh đã chọn: {e}"))?;
+    if !meta.is_file() {
+        return Err("Đường dẫn đã chọn không phải tệp hợp lệ".into());
+    }
+    {
+        let mut approved = state
+            .approved_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        record_approved_attachment_path(&mut approved, &path);
+    }
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
 pub(crate) async fn pick_attachment_files(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1203,13 +1233,15 @@ pub(crate) async fn message_send_attachment_path(
         (None, None)
     };
 
-    let kind = {
+    let (kind, thread_ttl_ms) = {
         let store = state.store.lock().await;
-        store
+        let kind = store
             .get_thread_kind(&thread_id)
             .ok()
             .flatten()
-            .unwrap_or(ThreadKind::Direct)
+            .unwrap_or(ThreadKind::Direct);
+        let ttl = store.get_thread_ttl(&thread_id).unwrap_or(0);
+        (kind, ttl)
     };
 
     let attempt_idx = attempt.unwrap_or(0);
@@ -1229,13 +1261,14 @@ pub(crate) async fn message_send_attachment_path(
     );
 
     let send_result = if sess_snapshot.is_authenticated() {
-        messaging::send_attachment_file_with_progress(
+        messaging::send_attachment_file_with_progress_and_ttl(
             &sess_snapshot,
             &thread_id,
             kind,
             &path,
             &caption,
             send_opts,
+            thread_ttl_ms,
             cancel_flag,
             progress_cb,
         )
@@ -1587,13 +1620,15 @@ pub(crate) async fn message_send_video(
         (None, None)
     };
 
-    let kind = {
+    let (kind, thread_ttl_ms) = {
         let store = state.store.lock().await;
-        store
+        let kind = store
             .get_thread_kind(&thread_id)
             .ok()
             .flatten()
-            .unwrap_or(ThreadKind::Direct)
+            .unwrap_or(ThreadKind::Direct);
+        let ttl = store.get_thread_ttl(&thread_id).unwrap_or(0);
+        (kind, ttl)
     };
 
     let (mut thumb_bytes, mut thumb_mime) = decode_video_thumb_base64(thumb_base64.as_deref());
@@ -1639,13 +1674,14 @@ pub(crate) async fn message_send_video(
     );
 
     let send_result = if sess_snapshot.is_authenticated() {
-        messaging::send_video_file_with_progress(
+        messaging::send_video_file_with_progress_and_ttl(
             &sess_snapshot,
             &thread_id,
             kind,
             &path,
             &meta.file_name,
             video_meta,
+            thread_ttl_ms,
             cancel_flag,
             progress_cb,
         )
@@ -2090,13 +2126,15 @@ pub(crate) async fn message_send_voice(
         return Err("Phiên đăng nhập đã thay đổi, hủy gửi tin nhắn thoại.".into());
     }
 
-    let kind = {
+    let (kind, thread_ttl_ms) = {
         let store = state.store.lock().await;
-        store
+        let kind = store
             .get_thread_kind(&tid_trimmed)
             .ok()
             .flatten()
-            .unwrap_or(ThreadKind::Direct)
+            .unwrap_or(ThreadKind::Direct);
+        let ttl = store.get_thread_ttl(&tid_trimmed).unwrap_or(0);
+        (kind, ttl)
     };
     let sess_snapshot = {
         let sess = state.session.lock().await;
@@ -2104,12 +2142,13 @@ pub(crate) async fn message_send_voice(
     };
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_voice_bytes_with_duration(
+        match messaging::send_voice_bytes_with_duration_and_ttl(
             &sess_snapshot,
             &tid_trimmed,
             kind,
             &m4a_bytes,
             duration_ms,
+            thread_ttl_ms,
         )
         .await
         {
@@ -2405,13 +2444,15 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
         (None, None)
     };
 
-    let kind = {
+    let (kind, thread_ttl_ms) = {
         let store = state.store.lock().await;
-        store
+        let kind = store
             .get_thread_kind(&tid_trimmed)
             .ok()
             .flatten()
-            .unwrap_or(ThreadKind::Direct)
+            .unwrap_or(ThreadKind::Direct);
+        let ttl = store.get_thread_ttl(&tid_trimmed).unwrap_or(0);
+        (kind, ttl)
     };
     let auth_epoch = state.account.current_epoch();
     let sess_snapshot = {
@@ -2455,7 +2496,7 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
             };
 
             if let Some(tmp_guard) = temp_written {
-                let res = messaging::send_attachment_file_named_with_progress(
+                let res = messaging::send_attachment_file_named_with_progress_and_ttl(
                     &sess_snapshot,
                     &tid_trimmed,
                     kind,
@@ -2464,6 +2505,7 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
                     &caption,
                     None,
                     send_opts,
+                    thread_ttl_ms,
                     cancel_flag,
                     progress_cb,
                 )
@@ -2480,7 +2522,7 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
                         _ = wait_for_cancel_flag(flag) => {
                             Err(anyhow::anyhow!(messaging::UPLOAD_CANCELLED_ERR))
                         }
-                        r = messaging::send_attachment_bytes_with_options(
+                        r = messaging::send_attachment_bytes_with_options_and_ttl(
                             &sess_snapshot,
                             &tid_trimmed,
                             kind,
@@ -2488,10 +2530,11 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
                             &bytes,
                             &caption,
                             send_opts,
+                            thread_ttl_ms,
                         ) => r,
                     }
                 } else {
-                    messaging::send_attachment_bytes_with_options(
+                    messaging::send_attachment_bytes_with_options_and_ttl(
                         &sess_snapshot,
                         &tid_trimmed,
                         kind,
@@ -2499,6 +2542,7 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
                         &bytes,
                         &caption,
                         send_opts,
+                        thread_ttl_ms,
                     )
                     .await
                 };
@@ -2508,7 +2552,7 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
                 res
             }
         } else {
-            messaging::send_attachment_bytes_with_options(
+            messaging::send_attachment_bytes_with_options_and_ttl(
                 &sess_snapshot,
                 &tid_trimmed,
                 kind,
@@ -2516,6 +2560,7 @@ pub(crate) async fn send_raw_bytes_attachment_inner(
                 &bytes,
                 &caption,
                 send_opts,
+                thread_ttl_ms,
             )
             .await
         }
@@ -2937,13 +2982,15 @@ pub(crate) async fn raw_attachment_stage_send(
         return Err(e.to_string());
     }
 
-    let kind = {
+    let (kind, thread_ttl_ms) = {
         let store = state.store.lock().await;
-        store
+        let kind = store
             .get_thread_kind(&tid_trimmed)
             .ok()
             .flatten()
-            .unwrap_or(ThreadKind::Direct)
+            .unwrap_or(ThreadKind::Direct);
+        let ttl = store.get_thread_ttl(&tid_trimmed).unwrap_or(0);
+        (kind, ttl)
     };
     let auth_epoch = state.account.current_epoch();
     let sess_snapshot = {
@@ -3015,13 +3062,14 @@ pub(crate) async fn raw_attachment_stage_send(
             client_id: client_id.filter(|&c| c > 0),
         };
         if sess_snapshot.is_authenticated() {
-            messaging::send_video_file_with_progress(
+            messaging::send_video_file_with_progress_and_ttl(
                 &sess_snapshot,
                 &tid_trimmed,
                 kind,
                 &staged_path,
                 &staged_file_name,
                 video_meta,
+                thread_ttl_ms,
                 Some(cancel_flag),
                 progress_cb,
             )
@@ -3042,11 +3090,12 @@ pub(crate) async fn raw_attachment_stage_send(
                 is_outgoing: true,
                 attachment_name: Some(staged_file_name.clone()),
                 duration_ms: Some(video_meta.duration_ms),
+                ttl_ms: thread_ttl_ms,
                 ..Default::default()
             })
         }
     } else if sess_snapshot.is_authenticated() {
-        messaging::send_attachment_file_named_with_progress(
+        messaging::send_attachment_file_named_with_progress_and_ttl(
             &sess_snapshot,
             &tid_trimmed,
             kind,
@@ -3055,6 +3104,7 @@ pub(crate) async fn raw_attachment_stage_send(
             &caption,
             None,
             send_opts,
+            thread_ttl_ms,
             Some(cancel_flag),
             progress_cb,
         )

@@ -480,9 +480,37 @@ pub fn run() {
             commands::miniapps::miniapp_hub_start_challenge,
             commands::miniapps::miniapp_hub_verify_challenge,
             commands::miniapps::miniapp_create_from_files,
+            commands::media::pick_image_file,
+            commands::chat::quick_messages_list,
+            commands::chat::quick_message_create,
+            commands::chat::quick_message_update,
+            commands::chat::quick_message_delete,
+            commands::chat::autodelete_get_convers,
+            commands::chat::thread_set_ttl,
+            commands::social::profile_update,
+            commands::social::profile_update_status,
+            commands::social::profile_upload_avatar,
+            commands::settings::privacy_settings_get,
+            commands::settings::privacy_settings_update,
         ])
         .setup(move |app| {
             let _ = app.get_window("main");
+            // Periodic 60s disappearing-messages TTL purge task.
+            {
+                let app_ttl = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                        runtime::TTL_PURGE_INTERVAL_SECS,
+                    ));
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        if let Some(st) = app_ttl.try_state::<AppState>() {
+                            runtime::run_expired_messages_purge_pass(&app_ttl, &st).await;
+                        }
+                    }
+                });
+            }
             // Periodic WebView2 LRU idle sweeper (suspends hidden WebApps idle >= 10 minutes).
             {
                 let app_sweeper = app.handle().clone();

@@ -6,6 +6,8 @@ use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
+use zalo_core::chat::profile_settings;
+use zalo_core::chat::ZaloPrivacySettingsDto;
 use zalo_core::relay::{RelayConfigSummary, RelayConfigUpdate, RelayMode};
 use zalo_core::store::{ApiAuditLogDto, ApiClientDto, CreatedApiClientDto};
 use zalo_core::translate::{
@@ -865,6 +867,92 @@ pub(crate) async fn local_api_list_audit_logs(
 pub(crate) async fn local_api_clear_audit_logs(state: State<'_, AppState>) -> Result<usize, String> {
     let store = state.store.lock().await;
     store.clear_api_audit_logs().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn privacy_settings_get(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ZaloPrivacySettingsDto, String> {
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if !sess_snapshot.is_authenticated() {
+        return Err("Chưa đăng nhập".into());
+    }
+    match profile_settings::get_privacy_settings(&sess_snapshot).await {
+        Ok(dto) => Ok(dto),
+        Err(e) => {
+            if let Some(code) = crate::runtime::expired_code(&e) {
+                let reason =
+                    format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+                crate::runtime::clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason.clone(),
+                    true,
+                )
+                .await;
+                return Err(reason);
+            }
+            Err(e.to_string())
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn privacy_settings_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    key: String,
+    value: i32,
+) -> Result<ZaloPrivacySettingsDto, String> {
+    let allowed_key = profile_settings::validate_privacy_setting_key(&key)
+        .map_err(|e| e.to_string())?;
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if !sess_snapshot.is_authenticated() {
+        return Err("Chưa đăng nhập".into());
+    }
+    if let Err(e) = profile_settings::update_privacy_setting(&sess_snapshot, allowed_key, value).await
+    {
+        if let Some(code) = crate::runtime::expired_code(&e) {
+            let reason =
+                format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+            crate::runtime::clear_expired_session(
+                &app,
+                &state.session,
+                Some(&state.ws_task),
+                &state.paths,
+                reason.clone(),
+                true,
+            )
+            .await;
+            return Err(reason);
+        }
+        return Err(e.to_string());
+    }
+    let mut updated = match profile_settings::get_privacy_settings(&sess_snapshot).await {
+        Ok(dto) => dto,
+        Err(_) => {
+            let mut dto = ZaloPrivacySettingsDto::default();
+            let mut delta = std::collections::HashMap::new();
+            delta.insert(allowed_key.to_string(), value);
+            profile_settings::merge_privacy_settings(&mut dto, &delta);
+            dto
+        }
+    };
+    // Ensure the just-updated value is reflected even if Zalo's read replica lags slightly.
+    let mut delta = std::collections::HashMap::new();
+    delta.insert(allowed_key.to_string(), value);
+    profile_settings::merge_privacy_settings(&mut updated, &delta);
+    let _ = app.emit("core://privacy-settings-updated", &updated);
+    Ok(updated)
 }
 
 #[cfg(test)]

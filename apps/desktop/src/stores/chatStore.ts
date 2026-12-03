@@ -20,6 +20,7 @@ export interface ThreadDeltaPatch {
   is_archived?: boolean;
   is_hidden?: boolean;
   is_low_priority?: boolean;
+  ttl_ms?: number;
   last_read_in_ts?: number;
   peer_read_ts?: number;
 }
@@ -192,6 +193,7 @@ export function createChatStore(): ChatStore {
       ...(patch.is_archived !== undefined ? { is_archived: patch.is_archived } : {}),
       ...(patch.is_hidden !== undefined ? { is_hidden: patch.is_hidden } : {}),
       ...(patch.is_low_priority !== undefined ? { is_low_priority: patch.is_low_priority } : {}),
+      ...(patch.ttl_ms !== undefined ? { ttl_ms: patch.ttl_ms } : {}),
       ...(patch.last_read_in_ts !== undefined
         ? { last_read_in_ts: Math.max(existing.last_read_in_ts ?? 0, patch.last_read_in_ts) }
         : {}),

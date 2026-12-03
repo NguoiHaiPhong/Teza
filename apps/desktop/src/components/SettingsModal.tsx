@@ -26,6 +26,7 @@ import {
   Lock,
   LogOut,
   MessageSquare,
+  MessageSquareText,
   MessagesSquare,
   Mic,
   Monitor,
@@ -33,6 +34,7 @@ import {
   Palette,
   Phone,
   Plus,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Search,
@@ -43,6 +45,7 @@ import {
   Terminal,
   Trash2,
   User,
+  UserCheck,
   Users,
   Volume2,
   X,
@@ -82,7 +85,9 @@ import type {
   ThemeMode,
   ThreadDto,
   TranslateConfigSummary,
+  ZaloPrivacySettingsDto,
 } from "../types";
+import { MAX_QUICK_MESSAGES } from "../utils/quickMessages";
 import { DEFAULT_LOCAL_API_AUDIT_LIMIT } from "../utils/automationHelpers";
 import { resolveEffectiveCallDevices } from "../utils/callState";
 import type {
@@ -111,6 +116,7 @@ export type FontSizeScale = "sm" | "md" | "lg";
 export type DensityMode = "comfortable" | "compact";
 export type SettingsTab =
   | "account"
+  | "zalo-privacy"
   | "notifications"
   | "appearance"
   | "folders"
@@ -160,6 +166,8 @@ interface Props {
   railDisplayMode: RailDisplayMode;
   onRailDisplayModeChange: (m: RailDisplayMode) => void;
   onOpenFoldersModal: () => void;
+  quickMessagesCount?: number;
+  onOpenQuickMessages?: () => void;
   webAppsCfg: WebAppsConfig;
   onWebAppsCfgChange: (next: WebAppsConfig) => void;
   onOpenWebApp?: (app: WebAppItem) => void;
@@ -223,6 +231,7 @@ const NAV_TABS: { id: SettingsTab; labelKey: TranslationKey; icon: typeof Bell }
   { id: "storage", labelKey: "settingsTabStorage", icon: HardDrive },
   { id: "network", labelKey: "tabNetwork", icon: Network },
   { id: "account", labelKey: "tabAccount", icon: User },
+  { id: "zalo-privacy", labelKey: "tabZaloPrivacy", icon: Shield },
   { id: "system", labelKey: "tabSystem", icon: SlidersHorizontal },
 ];
 
@@ -334,6 +343,8 @@ export function SettingsModal({
   railDisplayMode,
   onRailDisplayModeChange,
   onOpenFoldersModal,
+  quickMessagesCount = 0,
+  onOpenQuickMessages,
   webAppsCfg,
   onWebAppsCfgChange,
   onOpenWebApp,
@@ -712,6 +723,143 @@ export function SettingsModal({
       unlistenAudit?.();
     };
   }, [open, activeTab, authed]);
+
+  const [zaloPrivacy, setZaloPrivacy] = useState<ZaloPrivacySettingsDto | null>(null);
+  const [zaloPrivacyLoading, setZaloPrivacyLoading] = useState(false);
+  const [zaloPrivacyError, setZaloPrivacyError] = useState<string | null>(null);
+  const [zaloPrivacySavingKeys, setZaloPrivacySavingKeys] = useState<Record<string, boolean>>({});
+  const [zaloPrivacySavedKey, setZaloPrivacySavedKey] = useState<string | null>(null);
+  const zaloPrivacyReqSeqRef = useRef(0);
+  const zaloPrivacySavedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (zaloPrivacySavedTimerRef.current !== null) {
+        window.clearTimeout(zaloPrivacySavedTimerRef.current);
+        zaloPrivacySavedTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const loadZaloPrivacy = () => {
+    if (!authed) return;
+    const seq = ++zaloPrivacyReqSeqRef.current;
+    setZaloPrivacyLoading(true);
+    setZaloPrivacyError(null);
+    void bridge
+      .privacySettingsGet()
+      .then((res) => {
+        if (!mountedRef.current || seq !== zaloPrivacyReqSeqRef.current) return;
+        setZaloPrivacy(res);
+      })
+      .catch((err) => {
+        if (!mountedRef.current || seq !== zaloPrivacyReqSeqRef.current) return;
+        setZaloPrivacyError(
+          String(err).replace(/^Error:\s*/i, "").trim() || t("zaloPrivacyLoadError"),
+        );
+      })
+      .finally(() => {
+        if (!mountedRef.current || seq !== zaloPrivacyReqSeqRef.current) return;
+        setZaloPrivacyLoading(false);
+      });
+  };
+
+  useEffect(() => {
+    if (!open || activeTab !== "zalo-privacy" || !authed) {
+      if (!open) {
+        setZaloPrivacyError(null);
+        setZaloPrivacySavingKeys({});
+        setZaloPrivacySavedKey(null);
+      }
+      return;
+    }
+    let cancelled = false;
+    let unlistenPrivacy: (() => void) | null = null;
+    const seq = ++zaloPrivacyReqSeqRef.current;
+    setZaloPrivacyLoading(true);
+    setZaloPrivacyError(null);
+    void bridge
+      .privacySettingsGet()
+      .then((res) => {
+        if (cancelled || !mountedRef.current || seq !== zaloPrivacyReqSeqRef.current) return;
+        setZaloPrivacy(res);
+      })
+      .catch((err) => {
+        if (cancelled || !mountedRef.current || seq !== zaloPrivacyReqSeqRef.current) return;
+        setZaloPrivacyError(
+          String(err).replace(/^Error:\s*/i, "").trim() || t("zaloPrivacyLoadError"),
+        );
+      })
+      .finally(() => {
+        if (cancelled || !mountedRef.current || seq !== zaloPrivacyReqSeqRef.current) return;
+        setZaloPrivacyLoading(false);
+      });
+
+    void bridge
+      .onPrivacySettingsUpdated((updated) => {
+        if (cancelled || !mountedRef.current) return;
+        setZaloPrivacy(updated);
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenPrivacy = fn;
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+      unlistenPrivacy?.();
+    };
+  }, [open, activeTab, authed, t]);
+
+  const handleUpdateZaloPrivacy = async (
+    key: Exclude<keyof ZaloPrivacySettingsDto, "raw">,
+    value: number,
+  ) => {
+    if (!authed || !zaloPrivacy || zaloPrivacySavingKeys[key]) return;
+    const prevSnapshot = zaloPrivacy;
+    setZaloPrivacyError(null);
+    setZaloPrivacy((cur) =>
+      cur
+        ? {
+            ...cur,
+            [key]: value,
+            raw: { ...cur.raw, [key]: value },
+          }
+        : cur,
+    );
+    setZaloPrivacySavingKeys((prev) => ({ ...prev, [key]: true }));
+    try {
+      const updated = await bridge.privacySettingsUpdate(key, value);
+      if (!mountedRef.current) return;
+      setZaloPrivacy(updated);
+      setZaloPrivacySavedKey(key);
+      if (zaloPrivacySavedTimerRef.current !== null) {
+        window.clearTimeout(zaloPrivacySavedTimerRef.current);
+      }
+      zaloPrivacySavedTimerRef.current = window.setTimeout(() => {
+        zaloPrivacySavedTimerRef.current = null;
+        if (mountedRef.current) setZaloPrivacySavedKey(null);
+      }, 1800);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setZaloPrivacy(prevSnapshot);
+      setZaloPrivacyError(
+        String(err).replace(/^Error:\s*/i, "").trim() || t("zaloPrivacyLoadError"),
+      );
+    } finally {
+      if (mountedRef.current) {
+        setZaloPrivacySavingKeys((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    }
+  };
 
   const confirmLeaveUnsavedLocalApiToken = (): boolean => {
     if (!localApiHasUnsavedSecretRef.current) return true;
@@ -1742,6 +1890,56 @@ export function SettingsModal({
                     </div>
                   </div>
                 </section>
+
+                {onOpenQuickMessages && (
+                  <section data-setting-id="appearance-quick-messages" className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <h4
+                        className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <MessageSquareText className="h-3.5 w-3.5" />
+                        <span>{t("qmSettingsHeading")}</span>
+                      </h4>
+                      <span
+                        className="rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums"
+                        style={{
+                          background: "var(--accent-soft)",
+                          color: "var(--accent)",
+                        }}
+                      >
+                        {t("qmCountBadge", {
+                          count: quickMessagesCount,
+                          max: MAX_QUICK_MESSAGES,
+                        })}
+                      </span>
+                    </div>
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl p-3.5"
+                      style={{ background: "var(--bg-surface)" }}
+                    >
+                      <p
+                        className="min-w-0 flex-1 text-xs leading-relaxed"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {t("qmSettingsDesc")}
+                      </p>
+                      <button
+                        type="button"
+                        data-testid="settings-open-quick-messages-btn"
+                        disabled={!authed}
+                        onClick={() => {
+                          onClose();
+                          onOpenQuickMessages();
+                        }}
+                        className="tf-btn inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <MessageSquareText className="h-3.5 w-3.5" />
+                        <span>{t("qmSettingsOpenBtn")}</span>
+                      </button>
+                    </div>
+                  </section>
+                )}
 
                 {blockedStickersConfig && (
                   <section data-setting-id="appearance-blocked-stickers" className="space-y-3">
@@ -3670,6 +3868,429 @@ export function SettingsModal({
                   <LogOut className="h-4 w-4" />
                   <span>{t("logoutAccountBtn")}</span>
                 </button>
+              </section>
+            )}
+
+            {activeTab === "zalo-privacy" && (
+              <section data-setting-id="zalo-privacy-settings" className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h4
+                      className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <Shield className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                      <span>{t("zaloPrivacyHeading")}</span>
+                    </h4>
+                    {zaloPrivacySavedKey && (
+                      <span
+                        className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold"
+                        style={{ color: "var(--status-success-text)" }}
+                      >
+                        <CheckCircle2 className="h-3 w-3" />
+                        <span>{t("zaloPrivacySavedBadge")}</span>
+                      </span>
+                    )}
+                  </div>
+                  {authed && (
+                    <button
+                      type="button"
+                      data-testid="zalo-privacy-refresh-btn"
+                      disabled={zaloPrivacyLoading}
+                      onClick={loadZaloPrivacy}
+                      className="hover-menu inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition disabled:opacity-45"
+                      style={{
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--border-subtle)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${zaloPrivacyLoading ? "animate-spin" : ""}`}
+                      />
+                      <span>{t("zaloPrivacyRefreshBtn")}</span>
+                    </button>
+                  )}
+                </div>
+
+                <div
+                  className="flex items-start gap-2.5 rounded-xl px-3.5 py-2.5 text-xs leading-relaxed"
+                  style={{
+                    background: "var(--accent-soft)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <Cloud className="mt-0.5 h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                  <span>{t("zaloPrivacySyncBanner")}</span>
+                </div>
+
+                {!authed ? (
+                  <div
+                    className="rounded-xl p-5 text-center text-xs"
+                    style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                  >
+                    {t("zaloPrivacyNotSignedIn")}
+                  </div>
+                ) : zaloPrivacyLoading && !zaloPrivacy ? (
+                  <div
+                    className="flex items-center justify-center gap-2 rounded-xl py-10 text-xs"
+                    style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                  >
+                    <Loader2 className="h-4 w-4 animate-spin" style={{ color: "var(--accent)" }} />
+                    <span>{t("zaloPrivacyLoading")}</span>
+                  </div>
+                ) : zaloPrivacyError && !zaloPrivacy ? (
+                  <div
+                    role="alert"
+                    className="space-y-3 rounded-xl p-4 text-xs"
+                    style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                  >
+                    <div className="font-semibold">{t("zaloPrivacyLoadError")}</div>
+                    <div className="opacity-90">{zaloPrivacyError}</div>
+                    <button
+                      type="button"
+                      onClick={loadZaloPrivacy}
+                      className="tf-btn inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>{t("zaloPrivacyRetryBtn")}</span>
+                    </button>
+                  </div>
+                ) : zaloPrivacy ? (
+                  <div className="space-y-4">
+                    {zaloPrivacyError && (
+                      <div
+                        role="alert"
+                        className="rounded-xl px-3.5 py-2 text-xs"
+                        style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                      >
+                        {zaloPrivacyError}
+                      </div>
+                    )}
+
+                    {/* Group 1: Personal & Activity Status */}
+                    <div className="space-y-1.5">
+                      <h5
+                        className="text-[11px] font-semibold uppercase tracking-wider"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {t("zaloPrivacyGroupPersonal")}
+                      </h5>
+                      <div
+                        className="divide-y rounded-xl p-2"
+                        style={{
+                          background: "var(--bg-surface)",
+                          borderColor: "var(--border-subtle)",
+                        }}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-3 py-2.5">
+                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                            <span className="shrink-0" style={{ color: "var(--accent)" }}>
+                              <User className="h-4 w-4" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[13.5px] font-medium">
+                                {t("zaloPrivacyViewBirthdayLabel")}
+                              </div>
+                              <div
+                                className="text-xs"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {t("zaloPrivacyViewBirthdayDesc")}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {zaloPrivacySavingKeys.view_birthday && (
+                              <Loader2
+                                className="h-3.5 w-3.5 animate-spin"
+                                style={{ color: "var(--accent)" }}
+                              />
+                            )}
+                            <select
+                              data-testid="zalo-privacy-view-birthday"
+                              value={zaloPrivacy.view_birthday}
+                              disabled={Boolean(zaloPrivacySavingKeys.view_birthday)}
+                              onChange={(e) =>
+                                void handleUpdateZaloPrivacy(
+                                  "view_birthday",
+                                  Number(e.target.value),
+                                )
+                              }
+                              className="rounded-lg px-2.5 py-1.5 text-xs font-medium outline-none disabled:opacity-50"
+                              style={{
+                                background: "var(--bg-sidebar)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              <option value={0}>{t("zaloPrivacyBirthdayHide")}</option>
+                              <option value={1}>{t("zaloPrivacyBirthdayFull")}</option>
+                              <option value={2}>{t("zaloPrivacyBirthdayDayMonth")}</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div style={{ borderColor: "var(--border-subtle)" }}>
+                          <ToggleRow
+                            icon={<Eye className="h-4 w-4" />}
+                            label={t("zaloPrivacyShowOnlineLabel")}
+                            desc={t("zaloPrivacyShowOnlineDesc")}
+                            checked={zaloPrivacy.show_online_status === 1}
+                            disabled={Boolean(zaloPrivacySavingKeys.show_online_status)}
+                            onChange={(checked) =>
+                              void handleUpdateZaloPrivacy("show_online_status", checked ? 1 : 0)
+                            }
+                            action={
+                              zaloPrivacySavingKeys.show_online_status ? (
+                                <Loader2
+                                  className="h-3.5 w-3.5 shrink-0 animate-spin"
+                                  style={{ color: "var(--accent)" }}
+                                />
+                              ) : undefined
+                            }
+                          />
+                        </div>
+
+                        <div style={{ borderColor: "var(--border-subtle)" }}>
+                          <ToggleRow
+                            icon={<CheckCircle2 className="h-4 w-4" />}
+                            label={t("zaloPrivacyDisplaySeenLabel")}
+                            desc={t("zaloPrivacyDisplaySeenDesc")}
+                            checked={zaloPrivacy.display_seen_status === 1}
+                            disabled={Boolean(zaloPrivacySavingKeys.display_seen_status)}
+                            onChange={(checked) =>
+                              void handleUpdateZaloPrivacy("display_seen_status", checked ? 1 : 0)
+                            }
+                            action={
+                              zaloPrivacySavingKeys.display_seen_status ? (
+                                <Loader2
+                                  className="h-3.5 w-3.5 shrink-0 animate-spin"
+                                  style={{ color: "var(--accent)" }}
+                                />
+                              ) : undefined
+                            }
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Group 2: Messages & Calls */}
+                    <div className="space-y-1.5">
+                      <h5
+                        className="text-[11px] font-semibold uppercase tracking-wider"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {t("zaloPrivacyGroupMessaging")}
+                      </h5>
+                      <div
+                        className="divide-y rounded-xl p-2"
+                        style={{
+                          background: "var(--bg-surface)",
+                          borderColor: "var(--border-subtle)",
+                        }}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-3 py-2.5">
+                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                            <span className="shrink-0" style={{ color: "var(--accent)" }}>
+                              <MessageSquare className="h-4 w-4" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[13.5px] font-medium">
+                                {t("zaloPrivacyReceiveMsgLabel")}
+                              </div>
+                              <div
+                                className="text-xs"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {t("zaloPrivacyReceiveMsgDesc")}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {zaloPrivacySavingKeys.receive_message && (
+                              <Loader2
+                                className="h-3.5 w-3.5 animate-spin"
+                                style={{ color: "var(--accent)" }}
+                              />
+                            )}
+                            <select
+                              data-testid="zalo-privacy-receive-message"
+                              value={zaloPrivacy.receive_message}
+                              disabled={Boolean(zaloPrivacySavingKeys.receive_message)}
+                              onChange={(e) =>
+                                void handleUpdateZaloPrivacy(
+                                  "receive_message",
+                                  Number(e.target.value),
+                                )
+                              }
+                              className="rounded-lg px-2.5 py-1.5 text-xs font-medium outline-none disabled:opacity-50"
+                              style={{
+                                background: "var(--bg-sidebar)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              <option value={1}>{t("zaloPrivacyEveryone")}</option>
+                              <option value={2}>{t("zaloPrivacyFriendsOnly")}</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-3 py-2.5"
+                          style={{ borderColor: "var(--border-subtle)" }}
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                            <span className="shrink-0" style={{ color: "var(--accent)" }}>
+                              <Phone className="h-4 w-4" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[13.5px] font-medium">
+                                {t("zaloPrivacyAcceptCallLabel")}
+                              </div>
+                              <div
+                                className="text-xs"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {t("zaloPrivacyAcceptCallDesc")}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {zaloPrivacySavingKeys.accept_stranger_call && (
+                              <Loader2
+                                className="h-3.5 w-3.5 animate-spin"
+                                style={{ color: "var(--accent)" }}
+                              />
+                            )}
+                            <select
+                              data-testid="zalo-privacy-accept-call"
+                              value={zaloPrivacy.accept_stranger_call}
+                              disabled={Boolean(zaloPrivacySavingKeys.accept_stranger_call)}
+                              onChange={(e) =>
+                                void handleUpdateZaloPrivacy(
+                                  "accept_stranger_call",
+                                  Number(e.target.value),
+                                )
+                              }
+                              className="rounded-lg px-2.5 py-1.5 text-xs font-medium outline-none disabled:opacity-50"
+                              style={{
+                                background: "var(--bg-sidebar)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              <option value={2}>{t("zaloPrivacyFriendsOnly")}</option>
+                              <option value={4}>{t("zaloPrivacyFriendsAndContacted")}</option>
+                              <option value={3}>{t("zaloPrivacyEveryone")}</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div style={{ borderColor: "var(--border-subtle)" }}>
+                          <ToggleRow
+                            icon={<MessagesSquare className="h-4 w-4" />}
+                            label={t("zaloPrivacyShowStrangerDirectLabel")}
+                            desc={t("zaloPrivacyShowStrangerDirectDesc")}
+                            checked={zaloPrivacy.setting_show_stranger_msg_directly === 1}
+                            disabled={Boolean(
+                              zaloPrivacySavingKeys.setting_show_stranger_msg_directly,
+                            )}
+                            onChange={(checked) =>
+                              void handleUpdateZaloPrivacy(
+                                "setting_show_stranger_msg_directly",
+                                checked ? 1 : 0,
+                              )
+                            }
+                            action={
+                              zaloPrivacySavingKeys.setting_show_stranger_msg_directly ? (
+                                <Loader2
+                                  className="h-3.5 w-3.5 shrink-0 animate-spin"
+                                  style={{ color: "var(--accent)" }}
+                                />
+                              ) : undefined
+                            }
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Group 3: Friend Request Sources */}
+                    <div className="space-y-1.5">
+                      <h5
+                        className="text-[11px] font-semibold uppercase tracking-wider"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {t("zaloPrivacyGroupFriendSources")}
+                      </h5>
+                      <div
+                        className="divide-y rounded-xl p-2"
+                        style={{
+                          background: "var(--bg-surface)",
+                          borderColor: "var(--border-subtle)",
+                        }}
+                      >
+                        {(
+                          [
+                            {
+                              key: "add_friend_via_phone" as const,
+                              icon: <Phone className="h-4 w-4" />,
+                              label: t("zaloPrivacyAddViaPhoneLabel"),
+                              desc: t("zaloPrivacyAddViaPhoneDesc"),
+                            },
+                            {
+                              key: "add_friend_via_qr" as const,
+                              icon: <QrCode className="h-4 w-4" />,
+                              label: t("zaloPrivacyAddViaQrLabel"),
+                              desc: t("zaloPrivacyAddViaQrDesc"),
+                            },
+                            {
+                              key: "add_friend_via_group" as const,
+                              icon: <Users className="h-4 w-4" />,
+                              label: t("zaloPrivacyAddViaGroupLabel"),
+                              desc: t("zaloPrivacyAddViaGroupDesc"),
+                            },
+                            {
+                              key: "add_friend_via_contact" as const,
+                              icon: <UserCheck className="h-4 w-4" />,
+                              label: t("zaloPrivacyAddViaContactLabel"),
+                              desc: t("zaloPrivacyAddViaContactDesc"),
+                            },
+                            {
+                              key: "display_on_recommend_friend" as const,
+                              icon: <Sparkles className="h-4 w-4" />,
+                              label: t("zaloPrivacyRecommendFriendLabel"),
+                              desc: t("zaloPrivacyRecommendFriendDesc"),
+                            },
+                          ] as const
+                        ).map((row) => (
+                          <div key={row.key} style={{ borderColor: "var(--border-subtle)" }}>
+                            <ToggleRow
+                              icon={row.icon}
+                              label={row.label}
+                              desc={row.desc}
+                              checked={zaloPrivacy[row.key] === 1}
+                              disabled={Boolean(zaloPrivacySavingKeys[row.key])}
+                              onChange={(checked) =>
+                                void handleUpdateZaloPrivacy(row.key, checked ? 1 : 0)
+                              }
+                              action={
+                                zaloPrivacySavingKeys[row.key] ? (
+                                  <Loader2
+                                    className="h-3.5 w-3.5 shrink-0 animate-spin"
+                                    style={{ color: "var(--accent)" }}
+                                  />
+                                ) : undefined
+                              }
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
               </section>
             )}
 

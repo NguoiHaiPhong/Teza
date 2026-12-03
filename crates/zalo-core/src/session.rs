@@ -1707,6 +1707,14 @@ impl Session {
             .await
     }
 
+    /// HTTP POST with an empty body (`Content-Length: 0`) and no `Content-Type: form` header,
+    /// used by endpoints such as `/api/conv/autodelete/updateConvers` that carry AES `params` in
+    /// the URL query string.
+    pub async fn post_empty(&self, url: &str) -> Result<Value> {
+        self.send_raw_with_timeout(Method::POST, url, None, None)
+            .await
+    }
+
     /// Idempotent form POST (e.g. `photo_original/send` / `asyncfile/msg` carrying a `clientId`
     /// deduplication key) that retries transient keep-alive EOF / connection resets / 5xx errors.
     pub async fn post_form_idempotent(&self, url: &str, body: String) -> Result<Value> {
@@ -1919,6 +1927,7 @@ impl Session {
             code: -1,
             message: format!("URL không hợp lệ: {e}"),
         })?;
+        let is_post = method == Method::POST;
         let mut req =
             self.attach_zalo_auth_headers(self.http.request(method, parsed.clone()), &parsed);
         if let Some(timeout) = timeout_override {
@@ -1928,6 +1937,8 @@ impl Session {
             req = req
                 .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(body);
+        } else if is_post {
+            req = req.header(reqwest::header::CONTENT_LENGTH, "0");
         }
         let resp = req.send().await.map_err(|e| {
             if e.is_timeout() {

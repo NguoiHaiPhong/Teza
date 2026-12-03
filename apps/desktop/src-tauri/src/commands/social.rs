@@ -10,7 +10,7 @@ use zalo_core::chat::groups::{
     self, validate_group_avatar_bytes, validate_group_name, MAX_GROUP_AVATAR_BYTES,
 };
 use zalo_core::chat::parser::clean_group_id;
-use zalo_core::chat::threads;
+use zalo_core::chat::{profile_settings, threads};
 use zalo_core::chat::{
     AddGroupMembersResultDto, BlockedUserDto, ContactFriendDto, CreateGroupResultDto, FolderFilter,
     FriendActionResultDto, FriendOnlineStatusDto, FriendRequestsListDto, GroupActionResultDto,
@@ -22,9 +22,179 @@ use zalo_core::chat::{
 use zalo_core::session::Session;
 use zalo_core::store::MessageStore;
 
+use crate::commands::media::validate_approved_attachment_path;
 use crate::runtime::{
     chrono_now_ms, clear_expired_session, expired_code, AppState, SocialWsEventDto,
 };
+
+async fn sync_self_profile_to_session_and_emit(
+    app: &AppHandle,
+    state: &AppState,
+    profile: &UserProfileDto,
+) {
+    let mut sess = state.session.lock().await;
+    if sess.is_authenticated() {
+        let mut changed = false;
+        if !profile.display_name.trim().is_empty()
+            && sess.profile.display_name != profile.display_name
+        {
+            sess.profile.display_name = profile.display_name.clone();
+            changed = true;
+        }
+        if !profile.avatar.trim().is_empty() && sess.profile.avatar != profile.avatar {
+            sess.profile.avatar = profile.avatar.clone();
+            changed = true;
+        }
+        if changed {
+            let _ = sess.save_to_file(&state.paths.session_file());
+        }
+    }
+    drop(sess);
+    let _ = app.emit("core://profile-updated", profile);
+}
+
+#[tauri::command]
+pub(crate) async fn profile_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+    gender: i32,
+    dob: String,
+) -> Result<UserProfileDto, String> {
+    let (clean_name, valid_gender, clean_dob) =
+        profile_settings::validate_profile_update(&name, gender, &dob)
+            .map_err(|e| e.to_string())?;
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if !sess_snapshot.is_authenticated() {
+        return Err("Chưa đăng nhập".into());
+    }
+    if let Err(e) =
+        profile_settings::update_self_profile(&sess_snapshot, &clean_name, valid_gender, &clean_dob)
+            .await
+    {
+        return Err(map_social_call_error(&app, &state, e).await);
+    }
+    let mut refreshed = match profile_settings::fetch_self_profile_me_v2(&sess_snapshot).await {
+        Ok(p) => p,
+        Err(_) => {
+            let known = HashMap::new();
+            let mut fallback = threads::build_user_profile_dto(
+                &sess_snapshot.profile.uid,
+                None,
+                &sess_snapshot.profile.uid,
+                &clean_name,
+                &sess_snapshot.profile.avatar,
+                &known,
+            );
+            fallback.gender = Some(valid_gender as u8);
+            fallback.sdob = threads::format_iso_dob_to_sdob(&clean_dob).unwrap_or_else(|| clean_dob.clone());
+            fallback.is_self = true;
+            fallback
+        }
+    };
+    refreshed.display_name = clean_name;
+    refreshed.gender = Some(valid_gender as u8);
+    if !threads::is_valid_full_calendar_sdob(&refreshed.sdob) {
+        if let Some(formatted) = threads::format_iso_dob_to_sdob(&clean_dob) {
+            refreshed.sdob = formatted;
+        }
+    }
+    refreshed.is_self = true;
+    sync_self_profile_to_session_and_emit(&app, &state, &refreshed).await;
+    Ok(refreshed)
+}
+
+#[tauri::command]
+pub(crate) async fn profile_update_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    status: String,
+) -> Result<UserProfileDto, String> {
+    let _ = profile_settings::build_profile_status_payload(&status).map_err(|e| e.to_string())?;
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if !sess_snapshot.is_authenticated() {
+        return Err("Chưa đăng nhập".into());
+    }
+    if let Err(e) = profile_settings::update_self_status(&sess_snapshot, &status).await {
+        return Err(map_social_call_error(&app, &state, e).await);
+    }
+    let mut refreshed = match profile_settings::fetch_self_profile_me_v2(&sess_snapshot).await {
+        Ok(p) => p,
+        Err(_) => {
+            let known = HashMap::new();
+            let mut fallback = threads::build_user_profile_dto(
+                &sess_snapshot.profile.uid,
+                None,
+                &sess_snapshot.profile.uid,
+                &sess_snapshot.profile.display_name,
+                &sess_snapshot.profile.avatar,
+                &known,
+            );
+            fallback.is_self = true;
+            fallback
+        }
+    };
+    refreshed.status = status.trim().to_string();
+    refreshed.is_self = true;
+    sync_self_profile_to_session_and_emit(&app, &state, &refreshed).await;
+    Ok(refreshed)
+}
+
+#[tauri::command]
+pub(crate) async fn profile_upload_avatar(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    image_path: String,
+) -> Result<UserProfileDto, String> {
+    let trimmed_path = image_path.trim();
+    if trimmed_path.is_empty() {
+        return Err("Đường dẫn ảnh đại diện không hợp lệ".into());
+    }
+    let canonical_path = {
+        let approved = state
+            .approved_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        validate_approved_attachment_path(&approved, std::path::Path::new(trimmed_path))?
+    };
+    let meta = tokio::fs::metadata(&canonical_path)
+        .await
+        .map_err(|e| format!("Không đọc được tệp ảnh đại diện: {e}"))?;
+    if !meta.is_file() {
+        return Err("Đường dẫn ảnh đại diện không phải tệp hợp lệ".into());
+    }
+    if meta.len() > MAX_GROUP_AVATAR_BYTES as u64 {
+        return Err("Ảnh đại diện vượt quá giới hạn 10 MB".into());
+    }
+    let bytes = tokio::fs::read(&canonical_path)
+        .await
+        .map_err(|e| format!("Không đọc được dữ liệu ảnh đại diện: {e}"))?;
+    let file_name = canonical_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("avatar.jpg")
+        .to_string();
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if !sess_snapshot.is_authenticated() {
+        return Err("Chưa đăng nhập".into());
+    }
+    let profile = match profile_settings::upload_self_avatar(&sess_snapshot, &file_name, &bytes).await
+    {
+        Ok(p) => p,
+        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+    };
+    sync_self_profile_to_session_and_emit(&app, &state, &profile).await;
+    Ok(profile)
+}
 
 #[tauri::command]
 pub(crate) async fn user_get_profile(
@@ -50,9 +220,28 @@ pub(crate) async fn user_get_profile(
         let sess = state.session.lock().await;
         sess.clone_shallow()
     };
-    let mut profile = threads::fetch_user_profile(&sess_snapshot, &user_id, &known_profiles)
-        .await
-        .map_err(|e| format!("Không tra được thông tin tài khoản: {e}"))?;
+    let self_uid_clean = sess_snapshot
+        .profile
+        .uid
+        .trim()
+        .split('_')
+        .next()
+        .unwrap_or(sess_snapshot.profile.uid.trim());
+    let is_self_query = sess_snapshot.is_authenticated()
+        && !self_uid_clean.is_empty()
+        && clean_uid == self_uid_clean;
+    let mut profile = if is_self_query {
+        match profile_settings::fetch_self_profile_me_v2(&sess_snapshot).await {
+            Ok(p) => p,
+            Err(_) => threads::fetch_user_profile(&sess_snapshot, &user_id, &known_profiles)
+                .await
+                .map_err(|e| format!("Không tra được thông tin tài khoản: {e}"))?,
+        }
+    } else {
+        threads::fetch_user_profile(&sess_snapshot, &user_id, &known_profiles)
+            .await
+            .map_err(|e| format!("Không tra được thông tin tài khoản: {e}"))?
+    };
     if !profile.is_self && sess_snapshot.is_authenticated() && !group_threads.is_empty() {
         profile.mutual_groups =
             threads::fetch_mutual_groups(&sess_snapshot, &profile.uid, &group_threads).await;
@@ -760,6 +949,7 @@ pub(crate) async fn group_create(
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
         };
         let mut initial_members = res.success_members.clone();
         if let Some(self_uid) = my_uid {

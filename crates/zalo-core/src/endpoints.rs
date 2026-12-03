@@ -67,6 +67,7 @@ pub const KNOWN_SERVICE_MAP_KEYS: &[&str] = &[
     "backuppcmobile",
     "ai_features",
     "banner",
+    "quick_message",
 ];
 
 pub const CONVERS_CTL: &str = "https://p5-ctl-chat.zaloapp.com";
@@ -143,5 +144,6 @@ mod tests {
                 "SERVICE_MAP_V3 entry {key} has invalid URL: {url}"
             );
         }
+        assert!(KNOWN_SERVICE_MAP_KEYS.contains(&"quick_message"));
     }
 }

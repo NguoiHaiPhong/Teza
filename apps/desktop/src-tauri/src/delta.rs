@@ -43,6 +43,8 @@ pub struct ThreadDeltaPatch {
     pub last_read_in_ts: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_read_ts: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<i64>,
 }
 
 impl ThreadDeltaPatch {
@@ -64,6 +66,7 @@ impl ThreadDeltaPatch {
             is_low_priority: Some(thread.is_low_priority),
             last_read_in_ts: Some(thread.last_read_in_ts),
             peer_read_ts: Some(thread.peer_read_ts),
+            ttl_ms: Some(thread.ttl_ms),
         }
     }
 }
@@ -192,6 +195,7 @@ mod tests {
                         is_archived: false,
                         is_hidden: false,
                         is_low_priority: false,
+                        ttl_ms: 0,
                     }),
                 },
                 CoreDeltaOp::ThreadsInvalidate,
@@ -220,10 +224,20 @@ mod tests {
             title: "Sếp An".into(),
             original_name: "Nguyễn Văn An".into(),
             alias: "Sếp An".into(),
+            ttl_ms: 86_400_000,
             ..Default::default()
         });
         assert_eq!(full_patch.title.as_deref(), Some("Sếp An"));
         assert_eq!(full_patch.original_name.as_deref(), Some("Nguyễn Văn An"));
         assert_eq!(full_patch.alias.as_deref(), Some("Sếp An"));
+        assert_eq!(full_patch.ttl_ms, Some(86_400_000));
+
+        let ttl_only = ThreadDeltaPatch {
+            ttl_ms: Some(604_800_000),
+            ..Default::default()
+        };
+        let ttl_val = serde_json::to_value(&ttl_only).unwrap();
+        assert_eq!(ttl_val["ttl_ms"], 604_800_000);
+        assert!(ttl_val.get("title").is_none());
     }
 }

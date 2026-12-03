@@ -534,7 +534,7 @@ impl MessageStore {
 
         if last_read_in_ts > 0 {
             let mut msgs = self.query_messages(
-                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                  FROM messages
                  WHERE thread_id = ?1 AND is_recalled = 0 AND ts > ?2
                  ORDER BY ts DESC, msg_id DESC
@@ -549,7 +549,7 @@ impl MessageStore {
 
         let fallback_limit = unread_count.max(10).min(max_count) as i64;
         let mut incoming = self.query_messages(
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
              FROM messages
              WHERE thread_id = ?1 AND is_recalled = 0 AND is_outgoing = 0
              ORDER BY ts DESC, msg_id DESC

@@ -7495,6 +7495,7 @@ mod tests {
                     is_archived: false,
                     is_hidden: false,
                     is_low_priority: false,
+                    ttl_ms: 0,
                 })
                 .expect("upsert thread");
             store
@@ -7945,6 +7946,7 @@ mod tests {
                         is_archived: false,
                         is_hidden: false,
                         is_low_priority: false,
+                        ttl_ms: 0,
                     })
                     .expect("upsert thread");
             }
@@ -8929,6 +8931,7 @@ mod tests {
                     is_archived: false,
                     is_hidden: false,
                     is_low_priority: false,
+                    ttl_ms: 0,
                 })
                 .unwrap();
             store
@@ -8963,6 +8966,7 @@ mod tests {
                     is_archived: false,
                     is_hidden: false,
                     is_low_priority: false,
+                    ttl_ms: 0,
                 })
                 .unwrap();
             store

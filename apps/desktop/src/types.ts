@@ -89,6 +89,7 @@ export interface ThreadDto {
   is_archived?: boolean;
   is_hidden?: boolean;
   is_low_priority?: boolean;
+  ttl_ms?: number;
 }
 
 export type NotifyPosition = "top-left" | "top-right" | "bottom-left" | "bottom-right";
@@ -325,6 +326,7 @@ export interface MessageDto {
   send_error?: string;
   send_retry_attempt?: number;
   send_retry_max?: number;
+  ttl_ms?: number;
 }
 
 export interface MessagesAroundResult {
@@ -1405,4 +1407,49 @@ export interface MiniAppGroupUpdatedEvent {
   op?: string | null;
   status?: string | null;
   updated_at: number;
+}
+
+// ==================== Phase 3: Quick Messages (A2), TTL (A5), Self Profile & Privacy (B9) ====================
+
+export interface QuickMessageMediaItemDto {
+  type: number;
+  photo_id?: number | null;
+  title?: string;
+  width?: number;
+  height?: number;
+  preview_thumb?: string;
+  raw_url?: string;
+  thumb_url?: string;
+  normal_url?: string;
+  hd_url?: string;
+}
+
+export interface QuickMessageItemDto {
+  id: number;
+  keyword: string;
+  title: string;
+  msg_type: number; // 0 = text only, 1 = with media
+  created_time: number;
+  last_modified: number;
+  media_items: QuickMessageMediaItemDto[];
+}
+
+export interface QuickMessageListDto {
+  version: number;
+  items: QuickMessageItemDto[];
+}
+
+export interface ZaloPrivacySettingsDto {
+  view_birthday: number; // 0 = Hide, 1 = Full, 2 = Day/Month
+  show_online_status: number; // 0 | 1
+  display_seen_status: number; // 0 | 1
+  receive_message: number; // 1 = Everyone, 2 = Friends only
+  accept_stranger_call: number; // 2 = Friends, 4 = Friends+contacted, 3 = Everyone
+  add_friend_via_phone: number; // 0 | 1
+  add_friend_via_qr: number; // 0 | 1
+  add_friend_via_group: number; // 0 | 1
+  add_friend_via_contact: number; // 0 | 1
+  display_on_recommend_friend: number; // 0 | 1
+  setting_show_stranger_msg_directly: number; // 0 | 1
+  raw: Record<string, number>;
 }

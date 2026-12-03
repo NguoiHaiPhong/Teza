@@ -1040,8 +1040,8 @@ impl MessageStore {
 
         let mut upsert_stmt = tx.prepare_cached(
             r#"
-            INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, text_norm, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, updated_ts, index_mask, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, text_styles_json)
-            VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19, ?22, ?24, ?25, ?26, ?27, ?28, ?29)
+            INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, text_norm, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, updated_ts, index_mask, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, text_styles_json, ttl_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19, ?22, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
             ON CONFLICT(thread_id, msg_id) DO UPDATE SET
                 text = CASE
                     WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?20 = 1 THEN messages.text
@@ -1117,7 +1117,8 @@ impl MessageStore {
                     WHEN ?21 = 0 AND (messages.is_recalled = 1 OR excluded.is_recalled = 1) THEN NULL
                     WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?20 = 1 THEN messages.text_styles_json
                     ELSE COALESCE(excluded.text_styles_json, messages.text_styles_json)
-                END
+                END,
+                ttl_ms = MAX(messages.ttl_ms, excluded.ttl_ms)
             "#,
         )?;
         upsert_stmt.execute(params![
@@ -1150,6 +1151,7 @@ impl MessageStore {
             duration_ms,
             enc_thumb_url,
             enc_text_styles,
+            m.ttl_ms.max(0),
         ])?;
         drop(upsert_stmt);
         fts_upsert_row_in_tx(tx, &m.thread_id, &m.msg_id, ts, &sender_norm, &fts_text_norm)?;
@@ -1463,7 +1465,7 @@ impl MessageStore {
         let mut stmt = tx.prepare(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing,
                     is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id,
-                    mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+                    mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
              FROM messages
              WHERE thread_id = ?1
                AND (index_mask & 64) != 0
@@ -1781,7 +1783,7 @@ impl MessageStore {
         let mut stmt = tx.prepare(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing,
                     is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id,
-                    mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+                    mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
              FROM messages
              WHERE thread_id = ?1
                AND (LOWER(msg_type) = 'chat.reminder' OR msg_id LIKE 'rem-%' OR msg_id LIKE 'local-rem-%')
@@ -2028,6 +2030,7 @@ impl MessageStore {
             .and_then(|plain| serde_json::from_str::<Vec<TextStyleSpanDto>>(&plain).ok())
             .map(|spans| sanitize_text_styles(&spans, text.encode_utf16().count()))
             .filter(|spans| !spans.is_empty());
+        let ttl_ms = row.get::<_, i64>(22).unwrap_or(0).max(0);
 
         Ok(MessageDto {
             msg_id,
@@ -2052,6 +2055,7 @@ impl MessageStore {
             thumb_url,
             reaction_actors,
             text_styles,
+            ttl_ms,
         })
     }
 
@@ -2087,7 +2091,7 @@ impl MessageStore {
         let mut msgs = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
              FROM messages WHERE thread_id = ?1 AND msg_id = ?2 LIMIT 1",
             params![thread_id, msg_id],
         )?;
@@ -2281,7 +2285,7 @@ impl MessageStore {
                     return Ok(Some(m));
                 }
                 let mut by_cli = self.query_messages(
-                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                      FROM messages WHERE thread_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
                     params![*tid, clean_mid],
                 )?;
@@ -2291,7 +2295,7 @@ impl MessageStore {
             }
             if let Some(cid) = clean_cid {
                 let mut by_cli = self.query_messages(
-                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                      FROM messages WHERE thread_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
                     params![*tid, cid],
                 )?;
@@ -2315,7 +2319,7 @@ impl MessageStore {
         if let Some(ts_val) = ts_probe {
             for tid in &tid_candidates {
                 let mut by_ts = self.query_messages(
-                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                      FROM messages WHERE thread_id = ?1 AND ts = ?2 AND cli_msg_id = '' LIMIT 1",
                     params![*tid, ts_val],
                 )?;
@@ -3089,6 +3093,67 @@ impl MessageStore {
         tx.commit()?;
 
         Ok(affected > 0)
+    }
+
+    /// Permanently delete all expired disappearing messages (`ttl_ms > 0 AND ts > 0 AND ts + ttl_ms <= now_ms`)
+    /// along with their FTS5 entries, translation cache rows, and unreferenced media vault entries,
+    /// then recompute previews for every affected thread.
+    ///
+    /// Returns `(affected_thread_ids, deleted_count, orphaned_media_rel_paths)`.
+    pub fn purge_expired_messages(
+        &mut self,
+        now_ms: i64,
+    ) -> Result<(Vec<String>, usize, Vec<String>)> {
+        let tx = self.conn.transaction()?;
+        let expired: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT thread_id, msg_id
+                 FROM hist.messages
+                 WHERE ttl_ms > 0 AND ts > 0 AND (ts + ttl_ms) <= ?1",
+            )?;
+            let rows = stmt.query_map(params![now_ms], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if expired.is_empty() {
+            tx.commit()?;
+            return Ok((Vec::new(), 0, Vec::new()));
+        }
+
+        let mut affected_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut orphaned_paths: Vec<String> = Vec::new();
+        let mut deleted_count = 0usize;
+
+        for (thread_id, msg_id) in &expired {
+            let mut paths = Self::cleanup_orphaned_media_for_msg_in_tx(
+                &tx,
+                thread_id,
+                msg_id,
+                Some("ttl_expired"),
+            )?;
+            orphaned_paths.append(&mut paths);
+            fts_delete_row_in_tx(&tx, thread_id, msg_id)?;
+            let rows_deleted = tx.execute(
+                "DELETE FROM hist.messages WHERE thread_id = ?1 AND msg_id = ?2",
+                params![thread_id, msg_id],
+            )?;
+            tx.execute(
+                "DELETE FROM hist.message_translations WHERE msg_id = ?1",
+                params![msg_id],
+            )?;
+            if rows_deleted > 0 {
+                deleted_count += rows_deleted;
+                affected_set.insert(thread_id.clone());
+            }
+        }
+
+        let affected_thread_ids: Vec<String> = affected_set.into_iter().collect();
+        for tid in &affected_thread_ids {
+            let _ = Self::recompute_thread_preview_in_tx(&tx, &self.cipher, tid)?;
+        }
+        tx.commit()?;
+        Ok((affected_thread_ids, deleted_count, orphaned_paths))
     }
 
 
@@ -3974,7 +4039,7 @@ impl MessageStore {
         let media_rows = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
              FROM messages
              WHERE thread_id = ?1
                AND is_recalled = 0
@@ -3986,7 +4051,7 @@ impl MessageStore {
         let file_rows = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
              FROM messages
              WHERE thread_id = ?1
                AND is_recalled = 0
@@ -4035,7 +4100,7 @@ impl MessageStore {
         let rows = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
              FROM messages
              WHERE thread_id = ?1
                AND is_recalled = 0
@@ -4078,7 +4143,7 @@ impl MessageStore {
     ) -> Result<Vec<(u64, u64, u64, String)>> {
         let scan_limit = limit.saturating_mul(5).max(150) as i64;
         let rows = self.query_messages(
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
              FROM messages
              WHERE is_recalled = 0
                AND attachment_url IS NOT NULL
@@ -4162,7 +4227,7 @@ impl MessageStore {
         // Note: `attachment_url` and `attachment_name` are encrypted at rest in SQLite,
         // so filter `chat.gif`/`chat.photo` candidates in SQL and inspect decrypted URLs/names in Rust.
         let rows = self.query_messages(
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
              FROM messages
              WHERE is_recalled = 0
                AND attachment_url IS NOT NULL
@@ -4224,7 +4289,7 @@ impl MessageStore {
         let mut msgs = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
              FROM messages
              WHERE thread_id = ?1
                AND is_recalled = 0
@@ -4254,7 +4319,7 @@ impl MessageStore {
             Some(cutoff_id) if before_ts.is_some() => Self::query_messages_with_conn(
                 conn,
                 cipher,
-                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                  FROM messages
                  WHERE thread_id = ?1 AND (ts, msg_id) < (?2, ?3)
                  ORDER BY ts DESC, msg_id DESC
@@ -4264,7 +4329,7 @@ impl MessageStore {
             _ => Self::query_messages_with_conn(
                 conn,
                 cipher,
-                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                  FROM messages
                  WHERE thread_id = ?1 AND ts < ?2
                  ORDER BY ts DESC, msg_id DESC
@@ -4338,7 +4403,7 @@ impl MessageStore {
             let mut before = Self::query_messages_with_conn(
                 conn,
                 cipher,
-                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                  FROM messages WHERE thread_id = ?1 AND ts < ?2
                  ORDER BY ts DESC, msg_id DESC LIMIT ?3",
                 params![thread_id, target_ts, context_before as i64],
@@ -4353,7 +4418,7 @@ impl MessageStore {
         let mut after = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
              FROM messages WHERE thread_id = ?1 AND ts >= ?2
              ORDER BY ts ASC, msg_id ASC LIMIT ?3",
             params![thread_id, target_ts, fetch_after],
@@ -4441,6 +4506,7 @@ mod tests {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
         }
     }
 

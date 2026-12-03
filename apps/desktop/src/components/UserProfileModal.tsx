@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Ban,
   Calendar,
+  Camera,
   Check,
   ChevronRight,
   Clock,
@@ -11,6 +12,7 @@ import {
   Loader2,
   MessageCircle,
   MessageSquare,
+  Pencil,
   Phone,
   RefreshCw,
   Send,
@@ -26,6 +28,7 @@ import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
 import type { MutualGroupDto, UserProfileDto } from "../types";
 import { copyTextReliable } from "../utils/clipboard";
+import { isValidIsoDate, parseSdobToIsoDate } from "../utils/profileDate";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import { formatThreadTime } from "../utils/threadState";
 import { RelayImage } from "./RelayImage";
@@ -46,11 +49,22 @@ export interface UserProfileModalProps {
   onOpenGroup?: (group: { id: string; title: string; avatar: string }) => void;
   onOpenImage: (url: string, title: string) => void;
   onRelationshipChanged?: () => void;
+  onProfileUpdated?: (profile: UserProfileDto) => void;
 }
 
 type PendingRequestState = { kind: "received" | "sent"; message: string } | null;
 type ConfirmAction = "unfriend" | "block" | null;
-type BusyActionKind = "send" | "accept" | "reject" | "undo" | "unfriend" | "block" | "unblock" | null;
+type BusyActionKind =
+  | "send"
+  | "accept"
+  | "reject"
+  | "undo"
+  | "unfriend"
+  | "block"
+  | "unblock"
+  | "profile_save"
+  | "avatar_upload"
+  | null;
 
 function cleanError(err: unknown): string {
   return String(err).replace(/^Error:\s*/i, "").trim() || String(err);
@@ -68,6 +82,7 @@ export function UserProfileModal({
   onOpenGroup,
   onOpenImage,
   onRelationshipChanged,
+  onProfileUpdated,
 }: UserProfileModalProps) {
   const { lang, t } = useI18n();
   const [profile, setProfile] = useState<UserProfileDto | null>(null);
@@ -79,6 +94,11 @@ export function UserProfileModal({
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
   const [addFormOpen, setAddFormOpen] = useState(false);
   const [greetingText, setGreetingText] = useState("");
+  const [selfEditing, setSelfEditing] = useState(false);
+  const [editName, setEditName] = useState("");
+  const [editGender, setEditGender] = useState<0 | 1>(0);
+  const [editDob, setEditDob] = useState("");
+  const [editStatus, setEditStatus] = useState("");
   const [actionBusyKind, setActionBusyKind] = useState<BusyActionKind>(null);
   const actionBusy = actionBusyKind !== null;
   const [actionError, setActionError] = useState<string | null>(null);
@@ -120,6 +140,9 @@ export function UserProfileModal({
           setConfirmAction(null);
         } else if (addFormOpen) {
           setAddFormOpen(false);
+        } else if (selfEditing) {
+          setSelfEditing(false);
+          setActionError(null);
         } else {
           onClose();
         }
@@ -127,7 +150,7 @@ export function UserProfileModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [userId, isLocked, variant, actionBusy, confirmAction, addFormOpen, onClose]);
+  }, [userId, isLocked, variant, actionBusy, confirmAction, addFormOpen, selfEditing, onClose]);
 
   useEffect(() => {
     if (!userId) {
@@ -136,6 +159,7 @@ export function UserProfileModal({
       setPendingRequest(null);
       setConfirmAction(null);
       setAddFormOpen(false);
+      setSelfEditing(false);
       setGreetingText("");
       setActionBusyKind(null);
       setActionError(null);
@@ -152,6 +176,7 @@ export function UserProfileModal({
     setPendingRequest(null);
     setConfirmAction(null);
     setAddFormOpen(false);
+    setSelfEditing(false);
     setGreetingText("");
     setActionBusyKind(null);
     setActionError(null);
@@ -214,6 +239,36 @@ export function UserProfileModal({
       cancelled = true;
     };
   }, [userId, initialProfile]);
+
+  useEffect(() => {
+    if (!userId) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void bridge
+      .onProfileUpdated((updated) => {
+        if (cancelled || !mountedRef.current) return;
+        setProfile((prev) => {
+          if (!prev || (!prev.is_self && prev.uid !== updated.uid)) return prev;
+          return {
+            ...prev,
+            ...updated,
+            is_self: prev.is_self || updated.is_self,
+          };
+        });
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [userId]);
 
   if (!userId) return null;
 
@@ -460,6 +515,97 @@ export function UserProfileModal({
     }
   };
 
+  const openSelfEdit = () => {
+    if (!profile || !profile.is_self || actionBusy) return;
+    setEditName(profile.display_name || "");
+    setEditGender(profile.gender === 1 ? 1 : 0);
+    setEditDob(parseSdobToIsoDate(profile.sdob));
+    setEditStatus(profile.status || "");
+    setActionError(null);
+    setActionNotice(null);
+    setSelfEditing(true);
+  };
+
+  const handleUploadSelfAvatar = async () => {
+    if (!profile || !profile.is_self || actionBusy) return;
+    const targetUid = profile.uid;
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const picked = await bridge.pickImageFile(t("profileEditChangeAvatarTitle"));
+      if (!picked || !mountedRef.current || activeUserIdRef.current !== targetUid) return;
+      setActionBusyKind("avatar_upload");
+      const updated = await bridge.profileUploadAvatar(picked);
+      if (!mountedRef.current || activeUserIdRef.current !== targetUid) return;
+      const merged: UserProfileDto = { ...profile, ...updated, is_self: true };
+      setProfile(merged);
+      setActionNotice(t("profileEditAvatarSavedSuccess"));
+      onProfileUpdated?.(merged);
+    } catch (err) {
+      if (!mountedRef.current || activeUserIdRef.current !== targetUid) return;
+      setActionError(cleanError(err));
+    } finally {
+      if (mountedRef.current && activeUserIdRef.current === targetUid) {
+        setActionBusyKind(null);
+      }
+    }
+  };
+
+  const handleSaveSelfProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!profile || !profile.is_self || actionBusy) return;
+    const targetUid = profile.uid;
+    const cleanName = editName.trim();
+    const cleanDob = editDob.trim();
+    const cleanStatus = editStatus.trim();
+    const initialDob = parseSdobToIsoDate(profile.sdob);
+    const initialGender: 0 | 1 = profile.gender === 1 ? 1 : 0;
+
+    if (!cleanName) {
+      setActionError(t("profileEditErrEmptyName"));
+      return;
+    }
+
+    const coreChanged =
+      cleanName !== (profile.display_name || "").trim() ||
+      editGender !== initialGender ||
+      cleanDob !== initialDob;
+    const statusChanged = cleanStatus !== (profile.status || "").trim();
+
+    if ((coreChanged || !statusChanged) && !isValidIsoDate(cleanDob)) {
+      setActionError(t("profileEditErrInvalidDob"));
+      return;
+    }
+
+    setActionBusyKind("profile_save");
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      let latest: UserProfileDto = profile;
+      if (coreChanged || !statusChanged) {
+        const res = await bridge.profileUpdate(cleanName, editGender, cleanDob);
+        if (!mountedRef.current || activeUserIdRef.current !== targetUid) return;
+        latest = { ...latest, ...res, is_self: true };
+      }
+      if (statusChanged) {
+        const resStatus = await bridge.profileUpdateStatus(cleanStatus);
+        if (!mountedRef.current || activeUserIdRef.current !== targetUid) return;
+        latest = { ...latest, ...resStatus, is_self: true };
+      }
+      setProfile(latest);
+      setSelfEditing(false);
+      setActionNotice(t("profileEditSavedSuccess"));
+      onProfileUpdated?.(latest);
+    } catch (err) {
+      if (!mountedRef.current || activeUserIdRef.current !== targetUid) return;
+      setActionError(cleanError(err));
+    } finally {
+      if (mountedRef.current && activeUserIdRef.current === targetUid) {
+        setActionBusyKind(null);
+      }
+    }
+  };
+
   const handleRequestClose = () => {
     if (actionBusy) return;
     onClose();
@@ -494,31 +640,86 @@ export function UserProfileModal({
 
           <div className={isDrawer ? "px-1 pb-4" : "px-5 pb-5"}>
             <div className="relative z-10 -mt-10 flex items-end justify-between">
-            <button
-              type="button"
-              disabled={!profile?.avatar || !/^https?:\/\//i.test(profile.avatar)}
-              onClick={() => {
-                if (profile?.avatar && /^https?:\/\//i.test(profile.avatar)) {
-                  onOpenImage(profile.avatar, profile.display_name);
-                }
-              }}
-              className="relative z-10 rounded-full p-0.5 ring-4 shadow-md"
-              style={{
-                background: "var(--bg-panel-solid)",
-                ["--tw-ring-color" as string]: "var(--bg-panel-solid)",
-              }}
-              title={profile?.avatar ? t("viewAvatarTitle") : undefined}
-            >
-              <ThreadAvatar
-                avatar={profile?.avatar || ""}
-                title={profile?.display_name || userId}
-                kind="direct"
-                size="xl"
-              />
-            </button>
+            <div className="relative z-10">
+              <button
+                type="button"
+                disabled={!profile?.avatar || !/^(?:https?:\/\/|data:image\/)/i.test(profile.avatar)}
+                onClick={() => {
+                  if (profile?.avatar && /^(?:https?:\/\/|data:image\/)/i.test(profile.avatar)) {
+                    onOpenImage(profile.avatar, profile.display_name);
+                  }
+                }}
+                className="relative block rounded-full p-0.5 ring-4 shadow-md"
+                style={{
+                  background: "var(--bg-panel-solid)",
+                  ["--tw-ring-color" as string]: "var(--bg-panel-solid)",
+                }}
+                title={profile?.avatar ? t("viewAvatarTitle") : undefined}
+              >
+                <ThreadAvatar
+                  avatar={profile?.avatar || ""}
+                  title={profile?.display_name || userId}
+                  kind="direct"
+                  size="xl"
+                />
+                {actionBusyKind === "avatar_upload" && (
+                  <span
+                    className="absolute inset-0 flex items-center justify-center rounded-full bg-black/55 text-white"
+                    title={t("profileEditAvatarUploading")}
+                  >
+                    <Loader2 className="h-5 w-5 animate-spin" />
+                  </span>
+                )}
+              </button>
+              {profile?.is_self && (
+                <button
+                  type="button"
+                  data-testid="self-profile-avatar-upload-btn"
+                  disabled={actionBusy}
+                  onClick={() => void handleUploadSelfAvatar()}
+                  title={t("profileEditChangeAvatarTitle")}
+                  aria-label={t("profileEditChangeAvatarTitle")}
+                  className="absolute -bottom-0.5 -right-0.5 z-20 flex h-7 w-7 items-center justify-center rounded-full shadow-md transition hover:scale-105 disabled:cursor-not-allowed disabled:opacity-50"
+                  style={{
+                    background: "var(--accent)",
+                    color: "var(--text-on-accent)",
+                    border: "2px solid var(--bg-panel-solid)",
+                  }}
+                >
+                  {actionBusyKind === "avatar_upload" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Camera className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              )}
+            </div>
 
             {profile && (
               <div className="relative z-10 mb-1 flex flex-wrap items-center justify-end gap-1.5">
+                {profile.is_self && (
+                  <button
+                    type="button"
+                    data-testid="self-profile-edit-toggle-btn"
+                    disabled={actionBusy}
+                    onClick={() => {
+                      if (selfEditing) {
+                        setSelfEditing(false);
+                        setActionError(null);
+                      } else {
+                        openSelfEdit();
+                      }
+                    }}
+                    className="hover-menu inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50"
+                    style={{
+                      background: selfEditing ? "var(--accent)" : "var(--accent-soft)",
+                      color: selfEditing ? "var(--text-on-accent)" : "var(--accent)",
+                    }}
+                  >
+                    <Pencil className="h-3 w-3" />
+                    <span>{selfEditing ? t("profileEditCancelBtn") : t("profileEditBtn")}</span>
+                  </button>
+                )}
                 {!profile.is_self && profile.is_blocked === true && (
                   <span
                     className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
@@ -588,22 +789,200 @@ export function UserProfileModal({
           ) : (
             profile && (
               <>
-                <div className="mt-3">
-                  <h3 className="selectable-text text-[17px] font-bold">{profile.display_name}</h3>
-                  {profile.account_name && profile.account_name !== profile.display_name && (
-                    <div className="selectable-text text-[13px]" style={{ color: "var(--text-secondary)" }}>
-                      {t("originalNameLabel", { name: profile.account_name })}
+                {profile.is_self && actionError && (
+                  <div
+                    role="alert"
+                    className="mt-3 rounded-xl px-3 py-2 text-xs"
+                    style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                  >
+                    {actionError}
+                  </div>
+                )}
+                {profile.is_self && actionNotice && (
+                  <div
+                    className="mt-3 rounded-xl bg-emerald-500/15 px-3 py-2 text-xs"
+                    style={{ color: "var(--status-success-text)" }}
+                  >
+                    {actionNotice}
+                  </div>
+                )}
+
+                {profile.is_self && selfEditing ? (
+                  <form
+                    data-testid="self-profile-edit-form"
+                    onSubmit={(e) => void handleSaveSelfProfile(e)}
+                    className="mt-3 space-y-3 rounded-xl p-3.5"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div>
+                      <label
+                        className="mb-1 block text-xs font-medium"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {t("profileEditDisplayNameLabel")}
+                      </label>
+                      <input
+                        type="text"
+                        data-testid="self-profile-name-input"
+                        value={editName}
+                        maxLength={60}
+                        disabled={actionBusy}
+                        onChange={(e) => setEditName(e.target.value)}
+                        placeholder={t("profileEditDisplayNamePlaceholder")}
+                        className="w-full rounded-xl px-3 py-2 text-[13.5px] outline-none"
+                        style={{
+                          background: "var(--bg-sidebar)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-primary)",
+                        }}
+                      />
                     </div>
-                  )}
-                  {profile.status && (
-                    <p
-                      className="selectable-text mt-2 rounded-xl px-3 py-2 text-[13px] italic"
-                      style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-                    >
-                      "{profile.status}"
-                    </p>
-                  )}
-                </div>
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label
+                          className="mb-1 block text-xs font-medium"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {t("profileEditGenderLabel")}
+                        </label>
+                        <div
+                          className="grid grid-cols-2 gap-1 rounded-xl p-1"
+                          style={{
+                            background: "var(--bg-sidebar)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {(
+                            [
+                              { value: 0 as const, label: t("genderMale") },
+                              { value: 1 as const, label: t("genderFemale") },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              disabled={actionBusy}
+                              onClick={() => setEditGender(opt.value)}
+                              className="rounded-lg py-1.5 text-xs font-semibold transition"
+                              style={{
+                                background:
+                                  editGender === opt.value ? "var(--accent)" : "transparent",
+                                color:
+                                  editGender === opt.value
+                                    ? "var(--text-on-accent)"
+                                    : "var(--text-secondary)",
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          className="mb-1 block text-xs font-medium"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {t("profileEditDobLabel")}
+                        </label>
+                        <input
+                          type="date"
+                          data-testid="self-profile-dob-input"
+                          value={editDob}
+                          disabled={actionBusy}
+                          onChange={(e) => setEditDob(e.target.value)}
+                          className="w-full rounded-xl px-2.5 py-2 text-xs outline-none"
+                          style={{
+                            background: "var(--bg-sidebar)",
+                            border: "1px solid var(--border-subtle)",
+                            color: "var(--text-primary)",
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label
+                        className="mb-1 block text-xs font-medium"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {t("profileEditStatusLabel")}
+                      </label>
+                      <textarea
+                        rows={2}
+                        maxLength={200}
+                        data-testid="self-profile-status-input"
+                        value={editStatus}
+                        disabled={actionBusy}
+                        onChange={(e) => setEditStatus(e.target.value)}
+                        placeholder={t("profileEditStatusPlaceholder")}
+                        className="w-full resize-none rounded-xl px-3 py-2 text-xs leading-relaxed outline-none"
+                        style={{
+                          background: "var(--bg-sidebar)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-primary)",
+                        }}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => {
+                          setSelfEditing(false);
+                          setActionError(null);
+                        }}
+                        className="hover-menu rounded-xl px-3.5 py-1.5 text-xs font-medium transition disabled:opacity-50"
+                        style={{
+                          background: "var(--bg-sidebar)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        {t("profileEditCancelBtn")}
+                      </button>
+                      <button
+                        type="submit"
+                        data-testid="self-profile-save-btn"
+                        disabled={actionBusy}
+                        className="tf-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-1.5 text-xs font-semibold disabled:opacity-50"
+                      >
+                        {actionBusyKind === "profile_save" ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Check className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {actionBusyKind === "profile_save"
+                            ? t("profileEditSavingBtn")
+                            : t("profileEditSaveBtn")}
+                        </span>
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="mt-3">
+                    <h3 className="selectable-text text-[17px] font-bold">{profile.display_name}</h3>
+                    {profile.account_name && profile.account_name !== profile.display_name && (
+                      <div className="selectable-text text-[13px]" style={{ color: "var(--text-secondary)" }}>
+                        {t("originalNameLabel", { name: profile.account_name })}
+                      </div>
+                    )}
+                    {profile.status && (
+                      <p
+                        className="selectable-text mt-2 rounded-xl px-3 py-2 text-[13px] italic"
+                        style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                      >
+                        "{profile.status}"
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 <div
                   className="selectable-text mt-4 space-y-2 rounded-xl p-3 text-[13px]"

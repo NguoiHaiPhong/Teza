@@ -994,7 +994,7 @@ impl MessageStore {
         } else {
             let probe_limit = limit_msgs.saturating_add(1) as i64;
             let mut msgs = self.query_messages(
-                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                  FROM messages
                  WHERE ts >= ?1
                  ORDER BY ts ASC, thread_id ASC, msg_id ASC
@@ -1011,7 +1011,7 @@ impl MessageStore {
                             .map(|m| (m.thread_id.clone(), m.msg_id.clone()))
                             .collect();
                     let tie_msgs = self.query_messages(
-                        "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+                        "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
                          FROM messages
                          WHERE ts = ?1
                          ORDER BY thread_id ASC, msg_id ASC",
@@ -1057,7 +1057,7 @@ impl MessageStore {
                 "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing,
                         is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name,
                         cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url,
-                        reaction_actors_json, text_styles_json, updated_ts
+                        reaction_actors_json, text_styles_json, ttl_ms, updated_ts
                  FROM messages
                  WHERE updated_ts > 0 AND updated_ts >= ?1
                  ORDER BY updated_ts ASC, thread_id ASC, msg_id ASC
@@ -1068,7 +1068,7 @@ impl MessageStore {
                 let mut out = Vec::new();
                 while let Some(row) = rows.next()? {
                     let dto = self.decrypt_raw_message_tuple(row)?;
-                    let upd_ts: i64 = row.get(22)?;
+                    let upd_ts: i64 = row.get(23)?;
                     out.push((dto, upd_ts));
                 }
                 out
@@ -1087,7 +1087,7 @@ impl MessageStore {
                         "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing,
                                 is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name,
                                 cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url,
-                                reaction_actors_json, text_styles_json, updated_ts
+                                reaction_actors_json, text_styles_json, ttl_ms, updated_ts
                          FROM messages
                          WHERE updated_ts = ?1
                          ORDER BY thread_id ASC, msg_id ASC",
@@ -1095,7 +1095,7 @@ impl MessageStore {
                     let mut tie_rows = tie_stmt.query(params![boundary_upd])?;
                     while let Some(row) = tie_rows.next()? {
                         let dto = self.decrypt_raw_message_tuple(row)?;
-                        let upd_ts: i64 = row.get(22)?;
+                        let upd_ts: i64 = row.get(23)?;
                         if existing_at_boundary.insert((dto.thread_id.clone(), dto.msg_id.clone())) {
                             mut_rows.push((dto, upd_ts));
                         }

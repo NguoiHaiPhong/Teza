@@ -1,9 +1,12 @@
 //! Domain models for Telegram-style folders, threads, messages, and Zalo chat/sync APIs.
 
+pub mod autodelete;
 pub mod board;
 pub mod groups;
 pub mod messaging;
 pub mod parser;
+pub mod profile_settings;
+pub mod quick_messages;
 pub mod threads;
 
 use serde::{Deserialize, Serialize};
@@ -56,6 +59,8 @@ pub struct ThreadDto {
     pub is_hidden: bool,
     #[serde(default)]
     pub is_low_priority: bool,
+    #[serde(default)]
+    pub ttl_ms: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -813,6 +818,84 @@ pub struct MessageDto {
     pub reaction_actors: Vec<ReactionActorSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_styles: Option<Vec<TextStyleSpanDto>>,
+    #[serde(default)]
+    pub ttl_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuickMessageMediaItemDto {
+    #[serde(rename = "type", default)]
+    pub media_type: i32,
+    #[serde(default)]
+    pub photo_id: Option<i64>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub preview_thumb: String,
+    #[serde(default)]
+    pub raw_url: String,
+    #[serde(default)]
+    pub thumb_url: String,
+    #[serde(default)]
+    pub normal_url: String,
+    #[serde(default)]
+    pub hd_url: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuickMessageItemDto {
+    pub id: i64,
+    pub keyword: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub msg_type: i32,
+    #[serde(default)]
+    pub created_time: i64,
+    #[serde(default)]
+    pub last_modified: i64,
+    #[serde(default)]
+    pub media_items: Vec<QuickMessageMediaItemDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuickMessageListDto {
+    #[serde(default)]
+    pub version: i64,
+    #[serde(default)]
+    pub items: Vec<QuickMessageItemDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ZaloPrivacySettingsDto {
+    #[serde(default)]
+    pub view_birthday: i32,
+    #[serde(default)]
+    pub show_online_status: i32,
+    #[serde(default)]
+    pub display_seen_status: i32,
+    #[serde(default)]
+    pub receive_message: i32,
+    #[serde(default)]
+    pub accept_stranger_call: i32,
+    #[serde(default)]
+    pub add_friend_via_phone: i32,
+    #[serde(default)]
+    pub add_friend_via_qr: i32,
+    #[serde(default)]
+    pub add_friend_via_group: i32,
+    #[serde(default)]
+    pub add_friend_via_contact: i32,
+    #[serde(default)]
+    pub display_on_recommend_friend: i32,
+    #[serde(default)]
+    pub setting_show_stranger_msg_directly: i32,
+    #[serde(default)]
+    pub raw: std::collections::HashMap<String, i32>,
 }
 
 const HANGUL_S_BASE: u32 = 0xAC00;

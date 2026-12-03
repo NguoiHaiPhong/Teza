@@ -102,6 +102,7 @@ fn stores_encrypted_rows_on_disk_and_rejects_wrong_key() {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             })
@@ -359,6 +360,7 @@ fn threads_sort_newest_message_first_and_auto_create_missing_preview() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -380,6 +382,7 @@ fn threads_sort_newest_message_first_and_auto_create_missing_preview() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -684,6 +687,7 @@ fn upsert_thread_synced_updates_remote_unpin_while_preserves_on_non_synced() {
         is_archived: false,
         is_hidden: false,
         is_low_priority: false,
+        ttl_ms: 0,
     };
     store.upsert_thread(&t).unwrap();
     assert!(store.list_threads(FolderFilter::All).unwrap()[0].is_pinned);
@@ -1102,6 +1106,7 @@ fn read_watermarks_and_peer_seen_persist_correctly() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -1223,6 +1228,7 @@ fn timed_mute_persists_and_expires_in_list_threads() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -1244,6 +1250,7 @@ fn timed_mute_persists_and_expires_in_list_threads() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -1292,6 +1299,7 @@ fn archive_and_folder_reorder_and_excluded_ids_persist() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -1318,6 +1326,7 @@ fn archive_and_folder_reorder_and_excluded_ids_persist() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -1644,6 +1653,7 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -1695,6 +1705,7 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -1716,6 +1727,7 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -1737,6 +1749,7 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -2009,6 +2022,7 @@ fn upsert_thread_synced_with_read_state_clears_offline_read_and_protects_newer_w
         is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
     };
@@ -2523,6 +2537,7 @@ fn cloud_storage_manager_queries_breakdown_thread_usage_exclusive_prune_and_clea
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             })
@@ -2777,6 +2792,7 @@ fn history_delta_export_and_idempotent_import_preserve_state_and_avoid_regressio
         is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
     })
@@ -3082,6 +3098,7 @@ fn delete_thread_cleans_messages_fts_translations_folders_and_orphans_without_to
         is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
     };
@@ -3998,6 +4015,7 @@ fn list_unread_messages_for_summary_respects_watermark_and_fallback() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -4043,6 +4061,7 @@ fn list_unread_messages_for_summary_respects_watermark_and_fallback() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
         })
         .unwrap();
     for i in 1..=15_i64 {
@@ -4230,6 +4249,7 @@ fn scheduled_messages_encrypted_atomic_claim_recovery_recurrence_and_misfire() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -5585,6 +5605,7 @@ fn stranger_thread_fallback_meta_profile_upsert_ensure_and_unresolved_listing() 
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         }
@@ -5734,6 +5755,7 @@ fn suffixed_numeric_uid_title_is_treated_as_placeholder_rejected_as_fallback_and
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -6006,6 +6028,7 @@ fn delete_message_and_delete_thread_tombstones_sync_prevent_resurrection_and_han
         is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
     };
@@ -6514,6 +6537,7 @@ fn delete_thread_anchors_to_server_clock_and_step5_blocks_zombie_cloud_media() {
         is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
     })
@@ -6574,6 +6598,7 @@ fn delete_thread_anchors_to_server_clock_and_step5_blocks_zombie_cloud_media() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         }],
@@ -7620,6 +7645,7 @@ fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_mess
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -7719,6 +7745,7 @@ fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_mess
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -7753,6 +7780,7 @@ fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_mess
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -7821,6 +7849,7 @@ fn get_image_download_context_resolves_thread_title_ts_and_album_same_second_ind
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -7906,6 +7935,7 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -7948,6 +7978,7 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -8005,6 +8036,7 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -8080,6 +8112,7 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -8392,6 +8425,7 @@ fn wal_reader_pool_reads_concurrently_and_async_fts_warmup_preserves_live_writes
                 is_archived: false,
                 is_hidden: false,
                 is_low_priority: false,
+                ttl_ms: 0,
             })
             .unwrap();
         for i in 0..620i64 {
@@ -8521,6 +8555,7 @@ fn contact_card_upsert_preserves_rich_metadata_across_sparse_ws_echoes() {
         is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
     };
@@ -8627,6 +8662,7 @@ fn hidden_threads_pin_and_priority_persist_and_exclude_search_leaks() {
         is_archived: false,
         is_hidden: false,
         is_low_priority: false,
+        ttl_ms: 0,
         original_name: String::new(),
         alias: String::new(),
     };
@@ -8790,6 +8826,7 @@ fn schema_v4_repairs_inflated_unread_batch_upserts_poll_dedupe_and_cursor_pagina
         is_archived: false,
         is_hidden: false,
         is_low_priority: false,
+        ttl_ms: 0,
         original_name: String::new(),
         alias: String::new(),
     };
@@ -8958,6 +8995,7 @@ fn list_threads_window_and_reader_bootstrap_queries_paginate_accurately() {
                     is_archived: false,
                     is_hidden: false,
                     is_low_priority: false,
+                    ttl_ms: 0,
                     original_name: String::new(),
                     alias: String::new(),
                 })
@@ -9653,6 +9691,7 @@ fn v5_page_encrypted_store_handles_literal_enc_v1_prefix_without_dos() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             last_read_in_ts: 0,
@@ -9733,6 +9772,7 @@ fn insert_missing_messages_batch_respects_gdrive_deleted_threads_tombstone() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             last_read_in_ts: 0,
@@ -9922,6 +9962,7 @@ fn phase_a_b_reconcile_hidden_archive_mute_pin_multitap_and_scoped_fts() {
                 is_archived: id == "u300",
                 is_hidden: id == "u300",
                 is_low_priority: false,
+                ttl_ms: 0,
                 original_name: String::new(),
                 alias: String::new(),
             })
@@ -10150,6 +10191,7 @@ fn existing_v5_db_without_rich_columns_migrates_cleanly_on_reopen_p0_1() {
                 is_archived: false,
                 is_hidden: false,
                 is_low_priority: false,
+                ttl_ms: 0,
                 original_name: String::new(),
                 alias: String::new(),
             })
@@ -10220,6 +10262,7 @@ fn gdrive_export_and_import_preserves_all_six_rich_columns_p1_5() {
         is_archived: false,
         is_hidden: false,
         is_low_priority: false,
+        ttl_ms: 0,
         original_name: String::new(),
         alias: String::new(),
     })
@@ -10537,6 +10580,7 @@ fn text_styles_preserved_across_upsert_load_search_and_cleared_on_recall() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -10657,6 +10701,7 @@ fn gdrive_export_import_and_encrypted_delta_preserve_text_styles() {
         is_archived: false,
         is_hidden: false,
         is_low_priority: false,
+        ttl_ms: 0,
         original_name: String::new(),
         alias: String::new(),
     })
@@ -10782,6 +10827,7 @@ fn delete_message_recomputes_sidebar_preview_and_blocks_resurrection() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -10857,6 +10903,7 @@ fn delete_message_recomputes_sidebar_preview_and_blocks_resurrection() {
         is_archived: false,
         is_hidden: false,
         is_low_priority: false,
+        ttl_ms: 0,
         original_name: String::new(),
         alias: String::new(),
     }];
@@ -10914,6 +10961,7 @@ fn delete_message_by_any_id_only_me_recomputes_group_sidebar_preview() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -10990,6 +11038,7 @@ fn repair_stale_deleted_thread_previews_heals_legacy_cloud_and_preserves_fresh_d
                 is_archived: false,
                 is_hidden: false,
                 is_low_priority: false,
+                ttl_ms: 0,
                 original_name: String::new(),
                 alias: String::new(),
             })
@@ -11035,6 +11084,7 @@ fn repair_stale_deleted_thread_previews_heals_legacy_cloud_and_preserves_fresh_d
                 is_archived: false,
                 is_hidden: false,
                 is_low_priority: false,
+                ttl_ms: 0,
                 original_name: String::new(),
                 alias: String::new(),
             })
@@ -11082,6 +11132,7 @@ fn reconcile_authoritative_preview_and_gdrive_tombstone_update_sidebar() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -11124,6 +11175,7 @@ fn reconcile_authoritative_preview_and_gdrive_tombstone_update_sidebar() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -11881,6 +11933,7 @@ fn existing_v5_encrypted_db_migrates_miniapp_tables_safely_on_reopen() {
                 is_archived: false,
                 is_hidden: false,
                 is_low_priority: false,
+                ttl_ms: 0,
                 original_name: String::new(),
                 alias: String::new(),
             })
@@ -11972,6 +12025,7 @@ fn upsert_messages_batch_returning_persisted_and_preview_gap_detection() {
         is_archived: false,
         is_hidden: false,
         is_low_priority: false,
+        ttl_ms: 0,
         original_name: String::new(),
         alias: String::new(),
     };
@@ -12413,5 +12467,343 @@ fn group_member_index_replace_find_reader_and_delete_cleanup() {
 
     drop(reader);
     drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn phase3_temp_dir(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn quick_messages_encrypted_cache_crud_and_reader() {
+    use crate::chat::{QuickMessageItemDto, QuickMessageListDto, QuickMessageMediaItemDto};
+
+    let dir = phase3_temp_dir("quick_messages_cache");
+    let db_path = dir.join("history.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    let empty = store.get_quick_messages().unwrap();
+    assert_eq!(empty.version, 0);
+    assert!(empty.items.is_empty());
+
+    let item1 = QuickMessageItemDto {
+        id: 101,
+        keyword: "chao".into(),
+        title: "Xin chào quý khách hàng bí mật".into(),
+        msg_type: 0,
+        created_time: 1_765_000_001_000,
+        last_modified: 1_765_000_002_000,
+        media_items: Vec::new(),
+    };
+    let item2 = QuickMessageItemDto {
+        id: 102,
+        keyword: "banggia".into(),
+        title: "Bảng giá mới nhất".into(),
+        msg_type: 1,
+        created_time: 1_765_000_003_000,
+        last_modified: 1_765_000_005_000,
+        media_items: vec![QuickMessageMediaItemDto {
+            media_type: 0,
+            photo_id: Some(778899),
+            title: "price.jpg".into(),
+            width: 800,
+            height: 600,
+            preview_thumb: "https://cdn.zalo.me/thumb.jpg".into(),
+            raw_url: "https://cdn.zalo.me/raw.jpg".into(),
+            thumb_url: "https://cdn.zalo.me/thumb.jpg".into(),
+            normal_url: "https://cdn.zalo.me/normal.jpg".into(),
+            hd_url: "https://cdn.zalo.me/hd.jpg".into(),
+        }],
+    };
+
+    store
+        .replace_quick_messages(&QuickMessageListDto {
+            version: 12,
+            items: vec![item1.clone(), item2.clone()],
+        })
+        .unwrap();
+
+    let fetched = store.get_quick_messages().unwrap();
+    assert_eq!(fetched.version, 12);
+    assert_eq!(fetched.items.len(), 2);
+    // Ordered newest `last_modified` first
+    assert_eq!(fetched.items[0].id, 102);
+    assert_eq!(fetched.items[0].media_items.len(), 1);
+    assert_eq!(fetched.items[0].media_items[0].photo_id, Some(778899));
+    assert_eq!(fetched.items[1].id, 101);
+
+    let single = store.get_quick_message_by_id(101).unwrap().unwrap();
+    assert_eq!(single.keyword, "chao");
+
+    // Upsert update + version bump
+    let mut updated1 = item1.clone();
+    updated1.title = "Xin chào cập nhật".into();
+    updated1.last_modified = 1_765_000_010_000;
+    let after_upsert = store
+        .upsert_quick_message_items(&[updated1], Some(13))
+        .unwrap();
+    assert_eq!(after_upsert.version, 13);
+    assert_eq!(after_upsert.items[0].id, 101);
+    assert_eq!(after_upsert.items[0].title, "Xin chào cập nhật");
+
+    // Concurrent WAL reader sees exact same items
+    let reader = store.create_reader().unwrap();
+    let from_reader = reader.get_quick_messages().unwrap();
+    assert_eq!(from_reader.version, 13);
+    assert_eq!(from_reader.items.len(), 2);
+
+    // Delete item 102
+    let after_del = store.delete_quick_message_items(&[102], Some(14)).unwrap();
+    assert_eq!(after_del.version, 14);
+    assert_eq!(after_del.items.len(), 1);
+    assert_eq!(after_del.items[0].id, 101);
+    assert!(store.get_quick_message_by_id(102).unwrap().is_none());
+
+    drop(reader);
+    drop(store);
+
+    // Plaintext secret body must NOT appear unencrypted in main meta DB
+    let (meta_path, _) = split_db_paths_for(&db_path);
+    let raw_bytes = std::fs::read(&meta_path).unwrap();
+    assert!(
+        !raw_bytes
+            .windows("Xin chào cập nhật".len())
+            .any(|w| w == "Xin chào cập nhật".as_bytes()),
+        "quick_messages payload must be encrypted at rest"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn thread_ttl_persistence_sync_and_expired_message_purge() {
+    let dir = phase3_temp_dir("thread_ttl_and_purge");
+    let db_path = dir.join("history.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "u100".into(),
+            title: "An".into(),
+            kind: ThreadKind::Direct,
+            last_preview: "init".into(),
+            last_ts: 1_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "g200".into(),
+            title: "Team".into(),
+            kind: ThreadKind::Group,
+            last_preview: "init".into(),
+            last_ts: 1_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    assert_eq!(store.get_thread_ttl("u100").unwrap(), 0);
+    store.set_thread_ttl("u100", 3_600_000).unwrap();
+    assert_eq!(store.get_thread_ttl("u100").unwrap(), 3_600_000);
+
+    // Subsequent normal thread upsert with `ttl_ms: 0` must preserve existing non-zero TTL
+    store
+        .upsert_thread(&ThreadDto {
+            id: "u100".into(),
+            title: "An Updated".into(),
+            kind: ThreadKind::Direct,
+            last_preview: "new preview".into(),
+            last_ts: 1_000_500,
+            ttl_ms: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(store.get_thread_ttl("u100").unwrap(), 3_600_000);
+    assert_eq!(
+        store.get_thread_by_id("u100").unwrap().unwrap().ttl_ms,
+        3_600_000
+    );
+
+    // Server sync map sets bare group ID "200" -> updates stored "g200", and clears omitted "u100"
+    let mut remote = std::collections::HashMap::new();
+    remote.insert("200".to_string(), 86_400_000_i64);
+    let changed = store.sync_threads_ttl_map(&remote).unwrap();
+    assert!(changed.iter().any(|(id, ttl)| id == "g200" && *ttl == 86_400_000));
+    assert!(changed.iter().any(|(id, ttl)| id == "u100" && *ttl == 0));
+    assert_eq!(store.get_thread_ttl("g200").unwrap(), 86_400_000);
+    assert_eq!(store.get_thread_ttl("u100").unwrap(), 0);
+
+    let active_ttls = store.list_thread_ttls().unwrap();
+    assert_eq!(active_ttls.get("g200"), Some(&86_400_000));
+    assert!(!active_ttls.contains_key("u100"));
+
+    // Insert 3 messages into g200: permanent, unexpired TTL, and expired TTL (newest!)
+    let now_ms: i64 = 1_765_100_000_000;
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-perm".into(),
+            thread_id: "g200".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Tin nhắn vĩnh viễn giữ lại".into(),
+            msg_type: "chat.text".into(),
+            ts: now_ms - 10_000_000,
+            ttl_ms: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-alive".into(),
+            thread_id: "g200".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Tin nhắn tự xóa chưa hết hạn".into(),
+            msg_type: "chat.text".into(),
+            ts: now_ms - 1_000_000,
+            ttl_ms: 3_600_000,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m-expired".into(),
+            thread_id: "g200".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "BiMatTuXoaDaHetHan".into(),
+            msg_type: "chat.text".into(),
+            ts: now_ms - 4_000_000,
+            ttl_ms: 3_600_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Verify ttl_ms roundtrips through SELECT
+    assert_eq!(
+        store.get_message("g200", "m-alive").unwrap().unwrap().ttl_ms,
+        3_600_000
+    );
+    assert_eq!(
+        store.get_message("g200", "m-perm").unwrap().unwrap().ttl_ms,
+        0
+    );
+
+    // Purge expired rows
+    let (affected_threads, deleted_count, _orphans) = store.purge_expired_messages(now_ms).unwrap();
+    assert_eq!(deleted_count, 1);
+    assert_eq!(affected_threads, vec!["g200".to_string()]);
+    assert!(store.get_message("g200", "m-expired").unwrap().is_none());
+    assert!(store.get_message("g200", "m-alive").unwrap().is_some());
+    assert!(store.get_message("g200", "m-perm").unwrap().is_some());
+
+    // Thread preview refreshed to remaining newest message (`m-alive`)
+    let g200 = store.get_thread_by_id("g200").unwrap().unwrap();
+    assert_eq!(g200.last_preview, "An: Tin nhắn tự xóa chưa hết hạn");
+
+    // FTS index no longer returns the purged message
+    let fts_hits = store.search_messages("BiMatTuXoaDaHetHan", 10).unwrap();
+    assert!(fts_hits.is_empty());
+
+    // Second purge pass at same timestamp is a no-op
+    let (affected2, deleted2, _) = store.purge_expired_messages(now_ms).unwrap();
+    assert_eq!(deleted2, 0);
+    assert!(affected2.is_empty());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fast_path_startup_migrates_pre_phase3_v5_db_cleanly() {
+    let dir = phase3_temp_dir("phase3_v5_migration");
+    let db_path = dir.join("history.db");
+
+    {
+        let mut store = MessageStore::open(&db_path).unwrap();
+        store
+            .upsert_thread(&ThreadDto {
+                id: "u77".into(),
+                title: "Pre-Phase3 Thread".into(),
+                kind: ThreadKind::Direct,
+                last_preview: "hello".into(),
+                last_ts: 1_765_000_000_000,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_message(&MessageDto {
+                msg_id: "m77".into(),
+                thread_id: "u77".into(),
+                sender_id: "u77".into(),
+                sender_name: "Pre".into(),
+                text: "preserved message".into(),
+                msg_type: "chat.text".into(),
+                ts: 1_765_000_000_000,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Simulate a pre-Phase-3 v5 database: strip Phase 3 table, columns, index, and sentinel.
+        store
+            .conn
+            .execute_batch(
+                "
+                DROP TABLE IF EXISTS main.quick_messages;
+                DROP INDEX IF EXISTS hist.idx_messages_ttl_expiry;
+                ALTER TABLE main.threads DROP COLUMN ttl_ms;
+                ALTER TABLE hist.messages DROP COLUMN ttl_ms;
+                DELETE FROM main.store_meta WHERE k = 'migrated_v5_phase3_qm_ttl_v1';
+                ",
+            )
+            .unwrap();
+    }
+
+    // Reopening via deferred-FTS startup path must detect missing Phase 3 schema and migrate cleanly
+    let mut reopened = MessageStore::open_deferred_fts(&db_path).unwrap();
+    assert_eq!(
+        reopened.get_thread_by_id("u77").unwrap().unwrap().title,
+        "Pre-Phase3 Thread"
+    );
+    assert_eq!(reopened.get_thread_ttl("u77").unwrap(), 0);
+    assert_eq!(
+        reopened.get_message("u77", "m77").unwrap().unwrap().text,
+        "preserved message"
+    );
+    assert_eq!(
+        reopened.get_message("u77", "m77").unwrap().unwrap().ttl_ms,
+        0
+    );
+    assert!(reopened.get_quick_messages().unwrap().items.is_empty());
+
+    // Setting TTL & writing quick message works immediately after migration
+    reopened.set_thread_ttl("u77", 86_400_000).unwrap();
+    assert_eq!(reopened.get_thread_ttl("u77").unwrap(), 86_400_000);
+    let qm = reopened
+        .upsert_quick_message_items(
+            &[crate::chat::QuickMessageItemDto {
+                id: 55,
+                keyword: "hi".into(),
+                title: "Hello!".into(),
+                msg_type: 0,
+                created_time: 1000,
+                last_modified: 1000,
+                media_items: Vec::new(),
+            }],
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(qm.items.len(), 1);
+
+    drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }

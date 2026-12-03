@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Languages, Link2, List, ListOrdered, Loader2, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Underline, Undo2, Upload, Users, X, Zap } from "lucide-react";
+import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Underline, Undo2, Upload, Users, X, Zap } from "lucide-react";
 import { bridge, isTauri, MAX_ATTACHMENT_BYTES } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
 import type {
@@ -12,6 +12,7 @@ import type {
   OutgoingMention,
   PendingAttachment,
   PhotoAlbumBundle,
+  QuickMessageItemDto,
   ShareFileLimitsDto,
   StickerItem,
   TextStyleSpanDto,
@@ -19,6 +20,15 @@ import type {
   UploadProgressEntry,
 } from "../types";
 import { extFromMime, extractAttachmentsFromClipboard } from "../utils/clipboardParse";
+import { fetchCachedMediaDataUrl, isDataUrl } from "../utils/mediaCache";
+import {
+  applyQuickMessageSelection,
+  detectSlashQuery,
+  filterQuickMessages,
+  getQuickMessageImageUrl,
+  getQuickMessageThumbUrl,
+  MAX_QUICK_MESSAGES,
+} from "../utils/quickMessages";
 import { shouldFocusComposerOnReply } from "../utils/downloadState";
 import {
   buildBilingualDraftWithMentions,
@@ -229,6 +239,8 @@ interface Props {
   onOpenContactCard?: () => void;
   onOpenPoll?: () => void;
   onOpenSchedule?: () => void;
+  quickMessages?: QuickMessageItemDto[];
+  onOpenQuickMessagesModal?: () => void;
   onCaptureScreen?: (opts?: { hideWindow?: boolean }) => void;
   capturingScreen?: boolean;
   onEditPendingImage?: (attachmentId?: string) => void;
@@ -253,6 +265,15 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+async function dataUrlToImageFile(dataUrl: string, baseName: string): Promise<File> {
+  const res = await fetch(dataUrl);
+  const blob = await res.blob();
+  const mime = blob.type && blob.type.startsWith("image/") ? blob.type : "image/jpeg";
+  const ext = extFromMime(mime) || "jpg";
+  const safeBase = baseName.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32) || "quick_message";
+  return new File([blob], `${safeBase}.${ext}`, { type: mime });
 }
 
 export function Composer({
@@ -282,6 +303,8 @@ export function Composer({
   onOpenContactCard,
   onOpenPoll,
   onOpenSchedule,
+  quickMessages,
+  onOpenQuickMessagesModal,
   onCaptureScreen,
   capturingScreen = false,
   onEditPendingImage,
@@ -344,6 +367,8 @@ export function Composer({
       emojiPinnedRef.current = false;
       setActionsMenuOpen(false);
       setScreenshotMenuOpen(false);
+      setQuickMsgManualOpen(false);
+      setQuickMsgDismissedAt(null);
       setMentionDismissedAt(null);
       setCompletedMentions(
         extractCompletedMentionSpans(nextDraft, mentionMembersRef.current),
@@ -576,6 +601,9 @@ export function Composer({
   onRtfExpandedChangeRef.current = onRtfExpandedChange;
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
+  const [quickMsgManualOpen, setQuickMsgManualOpen] = useState(false);
+  const [quickMsgIndex, setQuickMsgIndex] = useState(0);
+  const [quickMsgDismissedAt, setQuickMsgDismissedAt] = useState<number | null>(null);
   const [completedMentions, setCompletedMentions] = useState<CompletedMentionSpan[]>(() =>
     extractCompletedMentionSpans(controlledDraft ?? "", mentionMembers),
   );
@@ -584,6 +612,9 @@ export function Composer({
   const isComposingRef = useRef(false);
   const footerRef = useRef<HTMLElement | null>(null);
   const mentionListboxRef = useRef<HTMLDivElement | null>(null);
+  const quickMsgListboxRef = useRef<HTMLDivElement | null>(null);
+  const quickMsgButtonRef = useRef<HTMLButtonElement | null>(null);
+  const quickMsgItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const emojiPickerRef = useRef<HTMLDivElement | null>(null);
   const emojiButtonRef = useRef<HTMLButtonElement | null>(null);
   const mentionItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -755,6 +786,8 @@ export function Composer({
     setEmojiOpen(false);
     emojiPinnedRef.current = false;
     setActionsMenuOpen(false);
+    setQuickMsgManualOpen(false);
+    setQuickMsgDismissedAt(null);
     setRtfBarOpen(false);
     setRtfColorOpen(false);
     setRtfSizeOpen(false);
@@ -1651,6 +1684,102 @@ export function Composer({
   const activeMentionOptionId =
     safeMentionIndex >= 0 ? `${mentionListboxId}-opt-${safeMentionIndex}` : undefined;
 
+  const quickMessagesEnabled = quickMessages !== undefined;
+  const rawSlashMatch = useMemo(() => {
+    if (!quickMessagesEnabled || isLocked) return null;
+    return detectSlashQuery(draft, cursorPos);
+  }, [quickMessagesEnabled, isLocked, draft, cursorPos]);
+
+  const slashMatch = useMemo(() => {
+    if (!rawSlashMatch) return null;
+    if (quickMsgDismissedAt === rawSlashMatch.startIndex) return null;
+    return rawSlashMatch;
+  }, [rawSlashMatch, quickMsgDismissedAt]);
+
+  const quickMsgMatches = useMemo(() => {
+    if (!quickMessagesEnabled) return [];
+    return filterQuickMessages(quickMessages ?? [], slashMatch ? slashMatch.query : "");
+  }, [quickMessagesEnabled, quickMessages, slashMatch]);
+
+  const quickMsgListboxId = useId();
+  const quickMsgOpen = Boolean(
+    quickMessagesEnabled &&
+      !isLocked &&
+      !voiceRecorderOpen &&
+      !mentionOpen &&
+      (slashMatch || quickMsgManualOpen),
+  );
+  const safeQuickMsgIndex =
+    quickMsgOpen && quickMsgMatches.length > 0
+      ? Math.max(0, Math.min(quickMsgIndex, quickMsgMatches.length - 1))
+      : -1;
+  const activeQuickMsgOptionId =
+    safeQuickMsgIndex >= 0 ? `${quickMsgListboxId}-opt-${safeQuickMsgIndex}` : undefined;
+
+  useEffect(() => {
+    if (!rawSlashMatch) {
+      if (quickMsgDismissedAt !== null) setQuickMsgDismissedAt(null);
+      return;
+    }
+    if (quickMsgDismissedAt !== null && rawSlashMatch.startIndex !== quickMsgDismissedAt) {
+      setQuickMsgDismissedAt(null);
+    }
+  }, [rawSlashMatch, quickMsgDismissedAt]);
+
+  useEffect(() => {
+    if (quickMsgOpen) {
+      closeEmojiPicker();
+      setActionsMenuOpen(false);
+      setScreenshotMenuOpen(false);
+    }
+  }, [quickMsgOpen]);
+
+  useEffect(() => {
+    if (!quickMsgOpen || isLocked) return;
+    const dismissStart = slashMatch?.startIndex ?? null;
+    const onOutsidePointer = (event: MouseEvent | PointerEvent) => {
+      const target = event.target instanceof Node ? event.target : null;
+      if (!target) return;
+      if (quickMsgListboxRef.current?.contains(target)) return;
+      if (quickMsgButtonRef.current?.contains(target)) return;
+      if (textareaRef.current?.containsNode(target)) return;
+      if (rtfModalTextareaRef.current?.containsNode(target)) return;
+      setQuickMsgManualOpen(false);
+      if (dismissStart !== null) setQuickMsgDismissedAt(dismissStart);
+    };
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        isImeComposingEvent(event)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      setQuickMsgManualOpen(false);
+      if (dismissStart !== null) setQuickMsgDismissedAt(dismissStart);
+    };
+    window.addEventListener("pointerdown", onOutsidePointer, true);
+    window.addEventListener("mousedown", onOutsidePointer, true);
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onOutsidePointer, true);
+      window.removeEventListener("mousedown", onOutsidePointer, true);
+      window.removeEventListener("keydown", onWindowKeyDown, true);
+    };
+  }, [quickMsgOpen, slashMatch?.startIndex, isLocked]);
+
+  useEffect(() => {
+    setQuickMsgIndex(0);
+  }, [slashMatch?.startIndex, slashMatch?.query, quickMsgMatches.length, quickMsgManualOpen]);
+
+  useEffect(() => {
+    if (!quickMsgOpen || quickMsgMatches.length === 0 || safeQuickMsgIndex < 0) return;
+    const activeEl = quickMsgItemRefs.current[safeQuickMsgIndex];
+    activeEl?.scrollIntoView({ block: "nearest" });
+  }, [safeQuickMsgIndex, quickMsgOpen, quickMsgMatches.length]);
+
   const hasPendingAttachments = pendingAttachments.length > 0;
   const singlePendingAttachment =
     pendingAttachments.length === 1 ? pendingAttachments[0] : null;
@@ -1662,7 +1791,7 @@ export function Composer({
   const activeSuggestQuery = useMemo(
     () =>
       extractStickerSuggestQuery(draft, {
-        enabled: stickerSuggestEnabled && Boolean(onSendSticker) && !draftTranslateOpen,
+        enabled: stickerSuggestEnabled && Boolean(onSendSticker) && !draftTranslateOpen && !quickMsgOpen,
         hasPendingAttachment: hasPendingAttachments,
         mentionOpen,
         emojiOpen,
@@ -1672,6 +1801,7 @@ export function Composer({
       stickerSuggestEnabled,
       onSendSticker,
       draftTranslateOpen,
+      quickMsgOpen,
       hasPendingAttachments,
       mentionOpen,
       emojiOpen,
@@ -1754,6 +1884,8 @@ export function Composer({
     setDraft("");
     setCursorPos(0);
     setMentionDismissedAt(null);
+    setQuickMsgManualOpen(false);
+    setQuickMsgDismissedAt(null);
     setCompletedMentions([]);
     setSuggestedStickers([]);
     setSuggestedForQuery(null);
@@ -2240,6 +2372,41 @@ export function Composer({
       }
     }
 
+    if (quickMsgOpen) {
+      if (quickMsgMatches.length > 0 && e.key === "ArrowDown") {
+        e.preventDefault();
+        setQuickMsgIndex(
+          ((safeQuickMsgIndex >= 0 ? safeQuickMsgIndex : 0) + 1) % quickMsgMatches.length,
+        );
+        return;
+      }
+      if (quickMsgMatches.length > 0 && e.key === "ArrowUp") {
+        e.preventDefault();
+        setQuickMsgIndex(
+          ((safeQuickMsgIndex >= 0 ? safeQuickMsgIndex : 0) - 1 + quickMsgMatches.length) %
+            quickMsgMatches.length,
+        );
+        return;
+      }
+      if (
+        quickMsgMatches.length > 0 &&
+        (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey))
+      ) {
+        e.preventDefault();
+        insertQuickMessage(quickMsgMatches[safeQuickMsgIndex] ?? quickMsgMatches[0]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setQuickMsgManualOpen(false);
+        if (slashMatch) {
+          setQuickMsgDismissedAt(slashMatch.startIndex);
+        }
+        return;
+      }
+    }
+
     if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
       if (mode === "modal" || activeFormat.listType !== null || activeFormat.indentLevel > 0) {
         e.preventDefault();
@@ -2353,6 +2520,7 @@ export function Composer({
       !voiceRecorderOpen &&
       !rtfBarOpen &&
       !mentionOpen &&
+      !quickMsgOpen &&
       !emojiOpen &&
       !isComposing &&
       !isComposingRef.current &&
@@ -2389,7 +2557,7 @@ export function Composer({
         !event.defaultPrevented &&
         !isImeComposingEvent(event)
       ) {
-        if (mentionOpen || rtfColorOpen || rtfSizeOpen) return;
+        if (mentionOpen || quickMsgOpen || rtfColorOpen || rtfSizeOpen) return;
         event.preventDefault();
         event.stopPropagation();
         setRtfBarOpen(false);
@@ -2399,7 +2567,60 @@ export function Composer({
     return () => {
       window.removeEventListener("keydown", onWindowKeyDown);
     };
-  }, [rtfModalVisible, mentionOpen, rtfColorOpen, rtfSizeOpen]);
+  }, [rtfModalVisible, mentionOpen, quickMsgOpen, rtfColorOpen, rtfSizeOpen]);
+
+  const insertQuickMessage = (item: QuickMessageItemDto) => {
+    const currentDraft = draftRef.current;
+    let nextText: string;
+    let nextCursor: number;
+
+    if (slashMatch) {
+      const applied = applyQuickMessageSelection(currentDraft, slashMatch, item.title);
+      nextText = applied.text;
+      nextCursor = applied.caretPos;
+    } else {
+      const input = getActiveTextareaEl();
+      const liveSel = input
+        ? input.getSelectionRange()
+        : {
+            start: Math.min(cursorPos, currentDraft.length),
+            end: Math.min(cursorPos, currentDraft.length),
+          };
+      const safeStart = Math.max(0, Math.min(liveSel.start, currentDraft.length));
+      const safeEnd = Math.max(safeStart, Math.min(liveSel.end, currentDraft.length));
+      nextText = `${currentDraft.slice(0, safeStart)}${item.title}${currentDraft.slice(safeEnd)}`;
+      nextCursor = safeStart + item.title.length;
+    }
+
+    setDraft(nextText);
+    setCursorPos(nextCursor);
+    setSelectionRange({ start: nextCursor, end: nextCursor });
+    setQuickMsgManualOpen(false);
+    setQuickMsgDismissedAt(null);
+
+    const mediaUrl = getQuickMessageImageUrl(item);
+    if (mediaUrl && onAddPendingAttachments && onSendAttachment) {
+      void (async () => {
+        try {
+          const dataUrl = isDataUrl(mediaUrl)
+            ? mediaUrl
+            : await fetchCachedMediaDataUrl(mediaUrl);
+          const file = await dataUrlToImageFile(dataUrl, `qm_${item.keyword}`);
+          attachRawFilesRef.current([file]);
+        } catch (err) {
+          onError(err);
+        }
+      })();
+    }
+
+    requestAnimationFrame(() => {
+      const el = getActiveTextareaEl();
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  };
 
   const insertMention = (member: ThreadMemberDto) => {
     if (!mentionMatch) return;
@@ -2711,6 +2932,8 @@ export function Composer({
     setRtfMiniColorOpen(false);
     setRtfSelectionDismissed(false);
     setMentionDismissedAt(null);
+    setQuickMsgManualOpen(false);
+    setQuickMsgDismissedAt(null);
     setCompletedMentions([]);
     setDtUndoOriginalDraft(null);
     setDtUndoOriginalMentions([]);
@@ -2955,6 +3178,153 @@ export function Composer({
           </button>
         );
       })}
+    </div>
+  );
+
+  const renderQuickMsgListbox = (positionClass: string) => (
+    <div
+      ref={quickMsgListboxRef}
+      data-teza-floating-popup="true"
+      data-testid="composer-quick-msg-popover"
+      id={quickMsgListboxId}
+      role="listbox"
+      aria-label={t("qmPopoverHeader")}
+      className={positionClass}
+      style={{
+        background: "var(--bg-panel-solid)",
+        border: "1px solid var(--border-subtle)",
+        color: "var(--text-primary)",
+      }}
+    >
+      <div
+        className="flex items-center justify-between gap-2 px-2.5 py-1.5"
+        style={{ borderBottom: "1px solid var(--border-subtle)" }}
+      >
+        <div
+          className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          <MessageSquareText className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+          <span>{t("qmPopoverHeader")}</span>
+        </div>
+        <span
+          className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
+          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+        >
+          {t("qmCountBadge", {
+            count: quickMessages?.length ?? 0,
+            max: MAX_QUICK_MESSAGES,
+          })}
+        </span>
+      </div>
+
+      <div className="max-h-56 overflow-y-auto p-1">
+        {quickMsgMatches.length === 0 ? (
+          <div
+            className="px-3 py-4 text-center text-xs"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            {slashMatch?.query
+              ? t("qmPopoverEmpty", { query: slashMatch.query })
+              : t("qmPopoverNoItems")}
+          </div>
+        ) : (
+          quickMsgMatches.map((item, idx) => {
+            const thumbUrl = getQuickMessageThumbUrl(item);
+            const hasMedia = item.media_items.length > 0;
+            const isActive = idx === safeQuickMsgIndex;
+            return (
+              <button
+                key={item.id}
+                id={`${quickMsgListboxId}-opt-${idx}`}
+                ref={(el) => {
+                  quickMsgItemRefs.current[idx] = el;
+                }}
+                type="button"
+                role="option"
+                aria-selected={isActive}
+                onMouseEnter={() => setQuickMsgIndex(idx)}
+                onMouseDown={(e) => {
+                  if (e.button !== 0) return;
+                  e.preventDefault();
+                  if (isComposingRef.current) {
+                    isComposingRef.current = false;
+                    getActiveTextareaEl()?.blur();
+                  }
+                  insertQuickMessage(item);
+                }}
+                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition"
+                style={{
+                  background: isActive ? "var(--bg-hover)" : "transparent",
+                }}
+              >
+                <span
+                  className="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[11.5px] font-bold"
+                  style={{
+                    background: "var(--accent-soft)",
+                    color: "var(--accent)",
+                  }}
+                >
+                  /{item.keyword}
+                </span>
+                <span
+                  className="min-w-0 flex-1 truncate text-[12.5px]"
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  {item.title || t("qmPopoverHasImageBadge")}
+                </span>
+                {hasMedia && (
+                  <span className="flex shrink-0 items-center gap-1">
+                    {thumbUrl ? (
+                      <RelayImage
+                        src={thumbUrl}
+                        alt={item.keyword}
+                        referrerPolicy="no-referrer"
+                        className="h-6 w-6 rounded object-cover"
+                      />
+                    ) : (
+                      <span
+                        className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-medium"
+                        style={{
+                          background: "var(--bg-surface)",
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        <ImageIcon className="h-3 w-3" />
+                      </span>
+                    )}
+                  </span>
+                )}
+              </button>
+            );
+          })
+        )}
+      </div>
+
+      {onOpenQuickMessagesModal && (
+        <div
+          className="p-1"
+          style={{ borderTop: "1px solid var(--border-subtle)" }}
+        >
+          <button
+            type="button"
+            data-testid="composer-quick-msg-manage-btn"
+            onMouseDown={(e) => {
+              if (e.button === 0) e.preventDefault();
+            }}
+            onClick={() => {
+              setQuickMsgManualOpen(false);
+              if (slashMatch) setQuickMsgDismissedAt(slashMatch.startIndex);
+              onOpenQuickMessagesModal();
+            }}
+            className="hover-menu flex w-full items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition"
+            style={{ color: "var(--accent)" }}
+          >
+            <Pencil className="h-3.5 w-3.5" />
+            <span>{t("qmPopoverManageBtn")}</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 
@@ -3885,6 +4255,11 @@ export function Composer({
                     renderMentionListbox(
                       "absolute bottom-2 left-2 z-30 max-h-56 w-72 max-w-[calc(100%-1rem)] overflow-y-auto rounded-2xl p-1.5 shadow-2xl",
                     )}
+                  {!mentionOpen &&
+                    quickMsgOpen &&
+                    renderQuickMsgListbox(
+                      "teza-anim-pop absolute bottom-2 left-2 z-30 w-80 max-w-[calc(100%-1rem)] overflow-hidden rounded-2xl shadow-2xl",
+                    )}
                   <RichTextWysiwygEditor
                     ref={rtfModalTextareaRef}
                     dataTestId="rtf-modal-textarea"
@@ -3894,9 +4269,21 @@ export function Composer({
                     disabled={isLocked}
                     autoList
                     liveMarkdown={rtfMdEnabled}
-                    ariaExpanded={mentionOpen}
-                    ariaControls={mentionOpen ? mentionListboxId : undefined}
-                    ariaActiveDescendant={activeMentionOptionId}
+                    ariaExpanded={mentionOpen || quickMsgOpen}
+                    ariaControls={
+                      mentionOpen
+                        ? mentionListboxId
+                        : quickMsgOpen
+                          ? quickMsgListboxId
+                          : undefined
+                    }
+                    ariaActiveDescendant={
+                      mentionOpen
+                        ? activeMentionOptionId
+                        : quickMsgOpen
+                          ? activeQuickMsgOptionId
+                          : undefined
+                    }
                     ariaLabel={t("rtfModalTitle")}
                     placeholder={
                       hasPendingAttachments
@@ -4261,6 +4648,13 @@ export function Composer({
           mentionOpen &&
           renderMentionListbox(
             "absolute bottom-full left-4 z-30 mb-2 max-h-60 w-72 max-w-[calc(100%-2rem)] overflow-y-auto rounded-2xl p-1.5 shadow-2xl",
+          )}
+
+        {!rtfModalVisible &&
+          !mentionOpen &&
+          quickMsgOpen &&
+          renderQuickMsgListbox(
+            "teza-anim-pop absolute bottom-full left-4 z-30 mb-2 w-80 max-w-[calc(100%-2rem)] overflow-hidden rounded-2xl shadow-2xl",
           )}
 
         {emojiOpen && (
@@ -4984,6 +5378,39 @@ export function Composer({
             </button>
           )}
 
+          {quickMessagesEnabled && !isLocked && (
+            <button
+              ref={quickMsgButtonRef}
+              type="button"
+              data-testid="composer-quick-msg-btn"
+              aria-haspopup="listbox"
+              aria-expanded={quickMsgOpen}
+              disabled={voiceRecorderOpen}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                closeEmojiPicker();
+                setActionsMenuOpen(false);
+                setScreenshotMenuOpen(false);
+                if (quickMsgOpen) {
+                  setQuickMsgManualOpen(false);
+                  if (slashMatch) setQuickMsgDismissedAt(slashMatch.startIndex);
+                } else {
+                  setQuickMsgDismissedAt(null);
+                  setQuickMsgManualOpen(true);
+                }
+              }}
+              title={t("qmComposerButtonTitle")}
+              aria-label={t("qmComposerButtonTitle")}
+              className="hover-surface rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
+              style={{
+                color: quickMsgOpen ? "var(--accent)" : "var(--text-secondary)",
+                background: quickMsgOpen ? "var(--accent-soft)" : undefined,
+              }}
+            >
+              <MessageSquareText className="h-5 w-5" />
+            </button>
+          )}
+
           {!isLocked && (
             <button
               type="button"
@@ -5098,9 +5525,21 @@ export function Composer({
             disabled={isLocked}
             autoList
             liveMarkdown={rtfMdEnabled}
-            ariaExpanded={mentionOpen}
-            ariaControls={mentionOpen ? mentionListboxId : undefined}
-            ariaActiveDescendant={activeMentionOptionId}
+            ariaExpanded={mentionOpen || quickMsgOpen}
+            ariaControls={
+              mentionOpen
+                ? mentionListboxId
+                : quickMsgOpen
+                  ? quickMsgListboxId
+                  : undefined
+            }
+            ariaActiveDescendant={
+              mentionOpen
+                ? activeMentionOptionId
+                : quickMsgOpen
+                  ? activeQuickMsgOptionId
+                  : undefined
+            }
             placeholder={
               hasPendingAttachments
                 ? t("composerCaptionPlaceholder")

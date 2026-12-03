@@ -516,9 +516,22 @@ pub async fn send_sticker(
     cate_id: u64,
     sticker_type: u64,
 ) -> Result<MessageDto> {
+    send_sticker_with_ttl(session, thread_id, kind, sticker_id, cate_id, sticker_type, 0).await
+}
+
+pub async fn send_sticker_with_ttl(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    sticker_id: u64,
+    cate_id: u64,
+    sticker_type: u64,
+    ttl_ms: i64,
+) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
+    let safe_ttl = ttl_ms.max(0);
     let client_id = next_client_id();
     let is_group = kind == ThreadKind::Group;
     let (url, body) = if is_group {
@@ -531,6 +544,7 @@ pub async fn send_sticker(
             ("clientId", json!(client_id)),
             ("imei", json!(session.imei)),
             ("zsource", json!(101)),
+            ("ttl", json!(safe_ttl)),
         ]);
         let url = format!(
             "{}/api/group/sticker?{}",
@@ -548,6 +562,7 @@ pub async fn send_sticker(
             ("clientId", json!(client_id)),
             ("imei", json!(session.imei)),
             ("zsource", json!(101)),
+            ("ttl", json!(safe_ttl)),
         ]);
         let url = format!("{host}/api/message/sticker?{}", session.common_params());
         (url, body)
@@ -583,6 +598,7 @@ pub async fn send_sticker(
         } else {
             format!("sticker_{cate_id}_{sticker_id}.png")
         }),
+        ttl_ms: safe_ttl,
         ..Default::default()
     })
 }
@@ -661,6 +677,31 @@ async fn fetch_user_qr_url(session: &Session, contact_uid: &str) -> Result<Strin
     Ok(String::new())
 }
 
+fn build_contact_card_body(
+    thread_id: &str,
+    kind: ThreadKind,
+    client_id: u64,
+    msg_info_str: &str,
+    imei: &str,
+    ttl_ms: i64,
+) -> Value {
+    let safe_ttl = ttl_ms.max(0);
+    let is_group = kind == ThreadKind::Group;
+    let mut body_map = Map::new();
+    body_map.insert("ttl".into(), json!(safe_ttl));
+    body_map.insert("msgType".into(), json!(6));
+    body_map.insert("clientId".into(), json!(client_id.to_string()));
+    body_map.insert("msgInfo".into(), json!(msg_info_str));
+    if is_group {
+        body_map.insert("visibility".into(), json!(0));
+        body_map.insert("grid".into(), json!(clean_group_id(thread_id)));
+    } else {
+        body_map.insert("toId".into(), json!(thread_id));
+        body_map.insert("imei".into(), json!(imei));
+    }
+    Value::Object(body_map)
+}
+
 /// Send a native Zalo Contact Card ("Danh thiếp", `msgType = 6`) via `mget-qr` + `/api/{message,group}/forward`.
 pub async fn send_contact_card(
     session: &Session,
@@ -670,6 +711,31 @@ pub async fn send_contact_card(
     display_name: &str,
     avatar: &str,
     phone_number: Option<&str>,
+) -> Result<MessageDto> {
+    send_contact_card_with_ttl(
+        session,
+        thread_id,
+        kind,
+        contact_user_id,
+        display_name,
+        avatar,
+        phone_number,
+        0,
+    )
+    .await
+}
+
+/// Send a native Zalo Contact Card ("Danh thiếp", `msgType = 6`) with disappearing-message TTL (ms).
+#[allow(clippy::too_many_arguments)]
+pub async fn send_contact_card_with_ttl(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    contact_user_id: &str,
+    display_name: &str,
+    avatar: &str,
+    phone_number: Option<&str>,
+    ttl_ms: i64,
 ) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -693,25 +759,21 @@ pub async fn send_contact_card(
         }
     };
 
+    let safe_ttl = ttl_ms.max(0);
     let client_id = next_client_id();
     let clean_phone = phone_number.map(str::trim).filter(|s| !s.is_empty());
     let msg_info = build_contact_card_msg_info(clean_contact_uid, &qr_code_url, clean_phone);
     let msg_info_str = serde_json::to_string(&msg_info)?;
 
     let is_group = kind == ThreadKind::Group;
-    let mut body_map = Map::new();
-    body_map.insert("ttl".into(), json!(0));
-    body_map.insert("msgType".into(), json!(6));
-    body_map.insert("clientId".into(), json!(client_id.to_string()));
-    body_map.insert("msgInfo".into(), json!(msg_info_str));
-    if is_group {
-        body_map.insert("visibility".into(), json!(0));
-        body_map.insert("grid".into(), json!(clean_group_id(thread_id)));
-    } else {
-        body_map.insert("toId".into(), json!(thread_id));
-        body_map.insert("imei".into(), json!(session.imei));
-    }
-    let body = Value::Object(body_map);
+    let body = build_contact_card_body(
+        thread_id,
+        kind,
+        client_id,
+        &msg_info_str,
+        &session.imei,
+        safe_ttl,
+    );
     let params = session.encoded_params(&body)?;
 
     let hosts = file_candidate_hosts(session);
@@ -800,6 +862,7 @@ pub async fn send_contact_card(
         reactions: Vec::new(),
         attachment_url: None,
         attachment_name: Some(format!("teza-card:{meta}")),
+        ttl_ms: safe_ttl,
         ..Default::default()
     })
 }
@@ -1174,9 +1237,24 @@ pub async fn send_gif_from_url_with_options(
     caption: &str,
     opts: AttachmentSendOptions,
 ) -> Result<SentGifResult> {
+    send_gif_from_url_with_ttl(session, thread_id, kind, gif_url, title, caption, opts, 0).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_gif_from_url_with_ttl(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    gif_url: &str,
+    title: &str,
+    caption: &str,
+    opts: AttachmentSendOptions,
+    ttl_ms: i64,
+) -> Result<SentGifResult> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
+    let safe_ttl = ttl_ms.max(0);
     let normalized_gif_url = crate::session::normalize_allowed_gif_url(gif_url)
         .map_err(|origin| anyhow::anyhow!("URL ảnh GIF không hợp lệ ({origin})"))?
         .to_string();
@@ -1192,7 +1270,7 @@ pub async fn send_gif_from_url_with_options(
     };
 
     let client_id = opts.client_id.unwrap_or_else(next_client_id);
-    let (native_ep, native_body) = build_native_gif_payload(
+    let (native_ep, mut native_body) = build_native_gif_payload(
         thread_id,
         kind,
         &normalized_gif_url,
@@ -1202,6 +1280,7 @@ pub async fn send_gif_from_url_with_options(
         caption,
         client_id,
     );
+    attach_ttl(&mut native_body, safe_ttl);
     let hosts = file_candidate_hosts(session);
     let mut native_err: Option<anyhow::Error> = None;
     if !hosts.is_empty() {
@@ -1262,6 +1341,7 @@ pub async fn send_gif_from_url_with_options(
                             reactions: Vec::new(),
                             attachment_url: Some(normalized_gif_url),
                             attachment_name: Some(file_name.clone()),
+                            ttl_ms: safe_ttl,
                             ..Default::default()
                         };
                         return Ok(SentGifResult {
@@ -1324,7 +1404,7 @@ pub async fn send_gif_from_url_with_options(
     };
     let mut fallback_opts = opts;
     fallback_opts.client_id = None;
-    let mut message = send_attachment_bytes_with_options(
+    let mut message = send_attachment_bytes_with_options_and_ttl(
         session,
         thread_id,
         kind,
@@ -1332,6 +1412,7 @@ pub async fn send_gif_from_url_with_options(
         &bytes,
         caption,
         fallback_opts,
+        safe_ttl,
     )
     .await?;
     message.msg_type = "chat.gif".into();
@@ -2013,6 +2094,12 @@ fn attach_text_properties(body: &mut Value, text_properties: Option<&str>) {
     }
 }
 
+fn attach_ttl(body: &mut Value, ttl_ms: i64) {
+    if let Some(m) = body.as_object_mut() {
+        m.insert("ttl".to_string(), json!(ttl_ms.max(0)));
+    }
+}
+
 fn build_group_mention_body_with_options(
     grid: &str,
     text: &str,
@@ -2123,9 +2210,25 @@ pub async fn send_text_with_styles(
     urgency: u8,
     text_styles: Option<&[TextStyleSpanDto]>,
 ) -> Result<MessageDto> {
+    send_text_with_styles_and_ttl(session, thread_id, kind, text, mentions, urgency, text_styles, 0)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_text_with_styles_and_ttl(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    text: &str,
+    mentions: &[OutgoingMention],
+    urgency: u8,
+    text_styles: Option<&[TextStyleSpanDto]>,
+    ttl_ms: i64,
+) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
+    let safe_ttl = ttl_ms.max(0);
     let client_id = next_client_id();
     let is_group = kind == ThreadKind::Group;
     let clean_mentions = sanitize_outgoing_mentions(text, mentions);
@@ -2154,7 +2257,7 @@ pub async fn send_text_with_styles(
         let grid = clean_group_id(thread_id);
         let group_host = session.domains.group.trim_end_matches('/');
         if let Some(ref mention_info) = mention_info_json {
-            let mention_body = build_group_mention_body_with_options(
+            let mut mention_body = build_group_mention_body_with_options(
                 grid,
                 text,
                 mention_info,
@@ -2163,6 +2266,7 @@ pub async fn send_text_with_styles(
                 clean_urgency,
                 text_properties_json.as_deref(),
             );
+            attach_ttl(&mut mention_body, safe_ttl);
             let mention_url = format!("{group_host}/api/group/mention?{}", session.common_params());
             match send_once(mention_url, mention_body).await {
                 Ok(ok) => (ok, client_id),
@@ -2171,7 +2275,7 @@ pub async fn send_text_with_styles(
                         return Err(first_err);
                     }
                     // Reuse `client_id` so Zalo server-side deduplication prevents duplicate pings.
-                    let fallback_body = build_group_sendmsg_body(
+                    let mut fallback_body = build_group_sendmsg_body(
                         grid,
                         text,
                         Some(mention_info.as_str()),
@@ -2180,13 +2284,14 @@ pub async fn send_text_with_styles(
                         clean_urgency,
                         text_properties_json.as_deref(),
                     );
+                    attach_ttl(&mut fallback_body, safe_ttl);
                     let fallback_url =
                         format!("{group_host}/api/group/sendmsg?{}", session.common_params());
                     (send_once(fallback_url, fallback_body).await?, client_id)
                 }
             }
         } else {
-            let body = build_group_sendmsg_body(
+            let mut body = build_group_sendmsg_body(
                 grid,
                 text,
                 None,
@@ -2195,12 +2300,13 @@ pub async fn send_text_with_styles(
                 clean_urgency,
                 text_properties_json.as_deref(),
             );
+            attach_ttl(&mut body, safe_ttl);
             let url = format!("{group_host}/api/group/sendmsg?{}", session.common_params());
             (send_once(url, body).await?, client_id)
         }
     } else {
         let host = resolve_chat_host(session);
-        let body = build_dm_text_body(
+        let mut body = build_dm_text_body(
             thread_id,
             text,
             mention_info_json.as_deref(),
@@ -2209,6 +2315,7 @@ pub async fn send_text_with_styles(
             clean_urgency,
             text_properties_json.as_deref(),
         );
+        attach_ttl(&mut body, safe_ttl);
         let url = format!("{host}/api/message/sms?{}", session.common_params());
         (send_once(url, body).await?, client_id)
     };
@@ -2237,6 +2344,7 @@ pub async fn send_text_with_styles(
         mentions: outgoing_to_message_mentions(&clean_mentions),
         urgency: clean_urgency,
         text_styles: clean_styles,
+        ttl_ms: safe_ttl,
         ..Default::default()
     })
 }
@@ -2352,6 +2460,7 @@ fn build_quote_request_body(
             ("qmsgType", json!(qmsg_type)),
             ("qmsg", json!(quoted.text)),
             ("qmsgTs", json!(qmsg_ts)),
+            ("qmsgTTL", json!(quoted.ttl_ms.max(0))),
             ("visibility", json!(0)),
             ("ttl", json!(0)),
             ("imei", json!(imei)),
@@ -2374,6 +2483,7 @@ fn build_quote_request_body(
             ("qmsgCliId", json!(qmsg_cli_id)),
             ("qmsgType", json!(qmsg_type)),
             ("qmsgTs", json!(qmsg_ts)),
+            ("qmsgTTL", json!(quoted.ttl_ms.max(0))),
             ("qmsg", json!(quoted.text)),
             ("imei", json!(imei)),
             ("ttl", json!(0)),
@@ -2504,9 +2614,40 @@ pub async fn send_quote_with_styles(
     urgency: u8,
     text_styles: Option<&[TextStyleSpanDto]>,
 ) -> Result<MessageDto> {
+    send_quote_with_styles_and_ttl(
+        session,
+        thread_id,
+        kind,
+        text,
+        quoted,
+        mentions,
+        quoted_msg_type,
+        quoted_attach_json,
+        urgency,
+        text_styles,
+        0,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_quote_with_styles_and_ttl(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    text: &str,
+    quoted: &MessageDto,
+    mentions: &[OutgoingMention],
+    quoted_msg_type: Option<&str>,
+    quoted_attach_json: Option<&str>,
+    urgency: u8,
+    text_styles: Option<&[TextStyleSpanDto]>,
+    ttl_ms: i64,
+) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
+    let safe_ttl = ttl_ms.max(0);
     let client_id = next_client_id();
     let is_group = kind == ThreadKind::Group;
     let clean_mentions = sanitize_outgoing_mentions(text, mentions);
@@ -2523,7 +2664,7 @@ pub async fn send_quote_with_styles(
         .as_deref()
         .and_then(|s| serialize_text_properties(s, text));
 
-    let (ep, body) = build_quote_request_body_with_options(
+    let (ep, mut body) = build_quote_request_body_with_options(
         &session.profile.uid,
         &session.imei,
         thread_id,
@@ -2537,6 +2678,7 @@ pub async fn send_quote_with_styles(
         clean_urgency,
         text_properties_json.as_deref(),
     );
+    attach_ttl(&mut body, safe_ttl);
     let url = if is_group {
         format!(
             "{}{ep}?{}",
@@ -2581,6 +2723,7 @@ pub async fn send_quote_with_styles(
         mentions: outgoing_to_message_mentions(&clean_mentions),
         urgency: clean_urgency,
         text_styles: clean_styles,
+        ttl_ms: safe_ttl,
         ..Default::default()
     })
 }
@@ -4526,10 +4669,12 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     chunk_size: usize,
     allow_single_shot_fallback: bool,
     album: Option<&PhotoAlbumBundle>,
+    ttl_ms: i64,
     cancel: Option<&AtomicBool>,
     on_progress: Option<UploadProgressFn<'_>>,
     reader: &mut R,
 ) -> Result<MessageDto> {
+    let safe_ttl = ttl_ms.max(0);
     if is_upload_cancelled(cancel) {
         anyhow::bail!(UPLOAD_CANCELLED_ERR);
     }
@@ -4653,7 +4798,7 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         } else {
             "/api/message/photo_original/send"
         };
-        let send_payload = build_photo_original_send_payload(
+        let mut send_payload = build_photo_original_send_payload(
             ctx,
             pid_val,
             &photo_urls,
@@ -4662,6 +4807,7 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
             &session.imei,
             album,
         );
+        attach_ttl(&mut send_payload, safe_ttl);
         let params = session.encoded_params(&send_payload)?;
         let url = format!("{send_host_clean}{send_ep}?{}", session.common_params());
         let form_body = format!("params={params}");
@@ -4710,7 +4856,7 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         body_obj.insert("desc".into(), json!(ctx.caption));
         body_obj.insert("width".into(), json!(width));
         body_obj.insert("height".into(), json!(height));
-        body_obj.insert("ttl".into(), json!(0));
+        body_obj.insert("ttl".into(), json!(safe_ttl));
         body_obj.insert("imei".into(), json!(session.imei));
         if ctx.is_group {
             body_obj.insert("grid".into(), json!(ctx.target));
@@ -4788,6 +4934,7 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         attachment_name: Some(ctx.file_name.to_string()),
         group_layout_id,
         thumb_url,
+        ttl_ms: safe_ttl,
         ..Default::default()
     })
 }
@@ -4830,10 +4977,12 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
     thread_id: &str,
     ctx: &UploadTarget<'_>,
     chunk_size: usize,
+    ttl_ms: i64,
     cancel: Option<&AtomicBool>,
     on_progress: Option<UploadProgressFn<'_>>,
     reader: &mut R,
 ) -> Result<MessageDto> {
+    let safe_ttl = ttl_ms.max(0);
     let upload_ep = if ctx.is_group {
         "/api/group/asyncfile/upload"
     } else {
@@ -4934,7 +5083,7 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
     } else {
         "/api/message/asyncfile/msg"
     };
-    let send_payload = build_asyncfile_msg_payload(
+    let mut send_payload = build_asyncfile_msg_payload(
         ctx,
         &file_id,
         client_file_id,
@@ -4943,6 +5092,7 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
         &file_url,
         &session.imei,
     );
+    attach_ttl(&mut send_payload, safe_ttl);
 
     let params = session.encoded_params(&send_payload)?;
     let url = format!("{}{send_ep}?{}", ctx.file_host, session.common_params());
@@ -5001,6 +5151,7 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
         reactions: Vec::new(),
         attachment_url: if final_url.is_empty() { None } else { Some(final_url) },
         attachment_name: Some(ctx.file_name.to_string()),
+        ttl_ms: safe_ttl,
         ..Default::default()
     })
 }
@@ -5017,6 +5168,7 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
     opts: AttachmentSendOptions,
     limits: &ShareFileLimits,
     max_size_cap: Option<u64>,
+    ttl_ms: i64,
     cancel: Option<&AtomicBool>,
     on_progress: Option<UploadProgressFn<'_>>,
     reader: &mut R,
@@ -5106,6 +5258,7 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
                 chunk_size,
                 allow_fallback,
                 opts.album.as_ref(),
+                ttl_ms,
                 cancel,
                 on_progress,
                 reader,
@@ -5117,6 +5270,7 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
                 thread_id,
                 &ctx,
                 chunk_size,
+                ttl_ms,
                 cancel,
                 on_progress,
                 reader,
@@ -5179,6 +5333,39 @@ pub async fn send_attachment_file_named_with_progress<F>(
 where
     F: Fn(u64, u64, &str) + Send + Sync,
 {
+    send_attachment_file_named_with_progress_and_ttl(
+        session,
+        thread_id,
+        kind,
+        path,
+        file_name,
+        caption,
+        force_image,
+        opts,
+        0,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_attachment_file_named_with_progress_and_ttl<F>(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    path: &Path,
+    file_name: &str,
+    caption: &str,
+    force_image: Option<bool>,
+    opts: AttachmentSendOptions,
+    ttl_ms: i64,
+    cancel: Option<Arc<AtomicBool>>,
+    on_progress: F,
+) -> Result<MessageDto>
+where
+    F: Fn(u64, u64, &str) + Send + Sync,
+{
     if is_upload_cancelled(cancel.as_deref()) {
         anyhow::bail!(UPLOAD_CANCELLED_ERR);
     }
@@ -5214,6 +5401,7 @@ where
         opts,
         &limits,
         None,
+        ttl_ms,
         cancel.as_deref(),
         Some(&on_progress),
         &mut file,
@@ -5235,12 +5423,41 @@ pub async fn send_attachment_file_with_progress<F>(
 where
     F: Fn(u64, u64, &str) + Send + Sync,
 {
+    send_attachment_file_with_progress_and_ttl(
+        session,
+        thread_id,
+        kind,
+        path,
+        caption,
+        opts,
+        0,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_attachment_file_with_progress_and_ttl<F>(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    path: &Path,
+    caption: &str,
+    opts: AttachmentSendOptions,
+    ttl_ms: i64,
+    cancel: Option<Arc<AtomicBool>>,
+    on_progress: F,
+) -> Result<MessageDto>
+where
+    F: Fn(u64, u64, &str) + Send + Sync,
+{
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.trim().is_empty())
         .unwrap_or("attachment.bin");
-    send_attachment_file_named_with_progress(
+    send_attachment_file_named_with_progress_and_ttl(
         session,
         thread_id,
         kind,
@@ -5249,6 +5466,7 @@ where
         caption,
         None,
         opts,
+        ttl_ms,
         cancel,
         on_progress,
     )
@@ -5265,6 +5483,32 @@ pub async fn send_attachment_file_named_with_options(
     caption: &str,
     force_image: Option<bool>,
     opts: AttachmentSendOptions,
+) -> Result<MessageDto> {
+    send_attachment_file_named_with_options_and_ttl(
+        session,
+        thread_id,
+        kind,
+        path,
+        file_name,
+        caption,
+        force_image,
+        opts,
+        0,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_attachment_file_named_with_options_and_ttl(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    path: &Path,
+    file_name: &str,
+    caption: &str,
+    force_image: Option<bool>,
+    opts: AttachmentSendOptions,
+    ttl_ms: i64,
 ) -> Result<MessageDto> {
     let meta = tokio::fs::metadata(path).await?;
     if !meta.is_file() {
@@ -5298,6 +5542,7 @@ pub async fn send_attachment_file_named_with_options(
         opts,
         &limits,
         None,
+        ttl_ms,
         None,
         None,
         &mut file,
@@ -5380,6 +5625,23 @@ pub async fn send_attachment_bytes_with_options(
     caption: &str,
     opts: AttachmentSendOptions,
 ) -> Result<MessageDto> {
+    send_attachment_bytes_with_options_and_ttl(
+        session, thread_id, kind, file_name, bytes, caption, opts, 0,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_attachment_bytes_with_options_and_ttl(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    file_name: &str,
+    bytes: &[u8],
+    caption: &str,
+    opts: AttachmentSendOptions,
+    ttl_ms: i64,
+) -> Result<MessageDto> {
     let total_size = bytes.len() as u64;
     validate_attachment_size(total_size)?;
     let limits = session.sharefile_limits();
@@ -5395,6 +5657,7 @@ pub async fn send_attachment_bytes_with_options(
         opts,
         &limits,
         Some(MAX_ATTACHMENT_BYTES),
+        ttl_ms,
         None,
         None,
         &mut cursor,
@@ -5493,9 +5756,22 @@ pub async fn send_voice_bytes_with_duration(
     audio_bytes: &[u8],
     duration_ms: Option<u64>,
 ) -> Result<MessageDto> {
+    send_voice_bytes_with_duration_and_ttl(session, thread_id, kind, audio_bytes, duration_ms, 0)
+        .await
+}
+
+pub async fn send_voice_bytes_with_duration_and_ttl(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    audio_bytes: &[u8],
+    duration_ms: Option<u64>,
+    ttl_ms: i64,
+) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
+    let safe_ttl = ttl_ms.max(0);
     let clean_tid = thread_id.trim();
     if clean_tid.is_empty() {
         anyhow::bail!("Thiếu mã hội thoại");
@@ -5698,7 +5974,7 @@ pub async fn send_voice_bytes_with_duration(
         }
     };
 
-    let (forward_ep, forward_body) = build_voice_forward_payload_with_duration(
+    let (forward_ep, mut forward_body) = build_voice_forward_payload_with_duration(
         clean_tid,
         kind,
         &voice_url,
@@ -5708,6 +5984,7 @@ pub async fn send_voice_bytes_with_duration(
         client_id,
         &session.imei,
     );
+    attach_ttl(&mut forward_body, safe_ttl);
     let params = session.encoded_params(&forward_body)?;
     let form_body = format!("params={params}");
 
@@ -5793,6 +6070,7 @@ pub async fn send_voice_bytes_with_duration(
         },
         attachment_name: Some("voice.m4a".into()),
         duration_ms: duration_ms.filter(|&d| d > 0),
+        ttl_ms: safe_ttl,
         ..Default::default()
     })
 }
@@ -5892,9 +6170,39 @@ pub async fn send_video_file_with_progress<F>(
 where
     F: Fn(u64, u64, &str) + Send + Sync,
 {
+    send_video_file_with_progress_and_ttl(
+        session,
+        thread_id,
+        kind,
+        path,
+        file_name,
+        meta,
+        0,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_video_file_with_progress_and_ttl<F>(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    path: &Path,
+    file_name: &str,
+    meta: VideoSendMeta,
+    ttl_ms: i64,
+    cancel: Option<Arc<AtomicBool>>,
+    on_progress: F,
+) -> Result<MessageDto>
+where
+    F: Fn(u64, u64, &str) + Send + Sync,
+{
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
+    let safe_ttl = ttl_ms.max(0);
     if is_upload_cancelled(cancel.as_deref()) {
         anyhow::bail!(UPLOAD_CANCELLED_ERR);
     }
@@ -6105,7 +6413,7 @@ where
         }
     }
 
-    let (forward_ep, forward_body) = build_video_forward_payload(
+    let (forward_ep, mut forward_body) = build_video_forward_payload(
         clean_tid,
         kind,
         &video_url,
@@ -6118,6 +6426,7 @@ where
         client_id,
         &session.imei,
     );
+    attach_ttl(&mut forward_body, safe_ttl);
     let params = session.encoded_params(&forward_body)?;
     let form_body = format!("params={params}");
 
@@ -6217,6 +6526,7 @@ where
         } else {
             Some(final_thumb_url)
         },
+        ttl_ms: safe_ttl,
         ..Default::default()
     })
 }
@@ -6415,9 +6725,37 @@ pub async fn send_link_message_with_styles(
     urgency: u8,
     text_styles: Option<&[TextStyleSpanDto]>,
 ) -> Result<MessageDto> {
+    send_link_message_with_styles_and_ttl(
+        session,
+        thread_id,
+        kind,
+        text,
+        preview,
+        mentions,
+        urgency,
+        text_styles,
+        0,
+    )
+    .await
+}
+
+/// Send a rich link message with optional `textProperties` (`styles`) and disappearing-message `ttl_ms`.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_link_message_with_styles_and_ttl(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    text: &str,
+    preview: &LinkPreviewDto,
+    mentions: &[OutgoingMention],
+    urgency: u8,
+    text_styles: Option<&[TextStyleSpanDto]>,
+    ttl_ms: i64,
+) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
+    let safe_ttl = ttl_ms.max(0);
     let client_id = next_client_id();
     let is_group = kind == ThreadKind::Group;
     let clean_mentions = sanitize_outgoing_mentions(text, mentions);
@@ -6457,7 +6795,7 @@ pub async fn send_link_message_with_styles(
             session.common_params()
         )
     };
-    let body = build_link_message_body(
+    let mut body = build_link_message_body(
         thread_id,
         is_group,
         &msg_text,
@@ -6469,6 +6807,7 @@ pub async fn send_link_message_with_styles(
         clean_urgency,
         text_properties.as_deref(),
     );
+    attach_ttl(&mut body, safe_ttl);
     let params = session.encoded_params(&body)?;
     let raw = session.post_form(&url, format!("params={params}")).await?;
     let dec = session.maybe_decrypt(raw, session.session_key_bytes());
@@ -6517,6 +6856,7 @@ pub async fn send_link_message_with_styles(
             Some(preview.thumb.clone())
         },
         text_styles: preserved_styles,
+        ttl_ms: safe_ttl,
         ..Default::default()
     })
 }
@@ -6773,7 +7113,9 @@ async fn forward_text_sticker_or_link_single(
     target_thread_id: &str,
     target_kind: ThreadKind,
     msg: &MessageDto,
+    ttl_ms: i64,
 ) -> Result<MessageDto> {
+    let safe_ttl = ttl_ms.max(0);
     let mt = msg.msg_type.trim().to_ascii_lowercase();
     if matches!(mt.as_str(), "chat.sticker" | "sticker" | "4" | "13" | "35" | "36")
         || mt.contains("sticker")
@@ -6782,13 +7124,14 @@ async fn forward_text_sticker_or_link_single(
             msg.attachment_name.as_deref(),
             msg.attachment_url.as_deref(),
         ) {
-            return send_sticker(
+            return send_sticker_with_ttl(
                 session,
                 target_thread_id,
                 target_kind,
                 sid.max(0) as u64,
                 cid.max(0) as u64,
                 stype.max(0) as u64,
+                safe_ttl,
             )
             .await;
         }
@@ -6816,7 +7159,7 @@ async fn forward_text_sticker_or_link_single(
                 link_type: 0,
                 media_json: String::new(),
             };
-            return send_link_message(
+            return send_link_message_with_styles_and_ttl(
                 session,
                 target_thread_id,
                 target_kind,
@@ -6824,12 +7167,24 @@ async fn forward_text_sticker_or_link_single(
                 &preview,
                 &[],
                 0,
+                None,
+                safe_ttl,
             )
             .await;
         }
     }
     if !msg.text.trim().is_empty() {
-        return send_text(session, target_thread_id, target_kind, &msg.text).await;
+        return send_text_with_styles_and_ttl(
+            session,
+            target_thread_id,
+            target_kind,
+            &msg.text,
+            &[],
+            0,
+            None,
+            safe_ttl,
+        )
+        .await;
     }
     anyhow::bail!("Tin nhắn không hỗ trợ chuyển tiếp trực tiếp qua máy chủ")
 }
@@ -6841,16 +7196,27 @@ pub async fn forward_message_native(
     target_kind: ThreadKind,
     msg: &MessageDto,
 ) -> Result<MessageDto> {
+    forward_message_native_with_ttl(session, target_thread_id, target_kind, msg, 0).await
+}
+
+pub async fn forward_message_native_with_ttl(
+    session: &Session,
+    target_thread_id: &str,
+    target_kind: ThreadKind,
+    msg: &MessageDto,
+    ttl_ms: i64,
+) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
+    let safe_ttl = ttl_ms.max(0);
     let Some((msg_type_code, msg_info)) = build_native_forward_msg_type_and_info(msg) else {
         anyhow::bail!("Tin nhắn không hỗ trợ chuyển tiếp trực tiếp qua máy chủ");
     };
     let client_id = next_client_id();
     let is_group = target_kind == ThreadKind::Group;
     let mut body = Map::new();
-    body.insert("ttl".into(), json!(0));
+    body.insert("ttl".into(), json!(safe_ttl));
     body.insert("msgType".into(), json!(msg_type_code));
     body.insert("zsource".into(), json!(-1));
     body.insert("clientId".into(), json!(client_id.to_string()));
@@ -6902,6 +7268,7 @@ pub async fn forward_message_native(
                             attachment_name: msg.attachment_name.clone(),
                             duration_ms: msg.duration_ms,
                             thumb_url: msg.thumb_url.clone(),
+                            ttl_ms: safe_ttl,
                             ..Default::default()
                         });
                     }
@@ -6938,6 +7305,18 @@ pub async fn mforward_message_native(
     targets: &[(String, ThreadKind)],
     msg: &MessageDto,
 ) -> Result<Vec<(String, Result<MessageDto>)>> {
+    let targets_with_ttl: Vec<(String, ThreadKind, i64)> = targets
+        .iter()
+        .map(|(tid, kind)| (tid.clone(), *kind, 0))
+        .collect();
+    mforward_message_native_with_ttls(session, &targets_with_ttl, msg).await
+}
+
+pub async fn mforward_message_native_with_ttls(
+    session: &Session,
+    targets: &[(String, ThreadKind, i64)],
+    msg: &MessageDto,
+) -> Result<Vec<(String, Result<MessageDto>)>> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
@@ -6948,26 +7327,28 @@ pub async fn mforward_message_native(
     //    or direct `send_text`/`send_sticker`/`send_link_message` for single target / per-target fallback.
     if let Some((multi_msg_type, msg_info)) = build_multi_forward_msg_type_and_info(msg) {
         if targets.len() <= 1 {
-            for (tid, kind) in targets {
-                let res = forward_text_sticker_or_link_single(session, tid, *kind, msg).await;
+            for (tid, kind, ttl_ms) in targets {
+                let res =
+                    forward_text_sticker_or_link_single(session, tid, *kind, msg, *ttl_ms).await;
                 results.push((tid.clone(), res));
             }
             return Ok(results);
         }
 
-        let mut direct_targets: Vec<(String, ThreadKind, u64)> = Vec::new();
-        let mut group_targets: Vec<(String, ThreadKind, u64)> = Vec::new();
-        for (tid, kind) in targets {
+        let mut direct_targets: Vec<(String, ThreadKind, u64, i64)> = Vec::new();
+        let mut group_targets: Vec<(String, ThreadKind, u64, i64)> = Vec::new();
+        for (tid, kind, ttl_ms) in targets {
             let cid = next_client_id();
+            let safe_ttl = (*ttl_ms).max(0);
             if *kind == ThreadKind::Group {
-                group_targets.push((tid.clone(), *kind, cid));
+                group_targets.push((tid.clone(), *kind, cid, safe_ttl));
             } else {
-                direct_targets.push((tid.clone(), *kind, cid));
+                direct_targets.push((tid.clone(), *kind, cid, safe_ttl));
             }
         }
 
         let hosts = file_candidate_hosts(session);
-        let mforward_batch = |is_group: bool, batch: Vec<(String, ThreadKind, u64)>| {
+        let mforward_batch = |is_group: bool, batch: Vec<(String, ThreadKind, u64, i64)>| {
             let hosts = hosts.clone();
             let msg_info_str = msg_info.to_string();
             async move {
@@ -6976,8 +7357,10 @@ pub async fn mforward_message_native(
                     return Ok(out);
                 }
                 if batch.len() == 1 {
-                    let (tid, kind, _) = &batch[0];
-                    let res = forward_text_sticker_or_link_single(session, tid, *kind, msg).await;
+                    let (tid, kind, _, ttl_ms) = &batch[0];
+                    let res =
+                        forward_text_sticker_or_link_single(session, tid, *kind, msg, *ttl_ms)
+                            .await;
                     out.push((tid.clone(), res));
                     return Ok(out);
                 }
@@ -6990,12 +7373,12 @@ pub async fn mforward_message_native(
                 let ep = if is_group {
                     let grids: Vec<Value> = batch
                         .iter()
-                        .map(|(tid, _, cid)| {
+                        .map(|(tid, _, cid, ttl_ms)| {
                             json!({
                                 "grid": clean_group_id(tid),
                                 "clientId": cid.to_string(),
                                 "visibility": 0,
-                                "ttl": 0,
+                                "ttl": *ttl_ms,
                             })
                         })
                         .collect();
@@ -7004,11 +7387,11 @@ pub async fn mforward_message_native(
                 } else {
                     let to_ids: Vec<Value> = batch
                         .iter()
-                        .map(|(tid, _, cid)| {
+                        .map(|(tid, _, cid, ttl_ms)| {
                             json!({
                                 "toUid": tid.trim(),
                                 "clientId": cid.to_string(),
-                                "ttl": 0,
+                                "ttl": *ttl_ms,
                             })
                         })
                         .collect();
@@ -7070,7 +7453,7 @@ pub async fn mforward_message_native(
                 if let Some(exp) = expired_err {
                     return Err(exp);
                 }
-                for (tid, kind, cid) in batch {
+                for (tid, kind, cid, ttl_ms) in batch {
                     let matched_msg_id = success_maps.as_ref().and_then(|(by_cid, by_tid)| {
                         by_cid
                             .get(&cid.to_string())
@@ -7099,11 +7482,14 @@ pub async fn mforward_message_native(
                                 attachment_name: msg.attachment_name.clone(),
                                 duration_ms: msg.duration_ms,
                                 thumb_url: msg.thumb_url.clone(),
+                                ttl_ms,
                                 ..Default::default()
                             }),
                         ));
                     } else {
-                        let res = forward_text_sticker_or_link_single(session, &tid, kind, msg).await;
+                        let res =
+                            forward_text_sticker_or_link_single(session, &tid, kind, msg, ttl_ms)
+                                .await;
                         out.push((tid, res));
                     }
                 }
@@ -7118,8 +7504,8 @@ pub async fn mforward_message_native(
 
     // 2. Media types (FILE=1, PHOTO=2, VOICE=3, GIF=4, VIDEO=5): dispatch via `/api/{message,group}/forward`.
     if build_native_forward_msg_type_and_info(msg).is_some() {
-        for (tid, kind) in targets {
-            let res = forward_message_native(session, tid, *kind, msg).await;
+        for (tid, kind, ttl_ms) in targets {
+            let res = forward_message_native_with_ttl(session, tid, *kind, msg, *ttl_ms).await;
             results.push((tid.clone(), res));
         }
         return Ok(results);
@@ -9486,5 +9872,101 @@ mod tests {
             None,
         );
         assert!(grp_link_plain.get("textProperties").is_none());
+    }
+
+    #[test]
+    fn outgoing_ttl_and_quote_qmsg_ttl_injection() {
+        let mut dm_body = json!({ "message": "hi", "toId": "u-1" });
+        attach_ttl(&mut dm_body, 86_400_000);
+        assert_eq!(dm_body["ttl"], 86_400_000);
+
+        let mut zero_body = json!({ "message": "hi" });
+        attach_ttl(&mut zero_body, -50);
+        assert_eq!(zero_body["ttl"], 0);
+
+        let quoted_with_ttl = MessageDto {
+            msg_id: "900111".into(),
+            cli_msg_id: Some("1765000001000".into()),
+            thread_id: "u-200".into(),
+            sender_id: "u-200".into(),
+            sender_name: "An".into(),
+            text: "Tin tự xóa".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_765_000_001_000,
+            ttl_ms: 86_400_000,
+            ..Default::default()
+        };
+        let (dm_ep, mut dm_q) = build_quote_request_body_with_options(
+            "u-100",
+            "imei-1",
+            "u-200",
+            ThreadKind::Direct,
+            "Trả lời",
+            &quoted_with_ttl,
+            None,
+            None,
+            None,
+            1_765_000_002_000,
+            0,
+            None,
+        );
+        attach_ttl(&mut dm_q, 604_800_000);
+        assert_eq!(dm_ep, "/api/message/quote");
+        assert_eq!(dm_q["qmsgTTL"], 86_400_000);
+        assert_eq!(dm_q["ttl"], 604_800_000);
+
+        let (grp_ep, mut grp_q) = build_quote_request_body_with_options(
+            "u-100",
+            "imei-1",
+            "g9001",
+            ThreadKind::Group,
+            "Trả lời nhóm",
+            &quoted_with_ttl,
+            None,
+            None,
+            None,
+            1_765_000_003_000,
+            0,
+            None,
+        );
+        attach_ttl(&mut grp_q, 3_600_000);
+        assert_eq!(grp_ep, "/api/group/quote");
+        assert_eq!(grp_q["qmsgTTL"], 86_400_000);
+        assert_eq!(grp_q["ttl"], 3_600_000);
+
+        // Contact card payload injects TTL for both DM and Group and clamps negative values to 0.
+        let dm_card = build_contact_card_body(
+            "u-200",
+            ThreadKind::Direct,
+            1_765_000_004_000,
+            r#"{"contactUid":"u-300"}"#,
+            "imei-1",
+            86_400_000,
+        );
+        assert_eq!(dm_card["ttl"], 86_400_000);
+        assert_eq!(dm_card["msgType"], 6);
+        assert_eq!(dm_card["toId"], "u-200");
+
+        let grp_card = build_contact_card_body(
+            "g9001",
+            ThreadKind::Group,
+            1_765_000_005_000,
+            r#"{"contactUid":"u-300"}"#,
+            "imei-1",
+            604_800_000,
+        );
+        assert_eq!(grp_card["ttl"], 604_800_000);
+        assert_eq!(grp_card["grid"], "9001");
+        assert_eq!(grp_card["visibility"], 0);
+
+        let clamped_card = build_contact_card_body(
+            "u-200",
+            ThreadKind::Direct,
+            1_765_000_006_000,
+            r#"{"contactUid":"u-300"}"#,
+            "imei-1",
+            -100,
+        );
+        assert_eq!(clamped_card["ttl"], 0);
     }
 }

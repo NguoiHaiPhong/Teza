@@ -3115,6 +3115,7 @@ mod tests {
                 is_archived: false,
                 is_hidden: false,
                 is_low_priority: false,
+                ttl_ms: 0,
             },
             ThreadDto {
                 id: "g_ops".into(),
@@ -3134,6 +3135,7 @@ mod tests {
                 is_archived: false,
                 is_hidden: false,
                 is_low_priority: false,
+                ttl_ms: 0,
             },
             ThreadDto {
                 id: "u_secret".into(),
@@ -3153,6 +3155,7 @@ mod tests {
                 is_archived: false,
                 is_hidden: false,
                 is_low_priority: false,
+                ttl_ms: 0,
             },
         ] {
             store.upsert_thread(&thread).unwrap();

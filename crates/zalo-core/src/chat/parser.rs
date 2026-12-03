@@ -1,12 +1,14 @@
 //! Parsing Zalo thread/message JSON payloads and WebSocket events into clean DTOs.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::chat::{
     sanitize_text_styles, BoardUpdatedDto, MessageDto, MessageMention, PollDto, PollOptionDto,
-    PresenceUpdatedDto, QuoteRef, ReactionSummary, TextStyleSpanDto, ThreadDto, ThreadKind,
-    TypingEventDto,
+    PresenceUpdatedDto, QuickMessageItemDto, QuoteRef, ReactionSummary, TextStyleSpanDto,
+    ThreadDto, ThreadKind, TypingEventDto,
 };
 use crate::socket::{
     WsEvent, CMD_AUTHEN, CMD_CLEAR_UNREAD_1_1, CMD_CLEAR_UNREAD_GROUP, CMD_CTRL_ACTION,
@@ -157,6 +159,26 @@ pub enum WsParsedAction {
     },
     PhotoUploadDone(PhotoUploadDoneEvent),
     VoiceUploadDone(VoiceUploadDoneEvent),
+    QuickMessageSync {
+        act: String,
+        items: Vec<QuickMessageItemDto>,
+        deleted_ids: Vec<i64>,
+        version: Option<i64>,
+    },
+    ThreadTtlUpdated {
+        thread_id: String,
+        is_group: bool,
+        ttl_ms: i64,
+        ts: i64,
+        is_msg_info: bool,
+    },
+    SelfProfileUpdated {
+        act: String,
+        status: Option<String>,
+    },
+    PrivacySettingsUpdated {
+        updates: HashMap<String, i32>,
+    },
 }
 
 pub fn pick_str(v: &Value, keys: &[&str]) -> Option<String> {
@@ -315,6 +337,7 @@ pub fn parse_friend_thread(v: &Value) -> Option<ThreadDto> {
         is_archived: false,
         is_hidden: false,
         is_low_priority: false,
+        ttl_ms: 0,
     })
 }
 
@@ -3498,6 +3521,12 @@ pub fn parse_chat_message(
         }
     });
 
+    let ttl_ms = it
+        .get("ttl")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+        .map(|n| n.max(0))
+        .unwrap_or(0);
+
     if !is_tombstone && is_e2ee_message_payload(it, &msg_type) {
         return Some(MessageDto {
             msg_id,
@@ -3522,6 +3551,7 @@ pub fn parse_chat_message(
             thumb_url: None,
             reaction_actors: Vec::new(),
             text_styles: None,
+            ttl_ms,
         });
     }
 
@@ -3575,6 +3605,7 @@ pub fn parse_chat_message(
         thumb_url,
         reaction_actors: Vec::new(),
         text_styles,
+        ttl_ms,
     })
 }
 
@@ -6241,6 +6272,208 @@ fn parse_thread_sync_control_event(
     }
 }
 
+fn parse_quick_message_control_events(
+    sub_act: &str,
+    data_node: &Value,
+    outer_item: &Value,
+    out: &mut Vec<WsParsedAction>,
+) {
+    let entries: Vec<&Value> = if let Some(arr) = data_node.as_array() {
+        arr.iter().collect()
+    } else if let Some(arr) = outer_item.get("data").and_then(Value::as_array) {
+        arr.iter().collect()
+    } else {
+        vec![data_node]
+    };
+
+    for entry in entries {
+        let act = entry
+            .get("act")
+            .or_else(|| entry.get("action"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sub_act.trim().to_ascii_lowercase());
+        if !matches!(act.as_str(), "create" | "update" | "delete") {
+            continue;
+        }
+        let nested = entry.get("data").map(unwrap_json_value);
+        let payload = nested
+            .as_ref()
+            .filter(|v| v.is_object() || v.is_array())
+            .unwrap_or(entry);
+        let version = payload
+            .get("version")
+            .or_else(|| entry.get("version"))
+            .and_then(parse_json_i64);
+
+        if act == "delete" {
+            let mut deleted_ids = Vec::new();
+            for key in ["items", "itemIds", "item_ids", "ids"] {
+                if let Some(arr) = payload
+                    .get(key)
+                    .map(unwrap_json_value)
+                    .and_then(|v| v.as_array().cloned())
+                {
+                    for el in arr {
+                        let id_opt = parse_json_i64(&el).or_else(|| {
+                            el.get("id")
+                                .or_else(|| el.get("itemId"))
+                                .and_then(parse_json_i64)
+                        });
+                        if let Some(id) = id_opt.filter(|&v| v > 0) {
+                            if !deleted_ids.contains(&id) {
+                                deleted_ids.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+            if !deleted_ids.is_empty() || version.is_some() {
+                out.push(WsParsedAction::QuickMessageSync {
+                    act,
+                    items: Vec::new(),
+                    deleted_ids,
+                    version,
+                });
+            }
+        } else {
+            let mut items = Vec::new();
+            if let Some(arr) = payload
+                .get("items")
+                .map(unwrap_json_value)
+                .and_then(|v| v.as_array().cloned())
+            {
+                for el in arr {
+                    if let Some(item) = crate::chat::quick_messages::parse_quick_message_item(&el) {
+                        items.push(item);
+                    }
+                }
+            } else if let Some(single) = payload.get("item").and_then(unwrap_json_object) {
+                if let Some(item) = crate::chat::quick_messages::parse_quick_message_item(&single) {
+                    items.push(item);
+                }
+            } else if let Some(item) = crate::chat::quick_messages::parse_quick_message_item(payload) {
+                items.push(item);
+            }
+            if !items.is_empty() || version.is_some() {
+                out.push(WsParsedAction::QuickMessageSync {
+                    act,
+                    items,
+                    deleted_ids: Vec::new(),
+                    version,
+                });
+            }
+        }
+    }
+}
+
+fn parse_conv_settings_control_events(
+    sub_act: &str,
+    data_node: &Value,
+    outer_item: &Value,
+    out: &mut Vec<WsParsedAction>,
+) {
+    let entries: Vec<&Value> = if let Some(arr) = data_node.as_array() {
+        arr.iter().collect()
+    } else if let Some(arr) = outer_item.get("data").and_then(Value::as_array) {
+        arr.iter().collect()
+    } else {
+        vec![data_node]
+    };
+
+    for entry in entries {
+        let act = entry
+            .get("act")
+            .or_else(|| entry.get("action"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sub_act.trim().to_ascii_lowercase());
+        if act != "update_ttl" {
+            continue;
+        }
+        let nested = entry.get("data").and_then(unwrap_json_object);
+        let payload = nested.as_ref().unwrap_or(entry);
+        let Some(raw_tid) = pick_str(
+            payload,
+            &["threadId", "thread_id", "destId", "dest_id", "convId", "grid"],
+        ) else {
+            continue;
+        };
+        let is_group = payload
+            .get("isGroup")
+            .or_else(|| payload.get("is_group"))
+            .map(value_as_bool_flag)
+            .unwrap_or_else(|| raw_tid.starts_with('g') || raw_tid.starts_with("group_"));
+        let thread_id = if is_group {
+            clean_group_id(&raw_tid).trim().to_string()
+        } else {
+            raw_tid.trim().to_string()
+        };
+        if thread_id.is_empty() || thread_id == "0" {
+            continue;
+        }
+        let ttl_ms = payload
+            .get("ttl")
+            .and_then(parse_json_i64)
+            .unwrap_or(0)
+            .max(0);
+        let ts = payload
+            .get("ts")
+            .and_then(parse_json_i64)
+            .map(normalize_ts_ms)
+            .unwrap_or(0);
+        let is_msg_info = payload
+            .get("isMsgInfo")
+            .or_else(|| payload.get("is_msg_info"))
+            .map(value_as_bool_flag)
+            .unwrap_or(false);
+        out.push(WsParsedAction::ThreadTtlUpdated {
+            thread_id,
+            is_group,
+            ttl_ms,
+            ts,
+            is_msg_info,
+        });
+    }
+}
+
+fn parse_my_settings_control_events(
+    data_node: &Value,
+    outer_item: &Value,
+    out: &mut Vec<WsParsedAction>,
+) {
+    let entries: Vec<&Value> = if let Some(arr) = data_node.as_array() {
+        arr.iter().collect()
+    } else if let Some(arr) = outer_item.get("data").and_then(Value::as_array) {
+        arr.iter().collect()
+    } else {
+        vec![data_node]
+    };
+
+    let mut merged: HashMap<String, i32> = HashMap::new();
+    for entry in entries {
+        let nested = entry.get("data").and_then(unwrap_json_object);
+        let payload = nested.as_ref().unwrap_or(entry);
+        if let Some(obj) = payload.as_object() {
+            for (k, v) in obj {
+                if matches!(k.as_str(), "act" | "action" | "act_type" | "ts" | "type") {
+                    continue;
+                }
+                if let Some(n) = parse_json_i64(v) {
+                    merged.insert(k.clone(), n as i32);
+                } else if let Some(b) = v.as_bool() {
+                    merged.insert(k.clone(), if b { 1 } else { 0 });
+                }
+            }
+        }
+    }
+    if !merged.is_empty() {
+        out.push(WsParsedAction::PrivacySettingsUpdated { updates: merged });
+    }
+}
+
 fn collect_controls_from_node(
     node: &Value,
     my_uid: &str,
@@ -6284,6 +6517,18 @@ fn collect_controls_from_node(
             continue;
         }
         let (act_type, sub_act, data_node) = extract_control_act_and_data(item);
+        if act_type == "quick_message" {
+            parse_quick_message_control_events(&sub_act, &data_node, item, out);
+            continue;
+        }
+        if act_type == "conv_settings" {
+            parse_conv_settings_control_events(&sub_act, &data_node, item, out);
+            continue;
+        }
+        if act_type == "my_settings" {
+            parse_my_settings_control_events(&data_node, item, out);
+            continue;
+        }
         if let Some(poll_action) =
             parse_poll_control_event(&act_type, &sub_act, &data_node, item)
         {
@@ -6341,16 +6586,33 @@ fn collect_controls_from_node(
                     .and_then(Value::as_str)
                     .unwrap_or("")
             };
-            if matches!(
-                resolved_profile_sub.trim().to_ascii_lowercase().as_str(),
-                "online_status" | "mode"
-            ) {
+            let sub_low = resolved_profile_sub.trim().to_ascii_lowercase();
+            if matches!(sub_low.as_str(), "online_status" | "mode") {
                 if let Some(presence_action) =
                     parse_profile_presence_control_event(&sub_act, &data_node, my_uid)
                 {
                     out.push(presence_action);
                 }
                 continue;
+            }
+            if matches!(sub_low.as_str(), "update" | "update_status") {
+                let nested = data_node.get("data").and_then(unwrap_json_object);
+                let node = nested.as_ref().unwrap_or(&data_node);
+                let explicit_uid = pick_str(node, &["uid", "userId", "friendId", "fromUid", "id"])
+                    .map(|s| clean_bare_uid(&s))
+                    .filter(|s| !s.is_empty() && s != "0");
+                let is_self_target = match explicit_uid.as_deref() {
+                    None => true,
+                    Some(uid) => !my_uid.is_empty() && is_self_uid(uid, my_uid),
+                };
+                if is_self_target {
+                    let status = pick_str(node, &["status", "bio"]);
+                    out.push(WsParsedAction::SelfProfileUpdated {
+                        act: sub_low,
+                        status,
+                    });
+                    continue;
+                }
             }
         }
         if matches!(
@@ -10688,5 +10950,155 @@ mod tests {
             WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
                 if thread_id == "s2m-999" && kind == "reminder" && action == "remind_reminder11" && topic_id.as_deref() == Some("oo-cloud")
         ));
+    }
+
+    #[test]
+    fn parse_incoming_message_ttl_and_cmd601_phase3_events() {
+        // 1. Incoming chat message carries `ttl` in milliseconds into `MessageDto.ttl_ms`
+        let msg_ev = WsEvent {
+            cmd: 501,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "msgs": [{
+                        "msgId": "8001001",
+                        "cliMsgId": "1765000001000",
+                        "uidFrom": "200200",
+                        "idTo": "999",
+                        "dName": "Lan",
+                        "content": "Tin tự xóa sau 1 ngày",
+                        "msgType": "webchat",
+                        "ts": "1765000001000",
+                        "ttl": 86_400_000
+                    }]
+                }
+            }),
+        };
+        let msg_actions = parse_ws_event(&msg_ev, "999", "s2m-999");
+        assert!(msg_actions.iter().any(|a| matches!(
+            a,
+            WsParsedAction::Message(m) if m.msg_id == "8001001" && m.ttl_ms == 86_400_000
+        )));
+
+        // 2. WS cmd=601 `quick_message`, `conv_settings` (`update_ttl`), `profile`, and `my_settings`
+        let ctrl_ev = WsEvent {
+            cmd: 601,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "controls": [
+                        {
+                            "content": {
+                                "act_type": "quick_message",
+                                "act": "create",
+                                "data": {
+                                    "version": 9,
+                                    "items": [{
+                                        "id": 42,
+                                        "keyword": "/hello",
+                                        "type": 0,
+                                        "createdTime": 1_765_000_010_000_i64,
+                                        "lastModified": 1_765_000_010_000_i64,
+                                        "message": { "title": "Xin chào!", "params": "" }
+                                    }]
+                                }
+                            }
+                        },
+                        {
+                            "content": {
+                                "act_type": "quick_message",
+                                "act": "delete",
+                                "data": {
+                                    "version": 10,
+                                    "itemIds": [42]
+                                }
+                            }
+                        },
+                        {
+                            "content": {
+                                "act_type": "conv_settings",
+                                "act": "update_ttl",
+                                "data": {
+                                    "threadId": "200200",
+                                    "isGroup": 0,
+                                    "ttl": 604_800_000
+                                }
+                            }
+                        },
+                        {
+                            "content": {
+                                "act_type": "conv_settings",
+                                "act": "update_ttl",
+                                "data": {
+                                    "threadId": "554433",
+                                    "isGroup": 1,
+                                    "ttl": 3_600_000
+                                }
+                            }
+                        },
+                        {
+                            "content": {
+                                "act_type": "profile",
+                                "act": "update_status",
+                                "data": { "status": "Đang họp" }
+                            }
+                        },
+                        {
+                            "content": {
+                                "act_type": "my_settings",
+                                "act": "update",
+                                "data": {
+                                    "show_online_status": 0,
+                                    "receive_message": 2
+                                }
+                            }
+                        }
+                    ]
+                }
+            }),
+        };
+
+        let ctrl_actions = parse_ws_event(&ctrl_ev, "999", "s2m-999");
+        assert!(ctrl_actions.iter().any(|a| matches!(
+            a,
+            WsParsedAction::QuickMessageSync { act, items, deleted_ids, version }
+                if act == "create"
+                    && *version == Some(9)
+                    && items.len() == 1
+                    && items[0].id == 42
+                    && items[0].keyword == "hello"
+                    && deleted_ids.is_empty()
+        )));
+        assert!(ctrl_actions.iter().any(|a| matches!(
+            a,
+            WsParsedAction::QuickMessageSync { act, items, deleted_ids, version }
+                if act == "delete"
+                    && *version == Some(10)
+                    && items.is_empty()
+                    && deleted_ids == &vec![42]
+        )));
+        assert!(ctrl_actions.iter().any(|a| matches!(
+            a,
+            WsParsedAction::ThreadTtlUpdated { thread_id, is_group, ttl_ms, .. }
+                if thread_id == "200200" && !*is_group && *ttl_ms == 604_800_000
+        )));
+        assert!(ctrl_actions.iter().any(|a| matches!(
+            a,
+            WsParsedAction::ThreadTtlUpdated { thread_id, is_group, ttl_ms, .. }
+                if thread_id == "554433" && *is_group && *ttl_ms == 3_600_000
+        )));
+        assert!(ctrl_actions.iter().any(|a| matches!(
+            a,
+            WsParsedAction::SelfProfileUpdated { act, status }
+                if act == "update_status" && status.as_deref() == Some("Đang họp")
+        )));
+        assert!(ctrl_actions.iter().any(|a| matches!(
+            a,
+            WsParsedAction::PrivacySettingsUpdated { updates }
+                if updates.get("show_online_status") == Some(&0)
+                    && updates.get("receive_message") == Some(&2)
+        )));
     }
 }

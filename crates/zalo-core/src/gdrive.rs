@@ -4465,6 +4465,7 @@ mod tests {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
         })
@@ -5531,6 +5532,7 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             })
@@ -5551,6 +5553,7 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             })
@@ -5998,6 +6001,7 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            ttl_ms: 0,
             original_name: String::new(),
             alias: String::new(),
             }],
