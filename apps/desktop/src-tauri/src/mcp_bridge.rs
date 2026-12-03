@@ -45,7 +45,9 @@ use crate::miniapps::drivers::{
     encode_zalo_approval_message, GroupAdminRoleSet, SharedFolderDriver,
 };
 use crate::miniapps::manifest::MiniAppPermission;
-use crate::miniapps::package::{load_miniapp_from_dir, unpack_teza_app_bytes_to_dir};
+use crate::miniapps::package::{
+    load_miniapp_from_dir, unpack_teza_app_bytes_to_dir, verify_sha256_hex,
+};
 use crate::miniapps::sdk_assets::SDK_SPEC_MARKDOWN;
 use crate::scheduler::SchedulerHandle;
 use zalo_core::ai::{
@@ -6871,6 +6873,34 @@ async fn tool_miniapp_pack_and_install(
     ))
 }
 
+fn ensure_mcp_group_submit_allowed(
+    store: &MessageStore,
+    group_id: &str,
+    app_id: &str,
+    version: &str,
+    new_sha256: &str,
+    is_admin: bool,
+) -> Result<(), String> {
+    if let Some(existing) = store
+        .get_miniapp_group_binding(group_id, app_id, version)
+        .map_err(|e| e.to_string())?
+    {
+        if existing.status == MINIAPP_BINDING_APPROVED {
+            if !verify_sha256_hex(&existing.sha256, new_sha256) {
+                return Err(format!(
+                    "Không thể ghi đè gói Mini App nhóm đã duyệt '{app_id}@{version}' bằng mã SHA-256 khác; vui lòng tăng version hoặc gỡ bản cũ trước."
+                ));
+            }
+            if !is_admin {
+                return Err(format!(
+                    "Phiên bản '{app_id}@{version}' đã được Trưởng/Phó nhóm duyệt; thành viên không thể thay thế bản đã duyệt."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn tool_miniapp_submit_to_group(
     args: &Value,
     session_id: &str,
@@ -6961,6 +6991,26 @@ async fn tool_miniapp_submit_to_group(
         MINIAPP_BINDING_PENDING
     };
 
+    // P0-1: Check SHA-256 immutability on existing approved binding BEFORE approval dialog & BEFORE disk write!
+    {
+        let store = ctx.deps.store.lock().await;
+        ensure_mcp_group_submit_allowed(
+            &store,
+            &group_id,
+            &packed.manifest.id,
+            &packed.manifest.version,
+            &packed.sha256,
+            is_admin,
+        )
+        .map_err(|e| {
+            (
+                "blocked".into(),
+                format!("Chặn ghi đè bản đã duyệt {}@{}", packed.manifest.id, packed.manifest.version),
+                e,
+            )
+        })?;
+    }
+
     let perms: Vec<String> = packed
         .manifest
         .permissions
@@ -7015,6 +7065,20 @@ async fn tool_miniapp_submit_to_group(
         .join("groups")
         .join(&group_id)
         .join(format!("{}_{}.teza-app", packed.manifest.id, packed.manifest.version));
+
+    // P0-1 (TOCTOU defense): Re-verify approved binding immutability right before writing to disk/NAS.
+    {
+        let store = ctx.deps.store.lock().await;
+        ensure_mcp_group_submit_allowed(
+            &store,
+            &group_id,
+            &packed.manifest.id,
+            &packed.manifest.version,
+            &packed.sha256,
+            is_admin,
+        )
+        .map_err(|e| (decision.audit_str().into(), summary.clone(), e))?;
+    }
 
     let pkg_path_c = pkg_path.clone();
     let archive_c = archive_bytes.clone();
@@ -9391,6 +9455,68 @@ mod tests {
             assert_eq!(binding.status, MINIAPP_BINDING_PENDING);
             assert!(binding.approved_by.is_empty());
         }
+
+        // 6. P0-1 regression: approve the binding, then mutate draft `app.js` (same version 1.0.0)
+        //    and call `miniapp_submit_to_group` -> MUST reject BEFORE overwriting the approved `.teza-app` on disk!
+        let approved_pkg_path = root
+            .join("miniapps")
+            .join("packages")
+            .join("groups")
+            .join("g_team_01")
+            .join("vn.teza.ai-test-app_1.0.0.teza-app");
+        let approved_bytes_before = std::fs::read(&approved_pkg_path).unwrap();
+        {
+            let store = store_arc.lock().await;
+            store
+                .approve_miniapp_group_binding(
+                    "g_team_01",
+                    "vn.teza.ai-test-app",
+                    "1.0.0",
+                    sub_json["sha256"].as_str().unwrap(),
+                    "u_group_owner",
+                )
+                .unwrap();
+        }
+        let (_, mutate_resp) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "miniapp_write_draft_file",
+                    "arguments": {
+                        "draft_id": "ai-demo",
+                        "path": "app.js",
+                        "content": "Teza.ui.toast('TAMPERED', 'warn');"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(mutate_resp["result"].get("isError").is_none());
+
+        let (_, conflict_resp) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "miniapp_submit_to_group",
+                    "arguments": { "draft_id": "ai-demo", "group_id": "g_team_01" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(conflict_resp["result"]["isError"], true);
+        // Verify approved `.teza-app` bytes on disk were NOT touched!
+        assert_eq!(
+            std::fs::read(&approved_pkg_path).unwrap(),
+            approved_bytes_before
+        );
 
         bridge.stop().await;
         let _ = std::fs::remove_dir_all(&root);

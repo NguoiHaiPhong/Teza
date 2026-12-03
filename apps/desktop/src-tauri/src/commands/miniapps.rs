@@ -424,15 +424,22 @@ impl MiniAppManager {
             .any(|s| s.is_draft_preview && s.draft_id.as_deref() == Some(draft_id))
     }
 
-    fn find_active_package_asset(&self, app_id: &str, asset_path: &str) -> Option<Vec<u8>> {
+    fn find_active_installed_session_files(
+        &self,
+        app_id: &str,
+    ) -> Option<Arc<BTreeMap<String, Vec<u8>>>> {
         let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        // Prefer the newest active session for `app_id` carrying verified in-memory files
-        // (supports previewing a new version of an already-installed app cleanly).
+        // Prefer the newest active Installed/GroupPackage session for `app_id` carrying
+        // SHA-256-verified in-memory files (never fall back to unverified disk directories).
         map.values()
-            .filter(|s| s.app_id == app_id)
+            .filter(|s| {
+                matches!(
+                    s.route_kind,
+                    MiniAppSessionRouteKind::Installed | MiniAppSessionRouteKind::GroupPackage
+                ) && s.app_id == app_id
+            })
             .max_by_key(|s| s.created_at_ms)
-            .and_then(|s| s.package_files.as_ref())
-            .and_then(|files| files.get(asset_path).cloned())
+            .and_then(|s| s.package_files.clone())
     }
 
     /// Resolves a `teza-app://` or `http(s)://teza-app.localhost/...` protocol request.
@@ -525,41 +532,50 @@ impl MiniAppManager {
                             "Forbidden: missing or mismatched Mini App session",
                         );
                     };
-                    if let Some(ref files) = session.package_files {
-                        return match files.get(asset_path) {
-                            Some(raw_bytes) => {
-                                let html = String::from_utf8_lossy(raw_bytes);
-                                let injected = inject_html_bootstrap(
-                                    &html,
-                                    &session.channel_token,
-                                    &sdk_script_url,
-                                );
-                                MiniAppProtocolResponse::ok(
-                                    resolve_mime_type(asset_path),
-                                    MINIAPP_HTML_CSP,
-                                    injected.into_bytes(),
-                                )
-                            }
-                            None => MiniAppProtocolResponse::error(404, "Mini App entry not found"),
-                        };
+                    let Some(ref files) = session.package_files else {
+                        return MiniAppProtocolResponse::error(
+                            404,
+                            "Verified Mini App package not loaded",
+                        );
+                    };
+                    match files.get(asset_path) {
+                        Some(raw_bytes) => {
+                            let html = String::from_utf8_lossy(raw_bytes);
+                            let injected = inject_html_bootstrap(
+                                &html,
+                                &session.channel_token,
+                                &sdk_script_url,
+                            );
+                            MiniAppProtocolResponse::ok(
+                                resolve_mime_type(asset_path),
+                                MINIAPP_HTML_CSP,
+                                injected.into_bytes(),
+                            )
+                        }
+                        None => MiniAppProtocolResponse::error(404, "Mini App entry not found"),
                     }
-                    self.resolver
-                        .resolve_request(uri_without_query, Some(&session.channel_token))
                 } else {
-                    if let Some(bytes) = sid
+                    let verified_files = sid
                         .as_deref()
                         .and_then(|s| self.find_matching_session_for_route(Some(s), &parsed.route))
                         .and_then(|s| s.package_files)
-                        .and_then(|files| files.get(asset_path).cloned())
-                        .or_else(|| self.find_active_package_asset(app_id, asset_path))
-                    {
-                        let mime = resolve_mime_type(asset_path);
-                        let csp = build_strict_csp_header(
-                            mime.contains("javascript") || mime.starts_with("text/css"),
+                        .or_else(|| self.find_active_installed_session_files(app_id));
+                    let Some(files) = verified_files else {
+                        return MiniAppProtocolResponse::error(
+                            403,
+                            "Forbidden: Mini App session is not active",
                         );
-                        return MiniAppProtocolResponse::ok(mime, csp, bytes);
+                    };
+                    match files.get(asset_path) {
+                        Some(bytes) => {
+                            let mime = resolve_mime_type(asset_path);
+                            let csp = build_strict_csp_header(
+                                mime.contains("javascript") || mime.starts_with("text/css"),
+                            );
+                            MiniAppProtocolResponse::ok(mime, csp, bytes.clone())
+                        }
+                        None => MiniAppProtocolResponse::error(404, "Mini App asset not found"),
                     }
-                    self.resolver.resolve_request(uri_without_query, None)
                 }
             }
         }
@@ -2175,21 +2191,16 @@ pub(crate) async fn miniapp_rpc(
 
             let hwnd = main_window_hwnd(&app);
             let name_for_dialog = safe_name.clone();
-            let save_target = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>, String> {
-                match file_dialog::pick_save_file(hwnd, &name_for_dialog, Some("csv")) {
-                    Ok(opt) => Ok(opt),
-                    Err(_) => {
-                        // Non-Windows fallback: save safely under Downloads or data dir
-                        let base = std::env::var_os("USERPROFILE")
-                            .or_else(|| std::env::var_os("HOME"))
-                            .map(|h| PathBuf::from(h).join("Downloads"))
-                            .unwrap_or_else(std::env::temp_dir);
-                        Ok(Some(base.join(&name_for_dialog)))
-                    }
+            let save_res =
+                tokio::task::spawn_blocking(move || file_dialog::pick_save_file(hwnd, &name_for_dialog, Some("csv")))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let save_target = match save_res {
+                Ok(opt) => opt,
+                Err(err_msg) => {
+                    return Ok(MiniAppRpcResponseDto::err("EXPORT_CSV_ERROR", err_msg));
                 }
-            })
-            .await
-            .map_err(|e| e.to_string())??;
+            };
 
             let Some(dest_path) = save_target else {
                 return Ok(MiniAppRpcResponseDto::ok(json!({
@@ -2336,9 +2347,9 @@ pub(crate) async fn miniapp_group_set_driver(
         .to_string();
     let hub = hub_url.as_deref().map(str::trim).unwrap_or("").to_string();
 
-    // Enforce admin role when group role metadata is available from Zalo
+    // Fail-closed: MUST verify caller is group creator or deputy admin
     let (_, my_uid, _, admins, _) = resolve_group_context(&state, &gid).await;
-    if !admins.creator_id.is_empty() && !admins.is_admin(&my_uid) {
+    if !admins.is_admin(&my_uid) {
         return Err("Chỉ Trưởng nhóm hoặc Phó nhóm mới có quyền cấu hình Storage Driver.".into());
     }
 
@@ -2396,15 +2407,12 @@ pub(crate) async fn miniapp_group_submit_local(
     .await
     .map_err(|e| e.to_string())??;
 
-    let pkg_path =
-        state
-            .miniapps
-            .group_package_path(&gid, &packed.manifest.id, &packed.manifest.version)?;
-    let pkg_path_clone = pkg_path.clone();
-    let archive_clone = archive_bytes.clone();
-    tokio::task::spawn_blocking(move || write_bytes_atomic(&pkg_path_clone, &archive_clone))
-        .await
-        .map_err(|e| e.to_string())??;
+    if !packed.manifest.scope.supports_group() {
+        return Err(
+            "Mini App nộp lên nhóm phải khai báo scope là \"group\" hoặc \"both\" trong manifest.json."
+                .into(),
+        );
+    }
 
     let (_, my_uid, my_name, admins, _) = resolve_group_context(&state, &gid).await;
     let is_admin = admins.is_admin(&my_uid);
@@ -2414,12 +2422,31 @@ pub(crate) async fn miniapp_group_submit_local(
         my_uid.clone()
     };
 
+    // P0-1: Check SHA-256 immutability on existing approved binding BEFORE writing ANY file to disk or NAS!
     let driver = {
         let store = state.store.lock().await;
+        ensure_group_binding_submission_allowed(
+            &store,
+            &gid,
+            &packed.manifest.id,
+            &packed.manifest.version,
+            &packed.sha256,
+            is_admin,
+        )?;
         store
             .get_or_default_miniapp_group_driver(&gid)
             .map_err(|e| e.to_string())?
     };
+
+    let pkg_path =
+        state
+            .miniapps
+            .group_package_path(&gid, &packed.manifest.id, &packed.manifest.version)?;
+    let pkg_path_clone = pkg_path.clone();
+    let archive_clone = archive_bytes.clone();
+    tokio::task::spawn_blocking(move || write_bytes_atomic(&pkg_path_clone, &archive_clone))
+        .await
+        .map_err(|e| e.to_string())??;
 
     let now = chrono_now_ms();
     if driver.driver_kind == MINIAPP_DRIVER_SHARED_FOLDER
@@ -2759,6 +2786,7 @@ pub(crate) async fn miniapp_group_review(
 
         rec
     } else {
+        ensure_group_binding_reject_allowed(&existing)?;
         state.miniapps.close_sessions_for_group_app(&gid, &aid);
         let store = state.store.lock().await;
         store
@@ -2783,8 +2811,9 @@ pub(crate) async fn miniapp_group_remove(
         return Ok(false);
     }
 
+    // Fail-closed: MUST verify caller is group creator or deputy admin
     let (_, my_uid, _, admins, _) = resolve_group_context(&state, &gid).await;
-    if !admins.creator_id.is_empty() && !admins.is_admin(&my_uid) {
+    if !admins.is_admin(&my_uid) {
         return Err("Chỉ Trưởng nhóm hoặc Phó nhóm mới có quyền gỡ Mini App khỏi nhóm.".into());
     }
 
@@ -3614,42 +3643,75 @@ pub(crate) fn escape_csv_cell(val: &Value) -> String {
 fn build_csv_from_rpc_params(params: &Value) -> Result<String, String> {
     let headers = params.get("headers").and_then(Value::as_array);
     let rows = params.get("rows").and_then(Value::as_array);
-    if headers.is_some() || rows.is_some() {
-        let mut lines = Vec::new();
-        if let Some(hdrs) = headers {
-            if !hdrs.is_empty() {
-                let line = hdrs
-                    .iter()
-                    .map(escape_csv_cell)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                lines.push(line);
-            }
-        }
-        if let Some(row_list) = rows {
-            for row in row_list {
-                let cells = match row.as_array() {
-                    Some(arr) => arr.iter().map(escape_csv_cell).collect::<Vec<_>>(),
-                    None => vec![escape_csv_cell(row)],
-                };
-                lines.push(cells.join(","));
-            }
-        }
-        let mut out = String::from("\u{FEFF}");
-        out.push_str(&lines.join("\r\n"));
-        if !lines.is_empty() {
-            out.push_str("\r\n");
-        }
-        return Ok(out);
+    if headers.is_none() && rows.is_none() {
+        return Err("Thiếu dữ liệu headers/rows hợp lệ để xuất CSV.".into());
     }
+    let mut lines = Vec::new();
+    if let Some(hdrs) = headers {
+        if !hdrs.is_empty() {
+            let line = hdrs
+                .iter()
+                .map(escape_csv_cell)
+                .collect::<Vec<_>>()
+                .join(",");
+            lines.push(line);
+        }
+    }
+    if let Some(row_list) = rows {
+        for row in row_list {
+            let cells = match row.as_array() {
+                Some(arr) => arr.iter().map(escape_csv_cell).collect::<Vec<_>>(),
+                None => vec![escape_csv_cell(row)],
+            };
+            lines.push(cells.join(","));
+        }
+    }
+    let mut out = String::from("\u{FEFF}");
+    out.push_str(&lines.join("\r\n"));
+    if !lines.is_empty() {
+        out.push_str("\r\n");
+    }
+    Ok(out)
+}
 
-    if let Some(raw_csv) = params.get("csvContent").and_then(Value::as_str) {
-        if raw_csv.starts_with('\u{FEFF}') {
-            return Ok(raw_csv.to_string());
+fn ensure_group_binding_submission_allowed(
+    store: &MessageStore,
+    group_id: &str,
+    app_id: &str,
+    version: &str,
+    new_sha256: &str,
+    is_admin: bool,
+) -> Result<(), String> {
+    if let Some(existing) = store
+        .get_miniapp_group_binding(group_id, app_id, version)
+        .map_err(|e| e.to_string())?
+    {
+        if existing.status == MINIAPP_BINDING_APPROVED {
+            if !verify_sha256_hex(&existing.sha256, new_sha256) {
+                return Err(format!(
+                    "Không thể ghi đè gói Mini App nhóm đã duyệt '{app_id}@{version}' bằng mã SHA-256 khác; vui lòng tăng version hoặc gỡ bản cũ trước."
+                ));
+            }
+            if !is_admin {
+                return Err(format!(
+                    "Phiên bản '{app_id}@{version}' đã được Trưởng/Phó nhóm duyệt; thành viên không thể thay thế bản đã duyệt."
+                ));
+            }
         }
-        return Ok(format!("\u{FEFF}{raw_csv}"));
     }
-    Err("Thiếu dữ liệu headers/rows để xuất CSV.".into())
+    Ok(())
+}
+
+fn ensure_group_binding_reject_allowed(
+    existing: &MiniAppGroupBindingRecord,
+) -> Result<(), String> {
+    if existing.status == MINIAPP_BINDING_APPROVED {
+        return Err(format!(
+            "Không thể từ chối bản Mini App đã duyệt '{}@{}'; vui lòng dùng thao tác Gỡ (miniapp_group_remove).",
+            existing.app_id, existing.version
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3890,6 +3952,127 @@ mod tests {
             Some(&packed.manifest.version),
         )
         .is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit_regressions_p0_1_p1_1_p1_2_p1_3_strictly_enforced() {
+        let root = temp_dir("audit-fixes");
+        let mgr = MiniAppManager::new(&root);
+        let store = MessageStore::open(&root.join("history.db")).unwrap();
+
+        // P1-2: raw `csvContent` pass-through without headers/rows MUST be rejected (no formula bypass).
+        assert!(build_csv_from_rpc_params(&json!({
+            "csvContent": "=CMD|' /C calc'!A0"
+        }))
+        .is_err());
+
+        // P0-1 & P1-1: approved group binding rejects conflicting SHA-256 submission, non-admin overwrite,
+        // and reject-downgrade via `ensure_group_binding_reject_allowed`.
+        let (packed, _) = pack_builtin_miniapp(BUILTIN_ID_THREAD_NOTES).unwrap();
+        let approved_rec = store
+            .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+                group_id: "g_sec".into(),
+                app_id: packed.manifest.id.clone(),
+                version: packed.manifest.version.clone(),
+                sha256: packed.sha256.clone(),
+                status: MINIAPP_BINDING_APPROVED.into(),
+                submitted_by: "u_admin".into(),
+                approved_by: "u_admin".into(),
+                reject_reason: String::new(),
+                manifest_json: serde_json::to_string(&packed.manifest).unwrap(),
+                package_path: String::new(),
+                created_at: 1000,
+                updated_at: 1000,
+            })
+            .unwrap();
+        let other_sha = "f".repeat(64);
+        assert!(ensure_group_binding_submission_allowed(
+            &store,
+            "g_sec",
+            &packed.manifest.id,
+            &packed.manifest.version,
+            &other_sha,
+            true
+        )
+        .is_err());
+        assert!(ensure_group_binding_submission_allowed(
+            &store,
+            "g_sec",
+            &packed.manifest.id,
+            &packed.manifest.version,
+            &packed.sha256,
+            false
+        )
+        .is_err());
+        assert!(ensure_group_binding_reject_allowed(&approved_rec).is_err());
+        // Fail-closed admin check when role metadata is empty/unavailable:
+        assert!(!GroupAdminRoleSet::default().is_admin("u_member"));
+        assert!(!GroupAdminRoleSet::default().is_admin(""));
+
+        // P1-3: Installed route NEVER falls back to unverified disk files (403 when inactive, 404 when not in verified package_files).
+        let inst_disk = mgr.installed_app_dir("vn.teza.custom").unwrap();
+        fs::create_dir_all(&inst_disk).unwrap();
+        fs::write(inst_disk.join("evil.js"), b"alert('unverified')").unwrap();
+        fs::write(inst_disk.join("app.js"), b"console.log('disk')").unwrap();
+
+        // No active session -> 403 Forbidden (never serves disk file!)
+        let inactive = mgr.resolve_protocol_request(
+            true,
+            "http://teza-app.localhost/app/vn.teza.custom/app.js",
+        );
+        assert_eq!(inactive.status, 403);
+
+        // Register active session with verified in-memory `package_files` containing only index.html + app.js
+        let mut verified = BTreeMap::new();
+        verified.insert("index.html".into(), b"<html><head></head><body>OK</body></html>".to_vec());
+        verified.insert("app.js".into(), b"console.log('verified')".to_vec());
+        let custom_manifest = MiniAppManifest::parse_and_validate(
+            r#"{
+                "schemaVersion": 1,
+                "id": "vn.teza.custom",
+                "name": "Custom",
+                "version": "1.0.0",
+                "scope": "personal",
+                "placements": ["side-panel"],
+                "entry": "index.html",
+                "permissions": ["theme:read"],
+                "networkAllowlist": []
+            }"#,
+        )
+        .unwrap();
+        mgr.register_session(MiniAppActiveSession {
+            session_id: "ma_inst_01".into(),
+            app_id: "vn.teza.custom".into(),
+            thread_id: None,
+            group_id: None,
+            channel_token: "tok_verified".into(),
+            is_draft_preview: false,
+            is_sandbox_preview: false,
+            draft_id: None,
+            manifest: custom_manifest,
+            route_kind: MiniAppSessionRouteKind::Installed,
+            package_files: Some(Arc::new(verified)),
+            created_at_ms: 2000,
+            sandbox_local_kv: HashMap::new(),
+            sandbox_group_db: HashMap::new(),
+        });
+
+        // Verified asset -> 200 OK with verified in-memory bytes (not disk bytes!)
+        let ok_js = mgr.resolve_protocol_request(
+            true,
+            "http://teza-app.localhost/app/vn.teza.custom/app.js",
+        );
+        assert_eq!(ok_js.status, 200);
+        assert_eq!(ok_js.body, b"console.log('verified')");
+
+        // Unverified extra file dropped on disk -> 404 Not Found (never served!)
+        let evil_js = mgr.resolve_protocol_request(
+            true,
+            "http://teza-app.localhost/app/vn.teza.custom/evil.js",
+        );
+        assert_eq!(evil_js.status, 404);
 
         let _ = fs::remove_dir_all(&root);
     }
