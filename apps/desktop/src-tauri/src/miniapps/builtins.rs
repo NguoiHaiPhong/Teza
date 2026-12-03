@@ -1997,7 +1997,11 @@ const OVERTIME_JS: &str = r#"(function () {
     meta: defaultMeta(),
     rows: createEmptyRowsMap(),
     saveTimers: {},
-    pendingWrites: 0
+    writingKeys: {},
+    pendingWrites: 0,
+    loadSeq: 0,
+    switchSeq: 0,
+    quickSaving: false
   };
 
   var el = {
@@ -2131,7 +2135,7 @@ const OVERTIME_JS: &str = r#"(function () {
               scheduleSaveMeta();
             });
             shiftInp.addEventListener('blur', function () {
-              saveMetaNow();
+              if (state.saveTimers._meta) saveMetaNow();
             });
             tdSec.appendChild(shiftInp);
             if (def.shiftField === 'dayShiftCode') {
@@ -2205,14 +2209,14 @@ const OVERTIME_JS: &str = r#"(function () {
           remTa.addEventListener('input', onLocalRowEdit);
           nwInp.addEventListener('blur', function () {
             nwInp.value = String(toNonNegInt(nwInp.value));
-            saveRowNow(def.key);
+            if (state.saveTimers[def.key]) saveRowNow(def.key);
           });
           otInp.addEventListener('blur', function () {
             otInp.value = String(toNonNegInt(otInp.value));
-            saveRowNow(def.key);
+            if (state.saveTimers[def.key]) saveRowNow(def.key);
           });
           remTa.addEventListener('blur', function () {
-            saveRowNow(def.key);
+            if (state.saveTimers[def.key]) saveRowNow(def.key);
           });
 
           tr.appendChild(tdSec);
@@ -2551,22 +2555,17 @@ const OVERTIME_JS: &str = r#"(function () {
     }
   }
 
-  function scheduleSaveMeta() {
-    if (state.saveTimers._meta) clearTimeout(state.saveTimers._meta);
-    setSaveStatus('Đang lưu...');
-    state.saveTimers._meta = setTimeout(function () {
-      saveMetaNow();
-    }, 450);
+  function isSlotDirty(slotKey) {
+    return Boolean(
+      state.saveTimers[slotKey] ||
+      (state.writingKeys[slotKey] && state.writingKeys[slotKey] > 0)
+    );
   }
 
-  async function saveMetaNow() {
-    if (state.saveTimers._meta) {
-      clearTimeout(state.saveTimers._meta);
-      delete state.saveTimers._meta;
-    }
-    var payload = {
+  function buildMetaPayload(targetDate) {
+    return {
       kind: 'meta',
-      date: state.date,
+      date: targetDate,
       dept: (state.meta.dept || '').trim() || 'WH',
       dayShiftCode: (state.meta.dayShiftCode || '').trim(),
       nightShiftCode: (state.meta.nightShiftCode || '').trim(),
@@ -2574,36 +2573,13 @@ const OVERTIME_JS: &str = r#"(function () {
       updatedBy: state.groupInfo.myName || state.groupInfo.myUid,
       updatedAt: Date.now()
     };
-    state.pendingWrites += 1;
-    setSaveStatus('Đang lưu...');
-    try {
-      await Teza.groupDb.put(COLLECTION, metaRecordId(state.date), payload);
-      setSaveStatus('Đã lưu lúc ' + formatTimeShort(Date.now()));
-    } catch (err) {
-      setSaveStatus('Lỗi lưu dữ liệu');
-      await Teza.ui.toast('Không lưu được thông tin chung: ' + (err && err.message ? err.message : String(err)), 'error');
-    } finally {
-      state.pendingWrites = Math.max(0, state.pendingWrites - 1);
-    }
   }
 
-  function scheduleSaveRow(rowKey) {
-    if (state.saveTimers[rowKey]) clearTimeout(state.saveTimers[rowKey]);
-    setSaveStatus('Đang lưu...');
-    state.saveTimers[rowKey] = setTimeout(function () {
-      saveRowNow(rowKey);
-    }, 500);
-  }
-
-  async function saveRowNow(rowKey) {
-    if (state.saveTimers[rowKey]) {
-      clearTimeout(state.saveTimers[rowKey]);
-      delete state.saveTimers[rowKey];
-    }
+  function buildRowPayload(targetDate, rowKey) {
     var r = state.rows[rowKey] || emptyRowState();
-    var payload = {
+    return {
       kind: 'row',
-      date: state.date,
+      date: targetDate,
       rowKey: rowKey,
       nWorking: toNonNegInt(r.nWorking),
       ot: toNonNegInt(r.ot),
@@ -2612,21 +2588,144 @@ const OVERTIME_JS: &str = r#"(function () {
       updatedAt: Date.now(),
       contributors: Array.isArray(r.contributors) ? r.contributors.slice(-30) : []
     };
+  }
+
+  async function commitMetaPayload(targetDate, payload) {
+    state.writingKeys._meta = (state.writingKeys._meta || 0) + 1;
     state.pendingWrites += 1;
     setSaveStatus('Đang lưu...');
     try {
-      await Teza.groupDb.put(COLLECTION, rowRecordId(state.date, rowKey), payload);
+      await Teza.groupDb.put(COLLECTION, metaRecordId(targetDate), payload);
       setSaveStatus('Đã lưu lúc ' + formatTimeShort(Date.now()));
-      renderActivityList();
     } catch (err) {
       setSaveStatus('Lỗi lưu dữ liệu');
-      await Teza.ui.toast('Không lưu được dòng ' + rowKey + ': ' + (err && err.message ? err.message : String(err)), 'error');
+      await Teza.ui.toast('Không lưu được thông tin chung: ' + (err && err.message ? err.message : String(err)), 'error');
     } finally {
+      state.writingKeys._meta = Math.max(0, (state.writingKeys._meta || 1) - 1);
+      if (state.writingKeys._meta === 0) delete state.writingKeys._meta;
       state.pendingWrites = Math.max(0, state.pendingWrites - 1);
     }
   }
 
+  async function commitRowPayload(targetDate, rowKey, payload) {
+    state.writingKeys[rowKey] = (state.writingKeys[rowKey] || 0) + 1;
+    state.pendingWrites += 1;
+    setSaveStatus('Đang lưu...');
+    try {
+      await Teza.groupDb.put(COLLECTION, rowRecordId(targetDate, rowKey), payload);
+      setSaveStatus('Đã lưu lúc ' + formatTimeShort(Date.now()));
+      if (targetDate === state.date) {
+        renderActivityList();
+      }
+    } catch (err) {
+      setSaveStatus('Lỗi lưu dữ liệu');
+      await Teza.ui.toast('Không lưu được dòng ' + rowKey + ': ' + (err && err.message ? err.message : String(err)), 'error');
+    } finally {
+      state.writingKeys[rowKey] = Math.max(0, (state.writingKeys[rowKey] || 1) - 1);
+      if (state.writingKeys[rowKey] === 0) delete state.writingKeys[rowKey];
+      state.pendingWrites = Math.max(0, state.pendingWrites - 1);
+    }
+  }
+
+  function scheduleSaveMeta() {
+    if (state.saveTimers._meta) clearTimeout(state.saveTimers._meta.timerId);
+    var targetDate = state.date;
+    var snapshot = buildMetaPayload(targetDate);
+    setSaveStatus('Đang lưu...');
+    var timerId = setTimeout(function () {
+      var entry = state.saveTimers._meta;
+      if (!entry || entry.timerId !== timerId) return;
+      delete state.saveTimers._meta;
+      commitMetaPayload(entry.date, entry.payload);
+    }, 450);
+    state.saveTimers._meta = {
+      timerId: timerId,
+      kind: 'meta',
+      date: targetDate,
+      payload: snapshot
+    };
+  }
+
+  async function saveMetaNow() {
+    var entry = state.saveTimers._meta;
+    var targetDate = entry ? entry.date : state.date;
+    var payload = entry && entry.date !== state.date
+      ? entry.payload
+      : buildMetaPayload(targetDate);
+    if (entry) {
+      clearTimeout(entry.timerId);
+      delete state.saveTimers._meta;
+    }
+    await commitMetaPayload(targetDate, payload);
+  }
+
+  function scheduleSaveRow(rowKey) {
+    if (state.saveTimers[rowKey]) clearTimeout(state.saveTimers[rowKey].timerId);
+    var targetDate = state.date;
+    var snapshot = buildRowPayload(targetDate, rowKey);
+    setSaveStatus('Đang lưu...');
+    var timerId = setTimeout(function () {
+      var entry = state.saveTimers[rowKey];
+      if (!entry || entry.timerId !== timerId) return;
+      delete state.saveTimers[rowKey];
+      commitRowPayload(entry.date, rowKey, entry.payload);
+    }, 500);
+    state.saveTimers[rowKey] = {
+      timerId: timerId,
+      kind: 'row',
+      rowKey: rowKey,
+      date: targetDate,
+      payload: snapshot
+    };
+  }
+
+  async function saveRowNow(rowKey) {
+    var entry = state.saveTimers[rowKey];
+    var targetDate = entry ? entry.date : state.date;
+    var payload = entry && entry.date !== state.date
+      ? entry.payload
+      : buildRowPayload(targetDate, rowKey);
+    if (entry) {
+      clearTimeout(entry.timerId);
+      delete state.saveTimers[rowKey];
+    }
+    await commitRowPayload(targetDate, rowKey, payload);
+  }
+
+  async function flushPendingSaves() {
+    var keys = Object.keys(state.saveTimers);
+    if (keys.length === 0) return;
+    var tasks = [];
+    for (var i = 0; i < keys.length; i += 1) {
+      var slot = keys[i];
+      var entry = state.saveTimers[slot];
+      if (!entry) continue;
+      clearTimeout(entry.timerId);
+      delete state.saveTimers[slot];
+      if (entry.kind === 'meta') {
+        tasks.push(commitMetaPayload(entry.date, entry.payload));
+      } else {
+        tasks.push(commitRowPayload(entry.date, entry.rowKey, entry.payload));
+      }
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
+
+  async function switchDate(nextDate) {
+    if (!nextDate) return;
+    var seq = ++state.switchSeq;
+    if (nextDate !== state.date) {
+      await flushPendingSaves();
+    }
+    if (seq !== state.switchSeq) return;
+    await loadDateData(nextDate);
+  }
+
   async function loadDateData(dateIso) {
+    var seq = ++state.loadSeq;
+    var isSameDate = (dateIso === state.date);
     state.date = dateIso;
     el.sheetDate.value = dateIso;
     el.quickDate.value = dateIso;
@@ -2636,6 +2735,9 @@ const OVERTIME_JS: &str = r#"(function () {
 
     try {
       var records = await Teza.groupDb.list(COLLECTION);
+      if (seq !== state.loadSeq || dateIso !== state.date) {
+        return;
+      }
       if (Array.isArray(records)) {
         var metaId = metaRecordId(dateIso);
         var rowPrefix = 'row_' + dateIso + '_';
@@ -2667,10 +2769,26 @@ const OVERTIME_JS: &str = r#"(function () {
           }
         }
       }
-    } catch (_) {}
+    } catch (_) {
+      if (seq !== state.loadSeq || dateIso !== state.date) {
+        return;
+      }
+    }
 
-    state.meta = nextMeta;
-    state.rows = nextRows;
+    if (seq !== state.loadSeq || dateIso !== state.date) {
+      return;
+    }
+
+    // Preserve any locally edited meta/row slots that have an armed debounce timer or in-flight write
+    if (!(isSameDate && isSlotDirty('_meta'))) {
+      state.meta = nextMeta;
+    }
+    for (var j = 0; j < ROW_DEFS.length; j += 1) {
+      var rk = ROW_DEFS[j].key;
+      if (!(isSameDate && isSlotDirty(rk))) {
+        state.rows[rk] = nextRows[rk];
+      }
+    }
     syncInputsFromState();
   }
 
@@ -2717,18 +2835,19 @@ const OVERTIME_JS: &str = r#"(function () {
 
   el.sheetDate.addEventListener('change', function () {
     if (el.sheetDate.value) {
-      loadDateData(el.sheetDate.value);
+      switchDate(el.sheetDate.value);
     }
   });
   el.quickDate.addEventListener('change', function () {
     if (el.quickDate.value) {
-      loadDateData(el.quickDate.value);
+      switchDate(el.quickDate.value);
     }
   });
   el.todayBtn.addEventListener('click', function () {
-    loadDateData(todayIso());
+    switchDate(todayIso());
   });
   el.refreshBtn.addEventListener('click', async function () {
+    await flushPendingSaves();
     await loadDateData(state.date);
     await Teza.ui.toast('Đã làm mới bảng ngày ' + formatExcelDate(state.date), 'info');
   });
@@ -2738,21 +2857,27 @@ const OVERTIME_JS: &str = r#"(function () {
     updateComputedCells();
     scheduleSaveMeta();
   });
-  el.metaDept.addEventListener('blur', function () { saveMetaNow(); });
+  el.metaDept.addEventListener('blur', function () {
+    if (state.saveTimers._meta) saveMetaNow();
+  });
 
   el.metaDayShift.addEventListener('input', function () {
     state.meta.dayShiftCode = el.metaDayShift.value;
     if (summaryUi.dayShiftInput) summaryUi.dayShiftInput.value = state.meta.dayShiftCode;
     scheduleSaveMeta();
   });
-  el.metaDayShift.addEventListener('blur', function () { saveMetaNow(); });
+  el.metaDayShift.addEventListener('blur', function () {
+    if (state.saveTimers._meta) saveMetaNow();
+  });
 
   el.metaNightShift.addEventListener('input', function () {
     state.meta.nightShiftCode = el.metaNightShift.value;
     if (summaryUi.nightShiftInput) summaryUi.nightShiftInput.value = state.meta.nightShiftCode;
     scheduleSaveMeta();
   });
-  el.metaNightShift.addEventListener('blur', function () { saveMetaNow(); });
+  el.metaNightShift.addEventListener('blur', function () {
+    if (state.saveTimers._meta) saveMetaNow();
+  });
 
   el.metaVpNightOt.addEventListener('input', function () {
     state.meta.vpNightOt = toNonNegInt(el.metaVpNightOt.value);
@@ -2761,7 +2886,7 @@ const OVERTIME_JS: &str = r#"(function () {
   });
   el.metaVpNightOt.addEventListener('blur', function () {
     el.metaVpNightOt.value = String(toNonNegInt(el.metaVpNightOt.value));
-    saveMetaNow();
+    if (state.saveTimers._meta) saveMetaNow();
   });
 
   el.quickSection.addEventListener('change', populateQuickPositions);
@@ -2794,80 +2919,93 @@ const OVERTIME_JS: &str = r#"(function () {
   });
 
   el.quickSaveBtn.addEventListener('click', async function () {
-    var dateIso = el.quickDate.value || state.date;
-    if (dateIso !== state.date) {
-      await loadDateData(dateIso);
-    }
-    var rowKey = el.quickPosition.value;
-    var mode = el.quickMode.value;
-    var inputNw = toNonNegInt(el.quickNWorking.value);
-    var inputOt = toNonNegInt(el.quickOt.value);
-    var inputRemark = String(el.quickRemark.value || '').trim();
-    var recId = rowRecordId(state.date, rowKey);
-
-    // Pull freshest stored record first so collaborative "add" mode never clobbers teammates
-    var current = state.rows[rowKey] || emptyRowState();
+    if (state.quickSaving) return;
+    state.quickSaving = true;
+    el.quickSaveBtn.disabled = true;
     try {
-      var latestRaw = await Teza.groupDb.get(COLLECTION, recId);
-      var latest = extractRecord(latestRaw);
-      if (latest && latest.payload) {
-        current = {
-          nWorking: toNonNegInt(latest.payload.nWorking),
-          ot: toNonNegInt(latest.payload.ot),
-          remark: typeof latest.payload.remark === 'string' ? latest.payload.remark : '',
-          updatedBy: latest.payload.updatedBy || latest.updatedByName || '',
-          updatedAt: Number(latest.payload.updatedAt || latest.updatedAtMs || 0) || 0,
-          contributors: Array.isArray(latest.payload.contributors) ? latest.payload.contributors : []
-        };
+      var dateIso = el.quickDate.value || state.date;
+      if (dateIso !== state.date) {
+        await switchDate(dateIso);
       }
-    } catch (_) {}
+      var rowKey = el.quickPosition.value;
+      var mode = el.quickMode.value;
+      var inputNw = toNonNegInt(el.quickNWorking.value);
+      var inputOt = toNonNegInt(el.quickOt.value);
+      var inputRemark = String(el.quickRemark.value || '').trim();
+      var recId = rowRecordId(state.date, rowKey);
 
-    var nextNw = mode === 'add' ? (current.nWorking + inputNw) : inputNw;
-    var nextOt = mode === 'add' ? (current.ot + inputOt) : inputOt;
-    var nextRemark = mode === 'add'
-      ? (current.remark && inputRemark
-          ? (current.remark + '\n' + inputRemark)
-          : (current.remark || inputRemark))
-      : inputRemark;
+      if (state.saveTimers[rowKey]) {
+        await saveRowNow(rowKey);
+      }
 
-    var myName = state.groupInfo.myName || state.groupInfo.myUid;
-    var contributors = Array.isArray(current.contributors) ? current.contributors.slice(-29) : [];
-    contributors.push({
-      uid: state.groupInfo.myUid,
-      name: myName,
-      mode: mode,
-      nWorking: inputNw,
-      ot: inputOt,
-      remark: inputRemark,
-      at: Date.now()
-    });
+      // Pull freshest stored record first so collaborative "add" mode never clobbers teammates
+      var current = state.rows[rowKey] || emptyRowState();
+      try {
+        var latestRaw = await Teza.groupDb.get(COLLECTION, recId);
+        var latest = extractRecord(latestRaw);
+        if (latest && latest.payload) {
+          current = {
+            nWorking: toNonNegInt(latest.payload.nWorking),
+            ot: toNonNegInt(latest.payload.ot),
+            remark: typeof latest.payload.remark === 'string' ? latest.payload.remark : '',
+            updatedBy: latest.payload.updatedBy || latest.updatedByName || '',
+            updatedAt: Number(latest.payload.updatedAt || latest.updatedAtMs || 0) || 0,
+            contributors: Array.isArray(latest.payload.contributors) ? latest.payload.contributors : []
+          };
+        }
+      } catch (_) {}
 
-    state.rows[rowKey] = {
-      nWorking: nextNw,
-      ot: nextOt,
-      remark: nextRemark,
-      updatedBy: myName,
-      updatedAt: Date.now(),
-      contributors: contributors
-    };
+      var nextNw = mode === 'add' ? (current.nWorking + inputNw) : inputNw;
+      var nextOt = mode === 'add' ? (current.ot + inputOt) : inputOt;
+      var nextRemark = mode === 'add'
+        ? (current.remark && inputRemark
+            ? (current.remark + '\n' + inputRemark)
+            : (current.remark || inputRemark))
+        : inputRemark;
 
-    await saveRowNow(rowKey);
-    syncInputsFromState();
+      var myName = state.groupInfo.myName || state.groupInfo.myUid;
+      var contributors = Array.isArray(current.contributors) ? current.contributors.slice(-29) : [];
+      contributors.push({
+        uid: state.groupInfo.myUid,
+        name: myName,
+        mode: mode,
+        nWorking: inputNw,
+        ot: inputOt,
+        remark: inputRemark,
+        at: Date.now()
+      });
 
-    var def = ROW_DEFS.find(function (d) { return d.key === rowKey; });
-    var rowLabel = def ? (def.section + ' - ' + def.position) : rowKey;
-    if (mode === 'add') {
-      el.quickRemark.value = '';
+      state.rows[rowKey] = {
+        nWorking: nextNw,
+        ot: nextOt,
+        remark: nextRemark,
+        updatedBy: myName,
+        updatedAt: Date.now(),
+        contributors: contributors
+      };
+
+      await saveRowNow(rowKey);
+      syncInputsFromState();
+
+      var def = ROW_DEFS.find(function (d) { return d.key === rowKey; });
+      var rowLabel = def ? (def.section + ' - ' + def.position) : rowKey;
+      if (mode === 'add') {
+        el.quickRemark.value = '';
+      }
+      await Teza.ui.toast(
+        (mode === 'add' ? 'Đã cộng dồn vào ' : 'Đã cập nhật ') + rowLabel,
+        'success'
+      );
+    } finally {
+      state.quickSaving = false;
+      el.quickSaveBtn.disabled = false;
     }
-    await Teza.ui.toast(
-      (mode === 'add' ? 'Đã cộng dồn vào ' : 'Đã cập nhật ') + rowLabel,
-      'success'
-    );
   });
 
   el.exportXlsxBtn.addEventListener('click', async function () {
     el.exportXlsxBtn.disabled = true;
     try {
+      await flushPendingSaves();
       var filename = 'Manpower_control_daily_' + state.date + '.xlsx';
       var res = await Teza.ui.exportXlsx(filename, buildExportPayload());
       if (res && res.cancelled) {
@@ -2891,6 +3029,7 @@ const OVERTIME_JS: &str = r#"(function () {
   });
 
   el.exportCsvBtn.addEventListener('click', async function () {
+    await flushPendingSaves();
     var dept = (state.meta.dept || '').trim() || 'WH';
     var totals = computeAllTotals();
     var headers = ['Dept', 'Section', 'Shift', 'Position', 'N Working', 'OT', 'Bal', 'Remark'];
@@ -2925,6 +3064,7 @@ const OVERTIME_JS: &str = r#"(function () {
   });
 
   el.postSummaryBtn.addEventListener('click', async function () {
+    await flushPendingSaves();
     var dept = (state.meta.dept || '').trim() || 'WH';
     var totals = computeAllTotals();
     var vpNight = toNonNegInt(state.meta.vpNightOt);
@@ -2955,9 +3095,7 @@ const OVERTIME_JS: &str = r#"(function () {
   });
 
   Teza.groupDb.onChange(function () {
-    if (state.pendingWrites === 0) {
-      loadDateData(state.date);
-    }
+    loadDateData(state.date);
   });
 
   async function init() {

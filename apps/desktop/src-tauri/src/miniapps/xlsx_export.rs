@@ -982,17 +982,22 @@ fn col_index_to_letters(mut col_zero_based: usize) -> String {
     chars.into_iter().rev().collect()
 }
 
+/// Maximum uncompressed worksheet XML size permitted during generic `.xlsx` table generation (10 MiB).
+pub const MAX_XLSX_WORKSHEET_XML_BYTES: usize = 10 * 1024 * 1024;
+
 fn sanitize_sheet_name(raw: &str) -> String {
-    let cleaned: String = raw
+    let filtered: String = raw
         .trim()
         .chars()
         .filter(|c| !c.is_control() && !matches!(c, '\\' | '/' | '?' | '*' | '[' | ']' | ':'))
-        .take(31)
         .collect();
-    if cleaned.is_empty() {
+    let trimmed = filtered.trim_matches(|c: char| c.is_whitespace() || c == '\'');
+    let capped: String = trimmed.chars().take(31).collect();
+    let final_name = capped.trim_matches(|c: char| c.is_whitespace() || c == '\'');
+    if final_name.is_empty() {
         "Sheet1".to_string()
     } else {
-        cleaned
+        final_name.to_string()
     }
 }
 
@@ -1001,6 +1006,15 @@ pub fn build_simple_table_xlsx(
     sheet_name: &str,
     headers: &[String],
     rows: &[Vec<Value>],
+) -> Result<Vec<u8>> {
+    build_simple_table_xlsx_with_limit(sheet_name, headers, rows, MAX_XLSX_WORKSHEET_XML_BYTES)
+}
+
+fn build_simple_table_xlsx_with_limit(
+    sheet_name: &str,
+    headers: &[String],
+    rows: &[Vec<Value>],
+    max_xml_bytes: usize,
 ) -> Result<Vec<u8>> {
     let safe_sheet = sanitize_sheet_name(sheet_name);
     let mut xml = String::with_capacity(4096);
@@ -1017,12 +1031,18 @@ pub fn build_simple_table_xlsx(
         for (c_idx, h) in headers.iter().enumerate() {
             let cell_ref = format!("{}{row_num}", col_index_to_letters(c_idx));
             push_user_str_cell(&mut xml, &cell_ref, STYLE_HDR_COL, STYLE_REMARK_QUOTED, h);
+            if xml.len() > max_xml_bytes {
+                bail!("Dữ liệu xuất Excel (.xlsx) vượt quá giới hạn dung lượng tối đa.");
+            }
         }
         xml.push_str("</row>");
         row_num += 1;
     }
 
     for row in rows {
+        if xml.len() > max_xml_bytes {
+            bail!("Dữ liệu xuất Excel (.xlsx) vượt quá giới hạn dung lượng tối đa.");
+        }
         let _ = write!(xml, r#"<row r="{row_num}">"#);
         for (c_idx, val) in row.iter().enumerate() {
             let cell_ref = format!("{}{row_num}", col_index_to_letters(c_idx));
@@ -1053,12 +1073,18 @@ pub fn build_simple_table_xlsx(
                     push_user_str_cell(&mut xml, &cell_ref, STYLE_REMARK, STYLE_REMARK_QUOTED, &s);
                 }
             }
+            if xml.len() > max_xml_bytes {
+                bail!("Dữ liệu xuất Excel (.xlsx) vượt quá giới hạn dung lượng tối đa.");
+            }
         }
         xml.push_str("</row>");
         row_num += 1;
     }
 
     xml.push_str("</sheetData></worksheet>");
+    if xml.len() > max_xml_bytes {
+        bail!("Dữ liệu xuất Excel (.xlsx) vượt quá giới hạn dung lượng tối đa.");
+    }
 
     let content_types = build_content_types_xml();
     let root_rels = build_root_rels_xml();
@@ -1637,5 +1663,22 @@ mod tests {
             "evil_report__.xlsx"
         );
         assert_eq!(sanitize_xlsx_filename("   "), "teza-export.xlsx");
+
+        // P2-1: Excel rejects leading/trailing apostrophes in sheet names (including at 31-char cap)
+        assert_eq!(sanitize_sheet_name("'Báo cáo/OT'"), "Báo cáoOT");
+        assert_eq!(sanitize_sheet_name("'''   '''"), "Sheet1");
+        assert_eq!(
+            sanitize_sheet_name(&format!("{}'extra", "a".repeat(30))),
+            "a".repeat(30)
+        );
+
+        // P2-1: generic table builder bails early when XML exceeds byte budget
+        let oversized_rows: Vec<Vec<Value>> = (0..50)
+            .map(|i| vec![json!(format!("Row {i}: {}", "x".repeat(64)))])
+            .collect();
+        assert!(
+            build_simple_table_xlsx_with_limit("Test", &["Col".into()], &oversized_rows, 1024)
+                .is_err()
+        );
     }
 }
