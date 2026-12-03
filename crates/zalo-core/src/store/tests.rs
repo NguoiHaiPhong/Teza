@@ -11835,3 +11835,170 @@ fn existing_v5_encrypted_db_migrates_miniapp_tables_safely_on_reopen() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn upsert_messages_batch_returning_persisted_and_preview_gap_detection() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza_msg_sync_batch_gap_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("history.db");
+    let mut store = MessageStore::open(&db_path).expect("open store");
+
+    let mk_thread = |id: &str, last_ts: i64| ThreadDto {
+        id: id.into(),
+        title: format!("User {id}"),
+        avatar: String::new(),
+        kind: ThreadKind::Direct,
+        last_preview: "Tin mới".into(),
+        last_ts,
+        unread_count: 1,
+        is_pinned: false,
+        is_muted: false,
+        last_read_in_ts: 0,
+        peer_read_ts: 0,
+        muted_until_ts: 0,
+        is_archived: false,
+        is_hidden: false,
+        is_low_priority: false,
+    };
+    let mk_msg = |tid: &str, mid: &str, text: &str, ts: i64| MessageDto {
+        msg_id: mid.into(),
+        cli_msg_id: None,
+        thread_id: tid.into(),
+        sender_id: tid.into(),
+        sender_name: "An".into(),
+        text: text.into(),
+        msg_type: "chat.text".into(),
+        ts,
+        is_outgoing: false,
+        is_recalled: false,
+        is_pinned: false,
+        quote: None,
+        reactions: Vec::new(),
+        attachment_url: None,
+        attachment_name: None,
+        ..Default::default()
+    };
+
+    // 1. Batch persistence tracking excludes cleared & tombstoned rows while recording persisted ones.
+    store.upsert_thread(&mk_thread("t-batch", 1_765_000_050_000)).unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO thread_clear_watermarks (thread_id, cleared_before_ts)
+             VALUES (?1, ?2)",
+            params!["t-batch", 1_765_000_020_000_i64],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts)
+             VALUES (?1, ?2, ?3, ?4)",
+            params!["t-batch", "m-del", 1_765_000_035_000_i64, 1_765_000_035_000_i64],
+        )
+        .unwrap();
+
+    let batch = vec![
+        mk_msg("t-batch", "m-old", "Before clear watermark", 1_765_000_010_000),
+        mk_msg("t-batch", "m-del", "Tombstoned message", 1_765_000_030_000),
+        mk_msg("t-batch", "m-ok", "Surviving message", 1_765_000_040_000),
+    ];
+    let (persisted, orphans) = store
+        .upsert_messages_batch_returning_persisted(&batch)
+        .unwrap();
+    assert!(orphans.is_empty());
+    assert_eq!(persisted.len(), 1);
+    assert!(persisted.contains(&("t-batch".to_string(), "m-ok".to_string())));
+    assert!(store.get_message("t-batch", "m-ok").unwrap().is_some());
+    assert!(store.get_message("t-batch", "m-old").unwrap().is_none());
+    assert!(store.get_message("t-batch", "m-del").unwrap().is_none());
+
+    // 2. Preview-vs-messages gap detection:
+    //    `t-batch` has `last_ts = 50_000` > `latest_local_ts = 40_000` and `deleted_ts = 35_000 < 50_000` -> gap!
+    assert!(store.has_thread_preview_message_gap("t-batch").unwrap());
+
+    //    Inserting the missing message at `50_000` closes the gap.
+    let recovered = store
+        .insert_missing_messages_batch(&[mk_msg(
+            "t-batch",
+            "m-new",
+            "Recovered preview message",
+            1_765_000_050_000,
+        )])
+        .unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert!(!store.has_thread_preview_message_gap("t-batch").unwrap());
+
+    // 3. Thread covered by clear watermark reports NO gap.
+    store.upsert_thread(&mk_thread("t-cleared", 1_765_000_015_000)).unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO thread_clear_watermarks (thread_id, cleared_before_ts)
+             VALUES (?1, ?2)",
+            params!["t-cleared", 1_765_000_020_000_i64],
+        )
+        .unwrap();
+    assert!(!store.has_thread_preview_message_gap("t-cleared").unwrap());
+
+    // 4. Thread whose `last_ts` is covered by a deletion tombstone reports NO gap,
+    //    until a strictly newer preview arrives.
+    store.upsert_thread(&mk_thread("t-tomb", 1_765_000_060_000)).unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts)
+             VALUES (?1, ?2, ?3, ?4)",
+            params!["t-tomb", "m-gone", 1_765_000_060_000_i64, 1_765_000_060_000_i64],
+        )
+        .unwrap();
+    assert!(!store.has_thread_preview_message_gap("t-tomb").unwrap());
+
+    store.upsert_thread(&mk_thread("t-tomb", 1_765_000_070_000)).unwrap();
+    assert!(store.has_thread_preview_message_gap("t-tomb").unwrap());
+
+    // 5. Fault injection: if a batch fails on one bad row, per-message `upsert_message_returning_persisted`
+    //    still persists all valid rows cleanly while rejecting only the problematic row.
+    store.upsert_thread(&mk_thread("t-fault", 1_765_000_090_000)).unwrap();
+    store
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER hist.reject_bad_msg BEFORE INSERT ON messages
+             WHEN NEW.msg_id = 'bad-row'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated bad row');
+             END;",
+        )
+        .unwrap();
+    let faulty_batch = vec![
+        mk_msg("t-fault", "good-1", "Good 1", 1_765_000_081_000),
+        mk_msg("t-fault", "bad-row", "Bad", 1_765_000_082_000),
+        mk_msg("t-fault", "good-2", "Good 2", 1_765_000_083_000),
+    ];
+    assert!(store
+        .upsert_messages_batch_returning_persisted(&faulty_batch)
+        .is_err());
+    assert!(store.get_message("t-fault", "good-1").unwrap().is_none());
+    let mut fallback_persisted = std::collections::HashSet::new();
+    for item in &faulty_batch {
+        if let Ok((true, _)) = store.upsert_message_returning_persisted(item) {
+            fallback_persisted.insert(item.msg_id.clone());
+        }
+    }
+    assert_eq!(fallback_persisted.len(), 2);
+    assert!(fallback_persisted.contains("good-1"));
+    assert!(fallback_persisted.contains("good-2"));
+    assert!(store.get_message("t-fault", "good-1").unwrap().is_some());
+    assert!(store.get_message("t-fault", "good-2").unwrap().is_some());
+    assert!(store.get_message("t-fault", "bad-row").unwrap().is_none());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -111,6 +111,9 @@ pub(super) fn summaries_to_reaction_actors_map(
 /// `(ts, sender_norm, text_norm, orphaned_media_paths)` emitted when a message row is persisted.
 type UpsertMessageRowOutput = (i64, String, String, Vec<String>);
 
+/// `(persisted_keys, orphaned_media_paths)` returned by batch message upserts.
+pub type BatchUpsertPersistedOutput = (HashSet<(String, String)>, Vec<String>);
+
 
 pub const MSG_INDEX_PHOTO: i64 = 1 << 0;
 pub const MSG_INDEX_VIDEO: i64 = 1 << 1;
@@ -1193,13 +1196,33 @@ impl MessageStore {
         self.upsert_message_inner(m, false)
     }
 
+    pub fn upsert_message_returning_persisted(
+        &mut self,
+        m: &MessageDto,
+    ) -> Result<(bool, Vec<String>)> {
+        let tx = self.conn.transaction()?;
+        let Some((_ts, _sender_norm, _text_norm, orphaned_paths)) =
+            Self::upsert_message_row_in_tx(&self.cipher, &tx, m, false)?
+        else {
+            tx.commit()?;
+            return Ok((false, Vec::new()));
+        };
+        tx.commit()?;
+        Ok((true, orphaned_paths))
+    }
+
     /// Upsert a slice of non-poll messages inside a single SQLite transaction (updating persistent
     /// on-disk encrypted FTS5 atomically inside the same transaction), pre-reading `store_meta`
     /// and per-thread clear watermarks once per batch.
-    /// Returns orphaned media relative paths produced by recalled messages.
-    pub fn upsert_messages_batch(&mut self, messages: &[MessageDto]) -> Result<Vec<String>> {
+    /// Returns `(persisted_keys, orphaned_media_paths)` where `persisted_keys` contains every
+    /// `(thread_id, msg_id)` actually written to `messages` (excluding rows skipped due to
+    /// `thread_clear_watermarks` or `gdrive_deleted_messages` tombstones).
+    pub fn upsert_messages_batch_returning_persisted(
+        &mut self,
+        messages: &[MessageDto],
+    ) -> Result<BatchUpsertPersistedOutput> {
         if messages.is_empty() {
-            return Ok(Vec::new());
+            return Ok((HashSet::new(), Vec::new()));
         }
         let tx = self.conn.transaction()?;
         let last_history_sync_ts: i64 = tx
@@ -1214,6 +1237,7 @@ impl MessageStore {
 
         let mut cleared_cache: HashMap<String, i64> = HashMap::new();
         let mut max_incoming_ts: HashMap<String, i64> = HashMap::new();
+        let mut persisted_keys: HashSet<(String, String)> = HashSet::with_capacity(messages.len());
         let mut orphaned_paths: Vec<String> = Vec::new();
 
         for m in messages {
@@ -1236,6 +1260,7 @@ impl MessageStore {
                     false,
                 )?
             {
+                persisted_keys.insert((m.thread_id.clone(), m.msg_id.clone()));
                 if !m.is_outgoing {
                     max_incoming_ts
                         .entry(m.thread_id.clone())
@@ -1257,7 +1282,16 @@ impl MessageStore {
             }
         }
         tx.commit()?;
-        Ok(orphaned_paths)
+        Ok((persisted_keys, orphaned_paths))
+    }
+
+    /// Upsert a slice of non-poll messages inside a single SQLite transaction (updating persistent
+    /// on-disk encrypted FTS5 atomically inside the same transaction), pre-reading `store_meta`
+    /// and per-thread clear watermarks once per batch.
+    /// Returns orphaned media relative paths produced by recalled messages.
+    pub fn upsert_messages_batch(&mut self, messages: &[MessageDto]) -> Result<Vec<String>> {
+        self.upsert_messages_batch_returning_persisted(messages)
+            .map(|(_, orphans)| orphans)
     }
 
     /// Insert any message from `messages` that is NOT already persisted in `hist.messages`
@@ -2952,6 +2986,67 @@ impl MessageStore {
         }
         tx.commit()?;
         Ok(false)
+    }
+
+    /// Returns `true` when `threads.last_ts` for `thread_id` is strictly newer than the newest
+    /// message persisted in `messages` for that thread, AND `threads.last_ts` is not explained by
+    /// a local `thread_clear_watermarks` clear or a `gdrive_deleted_messages` / `gdrive_deleted_threads`
+    /// deletion tombstone.
+    pub fn has_thread_preview_message_gap(&self, thread_id: &str) -> Result<bool> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(false);
+        }
+        let Some(raw_thread_last_ts): Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let thread_last_ts = normalize_ts_ms(raw_thread_last_ts);
+        if thread_last_ts <= 0 {
+            return Ok(false);
+        }
+        let latest_local_ts: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(ts), 0) FROM messages WHERE thread_id = ?1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if normalize_ts_ms(latest_local_ts) >= thread_last_ts {
+            return Ok(false);
+        }
+        let cleared_before_ts = self.get_thread_cleared_before_ts(tid);
+        if cleared_before_ts > 0 && thread_last_ts <= cleared_before_ts {
+            return Ok(false);
+        }
+        let deleted_thread_ts: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT deleted_ts FROM gdrive_deleted_threads WHERE thread_id = ?1 LIMIT 1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if deleted_thread_ts.is_some_and(|del_ts| normalize_ts_ms(del_ts) >= thread_last_ts) {
+            return Ok(false);
+        }
+        let max_deleted_msg_ts: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(deleted_ts), 0) FROM gdrive_deleted_messages WHERE thread_id = ?1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok(!(max_deleted_msg_ts > 0 && normalize_ts_ms(max_deleted_msg_ts) >= thread_last_ts))
     }
 
     pub fn delete_message(&mut self, thread_id: &str, msg_id: &str) -> Result<bool> {

@@ -1202,6 +1202,47 @@ pub(crate) fn apply_ws_thread_sync_action(
     out
 }
 
+pub(crate) type WsBatchPersistResult = (std::collections::HashSet<(String, String)>, Vec<String>);
+
+pub(crate) fn upsert_ws_non_poll_batch_with_fallback(
+    store: &mut MessageStore,
+    batch: &[MessageDto],
+) -> WsBatchPersistResult {
+    if batch.is_empty() {
+        return (std::collections::HashSet::new(), Vec::new());
+    }
+    match store.upsert_messages_batch_returning_persisted(batch) {
+        Ok(res) => res,
+        Err(batch_err) => {
+            eprintln!(
+                "[teza][ws] upsert_messages_batch_returning_persisted failed for {} messages ({batch_err}); falling back to per-message upsert",
+                batch.len()
+            );
+            let mut persisted = std::collections::HashSet::new();
+            let mut orphans = Vec::new();
+            for item in batch {
+                match store.upsert_message_returning_persisted(item) {
+                    Ok((was_persisted, msg_orphans)) => {
+                        if was_persisted {
+                            persisted.insert((item.thread_id.clone(), item.msg_id.clone()));
+                        }
+                        if !msg_orphans.is_empty() {
+                            orphans.extend(msg_orphans);
+                        }
+                    }
+                    Err(item_err) => {
+                        eprintln!(
+                            "[teza][ws] per-message upsert failed for thread={} msg_id={}: {item_err}",
+                            item.thread_id, item.msg_id
+                        );
+                    }
+                }
+            }
+            (persisted, orphans)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn restart_ws_worker(
     app: AppHandle,
@@ -1372,6 +1413,7 @@ pub(crate) async fn restart_ws_worker(
                         struct StagedWsMessage {
                             msg: MessageDto,
                             already_in_store: bool,
+                            persisted_individually: bool,
                             prev_ts: Option<i64>,
                             transitioned_to_recalled: bool,
                             is_group: bool,
@@ -1436,47 +1478,91 @@ pub(crate) async fn restart_ws_worker(
                                                 )
                                         });
                                     if real_poll_id_for_dedupe(&msg).is_some() {
-                                        let (was_updated_existing_poll, msg_orphans) =
-                                            upsert_incoming_message_with_orphans(&mut store, &mut msg)
-                                                .unwrap_or((false, Vec::new()));
-                                        if !msg_orphans.is_empty() {
-                                            orphaned_media_paths.extend(msg_orphans);
-                                            gdrive_mutation_touched = true;
-                                        } else if transitioned_to_recalled {
-                                            gdrive_mutation_touched = true;
+                                        match upsert_incoming_message_with_orphans(
+                                            &mut store, &mut msg,
+                                        ) {
+                                            Ok((was_updated_existing_poll, msg_orphans)) => {
+                                                let persisted_in_db = store
+                                                    .get_message(&msg.thread_id, &msg.msg_id)
+                                                    .ok()
+                                                    .flatten()
+                                                    .is_some();
+                                                if !msg_orphans.is_empty() {
+                                                    orphaned_media_paths.extend(msg_orphans);
+                                                    gdrive_mutation_touched = true;
+                                                } else if transitioned_to_recalled
+                                                    && persisted_in_db
+                                                {
+                                                    gdrive_mutation_touched = true;
+                                                }
+                                                if persisted_in_db || already_in_store {
+                                                    staged_msgs.push(StagedWsMessage {
+                                                        msg: *msg,
+                                                        already_in_store,
+                                                        persisted_individually: persisted_in_db,
+                                                        prev_ts,
+                                                        transitioned_to_recalled,
+                                                        is_group,
+                                                        was_updated_existing_poll:
+                                                            was_updated_existing_poll
+                                                                && persisted_in_db,
+                                                        incoming_poll_sparse,
+                                                    });
+                                                }
+                                            }
+                                            Err(err) => {
+                                                eprintln!(
+                                                    "[teza][ws] poll upsert failed for thread={} msg_id={}: {err}",
+                                                    msg.thread_id, msg.msg_id
+                                                );
+                                            }
                                         }
-                                        staged_msgs.push(StagedWsMessage {
-                                            msg: *msg,
-                                            already_in_store,
-                                            prev_ts,
-                                            transitioned_to_recalled,
-                                            is_group,
-                                            was_updated_existing_poll,
-                                            incoming_poll_sparse,
-                                        });
                                     } else if is_reminder_for_dedupe(&msg) {
-                                        let (merged_msg, was_updated_existing_rem, deleted_syn_ids) =
-                                            store
-                                                .upsert_or_merge_reminder_message(&msg)
-                                                .unwrap_or(((*msg).clone(), false, Vec::new()));
-                                        for del_mid in deleted_syn_ids {
-                                            let _ = app.emit(
-                                                "core://message-deleted",
-                                                serde_json::json!({
-                                                    "thread_id": merged_msg.thread_id,
-                                                    "msg_id": del_mid,
-                                                }),
-                                            );
+                                        match store.upsert_or_merge_reminder_message(&msg) {
+                                            Ok((
+                                                merged_msg,
+                                                was_updated_existing_rem,
+                                                deleted_syn_ids,
+                                            )) => {
+                                                let persisted_in_db = store
+                                                    .get_message(
+                                                        &merged_msg.thread_id,
+                                                        &merged_msg.msg_id,
+                                                    )
+                                                    .ok()
+                                                    .flatten()
+                                                    .is_some();
+                                                for del_mid in deleted_syn_ids {
+                                                    let _ = app.emit(
+                                                        "core://message-deleted",
+                                                        serde_json::json!({
+                                                            "thread_id": merged_msg.thread_id,
+                                                            "msg_id": del_mid,
+                                                        }),
+                                                    );
+                                                }
+                                                if persisted_in_db || already_in_store {
+                                                    staged_msgs.push(StagedWsMessage {
+                                                        msg: merged_msg,
+                                                        already_in_store: already_in_store
+                                                            || (was_updated_existing_rem
+                                                                && persisted_in_db),
+                                                        persisted_individually: persisted_in_db,
+                                                        prev_ts,
+                                                        transitioned_to_recalled,
+                                                        is_group,
+                                                        was_updated_existing_poll: false,
+                                                        incoming_poll_sparse: false,
+                                                    });
+                                                }
+                                            }
+                                            Err(err) => {
+                                                eprintln!(
+                                                    "[teza][ws] reminder upsert failed for thread={} msg_id={}: {err}",
+                                                    msg.thread_id, msg.msg_id
+                                                );
+                                            }
                                         }
-                                        staged_msgs.push(StagedWsMessage {
-                                            msg: merged_msg,
-                                            already_in_store: already_in_store || was_updated_existing_rem,
-                                            prev_ts,
-                                            transitioned_to_recalled,
-                                            is_group,
-                                            was_updated_existing_poll: false,
-                                            incoming_poll_sparse: false,
-                                        });
                                     } else {
                                         if !msg.msg_id.is_empty() {
                                             let key = (msg.thread_id.clone(), msg.msg_id.clone());
@@ -1517,6 +1603,7 @@ pub(crate) async fn restart_ws_worker(
                                         staged_msgs.push(StagedWsMessage {
                                             msg: *msg,
                                             already_in_store,
+                                            persisted_individually: false,
                                             prev_ts,
                                             transitioned_to_recalled,
                                             is_group,
@@ -1529,13 +1616,11 @@ pub(crate) async fn restart_ws_worker(
                             }
                         }
 
-                        if !non_poll_batch.is_empty() {
-                            if let Ok(batch_orphans) = store.upsert_messages_batch(&non_poll_batch) {
-                                if !batch_orphans.is_empty() {
-                                    orphaned_media_paths.extend(batch_orphans);
-                                    gdrive_mutation_touched = true;
-                                }
-                            }
+                        let (persisted_non_poll, batch_orphans) =
+                            upsert_ws_non_poll_batch_with_fallback(&mut store, &non_poll_batch);
+                        if !batch_orphans.is_empty() {
+                            orphaned_media_paths.extend(batch_orphans);
+                            gdrive_mutation_touched = true;
                         }
 
                         let mut unread_incremented_threads: std::collections::HashSet<String> =
@@ -1545,12 +1630,19 @@ pub(crate) async fn restart_ws_worker(
                             let StagedWsMessage {
                                 msg,
                                 already_in_store,
+                                persisted_individually,
                                 prev_ts,
                                 transitioned_to_recalled,
                                 is_group,
                                 was_updated_existing_poll,
                                 incoming_poll_sparse,
                             } = staged;
+                            let is_persisted = persisted_individually
+                                || persisted_non_poll
+                                    .contains(&(msg.thread_id.clone(), msg.msg_id.clone()));
+                            if !is_persisted && !already_in_store {
+                                continue;
+                            }
                             if was_updated_existing_poll {
                                 let _ = app.emit("core://message-updated", &msg);
                                 if let Some(poll) = parse_message_poll_dto(&msg)
@@ -2826,6 +2918,55 @@ mod tests {
         assert_eq!(del_fe.updated_msgs.len(), 1);
         assert!(del_fe.updated_msgs[0].is_recalled);
         assert_eq!(del_fe.updated_msgs[0].msg_id, "srv-fe-1");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_ws_non_poll_batch_with_fallback_tracks_persisted_and_excludes_cleared_and_tombstoned() {
+        let (dir, mut store) = make_temp_store("ws_batch_fallback");
+        store
+            .upsert_thread(&make_thread("t-ws", "An", ThreadKind::Direct))
+            .unwrap();
+        // Record a clear watermark at 1_796_000_055_000, then re-create the thread.
+        let _ = store
+            .clear_and_delete_thread("t-ws", 1_796_000_055_000)
+            .unwrap();
+        store
+            .upsert_thread(&make_thread("t-ws", "An", ThreadKind::Direct))
+            .unwrap();
+        // Tombstone `tomb-1` by inserting and deleting it.
+        store
+            .upsert_message(&make_msg(
+                "t-ws",
+                "tomb-1",
+                None,
+                "To delete",
+                1_796_000_061_000,
+            ))
+            .unwrap();
+        assert!(store.delete_message("t-ws", "tomb-1").unwrap());
+
+        let batch = vec![
+            make_msg("t-ws", "old-cleared", None, "Cleared", 1_796_000_050_000),
+            make_msg("t-ws", "tomb-1", None, "Deleted", 1_796_000_061_000),
+            make_msg("t-ws", "good-1", None, "Tin nhắn 1", 1_796_000_062_000),
+            make_msg("t-ws", "good-2", None, "Tin nhắn 2", 1_796_000_063_000),
+        ];
+
+        let (persisted, orphans) = upsert_ws_non_poll_batch_with_fallback(&mut store, &batch);
+        assert!(orphans.is_empty());
+        assert_eq!(persisted.len(), 2);
+        assert!(persisted.contains(&("t-ws".to_string(), "good-1".to_string())));
+        assert!(persisted.contains(&("t-ws".to_string(), "good-2".to_string())));
+        assert!(!persisted.contains(&("t-ws".to_string(), "old-cleared".to_string())));
+        assert!(!persisted.contains(&("t-ws".to_string(), "tomb-1".to_string())));
+
+        assert!(store.get_message("t-ws", "good-1").unwrap().is_some());
+        assert!(store.get_message("t-ws", "good-2").unwrap().is_some());
+        assert!(store.get_message("t-ws", "old-cleared").unwrap().is_none());
+        assert!(store.get_message("t-ws", "tomb-1").unwrap().is_none());
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

@@ -699,13 +699,126 @@ const LAST_MSG_BUCKETS: &[(&str, bool)] = &[
     ("convs", false),
 ];
 
+const LAST_MSG_OUTER_WRAPPER_KEYS: &[&str] = &[
+    "id",
+    "uid",
+    "groupId",
+    "grid",
+    "groupName",
+    "threadId",
+    "conversId",
+    "unread",
+    "unreadCount",
+    "totalUnread",
+    "unread_count",
+    "isUnread",
+    "is_unread",
+    "seen",
+    "isSeen",
+    "is_seen",
+    "isRead",
+    "is_read",
+    "read",
+    "seenUids",
+    "seen_uids",
+    "isGroup",
+];
+
+const LAST_MSG_INNER_PRECEDENCE_KEYS: &[&str] = &[
+    "msgId",
+    "globalMsgId",
+    "realMsgId",
+    "cliMsgId",
+    "clientMsgId",
+    "ts",
+    "sendTime",
+    "content",
+    "msg",
+    "message",
+    "msgType",
+    "type",
+    "uidFrom",
+    "fromUid",
+    "fromId",
+    "senderId",
+    "idTo",
+    "toid",
+    "toId",
+    "dName",
+    "displayName",
+    "fromName",
+    "senderName",
+    "action",
+    "params",
+    "isSelf",
+    "is_self",
+    "quote",
+    "mentions",
+    "propertyExt",
+];
+
+fn is_positive_id_or_ts_key(key: &str) -> bool {
+    matches!(
+        key,
+        "msgId" | "globalMsgId" | "realMsgId" | "cliMsgId" | "clientMsgId" | "ts" | "sendTime"
+    )
+}
+
+fn is_meaningful_inner_msg_value(key: &str, v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            if is_positive_id_or_ts_key(key) {
+                trimmed != "0" && trimmed != "-1"
+            } else {
+                true
+            }
+        }
+        Value::Number(_) => {
+            if is_positive_id_or_ts_key(key) {
+                value_as_i64(v).is_some_and(|n| n > 0)
+            } else {
+                true
+            }
+        }
+        Value::Object(m) => {
+            if matches!(key, "content" | "msg" | "message") {
+                !m.is_empty()
+            } else {
+                true
+            }
+        }
+        Value::Array(a) => {
+            if matches!(key, "content" | "msg" | "message") {
+                !a.is_empty()
+            } else {
+                true
+            }
+        }
+        Value::Bool(_) => true,
+    }
+}
+
+fn is_zero_placeholder_value(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            trimmed.is_empty() || trimmed == "0" || trimmed == "-1"
+        }
+        Value::Number(_) => value_as_i64(v).is_some_and(|n| n <= 0),
+        _ => false,
+    }
+}
+
 fn normalize_last_msg_item(item: Value) -> Value {
     let Some(obj_map) = item.as_object() else {
         return item;
     };
-    if obj_map.contains_key("content") || obj_map.contains_key("msg") {
-        return item;
-    }
     let nested = obj_map
         .get("lastMsg")
         .or_else(|| obj_map.get("last_msg"))
@@ -714,8 +827,58 @@ fn normalize_last_msg_item(item: Value) -> Value {
         return item;
     };
     let mut merged = obj_map.clone();
+    // Drop outer zero/empty placeholder message IDs & timestamps so inner values (including
+    // alternate keys like `globalMsgId` / `sendTime`) are never shadowed.
+    for key in [
+        "msgId",
+        "globalMsgId",
+        "realMsgId",
+        "cliMsgId",
+        "clientMsgId",
+        "ts",
+        "sendTime",
+    ] {
+        if merged.get(key).is_some_and(is_zero_placeholder_value) {
+            merged.remove(key);
+        }
+    }
+    let inner_has_explicit_msg_id = ["msgId", "globalMsgId", "realMsgId"]
+        .iter()
+        .any(|k| {
+            inner_map
+                .get(*k)
+                .is_some_and(|v| is_meaningful_inner_msg_value(k, v))
+        });
+    if !inner_has_explicit_msg_id {
+        if let Some(inner_id) = inner_map.get("id") {
+            if is_meaningful_inner_msg_value("msgId", inner_id)
+                && !merged
+                    .get("msgId")
+                    .is_some_and(|v| is_meaningful_inner_msg_value("msgId", v))
+            {
+                merged.insert("msgId".to_string(), inner_id.clone());
+            }
+        }
+    }
     for (k, v) in inner_map {
-        merged.entry(k).or_insert(v);
+        if LAST_MSG_OUTER_WRAPPER_KEYS.contains(&k.as_str()) {
+            let outer_missing_or_empty = match merged.get(&k) {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s.trim().is_empty(),
+                _ => false,
+            };
+            if outer_missing_or_empty {
+                merged.insert(k, v);
+            }
+        } else if LAST_MSG_INNER_PRECEDENCE_KEYS.contains(&k.as_str()) {
+            if is_meaningful_inner_msg_value(&k, &v) {
+                merged.insert(k, v);
+            } else {
+                merged.entry(k).or_insert(v);
+            }
+        } else {
+            merged.entry(k).or_insert(v);
+        }
     }
     Value::Object(merged)
 }
@@ -2347,7 +2510,7 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
     if let Some(ref last_msgs) = last_msgs_opt {
         let entries = collect_last_msg_entries(last_msgs);
         for (in_group, item) in &entries {
-            if let Some((tid, is_grp)) = extract_thread_id(
+            if let Some((tid, is_grp)) = resolve_last_msg_thread_id(
                 item,
                 *in_group,
                 &session.profile.uid,
@@ -3204,6 +3367,107 @@ pub fn apply_last_msgs_to_threads_collecting(
     (rk, collected)
 }
 
+fn resolve_last_msg_thread_id(
+    item: &Value,
+    in_group: bool,
+    my_uid: &str,
+    send2me_id: &str,
+) -> Option<(String, bool)> {
+    let clean_my_uid = clean_uid(my_uid);
+    let is_valid_resolved = |tid: &str, is_grp: bool| -> bool {
+        !tid.is_empty()
+            && tid != "0"
+            && (is_grp
+                || clean_my_uid.is_empty()
+                || tid != clean_my_uid
+                || tid == send2me_id)
+    };
+    let is_wrapper = item.get("lastMsg").is_some() || item.get("last_msg").is_some();
+    let has_group_name = pick_str(item, &["groupName"]).is_some();
+    if is_wrapper {
+        if let Some(raw_id) = pick_str(item, &["grid", "groupId", "id", "threadId", "conversId"]) {
+            let looks_group = in_group
+                || is_group_flag(item)
+                || has_group_name
+                || item.get("grid").is_some()
+                || item.get("groupId").is_some()
+                || raw_id.starts_with("group_")
+                || raw_id.starts_with('g')
+                || raw_id.starts_with('G');
+            if looks_group {
+                let clean = clean_group_id(&raw_id);
+                let clean = clean.split('_').next().unwrap_or(clean).trim().to_string();
+                if is_valid_resolved(&clean, true) {
+                    return Some((clean, true));
+                }
+            }
+        }
+    }
+    if let Some((tid, is_grp)) = extract_thread_id(item, in_group, my_uid, send2me_id) {
+        if is_valid_resolved(&tid, is_grp) {
+            return Some((tid, is_grp));
+        }
+    }
+    let raw_id = pick_str(item, &["id", "uid", "threadId", "conversId"])?;
+    let grp = in_group
+        || is_group_flag(item)
+        || has_group_name
+        || raw_id.starts_with("group_")
+        || raw_id.starts_with('g')
+        || raw_id.starts_with('G');
+    let clean = if grp {
+        clean_group_id(&raw_id).to_string()
+    } else if !send2me_id.is_empty() && raw_id == send2me_id {
+        raw_id
+    } else {
+        clean_uid(&raw_id)
+    };
+    if is_valid_resolved(&clean, grp) {
+        Some((clean, grp))
+    } else {
+        None
+    }
+}
+
+pub fn extract_last_messages_for_thread(
+    last_msgs: &Value,
+    target_thread_id: &str,
+    is_group: bool,
+    my_uid: &str,
+    send2me_id: &str,
+    extra_names: &HashMap<String, String>,
+) -> Vec<MessageDto> {
+    let target = target_thread_id.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let mut dummy_threads = Vec::new();
+    let (_, collected, _) = apply_last_msgs_to_threads_with_ids(
+        &mut dummy_threads,
+        last_msgs,
+        my_uid,
+        send2me_id,
+        extra_names,
+    );
+    let bare_target = clean_group_id(target);
+    let target_is_group = is_group
+        || target.starts_with("group_")
+        || target.starts_with('g')
+        || target.starts_with('G');
+    let mut matched = Vec::new();
+    for mut msg in collected {
+        let is_match = msg.thread_id == target
+            || (target_is_group
+                && !bare_target.is_empty()
+                && clean_group_id(&msg.thread_id) == bare_target);
+        if is_match {
+            msg.thread_id = target.to_string();
+            matched.push(msg);
+        }
+    }
+    matched
+}
+
 pub fn apply_last_msgs_to_threads_with_ids(
     threads: &mut Vec<ThreadDto>,
     last_msgs: &Value,
@@ -3234,54 +3498,49 @@ pub fn apply_last_msgs_to_threads_with_ids(
     let mut seen_msg_keys: HashSet<(String, String)> = HashSet::new();
     let clean_my_uid = clean_uid(my_uid);
     let entries = collect_last_msg_entries(last_msgs);
+    let is_valid_persisted_id = |id: &str| -> bool {
+        let trimmed = id.trim();
+        !trimmed.is_empty()
+            && trimmed != "0"
+            && trimmed != "-1"
+            && !trimmed.starts_with("local-")
+            && !trimmed.starts_with("out_")
+    };
     for (in_group, item) in &entries {
-        let parsed = parse_chat_message(item, None, my_uid, send2me_id, *in_group);
+        let Some((tid, is_grp)) =
+            resolve_last_msg_thread_id(item, *in_group, my_uid, send2me_id)
+        else {
+            continue;
+        };
+        let parsed = parse_chat_message(item, Some(&tid), my_uid, send2me_id, is_grp);
+        let pick_valid_id = |keys: &[&str]| -> Option<String> {
+            for k in keys {
+                if let Some(s) = pick_str(item, &[*k]) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && trimmed != "0" && trimmed != "-1" {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+            None
+        };
+        let raw_cli_msg_id = pick_valid_id(&["cliMsgId", "clientMsgId", "cMsgID", "cMsgId"]);
         let raw_msg_id = parsed
             .as_ref()
             .map(|m| m.msg_id.clone())
-            .filter(|s| !s.is_empty() && s != "0")
-            .or_else(|| {
-                pick_str(item, &["msgId", "realMsgId", "globalMsgId"])
-                    .filter(|s| !s.is_empty() && s != "0")
-            });
-        let (tid, is_grp) = match extract_thread_id(item, *in_group, my_uid, send2me_id) {
-            Some(v) => v,
-            None => match &parsed {
-                Some(msg) => (msg.thread_id.clone(), *in_group),
-                None => {
-                    let Some(raw_id) = pick_str(item, &["id", "uid"]) else {
-                        continue;
-                    };
-                    let grp = *in_group
-                        || is_group_flag(item)
-                        || raw_id.starts_with("group_")
-                        || raw_id.starts_with('g')
-                        || raw_id.starts_with('G');
-                    let clean = if grp {
-                        clean_group_id(&raw_id).to_string()
-                    } else if !send2me_id.is_empty() && raw_id == send2me_id {
-                        raw_id
-                    } else {
-                        clean_uid(&raw_id)
-                    };
-                    (clean, grp)
-                }
-            },
-        };
-        if tid.is_empty()
-            || tid == "0"
-            || (!is_grp
-                && !clean_my_uid.is_empty()
-                && tid == clean_my_uid
-                && tid != send2me_id)
-        {
-            continue;
-        }
-        let raw_ts = item
-            .get("ts")
-            .or_else(|| item.get("cliMsgId"))
-            .or_else(|| item.get("sendTime"))
-            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+            .filter(|s| {
+                let t = s.trim();
+                !t.is_empty() && t != "0" && t != "-1"
+            })
+            .or_else(|| pick_valid_id(&["msgId", "realMsgId", "globalMsgId"]))
+            .or_else(|| raw_cli_msg_id.clone());
+        let raw_ts = ["ts", "sendTime", "cliMsgId"]
+            .into_iter()
+            .find_map(|k| {
+                item.get(k)
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+                    .filter(|&n| n > 0)
+            })
             .map(normalize_ts_ms)
             .unwrap_or(0);
         let ts = parsed.as_ref().map(|m| m.ts).filter(|&t| t > 0).unwrap_or(raw_ts);
@@ -3298,20 +3557,32 @@ pub fn apply_last_msgs_to_threads_with_ids(
         let uid_from = pick_str(item, &["uidFrom", "fromUid", "fromId", "senderId"])
             .unwrap_or_default();
         let clean_sender = uid_from.split('_').next().unwrap_or(&uid_from);
-        let is_self_flag = [item.get("isSelf"), item.get("is_self")]
+        let explicit_is_self = [item.get("isSelf"), item.get("is_self")]
             .into_iter()
             .flatten()
-            .any(|v| {
-                v.as_bool() == Some(true)
-                    || v.as_i64() == Some(1)
-                    || v.as_str() == Some("1")
+            .find_map(|v| {
+                v.as_bool()
+                    .or_else(|| v.as_i64().map(|n| n != 0))
+                    .or_else(|| {
+                        let s = v.as_str()?.trim();
+                        if s == "1" || s.eq_ignore_ascii_case("true") {
+                            Some(true)
+                        } else if s == "0" || s.eq_ignore_ascii_case("false") {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    })
             });
         let is_outgoing = parsed.as_ref().map(|m| m.is_outgoing).unwrap_or_else(|| {
-            is_self_flag
-                || clean_sender == "0"
-                || clean_sender.is_empty()
-                || (!my_uid.is_empty() && (clean_sender == my_uid || clean_sender == clean_my_uid))
-                || (!send2me_id.is_empty() && clean_sender == send2me_id)
+            let matches_self = (!my_uid.is_empty()
+                && (clean_sender == my_uid || clean_sender == clean_my_uid))
+                || (!send2me_id.is_empty() && clean_sender == send2me_id);
+            match explicit_is_self {
+                Some(true) => true,
+                Some(false) => matches_self,
+                None => clean_sender == "0" || clean_sender.is_empty() || matches_self,
+            }
         });
         let mut sender_name = parsed
             .as_ref()
@@ -3327,14 +3598,69 @@ pub fn apply_last_msgs_to_threads_with_ids(
         }
         // Persistable snapshot of this last message so offline reminders / 1-1 direct messages
         // (which Zalo's `/api/cm/getrecentv2` does not serve) are never lost from chat history.
-        if let Some(mut msg) = parsed {
-            let valid_id = !msg.msg_id.is_empty()
-                && msg.msg_id != "0"
-                && !msg.msg_id.starts_with("local-")
-                && !msg.msg_id.starts_with("out_");
-            let is_poll_activity =
-                extract_poll_activity_update(item, is_grp, my_uid, send2me_id).is_some();
-            if valid_id && msg.ts > 0 && !is_poll_activity {
+        let is_poll_activity =
+            extract_poll_activity_update(item, is_grp, my_uid, send2me_id).is_some();
+        let msg_type_raw = pick_str(item, &["msgType", "type", "cmd"])
+            .unwrap_or_else(|| "chat.text".to_string());
+        let is_non_msg_control = msg_type_raw.eq_ignore_ascii_case("chat.reaction")
+            || msg_type_raw.eq_ignore_ascii_case("chat.delete");
+        let candidate_msg: Option<MessageDto> = if let Some(mut msg) = parsed {
+            if !is_valid_persisted_id(&msg.msg_id) {
+                if let Some(fallback_id) = raw_msg_id
+                    .as_deref()
+                    .or(raw_cli_msg_id.as_deref())
+                    .filter(|id| is_valid_persisted_id(id))
+                {
+                    msg.msg_id = fallback_id.to_string();
+                }
+            }
+            if msg.cli_msg_id.is_none() {
+                msg.cli_msg_id = raw_cli_msg_id.clone();
+            }
+            if msg.ts <= 0 && ts > 0 {
+                msg.ts = ts;
+            }
+            Some(msg)
+        } else if !is_poll_activity
+            && !is_non_msg_control
+            && ts > 0
+            && !raw_text.trim().is_empty()
+        {
+            raw_msg_id
+                .as_deref()
+                .or(raw_cli_msg_id.as_deref())
+                .filter(|id| is_valid_persisted_id(id))
+                .map(|fallback_id| MessageDto {
+                    msg_id: fallback_id.to_string(),
+                    cli_msg_id: raw_cli_msg_id.clone(),
+                    thread_id: tid.clone(),
+                    sender_id: if is_outgoing {
+                        my_uid.to_string()
+                    } else if !uid_from.is_empty() {
+                        uid_from.clone()
+                    } else if !is_grp {
+                        tid.clone()
+                    } else {
+                        String::new()
+                    },
+                    sender_name: if is_outgoing {
+                        "Bạn".to_string()
+                    } else if !sender_name.is_empty() {
+                        sender_name.clone()
+                    } else {
+                        uid_from.clone()
+                    },
+                    text: raw_text.trim().to_string(),
+                    msg_type: msg_type_raw.clone(),
+                    ts,
+                    is_outgoing,
+                    ..Default::default()
+                })
+        } else {
+            None
+        };
+        if let Some(mut msg) = candidate_msg {
+            if is_valid_persisted_id(&msg.msg_id) && msg.ts > 0 && !is_poll_activity {
                 msg.thread_id = tid.clone();
                 if !msg.is_outgoing && !sender_name.is_empty() && !is_raw_numeric_id(&sender_name) {
                     msg.sender_name = sender_name.clone();
@@ -9899,5 +10225,126 @@ mod tests {
         );
         // Expired mute (elapsed 4000s > duration 3600s) must be omitted
         assert!(!map.contains_key("1002"));
+    }
+
+    #[test]
+    fn last_msg_wrapper_with_outer_id_zero_ts_and_zero_msg_id_collects_message_without_divergence() {
+        let mut threads: Vec<ThreadDto> = Vec::new();
+        let last_msgs = json!({
+            "error_code": 0,
+            "data": {
+                "conversations": [
+                    {
+                        "id": "88001122",
+                        "ts": 0,
+                        "msgId": "0",
+                        "unread": 3,
+                        "lastMsg": {
+                            "msgId": "99001122",
+                            "cliMsgId": "1765000010001",
+                            "ts": 1_765_000_010_000_i64,
+                            "content": "Chiều nay họp lúc 3h nhé",
+                            "msgType": "webchat",
+                            "uidFrom": "88001122",
+                            "dName": "Minh Anh"
+                        }
+                    },
+                    {
+                        "uid": "88003344_0",
+                        "ts": 0,
+                        "isUnread": true,
+                        "lastMsg": {
+                            "cliMsgId": "1765000020002",
+                            "sendTime": 1_765_000_020_000_i64,
+                            "content": "Đã chuyển khoản rồi bạn",
+                            "msgType": "webchat",
+                            "isSelf": 0,
+                            "dName": "Khách Hàng"
+                        }
+                    },
+                    {
+                        "id": "g555001",
+                        "groupName": "Dự án Teza",
+                        "ts": 0,
+                        "msgId": "0",
+                        "unreadCount": 1,
+                        "lastMsg": {
+                            "globalMsgId": "99005551",
+                            "ts": 1_765_000_030_000_i64,
+                            "msgType": "chat.miniapp",
+                            "uidFrom": "88001122",
+                            "dName": "Minh Anh",
+                            "content": { "appId": "vn.teza.checkin", "payload": { "ok": true } }
+                        }
+                    }
+                ]
+            }
+        });
+
+        let (read_known, collected, last_msg_ids) = apply_last_msgs_to_threads_with_ids(
+            &mut threads,
+            &last_msgs,
+            "100000",
+            "cloud_100000",
+            &HashMap::new(),
+        );
+
+        // 1. Direct wrapper with outer `id`, `ts: 0`, `msgId: "0"` keeps outer unread & id while
+        //    inner `lastMsg` provides real `msgId`, `ts`, and `content`.
+        let t1 = threads.iter().find(|t| t.id == "88001122").expect("t1 present");
+        assert_eq!(t1.last_ts, 1_765_000_010_000);
+        assert_eq!(t1.unread_count, 3);
+        assert!(read_known.contains("88001122"));
+        assert_eq!(last_msg_ids.get("88001122").map(String::as_str), Some("99001122"));
+        let m1 = collected
+            .iter()
+            .find(|m| m.thread_id == "88001122")
+            .expect("m1 must be collected");
+        assert_eq!(m1.msg_id, "99001122");
+        assert_eq!(m1.ts, 1_765_000_010_000);
+        assert_eq!(m1.text, "Chiều nay họp lúc 3h nhé");
+
+        // 2. Wrapper keyed only by outer `uid` + inner `cliMsgId` + `sendTime` uses `cliMsgId`
+        //    (never mistaking outer `uid` or `id` for `msg_id`).
+        let t2 = threads.iter().find(|t| t.id == "88003344").expect("t2 present");
+        assert_eq!(t2.last_ts, 1_765_000_020_000);
+        assert_eq!(t2.unread_count, 1);
+        let m2 = collected
+            .iter()
+            .find(|m| m.thread_id == "88003344")
+            .expect("m2 must be collected");
+        assert_eq!(m2.msg_id, "1765000020002");
+        assert_eq!(m2.ts, 1_765_000_020_000);
+        assert_eq!(m2.text, "Đã chuyển khoản rồi bạn");
+
+        // 3. Group wrapper with unfamiliar `chat.miniapp` non-empty content is collected & matched
+        //    by `extract_last_messages_for_thread` (including `g`-prefixed target IDs).
+        let t3 = threads.iter().find(|t| t.id == "555001").expect("t3 present");
+        assert_eq!(t3.kind, ThreadKind::Group);
+        assert_eq!(t3.title, "Dự án Teza");
+        assert_eq!(t3.last_ts, 1_765_000_030_000);
+        let recovered_direct = extract_last_messages_for_thread(
+            &last_msgs,
+            "88001122",
+            false,
+            "100000",
+            "cloud_100000",
+            &HashMap::new(),
+        );
+        assert_eq!(recovered_direct.len(), 1);
+        assert_eq!(recovered_direct[0].msg_id, "99001122");
+
+        let recovered_group = extract_last_messages_for_thread(
+            &last_msgs,
+            "g555001",
+            true,
+            "100000",
+            "cloud_100000",
+            &HashMap::new(),
+        );
+        assert_eq!(recovered_group.len(), 1);
+        assert_eq!(recovered_group[0].thread_id, "g555001");
+        assert_eq!(recovered_group[0].msg_id, "99005551");
+        assert_eq!(recovered_group[0].text, "[Tin nhắn]");
     }
 }

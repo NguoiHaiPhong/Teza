@@ -3970,6 +3970,42 @@ export default function App() {
     }, 80);
   }, []);
 
+  const healSelectedThreadIfBehindPreview = useCallback((list: ThreadDto[]) => {
+    const curTid = selectedIdRef.current;
+    if (!curTid || hasNewerHistoryRef.current) return;
+    const synced = list.find((item) => item.id === curTid);
+    if (!synced || synced.last_ts <= 0) return;
+    const newestLoadedTs = messagesRef.current.reduce(
+      (best, m) => (m.thread_id === curTid && m.ts > best ? m.ts : best),
+      0,
+    );
+    if (synced.last_ts <= newestLoadedTs) return;
+    void bridge
+      .loadMessages(curTid, undefined, true)
+      .then((page) => {
+        if (selectedIdRef.current !== curTid || hasNewerHistoryRef.current) return;
+        const cleanMessages = dedupeOptimisticPollMessages(page.messages);
+        if (cleanMessages.length > 0) {
+          setMessages((prevMsgs) => {
+            let next = prevMsgs;
+            for (const m of cleanMessages) {
+              next = upsertMsg(next, m, serverClockOffsetMsRef.current);
+            }
+            return mergeOutboxIntoMessages(
+              curTid,
+              next,
+              outboxByThreadRef.current,
+              serverClockOffsetMsRef.current,
+            );
+          });
+        }
+        if (page.has_more) {
+          setHasMoreHistory((prev) => prev || page.has_more);
+        }
+      })
+      .catch(() => undefined);
+  }, []);
+
   const syncRemoteThreads = useCallback(async (notify = false) => {
     setSyncing(true);
     if (notify) {
@@ -3988,6 +4024,7 @@ export default function App() {
           setUnreadBelow(0);
         }
       }
+      healSelectedThreadIfBehindPreview(list);
       if (!selectedIdRef.current && list.length > 0) {
         const firstVisible =
           list.find((t) => !t.is_hidden && !t.is_archived && !t.is_low_priority) ??
@@ -4005,7 +4042,7 @@ export default function App() {
     } finally {
       setSyncing(false);
     }
-  }, [showError, showSocialNotice]);
+  }, [healSelectedThreadIfBehindPreview, showError, showSocialNotice]);
 
   const refreshThreadsSilently = useCallback(async () => {
     if (silentSyncInFlightRef.current) return;
@@ -4023,12 +4060,13 @@ export default function App() {
           setUnreadBelow(0);
         }
       }
+      healSelectedThreadIfBehindPreview(list);
     } catch {
       // Best-effort silent refresh
     } finally {
       silentSyncInFlightRef.current = false;
     }
-  }, []);
+  }, [healSelectedThreadIfBehindPreview]);
 
   const refreshFriendRequestsCount = useCallback(async () => {
     try {
@@ -4707,7 +4745,7 @@ export default function App() {
               }
               if (msg.is_outgoing) {
                 void reloadLatestMessages(msg.thread_id);
-              } else if (!isBlockedSticker) {
+              } else if (!isBlockedSticker && !msg.suppress_unread) {
                 pendingMarkReadRef.current = msg.thread_id;
                 void bridge.setActiveThread(null);
                 setUnreadBelow((n) => n + 1);
@@ -4732,7 +4770,7 @@ export default function App() {
               if (!msg.is_outgoing) {
                 if (readingLive) {
                   completeMarkReadForThread(msg.thread_id);
-                } else if (!isBlockedSticker) {
+                } else if (!isBlockedSticker && !msg.suppress_unread) {
                   pendingMarkReadRef.current = msg.thread_id;
                   void bridge.setActiveThread(null);
                 }
@@ -4760,7 +4798,7 @@ export default function App() {
                     behavior: document.visibilityState === "visible" ? "smooth" : "auto",
                   });
                 }, 40);
-              } else if (!msg.is_outgoing && !isBlockedSticker) {
+              } else if (!msg.is_outgoing && !isBlockedSticker && !msg.suppress_unread) {
                 setUnreadBelow((n) => n + 1);
                 setShowScrollDown(true);
                 if (
@@ -5844,7 +5882,36 @@ export default function App() {
       timers.push(
         window.setTimeout(() => {
           if (!cancelled && selectedIdRef.current === bootTid) {
-            void bridge.loadMessages(bootTid, undefined, true).catch(() => undefined);
+            void bridge
+              .loadMessages(bootTid, undefined, true)
+              .then((page) => {
+                if (
+                  cancelled ||
+                  selectedIdRef.current !== bootTid ||
+                  hasNewerHistoryRef.current
+                ) {
+                  return;
+                }
+                const cleanMessages = dedupeOptimisticPollMessages(page.messages);
+                if (cleanMessages.length > 0) {
+                  setMessages((prevMsgs) => {
+                    let next = prevMsgs;
+                    for (const m of cleanMessages) {
+                      next = upsertMsg(next, m, serverClockOffsetMsRef.current);
+                    }
+                    return mergeOutboxIntoMessages(
+                      bootTid,
+                      next,
+                      outboxByThreadRef.current,
+                      serverClockOffsetMsRef.current,
+                    );
+                  });
+                }
+                if (page.has_more) {
+                  setHasMoreHistory((prev) => prev || page.has_more);
+                }
+              })
+              .catch(() => undefined);
           }
         }, 350),
       );
@@ -5906,9 +5973,24 @@ export default function App() {
           );
         } else {
           const cleanMessages = dedupeOptimisticPollMessages(page.messages);
-          setMessages(
-            mergeOutboxIntoMessages(selectedId, cleanMessages, outboxByThreadRef.current),
-          );
+          if (useBootMessages) {
+            setMessages((prevMsgs) => {
+              let next = prevMsgs.filter((m) => m.thread_id === selectedId);
+              for (const m of cleanMessages) {
+                next = upsertMsg(next, m, serverClockOffsetMsRef.current);
+              }
+              return mergeOutboxIntoMessages(
+                selectedId,
+                next,
+                outboxByThreadRef.current,
+                serverClockOffsetMsRef.current,
+              );
+            });
+          } else {
+            setMessages(
+              mergeOutboxIntoMessages(selectedId, cleanMessages, outboxByThreadRef.current),
+            );
+          }
           setHasMoreHistory(page.has_more);
           const visibleForUnread =
             blockedStickersCfgRef.current.mode === "hide" &&

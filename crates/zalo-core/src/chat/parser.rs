@@ -2860,6 +2860,82 @@ fn parse_typing_control_event(
     })
 }
 
+fn pick_valid_msg_id(v: &Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = pick_str(v, &[*k]) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed != "0" && trimmed != "-1" {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn has_non_empty_raw_content(raw_content: Option<&Value>) -> bool {
+    let Some(v) = raw_content else {
+        return false;
+    };
+    match v {
+        Value::Null => false,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == "sendBubbleMessage" {
+                return false;
+            }
+            if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    return has_non_empty_raw_content(Some(&parsed));
+                }
+            }
+            true
+        }
+        Value::Object(map) => !map.is_empty(),
+        Value::Array(arr) => !arr.is_empty(),
+        Value::Number(_) | Value::Bool(_) => true,
+    }
+}
+
+fn parse_explicit_is_self(it: &Value) -> Option<bool> {
+    for key in ["isSelf", "is_self"] {
+        if let Some(v) = it.get(key) {
+            if let Some(b) = v.as_bool() {
+                return Some(b);
+            }
+            if let Some(n) = v.as_i64() {
+                return Some(n != 0);
+            }
+            if let Some(s) = v.as_str().map(str::trim) {
+                if s == "1" || s.eq_ignore_ascii_case("true") {
+                    return Some(true);
+                }
+                if s == "0" || s.eq_ignore_ascii_case("false") {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn compute_is_outgoing(
+    it: &Value,
+    uid_from: &str,
+    my_uid: &str,
+    send2me_id: &str,
+) -> bool {
+    let clean_uid_from = uid_from.split('_').next().unwrap_or(uid_from);
+    let matches_self = (!my_uid.is_empty() && (uid_from == my_uid || clean_uid_from == my_uid))
+        || (!send2me_id.is_empty() && clean_uid_from == send2me_id);
+    match parse_explicit_is_self(it) {
+        Some(true) => true,
+        Some(false) => matches_self,
+        None => clean_uid_from == "0" || clean_uid_from.is_empty() || matches_self,
+    }
+}
+
 pub fn parse_chat_message(
     it: &Value,
     thread_id_override: Option<&str>,
@@ -2868,7 +2944,10 @@ pub fn parse_chat_message(
     in_group_bucket: bool,
 ) -> Option<MessageDto> {
     let mut msg_type = normalize_msg_type(it);
-    if msg_type.eq_ignore_ascii_case("chat.reaction") || msg_type.eq_ignore_ascii_case("chat.delete") {
+    if msg_type.eq_ignore_ascii_case("chat.reaction")
+        || msg_type.eq_ignore_ascii_case("chat.delete")
+        || is_reaction_message_item(it)
+    {
         return None;
     }
     let raw_content = it
@@ -2909,16 +2988,7 @@ pub fn parse_chat_message(
 
     let uid_from_hint =
         pick_str(it, &["uidFrom", "fromUid", "fromId", "senderId"]).unwrap_or_default();
-    let clean_uid_from_hint = uid_from_hint.split('_').next().unwrap_or(uid_from_hint.as_str());
-    let is_self_flag_hint = [it.get("isSelf"), it.get("is_self")]
-        .into_iter()
-        .flatten()
-        .any(|v| v.as_bool() == Some(true) || v.as_i64() == Some(1) || v.as_str() == Some("1"));
-    let is_outgoing_hint = is_self_flag_hint
-        || clean_uid_from_hint == "0"
-        || clean_uid_from_hint.is_empty()
-        || (!my_uid.is_empty() && (uid_from_hint == my_uid || clean_uid_from_hint == my_uid))
-        || (!send2me_id.is_empty() && clean_uid_from_hint == send2me_id);
+    let is_outgoing_hint = compute_is_outgoing(it, &uid_from_hint, my_uid, send2me_id);
 
     let outer_action = pick_str(it, &["action", "msgAction", "subType"]);
     let reminder_meta = if !is_tombstone && !is_rtf_content {
@@ -3262,44 +3332,64 @@ pub fn parse_chat_message(
         };
     }
 
+    let has_last_msg_wrapper = it.get("lastMsg").is_some() || it.get("last_msg").is_some();
+    let pick_fallback_id = |v: &Value| -> Option<String> {
+        if has_last_msg_wrapper {
+            return None;
+        }
+        pick_valid_msg_id(v, &["id"]).filter(|s| {
+            thread_id_override.is_none_or(|tid| {
+                let bare_tid = clean_group_id(tid);
+                clean_bare_uid(s) != tid
+                    && (bare_tid.is_empty() || clean_group_id(s) != bare_tid)
+            })
+        })
+    };
     let (g_msg_id, cli_msg_id) = if is_undo {
         let content_obj = raw_content.and_then(unwrap_json_object);
-        let content_g = content_obj
-            .as_ref()
-            .and_then(|c| {
-                pick_str(
-                    c,
-                    &["globalMsgId", "msgId", "gMsgID", "gMsgId", "realMsgId"],
-                )
-            })
-            .filter(|s| !s.is_empty() && s != "0" && s != "-1");
-        let content_c = content_obj
-            .as_ref()
-            .and_then(|c| {
-                pick_str(
-                    c,
-                    &["cliMsgId", "clientMsgId", "cMsgID", "cMsgId", "cliMsgIdUndo"],
-                )
-            })
-            .filter(|s| !s.is_empty() && s != "0" && s != "-1");
+        let content_g = content_obj.as_ref().and_then(|c| {
+            pick_valid_msg_id(
+                c,
+                &["globalMsgId", "msgId", "gMsgID", "gMsgId", "realMsgId"],
+            )
+        });
+        let content_c = content_obj.as_ref().and_then(|c| {
+            pick_valid_msg_id(
+                c,
+                &["cliMsgId", "clientMsgId", "cMsgID", "cMsgId", "cliMsgIdUndo"],
+            )
+        });
         if content_g.is_some() || content_c.is_some() {
             (content_g, content_c)
         } else {
             (
-                pick_str(it, &["msgId", "globalMsgId", "realMsgId", "id"])
-                    .filter(|s| !s.is_empty() && s != "0" && s != "-1"),
-                pick_str(it, &["cliMsgId", "clientMsgId", "cMsgID", "cMsgId"])
-                    .filter(|s| !s.is_empty() && s != "0" && s != "-1"),
+                pick_valid_msg_id(it, &["msgId", "globalMsgId", "realMsgId"])
+                    .or_else(|| pick_fallback_id(it)),
+                pick_valid_msg_id(it, &["cliMsgId", "clientMsgId", "cMsgID", "cMsgId"]),
             )
         }
     } else {
         (
-            pick_str(it, &["msgId", "globalMsgId", "realMsgId", "id"]).filter(|s| s != "0"),
-            pick_str(it, &["cliMsgId", "clientMsgId", "cMsgID", "cMsgId"]).filter(|s| s != "0"),
+            pick_valid_msg_id(it, &["msgId", "globalMsgId", "realMsgId"])
+                .or_else(|| pick_fallback_id(it)),
+            pick_valid_msg_id(it, &["cliMsgId", "clientMsgId", "cMsgID", "cMsgId"]),
         )
     };
     let msg_id = g_msg_id.or_else(|| cli_msg_id.clone())?;
-    if text.is_empty() && attachment_url.is_none() {
+    if !is_tombstone && text.is_empty() && attachment_url.is_none() {
+        for key in ["msg", "message", "description", "title"] {
+            if let Some(candidate) = it.get(key).and_then(extract_content_text) {
+                if !candidate.trim().is_empty() {
+                    text = candidate;
+                    break;
+                }
+            }
+        }
+        if text.is_empty() && has_non_empty_raw_content(raw_content) {
+            text = "[Tin nhắn]".to_string();
+        }
+    }
+    if text.is_empty() && attachment_url.is_none() && !is_e2ee_message_payload(it, &msg_type) {
         return None;
     }
 
@@ -3309,29 +3399,34 @@ pub fn parse_chat_message(
 
     let uid_from =
         pick_str(it, &["uidFrom", "fromUid", "fromId", "senderId"]).unwrap_or_default();
-    let clean_uid_from = uid_from.split('_').next().unwrap_or(uid_from.as_str());
-    let is_self_flag = [it.get("isSelf"), it.get("is_self")]
-        .into_iter()
-        .flatten()
-        .any(|v| v.as_bool() == Some(true) || v.as_i64() == Some(1) || v.as_str() == Some("1"));
-    let is_outgoing = is_self_flag
-        || clean_uid_from == "0"
-        || clean_uid_from.is_empty()
-        || (!my_uid.is_empty() && (uid_from == my_uid || clean_uid_from == my_uid))
-        || (!send2me_id.is_empty() && clean_uid_from == send2me_id);
+    let is_outgoing = compute_is_outgoing(it, &uid_from, my_uid, send2me_id);
     let sender_name = if is_outgoing {
         "Bạn".to_string()
     } else {
         pick_str(it, &["dName", "displayName", "fromName", "senderName"])
-            .unwrap_or_else(|| uid_from.clone())
+            .unwrap_or_else(|| {
+                if uid_from.is_empty() && !in_group_bucket {
+                    thread_id.clone()
+                } else {
+                    uid_from.clone()
+                }
+            })
     };
-    let ts = it
-        .get("ts")
-        .or_else(|| it.get("cliMsgId"))
-        .or_else(|| it.get("sendTime"))
-        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+    let ts = ["ts", "sendTime", "cliMsgId"]
+        .into_iter()
+        .find_map(|k| {
+            it.get(k)
+                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+                .filter(|&n| n > 0)
+        })
         .map(normalize_ts_ms)
-        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+        .unwrap_or_else(|| {
+            if it.get("ts").is_some() {
+                0
+            } else {
+                chrono::Utc::now().timestamp_millis()
+            }
+        });
 
     let quote = it.get("quote").filter(|q| q.is_object()).map(|q| {
         let q_raw = q
@@ -9588,5 +9683,81 @@ mod tests {
                 st: "b,br".into(),
             }])
         );
+    }
+
+    #[test]
+    fn parse_chat_message_preserves_unknown_msg_type_with_non_empty_content_and_ignores_controls() {
+        // 1. Unfamiliar msgType with opaque non-empty JSON content falls back to `[Tin nhắn]`.
+        let unknown_opaque = json!({
+            "msgId": "0",
+            "globalMsgId": "777001",
+            "uidFrom": "333",
+            "idTo": "111",
+            "msgType": "chat.miniapp.card",
+            "ts": 0,
+            "sendTime": 1_765_100_000_000_i64,
+            "content": { "appId": "vn.teza.demo", "state": { "step": 2 } }
+        });
+        let parsed = parse_chat_message(&unknown_opaque, None, "111", "", false)
+            .expect("unfamiliar msgType with non-empty content must not be dropped");
+        assert_eq!(parsed.msg_id, "777001");
+        assert_eq!(parsed.ts, 1_765_100_000_000);
+        assert_eq!(parsed.text, "[Tin nhắn]");
+
+        // 2. Unfamiliar msgType with top-level `title` / `description` extracts readable fallback text.
+        let unknown_with_title = json!({
+            "msgId": "777002",
+            "uidFrom": "333",
+            "idTo": "111",
+            "msgType": "chat.order",
+            "ts": 1_765_100_005_000_i64,
+            "title": "Đơn hàng #2026 đã xác nhận",
+            "content": { "orderId": 2026 }
+        });
+        let parsed_title = parse_chat_message(&unknown_with_title, None, "111", "", false)
+            .expect("top-level title fallback must be extracted");
+        assert_eq!(parsed_title.text, "Đơn hàng #2026 đã xác nhận");
+
+        // 3. `chat.reaction`, `chat.delete`, `rMsg+rIcon` reaction, and empty/sentinel payloads
+        //    must still return `None`.
+        let reaction_payload = json!({
+            "msgId": "777003",
+            "uidFrom": "333",
+            "idTo": "111",
+            "msgType": "chat.reaction",
+            "ts": 1_765_100_010_000_i64,
+            "content": { "rIcon": "/-heart", "rMsg": [{ "gMsgID": "777001" }] }
+        });
+        assert!(parse_chat_message(&reaction_payload, None, "111", "", false).is_none());
+
+        let implicit_reaction = json!({
+            "msgId": "777004",
+            "uidFrom": "333",
+            "idTo": "111",
+            "msgType": "custom.react",
+            "ts": 1_765_100_011_000_i64,
+            "content": { "rIcon": "/-strong", "rMsg": [{ "gMsgID": "777001" }] }
+        });
+        assert!(parse_chat_message(&implicit_reaction, None, "111", "", false).is_none());
+
+        let delete_payload = json!({
+            "msgId": "777005",
+            "uidFrom": "333",
+            "idTo": "111",
+            "msgType": "chat.delete",
+            "ts": 1_765_100_012_000_i64,
+            "content": { "globalMsgId": "777001" }
+        });
+        assert!(parse_chat_message(&delete_payload, None, "111", "", false).is_none());
+
+        let bubble_sentinel = json!({
+            "msgId": "777006",
+            "uidFrom": "333",
+            "idTo": "111",
+            "msgType": "chat.text",
+            "ts": 1_765_100_013_000_i64,
+            "content": "sendBubbleMessage"
+        });
+        assert!(parse_chat_message(&bubble_sentinel, None, "111", "", false).is_none());
     }
 }

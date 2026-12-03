@@ -41,8 +41,8 @@ use crate::file_dialog;
 use crate::runtime::{
     cancel_all_upload_flags, chrono_now_ms, clear_expired_session, ensure_ws_worker, expired_code,
     pick_latest_incoming_meta_for_seen, rebind_store_and_reader, restart_ws_worker,
-    AppBootstrapSnapshotDto, AppState, AuthStatusDto, MessagesAroundResult, MessagesPageDto,
-    QrStartDto, TempFileGuard, ThreadMessagesSyncedPayload,
+    upsert_ws_non_poll_batch_with_fallback, AppBootstrapSnapshotDto, AppState, AuthStatusDto,
+    MessagesAroundResult, MessagesPageDto, QrStartDto, TempFileGuard, ThreadMessagesSyncedPayload,
 };
 
 pub(crate) fn merge_refreshed_server_info(live: &mut Session, refreshed: &Session) {
@@ -540,23 +540,22 @@ pub(crate) async fn threads_sync(
         if remote.muted_synced {
             let _ = store.reconcile_muted_threads(&remote.muted_map);
         }
-        let inserted = store
-            .insert_missing_messages_batch(&remote.last_messages)
-            .unwrap_or_default();
+        let inserted = persist_recovered_last_messages(&mut store, &remote.last_messages);
         let _ = store.repair_stale_deleted_thread_previews();
         let unres = store
             .list_unresolved_direct_thread_ids(60)
             .unwrap_or_default();
         (unres, inserted)
     };
-    if !inserted_last_msgs.is_empty() {
-        let active_tid = state.active_thread_id.lock().await.clone();
-        if let Some(active) = active_tid.as_deref() {
-            for msg in &inserted_last_msgs {
-                if msg.thread_id == active {
-                    let _ = app.emit("core://message-new", msg);
-                }
+    for msg in &inserted_last_msgs {
+        if let Ok(mut emitted) = serde_json::to_value(msg) {
+            if let Some(obj) = emitted.as_object_mut() {
+                obj.insert("is_live".into(), serde_json::Value::Bool(false));
+                obj.insert("suppress_unread".into(), serde_json::Value::Bool(true));
             }
+            let _ = app.emit("core://message-new", emitted);
+        } else {
+            let _ = app.emit("core://message-new", msg);
         }
     }
     if !unresolved.is_empty() && sess_snapshot.is_authenticated() {
@@ -2251,6 +2250,8 @@ pub(crate) type MessageSyncSig = (
     Vec<(String, u32, bool)>,
     String,
     String,
+    Option<String>,
+    Option<String>,
 );
 
 pub(crate) fn message_sync_sig(m: &MessageDto) -> MessageSyncSig {
@@ -2265,7 +2266,74 @@ pub(crate) fn message_sync_sig(m: &MessageDto) -> MessageSyncSig {
             .collect(),
         m.text.clone(),
         m.sender_name.clone(),
+        m.attachment_url.clone(),
+        m.attachment_name.clone(),
     )
+}
+
+pub(crate) fn persist_recovered_last_messages(
+    store: &mut MessageStore,
+    messages: &[MessageDto],
+) -> Vec<MessageDto> {
+    if messages.is_empty() {
+        return Vec::new();
+    }
+    let inserted = match store.insert_missing_messages_batch(messages) {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!(
+                "[teza][sync] insert_missing_messages_batch failed for {} last_messages: {err}",
+                messages.len()
+            );
+            return Vec::new();
+        }
+    };
+    if inserted.is_empty() {
+        return Vec::new();
+    }
+    let mut touched_threads: HashSet<String> = HashSet::new();
+    let mut deduped_threads: HashSet<String> = HashSet::new();
+    for msg in &inserted {
+        if real_poll_id_for_dedupe(msg).is_some() || is_reminder_for_dedupe(msg) {
+            touched_threads.insert(msg.thread_id.clone());
+        }
+    }
+    for tid in touched_threads {
+        let mut changed = false;
+        if store.has_duplicate_poll_messages(&tid).unwrap_or(false)
+            && store
+                .dedupe_duplicate_poll_messages_in_thread(&tid)
+                .unwrap_or(0)
+                > 0
+        {
+            changed = true;
+        }
+        if store.has_synthetic_reminder_messages(&tid).unwrap_or(false)
+            && store
+                .dedupe_duplicate_reminder_messages_in_thread(&tid)
+                .unwrap_or(0)
+                > 0
+        {
+            changed = true;
+        }
+        if changed {
+            deduped_threads.insert(tid);
+        }
+    }
+    if deduped_threads.is_empty() {
+        return inserted;
+    }
+    let mut out = Vec::with_capacity(inserted.len());
+    for msg in inserted {
+        if deduped_threads.contains(&msg.thread_id) {
+            if let Ok(Some(fresh)) = store.get_message(&msg.thread_id, &msg.msg_id) {
+                out.push(fresh);
+            }
+        } else {
+            out.push(msg);
+        }
+    }
+    out
 }
 
 pub(crate) fn is_server_msg_id(id: &str) -> bool {
@@ -2355,15 +2423,27 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
                 non_poll_batch.push(m.clone());
             }
         }
-        if !non_poll_batch.is_empty() {
-            if let Ok(orphans) = store.upsert_messages_batch(&non_poll_batch) {
-                if !orphans.is_empty() {
-                    orphaned_media_paths.extend(orphans);
-                }
-            }
+        let (persisted_non_poll, batch_orphans) =
+            upsert_ws_non_poll_batch_with_fallback(&mut store, &non_poll_batch);
+        if !batch_orphans.is_empty() {
+            orphaned_media_paths.extend(batch_orphans);
         }
+        let mut persisted_keys = persisted_non_poll;
         for idx in poll_indices {
-            if let Ok((_, orphans)) = upsert_incoming_message_with_orphans(&mut store, &mut remote_msgs[idx]) {
+            if let Ok((_, orphans)) =
+                upsert_incoming_message_with_orphans(&mut store, &mut remote_msgs[idx])
+            {
+                if store
+                    .get_message(&remote_msgs[idx].thread_id, &remote_msgs[idx].msg_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    persisted_keys.insert((
+                        remote_msgs[idx].thread_id.clone(),
+                        remote_msgs[idx].msg_id.clone(),
+                    ));
+                }
                 if !orphans.is_empty() {
                     orphaned_media_paths.extend(orphans);
                 }
@@ -2390,7 +2470,16 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
         if update_preview {
             if let Some(newest) = remote_msgs
                 .iter()
-                .filter(|m| is_not_cleared(m.ts) && !store.is_message_deleted(thread_id, &m.msg_id))
+                .filter(|m| {
+                    is_not_cleared(m.ts)
+                        && !store.is_message_deleted(thread_id, &m.msg_id)
+                        && (persisted_keys.contains(&(m.thread_id.clone(), m.msg_id.clone()))
+                            || store
+                                .get_message(thread_id, &m.msg_id)
+                                .ok()
+                                .flatten()
+                                .is_some())
+                })
                 .max_by_key(|m| m.ts)
             {
                 let raw_text = if newest.text.is_empty() {
@@ -2464,6 +2553,9 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
 }
 
 pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Option<bool> {
+    let mut remote_has_more: Option<bool> = None;
+    let mut fetched_empty = false;
+
     match threads::fetch_thread_history_page(&ctx.sess, &ctx.thread_id, ctx.kind, ctx.limit as u32)
         .await
     {
@@ -2487,7 +2579,8 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
                 .await;
                 hit
             } else {
-                if ctx.kind == ThreadKind::Cloud {
+                fetched_empty = true;
+                if ctx.kind == ThreadKind::Cloud && page.error_code == 0 {
                     let repaired_thread = {
                         let mut store = ctx.store.lock().await;
                         if store
@@ -2520,7 +2613,7 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
                 }
                 false
             };
-            Some(page.has_more && !hit_clear_watermark)
+            remote_has_more = Some(page.has_more && !hit_clear_watermark);
         }
         Err(e) => {
             if let Some(code) = expired_code(&e) {
@@ -2536,10 +2629,101 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
                     true,
                 )
                 .await;
+                return None;
             }
-            None
+            fetched_empty = true;
         }
     }
+
+    // Recover preview-vs-messages gaps via `get_last_msgs` (especially for 1-1 Direct chats
+    // where `/api/cm/getrecentv2` returns empty / error_code 10002 or -69).
+    let needs_last_msgs_recovery = {
+        let store = ctx.store.lock().await;
+        store
+            .has_thread_preview_message_gap(&ctx.thread_id)
+            .unwrap_or(false)
+            || (fetched_empty
+                && ctx.kind == ThreadKind::Direct
+                && store
+                    .load_messages_before(&ctx.thread_id, None, None, 1)
+                    .map(|v| v.is_empty())
+                    .unwrap_or(false))
+    };
+
+    if needs_last_msgs_recovery && ctx.sess.is_authenticated() {
+        match threads::get_last_msgs(&ctx.sess).await {
+            Ok(last_msgs_val) => {
+                let known_titles = {
+                    let store = ctx.store.lock().await;
+                    store.resolve_known_titles().unwrap_or_default()
+                };
+                let matched = threads::extract_last_messages_for_thread(
+                    &last_msgs_val,
+                    &ctx.thread_id,
+                    ctx.kind == ThreadKind::Group,
+                    &ctx.sess.profile.uid,
+                    &ctx.sess.profile.send2me_id,
+                    &known_titles,
+                );
+                if !matched.is_empty() {
+                    let recovered = {
+                        let mut store = ctx.store.lock().await;
+                        let saved = persist_recovered_last_messages(&mut store, &matched);
+                        if let Some(newest) = saved.iter().max_by_key(|m| m.ts) {
+                            let existing_last_ts = store
+                                .get_thread_by_id(&ctx.thread_id)
+                                .ok()
+                                .flatten()
+                                .map(|t| t.last_ts)
+                                .unwrap_or(0);
+                            if newest.ts > existing_last_ts {
+                                let preview = format_thread_preview(
+                                    &newest.text,
+                                    newest.is_outgoing,
+                                    &newest.sender_name,
+                                    ctx.kind == ThreadKind::Group,
+                                );
+                                let _ = store.update_thread_preview_returning_created(
+                                    &ctx.thread_id,
+                                    &preview,
+                                    newest.ts,
+                                    false,
+                                    newest.is_outgoing,
+                                );
+                            }
+                        }
+                        saved
+                    };
+                    if !recovered.is_empty() && remote_has_more.is_none() {
+                        remote_has_more = Some(false);
+                    }
+                }
+            }
+            Err(e) => {
+                if let Some(code) = expired_code(&e) {
+                    let reason = format!(
+                        "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                    );
+                    clear_expired_session(
+                        &ctx.app,
+                        &ctx.session,
+                        Some(&ctx.ws_task),
+                        &ctx.paths,
+                        reason,
+                        true,
+                    )
+                    .await;
+                    return None;
+                }
+                eprintln!(
+                    "[teza][sync] get_last_msgs recovery failed for thread={}: {e}",
+                    ctx.thread_id
+                );
+            }
+        }
+    }
+
+    remote_has_more
 }
 
 #[tauri::command]
@@ -2657,35 +2841,44 @@ pub(crate) async fn messages_load(
                 limit,
             };
             let bg_reader = reader.clone();
+            let account_epoch = state.account.current_epoch();
             tokio::spawn(async move {
-                if let Some(rm_has_more) = sync_remote_thread_history(&ctx).await {
-                    let tid = ctx.thread_id.clone();
-                    let fetch_limit = ctx.limit + 1;
-                    let latest = tokio::task::spawn_blocking(move || {
-                        bg_reader
-                            .load_messages_before(&tid, None, None, fetch_limit)
-                            .ok()
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    if let Some(mut msgs) = latest {
-                        let synced_has_more = msgs.len() > ctx.limit || rm_has_more;
-                        if msgs.len() > ctx.limit {
-                            let excess = msgs.len() - ctx.limit;
-                            msgs.drain(0..excess);
-                        }
-                        let next_sigs: Vec<_> = msgs.iter().map(message_sync_sig).collect();
-                        if next_sigs != prev_sigs || synced_has_more != prev_has_more {
-                            let _ = ctx.app.emit(
-                                "core://thread-messages-synced",
-                                ThreadMessagesSyncedPayload {
-                                    thread_id: ctx.thread_id.clone(),
-                                    messages: msgs,
-                                    has_more: synced_has_more,
-                                },
-                            );
-                        }
+                let sync_res = sync_remote_thread_history(&ctx).await;
+                let still_same_epoch = ctx
+                    .app
+                    .try_state::<AppState>()
+                    .is_none_or(|st| st.account.current_epoch() == account_epoch);
+                if !still_same_epoch {
+                    return;
+                }
+                let tid = ctx.thread_id.clone();
+                let fetch_limit = ctx.limit + 1;
+                let latest = tokio::task::spawn_blocking(move || {
+                    bg_reader
+                        .load_messages_before(&tid, None, None, fetch_limit)
+                        .ok()
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(mut msgs) = latest {
+                    let synced_has_more = msgs.len() > ctx.limit || sync_res.unwrap_or(prev_has_more);
+                    if msgs.len() > ctx.limit {
+                        let excess = msgs.len() - ctx.limit;
+                        msgs.drain(0..excess);
+                    }
+                    let next_sigs: Vec<_> = msgs.iter().map(message_sync_sig).collect();
+                    if next_sigs != prev_sigs
+                        || (sync_res.is_some() && synced_has_more != prev_has_more)
+                    {
+                        let _ = ctx.app.emit(
+                            "core://thread-messages-synced",
+                            ThreadMessagesSyncedPayload {
+                                thread_id: ctx.thread_id.clone(),
+                                messages: msgs,
+                                has_more: synced_has_more,
+                            },
+                        );
                     }
                 }
             });
@@ -5484,5 +5677,93 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn persist_recovered_last_messages_closes_preview_gap_and_dedupes_synthetic_reminder() {
+        let dir = std::env::temp_dir().join(format!(
+            "teza_chat_recover_last_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("history.db");
+        let mut store = MessageStore::open(&db_path).expect("open store");
+
+        store
+            .upsert_thread(&ThreadDto {
+                id: "dm-777".into(),
+                title: "Minh".into(),
+                avatar: String::new(),
+                kind: ThreadKind::Direct,
+                last_preview: "Nhắc hẹn: Họp giao ban".into(),
+                last_ts: 1_765_200_050_000,
+                unread_count: 1,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+                is_hidden: false,
+                is_low_priority: false,
+            })
+            .unwrap();
+        // Existing synthetic optimistic reminder with older ts
+        store
+            .upsert_message(&MessageDto {
+                msg_id: "rem-9901".into(),
+                cli_msg_id: None,
+                thread_id: "dm-777".into(),
+                sender_id: "me-1".into(),
+                sender_name: "Bạn".into(),
+                text: "Nhắc hẹn: Họp giao ban".into(),
+                msg_type: "chat.reminder".into(),
+                ts: 1_765_200_045_000,
+                is_outgoing: true,
+                attachment_name: Some(
+                    r#"teza-reminder:{"title":"Họp giao ban","startTime":1765210000000,"repeat":0,"reminderId":"9901"}"#
+                        .into(),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(store.has_thread_preview_message_gap("dm-777").unwrap());
+
+        let recovered_real = MessageDto {
+            msg_id: "8548200009901".into(),
+            cli_msg_id: None,
+            thread_id: "dm-777".into(),
+            sender_id: "me-1".into(),
+            sender_name: "Bạn".into(),
+            text: "Nhắc hẹn: Họp giao ban".into(),
+            msg_type: "chat.reminder".into(),
+            ts: 1_765_200_050_000,
+            is_outgoing: true,
+            attachment_name: Some(
+                r#"teza-reminder:{"title":"Họp giao ban","startTime":0,"repeat":0,"reminderId":"9901"}"#
+                    .into(),
+            ),
+            ..Default::default()
+        };
+
+        let persisted = persist_recovered_last_messages(&mut store, &[recovered_real]);
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].msg_id, "8548200009901");
+        assert!(
+            persisted[0]
+                .attachment_name
+                .as_deref()
+                .is_some_and(|s| s.contains("1765210000000")),
+            "dedupe should preserve synthetic reminder startTime metadata"
+        );
+        assert!(store.get_message("dm-777", "rem-9901").unwrap().is_none());
+        assert!(!store.has_thread_preview_message_gap("dm-777").unwrap());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
