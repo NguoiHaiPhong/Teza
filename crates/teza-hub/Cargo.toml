@@ -1,11 +1,8 @@
-# TODO(wave3-merge): remove [workspace] when added to root Cargo.toml members
-[workspace]
-
 [package]
 name = "teza-hub"
-version = "0.13.1"
-edition = "2021"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Standalone Teza Mini Apps Hub server (Store, Group Approval & realtime GroupDB)"
 
 [lib]

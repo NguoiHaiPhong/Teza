@@ -6,6 +6,7 @@ members = [
     "crates/litechat-relay",
     "crates/teza-call",
     "crates/teza-video",
+    "crates/teza-hub",
     "apps/desktop/src-tauri",
 ]
 

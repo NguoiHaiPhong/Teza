@@ -4931,6 +4931,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "teza-hub"
+version = "0.13.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "flate2",
+ "futures-util",
+ "getrandom 0.3.4",
+ "minisign-verify",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "teza-sqlite3mc",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+]
+
+[[package]]
 name = "teza-sqlite3mc"
 version = "0.13.1"
 dependencies = [
