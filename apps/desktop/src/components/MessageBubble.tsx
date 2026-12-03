@@ -13,6 +13,7 @@ import {
   AlertTriangle,
   Ban,
   BarChart3,
+  Blocks,
   CalendarClock,
   Check,
   CheckCheck,
@@ -195,6 +196,7 @@ interface Props {
   contactCardCandidates?: ReadonlyArray<ContactCardCandidateLike>;
   mentionMembers?: MentionCandidate[];
   onForward?: (msg: MessageDto) => void;
+  onSendToMiniApp?: (msg: MessageDto) => void;
   onTranslate?: (msg: MessageDto) => void;
   onHideTranslation?: (msgId: string) => void;
   onOpenThread?: (msg: MessageDto) => void;
@@ -1266,6 +1268,7 @@ export const MessageBubble = memo(function MessageBubble({
   contactCardCandidates,
   mentionMembers = [],
   onForward,
+  onSendToMiniApp,
   onTranslate,
   onHideTranslation,
   onOpenThread,
@@ -4526,6 +4529,18 @@ export const MessageBubble = memo(function MessageBubble({
                 className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
               >
                 <Forward className="h-3.5 w-3.5" /> {t("forwardMessage")}
+              </button>
+            )}
+            {!msg.is_recalled && !msg.send_status && onSendToMiniApp && (
+              <button
+                onClick={() => {
+                  onSendToMiniApp(msg);
+                  setMenuPos(null);
+                }}
+                className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+              >
+                <Blocks className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />{" "}
+                {t("sendToMiniApp")}
               </button>
             )}
             {!msg.send_status && onStartSelect && (

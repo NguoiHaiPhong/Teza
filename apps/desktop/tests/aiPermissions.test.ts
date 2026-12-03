@@ -470,6 +470,109 @@ test("obsidian MCP tools format display names and render write_file approval pre
   }
 });
 
+test("miniapp MCP tools format display names, block allow_session on install/submit, and extract approval previews", () => {
+  const miniAppTools = [
+    "miniapp_get_sdk_spec",
+    "miniapp_list_drafts",
+    "miniapp_read_draft_file",
+    "miniapp_write_draft_file",
+    "miniapp_validate_draft",
+    "miniapp_preview_draft",
+    "miniapp_pack_and_install",
+    "miniapp_submit_to_group",
+  ];
+  for (const tool of miniAppTools) {
+    for (const lang of ["vi", "en", "ko"] as const) {
+      const bare = formatToolDisplayName(tool, lang);
+      const prefixed = formatToolDisplayName(`mcp__teza__${tool}`, lang);
+      assert.equal(prefixed, bare);
+      assert.ok(bare.length > 3);
+      assert.ok(!bare.includes("_"), `${tool} (${lang}) should be human-readable`);
+    }
+  }
+
+  assert.equal(formatToolDisplayName("miniapp_pack_and_install", "vi"), "Đóng gói & cài đặt Mini App");
+  assert.equal(formatToolDisplayName("miniapp_submit_to_group", "en"), "Submit Mini App to group");
+  assert.equal(formatToolDisplayName("teza__miniapp_validate_draft", "ko"), "미니 앱 초안 검증");
+
+  // ALWAYS require 1-click per-action approval (allow_session MUST be forbidden)
+  assert.equal(
+    isAllowSessionPermitted({ risk: "medium", tool_name: "miniapp_pack_and_install" }),
+    false,
+  );
+  assert.equal(
+    isAllowSessionPermitted({ risk: "medium", tool_name: "teza__miniapp_pack_and_install" }),
+    false,
+  );
+  assert.equal(
+    isAllowSessionPermitted({ risk: "medium", tool_name: "miniapp_submit_to_group" }),
+    false,
+  );
+  assert.equal(
+    isAllowSessionPermitted({ risk: "high", tool_name: "mcp__teza__miniapp_submit_to_group" }),
+    false,
+  );
+
+  const installView = extractApprovalDetailView({
+    tool_name: "teza__miniapp_pack_and_install",
+    details: {
+      app_id: "vn.teza.my-helper",
+      app_name: "My Helper",
+      version: "1.0.0",
+      draft_id: "my-helper",
+      sha256: "abcdef1234567890",
+      permissions: ["theme:read", "storage:local", "net:fetch"],
+      network_allowlist: ["https://api.example.com"],
+    },
+  });
+  assert.deepEqual(installView, {
+    kind: "miniapp_install",
+    action: "install_personal",
+    appId: "vn.teza.my-helper",
+    appName: "My Helper",
+    version: "1.0.0",
+    draftId: "my-helper",
+    groupId: undefined,
+    groupName: undefined,
+    sha256: "abcdef1234567890",
+    permissions: ["theme:read", "storage:local", "net:fetch"],
+    networkAllowlist: ["https://api.example.com"],
+  });
+
+  const groupView = extractApprovalDetailView({
+    tool_name: "miniapp_submit_to_group",
+    details: {
+      app_id: "vn.teza.overtime",
+      app_name: "Đăng ký tăng ca",
+      version: "1.1.0",
+      group_id: "grp-1",
+      group_name: "Phòng Kỹ Thuật",
+      permissions: ["group:info", "group:db"],
+      networkAllowlist: [],
+    },
+  });
+  assert.equal(groupView.kind, "miniapp_install");
+  if (groupView.kind === "miniapp_install") {
+    assert.equal(groupView.action, "submit_group");
+    assert.equal(groupView.groupName, "Phòng Kỹ Thuật");
+    assert.deepEqual(groupView.permissions, ["group:info", "group:db"]);
+    assert.deepEqual(groupView.networkAllowlist, []);
+  }
+
+  const draftWriteView = extractApprovalDetailView({
+    tool_name: "teza__miniapp_write_draft_file",
+    details: {
+      draft_id: "overtime-v2",
+      relative_path: "index.html",
+      content: "<html><body>Hi</body></html>",
+    },
+  });
+  assert.equal(draftWriteView.kind, "write_file");
+  if (draftWriteView.kind === "write_file") {
+    assert.equal(draftWriteView.path, "ai_workspace/miniapps/overtime-v2/index.html");
+  }
+});
+
 test("aiPermissions helper source contains zero forbidden branding or stale backend terms", () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const source = readFileSync(resolve(here, "../src/utils/aiPermissions.ts"), "utf8");

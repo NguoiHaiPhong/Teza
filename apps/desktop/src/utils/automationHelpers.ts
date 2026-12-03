@@ -111,6 +111,7 @@ export interface AiConfigDto {
   zeroclaw_allowed_roots?: string[];
   zeroclaw_allowed_thread_ids?: string[];
   obsidian_vault_path?: string;
+  allow_miniapp_builder?: boolean;
   system_prompt: string;
   summary_language: string;
   max_summary_messages: number;
@@ -133,6 +134,7 @@ export interface AiConfigUpdateDto {
   zeroclaw_allowed_roots?: string[];
   zeroclaw_allowed_thread_ids?: string[];
   obsidian_vault_path?: string;
+  allow_miniapp_builder?: boolean;
   system_prompt?: string;
   summary_language?: string;
   max_summary_messages?: number;

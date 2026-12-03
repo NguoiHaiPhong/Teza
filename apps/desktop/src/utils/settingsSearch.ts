@@ -251,6 +251,9 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     titleKey: "webappSectionHeading",
     descKey: "webappEnableLabel",
     keywords: [
+      "miniapp",
+      "mini app",
+      "mini apps",
       "webapp",
       "web app",
       "browser",
@@ -261,6 +264,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
       "mat khau",
       "gmail",
       "calendar",
+      "미니 앱",
       "웹앱",
     ],
   },

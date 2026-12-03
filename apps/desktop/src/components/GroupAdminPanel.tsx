@@ -12,20 +12,42 @@ import {
 } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
+  Blocks,
   Camera,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  Database,
+  FlaskConical,
+  FolderOpen,
+  FolderUp,
+  Globe,
   Link2,
   Link2Off,
   Loader2,
+  PanelRightOpen,
   Pencil,
   RefreshCw,
+  Save,
   SlidersHorizontal,
+  Sparkles,
+  Trash2,
   UserCheck,
   X,
 } from "lucide-react";
+import { useI18n } from "../i18n";
+import type {
+  MiniAppGroupBindingDto,
+  MiniAppGroupDriverKind,
+  MiniAppGroupOverviewDto,
+} from "../types";
+import {
+  hasNetworkAccess,
+  partitionGroupBindings,
+  shortSha256,
+} from "../utils/miniAppBridge";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import { ThreadAvatar } from "./ThreadAvatar";
 
@@ -218,6 +240,30 @@ export interface GroupAdminPanelProps {
   onDisableLink: (groupId: string) => Promise<void>;
   onCopyLink?: (link: string) => Promise<void> | void;
   labels?: Partial<GroupAdminLabels>;
+  // Group Mini Apps (Phase 2)
+  miniAppOverview?: MiniAppGroupOverviewDto | null;
+  miniAppsLoading?: boolean;
+  onRefreshMiniApps?: (groupId: string) => Promise<void> | void;
+  onOpenGroupMiniApp?: (groupId: string, binding: MiniAppGroupBindingDto) => void;
+  onPreviewGroupMiniApp?: (groupId: string, binding: MiniAppGroupBindingDto) => void;
+  onSetMiniAppDriver?: (
+    groupId: string,
+    driverKind: MiniAppGroupDriverKind,
+    sharedFolderPath: string,
+    hubUrl: string,
+  ) => Promise<void>;
+  onPickSharedFolder?: () => Promise<string | null>;
+  onSubmitGroupMiniAppLocal?: (groupId: string) => Promise<void>;
+  onInstallBuiltinOvertime?: (groupId: string) => Promise<void>;
+  onReviewGroupMiniApp?: (
+    groupId: string,
+    appId: string,
+    version: string,
+    approve: boolean,
+    rejectReason?: string,
+  ) => Promise<void>;
+  onRemoveGroupMiniApp?: (groupId: string, appId: string, version: string) => Promise<void>;
+  onQuickBuildMiniAppWithAi?: (groupId: string, groupTitle: string) => void;
 }
 
 type ToggleableSettingKey = Exclude<keyof GroupAdminSettings, "lock_view_member">;
@@ -401,7 +447,20 @@ export function GroupAdminPanel({
   onDisableLink,
   onCopyLink,
   labels,
+  miniAppOverview = null,
+  miniAppsLoading = false,
+  onRefreshMiniApps,
+  onOpenGroupMiniApp,
+  onPreviewGroupMiniApp,
+  onSetMiniAppDriver,
+  onPickSharedFolder,
+  onSubmitGroupMiniAppLocal,
+  onInstallBuiltinOvertime,
+  onReviewGroupMiniApp,
+  onRemoveGroupMiniApp,
+  onQuickBuildMiniAppWithAi,
 }: GroupAdminPanelProps) {
+  const { t } = useI18n();
   const l = useMemo<GroupAdminLabels>(
     () => ({
       ...DEFAULT_GROUP_ADMIN_LABELS,
@@ -465,6 +524,49 @@ export function GroupAdminPanel({
   const [linkAction, setLinkAction] = useState<"enable" | "renew" | "disable" | null>(null);
   const [linkCopied, setLinkCopied] = useState(false);
   const [linkNotice, setLinkNotice] = useState<NoticeState | null>(null);
+
+  // Section 5: Group Mini Apps tab state
+  const hasMiniAppSupport = Boolean(
+    miniAppOverview ||
+      onRefreshMiniApps ||
+      onSubmitGroupMiniAppLocal ||
+      onInstallBuiltinOvertime ||
+      onSetMiniAppDriver,
+  );
+  const hasAdminControls = canEditInfo || isLeaderOrDeputy;
+  const [activeTab, setActiveTab] = useState<"admin" | "miniapps">(() =>
+    hasAdminControls ? "admin" : "miniapps",
+  );
+  const [driverKind, setDriverKind] = useState<MiniAppGroupDriverKind>(
+    miniAppOverview?.driver.driver_kind ?? "zalo_native",
+  );
+  const [sharedFolderPath, setSharedFolderPath] = useState(
+    miniAppOverview?.driver.shared_folder_path ?? "",
+  );
+  const [hubUrl, setHubUrl] = useState(miniAppOverview?.driver.hub_url ?? "");
+  const [savingDriver, setSavingDriver] = useState(false);
+  const [miniAppBusyKey, setMiniAppBusyKey] = useState<string | null>(null);
+  const [rejectingKey, setRejectingKey] = useState<string | null>(null);
+  const [rejectReasonDraft, setRejectReasonDraft] = useState("");
+  const [miniAppNotice, setMiniAppNotice] = useState<NoticeState | null>(null);
+
+  useEffect(() => {
+    if (!hasAdminControls && hasMiniAppSupport) {
+      setActiveTab("miniapps");
+    }
+  }, [hasAdminControls, hasMiniAppSupport]);
+
+  useEffect(() => {
+    const rawKind = miniAppOverview?.driver.driver_kind ?? "zalo_native";
+    setDriverKind(rawKind === "teza_hub" ? "hub" : rawKind);
+    setSharedFolderPath(miniAppOverview?.driver.shared_folder_path ?? "");
+    setHubUrl(miniAppOverview?.driver.hub_url ?? "");
+  }, [
+    groupId,
+    miniAppOverview?.driver.driver_kind,
+    miniAppOverview?.driver.shared_folder_path,
+    miniAppOverview?.driver.hub_url,
+  ]);
 
   const settingsSignature = getSettingsSignature(settings);
 
@@ -541,6 +643,9 @@ export function GroupAdminPanel({
     setLinkAction(null);
     setLinkCopied(false);
     setLinkNotice(null);
+    setRejectingKey(null);
+    setRejectReasonDraft("");
+    setMiniAppNotice(null);
     // Intentionally reset on groupId switch; latest groupTitle/settings are captured at switch time.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [groupId, clearCopyTimer]);
@@ -1042,13 +1147,140 @@ export function GroupAdminPanel({
     }
   };
 
-  if (!canEditInfo && !isLeaderOrDeputy) {
+  const partitionedBindings = useMemo(
+    () => partitionGroupBindings(miniAppOverview?.bindings),
+    [miniAppOverview?.bindings],
+  );
+
+  const handleSaveDriver = async () => {
+    if (!onSetMiniAppDriver || isLocked || savingDriver) return;
+    setSavingDriver(true);
+    setMiniAppNotice(null);
+    try {
+      await onSetMiniAppDriver(groupId, driverKind, sharedFolderPath.trim(), hubUrl.trim());
+      setMiniAppNotice({ tone: "success", text: t("groupMiniAppDriverSaved") });
+    } catch (err) {
+      setMiniAppNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, t("groupMiniAppActionError")),
+      });
+    } finally {
+      setSavingDriver(false);
+    }
+  };
+
+  const handlePickDriverFolder = async () => {
+    if (!onPickSharedFolder || isLocked) return;
+    try {
+      const picked = await onPickSharedFolder();
+      if (picked && picked.trim()) {
+        setSharedFolderPath(picked.trim());
+      }
+    } catch (err) {
+      setMiniAppNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, t("groupMiniAppActionError")),
+      });
+    }
+  };
+
+  const handleSubmitLocalApp = async () => {
+    if (!onSubmitGroupMiniAppLocal || isLocked || miniAppBusyKey) return;
+    setMiniAppBusyKey("submit-local");
+    setMiniAppNotice(null);
+    try {
+      await onSubmitGroupMiniAppLocal(groupId);
+      setMiniAppNotice({
+        tone: "success",
+        text: isLeaderOrDeputy
+          ? t("groupMiniAppActivatedNotice")
+          : t("groupMiniAppSubmittedPendingNotice"),
+      });
+    } catch (err) {
+      setMiniAppNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, t("groupMiniAppActionError")),
+      });
+    } finally {
+      setMiniAppBusyKey(null);
+    }
+  };
+
+  const handleInstallOvertime = async () => {
+    if (!onInstallBuiltinOvertime || isLocked || miniAppBusyKey) return;
+    setMiniAppBusyKey("install-overtime");
+    setMiniAppNotice(null);
+    try {
+      await onInstallBuiltinOvertime(groupId);
+      setMiniAppNotice({ tone: "success", text: t("groupMiniAppOvertimeInstalledNotice") });
+    } catch (err) {
+      setMiniAppNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, t("groupMiniAppActionError")),
+      });
+    } finally {
+      setMiniAppBusyKey(null);
+    }
+  };
+
+  const handleReviewBinding = async (
+    binding: MiniAppGroupBindingDto,
+    approve: boolean,
+    reason?: string,
+  ) => {
+    if (!onReviewGroupMiniApp || isLocked || miniAppBusyKey) return;
+    const key = `${binding.app_id}@${binding.version}`;
+    setMiniAppBusyKey(key);
+    setMiniAppNotice(null);
+    try {
+      await onReviewGroupMiniApp(groupId, binding.app_id, binding.version, approve, reason);
+      setRejectingKey(null);
+      setRejectReasonDraft("");
+      setMiniAppNotice({
+        tone: approve ? "success" : "warn",
+        text: approve
+          ? t("groupMiniAppApprovedNotice", { name: binding.manifest.name })
+          : t("groupMiniAppRejectedNotice", { name: binding.manifest.name }),
+      });
+    } catch (err) {
+      setMiniAppNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, t("groupMiniAppActionError")),
+      });
+    } finally {
+      setMiniAppBusyKey(null);
+    }
+  };
+
+  const handleRemoveBinding = async (binding: MiniAppGroupBindingDto) => {
+    if (!onRemoveGroupMiniApp || isLocked || miniAppBusyKey) return;
+    const key = `remove:${binding.app_id}@${binding.version}`;
+    setMiniAppBusyKey(key);
+    setMiniAppNotice(null);
+    try {
+      await onRemoveGroupMiniApp(groupId, binding.app_id, binding.version);
+      setMiniAppNotice({
+        tone: "warn",
+        text: t("groupMiniAppRemovedNotice", { name: binding.manifest.name }),
+      });
+    } catch (err) {
+      setMiniAppNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, t("groupMiniAppActionError")),
+      });
+    } finally {
+      setMiniAppBusyKey(null);
+    }
+  };
+
+  if (!hasAdminControls && !hasMiniAppSupport) {
     return null;
   }
 
   const hasActiveLink = Boolean(linkDetail?.enabled && linkDetail.link?.trim());
   const isReviewing = reviewingAction !== null;
   const isLinkBusy = linkLoading || linkAction !== null;
+  const showingMiniAppsTab = hasMiniAppSupport && (!hasAdminControls || activeTab === "miniapps");
 
   return (
     <section
@@ -1056,7 +1288,623 @@ export function GroupAdminPanel({
       aria-label={l.panelAriaLabel}
       className="mb-4 space-y-2"
     >
-      {/* Section 1: Quick Group Info Actions Bar */}
+      {hasMiniAppSupport && hasAdminControls && (
+        <div
+          role="tablist"
+          className="grid grid-cols-2 gap-1 rounded-xl p-1"
+          style={{
+            background: "var(--bg-surface)",
+            border: "1px solid var(--border-subtle)",
+          }}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!showingMiniAppsTab}
+            data-testid="group-admin-tab-admin"
+            onClick={() => setActiveTab("admin")}
+            className="flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px] font-semibold transition"
+            style={{
+              background: !showingMiniAppsTab ? "var(--accent)" : "transparent",
+              color: !showingMiniAppsTab ? "var(--text-on-accent)" : "var(--text-secondary)",
+            }}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{l.panelAriaLabel}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={showingMiniAppsTab}
+            data-testid="group-admin-tab-miniapps"
+            onClick={() => {
+              setActiveTab("miniapps");
+              if (onRefreshMiniApps && !miniAppsLoading) {
+                void onRefreshMiniApps(groupId);
+              }
+            }}
+            className="flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px] font-semibold transition"
+            style={{
+              background: showingMiniAppsTab ? "var(--accent)" : "transparent",
+              color: showingMiniAppsTab ? "var(--text-on-accent)" : "var(--text-secondary)",
+            }}
+          >
+            <Blocks className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{t("groupMiniAppsTabTitle")}</span>
+            {partitionedBindings.pending.length > 0 && (
+              <span
+                className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-bold leading-none"
+                style={{
+                  background: showingMiniAppsTab
+                    ? "rgba(0,0,0,0.22)"
+                    : "rgba(245, 158, 11, 0.22)",
+                  color: showingMiniAppsTab ? "var(--text-on-accent)" : "var(--status-warn-text)",
+                }}
+              >
+                {partitionedBindings.pending.length}
+              </span>
+            )}
+          </button>
+        </div>
+      )}
+
+      {showingMiniAppsTab ? (
+        <div data-testid="group-miniapps-panel" className="space-y-2.5">
+          {/* Header row when Member only (no tab bar above) */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[12px] font-semibold">
+              <Blocks className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+              <span>{t("groupMiniAppsTabTitle")}</span>
+            </div>
+            {onRefreshMiniApps && (
+              <button
+                type="button"
+                disabled={isLocked || miniAppsLoading}
+                onClick={() => void onRefreshMiniApps(groupId)}
+                title={t("miniAppReloadTitle")}
+                className="hover-menu rounded-lg p-1 transition disabled:opacity-50"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${miniAppsLoading ? "animate-spin" : ""}`} />
+              </button>
+            )}
+          </div>
+
+          {miniAppNotice && (
+            <div
+              role={miniAppNotice.tone === "error" ? "alert" : "status"}
+              className="flex items-start gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] leading-snug"
+              style={getNoticeStyle(miniAppNotice.tone)}
+            >
+              {miniAppNotice.tone === "error" ? (
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              )}
+              <span className="min-w-0 flex-1 break-words">{miniAppNotice.text}</span>
+            </div>
+          )}
+
+          {/* Action Buttons (Admin vs Member) */}
+          {isLeaderOrDeputy ? (
+            <div className="space-y-1.5">
+              <div className="grid grid-cols-1 gap-1.5">
+                {onSubmitGroupMiniAppLocal && (
+                  <button
+                    type="button"
+                    data-testid="group-miniapps-admin-upload-btn"
+                    disabled={isLocked || Boolean(miniAppBusyKey)}
+                    onClick={() => void handleSubmitLocalApp()}
+                    className="tf-btn flex w-full items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-[11.5px] font-semibold disabled:opacity-50"
+                  >
+                    {miniAppBusyKey === "submit-local" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <FolderUp className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="truncate">{t("groupMiniAppUploadActivateBtn")}</span>
+                  </button>
+                )}
+                {onInstallBuiltinOvertime && (
+                  <button
+                    type="button"
+                    data-testid="group-miniapps-install-overtime-btn"
+                    disabled={isLocked || Boolean(miniAppBusyKey)}
+                    onClick={() => void handleInstallOvertime()}
+                    className="hover-menu flex w-full items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11.5px] font-semibold disabled:opacity-50"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    {miniAppBusyKey === "install-overtime" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Blocks className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                    )}
+                    <span className="truncate">{t("groupMiniAppInstallOvertimeBtn")}</span>
+                  </button>
+                )}
+                {onQuickBuildMiniAppWithAi && (
+                  <button
+                    type="button"
+                    data-testid="group-miniapps-quick-ai-btn"
+                    disabled={isLocked}
+                    onClick={() => onQuickBuildMiniAppWithAi(groupId, groupTitle)}
+                    className="hover-menu flex w-full items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11.5px] font-semibold disabled:opacity-50"
+                    style={{
+                      background: "var(--accent-soft)",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{t("groupMiniAppQuickAiBtn")}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            onSubmitGroupMiniAppLocal && (
+              <button
+                type="button"
+                data-testid="group-miniapps-member-submit-btn"
+                disabled={isLocked || Boolean(miniAppBusyKey)}
+                onClick={() => void handleSubmitLocalApp()}
+                className="tf-btn flex w-full items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-[11.5px] font-semibold disabled:opacity-50"
+              >
+                {miniAppBusyKey === "submit-local" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FolderUp className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span className="truncate">{t("groupMiniAppMemberSubmitBtn")}</span>
+              </button>
+            )
+          )}
+
+          {/* Active Group Mini Apps */}
+          <div
+            className="space-y-1.5 rounded-xl p-2.5"
+            style={{
+              background: "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div
+              className="text-[11px] font-semibold uppercase tracking-wider"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              {t("groupMiniAppActiveHeading", { count: partitionedBindings.active.length })}
+            </div>
+            {partitionedBindings.active.length === 0 ? (
+              <div className="py-1.5 text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+                {t("groupMiniAppActiveEmpty")}
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {partitionedBindings.active.map((binding) => {
+                  const key = `${binding.app_id}@${binding.version}`;
+                  const netFlag = hasNetworkAccess(binding.manifest);
+                  return (
+                    <div
+                      key={key}
+                      className="space-y-1.5 rounded-lg p-2"
+                      style={{ background: "var(--bg-sidebar)" }}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="truncate text-[12.5px] font-semibold">
+                            {binding.manifest.name}
+                          </div>
+                          <div
+                            className="truncate font-mono text-[10px]"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            v{binding.version} · {shortSha256(binding.sha256, 10)}
+                          </div>
+                        </div>
+                        {netFlag && (
+                          <span
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9.5px] font-bold"
+                            style={{
+                              background: "var(--danger-bg)",
+                              color: "var(--danger-text)",
+                            }}
+                          >
+                            <Globe className="h-2.5 w-2.5" />
+                            Net
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center justify-between gap-1.5">
+                        {onOpenGroupMiniApp && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenGroupMiniApp(groupId, binding)}
+                            className="hover-menu inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold"
+                            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                          >
+                            <PanelRightOpen className="h-3 w-3" />
+                            <span>{t("miniAppLaunchSidePanelBtn")}</span>
+                          </button>
+                        )}
+                        {isLeaderOrDeputy && onRemoveGroupMiniApp && (
+                          <button
+                            type="button"
+                            disabled={isLocked || Boolean(miniAppBusyKey)}
+                            onClick={() => void handleRemoveBinding(binding)}
+                            title={t("groupMiniAppRemoveBtn")}
+                            className="inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold disabled:opacity-50"
+                            style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>{t("groupMiniAppRemoveBtn")}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Pending Member Submissions */}
+          {partitionedBindings.pending.length > 0 && (
+            <div
+              data-testid="group-miniapps-pending-section"
+              className="space-y-2 rounded-xl p-2.5"
+              style={{
+                background: "var(--bg-surface)",
+                border: "1px solid rgba(245, 158, 11, 0.45)",
+              }}
+            >
+              <div
+                className="text-[11px] font-semibold uppercase tracking-wider"
+                style={{ color: "var(--status-warn-text)" }}
+              >
+                {t("groupMiniAppPendingHeading", { count: partitionedBindings.pending.length })}
+              </div>
+              <div className="space-y-2">
+                {partitionedBindings.pending.map((binding) => {
+                  const key = `${binding.app_id}@${binding.version}`;
+                  const isRejecting = rejectingKey === key;
+                  const netFlag = hasNetworkAccess(binding.manifest);
+                  return (
+                    <div
+                      key={key}
+                      className="space-y-2 rounded-lg p-2"
+                      style={{ background: "var(--bg-sidebar)" }}
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-[12.5px] font-semibold">
+                          {binding.manifest.name}
+                        </div>
+                        <div
+                          className="truncate text-[10.5px]"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {t("groupMiniAppSubmittedBy", {
+                            user: binding.submitted_by_name || binding.submitted_by || "—",
+                          })}{" "}
+                          · v{binding.version}
+                        </div>
+                        <div
+                          className="truncate font-mono text-[10px]"
+                          style={{ color: "var(--text-secondary)" }}
+                          title={binding.sha256}
+                        >
+                          SHA-256: {shortSha256(binding.sha256, 12)}
+                        </div>
+                      </div>
+
+                      {netFlag && (
+                        <div
+                          className="flex items-start gap-1.5 rounded-lg p-1.5 text-[10.5px]"
+                          style={{
+                            background: "var(--danger-bg)",
+                            color: "var(--danger-text)",
+                          }}
+                        >
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span className="break-all">
+                            {t("groupMiniAppNetworkDomainsWarn", {
+                              domains: binding.manifest.networkAllowlist.join(", ") || "net:fetch",
+                            })}
+                          </span>
+                        </div>
+                      )}
+
+                      {isLeaderOrDeputy ? (
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {onPreviewGroupMiniApp && (
+                              <button
+                                type="button"
+                                disabled={isLocked}
+                                onClick={() => onPreviewGroupMiniApp(groupId, binding)}
+                                className="hover-menu inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold"
+                                style={{
+                                  background: "var(--bg-surface)",
+                                  border: "1px solid var(--border-subtle)",
+                                }}
+                              >
+                                <FlaskConical className="h-3 w-3" style={{ color: "var(--accent)" }} />
+                                <span>{t("groupMiniAppSandboxTestBtn")}</span>
+                              </button>
+                            )}
+                            {onReviewGroupMiniApp && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isLocked || Boolean(miniAppBusyKey)}
+                                  onClick={() => void handleReviewBinding(binding, true)}
+                                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold disabled:opacity-50"
+                                  style={{
+                                    background: "rgba(34, 197, 94, 0.16)",
+                                    color: "var(--status-success-text)",
+                                  }}
+                                >
+                                  <Check className="h-3 w-3" />
+                                  <span>{l.pendingApproveBtn}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isLocked || Boolean(miniAppBusyKey)}
+                                  onClick={() => {
+                                    setRejectingKey(isRejecting ? null : key);
+                                    setRejectReasonDraft("");
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold disabled:opacity-50"
+                                  style={{
+                                    background: "var(--danger-bg)",
+                                    color: "var(--danger-text)",
+                                  }}
+                                >
+                                  <X className="h-3 w-3" />
+                                  <span>{l.pendingRejectBtn}</span>
+                                </button>
+                              </>
+                            )}
+                          </div>
+
+                          {isRejecting && (
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={rejectReasonDraft}
+                                onChange={(e) => setRejectReasonDraft(e.target.value)}
+                                placeholder={t("groupMiniAppRejectReasonPlaceholder")}
+                                className="min-w-0 flex-1 rounded-lg px-2 py-1 text-[11.5px] outline-none"
+                                style={{
+                                  background: "var(--bg-surface)",
+                                  border: "1px solid var(--border-subtle)",
+                                }}
+                              />
+                              <button
+                                type="button"
+                                disabled={Boolean(miniAppBusyKey)}
+                                onClick={() =>
+                                  void handleReviewBinding(binding, false, rejectReasonDraft)
+                                }
+                                className="shrink-0 rounded-lg px-2 py-1 text-[11px] font-semibold"
+                                style={{
+                                  background: "var(--danger-bg)",
+                                  color: "var(--danger-text)",
+                                }}
+                              >
+                                {t("groupMiniAppConfirmRejectBtn")}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div
+                          className="text-[11px] font-medium"
+                          style={{ color: "var(--status-warn-text)" }}
+                        >
+                          {t("groupMiniAppAwaitingAdminLabel")}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Rejected Submissions */}
+          {partitionedBindings.rejected.length > 0 && (
+            <div
+              className="space-y-1.5 rounded-xl p-2.5"
+              style={{
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div
+                className="text-[11px] font-semibold uppercase tracking-wider"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {t("groupMiniAppRejectedHeading", { count: partitionedBindings.rejected.length })}
+              </div>
+              {partitionedBindings.rejected.map((binding) => (
+                <div
+                  key={`${binding.app_id}@${binding.version}`}
+                  className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[11px]"
+                  style={{ background: "var(--bg-sidebar)" }}
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-semibold">{binding.manifest.name}</div>
+                    {binding.reject_reason && (
+                      <div className="truncate" style={{ color: "var(--danger-text)" }}>
+                        {binding.reject_reason}
+                      </div>
+                    )}
+                  </div>
+                  {isLeaderOrDeputy && onRemoveGroupMiniApp && (
+                    <button
+                      type="button"
+                      disabled={isLocked || Boolean(miniAppBusyKey)}
+                      onClick={() => void handleRemoveBinding(binding)}
+                      className="shrink-0 rounded p-1"
+                      style={{ color: "var(--danger-text)" }}
+                      title={t("groupMiniAppRemoveBtn")}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Group Storage Driver Selector */}
+          <div
+            data-testid="group-miniapps-driver-section"
+            className="space-y-2 rounded-xl p-2.5"
+            style={{
+              background: "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div className="flex items-center gap-1.5 text-[11.5px] font-semibold">
+              <Database className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+              <span>{t("groupMiniAppDriverTitle")}</span>
+            </div>
+
+            {isLeaderOrDeputy && onSetMiniAppDriver ? (
+              <div className="space-y-2">
+                <div className="space-y-1">
+                  {(
+                    [
+                      {
+                        id: "zalo_native",
+                        label: t("groupMiniAppDriverZaloNative"),
+                        desc: t("groupMiniAppDriverZaloNativeDesc"),
+                      },
+                      {
+                        id: "shared_folder",
+                        label: t("groupMiniAppDriverSharedFolder"),
+                        desc: t("groupMiniAppDriverSharedFolderDesc"),
+                      },
+                      {
+                        id: "hub",
+                        label: t("groupMiniAppDriverTezaHub"),
+                        desc: t("groupMiniAppDriverTezaHubDesc"),
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const selected =
+                      driverKind === opt.id || (opt.id === "hub" && driverKind === "teza_hub");
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={isLocked}
+                        onClick={() => setDriverKind(opt.id)}
+                        className="flex w-full items-start gap-2 rounded-lg p-2 text-left transition"
+                        style={{
+                          background: selected ? "var(--accent-soft)" : "var(--bg-sidebar)",
+                          border: selected
+                            ? "1px solid var(--accent)"
+                            : "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <span
+                          className="mt-0.5 h-3 w-3 shrink-0 rounded-full border-2"
+                          style={{
+                            borderColor: selected ? "var(--accent)" : "var(--text-secondary)",
+                            background: selected ? "var(--accent)" : "transparent",
+                          }}
+                        />
+                        <div className="min-w-0">
+                          <div className="text-[11.5px] font-semibold">{opt.label}</div>
+                          <div
+                            className="text-[10.5px] leading-snug"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {opt.desc}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {driverKind === "shared_folder" && (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={sharedFolderPath}
+                      onChange={(e) => setSharedFolderPath(e.target.value)}
+                      placeholder={t("groupMiniAppSharedFolderPlaceholder")}
+                      className="min-w-0 flex-1 rounded-lg px-2 py-1.5 font-mono text-[11px] outline-none"
+                      style={{
+                        background: "var(--bg-sidebar)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    />
+                    {onPickSharedFolder && (
+                      <button
+                        type="button"
+                        onClick={() => void handlePickDriverFolder()}
+                        title={t("aiPermPickFolderBtn")}
+                        className="hover-menu shrink-0 rounded-lg p-1.5"
+                        style={{
+                          background: "var(--bg-sidebar)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {(driverKind === "hub" || driverKind === "teza_hub") && (
+                  <input
+                    type="text"
+                    value={hubUrl}
+                    onChange={(e) => setHubUrl(e.target.value)}
+                    placeholder={t("groupMiniAppHubUrlPlaceholder")}
+                    className="w-full rounded-lg px-2 py-1.5 font-mono text-[11px] outline-none"
+                    style={{
+                      background: "var(--bg-sidebar)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  />
+                )}
+
+                <button
+                  type="button"
+                  disabled={isLocked || savingDriver}
+                  onClick={() => void handleSaveDriver()}
+                  className="tf-btn flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] font-semibold disabled:opacity-50"
+                >
+                  {savingDriver ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Save className="h-3.5 w-3.5" />
+                  )}
+                  <span>{t("groupMiniAppSaveDriverBtn")}</span>
+                </button>
+              </div>
+            ) : (
+              <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                {driverKind === "shared_folder"
+                  ? t("groupMiniAppDriverSharedFolder")
+                  : driverKind === "hub" || driverKind === "teza_hub"
+                    ? t("groupMiniAppDriverTezaHub")
+                    : t("groupMiniAppDriverZaloNative")}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Section 1: Quick Group Info Actions Bar */}
       {canEditInfo && (
         <div className="space-y-2">
           <div className="grid grid-cols-2 gap-1.5">
@@ -1807,6 +2655,8 @@ export function GroupAdminPanel({
             )}
           </div>
         </div>
+      )}
+        </>
       )}
     </section>
   );

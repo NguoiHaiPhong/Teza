@@ -61,6 +61,7 @@ export interface AiConfigPermissionsFields {
   zeroclaw_allowed_roots?: string[];
   zeroclaw_allowed_thread_ids?: string[];
   obsidian_vault_path?: string;
+  allow_miniapp_builder?: boolean;
 }
 
 export type AiConfigWithPermissions = AiConfigDto & AiConfigPermissionsFields;
@@ -102,6 +103,19 @@ export type ApprovalDetailView =
       scheduleTime?: string;
       recurrence?: string;
       replyTo?: string;
+    }
+  | {
+      kind: "miniapp_install";
+      action: "install_personal" | "submit_group";
+      appId?: string;
+      appName?: string;
+      version?: string;
+      draftId?: string;
+      groupId?: string;
+      groupName?: string;
+      sha256?: string;
+      permissions: string[];
+      networkAllowlist: string[];
     }
   | {
       kind: "generic";
@@ -450,6 +464,48 @@ const TOOL_LABELS: Readonly<Record<string, Record<UiLanguage, string>>> = {
     ko: "Obsidian 일일 노트에 추가",
   },
 
+  // Teza Mini App Builder MCP Tools
+  miniapp_get_sdk_spec: {
+    vi: "Đọc tài liệu SDK Mini App",
+    en: "Read Mini App SDK spec",
+    ko: "미니 앱 SDK 명세 읽기",
+  },
+  miniapp_list_drafts: {
+    vi: "Liệt kê bản nháp Mini App",
+    en: "List Mini App drafts",
+    ko: "미니 앱 초안 목록 조회",
+  },
+  miniapp_read_draft_file: {
+    vi: "Đọc tệp bản nháp Mini App",
+    en: "Read Mini App draft file",
+    ko: "미니 앱 초안 파일 읽기",
+  },
+  miniapp_write_draft_file: {
+    vi: "Ghi tệp bản nháp Mini App",
+    en: "Write Mini App draft file",
+    ko: "미니 앱 초안 파일 쓰기",
+  },
+  miniapp_validate_draft: {
+    vi: "Kiểm định bản nháp Mini App",
+    en: "Validate Mini App draft",
+    ko: "미니 앱 초안 검증",
+  },
+  miniapp_preview_draft: {
+    vi: "Mở xem trước Sandbox Mini App",
+    en: "Open Mini App sandbox preview",
+    ko: "미니 앱 샌드박스 미리보기 열기",
+  },
+  miniapp_pack_and_install: {
+    vi: "Đóng gói & cài đặt Mini App",
+    en: "Pack and install Mini App",
+    ko: "미니 앱 패키징 및 설치",
+  },
+  miniapp_submit_to_group: {
+    vi: "Nộp Mini App lên nhóm",
+    en: "Submit Mini App to group",
+    ko: "그룹에 미니 앱 제출",
+  },
+
   // ZeroClaw built-in safe & native tools
   web_search_tool: {
     vi: "Tìm kiếm web",
@@ -584,6 +640,8 @@ const ALWAYS_CONFIRM_DESTRUCTIVE_TOOLS = new Set([
   "leave_group",
   "kick_group_member",
   "kick_member",
+  "miniapp_pack_and_install",
+  "miniapp_submit_to_group",
 ]);
 
 /**
@@ -711,12 +769,48 @@ export function extractApprovalDetailView(
   }
 
   if (
+    baseTool === "miniapp_pack_and_install" ||
+    baseTool === "miniapp_submit_to_group"
+  ) {
+    const readStrList = (keys: readonly string[]): string[] => {
+      for (const k of keys) {
+        const raw = details[k];
+        if (Array.isArray(raw)) {
+          return raw
+            .map((item) => (typeof item === "string" ? item.trim() : ""))
+            .filter(Boolean);
+        }
+      }
+      return [];
+    };
+    return {
+      kind: "miniapp_install",
+      action: baseTool === "miniapp_submit_to_group" ? "submit_group" : "install_personal",
+      appId: readStringField(details, ["app_id", "appId", "id"]),
+      appName: readStringField(details, ["app_name", "appName", "name"]),
+      version: readStringField(details, ["version"]),
+      draftId: readStringField(details, ["draft_id", "draftId"]),
+      groupId: readStringField(details, ["group_id", "groupId", "thread_id"]),
+      groupName: readStringField(details, ["group_name", "groupName", "thread_title"]),
+      sha256: readStringField(details, ["sha256", "hash"]),
+      permissions: readStrList(["permissions", "declared_permissions"]),
+      networkAllowlist: readStrList(["network_allowlist", "networkAllowlist"]),
+    };
+  }
+
+  if (
     baseTool === "win_write_file" ||
     baseTool === "file_write" ||
     baseTool === "obsidian_write_note" ||
-    baseTool === "obsidian_append_daily_note"
+    baseTool === "obsidian_append_daily_note" ||
+    baseTool === "miniapp_write_draft_file"
   ) {
-    const path = readStringField(details, ["path", "file_path", "target_path"]) ?? "";
+    const rawPath = readStringField(details, ["path", "file_path", "target_path", "relative_path"]) ?? "";
+    const draftId = readStringField(details, ["draft_id", "draftId"]);
+    const path =
+      baseTool === "miniapp_write_draft_file" && draftId && rawPath && !rawPath.startsWith(draftId)
+        ? `ai_workspace/miniapps/${draftId}/${rawPath}`
+        : rawPath;
     const rawContent = readStringField(details, ["content", "content_preview", "preview", "text"]);
     const maxPreviewLen = 1200;
     const truncated = Boolean(rawContent && rawContent.length > maxPreviewLen);

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Blocks,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -240,6 +241,7 @@ export function AiSettingsSection({
   const [pickingRootDir, setPickingRootDir] = useState(false);
   const [obsidianVaultPath, setObsidianVaultPath] = useState("");
   const [pickingObsidianDir, setPickingObsidianDir] = useState(false);
+  const [allowMiniAppBuilder, setAllowMiniAppBuilder] = useState(false);
   const [allowedThreadIds, setAllowedThreadIds] = useState<string[]>([]);
   const [selectedThreadIdToAdd, setSelectedThreadIdToAdd] = useState("");
   const [manualThreadIdInput, setManualThreadIdInput] = useState("");
@@ -342,6 +344,7 @@ export function AiSettingsSection({
     setAllowedRoots(normalizeAllowedRoots(config.zeroclaw_allowed_roots));
     setAllowedThreadIds(normalizeAllowedThreadIds(config.zeroclaw_allowed_thread_ids));
     setObsidianVaultPath((config.obsidian_vault_path ?? "").trim());
+    setAllowMiniAppBuilder(Boolean(config.allow_miniapp_builder));
 
     setSystemPrompt(config.system_prompt || DEFAULT_AI_SYSTEM_PROMPT);
     setSummaryLanguage(config.summary_language || "vi");
@@ -426,6 +429,7 @@ export function AiSettingsSection({
       tezaAccessLevel: normalizeTezaAccessLevel(config.teza_access_level),
       systemAccessLevel: normalizeSystemAccessLevel(config.system_access_level),
       obsidianVaultPath: (config.obsidian_vault_path ?? "").trim(),
+      allowMiniAppBuilder: Boolean(config.allow_miniapp_builder),
       allowedRootsJson: JSON.stringify(normalizeAllowedRoots(config.zeroclaw_allowed_roots)),
       allowedThreadIdsJson: JSON.stringify(
         normalizeAllowedThreadIds(config.zeroclaw_allowed_thread_ids),
@@ -455,6 +459,7 @@ export function AiSettingsSection({
         tezaAccessLevel !== hydratedBaseline.tezaAccessLevel ||
         systemAccessLevel !== hydratedBaseline.systemAccessLevel ||
         obsidianVaultPath.trim() !== hydratedBaseline.obsidianVaultPath ||
+        allowMiniAppBuilder !== hydratedBaseline.allowMiniAppBuilder ||
         allowedRootInput.trim().length > 0 ||
         selectedThreadIdToAdd.trim().length > 0 ||
         manualThreadIdInput.trim().length > 0 ||
@@ -952,6 +957,7 @@ export function AiSettingsSection({
           zeroclaw_allowed_roots: normalizedRoots,
           zeroclaw_allowed_thread_ids: normalizedThreadIds,
           obsidian_vault_path: obsidianVaultPath.trim(),
+          allow_miniapp_builder: allowMiniAppBuilder,
           system_prompt: systemPrompt.trim() || DEFAULT_AI_SYSTEM_PROMPT,
           summary_language: summaryLanguage || "vi",
           max_summary_messages: clampSummaryMessageCount(maxSummaryMessages),
@@ -1107,6 +1113,7 @@ export function AiSettingsSection({
         zeroclaw_allowed_roots: normalizedRoots,
         zeroclaw_allowed_thread_ids: normalizedThreadIds,
         obsidian_vault_path: obsidianVaultPath.trim(),
+        allow_miniapp_builder: allowMiniAppBuilder,
         system_prompt: systemPrompt.trim() || DEFAULT_AI_SYSTEM_PROMPT,
         summary_language: summaryLanguage || "vi",
         max_summary_messages: clampSummaryMessageCount(maxSummaryMessages),
@@ -2674,6 +2681,77 @@ export function AiSettingsSection({
                     <span>{tr("aiObsidianVaultClearShort", "Gỡ")}</span>
                   </button>
                 )}
+              </div>
+            </div>
+
+            {/* Independent AI Mini App Builder Toggle (isolated ai_workspace/miniapps/) */}
+            <div
+              data-testid="ai-miniapp-builder-section"
+              className="space-y-2 rounded-xl p-3"
+              style={{
+                background: "var(--bg-sidebar)",
+                border: allowMiniAppBuilder
+                  ? "1px solid var(--accent)"
+                  : "1px solid var(--border-subtle)",
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  <Blocks className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                  <span>{t("aiMiniAppBuilderTitle")}</span>
+                  {allowMiniAppBuilder && (
+                    <span
+                      className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                      style={
+                        Boolean(config?.allow_miniapp_builder) === allowMiniAppBuilder
+                          ? {
+                              background: "rgba(16, 185, 129, 0.16)",
+                              color: "var(--status-success-text)",
+                            }
+                          : {
+                              background: "rgba(245, 158, 11, 0.16)",
+                              color: "var(--status-warn-text)",
+                            }
+                      }
+                    >
+                      {Boolean(config?.allow_miniapp_builder) === allowMiniAppBuilder
+                        ? t("aiMiniAppBuilderActiveBadge")
+                        : t("aiObsidianVaultUnsaved")}
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  data-testid="ai-miniapp-builder-toggle"
+                  aria-checked={allowMiniAppBuilder}
+                  aria-label={t("aiMiniAppBuilderTitle")}
+                  onClick={() => setAllowMiniAppBuilder((prev) => !prev)}
+                  className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition"
+                  style={{
+                    background: allowMiniAppBuilder ? "var(--accent)" : "var(--chip-bg)",
+                  }}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
+                      allowMiniAppBuilder ? "translate-x-[18px]" : "translate-x-[3px]"
+                    }`}
+                  />
+                </button>
+              </div>
+              <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                {t("aiMiniAppBuilderDesc")}
+              </p>
+              <div
+                className="flex flex-wrap items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px]"
+                style={{
+                  background: "var(--bg-surface)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                <Shield className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                <span>{t("aiMiniAppBuilderSafetyNote")}</span>
               </div>
             </div>
 

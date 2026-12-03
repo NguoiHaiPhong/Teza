@@ -64,6 +64,21 @@ import type {
   MediaVaultStatsDto,
   MessageDto,
   MessagesAroundResult,
+  MiniAppChatPostSummaryEvent,
+  MiniAppComposerInsertEvent,
+  MiniAppGroupBindingDto,
+  MiniAppGroupDriverConfigDto,
+  MiniAppGroupDriverKind,
+  MiniAppGroupOverviewDto,
+  MiniAppInstallDto,
+  MiniAppManifestDto,
+  MiniAppOpenSessionInput,
+  MiniAppPermissionDecision,
+  MiniAppPermissionDto,
+  MiniAppPreviewDraftEvent,
+  MiniAppRpcResponseDto,
+  MiniAppSessionDto,
+  MiniAppToastEvent,
   NotifyToastPayload,
   OutgoingMention,
   PendingGroupMemberDto,
@@ -267,6 +282,7 @@ let DEMO_AI_CONFIG: AiConfigDto = {
   system_access_level: "safe",
   zeroclaw_allowed_roots: [],
   zeroclaw_allowed_thread_ids: [],
+  allow_miniapp_builder: false,
   antigravity_path: DEFAULT_ANTIGRAVITY_PATH,
   antigravity_effort: "",
   system_prompt: DEFAULT_AI_SYSTEM_PROMPT,
@@ -358,6 +374,159 @@ let DEMO_LOCAL_API_CONFIG: LocalApiConfigDto = {
 let DEMO_API_CLIENTS: ApiClientDto[] = [];
 let DEMO_API_AUDIT_LOGS: ApiAuditLogDto[] = [];
 const DEMO_LOCAL_API_AUDIT_LISTENERS = new Set<(ev: ApiAuditLogDto) => void>();
+
+// ==================== Teza Mini Apps Demo State ====================
+
+const DEMO_MINIAPP_INIT_TS = Date.now();
+
+const DEMO_BUILTIN_MINIAPP_MANIFESTS: MiniAppManifestDto[] = [
+  {
+    schemaVersion: 1,
+    id: "vn.teza.thread-notes",
+    name: "Ghi chú & Việc cần làm",
+    version: "1.0.0",
+    author: "Teza Official",
+    description: "Ghi chú và theo dõi đầu việc riêng cho từng hội thoại, nhận nhanh tin nhắn từ menu chuột phải.",
+    scope: "personal",
+    placements: ["side-panel", "full"],
+    entry: "index.html",
+    icon: "icon.svg",
+    permissions: [
+      "theme:read",
+      "storage:local",
+      "thread:context",
+      "messages:selection",
+      "composer:insert",
+      "ui:toast",
+    ],
+    networkAllowlist: [],
+  },
+  {
+    schemaVersion: 1,
+    id: "vn.teza.quick-quote",
+    name: "Mẫu trả lời nhanh & Báo giá",
+    version: "1.0.0",
+    author: "Teza Official",
+    description: "Quản lý câu trả lời mẫu và tính nhanh bảng báo giá (VAT, chiết khấu) để chèn 1 chạm vào ô soạn thảo.",
+    scope: "personal",
+    placements: ["side-panel", "full"],
+    entry: "index.html",
+    icon: "icon.svg",
+    permissions: [
+      "theme:read",
+      "storage:local",
+      "composer:insert",
+      "ui:toast",
+    ],
+    networkAllowlist: [],
+  },
+  {
+    schemaVersion: 1,
+    id: "vn.teza.bill-split",
+    name: "Chia tiền & Tính nhanh",
+    version: "1.0.0",
+    author: "Teza Official",
+    description: "Chia đều hoặc chia theo tỉ lệ cho bữa trưa, nhóm bạn và chèn bảng kê rõ ràng vào khung chat.",
+    scope: "personal",
+    placements: ["side-panel", "full"],
+    entry: "index.html",
+    icon: "icon.svg",
+    permissions: [
+      "theme:read",
+      "storage:local",
+      "composer:insert",
+      "ui:toast",
+    ],
+    networkAllowlist: [],
+  },
+  {
+    schemaVersion: 1,
+    id: "vn.teza.overtime-register",
+    name: "Đăng ký tăng ca",
+    version: "1.0.0",
+    author: "Teza Official",
+    description: "Nhân viên đăng ký tăng ca theo ngày/ca, trưởng nhóm duyệt, xuất Excel UTF-8 BOM và gửi tổng hợp vào nhóm.",
+    scope: "group",
+    placements: ["side-panel", "full"],
+    entry: "index.html",
+    icon: "icon.svg",
+    permissions: [
+      "theme:read",
+      "group:info",
+      "group:db",
+      "composer:insert",
+      "chat:post_summary",
+      "ui:export_csv",
+      "ui:toast",
+    ],
+    networkAllowlist: [],
+  },
+];
+
+let DEMO_MINIAPP_INSTALLS: MiniAppInstallDto[] = DEMO_BUILTIN_MINIAPP_MANIFESTS.map((manifest, idx) => ({
+  app_id: manifest.id,
+  version: manifest.version,
+  sha256: `${idx + 1}`.repeat(64).slice(0, 64),
+  scope: manifest.scope,
+  source: "builtin",
+  manifest,
+  enabled: true,
+  installed_at: DEMO_MINIAPP_INIT_TS - (4 - idx) * 60_000,
+  updated_at: DEMO_MINIAPP_INIT_TS - (4 - idx) * 60_000,
+  is_builtin: true,
+}));
+
+const DEMO_MINIAPP_PERMISSIONS: MiniAppPermissionDto[] = [];
+const DEMO_MINIAPP_LOCAL_KV = new Map<string, unknown>();
+const DEMO_MINIAPP_GROUP_DB = new Map<string, Map<string, Record<string, unknown>>>();
+const DEMO_MINIAPP_SESSIONS = new Map<string, MiniAppSessionDto>();
+const DEMO_MINIAPP_GROUP_DRIVERS = new Map<string, MiniAppGroupDriverConfigDto>([
+  [
+    "grp-rust-vn",
+    {
+      group_id: "grp-rust-vn",
+      driver_kind: "zalo_native",
+      shared_folder_path: "",
+      hub_url: "",
+      updated_at: DEMO_MINIAPP_INIT_TS,
+    },
+  ],
+]);
+const DEMO_MINIAPP_GROUP_BINDINGS = new Map<string, MiniAppGroupBindingDto[]>([
+  [
+    "grp-rust-vn",
+    [
+      {
+        group_id: "grp-rust-vn",
+        app_id: "vn.teza.overtime-register",
+        version: "1.0.0",
+        sha256: DEMO_MINIAPP_INSTALLS[3].sha256,
+        status: "approved",
+        submitted_by: "me",
+        submitted_by_name: "Bạn",
+        approved_by: "me",
+        reject_reason: "",
+        manifest: DEMO_BUILTIN_MINIAPP_MANIFESTS[3],
+        package_path: "",
+        created_at: DEMO_MINIAPP_INIT_TS - 120_000,
+        updated_at: DEMO_MINIAPP_INIT_TS - 120_000,
+      },
+    ],
+  ],
+]);
+const DEMO_MINIAPP_PREVIEW_DRAFT_LISTENERS = new Set<(ev: MiniAppPreviewDraftEvent) => void>();
+const DEMO_MINIAPP_COMPOSER_INSERT_LISTENERS = new Set<(ev: MiniAppComposerInsertEvent) => void>();
+const DEMO_MINIAPP_POST_SUMMARY_LISTENERS = new Set<(ev: MiniAppChatPostSummaryEvent) => void>();
+const DEMO_MINIAPP_TOAST_LISTENERS = new Set<(ev: MiniAppToastEvent) => void>();
+
+function generateDemoChannelToken(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const buf = new Uint8Array(32);
+    crypto.getRandomValues(buf);
+    return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`.padEnd(64, "a").slice(0, 64);
+}
 
 function emitDemoScheduleUpdated(item: ScheduledMessageDto | null) {
   for (const fn of DEMO_SCHEDULE_LISTENERS) {
@@ -3894,6 +4063,9 @@ export const bridge = {
           .replace(/^"(.*)"$/, "$1")
           .trim();
       }
+      if (typeof update.allow_miniapp_builder === "boolean") {
+        next.allow_miniapp_builder = update.allow_miniapp_builder;
+      }
       if (typeof update.system_prompt === "string") {
         next.system_prompt = update.system_prompt;
       }
@@ -4379,7 +4551,9 @@ export const bridge = {
       const tezaCount =
         tezaLevel === "read_only" ? 10 : tezaLevel === "supervised" || tezaLevel === "autonomous" ? 21 : 0;
       const sysCount = sysLevel === "supervised" || sysLevel === "full" ? 5 : 0;
-      const totalTools = tezaCount + sysCount;
+      const obsidianCount = (DEMO_AI_CONFIG.obsidian_vault_path ?? "").trim() ? 4 : 0;
+      const miniAppCount = DEMO_AI_CONFIG.allow_miniapp_builder ? 8 : 0;
+      const totalTools = tezaCount + sysCount + obsidianCount + miniAppCount;
       const running = Boolean(
         DEMO_AI_CONFIG.enabled &&
           (DEMO_AI_CONFIG.backend === "zeroclaw" || DEMO_AI_CONFIG.backend === "antigravity") &&
@@ -4913,6 +5087,637 @@ export const bridge = {
       mediaType,
       limit,
       lastId: lastId ?? null,
+    });
+  },
+
+  // ==================== Teza Mini Apps (Phase 1 + Phase 2) ====================
+  async miniappListInstalled(): Promise<MiniAppInstallDto[]> {
+    if (!isTauri()) {
+      return DEMO_MINIAPP_INSTALLS.map((item) => ({
+        ...item,
+        manifest: {
+          ...item.manifest,
+          placements: [...item.manifest.placements],
+          permissions: [...item.manifest.permissions],
+          networkAllowlist: [...item.manifest.networkAllowlist],
+        },
+      }));
+    }
+    return invoke<MiniAppInstallDto[]>("miniapp_list_installed");
+  },
+  async miniappInstallLocal(path?: string | null): Promise<MiniAppInstallDto | null> {
+    if (!isTauri()) {
+      const now = Date.now();
+      const rawName = (path || "").trim().split(/[\\/]/).pop() || `custom-app-${now.toString(36)}`;
+      const slug = rawName.toLowerCase().replace(/[^a-z0-9.-]+/g, "-").replace(/^-+|-+$/g, "") || "custom-app";
+      const appId = slug.includes(".") ? slug.slice(0, 63) : `local.demo.${slug.slice(0, 48)}`;
+      const manifest: MiniAppManifestDto = {
+        schemaVersion: 1,
+        id: appId,
+        name: rawName.replace(/\.(teza-app|zip)$/i, "") || "Local Mini App",
+        version: "1.0.0",
+        author: "Local Package",
+        description: "Mini App cài đặt cục bộ (chế độ xem trước trình duyệt).",
+        scope: "personal",
+        placements: ["side-panel", "full"],
+        entry: "index.html",
+        icon: "icon.svg",
+        permissions: ["theme:read", "storage:local", "composer:insert", "ui:toast"],
+        networkAllowlist: [],
+      };
+      const installed: MiniAppInstallDto = {
+        app_id: appId,
+        version: manifest.version,
+        sha256: generateDemoChannelToken(),
+        scope: manifest.scope,
+        source: "local",
+        manifest,
+        enabled: true,
+        installed_at: now,
+        updated_at: now,
+        is_builtin: false,
+      };
+      DEMO_MINIAPP_INSTALLS = [
+        installed,
+        ...DEMO_MINIAPP_INSTALLS.filter((item) => item.app_id !== appId),
+      ];
+      return installed;
+    }
+    return invoke<MiniAppInstallDto | null>("miniapp_install_local", {
+      path: path ?? null,
+    });
+  },
+  async miniappUninstall(appId: string): Promise<boolean> {
+    if (!isTauri()) {
+      const target = DEMO_MINIAPP_INSTALLS.find((item) => item.app_id === appId);
+      if (!target || target.is_builtin || target.source === "builtin") return false;
+      DEMO_MINIAPP_INSTALLS = DEMO_MINIAPP_INSTALLS.filter((item) => item.app_id !== appId);
+      return true;
+    }
+    return invoke<boolean>("miniapp_uninstall", { appId });
+  },
+  async miniappSetEnabled(appId: string, enabled: boolean): Promise<MiniAppInstallDto | null> {
+    if (!isTauri()) {
+      let updated: MiniAppInstallDto | null = null;
+      DEMO_MINIAPP_INSTALLS = DEMO_MINIAPP_INSTALLS.map((item) => {
+        if (item.app_id !== appId) return item;
+        updated = { ...item, enabled, updated_at: Date.now() };
+        return updated;
+      });
+      return updated;
+    }
+    return invoke<MiniAppInstallDto | null>("miniapp_set_enabled", { appId, enabled });
+  },
+  async miniappListPermissions(
+    appId: string,
+    threadId?: string | null,
+  ): Promise<MiniAppPermissionDto[]> {
+    if (!isTauri()) {
+      const tid = (threadId ?? "").trim();
+      return DEMO_MINIAPP_PERMISSIONS.filter(
+        (p) => p.app_id === appId && (!tid || p.thread_id === "" || p.thread_id === tid),
+      ).map((p) => ({ ...p }));
+    }
+    return invoke<MiniAppPermissionDto[]>("miniapp_list_permissions", {
+      appId,
+      threadId: threadId ?? null,
+    });
+  },
+  async miniappSetPermission(
+    appId: string,
+    permission: string,
+    decision: MiniAppPermissionDecision,
+    threadId?: string | null,
+  ): Promise<MiniAppPermissionDto> {
+    if (!isTauri()) {
+      const tid = (threadId ?? "").trim();
+      const now = Date.now();
+      const idx = DEMO_MINIAPP_PERMISSIONS.findIndex(
+        (p) => p.app_id === appId && p.thread_id === tid && p.permission === permission,
+      );
+      const record: MiniAppPermissionDto = {
+        app_id: appId,
+        thread_id: tid,
+        permission,
+        decision,
+        updated_at: now,
+      };
+      if (idx >= 0) DEMO_MINIAPP_PERMISSIONS[idx] = record;
+      else DEMO_MINIAPP_PERMISSIONS.push(record);
+      return { ...record };
+    }
+    return invoke<MiniAppPermissionDto>("miniapp_set_permission", {
+      appId,
+      permission,
+      decision,
+      threadId: threadId ?? null,
+    });
+  },
+  async miniappOpenSession(input: MiniAppOpenSessionInput): Promise<MiniAppSessionDto> {
+    if (!isTauri()) {
+      const matched =
+        DEMO_MINIAPP_INSTALLS.find((item) => item.app_id === input.appId)?.manifest ??
+        Array.from(DEMO_MINIAPP_GROUP_BINDINGS.values())
+          .flat()
+          .find((b) => b.app_id === input.appId)?.manifest ?? {
+          schemaVersion: 1,
+          id: input.appId,
+          name: input.draftId ? `Sandbox Draft (${input.draftId})` : input.appId,
+          version: "0.1.0-draft",
+          author: "AI Builder",
+          description: "Bản xem trước Mini App trong chế độ Sandbox.",
+          scope: input.groupId ? "group" : "personal",
+          placements: ["side-panel", "full"],
+          entry: "index.html",
+          permissions: ["theme:read", "storage:local", "composer:insert", "ui:toast"],
+          networkAllowlist: [],
+        };
+      const session: MiniAppSessionDto = {
+        session_id: `demo-ma-sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        app_id: matched.id,
+        entry_url: `demo://miniapp/${encodeURIComponent(matched.id)}`,
+        channel_token: generateDemoChannelToken(),
+        is_sandbox_preview: Boolean(input.sandboxPreview || input.draftId),
+        draft_id: input.draftId ?? null,
+        thread_id: input.threadId ?? null,
+        group_id: input.groupId ?? null,
+        manifest: matched,
+      };
+      DEMO_MINIAPP_SESSIONS.set(session.session_id, session);
+      return session;
+    }
+    return invoke<MiniAppSessionDto>("miniapp_open_session", {
+      appId: input.appId,
+      threadId: input.threadId ?? null,
+      groupId: input.groupId ?? null,
+      draftId: input.draftId ?? null,
+      sandboxPreview: Boolean(input.sandboxPreview),
+    });
+  },
+  async miniappCloseSession(sessionId: string): Promise<boolean> {
+    if (!isTauri()) {
+      return DEMO_MINIAPP_SESSIONS.delete(sessionId);
+    }
+    return invoke<boolean>("miniapp_close_session", { sessionId });
+  },
+  async miniappRpc(
+    sessionId: string,
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<MiniAppRpcResponseDto> {
+    if (!isTauri()) {
+      const session = DEMO_MINIAPP_SESSIONS.get(sessionId);
+      if (!session) {
+        return { ok: false, error: { code: "INVALID_SESSION", message: "Mini App session closed." } };
+      }
+      const p = params ?? {};
+      switch (method) {
+        case "theme.get":
+        case "theme:get":
+          return { ok: true, result: { mode: "dark" } };
+        case "context.getActiveThread":
+        case "context:getActiveThread": {
+          const tid = session.thread_id || DEMO_THREADS[0]?.id || "";
+          const th = DEMO_THREADS.find((item) => item.id === tid);
+          return {
+            ok: true,
+            result: th ? { threadId: th.id, title: th.title, kind: th.kind } : null,
+          };
+        }
+        case "local.get":
+        case "local:get": {
+          const key = String(p.key ?? "");
+          const scopeThread = p.perThread ? session.thread_id || "" : "";
+          const storageKey = `${session.app_id}::${scopeThread}::${key}`;
+          return { ok: true, result: DEMO_MINIAPP_LOCAL_KV.get(storageKey) ?? null };
+        }
+        case "local.set":
+        case "local:set": {
+          const key = String(p.key ?? "");
+          const scopeThread = p.perThread ? session.thread_id || "" : "";
+          const storageKey = `${session.app_id}::${scopeThread}::${key}`;
+          DEMO_MINIAPP_LOCAL_KV.set(storageKey, p.value ?? null);
+          return { ok: true, result: true };
+        }
+        case "local.delete":
+        case "local:delete": {
+          const key = String(p.key ?? "");
+          const scopeThread = p.perThread ? session.thread_id || "" : "";
+          const storageKey = `${session.app_id}::${scopeThread}::${key}`;
+          return { ok: true, result: DEMO_MINIAPP_LOCAL_KV.delete(storageKey) };
+        }
+        case "local.list":
+        case "local:list": {
+          const prefix = String(p.prefix ?? "");
+          const scopeThread = p.perThread ? session.thread_id || "" : "";
+          const fullPrefix = `${session.app_id}::${scopeThread}::${prefix}`;
+          const out: Array<{ key: string; value: unknown }> = [];
+          const basePrefix = `${session.app_id}::${scopeThread}::`;
+          for (const [k, v] of DEMO_MINIAPP_LOCAL_KV.entries()) {
+            if (k.startsWith(fullPrefix)) {
+              out.push({ key: k.slice(basePrefix.length), value: v });
+            }
+          }
+          return { ok: true, result: out };
+        }
+        case "composer.insertText":
+        case "composer:insertText":
+        case "composer:insert": {
+          const text = typeof p.text === "string" ? p.text : "";
+          const mode = p.mode === "replace" ? "replace" : "append";
+          const ev: MiniAppComposerInsertEvent = {
+            app_id: session.app_id,
+            thread_id: session.thread_id ?? null,
+            text,
+            mode,
+          };
+          for (const fn of DEMO_MINIAPP_COMPOSER_INSERT_LISTENERS) fn(ev);
+          return { ok: true, result: true };
+        }
+        case "messages.getRecent":
+        case "messages:getRecent": {
+          const tid = session.thread_id || DEMO_THREADS[0]?.id || "";
+          const limit = Math.min(50, Math.max(1, Number(p.limit ?? 20) || 20));
+          const list = (DEMO_MESSAGES[tid] ?? []).slice(-limit).map((m) => ({
+            msg_id: m.msg_id,
+            sender_id: m.sender_id,
+            sender_name: m.sender_name,
+            text: m.text,
+            ts: m.ts,
+            is_outgoing: m.is_outgoing,
+          }));
+          return { ok: true, result: list };
+        }
+        case "chat.postSummary":
+        case "chat:postSummary":
+        case "chat:post_summary": {
+          const text = typeof p.text === "string" ? p.text : "";
+          const ev: MiniAppChatPostSummaryEvent = {
+            request_id: `demo-post-${Date.now()}`,
+            app_id: session.app_id,
+            app_name: session.manifest.name,
+            thread_id: session.thread_id || session.group_id || "grp-rust-vn",
+            text,
+          };
+          for (const fn of DEMO_MINIAPP_POST_SUMMARY_LISTENERS) fn(ev);
+          return { ok: true, result: { pendingConfirmation: true } };
+        }
+        case "group.getInfo":
+        case "group:getInfo": {
+          const gid = session.group_id || session.thread_id || "grp-rust-vn";
+          const th = DEMO_THREADS.find((item) => item.id === gid);
+          const meta = DEMO_GROUP_MEMBERS[gid];
+          return {
+            ok: true,
+            result: {
+              groupId: gid,
+              name: th?.title || gid,
+              myUid: "me",
+              myName: "Bạn",
+              myRole: meta?.creator_id === "me" ? "owner" : meta?.admin_ids.includes("me") ? "admin" : "member",
+              members: (meta?.members ?? []).map((m) => ({ id: m.id, name: m.name, role: m.role })),
+            },
+          };
+        }
+        case "groupDb.put":
+        case "groupDb:put": {
+          const gid = session.group_id || session.thread_id || "grp-rust-vn";
+          const collection = String(p.collection ?? "default");
+          const recordId = String(p.recordId ?? `rec-${Date.now()}`);
+          const bucketKey = `${gid}::${session.app_id}::${collection}`;
+          let bucket = DEMO_MINIAPP_GROUP_DB.get(bucketKey);
+          if (!bucket) {
+            bucket = new Map();
+            DEMO_MINIAPP_GROUP_DB.set(bucketKey, bucket);
+          }
+          const rec = {
+            ...(typeof p.payload === "object" && p.payload !== null ? (p.payload as Record<string, unknown>) : {}),
+            _id: recordId,
+            _updatedAt: Date.now(),
+          };
+          bucket.set(recordId, rec);
+          return { ok: true, result: rec };
+        }
+        case "groupDb.get":
+        case "groupDb:get": {
+          const gid = session.group_id || session.thread_id || "grp-rust-vn";
+          const collection = String(p.collection ?? "default");
+          const recordId = String(p.recordId ?? "");
+          const bucket = DEMO_MINIAPP_GROUP_DB.get(`${gid}::${session.app_id}::${collection}`);
+          return { ok: true, result: bucket?.get(recordId) ?? null };
+        }
+        case "groupDb.list":
+        case "groupDb:list": {
+          const gid = session.group_id || session.thread_id || "grp-rust-vn";
+          const collection = String(p.collection ?? "default");
+          const bucket = DEMO_MINIAPP_GROUP_DB.get(`${gid}::${session.app_id}::${collection}`);
+          return { ok: true, result: bucket ? Array.from(bucket.values()) : [] };
+        }
+        case "groupDb.delete":
+        case "groupDb:delete": {
+          const gid = session.group_id || session.thread_id || "grp-rust-vn";
+          const collection = String(p.collection ?? "default");
+          const recordId = String(p.recordId ?? "");
+          const bucket = DEMO_MINIAPP_GROUP_DB.get(`${gid}::${session.app_id}::${collection}`);
+          return { ok: true, result: Boolean(bucket?.delete(recordId)) };
+        }
+        case "ui.toast":
+        case "ui:toast": {
+          const message = typeof p.message === "string" ? p.message : "";
+          const tone =
+            p.tone === "success" || p.tone === "warn" || p.tone === "error" ? p.tone : "info";
+          for (const fn of DEMO_MINIAPP_TOAST_LISTENERS) {
+            fn({ app_id: session.app_id, message, tone });
+          }
+          return { ok: true, result: true };
+        }
+        case "ui.exportCsv":
+        case "ui:exportCsv":
+        case "ui:export_csv":
+          return {
+            ok: true,
+            result: {
+              downloadClientCsv: true,
+              filename: typeof p.filename === "string" ? p.filename : "export.csv",
+              headers: Array.isArray(p.headers) ? p.headers : [],
+              rows: Array.isArray(p.rows) ? p.rows : [],
+            },
+          };
+        default:
+          return {
+            ok: false,
+            error: { code: "UNSUPPORTED_METHOD", message: `Unsupported RPC method: ${method}` },
+          };
+      }
+    }
+    return invoke<MiniAppRpcResponseDto>("miniapp_rpc", {
+      sessionId,
+      method,
+      params: params ?? {},
+    });
+  },
+  async miniappExportSkillMd(targetPath?: string | null): Promise<SavedFileResultDto | null> {
+    if (!isTauri()) {
+      const content = [
+        "---",
+        "name: teza-miniapp-builder",
+        "description: Build sandboxed offline Teza Mini Apps using window.Teza SDK and teza-ui.css.",
+        "---",
+        "",
+        "# Teza Mini App Builder Skill",
+        "",
+        "Always call `miniapp_get_sdk_spec` before writing or editing a Mini App draft.",
+        "Use `teza-app://_sdk/teza-ui.css` for offline styling and avoid external CDN scripts.",
+      ].join("\n");
+      if (typeof document !== "undefined") {
+        const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "SKILL.md";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+      return {
+        path: targetPath || "teza-miniapp-builder/SKILL.md",
+        file_name: "SKILL.md",
+        can_open_directly: false,
+      };
+    }
+    return invoke<SavedFileResultDto | null>("miniapp_export_skill_md", {
+      targetPath: targetPath ?? null,
+    });
+  },
+  async miniappGroupList(groupId: string): Promise<MiniAppGroupOverviewDto> {
+    if (!isTauri()) {
+      const driver: MiniAppGroupDriverConfigDto = DEMO_MINIAPP_GROUP_DRIVERS.get(groupId) ?? {
+        group_id: groupId,
+        driver_kind: "zalo_native",
+        shared_folder_path: "",
+        hub_url: "",
+        updated_at: DEMO_MINIAPP_INIT_TS,
+      };
+      const bindings = (DEMO_MINIAPP_GROUP_BINDINGS.get(groupId) ?? []).map((b) => ({
+        ...b,
+        manifest: {
+          ...b.manifest,
+          placements: [...b.manifest.placements],
+          permissions: [...b.manifest.permissions],
+          networkAllowlist: [...b.manifest.networkAllowlist],
+        },
+      }));
+      return { group_id: groupId, driver: { ...driver }, bindings };
+    }
+    return invoke<MiniAppGroupOverviewDto>("miniapp_group_list", { groupId });
+  },
+  async miniappGroupSetDriver(
+    groupId: string,
+    driverKind: MiniAppGroupDriverKind,
+    sharedFolderPath = "",
+    hubUrl = "",
+  ): Promise<MiniAppGroupDriverConfigDto> {
+    if (!isTauri()) {
+      const next: MiniAppGroupDriverConfigDto = {
+        group_id: groupId,
+        driver_kind: driverKind,
+        shared_folder_path: sharedFolderPath.trim(),
+        hub_url: hubUrl.trim(),
+        updated_at: Date.now(),
+      };
+      DEMO_MINIAPP_GROUP_DRIVERS.set(groupId, next);
+      return { ...next };
+    }
+    return invoke<MiniAppGroupDriverConfigDto>("miniapp_group_set_driver", {
+      groupId,
+      driverKind,
+      sharedFolderPath,
+      hubUrl,
+    });
+  },
+  async miniappGroupSubmitLocal(
+    groupId: string,
+    path?: string | null,
+  ): Promise<MiniAppGroupBindingDto | null> {
+    if (!isTauri()) {
+      const now = Date.now();
+      const rawName = (path || "").trim().split(/[\\/]/).pop() || `group-app-${now.toString(36)}`;
+      const slug = rawName.toLowerCase().replace(/[^a-z0-9.-]+/g, "-").replace(/^-+|-+$/g, "") || "group-app";
+      const appId = slug.includes(".") ? slug.slice(0, 63) : `group.demo.${slug.slice(0, 48)}`;
+      const meta = DEMO_GROUP_MEMBERS[groupId];
+      const isAdmin = Boolean(meta && (meta.creator_id === "me" || meta.admin_ids.includes("me")));
+      const manifest: MiniAppManifestDto = {
+        schemaVersion: 1,
+        id: appId,
+        name: rawName.replace(/\.(teza-app|zip)$/i, "") || "Group Mini App",
+        version: "1.0.0",
+        author: "Group Submission",
+        description: "Mini App nhóm nộp từ máy (chế độ xem trước).",
+        scope: "group",
+        placements: ["side-panel", "full"],
+        entry: "index.html",
+        permissions: ["theme:read", "group:info", "group:db", "ui:export_csv"],
+        networkAllowlist: [],
+      };
+      const binding: MiniAppGroupBindingDto = {
+        group_id: groupId,
+        app_id: appId,
+        version: manifest.version,
+        sha256: generateDemoChannelToken(),
+        status: isAdmin ? "approved" : "pending",
+        submitted_by: "me",
+        submitted_by_name: "Bạn",
+        approved_by: isAdmin ? "me" : "",
+        reject_reason: "",
+        manifest,
+        package_path: path ?? "",
+        created_at: now,
+        updated_at: now,
+      };
+      const existing = DEMO_MINIAPP_GROUP_BINDINGS.get(groupId) ?? [];
+      DEMO_MINIAPP_GROUP_BINDINGS.set(groupId, [
+        binding,
+        ...existing.filter((b) => !(b.app_id === binding.app_id && b.version === binding.version)),
+      ]);
+      return { ...binding };
+    }
+    return invoke<MiniAppGroupBindingDto | null>("miniapp_group_submit_local", {
+      groupId,
+      path: path ?? null,
+    });
+  },
+  async miniappGroupInstallBuiltin(
+    groupId: string,
+    appId: string,
+  ): Promise<MiniAppGroupBindingDto> {
+    if (!isTauri()) {
+      const now = Date.now();
+      const builtin =
+        DEMO_MINIAPP_INSTALLS.find((item) => item.app_id === appId) ?? DEMO_MINIAPP_INSTALLS[3];
+      const binding: MiniAppGroupBindingDto = {
+        group_id: groupId,
+        app_id: builtin.app_id,
+        version: builtin.version,
+        sha256: builtin.sha256,
+        status: "approved",
+        submitted_by: "me",
+        submitted_by_name: "Bạn",
+        approved_by: "me",
+        reject_reason: "",
+        manifest: builtin.manifest,
+        package_path: "",
+        created_at: now,
+        updated_at: now,
+      };
+      const existing = DEMO_MINIAPP_GROUP_BINDINGS.get(groupId) ?? [];
+      DEMO_MINIAPP_GROUP_BINDINGS.set(groupId, [
+        binding,
+        ...existing.filter((b) => !(b.app_id === binding.app_id && b.version === binding.version)),
+      ]);
+      return { ...binding };
+    }
+    return invoke<MiniAppGroupBindingDto>("miniapp_group_install_builtin", { groupId, appId });
+  },
+  async miniappGroupReview(
+    groupId: string,
+    appId: string,
+    version: string,
+    approve: boolean,
+    rejectReason = "",
+  ): Promise<MiniAppGroupBindingDto> {
+    if (!isTauri()) {
+      const list = DEMO_MINIAPP_GROUP_BINDINGS.get(groupId) ?? [];
+      const idx = list.findIndex((b) => b.app_id === appId && b.version === version);
+      if (idx < 0) {
+        throw new Error(`Mini App binding not found: ${appId}@${version}`);
+      }
+      const next: MiniAppGroupBindingDto = {
+        ...list[idx],
+        status: approve ? "approved" : "rejected",
+        approved_by: approve ? "me" : "",
+        reject_reason: approve ? "" : rejectReason.trim(),
+        updated_at: Date.now(),
+      };
+      const updated = list.map((b, i) => (i === idx ? next : b));
+      DEMO_MINIAPP_GROUP_BINDINGS.set(groupId, updated);
+      return { ...next };
+    }
+    return invoke<MiniAppGroupBindingDto>("miniapp_group_review", {
+      groupId,
+      appId,
+      version,
+      approve,
+      rejectReason,
+    });
+  },
+  async miniappGroupRemove(
+    groupId: string,
+    appId: string,
+    version?: string | null,
+  ): Promise<boolean> {
+    if (!isTauri()) {
+      const list = DEMO_MINIAPP_GROUP_BINDINGS.get(groupId) ?? [];
+      const next = list.filter((b) =>
+        version ? !(b.app_id === appId && b.version === version) : b.app_id !== appId,
+      );
+      DEMO_MINIAPP_GROUP_BINDINGS.set(groupId, next);
+      return next.length !== list.length;
+    }
+    return invoke<boolean>("miniapp_group_remove", {
+      groupId,
+      appId,
+      version: version ?? null,
+    });
+  },
+  async onMiniAppPreviewDraft(
+    handler: (ev: MiniAppPreviewDraftEvent) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      DEMO_MINIAPP_PREVIEW_DRAFT_LISTENERS.add(handler);
+      return () => {
+        DEMO_MINIAPP_PREVIEW_DRAFT_LISTENERS.delete(handler);
+      };
+    }
+    return listen<MiniAppPreviewDraftEvent>("miniapp://preview-draft", (event) => {
+      handler(event.payload);
+    });
+  },
+  async onMiniAppComposerInsert(
+    handler: (ev: MiniAppComposerInsertEvent) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      DEMO_MINIAPP_COMPOSER_INSERT_LISTENERS.add(handler);
+      return () => {
+        DEMO_MINIAPP_COMPOSER_INSERT_LISTENERS.delete(handler);
+      };
+    }
+    return listen<MiniAppComposerInsertEvent>("miniapp://composer-insert", (event) => {
+      handler(event.payload);
+    });
+  },
+  async onMiniAppChatPostSummaryRequest(
+    handler: (ev: MiniAppChatPostSummaryEvent) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      DEMO_MINIAPP_POST_SUMMARY_LISTENERS.add(handler);
+      return () => {
+        DEMO_MINIAPP_POST_SUMMARY_LISTENERS.delete(handler);
+      };
+    }
+    return listen<MiniAppChatPostSummaryEvent>("miniapp://chat-post-summary-request", (event) => {
+      handler(event.payload);
+    });
+  },
+  async onMiniAppToast(handler: (ev: MiniAppToastEvent) => void): Promise<() => void> {
+    if (!isTauri()) {
+      DEMO_MINIAPP_TOAST_LISTENERS.add(handler);
+      return () => {
+        DEMO_MINIAPP_TOAST_LISTENERS.delete(handler);
+      };
+    }
+    return listen<MiniAppToastEvent>("miniapp://toast", (event) => {
+      handler(event.payload);
     });
   },
 };

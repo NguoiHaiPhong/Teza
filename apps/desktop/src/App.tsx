@@ -24,6 +24,7 @@ import {
   AtSign,
   Bell,
   BellOff,
+  Blocks,
   Bookmark,
   Briefcase,
   Check,
@@ -45,7 +46,6 @@ import {
   Image as ImageIcon,
   Info,
   Languages,
-  LayoutGrid,
   Link2,
   Loader2,
   Lock,
@@ -365,6 +365,14 @@ import type {
   LinkPreviewDto,
   MediaStoreItemDto,
   MessageDto,
+  MiniAppChatPostSummaryEvent,
+  MiniAppGroupDriverKind,
+  MiniAppGroupOverviewDto,
+  MiniAppInstallDto,
+  MiniAppManifestDto,
+  MiniAppPermissionDecision,
+  MiniAppPermissionDto,
+  MiniAppSessionDto,
   MonitorInfoDto,
   NotificationPrefs,
   NotifyToastPayload,
@@ -503,6 +511,25 @@ const UserProfileModal = lazy(() =>
 );
 const VideoCallOverlay = lazy(() =>
   import("./components/VideoCallOverlay").then((m) => ({ default: m.VideoCallOverlay })),
+);
+import {
+  getMissingSensitivePermissions,
+  mergeComposerInsertText,
+  partitionGroupBindings,
+} from "./utils/miniAppBridge";
+import type { MiniAppForwardedEvent } from "./components/MiniAppFrame";
+const MiniAppSidePanel = lazy(() =>
+  import("./components/MiniAppSidePanel").then((m) => ({ default: m.MiniAppSidePanel })),
+);
+const MiniAppPermissionModal = lazy(() =>
+  import("./components/MiniAppPermissionModal").then((m) => ({
+    default: m.MiniAppPermissionModal,
+  })),
+);
+const MiniAppPostSummaryModal = lazy(() =>
+  import("./components/MiniAppPermissionModal").then((m) => ({
+    default: m.MiniAppPostSummaryModal,
+  })),
 );
 const WebAppHub = lazy(() =>
   import("./components/WebAppHub").then((m) => ({ default: m.WebAppHub })),
@@ -848,6 +875,41 @@ export default function App() {
   const [activeWebAppId, setActiveWebAppId] = useState<string | null>(null);
   const [lastOpenedWebAppId, setLastOpenedWebAppId] = useState<string | null>(null);
   const [webAppHubOpen, setWebAppHubOpen] = useState<boolean>(false);
+
+  // Teza Mini Apps state (Phase 1 + Phase 2)
+  const [miniApps, setMiniApps] = useState<MiniAppInstallDto[]>([]);
+  const [miniAppsLoading, setMiniAppsLoading] = useState<boolean>(false);
+  const [miniAppSidePanelOpen, setMiniAppSidePanelOpen] = useState<boolean>(false);
+  const [miniAppFullMode, setMiniAppFullMode] = useState<boolean>(false);
+  const [activeMiniAppSession, setActiveMiniAppSession] = useState<MiniAppSessionDto | null>(null);
+  const [miniAppSessionLoading, setMiniAppSessionLoading] = useState<boolean>(false);
+  const [miniAppSessionError, setMiniAppSessionError] = useState<string | null>(null);
+  const [activeMiniAppPermissions, setActiveMiniAppPermissions] = useState<MiniAppPermissionDto[]>(
+    [],
+  );
+  const [groupMiniAppOverview, setGroupMiniAppOverview] =
+    useState<MiniAppGroupOverviewDto | null>(null);
+  const [groupMiniAppsLoading, setGroupMiniAppsLoading] = useState<boolean>(false);
+  const [forwardedToMiniApp, setForwardedToMiniApp] = useState<MiniAppForwardedEvent | null>(null);
+  const forwardedMiniAppSeqRef = useRef(0);
+  const activeMiniAppSessionRef = useRef<MiniAppSessionDto | null>(null);
+  activeMiniAppSessionRef.current = activeMiniAppSession;
+  const miniAppsRef = useRef<MiniAppInstallDto[]>([]);
+  miniAppsRef.current = miniApps;
+  const groupMiniAppOverviewRef = useRef<MiniAppGroupOverviewDto | null>(null);
+  groupMiniAppOverviewRef.current = groupMiniAppOverview;
+  const [miniAppPermModal, setMiniAppPermModal] = useState<{
+    manifest: MiniAppManifestDto;
+    requestedPermissions: string[];
+    sha256?: string;
+    threadId?: string | null;
+    threadTitle?: string | null;
+    onResolved?: (allowed: boolean) => void;
+  } | null>(null);
+  const [miniAppPermModalBusy, setMiniAppPermModalBusy] = useState(false);
+  const [miniAppPostSummaryReq, setMiniAppPostSummaryReq] =
+    useState<MiniAppChatPostSummaryEvent | null>(null);
+  const [miniAppPostSummarySending, setMiniAppPostSummarySending] = useState(false);
   const [closeToTray, setCloseToTray] = useState<boolean>(
     () => localStorage.getItem("litechat.closeToTray") !== "0",
   );
@@ -1135,7 +1197,7 @@ export default function App() {
   hasNewerHistoryRef.current = hasNewerHistory;
   updateInstallingRef.current = updateInstalling;
   quickSearchOpenRef.current = quickSearchOpen;
-  webAppHubOpenRef.current = Boolean(webAppsCfg.enabled && webAppHubOpen);
+  webAppHubOpenRef.current = Boolean(webAppHubOpen || (miniAppSidePanelOpen && miniAppFullMode));
   const effectiveLocked = Boolean(authed && isLocked);
   effectiveLockedRef.current = effectiveLocked;
   const hasActiveVideoCall = Boolean(
@@ -1157,6 +1219,8 @@ export default function App() {
   const hasBlockingOverlay = Boolean(
     effectiveLocked ||
       rtfComposerModalOpen ||
+      Boolean(miniAppPermModal) ||
+      Boolean(miniAppPostSummaryReq) ||
       settingsOpen ||
       navDrawerOpen ||
       folderModalOpen ||
@@ -1330,6 +1394,7 @@ export default function App() {
   const leaveWebApps = useCallback(() => {
     setActiveWebAppId(null);
     setWebAppHubOpen(false);
+    setMiniAppFullMode(false);
     if (!selectedIdRef.current) {
       setMobilePane("list");
     }
@@ -3448,6 +3513,85 @@ export default function App() {
         const tid = ev.thread_id.trim();
         if (!tid || effectiveLockedRef.current) return;
         openThreadByIdRef.current(tid);
+      }),
+    );
+
+    register(
+      bridge.onMiniAppPreviewDraft((ev) => {
+        if (disposed || !ev || !ev.draft_id || effectiveLockedRef.current) return;
+        const targetTid = (ev.thread_id || selectedIdRef.current || "").trim() || null;
+        setActiveWebAppId(null);
+        setWebAppHubOpen(false);
+        setAiChatOpen(false);
+        setMiniAppFullMode(false);
+        setMiniAppSidePanelOpen(true);
+        setMiniAppSessionLoading(true);
+        setMiniAppSessionError(null);
+        const prevSession = activeMiniAppSessionRef.current;
+        if (prevSession) {
+          void bridge.miniappCloseSession(prevSession.session_id).catch(() => undefined);
+        }
+        void bridge
+          .miniappOpenSession({
+            appId: ev.app_id || `draft:${ev.draft_id}`,
+            draftId: ev.draft_id,
+            threadId: targetTid,
+            groupId: ev.group_id ?? null,
+            sandboxPreview: true,
+          })
+          .then((session) => {
+            if (disposed) return;
+            setActiveMiniAppSession(session);
+            setMiniAppSessionLoading(false);
+            showSocialNotice(
+              tRef.current("miniAppPreviewDraftToast", {
+                name: ev.name || session.manifest.name || ev.draft_id,
+              }),
+              "info",
+            );
+          })
+          .catch((err) => {
+            if (disposed) return;
+            setMiniAppSessionLoading(false);
+            setMiniAppSessionError(err instanceof Error ? err.message : String(err));
+          });
+      }),
+    );
+
+    register(
+      bridge.onMiniAppComposerInsert((ev) => {
+        if (disposed || !ev || typeof ev.text !== "string") return;
+        const tid = (ev.thread_id || selectedIdRef.current || "").trim();
+        if (!tid) return;
+        const currentDraft = draftsSnapshotRef.current[tid] ?? "";
+        const merged = mergeComposerInsertText(
+          currentDraft,
+          ev.text,
+          ev.mode === "replace" ? "replace" : "append",
+        );
+        setDraftForThread(tid, merged);
+        setReplyFocusSeq((n) => n + 1);
+        if (!effectiveLockedRef.current) {
+          showSocialNotice(tRef.current("miniAppComposerInsertedToast"), "info");
+        }
+      }),
+    );
+
+    register(
+      bridge.onMiniAppChatPostSummaryRequest((ev) => {
+        if (disposed || !ev || !ev.text || effectiveLockedRef.current) return;
+        setMiniAppPostSummaryReq(ev);
+      }),
+    );
+
+    register(
+      bridge.onMiniAppToast((ev) => {
+        if (disposed || !ev || !ev.message || effectiveLockedRef.current) return;
+        if (ev.tone === "error") {
+          showError(ev.message);
+        } else {
+          showSocialNotice(ev.message, ev.tone === "warn" ? "warn" : "info");
+        }
       }),
     );
 
@@ -6552,11 +6696,14 @@ export default function App() {
   );
   hasActiveWebAppRef.current = Boolean(activeWebApp);
 
-  const webAppHubVisible = Boolean(webAppsCfg.enabled && webAppHubOpen);
+  const webAppHubVisible = Boolean(webAppHubOpen);
+  const miniAppFullVisible = Boolean(miniAppSidePanelOpen && miniAppFullMode);
 
   const handleRailFolderClick = useCallback(
     (targetFolderKey: string) => {
-      const overlayOpen = Boolean(activeWebApp || webAppHubVisible || aiChatOpen);
+      const overlayOpen = Boolean(
+        activeWebApp || webAppHubVisible || miniAppFullVisible || aiChatOpen,
+      );
       const res = resolveAppRailFolderClick({
         targetFolderKey,
         currentFolderKey: folder,
@@ -6573,7 +6720,15 @@ export default function App() {
         sidebarListRef.current?.scrollTo({ top: 0, behavior: "smooth" });
       }
     },
-    [activeWebApp, webAppHubVisible, aiChatOpen, folder, folderUnreadOnly, leaveWebApps],
+    [
+      activeWebApp,
+      webAppHubVisible,
+      miniAppFullVisible,
+      aiChatOpen,
+      folder,
+      folderUnreadOnly,
+      leaveWebApps,
+    ],
   );
 
   const chatStageVisible = Boolean(
@@ -6582,7 +6737,8 @@ export default function App() {
       hasActiveThread &&
       !aiChatOpen &&
       !activeWebApp &&
-      !(webAppsCfg.enabled && webAppHubOpen) &&
+      !webAppHubOpen &&
+      !miniAppFullVisible &&
       chatPaneVisible,
   );
   chatStageVisibleRef.current = chatStageVisible;
@@ -6651,6 +6807,8 @@ export default function App() {
     effectiveLocked ||
       rtfComposerModalOpen ||
       navDrawerOpen ||
+      Boolean(miniAppPermModal) ||
+      Boolean(miniAppPostSummaryReq) ||
       settingsOpen ||
       folderModalOpen ||
       quickSearchOpen ||
@@ -6687,7 +6845,8 @@ export default function App() {
       !activeThread &&
       !aiChatOpen &&
       !activeWebApp &&
-      !(webAppsCfg.enabled && webAppHubOpen)
+      !webAppHubOpen &&
+      !miniAppFullVisible
     ) {
       setMobilePane("list");
     }
@@ -6697,8 +6856,8 @@ export default function App() {
     activeThread,
     aiChatOpen,
     activeWebApp,
-    webAppsCfg.enabled,
     webAppHubOpen,
+    miniAppFullVisible,
   ]);
 
   useEffect(() => {
@@ -6711,7 +6870,8 @@ export default function App() {
     Boolean(
       isLocked ||
         activeWebApp ||
-        (webAppsCfg.enabled && webAppHubOpen) ||
+        webAppHubOpen ||
+        miniAppFullVisible ||
         aiChatOpen ||
         !chatPaneVisible,
     ),
@@ -6720,7 +6880,8 @@ export default function App() {
     const obscured = Boolean(
       isLocked ||
         activeWebApp ||
-        (webAppsCfg.enabled && webAppHubOpen) ||
+        webAppHubOpen ||
+        miniAppFullVisible ||
         aiChatOpen ||
         !chatPaneVisible,
     );
@@ -6757,8 +6918,8 @@ export default function App() {
     selectedId,
     isLocked,
     activeWebApp,
-    webAppsCfg.enabled,
     webAppHubOpen,
+    miniAppFullVisible,
     aiChatOpen,
     chatPaneVisible,
     tryAutoMarkReadActiveThread,
@@ -6794,7 +6955,6 @@ export default function App() {
       if (!next.enabled) {
         setActiveWebAppId(null);
         setLastOpenedWebAppId(null);
-        setWebAppHubOpen(false);
         void bridge.webappHideAll();
       } else {
         if (
@@ -6832,11 +6992,460 @@ export default function App() {
       }
       setAiChatOpen(false);
       setWebAppHubOpen(false);
+      setMiniAppFullMode(false);
       setActiveWebAppId(item.id);
       setLastOpenedWebAppId(item.id);
       if (layout.mode === "single") setMobilePane("chat");
     },
     [layout.mode, showError],
+  );
+
+  // ==================== Teza Mini Apps Loaders & Handlers ====================
+
+  const refreshMiniApps = useCallback(async () => {
+    setMiniAppsLoading(true);
+    try {
+      const list = await bridge.miniappListInstalled();
+      setMiniApps(Array.isArray(list) ? list : []);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setMiniAppsLoading(false);
+    }
+  }, [showError]);
+
+  const refreshGroupMiniApps = useCallback(async (groupId: string) => {
+    const gid = groupId.trim();
+    if (!gid) {
+      setGroupMiniAppOverview(null);
+      return;
+    }
+    setGroupMiniAppsLoading(true);
+    try {
+      const overview = await bridge.miniappGroupList(gid);
+      if (selectedIdRef.current === gid) {
+        setGroupMiniAppOverview(overview);
+      }
+    } catch {
+      if (selectedIdRef.current === gid) {
+        setGroupMiniAppOverview(null);
+      }
+    } finally {
+      setGroupMiniAppsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!authed) return;
+    void refreshMiniApps();
+  }, [authed, refreshMiniApps]);
+
+  useEffect(() => {
+    if (!authed || !activeThread || activeThread.kind !== "group") {
+      setGroupMiniAppOverview(null);
+      return;
+    }
+    void refreshGroupMiniApps(activeThread.id);
+  }, [authed, activeThread?.id, activeThread?.kind, refreshGroupMiniApps]);
+
+  const activeGroupApprovedMiniApps = useMemo(() => {
+    if (!activeThread || activeThread.kind !== "group") return [];
+    if (!groupMiniAppOverview || groupMiniAppOverview.group_id !== activeThread.id) return [];
+    return partitionGroupBindings(groupMiniAppOverview.bindings).active;
+  }, [activeThread, groupMiniAppOverview]);
+
+  const loadPermissionsForActiveSession = useCallback(
+    async (appId: string, threadId?: string | null) => {
+      try {
+        const list = await bridge.miniappListPermissions(appId, threadId ?? null);
+        setActiveMiniAppPermissions(Array.isArray(list) ? list : []);
+      } catch {
+        setActiveMiniAppPermissions([]);
+      }
+    },
+    [],
+  );
+
+  const launchMiniAppSessionNow = useCallback(
+    async (opts: {
+      appId: string;
+      mode?: "side-panel" | "full";
+      groupId?: string | null;
+      draftId?: string | null;
+      sandboxPreview?: boolean;
+    }) => {
+      const targetTid = selectedIdRef.current || null;
+      const openFull = opts.mode === "full";
+      setActiveWebAppId(null);
+      setWebAppHubOpen(false);
+      setAiChatOpen(false);
+      setMiniAppSidePanelOpen(true);
+      setMiniAppFullMode(openFull);
+      if (!openFull && layout.autoCompactDrawer) {
+        setDrawerOpen(false);
+      }
+      setMiniAppSessionLoading(true);
+      setMiniAppSessionError(null);
+
+      const prev = activeMiniAppSessionRef.current;
+      if (prev) {
+        void bridge.miniappCloseSession(prev.session_id).catch(() => undefined);
+      }
+      try {
+        const session = await bridge.miniappOpenSession({
+          appId: opts.appId,
+          threadId: targetTid,
+          groupId: opts.groupId ?? null,
+          draftId: opts.draftId ?? null,
+          sandboxPreview: Boolean(opts.sandboxPreview),
+        });
+        setActiveMiniAppSession(session);
+        void loadPermissionsForActiveSession(session.app_id, targetTid);
+      } catch (err) {
+        setActiveMiniAppSession(null);
+        setMiniAppSessionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setMiniAppSessionLoading(false);
+      }
+    },
+    [layout.autoCompactDrawer, loadPermissionsForActiveSession],
+  );
+
+  const openMiniAppWithPermissionCheck = useCallback(
+    async (opts: {
+      appId: string;
+      mode?: "side-panel" | "full";
+      groupId?: string | null;
+      draftId?: string | null;
+      sandboxPreview?: boolean;
+      manifestHint?: MiniAppManifestDto;
+      sha256Hint?: string;
+    }) => {
+      const targetTid = selectedIdRef.current || null;
+      const installed = miniAppsRef.current.find((a) => a.app_id === opts.appId);
+      const groupBinding = groupMiniAppOverviewRef.current?.bindings.find(
+        (b) => b.app_id === opts.appId,
+      );
+      const manifest = opts.manifestHint ?? groupBinding?.manifest ?? installed?.manifest;
+      const sha256 = opts.sha256Hint ?? groupBinding?.sha256 ?? installed?.sha256;
+
+      if (manifest && !opts.sandboxPreview) {
+        try {
+          const existing = await bridge.miniappListPermissions(manifest.id, targetTid);
+          const missing = getMissingSensitivePermissions(manifest, existing, targetTid);
+          if (missing.length > 0) {
+            const targetThread = targetTid
+              ? threadsRef.current.find((th) => th.id === targetTid)
+              : null;
+            setMiniAppPermModal({
+              manifest,
+              requestedPermissions: missing,
+              sha256,
+              threadId: targetTid,
+              threadTitle: targetThread?.title ?? null,
+              onResolved: (allowed) => {
+                if (allowed) {
+                  void launchMiniAppSessionNow(opts);
+                }
+              },
+            });
+            return;
+          }
+        } catch {
+          // Proceed to launch and let Rust Permission Gate enforce strictly
+        }
+      }
+
+      await launchMiniAppSessionNow(opts);
+    },
+    [launchMiniAppSessionNow],
+  );
+
+  const handleCloseMiniAppSidePanel = useCallback(() => {
+    const prev = activeMiniAppSessionRef.current;
+    if (prev) {
+      void bridge.miniappCloseSession(prev.session_id).catch(() => undefined);
+    }
+    setActiveMiniAppSession(null);
+    setMiniAppSessionError(null);
+    setMiniAppFullMode(false);
+    setMiniAppSidePanelOpen(false);
+  }, []);
+
+  const handleReloadMiniAppSession = useCallback(() => {
+    const cur = activeMiniAppSessionRef.current;
+    if (!cur) return;
+    void launchMiniAppSessionNow({
+      appId: cur.app_id,
+      mode: miniAppFullMode ? "full" : "side-panel",
+      groupId: cur.group_id ?? null,
+      draftId: cur.draft_id ?? null,
+      sandboxPreview: cur.is_sandbox_preview,
+    });
+  }, [launchMiniAppSessionNow, miniAppFullMode]);
+
+  const handleSetMiniAppPermission = useCallback(
+    async (appId: string, permission: string, decision: MiniAppPermissionDecision) => {
+      try {
+        await bridge.miniappSetPermission(appId, permission, decision, null);
+        await loadPermissionsForActiveSession(appId, selectedIdRef.current);
+      } catch (err) {
+        showError(err);
+      }
+    },
+    [loadPermissionsForActiveSession, showError],
+  );
+
+  const handleMiniAppPermissionRequired = useCallback((permission: string) => {
+    const cur = activeMiniAppSessionRef.current;
+    if (!cur) return;
+    const tid = selectedIdRef.current || null;
+    const targetThread = tid ? threadsRef.current.find((th) => th.id === tid) : null;
+    setMiniAppPermModal({
+      manifest: cur.manifest,
+      requestedPermissions: [permission],
+      threadId: tid,
+      threadTitle: targetThread?.title ?? null,
+    });
+  }, []);
+
+  const handleResolveMiniAppPermModal = useCallback(
+    async (decision: MiniAppPermissionDecision, scopeThread: boolean) => {
+      if (!miniAppPermModal || miniAppPermModalBusy) return;
+      setMiniAppPermModalBusy(true);
+      const currentModal = miniAppPermModal;
+      try {
+        const tid = scopeThread ? currentModal.threadId ?? null : null;
+        for (const perm of currentModal.requestedPermissions) {
+          await bridge.miniappSetPermission(currentModal.manifest.id, perm, decision, tid);
+        }
+        if (activeMiniAppSessionRef.current?.app_id === currentModal.manifest.id) {
+          await loadPermissionsForActiveSession(
+            currentModal.manifest.id,
+            selectedIdRef.current,
+          );
+        }
+        setMiniAppPermModal(null);
+        currentModal.onResolved?.(decision === "allow");
+      } catch (err) {
+        showError(err);
+      } finally {
+        setMiniAppPermModalBusy(false);
+      }
+    },
+    [miniAppPermModal, miniAppPermModalBusy, loadPermissionsForActiveSession, showError],
+  );
+
+  const handleForwardMessageToMiniApp = useCallback(
+    (msg: MessageDto) => {
+      const seq = ++forwardedMiniAppSeqRef.current;
+      setForwardedToMiniApp({
+        seq,
+        message: {
+          msg_id: msg.msg_id,
+          thread_id: msg.thread_id,
+          sender_id: msg.sender_id,
+          sender_name: msg.sender_name,
+          text: msg.text,
+          ts: msg.ts,
+          msg_type: msg.msg_type,
+          attachment_name: msg.attachment_name,
+        },
+      });
+      if (!miniAppSidePanelOpen || !activeMiniAppSessionRef.current) {
+        const preferred =
+          miniAppsRef.current.find(
+            (a) => a.enabled && a.app_id === "vn.teza.thread-notes",
+          ) ??
+          miniAppsRef.current.find((a) => a.enabled && a.scope !== "group") ??
+          miniAppsRef.current.find((a) => a.enabled);
+        if (preferred) {
+          void launchMiniAppSessionNow({
+            appId: preferred.app_id,
+            mode: "side-panel",
+          });
+        } else {
+          setMiniAppSidePanelOpen(true);
+        }
+      }
+      showSocialNotice(tRef.current("miniAppMessageForwardedToast"), "info");
+    },
+    [launchMiniAppSessionNow, miniAppSidePanelOpen, showSocialNotice],
+  );
+
+  const handleInstallLocalMiniApp = useCallback(async () => {
+    try {
+      const installed = await bridge.miniappInstallLocal(null);
+      if (!installed) return;
+      await refreshMiniApps();
+      showSocialNotice(
+        tRef.current("miniAppInstalledToast", { name: installed.manifest.name }),
+        "info",
+      );
+    } catch (err) {
+      showError(err);
+    }
+  }, [refreshMiniApps, showError, showSocialNotice]);
+
+  const handleExportSkillMd = useCallback(async () => {
+    try {
+      const saved = await bridge.miniappExportSkillMd(null);
+      if (!saved) return;
+      showSocialNotice(
+        tRef.current("miniAppSkillExportedToast", { path: saved.path || saved.file_name }),
+        "info",
+      );
+    } catch (err) {
+      showError(err);
+    }
+  }, [showError, showSocialNotice]);
+
+  const handleToggleMiniAppEnabled = useCallback(
+    async (appId: string, enabled: boolean) => {
+      try {
+        await bridge.miniappSetEnabled(appId, enabled);
+        await refreshMiniApps();
+        if (!enabled && activeMiniAppSessionRef.current?.app_id === appId) {
+          handleCloseMiniAppSidePanel();
+        }
+      } catch (err) {
+        showError(err);
+      }
+    },
+    [handleCloseMiniAppSidePanel, refreshMiniApps, showError],
+  );
+
+  const handleUninstallMiniApp = useCallback(
+    async (appId: string) => {
+      try {
+        const removed = await bridge.miniappUninstall(appId);
+        if (removed) {
+          if (activeMiniAppSessionRef.current?.app_id === appId) {
+            handleCloseMiniAppSidePanel();
+          }
+          await refreshMiniApps();
+        }
+      } catch (err) {
+        showError(err);
+      }
+    },
+    [handleCloseMiniAppSidePanel, refreshMiniApps, showError],
+  );
+
+  const handleSetGroupMiniAppDriver = useCallback(
+    async (
+      groupId: string,
+      driverKind: MiniAppGroupDriverKind,
+      sharedFolderPath: string,
+      hubUrl: string,
+    ) => {
+      await bridge.miniappGroupSetDriver(groupId, driverKind, sharedFolderPath, hubUrl);
+      await refreshGroupMiniApps(groupId);
+    },
+    [refreshGroupMiniApps],
+  );
+
+  const handleSubmitGroupMiniAppLocal = useCallback(
+    async (groupId: string) => {
+      const binding = await bridge.miniappGroupSubmitLocal(groupId, null);
+      if (binding) {
+        await refreshGroupMiniApps(groupId);
+      }
+    },
+    [refreshGroupMiniApps],
+  );
+
+  const handleInstallGroupBuiltinMiniApp = useCallback(
+    async (groupId: string, appId = "vn.teza.overtime-register") => {
+      await bridge.miniappGroupInstallBuiltin(groupId, appId);
+      await refreshGroupMiniApps(groupId);
+    },
+    [refreshGroupMiniApps],
+  );
+
+  const handleReviewGroupMiniApp = useCallback(
+    async (
+      groupId: string,
+      appId: string,
+      version: string,
+      approve: boolean,
+      rejectReason?: string,
+    ) => {
+      await bridge.miniappGroupReview(groupId, appId, version, approve, rejectReason ?? "");
+      await refreshGroupMiniApps(groupId);
+    },
+    [refreshGroupMiniApps],
+  );
+
+  const handleRemoveGroupMiniApp = useCallback(
+    async (groupId: string, appId: string, version: string) => {
+      await bridge.miniappGroupRemove(groupId, appId, version);
+      if (
+        activeMiniAppSessionRef.current?.app_id === appId &&
+        activeMiniAppSessionRef.current?.group_id === groupId
+      ) {
+        handleCloseMiniAppSidePanel();
+      }
+      await refreshGroupMiniApps(groupId);
+    },
+    [handleCloseMiniAppSidePanel, refreshGroupMiniApps],
+  );
+
+  const handleQuickBuildMiniAppWithAi = useCallback(
+    (groupId?: string, groupTitle?: string) => {
+      const prompt = groupId
+        ? tRef.current("miniAppAiQuickPromptGroup", {
+            group: groupTitle || groupId,
+            groupId,
+          })
+        : tRef.current("miniAppAiQuickPromptPersonal");
+      const sid = activeAiSessionIdRef.current || "default";
+      setAiDraftBySession((prev) => ({
+        ...prev,
+        [sid]: prompt,
+      }));
+      leaveWebApps();
+      setAiChatOpen(true);
+      if (layout.mode === "single") setMobilePane("chat");
+      if (!aiConfigRef.current?.allow_miniapp_builder) {
+        showSocialNotice(tRef.current("miniAppAiBuilderEnableHint"), "warn");
+      }
+    },
+    [layout.mode, leaveWebApps, showSocialNotice],
+  );
+
+  const handleConfirmPostSummarySend = useCallback(
+    async (finalText: string) => {
+      if (!miniAppPostSummaryReq || miniAppPostSummarySending) return;
+      const targetTid = miniAppPostSummaryReq.thread_id || selectedIdRef.current;
+      if (!targetTid) return;
+      setMiniAppPostSummarySending(true);
+      try {
+        await bridge.sendText(targetTid, finalText);
+        setMiniAppPostSummaryReq(null);
+        showSocialNotice(tRef.current("miniAppPostSummarySentToast"), "info");
+      } catch (err) {
+        showError(err);
+      } finally {
+        setMiniAppPostSummarySending(false);
+      }
+    },
+    [miniAppPostSummaryReq, miniAppPostSummarySending, showError, showSocialNotice],
+  );
+
+  const handleInsertPostSummaryToComposer = useCallback(
+    (finalText: string) => {
+      if (!miniAppPostSummaryReq) return;
+      const targetTid = miniAppPostSummaryReq.thread_id || selectedIdRef.current;
+      if (targetTid) {
+        const cur = draftsSnapshotRef.current[targetTid] ?? "";
+        setDraftForThread(targetTid, mergeComposerInsertText(cur, finalText, "append"));
+        setReplyFocusSeq((n) => n + 1);
+      }
+      setMiniAppPostSummaryReq(null);
+      showSocialNotice(tRef.current("miniAppComposerInsertedToast"), "info");
+    },
+    [miniAppPostSummaryReq, setDraftForThread, showSocialNotice],
   );
 
   const handleToggleArchive = async (target: ThreadDto, archived: boolean, silent = false) => {
@@ -10658,6 +11267,7 @@ export default function App() {
             contactCardCandidates={contactCardCandidates}
             mentionMembers={messageMentionCandidates}
             onForward={handleForwardSingle}
+            onSendToMiniApp={handleForwardMessageToMiniApp}
             onTranslate={handleTranslateSingle}
             onHideTranslation={handleHideTranslation}
             onOpenThread={handleOpenReplyThread}
@@ -11556,70 +12166,69 @@ export default function App() {
             </>
           )}
 
-          {webAppsCfg.enabled && (
-            <>
-              <div className="my-1 h-px w-8 shrink-0" style={{ background: "var(--border-subtle)" }} />
-              {(() => {
-                const active = webAppHubOpen || Boolean(activeWebApp);
-                const totalApps = webAppsCfg.items.length;
-                const isTextOnly = railDisplayMode === "text-only";
-                return (
-                  <button
-                    type="button"
-                    title={t("webappHubTitle")}
-                    onClick={() => {
-                      if (activeWebApp) {
-                        void bridge.webappHideAll();
-                      }
-                      setAiChatOpen(false);
-                      setActiveWebAppId(null);
-                      setWebAppHubOpen(true);
-                      if (layout.mode === "single") setMobilePane("chat");
-                    }}
-                    className={`tf-rail-btn ${active ? "tf-rail-btn-active" : ""} relative flex w-full shrink-0 rounded-xl ${
-                      railDisplayMode === "icon-only"
-                        ? "flex-col items-center justify-center py-2.5"
-                        : isTextOnly
-                          ? "flex-row items-center justify-between gap-1 py-2 pl-3 pr-2 text-left text-[12px] font-medium"
-                          : "flex-col items-center justify-center gap-1 py-2 text-xs font-medium"
-                    }`}
+          <div className="my-1 h-px w-8 shrink-0" style={{ background: "var(--border-subtle)" }} />
+          {(() => {
+            const active = webAppHubOpen || Boolean(activeWebApp) || miniAppFullVisible;
+            const enabledMiniAppsCount = miniApps.filter((m) => m.enabled).length;
+            const totalApps = enabledMiniAppsCount + (webAppsCfg.enabled ? webAppsCfg.items.length : 0);
+            const isTextOnly = railDisplayMode === "text-only";
+            return (
+              <button
+                type="button"
+                data-testid="rail-miniapps-btn"
+                title={t("miniAppsHubTitle")}
+                onClick={() => {
+                  if (activeWebApp) {
+                    void bridge.webappHideAll();
+                  }
+                  setAiChatOpen(false);
+                  setActiveWebAppId(null);
+                  setMiniAppFullMode(false);
+                  setWebAppHubOpen(true);
+                  if (layout.mode === "single") setMobilePane("chat");
+                }}
+                className={`tf-rail-btn ${active ? "tf-rail-btn-active" : ""} relative flex w-full shrink-0 rounded-xl ${
+                  railDisplayMode === "icon-only"
+                    ? "flex-col items-center justify-center py-2.5"
+                    : isTextOnly
+                      ? "flex-row items-center justify-between gap-1 py-2 pl-3 pr-2 text-left text-[12px] font-medium"
+                      : "flex-col items-center justify-center gap-1 py-2 text-xs font-medium"
+                }`}
+                style={{
+                  background: active ? "var(--rail-active-bg)" : undefined,
+                  color: active ? "var(--rail-text-active)" : "var(--rail-text)",
+                }}
+              >
+                {!isTextOnly && <Blocks className="h-5 w-5 shrink-0" />}
+                {railDisplayMode !== "icon-only" && (
+                  <span
+                    className={
+                      isTextOnly
+                        ? "min-w-0 flex-1 truncate text-left leading-tight"
+                        : "max-w-full truncate px-0.5"
+                    }
+                  >
+                    {t("webappMenuLabel")}
+                  </span>
+                )}
+                {totalApps > 0 && (
+                  <span
+                    className={
+                      isTextOnly
+                        ? "shrink-0 min-w-[18px] rounded-full px-1.5 py-0.5 text-center text-[10px] font-bold leading-none"
+                        : "absolute right-1 top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
+                    }
                     style={{
-                      background: active ? "var(--rail-active-bg)" : undefined,
-                      color: active ? "var(--rail-text-active)" : "var(--rail-text)",
+                      background: active ? "var(--accent)" : "var(--rail-badge-bg)",
+                      color: active ? "var(--text-on-accent)" : "var(--rail-badge-text)",
                     }}
                   >
-                    {!isTextOnly && <LayoutGrid className="h-5 w-5 shrink-0" />}
-                    {railDisplayMode !== "icon-only" && (
-                      <span
-                        className={
-                          isTextOnly
-                            ? "min-w-0 flex-1 truncate text-left leading-tight"
-                            : "max-w-full truncate px-0.5"
-                        }
-                      >
-                        {t("webappMenuLabel")}
-                      </span>
-                    )}
-                    {totalApps > 0 && (
-                      <span
-                        className={
-                          isTextOnly
-                            ? "shrink-0 min-w-[18px] rounded-full px-1.5 py-0.5 text-center text-[10px] font-bold leading-none"
-                            : "absolute right-1 top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
-                        }
-                        style={{
-                          background: active ? "var(--accent)" : "var(--rail-badge-bg)",
-                          color: active ? "var(--text-on-accent)" : "var(--rail-badge-text)",
-                        }}
-                      >
-                        {totalApps}
-                      </span>
-                    )}
-                  </button>
-                );
-              })()}
-            </>
-          )}
+                    {totalApps}
+                  </span>
+                )}
+              </button>
+            );
+          })()}
         </div>
 
         <div
@@ -11719,15 +12328,101 @@ export default function App() {
             onError={showError}
           />
         </Suspense>
-      ) : webAppsCfg.enabled && webAppHubOpen ? (
+      ) : miniAppFullVisible ? (
+        <Suspense fallback={webAppStageFallback}>
+          <MiniAppSidePanel
+            open
+            fullMode
+            isLocked={effectiveLocked}
+            theme={theme}
+            activeThread={
+              activeThread
+                ? {
+                    threadId: activeThread.id,
+                    title: activeThread.title,
+                    kind: activeThread.kind,
+                  }
+                : null
+            }
+            personalApps={miniApps}
+            groupActiveApps={activeGroupApprovedMiniApps}
+            session={activeMiniAppSession}
+            loading={miniAppSessionLoading}
+            error={miniAppSessionError}
+            permissions={activeMiniAppPermissions}
+            forwardedEvent={forwardedToMiniApp}
+            onSelectApp={(appId, opts) =>
+              void openMiniAppWithPermissionCheck({
+                appId,
+                mode: "full",
+                groupId: opts?.groupId ?? null,
+              })
+            }
+            onReloadSession={handleReloadMiniAppSession}
+            onToggleFullMode={() => setMiniAppFullMode(false)}
+            onOpenHub={() => {
+              setMiniAppFullMode(false);
+              setWebAppHubOpen(true);
+            }}
+            onClose={handleCloseMiniAppSidePanel}
+            onSetPermission={handleSetMiniAppPermission}
+            onPermissionRequired={handleMiniAppPermissionRequired}
+            onRpcError={showError}
+          />
+        </Suspense>
+      ) : webAppHubOpen ? (
         <Suspense fallback={webAppStageFallback}>
           <WebAppHub
             config={webAppsCfg}
             lastActiveId={lastOpenedWebAppId}
             topSlot={aiBackgroundBanner}
+            miniApps={miniApps}
+            miniAppsLoading={miniAppsLoading}
+            activeMiniAppId={activeMiniAppSession?.app_id ?? null}
+            activeGroupId={activeThread?.kind === "group" ? activeThread.id : null}
+            activeGroupTitle={activeThread?.kind === "group" ? activeThread.title : null}
+            canBuildWithAi={Boolean(aiConfig?.enabled)}
             onChangeConfig={handleWebAppsCfgChange}
             onLaunch={handleActivateWebApp}
             onOpenExternal={(url) => void bridge.openExternalUrl(url).catch(showError)}
+            onRefreshMiniApps={() => void refreshMiniApps()}
+            onLaunchMiniApp={(appId, mode) =>
+              void openMiniAppWithPermissionCheck({
+                appId,
+                mode,
+                groupId:
+                  activeThread?.kind === "group" &&
+                  miniApps.find((m) => m.app_id === appId)?.scope === "group"
+                    ? activeThread.id
+                    : null,
+              })
+            }
+            onToggleMiniAppEnabled={handleToggleMiniAppEnabled}
+            onUninstallMiniApp={handleUninstallMiniApp}
+            onInstallLocalMiniApp={handleInstallLocalMiniApp}
+            onExportSkillMd={handleExportSkillMd}
+            onInspectMiniAppPermissions={(manifest, sha256) =>
+              setMiniAppPermModal({
+                manifest,
+                requestedPermissions: manifest.permissions,
+                sha256,
+                threadId: selectedIdRef.current || null,
+                threadTitle: activeThread?.title ?? null,
+              })
+            }
+            onInstallStoreAppToGroup={
+              activeThread?.kind === "group"
+                ? async (appId) => {
+                    try {
+                      await handleInstallGroupBuiltinMiniApp(activeThread.id, appId);
+                      showSocialNotice(t("groupMiniAppOvertimeInstalledNotice"), "info");
+                    } catch (err) {
+                      showError(err);
+                    }
+                  }
+                : undefined
+            }
+            onBuildMiniAppWithAi={() => handleQuickBuildMiniAppWithAi()}
             onCloseToChat={() => {
               setWebAppHubOpen(false);
               if (!selectedIdRef.current) {
@@ -13125,6 +13820,85 @@ export default function App() {
                       </button>
                     </>
                   )}
+                {activeThread.kind === "group" &&
+                  activeGroupApprovedMiniApps.slice(0, 2).map((binding) => {
+                    const isActivePill =
+                      miniAppSidePanelOpen &&
+                      activeMiniAppSession?.app_id === binding.app_id &&
+                      activeMiniAppSession?.group_id === binding.group_id;
+                    return (
+                      <button
+                        key={`hdr-ma-${binding.app_id}-${binding.version}`}
+                        type="button"
+                        data-testid={`chat-header-group-miniapp-${binding.app_id}`}
+                        onClick={() => {
+                          if (isActivePill) {
+                            handleCloseMiniAppSidePanel();
+                          } else {
+                            void openMiniAppWithPermissionCheck({
+                              appId: binding.app_id,
+                              mode: "side-panel",
+                              groupId: binding.group_id,
+                              manifestHint: binding.manifest,
+                              sha256Hint: binding.sha256,
+                            });
+                          }
+                        }}
+                        title={binding.manifest.name}
+                        className="hidden items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-85 md:inline-flex"
+                        style={{
+                          background: isActivePill ? "var(--accent)" : "var(--accent-soft)",
+                          color: isActivePill ? "var(--text-on-accent)" : "var(--accent)",
+                        }}
+                      >
+                        <Blocks className="h-3 w-3 shrink-0" />
+                        <span className="max-w-[120px] truncate">{binding.manifest.name}</span>
+                      </button>
+                    );
+                  })}
+                <button
+                  type="button"
+                  data-testid="chat-header-miniapps-toggle"
+                  onClick={() => {
+                    if (miniAppSidePanelOpen && !miniAppFullMode) {
+                      handleCloseMiniAppSidePanel();
+                    } else {
+                      setMiniAppFullMode(false);
+                      if (layout.autoCompactDrawer) setDrawerOpen(false);
+                      if (!activeMiniAppSessionRef.current) {
+                        const groupFirst = activeGroupApprovedMiniApps[0];
+                        if (groupFirst) {
+                          void openMiniAppWithPermissionCheck({
+                            appId: groupFirst.app_id,
+                            mode: "side-panel",
+                            groupId: groupFirst.group_id,
+                            manifestHint: groupFirst.manifest,
+                            sha256Hint: groupFirst.sha256,
+                          });
+                        } else {
+                          setMiniAppSidePanelOpen(true);
+                        }
+                      } else {
+                        setMiniAppSidePanelOpen(true);
+                      }
+                    }
+                  }}
+                  title={t("miniAppSidePanelToggleTitle")}
+                  aria-label={t("miniAppSidePanelToggleTitle")}
+                  className="rounded-lg p-2 transition hover:opacity-80"
+                  style={{
+                    color:
+                      miniAppSidePanelOpen && !miniAppFullMode
+                        ? "var(--accent)"
+                        : "var(--text-secondary)",
+                    background:
+                      miniAppSidePanelOpen && !miniAppFullMode
+                        ? "var(--accent-soft)"
+                        : "transparent",
+                  }}
+                >
+                  <Blocks className="h-4 w-4" />
+                </button>
                 {aiConfig?.enabled && !relayCfg?.enabled && (
                   <AiSummaryHeaderButton
                     threadId={activeThread.id}
@@ -13910,6 +14684,51 @@ export default function App() {
         )}
       </main>
 
+      {/* Mini App Side Panel beside the chat view (HTML flex layout — zero WebView2 Z-order bugs) */}
+      {miniAppSidePanelOpen && !miniAppFullMode && !aiChatOpen && (
+        <Suspense fallback={null}>
+          <MiniAppSidePanel
+            open
+            fullMode={false}
+            isLocked={effectiveLocked}
+            theme={theme}
+            activeThread={
+              activeThread
+                ? {
+                    threadId: activeThread.id,
+                    title: activeThread.title,
+                    kind: activeThread.kind,
+                  }
+                : null
+            }
+            personalApps={miniApps}
+            groupActiveApps={activeGroupApprovedMiniApps}
+            session={activeMiniAppSession}
+            loading={miniAppSessionLoading}
+            error={miniAppSessionError}
+            permissions={activeMiniAppPermissions}
+            forwardedEvent={forwardedToMiniApp}
+            onSelectApp={(appId, opts) =>
+              void openMiniAppWithPermissionCheck({
+                appId,
+                mode: "side-panel",
+                groupId: opts?.groupId ?? null,
+              })
+            }
+            onReloadSession={handleReloadMiniAppSession}
+            onToggleFullMode={() => setMiniAppFullMode(true)}
+            onOpenHub={() => {
+              setMiniAppFullMode(false);
+              setWebAppHubOpen(true);
+            }}
+            onClose={handleCloseMiniAppSidePanel}
+            onSetPermission={handleSetMiniAppPermission}
+            onPermissionRequired={handleMiniAppPermissionRequired}
+            onRpcError={showError}
+          />
+        </Suspense>
+      )}
+
       {/* Right Info Drawer */}
       {drawerOpen && activeThread && !aiChatOpen && (
         <>
@@ -14509,7 +15328,6 @@ export default function App() {
                     activeThreadDetails.admin_ids ?? [],
                     activeThreadDetails.settings ?? null,
                   );
-                  if (!drawerPerms.canEditInfo && !drawerPerms.isLeaderOrDeputy) return null;
                   return (
                     <div className="mt-3">
                       <Suspense fallback={null}>
@@ -14530,6 +15348,43 @@ export default function App() {
                           onDisableLink={handleDisableGroupLink}
                           onCopyLink={copyTextReliable}
                           labels={groupAdminLabels}
+                          miniAppOverview={
+                            groupMiniAppOverview?.group_id === activeThread.id
+                              ? groupMiniAppOverview
+                              : null
+                          }
+                          miniAppsLoading={groupMiniAppsLoading}
+                          onRefreshMiniApps={refreshGroupMiniApps}
+                          onOpenGroupMiniApp={(gid, binding) =>
+                            void openMiniAppWithPermissionCheck({
+                              appId: binding.app_id,
+                              mode: "side-panel",
+                              groupId: gid,
+                              manifestHint: binding.manifest,
+                              sha256Hint: binding.sha256,
+                            })
+                          }
+                          onPreviewGroupMiniApp={(gid, binding) =>
+                            void launchMiniAppSessionNow({
+                              appId: binding.app_id,
+                              mode: "side-panel",
+                              groupId: gid,
+                              sandboxPreview: true,
+                            })
+                          }
+                          onSetMiniAppDriver={handleSetGroupMiniAppDriver}
+                          onPickSharedFolder={() =>
+                            bridge.aiPickAllowedRootDir(t("groupMiniAppPickSharedFolderTitle"))
+                          }
+                          onSubmitGroupMiniAppLocal={handleSubmitGroupMiniAppLocal}
+                          onInstallBuiltinOvertime={(gid) =>
+                            handleInstallGroupBuiltinMiniApp(gid, "vn.teza.overtime-register")
+                          }
+                          onReviewGroupMiniApp={handleReviewGroupMiniApp}
+                          onRemoveGroupMiniApp={handleRemoveGroupMiniApp}
+                          onQuickBuildMiniAppWithAi={(gid, title) =>
+                            handleQuickBuildMiniAppWithAi(gid, title)
+                          }
                         />
                       </Suspense>
                     </div>
@@ -16266,6 +17121,39 @@ export default function App() {
         </div>
       )}
       </div>
+
+      <Suspense fallback={null}>
+        <MiniAppPermissionModal
+          open={Boolean(miniAppPermModal)}
+          manifest={miniAppPermModal?.manifest ?? null}
+          requestedPermissions={miniAppPermModal?.requestedPermissions ?? []}
+          sha256={miniAppPermModal?.sha256}
+          threadTitle={miniAppPermModal?.threadTitle ?? null}
+          busy={miniAppPermModalBusy}
+          onAllowGlobal={() => void handleResolveMiniAppPermModal("allow", false)}
+          onAllowForThread={
+            miniAppPermModal?.threadId
+              ? () => void handleResolveMiniAppPermModal("allow", true)
+              : undefined
+          }
+          onDeny={() => void handleResolveMiniAppPermModal("deny", false)}
+        />
+        <MiniAppPostSummaryModal
+          request={miniAppPostSummaryReq}
+          targetThreadTitle={
+            (miniAppPostSummaryReq
+              ? threads.find((th) => th.id === miniAppPostSummaryReq.thread_id)?.title
+              : null) ||
+            activeThread?.title ||
+            miniAppPostSummaryReq?.thread_id ||
+            ""
+          }
+          sending={miniAppPostSummarySending}
+          onConfirmSend={(finalText) => void handleConfirmPostSummarySend(finalText)}
+          onInsertToComposer={handleInsertPostSummaryToComposer}
+          onCancel={() => setMiniAppPostSummaryReq(null)}
+        />
+      </Suspense>
 
       <PasscodeLockScreen
         open={effectiveLocked}

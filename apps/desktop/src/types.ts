@@ -885,12 +885,14 @@ export interface AiConfigDto extends Omit<AutomationAiConfigDto, "backend"> {
   backend: AiBackendKind;
   antigravity_path?: string;
   antigravity_effort?: string;
+  allow_miniapp_builder?: boolean;
 }
 
 export interface AiConfigUpdateDto extends Omit<AutomationAiConfigUpdateDto, "backend"> {
   backend?: AiBackendKind;
   antigravity_path?: string;
   antigravity_effort?: string;
+  allow_miniapp_builder?: boolean;
 }
 
 export interface AiInstallZeroClawResponseDto {
@@ -1019,3 +1021,149 @@ export type {
   DraftTranslationResultDto,
   DraftTranslationResultDto as DraftTranslationResult,
 } from "./utils/draftTranslate";
+
+// ==================== Teza Mini Apps (Phase 1 + Phase 2) ====================
+
+export type MiniAppScope = "personal" | "group" | "both";
+export type MiniAppPlacement = "side-panel" | "full";
+export type MiniAppPermissionDecision = "allow" | "deny" | "prompt" | "ask";
+export type MiniAppGroupBindingStatus = "pending" | "approved" | "rejected" | "revoked";
+export type MiniAppGroupDriverKind = "zalo_native" | "shared_folder" | "hub" | "teza_hub";
+
+export interface MiniAppManifestDto {
+  schemaVersion: number;
+  id: string;
+  name: string;
+  version: string;
+  author: string;
+  description: string;
+  scope: MiniAppScope;
+  placements: MiniAppPlacement[];
+  entry: string;
+  icon?: string;
+  permissions: string[];
+  networkAllowlist: string[];
+}
+
+export interface MiniAppInstallDto {
+  app_id: string;
+  version: string;
+  sha256: string;
+  scope: MiniAppScope;
+  source: "builtin" | "local" | "store" | "ai_draft" | string;
+  manifest: MiniAppManifestDto;
+  enabled: boolean;
+  installed_at: number;
+  updated_at: number;
+  is_builtin?: boolean;
+}
+
+export interface MiniAppPermissionDto {
+  app_id: string;
+  thread_id: string;
+  permission: string;
+  decision: MiniAppPermissionDecision;
+  updated_at: number;
+}
+
+export interface MiniAppSessionDto {
+  session_id: string;
+  app_id: string;
+  entry_url: string;
+  channel_token: string;
+  is_sandbox_preview: boolean;
+  draft_id?: string | null;
+  thread_id?: string | null;
+  group_id?: string | null;
+  manifest: MiniAppManifestDto;
+}
+
+export interface MiniAppOpenSessionInput {
+  appId: string;
+  threadId?: string | null;
+  groupId?: string | null;
+  draftId?: string | null;
+  sandboxPreview?: boolean;
+}
+
+export interface MiniAppGroupDriverConfigDto {
+  group_id: string;
+  driver_kind: MiniAppGroupDriverKind;
+  shared_folder_path: string;
+  hub_url: string;
+  updated_at: number;
+}
+
+export interface MiniAppGroupBindingDto {
+  group_id: string;
+  app_id: string;
+  version: string;
+  sha256: string;
+  status: MiniAppGroupBindingStatus;
+  submitted_by: string;
+  submitted_by_name?: string;
+  approved_by: string;
+  reject_reason: string;
+  manifest: MiniAppManifestDto;
+  package_path?: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface MiniAppGroupOverviewDto {
+  group_id: string;
+  driver: MiniAppGroupDriverConfigDto;
+  bindings: MiniAppGroupBindingDto[];
+}
+
+export interface MiniAppRpcErrorDto {
+  code: string;
+  message: string;
+  permission?: string;
+}
+
+export interface MiniAppRpcResponseDto {
+  ok: boolean;
+  result?: unknown;
+  error?: MiniAppRpcErrorDto;
+}
+
+export interface MiniAppPreviewDraftEvent {
+  draft_id: string;
+  app_id?: string;
+  name?: string;
+  thread_id?: string | null;
+  group_id?: string | null;
+}
+
+export interface MiniAppComposerInsertEvent {
+  app_id: string;
+  thread_id?: string | null;
+  text: string;
+  mode?: "append" | "replace";
+}
+
+export interface MiniAppChatPostSummaryEvent {
+  request_id: string;
+  app_id: string;
+  app_name: string;
+  thread_id: string;
+  text: string;
+}
+
+export interface MiniAppToastEvent {
+  app_id?: string;
+  message: string;
+  tone?: "info" | "success" | "warn" | "error";
+}
+
+export interface MiniAppForwardedMessagePayload {
+  msg_id: string;
+  thread_id: string;
+  sender_id: string;
+  sender_name: string;
+  text: string;
+  ts: number;
+  msg_type?: string;
+  attachment_name?: string | null;
+}

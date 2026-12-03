@@ -3873,6 +3873,81 @@ export function AiChatPanel({
                       </div>
                     )}
 
+                    {detailView.kind === "miniapp_install" && (
+                      <div
+                        className="space-y-2 rounded-xl p-2.5 text-xs"
+                        style={{
+                          background: "var(--bg-stage)",
+                          border:
+                            detailView.networkAllowlist.length > 0
+                              ? "1px solid rgba(239, 68, 68, 0.5)"
+                              : "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="font-semibold">
+                            {detailView.appName || detailView.appId || detailView.draftId || "Mini App"}
+                            {detailView.version ? ` · v${detailView.version}` : ""}
+                          </span>
+                          {detailView.groupName || detailView.groupId ? (
+                            <span
+                              className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                              style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                            >
+                              {detailView.groupName || detailView.groupId}
+                            </span>
+                          ) : null}
+                        </div>
+                        {detailView.appId && (
+                          <div className="font-mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                            ID: {detailView.appId}
+                            {detailView.sha256 ? ` · SHA-256: ${detailView.sha256.slice(0, 12)}…` : ""}
+                          </div>
+                        )}
+                        {detailView.networkAllowlist.length > 0 && (
+                          <div
+                            className="space-y-1 rounded-lg p-2 text-[11px]"
+                            style={{
+                              background: "var(--danger-bg)",
+                              color: "var(--danger-text)",
+                            }}
+                          >
+                            <div className="flex items-center gap-1 font-bold">
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                              <span>{tr("miniAppPermNetworkWarningTitle", "Cảnh báo truy cập mạng ngoài")}</span>
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {detailView.networkAllowlist.map((d) => (
+                                <code
+                                  key={d}
+                                  className="rounded bg-black/20 px-1.5 py-0.5 font-mono text-[10.5px]"
+                                >
+                                  {d}
+                                </code>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        {detailView.permissions.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {detailView.permissions.map((perm) => (
+                              <span
+                                key={perm}
+                                className="rounded-md px-1.5 py-0.5 font-mono text-[10.5px]"
+                                style={{
+                                  background: "var(--bg-sidebar)",
+                                  border: "1px solid var(--border-subtle)",
+                                  color: "var(--text-secondary)",
+                                }}
+                              >
+                                {perm}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {detailView.kind === "generic" && detailView.entries.length > 0 && (
                       <div
                         className="max-h-32 space-y-1 overflow-auto rounded-xl p-2.5 text-[11.5px]"
