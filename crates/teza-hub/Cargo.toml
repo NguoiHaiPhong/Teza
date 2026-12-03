@@ -1,0 +1,35 @@
+# TODO(wave3-merge): remove [workspace] when added to root Cargo.toml members
+[workspace]
+
+[package]
+name = "teza-hub"
+version = "0.13.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Standalone Teza Mini Apps Hub server (Store, Group Approval & realtime GroupDB)"
+
+[lib]
+name = "teza_hub"
+path = "src/lib.rs"
+
+[[bin]]
+name = "teza-hub"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = { version = "0.3", features = ["std"] }
+minisign-verify = "0.3"
+rusqlite = { version = "0.32", default-features = false, features = ["in_gecko"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+teza-sqlite3mc = { path = "../teza-sqlite3mc" }
+tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "time", "net", "io-util", "sync", "signal"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
+tracing = "0.1"
