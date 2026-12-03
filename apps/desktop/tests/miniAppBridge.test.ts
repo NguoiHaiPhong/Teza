@@ -18,8 +18,11 @@ import {
   canTransitionGroupBinding,
   categorizeMiniAppPermission,
   clampMiniAppSidePanelWidth,
+  compareSemver,
+  detectPermissionEscalation,
   escapeCsvCell,
   escapeInlineScriptJson,
+  formatHubChallengeMessage,
   generateUtf8BomCsv,
   getGroupBindingStatusTone,
   getMissingSensitivePermissions,
@@ -28,10 +31,13 @@ import {
   isMiniAppPermissionDeclared,
   isMiniAppPermissionGranted,
   isSensitiveMiniAppPermission,
+  isStoreUpdateAvailable,
   isTrustedMiniAppIframeSource,
   isUserGroupAdmin,
+  isValidMinisignPublicKey,
   mergeComposerInsertText,
   normalizeGroupBindingStatus,
+  normalizeStoreSourceUrl,
   partitionGroupBindings,
   sanitizeCsvFilename,
   validateMiniAppRpcRequest,
@@ -544,4 +550,89 @@ test("escapeInlineScriptJson and buildMiniAppDemoSrcDoc prevent script tag break
   const scriptMatches = srcDoc.match(/<\/script>/gi) ?? [];
   assert.equal(scriptMatches.length, 1, "srcDoc must contain only the single closing </script> tag");
   assert.equal(srcDoc.includes("<!--"), false);
+});
+
+test("Store SemVer comparison and update availability handle release and prerelease versions", () => {
+  assert.equal(compareSemver("1.0.0", "1.0.0"), 0);
+  assert.ok(compareSemver("1.2.0", "1.1.9") > 0);
+  assert.ok(compareSemver("2.0.0", "1.99.99") > 0);
+  assert.ok(compareSemver("1.0.0", "1.0.0-beta.1") > 0);
+  assert.ok(compareSemver("1.0.0-beta.2", "1.0.0-beta.1") > 0);
+  assert.ok(compareSemver("1.0.0-alpha.1", "1.0.0-beta.1") < 0);
+
+  assert.equal(isStoreUpdateAvailable("1.0.0", "1.0.1"), true);
+  assert.equal(isStoreUpdateAvailable("1.1.0", "1.1.0"), false);
+  assert.equal(isStoreUpdateAvailable("1.2.0", "1.1.9"), false);
+  assert.equal(isStoreUpdateAvailable(null, "1.0.0"), false);
+});
+
+test("detectPermissionEscalation flags newly added sensitive permissions and networkAllowlist entries", () => {
+  const base = {
+    permissions: ["theme:read", "storage:local", "group:info"],
+    networkAllowlist: ["https://api.company.com/"],
+  };
+
+  // Fresh install (no previous manifest) -> no escalation prompt
+  assert.deepEqual(detectPermissionEscalation(null, base), {
+    requiresReapproval: false,
+    addedPermissions: [],
+    addedSensitivePermissions: [],
+    addedNetworkAllowlist: [],
+  });
+
+  // Adding only basic permissions + same allowlist (case/slash normalized) -> safe silent upgrade
+  const basicUpgrade = detectPermissionEscalation(base, {
+    permissions: ["theme:read", "storage:local", "group:info", "ui:toast", "ui:export_csv"],
+    networkAllowlist: ["HTTPS://API.COMPANY.COM"],
+  });
+  assert.equal(basicUpgrade.requiresReapproval, false);
+  assert.deepEqual(basicUpgrade.addedPermissions, ["ui:toast", "ui:export_csv"]);
+  assert.deepEqual(basicUpgrade.addedSensitivePermissions, []);
+  assert.deepEqual(basicUpgrade.addedNetworkAllowlist, []);
+
+  // Adding sensitive permission -> requires re-approval
+  const sensUpgrade = detectPermissionEscalation(base, {
+    permissions: ["theme:read", "storage:local", "group:info", "messages:read_recent"],
+    networkAllowlist: ["https://api.company.com"],
+  });
+  assert.equal(sensUpgrade.requiresReapproval, true);
+  assert.deepEqual(sensUpgrade.addedSensitivePermissions, ["messages:read_recent"]);
+  assert.deepEqual(sensUpgrade.addedNetworkAllowlist, []);
+
+  // Adding a new external network domain -> requires re-approval
+  const netUpgrade = detectPermissionEscalation(base, {
+    permissions: ["theme:read", "storage:local", "group:info", "net:fetch"],
+    networkAllowlist: ["https://api.company.com", "https://analytics.external.example"],
+  });
+  assert.equal(netUpgrade.requiresReapproval, true);
+  assert.deepEqual(netUpgrade.addedSensitivePermissions, ["net:fetch"]);
+  assert.deepEqual(netUpgrade.addedNetworkAllowlist, ["https://analytics.external.example"]);
+});
+
+test("Store source URL, Minisign public key, and Hub challenge validators enforce hygiene", () => {
+  assert.equal(
+    normalizeStoreSourceUrl("https://store.company.vn/registry.json"),
+    "https://store.company.vn/registry.json",
+  );
+  assert.equal(normalizeStoreSourceUrl("http://192.168.1.10:8080/reg.json"), "http://192.168.1.10:8080/reg.json");
+  assert.equal(normalizeStoreSourceUrl("javascript:alert(1)"), null);
+  assert.equal(normalizeStoreSourceUrl("file:///C:/Windows/win.ini"), null);
+  assert.equal(normalizeStoreSourceUrl("   "), null);
+
+  assert.equal(isValidMinisignPublicKey(""), true);
+  assert.equal(
+    isValidMinisignPublicKey("RWT1kTezaOfficialDemoPublicKeyPlaceholder0000000000000000"),
+    true,
+  );
+  assert.equal(
+    isValidMinisignPublicKey(
+      "untrusted comment: company key\nRWT1kTezaOfficialDemoPublicKeyPlaceholder0000000000000000",
+    ),
+    true,
+  );
+  assert.equal(isValidMinisignPublicKey("not-a-minisign-key"), false);
+  assert.equal(isValidMinisignPublicKey("RWshort"), false);
+
+  assert.equal(formatHubChallengeMessage("  TEZA-VERIFY-9912  "), "TEZA-VERIFY-9912");
+  assert.equal(formatHubChallengeMessage("   "), "");
 });

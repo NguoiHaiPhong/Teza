@@ -24,6 +24,7 @@ import {
   FolderOpen,
   FolderUp,
   Globe,
+  KeyRound,
   Link2,
   Link2Off,
   Loader2,
@@ -31,20 +32,31 @@ import {
   Pencil,
   RefreshCw,
   Save,
+  Send,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Trash2,
   UserCheck,
+  Wand2,
+  Wifi,
+  WifiOff,
   X,
 } from "lucide-react";
+import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
 import type {
   MiniAppGroupBindingDto,
   MiniAppGroupDriverKind,
   MiniAppGroupOverviewDto,
+  MiniAppHubChallengeDto,
+  MiniAppHubStatusDto,
+  MiniAppHubVerifyResultDto,
 } from "../types";
 import {
+  formatHubChallengeMessage,
   hasNetworkAccess,
+  normalizeStoreSourceUrl,
   partitionGroupBindings,
   shortSha256,
 } from "../utils/miniAppBridge";
@@ -265,6 +277,8 @@ export interface GroupAdminPanelProps {
   ) => Promise<void>;
   onRemoveGroupMiniApp?: (groupId: string, appId: string, version: string) => Promise<void>;
   onQuickBuildMiniAppWithAi?: (groupId: string, groupTitle: string) => void;
+  onQuickBuildMiniAppFromTemplate?: (groupId: string, groupTitle: string) => void;
+  onPostHubChallengeToGroup?: (groupId: string, challengeMessage: string) => Promise<void>;
 }
 
 type ToggleableSettingKey = Exclude<keyof GroupAdminSettings, "lock_view_member">;
@@ -460,6 +474,8 @@ export function GroupAdminPanel({
   onReviewGroupMiniApp,
   onRemoveGroupMiniApp,
   onQuickBuildMiniAppWithAi,
+  onQuickBuildMiniAppFromTemplate,
+  onPostHubChallengeToGroup,
 }: GroupAdminPanelProps) {
   const { t } = useI18n();
   const l = useMemo<GroupAdminLabels>(
@@ -550,6 +566,20 @@ export function GroupAdminPanel({
   const [rejectingKey, setRejectingKey] = useState<string | null>(null);
   const [rejectReasonDraft, setRejectReasonDraft] = useState("");
   const [miniAppNotice, setMiniAppNotice] = useState<NoticeState | null>(null);
+
+  // Phase 4: Teza Hub setup & Challenge-Response state
+  const [hubTokenDraft, setHubTokenDraft] = useState("");
+  const [savingHubToken, setSavingHubToken] = useState(false);
+  const [hubHasToken, setHubHasToken] = useState<boolean | null>(null);
+  const [hubStatus, setHubStatus] = useState<MiniAppHubStatusDto | null>(null);
+  const [checkingHubStatus, setCheckingHubStatus] = useState(false);
+  const [hubChallenge, setHubChallenge] = useState<MiniAppHubChallengeDto | null>(null);
+  const [startingChallenge, setStartingChallenge] = useState(false);
+  const [postingChallenge, setPostingChallenge] = useState(false);
+  const [verifyingChallenge, setVerifyingChallenge] = useState(false);
+  const [hubVerifyResult, setHubVerifyResult] = useState<MiniAppHubVerifyResultDto | null>(null);
+  const [challengeCopied, setChallengeCopied] = useState(false);
+  const [hubNotice, setHubNotice] = useState<NoticeState | null>(null);
 
   useEffect(() => {
     if (!hasAdminControls && hasMiniAppSupport) {
@@ -647,6 +677,18 @@ export function GroupAdminPanel({
     setRejectingKey(null);
     setRejectReasonDraft("");
     setMiniAppNotice(null);
+    setHubTokenDraft("");
+    setSavingHubToken(false);
+    setHubHasToken(null);
+    setHubStatus(null);
+    setCheckingHubStatus(false);
+    setHubChallenge(null);
+    setStartingChallenge(false);
+    setPostingChallenge(false);
+    setVerifyingChallenge(false);
+    setHubVerifyResult(null);
+    setChallengeCopied(false);
+    setHubNotice(null);
     // Intentionally reset on groupId switch; latest groupTitle/settings are captured at switch time.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [groupId, clearCopyTimer]);
@@ -1170,6 +1212,198 @@ export function GroupAdminPanel({
     }
   };
 
+  const resolveValidHubUrl = (): string | null => {
+    const clean = normalizeStoreSourceUrl(hubUrl);
+    if (!clean) {
+      setHubNotice({ tone: "error", text: t("groupMiniAppHubUrlInvalid") });
+      return null;
+    }
+    return clean.replace(/\/+$/, "");
+  };
+
+  const handleSaveHubToken = async (tokenOverride?: string) => {
+    if (isLocked || savingHubToken) return;
+    const cleanUrl = resolveValidHubUrl();
+    if (!cleanUrl) return;
+    const rawToken = tokenOverride !== undefined ? tokenOverride : hubTokenDraft;
+    const cleanToken = rawToken.trim();
+    if (tokenOverride === undefined && !cleanToken) {
+      setHubNotice({ tone: "error", text: t("groupMiniAppHubTokenEmptyErr") });
+      return;
+    }
+    const targetGid = groupId;
+    setSavingHubToken(true);
+    setHubNotice(null);
+    try {
+      const res = await bridge.miniappHubSaveToken({ hubUrl: cleanUrl, token: cleanToken });
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGid) return;
+      setHubTokenDraft("");
+      setHubHasToken(res.has_token);
+      setHubStatus((prev) => (prev ? { ...prev, has_token: res.has_token } : prev));
+      setHubNotice({
+        tone: "success",
+        text: res.has_token
+          ? t("groupMiniAppHubTokenSavedNotice")
+          : t("groupMiniAppHubTokenClearedNotice"),
+      });
+    } catch (err) {
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGid) return;
+      setHubNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, t("groupMiniAppActionError")),
+      });
+    } finally {
+      if (mountedRef.current && activeGroupIdRef.current === targetGid) {
+        setSavingHubToken(false);
+      }
+    }
+  };
+
+  const handleCheckHubStatus = async () => {
+    if (isLocked || checkingHubStatus) return;
+    const cleanUrl = resolveValidHubUrl();
+    if (!cleanUrl) return;
+    const targetGid = groupId;
+    setCheckingHubStatus(true);
+    setHubNotice(null);
+    try {
+      const status = await bridge.miniappHubStatus({ hubUrl: cleanUrl });
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGid) return;
+      setHubStatus(status);
+      setHubHasToken(status.has_token);
+    } catch (err) {
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGid) return;
+      setHubStatus({
+        hub_url: cleanUrl,
+        has_token: Boolean(hubHasToken),
+        reachable: false,
+        auth_mode: "unknown",
+        e2ee_required: false,
+        error: formatErrorMessage(err, l, t("groupMiniAppActionError")),
+      });
+    } finally {
+      if (mountedRef.current && activeGroupIdRef.current === targetGid) {
+        setCheckingHubStatus(false);
+      }
+    }
+  };
+
+  const handleStartHubChallenge = async () => {
+    if (isLocked || startingChallenge) return;
+    const cleanUrl = resolveValidHubUrl();
+    if (!cleanUrl) return;
+    const targetGid = groupId;
+    setStartingChallenge(true);
+    setHubNotice(null);
+    setHubVerifyResult(null);
+    setChallengeCopied(false);
+    try {
+      const challenge = await bridge.miniappHubStartChallenge({
+        hubUrl: cleanUrl,
+        groupId: targetGid,
+      });
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGid) return;
+      setHubChallenge(challenge);
+      setHubNotice({ tone: "warn", text: t("groupMiniAppHubChallengeStartedNotice") });
+    } catch (err) {
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGid) return;
+      setHubNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, t("groupMiniAppActionError")),
+      });
+    } finally {
+      if (mountedRef.current && activeGroupIdRef.current === targetGid) {
+        setStartingChallenge(false);
+      }
+    }
+  };
+
+  const handleCopyChallengeCode = async () => {
+    if (!hubChallenge) return;
+    const text = formatHubChallengeMessage(hubChallenge.challenge_code);
+    if (!text) return;
+    try {
+      if (onCopyLink) {
+        await onCopyLink(text);
+      } else if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else if (!fallbackCopyText(text)) {
+        throw new Error("copy_failed");
+      }
+      setChallengeCopied(true);
+      window.setTimeout(() => {
+        if (mountedRef.current) setChallengeCopied(false);
+      }, COPIED_FEEDBACK_MS);
+    } catch {
+      setHubNotice({ tone: "error", text: l.linkCopyError });
+    }
+  };
+
+  const handlePostChallengeCode = async () => {
+    if (!hubChallenge || !onPostHubChallengeToGroup || isLocked || postingChallenge) return;
+    const text = formatHubChallengeMessage(hubChallenge.challenge_code);
+    if (!text) return;
+    const targetGid = groupId;
+    setPostingChallenge(true);
+    setHubNotice(null);
+    try {
+      await onPostHubChallengeToGroup(targetGid, text);
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGid) return;
+      setHubNotice({ tone: "success", text: t("groupMiniAppHubChallengePostedNotice") });
+    } catch (err) {
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGid) return;
+      setHubNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, t("groupMiniAppActionError")),
+      });
+    } finally {
+      if (mountedRef.current && activeGroupIdRef.current === targetGid) {
+        setPostingChallenge(false);
+      }
+    }
+  };
+
+  const handleVerifyHubChallenge = async () => {
+    if (!hubChallenge || isLocked || verifyingChallenge) return;
+    const cleanUrl = resolveValidHubUrl();
+    if (!cleanUrl) return;
+    const targetGid = groupId;
+    setVerifyingChallenge(true);
+    setHubNotice(null);
+    try {
+      const result = await bridge.miniappHubVerifyChallenge({
+        hubUrl: cleanUrl,
+        groupId: targetGid,
+        challengeCode: hubChallenge.challenge_code,
+      });
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGid) return;
+      setHubVerifyResult(result);
+      if (result.verified) {
+        setHubNotice({
+          tone: "success",
+          text: t("groupMiniAppHubChallengeVerifiedNotice", {
+            uid: result.verified_owner_uid || "owner",
+          }),
+        });
+      } else {
+        setHubNotice({
+          tone: "error",
+          text: t("groupMiniAppHubChallengeVerifyFailed"),
+        });
+      }
+    } catch (err) {
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGid) return;
+      setHubNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, t("groupMiniAppHubChallengeVerifyFailed")),
+      });
+    } finally {
+      if (mountedRef.current && activeGroupIdRef.current === targetGid) {
+        setVerifyingChallenge(false);
+      }
+    }
+  };
+
   const handlePickDriverFolder = async () => {
     if (!onPickSharedFolder || isLocked) return;
     try {
@@ -1432,6 +1666,23 @@ export function GroupAdminPanel({
                       <Blocks className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
                     )}
                     <span className="truncate">{t("groupMiniAppInstallOvertimeBtn")}</span>
+                  </button>
+                )}
+                {onQuickBuildMiniAppFromTemplate && (
+                  <button
+                    type="button"
+                    data-testid="group-miniapps-quick-template-btn"
+                    disabled={isLocked}
+                    onClick={() => onQuickBuildMiniAppFromTemplate(groupId, groupTitle)}
+                    className="hover-menu flex w-full items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11.5px] font-semibold disabled:opacity-50"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--accent)",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    <Wand2 className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{t("miniAppQuickBuilderBtn")}</span>
                   </button>
                 )}
                 {onQuickBuildMiniAppWithAi && (
@@ -1872,17 +2123,326 @@ export function GroupAdminPanel({
                 )}
 
                 {(driverKind === "hub" || driverKind === "teza_hub") && (
-                  <input
-                    type="text"
-                    value={hubUrl}
-                    onChange={(e) => setHubUrl(e.target.value)}
-                    placeholder={t("groupMiniAppHubUrlPlaceholder")}
-                    className="w-full rounded-lg px-2 py-1.5 font-mono text-[11px] outline-none"
+                  <div
+                    data-testid="group-miniapps-hub-config"
+                    className="space-y-2 rounded-xl p-2.5"
                     style={{
                       background: "var(--bg-sidebar)",
                       border: "1px solid var(--border-subtle)",
                     }}
-                  />
+                  >
+                    {/* Hub URL input + live connection check */}
+                    <div className="space-y-1">
+                      <label
+                        className="text-[10.5px] font-semibold"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {t("groupMiniAppHubUrlLabel")}
+                      </label>
+                      <input
+                        type="text"
+                        data-testid="group-miniapps-hub-url-input"
+                        value={hubUrl}
+                        onChange={(e) => {
+                          setHubUrl(e.target.value);
+                          setHubStatus(null);
+                          setHubChallenge(null);
+                          setHubVerifyResult(null);
+                          setHubNotice(null);
+                        }}
+                        placeholder={t("groupMiniAppHubUrlPlaceholder")}
+                        className="w-full rounded-lg px-2 py-1.5 font-mono text-[11px] outline-none"
+                        style={{
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      />
+                    </div>
+
+                    {/* Write-only masked Bearer token save form */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <label
+                          className="flex items-center gap-1 text-[10.5px] font-semibold"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          <KeyRound className="h-3 w-3" style={{ color: "var(--accent)" }} />
+                          <span>{t("groupMiniAppHubTokenLabel")}</span>
+                        </label>
+                        {(hubHasToken || hubStatus?.has_token) && (
+                          <span
+                            className="rounded-full px-1.5 py-0.5 text-[9.5px] font-bold"
+                            style={{
+                              background: "rgba(34, 197, 94, 0.16)",
+                              color: "var(--status-success-text)",
+                            }}
+                          >
+                            {t("groupMiniAppHubTokenStoredBadge")}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          data-testid="group-miniapps-hub-token-input"
+                          value={hubTokenDraft}
+                          onChange={(e) => {
+                            setHubTokenDraft(e.target.value);
+                            setHubNotice(null);
+                          }}
+                          placeholder={
+                            hubHasToken || hubStatus?.has_token
+                              ? t("groupMiniAppHubTokenReplacePlaceholder")
+                              : t("groupMiniAppHubTokenPlaceholder")
+                          }
+                          className="min-w-0 flex-1 rounded-lg px-2 py-1.5 font-mono text-[11px] outline-none"
+                          style={{
+                            background: "var(--bg-surface)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        />
+                        <button
+                          type="button"
+                          data-testid="group-miniapps-hub-token-save-btn"
+                          disabled={isLocked || savingHubToken || !hubUrl.trim()}
+                          onClick={() => void handleSaveHubToken()}
+                          className="hover-menu shrink-0 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                          style={{
+                            background: "var(--accent-soft)",
+                            color: "var(--accent)",
+                          }}
+                        >
+                          {savingHubToken ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            t("groupMiniAppHubTokenSaveBtn")
+                          )}
+                        </button>
+                        {(hubHasToken || hubStatus?.has_token) && (
+                          <button
+                            type="button"
+                            disabled={isLocked || savingHubToken}
+                            onClick={() => void handleSaveHubToken("")}
+                            title={t("groupMiniAppHubTokenClearBtn")}
+                            className="hover-menu shrink-0 rounded-lg p-1.5 disabled:opacity-50"
+                            style={{ color: "var(--danger-text)" }}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Live Connection Check + Status Pill */}
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        data-testid="group-miniapps-hub-check-btn"
+                        disabled={isLocked || checkingHubStatus || !hubUrl.trim()}
+                        onClick={() => void handleCheckHubStatus()}
+                        className="hover-menu flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                        style={{
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        {checkingHubStatus ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Wifi className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                        )}
+                        <span>{t("groupMiniAppHubCheckBtn")}</span>
+                      </button>
+
+                      {hubStatus && (
+                        <div
+                          data-testid="group-miniapps-hub-status-pill"
+                          className="space-y-1 rounded-lg px-2.5 py-1.5 text-[10.5px]"
+                          style={
+                            hubStatus.reachable
+                              ? {
+                                  background: "rgba(34, 197, 94, 0.14)",
+                                  color: "var(--status-success-text)",
+                                }
+                              : {
+                                  background: "var(--danger-bg)",
+                                  color: "var(--danger-text)",
+                                }
+                          }
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1 font-semibold">
+                            <span className="inline-flex items-center gap-1">
+                              {hubStatus.reachable ? (
+                                <Wifi className="h-3 w-3 shrink-0" />
+                              ) : (
+                                <WifiOff className="h-3 w-3 shrink-0" />
+                              )}
+                              <span>
+                                {hubStatus.reachable
+                                  ? t("groupMiniAppHubStatusReachable")
+                                  : t("groupMiniAppHubStatusUnreachable")}
+                              </span>
+                            </span>
+                            {hubStatus.reachable && (
+                              <span className="font-mono text-[10px]">
+                                {hubStatus.auth_mode}
+                                {hubStatus.e2ee_required ? " · E2EE" : ""}
+                              </span>
+                            )}
+                          </div>
+                          {hubStatus.error && (
+                            <div className="break-words opacity-90">{hubStatus.error}</div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 1-Click Group Owner Challenge-Response Verification */}
+                    <div
+                      className="space-y-1.5 border-t pt-2"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold">
+                          <ShieldCheck className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                          <span>{t("groupMiniAppHubChallengeTitle")}</span>
+                        </span>
+                        {hubVerifyResult?.verified && (
+                          <span
+                            className="rounded-full px-1.5 py-0.5 text-[9.5px] font-bold"
+                            style={{
+                              background: "rgba(34, 197, 94, 0.16)",
+                              color: "var(--status-success-text)",
+                            }}
+                          >
+                            {t("groupMiniAppHubVerifiedBadge")}
+                          </span>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        data-testid="group-miniapps-hub-start-challenge-btn"
+                        disabled={isLocked || startingChallenge || !hubUrl.trim()}
+                        onClick={() => void handleStartHubChallenge()}
+                        className="hover-menu flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                        style={{
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        {startingChallenge ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <ShieldCheck className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                        )}
+                        <span>{t("groupMiniAppHubStartChallengeBtn")}</span>
+                      </button>
+
+                      {hubChallenge && (
+                        <div
+                          data-testid="group-miniapps-hub-challenge-box"
+                          className="space-y-1.5 rounded-lg p-2"
+                          style={{
+                            background: "var(--bg-surface)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <div
+                            className="text-[10.5px] leading-snug"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {t("groupMiniAppHubChallengeStepHint")}
+                          </div>
+                          <input
+                            type="text"
+                            readOnly
+                            value={hubChallenge.challenge_code}
+                            onFocus={(e) => e.currentTarget.select()}
+                            onClick={(e) => e.currentTarget.select()}
+                            className="selectable-text w-full rounded px-2 py-1 font-mono text-[11px] font-semibold outline-none"
+                            style={{
+                              background: "var(--bg-sidebar)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          />
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyChallengeCode()}
+                              className="hover-menu inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1 text-[10.5px] font-semibold"
+                              style={{
+                                background: "var(--bg-sidebar)",
+                                border: "1px solid var(--border-subtle)",
+                              }}
+                            >
+                              {challengeCopied ? (
+                                <Check className="h-3 w-3" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                              <span>
+                                {challengeCopied
+                                  ? l.linkCopiedBtn
+                                  : t("groupMiniAppHubCopyCodeBtn")}
+                              </span>
+                            </button>
+                            {onPostHubChallengeToGroup && (
+                              <button
+                                type="button"
+                                disabled={isLocked || postingChallenge}
+                                onClick={() => void handlePostChallengeCode()}
+                                className="hover-menu inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1 text-[10.5px] font-semibold disabled:opacity-50"
+                                style={{
+                                  background: "var(--accent-soft)",
+                                  color: "var(--accent)",
+                                }}
+                              >
+                                {postingChallenge ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Send className="h-3 w-3" />
+                                )}
+                                <span>{t("groupMiniAppHubPostCodeBtn")}</span>
+                              </button>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            data-testid="group-miniapps-hub-verify-challenge-btn"
+                            disabled={isLocked || verifyingChallenge}
+                            onClick={() => void handleVerifyHubChallenge()}
+                            className="tf-btn flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                          >
+                            {verifyingChallenge ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Check className="h-3.5 w-3.5" />
+                            )}
+                            <span>{t("groupMiniAppHubVerifyChallengeBtn")}</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {hubNotice && (
+                      <div
+                        role={hubNotice.tone === "error" ? "alert" : "status"}
+                        className="flex items-start gap-1.5 rounded-lg px-2 py-1.5 text-[11px] leading-snug"
+                        style={getNoticeStyle(hubNotice.tone)}
+                      >
+                        {hubNotice.tone === "error" ? (
+                          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        ) : (
+                          <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        )}
+                        <span className="min-w-0 flex-1 break-words">{hubNotice.text}</span>
+                      </div>
+                    )}
+                  </div>
                 )}
 
                 <button

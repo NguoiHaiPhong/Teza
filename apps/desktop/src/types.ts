@@ -1167,3 +1167,119 @@ export interface MiniAppForwardedMessagePayload {
   msg_type?: string;
   attachment_name?: string | null;
 }
+
+// ==================== Teza Mini Apps (Phases 3, 4 & 5) ====================
+
+export type MiniAppStoreCategory = "personal" | "group" | "hr" | "business" | "utility";
+
+export interface MiniAppStoreSourceDto {
+  id: string;
+  name: string;
+  url: string;
+  public_key: string;
+  official: boolean;
+  enabled: boolean;
+}
+
+export interface MiniAppStoreSourceInput {
+  id?: string;
+  name: string;
+  url: string;
+  public_key?: string;
+  official?: boolean;
+  enabled?: boolean;
+}
+
+export interface MiniAppStoreCatalogItemDto {
+  source_id: string;
+  source_name: string;
+  official: boolean;
+  app_id: string;
+  name: string;
+  version: string;
+  author: string;
+  description: string;
+  category: MiniAppStoreCategory | string;
+  scope: MiniAppScope;
+  placements: MiniAppPlacement[];
+  permissions: string[];
+  network_allowlist: string[];
+  sha256: string;
+  download_url: string;
+  minisign_sig?: string | null;
+  signed: boolean;
+  published_at: number;
+  installed_version?: string | null;
+  update_available: boolean;
+  requires_permission_reapproval: boolean;
+  added_permissions: string[];
+  added_network_allowlist: string[];
+  is_builtin: boolean;
+  manifest: MiniAppManifestDto;
+}
+
+export interface MiniAppStoreCatalogDto {
+  sources: MiniAppStoreSourceDto[];
+  items: MiniAppStoreCatalogItemDto[];
+  fetched_at: number;
+  errors: string[];
+}
+
+export interface MiniAppStoreInstallInput {
+  sourceId: string;
+  appId: string;
+  version: string;
+  targetGroupId?: string | null;
+  approvePermissionEscalation?: boolean;
+}
+
+export interface MiniAppStoreInstallResultDto {
+  app_id: string;
+  version: string;
+  sha256: string;
+  scope: MiniAppScope;
+  installed_personal: MiniAppInstallDto | boolean | null;
+  group_binding: MiniAppGroupBindingDto | null;
+}
+
+export interface MiniAppHubTokenStatusDto {
+  hub_url: string;
+  has_token: boolean;
+}
+
+export interface MiniAppHubStatusDto {
+  hub_url: string;
+  has_token: boolean;
+  reachable: boolean;
+  auth_mode: string;
+  e2ee_required: boolean;
+  error?: string | null;
+}
+
+export interface MiniAppHubChallengeDto {
+  group_id: string;
+  challenge_code: string;
+  expires_at: number;
+}
+
+export interface MiniAppHubVerifyResultDto {
+  group_id: string;
+  verified: boolean;
+  verified_owner_uid?: string | null;
+}
+
+export interface MiniAppCreateFromFilesInput {
+  files: Record<string, string>;
+  targetGroupId?: string | null;
+}
+
+export interface MiniAppGroupUpdatedEvent {
+  group_id: string;
+  event: string;
+  app_id: string;
+  collection?: string | null;
+  record_id?: string | null;
+  op?: string | null;
+  status?: string | null;
+  updated_at: number;
+}

@@ -1,35 +1,35 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { Suspense, lazy, useMemo, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   Blocks,
-  Check,
-  Download,
   ExternalLink,
   FileCode2,
   FolderUp,
   Globe,
+  Loader2,
   Maximize2,
   MonitorSmartphone,
   PanelRightOpen,
   Pencil,
   Plus,
   RefreshCw,
-  Save,
   Search,
   Shield,
   Sparkles,
   Store,
   Trash2,
   Users,
+  Wand2,
   X,
 } from "lucide-react";
-import { useI18n, type TranslationKey } from "../i18n";
-import type { MiniAppInstallDto, MiniAppManifestDto } from "../types";
-import {
-  hasNetworkAccess,
-  loadCustomMiniAppStoreUrl,
-  saveCustomMiniAppStoreUrl,
-} from "../utils/miniAppBridge";
+import { useI18n } from "../i18n";
+import type {
+  MiniAppInstallDto,
+  MiniAppManifestDto,
+  MiniAppStoreCatalogItemDto,
+  MiniAppStoreInstallResultDto,
+} from "../types";
+import { hasNetworkAccess } from "../utils/miniAppBridge";
 import { matchesSearchQuery } from "../utils/searchNormalize";
 import {
   extractWebAppDomain,
@@ -38,69 +38,14 @@ import {
   type WebAppOpenMode,
   type WebAppsConfig,
 } from "../utils/webApps";
+import type { MiniAppStoreGroupTarget } from "./MiniAppStoreView";
 import { WEBAPP_ICON_OPTIONS, renderWebAppIcon } from "./WebAppWorkspace";
 
+const MiniAppStoreView = lazy(() =>
+  import("./MiniAppStoreView").then((m) => ({ default: m.MiniAppStoreView })),
+);
+
 export type MiniAppsHubTab = "miniapps" | "store" | "webapps";
-type StoreCategoryId = "all" | "personal" | "group" | "hr" | "business" | "utility";
-
-interface StoreCatalogEntry {
-  id: string;
-  name: string;
-  author: string;
-  version: string;
-  category: Exclude<StoreCategoryId, "all">;
-  scope: "personal" | "group" | "both";
-  descriptionKey: TranslationKey;
-  permissions: string[];
-  builtin: boolean;
-}
-
-const STORE_CATALOG_ENTRIES: readonly StoreCatalogEntry[] = [
-  {
-    id: "vn.teza.thread-notes",
-    name: "Ghi chú & Việc cần làm",
-    author: "Teza Official",
-    version: "1.0.0",
-    category: "personal",
-    scope: "personal",
-    descriptionKey: "miniAppStoreDescThreadNotes",
-    permissions: ["theme:read", "storage:local", "thread:context", "messages:selection", "composer:insert"],
-    builtin: true,
-  },
-  {
-    id: "vn.teza.quick-quote",
-    name: "Mẫu trả lời nhanh & Báo giá",
-    author: "Teza Official",
-    version: "1.0.0",
-    category: "business",
-    scope: "personal",
-    descriptionKey: "miniAppStoreDescQuickQuote",
-    permissions: ["theme:read", "storage:local", "composer:insert"],
-    builtin: true,
-  },
-  {
-    id: "vn.teza.bill-split",
-    name: "Chia tiền & Tính nhanh",
-    author: "Teza Official",
-    version: "1.0.0",
-    category: "utility",
-    scope: "personal",
-    descriptionKey: "miniAppStoreDescBillSplit",
-    permissions: ["theme:read", "storage:local", "composer:insert"],
-    builtin: true,
-  },
-  {
-    id: "vn.teza.overtime-register",
-    name: "Đăng ký tăng ca",
-    author: "Teza Official",
-    version: "1.0.0",
-    category: "hr",
-    scope: "group",
-    descriptionKey: "miniAppStoreDescOvertime",
-    permissions: ["theme:read", "group:info", "group:db", "composer:insert", "chat:post_summary", "ui:export_csv"],
-    builtin: true,
-  },
-];
 
 interface Props {
   config: WebAppsConfig;
@@ -112,6 +57,7 @@ interface Props {
   activeMiniAppId?: string | null;
   activeGroupId?: string | null;
   activeGroupTitle?: string | null;
+  groupTargets?: MiniAppStoreGroupTarget[];
   canBuildWithAi?: boolean;
   onChangeConfig: (next: WebAppsConfig) => void;
   onLaunch: (item: WebAppItem) => void;
@@ -124,8 +70,14 @@ interface Props {
   onInstallLocalMiniApp?: () => Promise<void> | void;
   onExportSkillMd?: () => Promise<void> | void;
   onInspectMiniAppPermissions?: (manifest: MiniAppManifestDto, sha256?: string) => void;
-  onInstallStoreAppToGroup?: (appId: string) => Promise<void> | void;
+  onProbeGroupAdminRole?: (groupId: string) => Promise<boolean | null>;
+  onStoreAppInstalled?: (
+    result: MiniAppStoreInstallResultDto,
+    item: MiniAppStoreCatalogItemDto,
+    targetGroupId: string | null,
+  ) => Promise<void> | void;
   onBuildMiniAppWithAi?: () => void;
+  onOpenQuickBuilder?: () => void;
 }
 
 export function WebAppHub({
@@ -137,7 +89,7 @@ export function WebAppHub({
   miniAppsLoading = false,
   activeMiniAppId = null,
   activeGroupId = null,
-  activeGroupTitle = null,
+  groupTargets = [],
   canBuildWithAi = false,
   onChangeConfig,
   onLaunch,
@@ -150,8 +102,10 @@ export function WebAppHub({
   onInstallLocalMiniApp,
   onExportSkillMd,
   onInspectMiniAppPermissions,
-  onInstallStoreAppToGroup,
+  onProbeGroupAdminRole,
+  onStoreAppInstalled,
   onBuildMiniAppWithAi,
+  onOpenQuickBuilder,
 }: Props) {
   const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<MiniAppsHubTab>(initialTab);
@@ -162,14 +116,8 @@ export function WebAppHub({
   const [installingLocal, setInstallingLocal] = useState(false);
   const [exportingSkill, setExportingSkill] = useState(false);
 
-  // Store tab state
-  const [storeQuery, setStoreQuery] = useState("");
-  const [storeCategory, setStoreCategory] = useState<StoreCategoryId>("all");
-  const [customStoreUrl, setCustomStoreUrl] = useState<string>(() => loadCustomMiniAppStoreUrl());
-  const [storeUrlFeedback, setStoreUrlFeedback] = useState<{
-    tone: "ok" | "error";
-    text: string;
-  } | null>(null);
+  // Store tab badge count (updated live once Store catalog fetches)
+  const [storeCatalogCount, setStoreCatalogCount] = useState<number | null>(null);
 
   // Legacy Web Apps tab state (100% preserved)
   const [query, setQuery] = useState("");
@@ -294,24 +242,6 @@ export function WebAppHub({
     }
   };
 
-  const handleSaveCustomStoreUrl = (e: React.FormEvent) => {
-    e.preventDefault();
-    const raw = customStoreUrl.trim();
-    if (!raw) {
-      saveCustomMiniAppStoreUrl("");
-      setStoreUrlFeedback({ tone: "ok", text: t("miniAppStoreUrlCleared") });
-      return;
-    }
-    const normalized = normalizeWebUrl(raw);
-    if (!normalized) {
-      setStoreUrlFeedback({ tone: "error", text: t("miniAppStoreUrlInvalid") });
-      return;
-    }
-    setCustomStoreUrl(normalized);
-    saveCustomMiniAppStoreUrl(normalized);
-    setStoreUrlFeedback({ tone: "ok", text: t("miniAppStoreUrlSaved") });
-  };
-
   const filteredMiniApps = useMemo(() => {
     const q = miniAppQuery.trim();
     if (!q) return miniApps;
@@ -322,24 +252,6 @@ export function WebAppHub({
       ),
     );
   }, [miniApps, miniAppQuery]);
-
-  const installedIds = useMemo(() => new Set(miniApps.map((m) => m.app_id)), [miniApps]);
-
-  const filteredStoreEntries = useMemo(() => {
-    const q = storeQuery.trim();
-    return STORE_CATALOG_ENTRIES.filter((entry) => {
-      if (storeCategory !== "all" && entry.category !== storeCategory) {
-        if (!(storeCategory === "group" && entry.scope === "group")) {
-          return false;
-        }
-      }
-      if (!q) return true;
-      return matchesSearchQuery(
-        `${entry.name}\n${entry.id}\n${entry.author}\n${t(entry.descriptionKey)}`,
-        q,
-      );
-    });
-  }, [storeCategory, storeQuery, t]);
 
   const filteredWebApps = useMemo(() => {
     const q = query.trim();
@@ -399,7 +311,7 @@ export function WebAppHub({
           {(
             [
               { id: "miniapps", label: t("miniAppsTabInstalled"), icon: Blocks, count: miniApps.length },
-              { id: "store", label: t("miniAppsTabStore"), icon: Store, count: STORE_CATALOG_ENTRIES.length },
+              { id: "store", label: t("miniAppsTabStore"), icon: Store, count: storeCatalogCount },
               { id: "webapps", label: t("miniAppsTabWebApps"), icon: Globe, count: config.items.length },
             ] as const
           ).map((tab) => {
@@ -421,15 +333,17 @@ export function WebAppHub({
               >
                 <Icon className="h-3.5 w-3.5 shrink-0" />
                 <span>{tab.label}</span>
-                <span
-                  className="rounded-full px-1.5 py-0.5 text-[10px] leading-none"
-                  style={{
-                    background: active ? "rgba(0,0,0,0.18)" : "var(--chip-bg)",
-                    color: active ? "var(--text-on-accent)" : "var(--text-secondary)",
-                  }}
-                >
-                  {tab.count}
-                </span>
+                {tab.count !== null && (
+                  <span
+                    className="rounded-full px-1.5 py-0.5 text-[10px] leading-none"
+                    style={{
+                      background: active ? "rgba(0,0,0,0.18)" : "var(--chip-bg)",
+                      color: active ? "var(--text-on-accent)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {tab.count}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -502,14 +416,30 @@ export function WebAppHub({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {onOpenQuickBuilder && (
+                    <button
+                      type="button"
+                      data-testid="miniapp-hub-quick-builder-btn"
+                      onClick={onOpenQuickBuilder}
+                      className="tf-btn inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold"
+                    >
+                      <Wand2 className="h-3.5 w-3.5" />
+                      <span>{t("miniAppQuickBuilderBtn")}</span>
+                    </button>
+                  )}
                   {onInstallLocalMiniApp && (
                     <button
                       type="button"
                       disabled={installingLocal}
                       onClick={() => void handleInstallLocalClick()}
-                      className="tf-btn inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold disabled:opacity-50"
+                      className="hover-surface inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold disabled:opacity-50"
+                      style={{
+                        background: "var(--bg-sidebar)",
+                        border: "1px solid var(--border-subtle)",
+                        color: "var(--text-primary)",
+                      }}
                     >
-                      <FolderUp className="h-3.5 w-3.5" />
+                      <FolderUp className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
                       <span>{t("miniAppInstallLocalBtn")}</span>
                     </button>
                   )}
@@ -677,7 +607,11 @@ export function WebAppHub({
                                 color: isBuiltin ? "var(--accent)" : "var(--text-secondary)",
                               }}
                             >
-                              {isBuiltin ? t("miniAppSourceBuiltin") : t("miniAppSourceLocal")}
+                              {isBuiltin
+                                ? t("miniAppSourceBuiltin")
+                                : app.source === "store"
+                                  ? t("miniAppSourceStore")
+                                  : t("miniAppSourceLocal")}
                             </span>
                             {hasNet && (
                               <span
@@ -767,240 +701,33 @@ export function WebAppHub({
             </>
           )}
 
-          {/* ==================== TAB 2: KHO ỨNG DỤNG (STORE SCAFFOLD) ==================== */}
+          {/* ==================== TAB 2: KHO ỨNG DỤNG (PHASE 3 INTERACTIVE TEZA STORE) ==================== */}
           {activeTab === "store" && (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <Suspense
+              fallback={
                 <div
-                  className="flex min-w-[220px] flex-1 items-center gap-2.5 rounded-xl px-3.5 py-2"
+                  className="flex flex-col items-center justify-center gap-2 rounded-2xl py-16 text-xs"
                   style={{
                     background: "var(--bg-sidebar)",
                     border: "1px solid var(--border-subtle)",
+                    color: "var(--text-secondary)",
                   }}
                 >
-                  <Search className="h-4 w-4 shrink-0" style={{ color: "var(--text-secondary)" }} />
-                  <input
-                    value={storeQuery}
-                    onChange={(e) => setStoreQuery(e.target.value)}
-                    placeholder={t("miniAppStoreSearchPlaceholder")}
-                    className="min-w-0 flex-1 bg-transparent text-sm outline-none"
-                  />
-                  {storeQuery && (
-                    <button
-                      type="button"
-                      onClick={() => setStoreQuery("")}
-                      className="hover-menu rounded p-1"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  )}
+                  <Loader2 className="h-5 w-5 animate-spin" style={{ color: "var(--accent)" }} />
+                  <span>{t("miniAppStoreLoading")}</span>
                 </div>
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {(
-                    [
-                      { id: "all", label: t("miniAppStoreCatAll") },
-                      { id: "personal", label: t("miniAppStoreCatPersonal") },
-                      { id: "group", label: t("miniAppStoreCatGroup") },
-                      { id: "hr", label: t("miniAppStoreCatHr") },
-                      { id: "business", label: t("miniAppStoreCatBusiness") },
-                      { id: "utility", label: t("miniAppStoreCatUtility") },
-                    ] as const
-                  ).map((cat) => {
-                    const active = storeCategory === cat.id;
-                    return (
-                      <button
-                        key={cat.id}
-                        type="button"
-                        onClick={() => setStoreCategory(cat.id)}
-                        className="rounded-full px-3 py-1 text-xs font-semibold transition"
-                        style={{
-                          background: active ? "var(--accent)" : "var(--bg-sidebar)",
-                          color: active ? "var(--text-on-accent)" : "var(--text-secondary)",
-                          border: "1px solid var(--border-subtle)",
-                        }}
-                      >
-                        {cat.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Built-in & Official Catalog Grid */}
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                {filteredStoreEntries.map((entry) => {
-                  const installed = installedIds.has(entry.id);
-                  return (
-                    <div
-                      key={entry.id}
-                      className="flex flex-col justify-between gap-3 rounded-2xl p-4"
-                      style={{
-                        background: "var(--bg-sidebar)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      <div className="space-y-2">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-3">
-                            <div
-                              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl"
-                              style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                            >
-                              {entry.scope === "group" ? (
-                                <Users className="h-5 w-5" />
-                              ) : (
-                                <Blocks className="h-5 w-5" />
-                              )}
-                            </div>
-                            <div>
-                              <div className="text-[14.5px] font-semibold">{entry.name}</div>
-                              <div
-                                className="text-[11.5px]"
-                                style={{ color: "var(--text-secondary)" }}
-                              >
-                                {entry.author} · v{entry.version} · {scopeBadgeLabel(entry.scope)}
-                              </div>
-                            </div>
-                          </div>
-                          {installed && (
-                            <span
-                              className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-bold"
-                              style={{
-                                background: "rgba(34, 197, 94, 0.16)",
-                                color: "var(--status-success-text)",
-                              }}
-                            >
-                              <Check className="h-3 w-3" />
-                              {t("miniAppStoreInstalledBadge")}
-                            </span>
-                          )}
-                        </div>
-
-                        <p
-                          className="text-xs leading-relaxed"
-                          style={{ color: "var(--text-secondary)" }}
-                        >
-                          {t(entry.descriptionKey)}
-                        </p>
-
-                        <div className="flex flex-wrap gap-1">
-                          {entry.permissions.map((perm) => (
-                            <span
-                              key={perm}
-                              className="rounded-md px-1.5 py-0.5 font-mono text-[10px]"
-                              style={{
-                                background: "var(--bg-surface)",
-                                color: "var(--text-secondary)",
-                              }}
-                            >
-                              {perm}
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-
-                      <div
-                        className="flex flex-wrap items-center justify-end gap-2 border-t pt-2.5"
-                        style={{ borderColor: "var(--border-subtle)" }}
-                      >
-                        {entry.scope === "group" && activeGroupId && onInstallStoreAppToGroup && (
-                          <button
-                            type="button"
-                            onClick={() => void onInstallStoreAppToGroup(entry.id)}
-                            className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold"
-                            style={{
-                              background: "var(--bg-surface)",
-                              color: "var(--text-primary)",
-                              border: "1px solid var(--border-subtle)",
-                            }}
-                          >
-                            <Download className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
-                            <span>
-                              {t("miniAppStoreInstallToGroupBtn", {
-                                group: activeGroupTitle || activeGroupId,
-                              })}
-                            </span>
-                          </button>
-                        )}
-                        {onLaunchMiniApp && (
-                          <button
-                            type="button"
-                            onClick={() => onLaunchMiniApp(entry.id, "side-panel")}
-                            className="tf-btn inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold"
-                          >
-                            <PanelRightOpen className="h-3.5 w-3.5" />
-                            <span>{t("miniAppLaunchSidePanelBtn")}</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Custom Enterprise / Internal Store Registry URL Slot (Phase 3 ready) */}
-              <form
-                onSubmit={handleSaveCustomStoreUrl}
-                className="space-y-2.5 rounded-2xl p-4"
-                style={{
-                  background: "var(--bg-sidebar)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-sm font-semibold">
-                    <Store className="h-4 w-4" style={{ color: "var(--accent)" }} />
-                    <span>{t("miniAppStoreCustomUrlTitle")}</span>
-                  </div>
-                  <span
-                    className="rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold"
-                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                  >
-                    {t("miniAppStorePhase3Badge")}
-                  </span>
-                </div>
-                <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                  {t("miniAppStoreCustomUrlDesc")}
-                </p>
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="text"
-                    value={customStoreUrl}
-                    onChange={(e) => {
-                      setCustomStoreUrl(e.target.value);
-                      setStoreUrlFeedback(null);
-                    }}
-                    placeholder={t("miniAppStoreCustomUrlPlaceholder")}
-                    className="min-w-[220px] flex-1 rounded-xl px-3 py-2 font-mono text-xs outline-none"
-                    style={{
-                      background: "var(--bg-surface)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  />
-                  <button
-                    type="submit"
-                    className="tf-btn inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold"
-                  >
-                    <Save className="h-3.5 w-3.5" />
-                    <span>{t("save")}</span>
-                  </button>
-                </div>
-                {storeUrlFeedback && (
-                  <div
-                    className="rounded-xl px-3 py-1.5 text-xs"
-                    style={
-                      storeUrlFeedback.tone === "error"
-                        ? { background: "var(--danger-bg)", color: "var(--danger-text)" }
-                        : { background: "var(--accent-soft)", color: "var(--accent)" }
-                    }
-                  >
-                    {storeUrlFeedback.text}
-                  </div>
-                )}
-              </form>
-            </>
+              }
+            >
+              <MiniAppStoreView
+                installedApps={miniApps}
+                activeGroupId={activeGroupId}
+                groupTargets={groupTargets}
+                onProbeGroupAdminRole={onProbeGroupAdminRole}
+                onInstalled={onStoreAppInstalled}
+                onLaunchMiniApp={onLaunchMiniApp}
+                onCatalogCountChange={setStoreCatalogCount}
+              />
+            </Suspense>
           )}
 
           {/* ==================== TAB 3: WEB APPS (100% PRESERVED) ==================== */}

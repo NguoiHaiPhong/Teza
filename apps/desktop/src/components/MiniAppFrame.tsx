@@ -4,6 +4,7 @@ import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
 import type {
   MiniAppForwardedMessagePayload,
+  MiniAppGroupUpdatedEvent,
   MiniAppPermissionDto,
   MiniAppRpcResponseDto,
   MiniAppSessionDto,
@@ -39,12 +40,18 @@ export interface MiniAppForwardedEvent {
   message: MiniAppForwardedMessagePayload;
 }
 
+export interface MiniAppGroupDbPushEvent {
+  seq: number;
+  event: MiniAppGroupUpdatedEvent;
+}
+
 export interface MiniAppFrameProps {
   session: MiniAppSessionDto;
   theme: ThemeMode;
   activeThread: MiniAppActiveThreadContext | null;
   permissions?: MiniAppPermissionDto[];
   forwardedEvent?: MiniAppForwardedEvent | null;
+  groupDbEvent?: MiniAppGroupDbPushEvent | null;
   isLocked?: boolean;
   onPermissionRequired?: (permission: string) => void;
   onRpcError?: (message: string) => void;
@@ -95,6 +102,7 @@ export function MiniAppFrame({
   activeThread,
   permissions = [],
   forwardedEvent = null,
+  groupDbEvent = null,
   isLocked = false,
   onPermissionRequired,
   onRpcError,
@@ -115,6 +123,7 @@ export function MiniAppFrame({
   onRpcErrorRef.current = onRpcError;
   const lastDeliveredForwardSeqRef = useRef<number>(0);
   const pendingForwardRef = useRef<MiniAppForwardedEvent | null>(null);
+  const lastDeliveredGroupDbSeqRef = useRef<number>(0);
 
   const isDemoMode = session.entry_url.startsWith("demo://");
   const demoSrcDoc = useMemo(
@@ -282,6 +291,37 @@ export function MiniAppFrame({
       buildMiniAppForwardedMessagePayload(forwardedEvent.message),
     );
   }, [forwardedEvent, isLocked, canReceiveForwardedMessages, postHostEvent]);
+
+  // Push realtime groupDb:changed events from HubDriver ONLY for matching (group_id, app_id) when group:db is granted
+  useEffect(() => {
+    if (!groupDbEvent || !iframeLoaded || isLocked || session.is_sandbox_preview) return;
+    if (groupDbEvent.seq <= lastDeliveredGroupDbSeqRef.current) return;
+    const ev = groupDbEvent.event;
+    if (!session.group_id || session.group_id !== ev.group_id) return;
+    if (!isMiniAppPermissionGranted(session.manifest, permissions, "group:db", session.group_id)) {
+      return;
+    }
+    if (ev.app_id && ev.app_id !== session.app_id) return;
+    lastDeliveredGroupDbSeqRef.current = groupDbEvent.seq;
+    postHostEvent("groupDb:changed", {
+      groupId: ev.group_id,
+      appId: ev.app_id,
+      collection: ev.collection ?? null,
+      recordId: ev.record_id ?? null,
+      op: ev.op ?? null,
+      updatedAt: ev.updated_at,
+    });
+  }, [
+    groupDbEvent,
+    iframeLoaded,
+    isLocked,
+    session.is_sandbox_preview,
+    session.manifest,
+    session.group_id,
+    session.app_id,
+    permissions,
+    postHostEvent,
+  ]);
 
   const handleIframeLoad = useCallback(() => {
     loadedRef.current = true;

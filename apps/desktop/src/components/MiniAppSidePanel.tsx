@@ -35,6 +35,7 @@ import {
   MiniAppFrame,
   type MiniAppActiveThreadContext,
   type MiniAppForwardedEvent,
+  type MiniAppGroupDbPushEvent,
 } from "./MiniAppFrame";
 import { getMiniAppPermissionMeta } from "./MiniAppPermissionModal";
 
@@ -51,6 +52,7 @@ export interface MiniAppSidePanelProps {
   error?: string | null;
   permissions: MiniAppPermissionDto[];
   forwardedEvent?: MiniAppForwardedEvent | null;
+  groupDbEvent?: MiniAppGroupDbPushEvent | null;
   onSelectApp: (appId: string, opts?: { groupId?: string | null }) => void;
   onReloadSession: () => void;
   onToggleFullMode: () => void;
@@ -91,6 +93,7 @@ export function MiniAppSidePanel({
   error = null,
   permissions,
   forwardedEvent = null,
+  groupDbEvent = null,
   onSelectApp,
   onReloadSession,
   onToggleFullMode,
@@ -524,6 +527,7 @@ export function MiniAppSidePanel({
             activeThread={activeThread}
             permissions={permissions}
             forwardedEvent={forwardedEvent}
+            groupDbEvent={groupDbEvent}
             isLocked={isLocked}
             onPermissionRequired={onPermissionRequired}
             onRpcError={onRpcError}

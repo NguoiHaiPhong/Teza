@@ -1,6 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { CoreDeltaEnvelope } from "./stores/chatStore";
+import {
+  detectPermissionEscalation,
+  isStoreUpdateAvailable,
+  normalizeStoreSourceUrl,
+} from "./utils/miniAppBridge.ts";
 import type {
   AccountProfile,
   AddGroupMembersResultDto,
@@ -66,10 +71,16 @@ import type {
   MessagesAroundResult,
   MiniAppChatPostSummaryEvent,
   MiniAppComposerInsertEvent,
+  MiniAppCreateFromFilesInput,
   MiniAppGroupBindingDto,
   MiniAppGroupDriverConfigDto,
   MiniAppGroupDriverKind,
   MiniAppGroupOverviewDto,
+  MiniAppGroupUpdatedEvent,
+  MiniAppHubChallengeDto,
+  MiniAppHubStatusDto,
+  MiniAppHubTokenStatusDto,
+  MiniAppHubVerifyResultDto,
   MiniAppInstallDto,
   MiniAppManifestDto,
   MiniAppOpenSessionInput,
@@ -78,6 +89,12 @@ import type {
   MiniAppPreviewDraftEvent,
   MiniAppRpcResponseDto,
   MiniAppSessionDto,
+  MiniAppStoreCatalogDto,
+  MiniAppStoreCatalogItemDto,
+  MiniAppStoreInstallInput,
+  MiniAppStoreInstallResultDto,
+  MiniAppStoreSourceDto,
+  MiniAppStoreSourceInput,
   MiniAppToastEvent,
   NotifyToastPayload,
   OutgoingMention,
@@ -518,6 +535,217 @@ const DEMO_MINIAPP_PREVIEW_DRAFT_LISTENERS = new Set<(ev: MiniAppPreviewDraftEve
 const DEMO_MINIAPP_COMPOSER_INSERT_LISTENERS = new Set<(ev: MiniAppComposerInsertEvent) => void>();
 const DEMO_MINIAPP_POST_SUMMARY_LISTENERS = new Set<(ev: MiniAppChatPostSummaryEvent) => void>();
 const DEMO_MINIAPP_TOAST_LISTENERS = new Set<(ev: MiniAppToastEvent) => void>();
+const DEMO_MINIAPP_GROUP_UPDATED_LISTENERS = new Set<(ev: MiniAppGroupUpdatedEvent) => void>();
+
+let DEMO_MINIAPP_STORE_SOURCES: MiniAppStoreSourceDto[] = [
+  {
+    id: "teza-official",
+    name: "Teza Official Store",
+    url: "https://raw.githubusercontent.com/teza-app/miniapp-store/main/registry.json",
+    public_key: "RWT1kTezaOfficialDemoPublicKeyPlaceholder0000000000000000",
+    official: true,
+    enabled: true,
+  },
+];
+
+interface DemoStoreSeedEntry {
+  source_id: string;
+  category: "personal" | "group" | "hr" | "business" | "utility";
+  sha256: string;
+  download_url: string;
+  signed: boolean;
+  is_builtin: boolean;
+  published_at: number;
+  manifest: MiniAppManifestDto;
+}
+
+const DEMO_MINIAPP_STORE_SEEDS: DemoStoreSeedEntry[] = [
+  {
+    source_id: "teza-official",
+    category: "personal",
+    sha256: DEMO_MINIAPP_INSTALLS[0].sha256,
+    download_url: "builtin://vn.teza.thread-notes",
+    signed: true,
+    is_builtin: true,
+    published_at: DEMO_MINIAPP_INIT_TS - 86_400_000 * 10,
+    manifest: DEMO_BUILTIN_MINIAPP_MANIFESTS[0],
+  },
+  {
+    source_id: "teza-official",
+    category: "business",
+    sha256: DEMO_MINIAPP_INSTALLS[1].sha256,
+    download_url: "builtin://vn.teza.quick-quote",
+    signed: true,
+    is_builtin: true,
+    published_at: DEMO_MINIAPP_INIT_TS - 86_400_000 * 9,
+    manifest: DEMO_BUILTIN_MINIAPP_MANIFESTS[1],
+  },
+  {
+    source_id: "teza-official",
+    category: "utility",
+    sha256: DEMO_MINIAPP_INSTALLS[2].sha256,
+    download_url: "builtin://vn.teza.bill-split",
+    signed: true,
+    is_builtin: true,
+    published_at: DEMO_MINIAPP_INIT_TS - 86_400_000 * 8,
+    manifest: DEMO_BUILTIN_MINIAPP_MANIFESTS[2],
+  },
+  {
+    source_id: "teza-official",
+    category: "hr",
+    sha256: DEMO_MINIAPP_INSTALLS[3].sha256,
+    download_url: "builtin://vn.teza.overtime-register",
+    signed: true,
+    is_builtin: true,
+    published_at: DEMO_MINIAPP_INIT_TS - 86_400_000 * 7,
+    manifest: DEMO_BUILTIN_MINIAPP_MANIFESTS[3],
+  },
+  {
+    source_id: "teza-official",
+    category: "group",
+    sha256: "5".repeat(64),
+    download_url: "https://releases.teza.app/store/vn.teza.lunch-order-1.0.0.teza-app",
+    signed: true,
+    is_builtin: false,
+    published_at: DEMO_MINIAPP_INIT_TS - 86_400_000 * 3,
+    manifest: {
+      schemaVersion: 1,
+      id: "vn.teza.lunch-order",
+      name: "Đặt cơm trưa nhóm",
+      version: "1.0.0",
+      author: "Teza Official",
+      description:
+        "Tổng hợp suất ăn trưa theo từng thành viên, chốt đơn nhanh, xuất Excel và gửi tổng hợp vào nhóm.",
+      scope: "group",
+      placements: ["side-panel", "full"],
+      entry: "index.html",
+      icon: "icon.svg",
+      permissions: [
+        "theme:read",
+        "group:info",
+        "group:db",
+        "chat:post_summary",
+        "ui:export_csv",
+        "ui:toast",
+      ],
+      networkAllowlist: [],
+    },
+  },
+  {
+    source_id: "teza-official",
+    category: "business",
+    sha256: "6".repeat(64),
+    download_url: "https://releases.teza.app/store/vn.teza.crm-lookup-1.2.0.teza-app",
+    signed: true,
+    is_builtin: false,
+    published_at: DEMO_MINIAPP_INIT_TS - 86_400_000,
+    manifest: {
+      schemaVersion: 1,
+      id: "vn.teza.crm-lookup",
+      name: "Tra cứu đơn hàng & CRM",
+      version: "1.2.0",
+      author: "Teza Enterprise",
+      description:
+        "Tra cứu nhanh thông tin đơn hàng từ cổng nội bộ và chèn trạng thái phản hồi vào ô soạn thảo.",
+      scope: "both",
+      placements: ["side-panel", "full"],
+      entry: "index.html",
+      icon: "icon.svg",
+      permissions: [
+        "theme:read",
+        "storage:local",
+        "thread:context",
+        "composer:insert",
+        "net:fetch",
+        "ui:toast",
+      ],
+      networkAllowlist: ["https://crm.example.com"],
+    },
+  },
+];
+
+const DEMO_MINIAPP_HUB_TOKENS = new Map<string, string>();
+const DEMO_MINIAPP_HUB_CHALLENGES = new Map<
+  string,
+  { code: string; expiresAt: number; verified: boolean; ownerUid: string }
+>();
+
+function computeDemoSha256Hex(seed: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < seed.length; i += 1) {
+    const c = seed.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  const part = `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+  return part.repeat(4).slice(0, 64);
+}
+
+function buildDemoStoreCatalog(sourceId?: string | null): MiniAppStoreCatalogDto {
+  const filterSourceId = (sourceId || "").trim();
+  const activeSources = DEMO_MINIAPP_STORE_SOURCES.filter(
+    (s) => s.enabled && (!filterSourceId || s.id === filterSourceId),
+  );
+  const sourceById = new Map(activeSources.map((s) => [s.id, s]));
+  const items: MiniAppStoreCatalogItemDto[] = [];
+
+  for (const seed of DEMO_MINIAPP_STORE_SEEDS) {
+    const src = sourceById.get(seed.source_id);
+    if (!src) continue;
+    const installed = DEMO_MINIAPP_INSTALLS.find((inst) => inst.app_id === seed.manifest.id);
+    const updateAvailable = installed
+      ? isStoreUpdateAvailable(installed.version, seed.manifest.version)
+      : false;
+    const esc = installed
+      ? detectPermissionEscalation(installed.manifest, seed.manifest)
+      : {
+          requiresReapproval: false,
+          addedPermissions: [],
+          addedSensitivePermissions: [],
+          addedNetworkAllowlist: [],
+        };
+    items.push({
+      source_id: src.id,
+      source_name: src.name,
+      official: src.official,
+      app_id: seed.manifest.id,
+      name: seed.manifest.name,
+      version: seed.manifest.version,
+      author: seed.manifest.author,
+      description: seed.manifest.description,
+      category: seed.category,
+      scope: seed.manifest.scope,
+      placements: [...seed.manifest.placements],
+      permissions: [...seed.manifest.permissions],
+      network_allowlist: [...seed.manifest.networkAllowlist],
+      sha256: seed.sha256,
+      download_url: seed.download_url,
+      minisign_sig: seed.signed ? "untrusted comment: signed by teza demo" : null,
+      signed: seed.signed,
+      published_at: seed.published_at,
+      installed_version: installed?.version ?? null,
+      update_available: updateAvailable,
+      requires_permission_reapproval: updateAvailable && esc.requiresReapproval,
+      added_permissions: updateAvailable ? esc.addedPermissions : [],
+      added_network_allowlist: updateAvailable ? esc.addedNetworkAllowlist : [],
+      is_builtin: seed.is_builtin,
+      manifest: {
+        ...seed.manifest,
+        placements: [...seed.manifest.placements],
+        permissions: [...seed.manifest.permissions],
+        networkAllowlist: [...seed.manifest.networkAllowlist],
+      },
+    });
+  }
+
+  return {
+    sources: DEMO_MINIAPP_STORE_SOURCES.map((s) => ({ ...s })),
+    items,
+    fetched_at: Date.now(),
+    errors: [],
+  };
+}
 
 function generateDemoChannelToken(): string {
   if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
@@ -5739,6 +5967,348 @@ export const bridge = {
     }
     return listen<MiniAppToastEvent>("miniapp://toast", (event) => {
       handler(event.payload);
+    });
+  },
+  async onMiniAppGroupUpdated(
+    handler: (ev: MiniAppGroupUpdatedEvent) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      DEMO_MINIAPP_GROUP_UPDATED_LISTENERS.add(handler);
+      return () => {
+        DEMO_MINIAPP_GROUP_UPDATED_LISTENERS.delete(handler);
+      };
+    }
+    return listen<MiniAppGroupUpdatedEvent>("miniapp://group-updated", (event) => {
+      handler(event.payload);
+    });
+  },
+  async miniappStoreListSources(): Promise<MiniAppStoreSourceDto[]> {
+    if (!isTauri()) {
+      return DEMO_MINIAPP_STORE_SOURCES.map((s) => ({ ...s }));
+    }
+    return invoke<MiniAppStoreSourceDto[]>("miniapp_store_list_sources");
+  },
+  async miniappStoreSaveSources(
+    sources: MiniAppStoreSourceInput[],
+  ): Promise<MiniAppStoreSourceDto[]> {
+    const normalizedPayload = sources.map((src, idx) => {
+      const cleanUrl = (src.url || "").trim();
+      const cleanName = (src.name || "").trim() || `Store ${idx + 1}`;
+      const cleanId =
+        (src.id || "").trim() ||
+        `custom-${cleanName
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, "-")
+          .replace(/^-+|-+$/g, "") || idx + 1}-${Date.now().toString(36)}`;
+      return {
+        id: cleanId,
+        name: cleanName,
+        url: cleanUrl,
+        public_key: (src.public_key || "").trim(),
+        official: Boolean(src.official),
+        enabled: src.enabled ?? true,
+      };
+    });
+    if (!isTauri()) {
+      for (const item of normalizedPayload) {
+        if (!normalizeStoreSourceUrl(item.url)) {
+          throw new Error(`Invalid Store URL: ${item.url}`);
+        }
+      }
+      DEMO_MINIAPP_STORE_SOURCES = normalizedPayload;
+      return DEMO_MINIAPP_STORE_SOURCES.map((s) => ({ ...s }));
+    }
+    return invoke<MiniAppStoreSourceDto[]>("miniapp_store_save_sources", {
+      sources: normalizedPayload,
+    });
+  },
+  async miniappStoreFetchCatalog(sourceId?: string | null): Promise<MiniAppStoreCatalogDto> {
+    if (!isTauri()) {
+      return buildDemoStoreCatalog(sourceId);
+    }
+    return invoke<MiniAppStoreCatalogDto>("miniapp_store_fetch_catalog", {
+      sourceId: sourceId ?? null,
+    });
+  },
+  async miniappStoreInstall(
+    input: MiniAppStoreInstallInput,
+  ): Promise<MiniAppStoreInstallResultDto> {
+    if (!isTauri()) {
+      const catalog = buildDemoStoreCatalog(input.sourceId);
+      const item = catalog.items.find(
+        (entry) => entry.app_id === input.appId && entry.version === input.version,
+      );
+      if (!item) {
+        throw new Error(`Store app not found: ${input.appId}@${input.version}`);
+      }
+      if (item.requires_permission_reapproval && input.approvePermissionEscalation !== true) {
+        throw new Error(
+          `Permission escalation requires explicit re-approval for ${item.app_id}@${item.version}`,
+        );
+      }
+
+      const now = Date.now();
+      const targetGroupId = (input.targetGroupId || "").trim();
+      let installedPersonal: MiniAppInstallDto | null = null;
+      let groupBinding: MiniAppGroupBindingDto | null = null;
+
+      if (!targetGroupId) {
+        const install: MiniAppInstallDto = {
+          app_id: item.app_id,
+          version: item.version,
+          sha256: item.sha256,
+          scope: item.scope,
+          source: item.is_builtin ? "builtin" : "store",
+          manifest: {
+            ...item.manifest,
+            placements: [...item.manifest.placements],
+            permissions: [...item.manifest.permissions],
+            networkAllowlist: [...item.manifest.networkAllowlist],
+          },
+          enabled: true,
+          installed_at: now,
+          updated_at: now,
+          is_builtin: item.is_builtin,
+        };
+        DEMO_MINIAPP_INSTALLS = [
+          install,
+          ...DEMO_MINIAPP_INSTALLS.filter((m) => m.app_id !== install.app_id),
+        ];
+        installedPersonal = { ...install };
+      } else {
+        const meta = DEMO_GROUP_MEMBERS[targetGroupId];
+        const isAdmin = Boolean(meta && (meta.creator_id === "me" || meta.admin_ids.includes("me")));
+        groupBinding = {
+          group_id: targetGroupId,
+          app_id: item.app_id,
+          version: item.version,
+          sha256: item.sha256,
+          status: isAdmin ? "approved" : "pending",
+          submitted_by: "me",
+          submitted_by_name: "Bạn",
+          approved_by: isAdmin ? "me" : "",
+          reject_reason: "",
+          manifest: {
+            ...item.manifest,
+            placements: [...item.manifest.placements],
+            permissions: [...item.manifest.permissions],
+            networkAllowlist: [...item.manifest.networkAllowlist],
+          },
+          package_path: "",
+          created_at: now,
+          updated_at: now,
+        };
+        const existing = DEMO_MINIAPP_GROUP_BINDINGS.get(targetGroupId) ?? [];
+        DEMO_MINIAPP_GROUP_BINDINGS.set(targetGroupId, [
+          groupBinding,
+          ...existing.filter(
+            (b) => !(b.app_id === groupBinding!.app_id && b.version === groupBinding!.version),
+          ),
+        ]);
+      }
+
+      return {
+        app_id: item.app_id,
+        version: item.version,
+        sha256: item.sha256,
+        scope: item.scope,
+        installed_personal: installedPersonal,
+        group_binding: groupBinding,
+      };
+    }
+    return invoke<MiniAppStoreInstallResultDto>("miniapp_store_install", {
+      sourceId: input.sourceId,
+      appId: input.appId,
+      version: input.version,
+      targetGroupId: input.targetGroupId ?? null,
+      approvePermissionEscalation: input.approvePermissionEscalation ?? null,
+    });
+  },
+  async miniappHubSaveToken(input: {
+    hubUrl: string;
+    token: string;
+  }): Promise<MiniAppHubTokenStatusDto> {
+    const cleanUrl = input.hubUrl.trim().replace(/\/+$/, "");
+    const cleanToken = input.token.trim();
+    if (!isTauri()) {
+      if (!normalizeStoreSourceUrl(cleanUrl)) {
+        throw new Error("Invalid Hub URL");
+      }
+      if (!cleanToken) {
+        DEMO_MINIAPP_HUB_TOKENS.delete(cleanUrl);
+      } else {
+        DEMO_MINIAPP_HUB_TOKENS.set(cleanUrl, cleanToken);
+      }
+      return {
+        hub_url: cleanUrl,
+        has_token: DEMO_MINIAPP_HUB_TOKENS.has(cleanUrl),
+      };
+    }
+    return invoke<MiniAppHubTokenStatusDto>("miniapp_hub_save_token", {
+      hubUrl: cleanUrl,
+      token: cleanToken,
+    });
+  },
+  async miniappHubStatus(input: { hubUrl: string }): Promise<MiniAppHubStatusDto> {
+    const cleanUrl = input.hubUrl.trim().replace(/\/+$/, "");
+    if (!isTauri()) {
+      const valid = Boolean(normalizeStoreSourceUrl(cleanUrl));
+      const hasToken = DEMO_MINIAPP_HUB_TOKENS.has(cleanUrl);
+      if (!valid) {
+        return {
+          hub_url: cleanUrl,
+          has_token: false,
+          reachable: false,
+          auth_mode: "unknown",
+          e2ee_required: false,
+          error: "Invalid Hub URL",
+        };
+      }
+      return {
+        hub_url: cleanUrl,
+        has_token: hasToken,
+        reachable: true,
+        auth_mode: hasToken ? "bearer_token" : "challenge_response",
+        e2ee_required: false,
+        error: null,
+      };
+    }
+    return invoke<MiniAppHubStatusDto>("miniapp_hub_status", { hubUrl: cleanUrl });
+  },
+  async miniappHubStartChallenge(input: {
+    hubUrl: string;
+    groupId: string;
+  }): Promise<MiniAppHubChallengeDto> {
+    const cleanUrl = input.hubUrl.trim().replace(/\/+$/, "");
+    if (!isTauri()) {
+      if (!normalizeStoreSourceUrl(cleanUrl)) {
+        throw new Error("Invalid Hub URL");
+      }
+      const code = `TEZA-VERIFY-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+      const expiresAt = Date.now() + 10 * 60_000;
+      DEMO_MINIAPP_HUB_CHALLENGES.set(`${cleanUrl}::${input.groupId}`, {
+        code,
+        expiresAt,
+        verified: false,
+        ownerUid: "me",
+      });
+      return {
+        group_id: input.groupId,
+        challenge_code: code,
+        expires_at: expiresAt,
+      };
+    }
+    return invoke<MiniAppHubChallengeDto>("miniapp_hub_start_challenge", {
+      hubUrl: cleanUrl,
+      groupId: input.groupId,
+    });
+  },
+  async miniappHubVerifyChallenge(input: {
+    hubUrl: string;
+    groupId: string;
+    challengeCode: string;
+  }): Promise<MiniAppHubVerifyResultDto> {
+    const cleanUrl = input.hubUrl.trim().replace(/\/+$/, "");
+    const cleanCode = input.challengeCode.trim();
+    if (!isTauri()) {
+      const entry = DEMO_MINIAPP_HUB_CHALLENGES.get(`${cleanUrl}::${input.groupId}`);
+      if (!entry || entry.code !== cleanCode || Date.now() > entry.expiresAt) {
+        return {
+          group_id: input.groupId,
+          verified: false,
+          verified_owner_uid: null,
+        };
+      }
+      entry.verified = true;
+      return {
+        group_id: input.groupId,
+        verified: true,
+        verified_owner_uid: entry.ownerUid,
+      };
+    }
+    return invoke<MiniAppHubVerifyResultDto>("miniapp_hub_verify_challenge", {
+      hubUrl: cleanUrl,
+      groupId: input.groupId,
+      challengeCode: cleanCode,
+    });
+  },
+  async miniappCreateFromFiles(
+    input: MiniAppCreateFromFilesInput,
+  ): Promise<MiniAppStoreInstallResultDto> {
+    if (!isTauri()) {
+      const rawManifest = input.files["manifest.json"];
+      if (!rawManifest) {
+        throw new Error("Missing manifest.json in generated files.");
+      }
+      const manifest = JSON.parse(rawManifest) as MiniAppManifestDto;
+      const now = Date.now();
+      const sha256 = computeDemoSha256Hex(
+        Object.keys(input.files)
+          .sort()
+          .map((k) => `${k}:${input.files[k]}`)
+          .join("\n"),
+      );
+      const targetGroupId = (input.targetGroupId || "").trim();
+      let installedPersonal: MiniAppInstallDto | null = null;
+      let groupBinding: MiniAppGroupBindingDto | null = null;
+
+      if (!targetGroupId) {
+        const install: MiniAppInstallDto = {
+          app_id: manifest.id,
+          version: manifest.version,
+          sha256,
+          scope: manifest.scope,
+          source: "local",
+          manifest,
+          enabled: true,
+          installed_at: now,
+          updated_at: now,
+          is_builtin: false,
+        };
+        DEMO_MINIAPP_INSTALLS = [
+          install,
+          ...DEMO_MINIAPP_INSTALLS.filter((m) => m.app_id !== install.app_id),
+        ];
+        installedPersonal = { ...install };
+      } else {
+        const meta = DEMO_GROUP_MEMBERS[targetGroupId];
+        const isAdmin = Boolean(meta && (meta.creator_id === "me" || meta.admin_ids.includes("me")));
+        groupBinding = {
+          group_id: targetGroupId,
+          app_id: manifest.id,
+          version: manifest.version,
+          sha256,
+          status: isAdmin ? "approved" : "pending",
+          submitted_by: "me",
+          submitted_by_name: "Bạn",
+          approved_by: isAdmin ? "me" : "",
+          reject_reason: "",
+          manifest,
+          package_path: "",
+          created_at: now,
+          updated_at: now,
+        };
+        const existing = DEMO_MINIAPP_GROUP_BINDINGS.get(targetGroupId) ?? [];
+        DEMO_MINIAPP_GROUP_BINDINGS.set(targetGroupId, [
+          groupBinding,
+          ...existing.filter(
+            (b) => !(b.app_id === groupBinding!.app_id && b.version === groupBinding!.version),
+          ),
+        ]);
+      }
+
+      return {
+        app_id: manifest.id,
+        version: manifest.version,
+        sha256,
+        scope: manifest.scope,
+        installed_personal: installedPersonal,
+        group_binding: groupBinding,
+      };
+    }
+    return invoke<MiniAppStoreInstallResultDto>("miniapp_create_from_files", {
+      files: input.files,
+      targetGroupId: input.targetGroupId ?? null,
     });
   },
 };

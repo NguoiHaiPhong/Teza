@@ -373,6 +373,8 @@ import type {
   MiniAppPermissionDecision,
   MiniAppPermissionDto,
   MiniAppSessionDto,
+  MiniAppStoreCatalogItemDto,
+  MiniAppStoreInstallResultDto,
   MonitorInfoDto,
   NotificationPrefs,
   NotifyToastPayload,
@@ -518,7 +520,7 @@ import {
   mergeComposerInsertText,
   partitionGroupBindings,
 } from "./utils/miniAppBridge";
-import type { MiniAppForwardedEvent } from "./components/MiniAppFrame";
+import type { MiniAppForwardedEvent, MiniAppGroupDbPushEvent } from "./components/MiniAppFrame";
 const MiniAppSidePanel = lazy(() =>
   import("./components/MiniAppSidePanel").then((m) => ({ default: m.MiniAppSidePanel })),
 );
@@ -530,6 +532,11 @@ const MiniAppPermissionModal = lazy(() =>
 const MiniAppPostSummaryModal = lazy(() =>
   import("./components/MiniAppPermissionModal").then((m) => ({
     default: m.MiniAppPostSummaryModal,
+  })),
+);
+const MiniAppQuickBuilderModal = lazy(() =>
+  import("./components/MiniAppQuickBuilderModal").then((m) => ({
+    default: m.MiniAppQuickBuilderModal,
   })),
 );
 const WebAppHub = lazy(() =>
@@ -893,6 +900,14 @@ export default function App() {
   const [groupMiniAppsLoading, setGroupMiniAppsLoading] = useState<boolean>(false);
   const [forwardedToMiniApp, setForwardedToMiniApp] = useState<MiniAppForwardedEvent | null>(null);
   const forwardedMiniAppSeqRef = useRef(0);
+  const [groupDbUpdateForMiniApp, setGroupDbUpdateForMiniApp] =
+    useState<MiniAppGroupDbPushEvent | null>(null);
+  const groupDbUpdateSeqRef = useRef(0);
+  const [miniAppQuickBuilderCtx, setMiniAppQuickBuilderCtx] = useState<{
+    open: boolean;
+    groupId: string | null;
+    groupTitle: string | null;
+  }>({ open: false, groupId: null, groupTitle: null });
   const activeMiniAppSessionRef = useRef<MiniAppSessionDto | null>(null);
   activeMiniAppSessionRef.current = activeMiniAppSession;
   const miniAppsRef = useRef<MiniAppInstallDto[]>([]);
@@ -1222,6 +1237,7 @@ export default function App() {
       rtfComposerModalOpen ||
       Boolean(miniAppPermModal) ||
       Boolean(miniAppPostSummaryReq) ||
+      miniAppQuickBuilderCtx.open ||
       settingsOpen ||
       navDrawerOpen ||
       folderModalOpen ||
@@ -3593,6 +3609,20 @@ export default function App() {
         } else {
           showSocialNotice(ev.message, ev.tone === "warn" ? "warn" : "info");
         }
+      }),
+    );
+
+    register(
+      bridge.onMiniAppGroupUpdated((ev) => {
+        if (disposed || !ev || !ev.group_id) return;
+        if (ev.group_id === selectedIdRef.current) {
+          void refreshGroupMiniApps(ev.group_id);
+        }
+        groupDbUpdateSeqRef.current += 1;
+        setGroupDbUpdateForMiniApp({
+          seq: groupDbUpdateSeqRef.current,
+          event: ev,
+        });
       }),
     );
 
@@ -6810,6 +6840,7 @@ export default function App() {
       navDrawerOpen ||
       Boolean(miniAppPermModal) ||
       Boolean(miniAppPostSummaryReq) ||
+      miniAppQuickBuilderCtx.open ||
       settingsOpen ||
       folderModalOpen ||
       quickSearchOpen ||
@@ -7443,6 +7474,111 @@ export default function App() {
       }
     },
     [layout.mode, leaveWebApps, showSocialNotice],
+  );
+
+  const miniAppGroupTargets = useMemo(() => {
+    const myUid = myProfile?.uid?.trim() || "";
+    return threads
+      .filter((th) => th.kind === "group")
+      .map((th) => {
+        let isAdmin: boolean | null = null;
+        if (threadDetails && threadDetails.thread_id === th.id) {
+          const perms = computeGroupPermissions(
+            myUid,
+            threadDetails.creator_id?.trim() || "",
+            threadDetails.admin_ids ?? [],
+            threadDetails.settings ?? null,
+          );
+          isAdmin = perms.isLeaderOrDeputy;
+        }
+        return {
+          id: th.id,
+          title: th.title || th.id,
+          isAdmin,
+        };
+      });
+  }, [threads, threadDetails, myProfile?.uid]);
+
+  const handleProbeGroupAdminRole = useCallback(
+    async (groupId: string): Promise<boolean | null> => {
+      try {
+        const details = await bridge.getThreadDetails(groupId);
+        if (!details) return null;
+        const myUid = myProfile?.uid?.trim() || "";
+        const perms = computeGroupPermissions(
+          myUid,
+          details.creator_id?.trim() || "",
+          details.admin_ids ?? [],
+          details.settings ?? null,
+        );
+        return perms.isLeaderOrDeputy;
+      } catch {
+        return null;
+      }
+    },
+    [myProfile?.uid],
+  );
+
+  const handleStoreAppInstalled = useCallback(
+    async (
+      result: MiniAppStoreInstallResultDto,
+      item: MiniAppStoreCatalogItemDto,
+      targetGroupId: string | null,
+    ) => {
+      await refreshMiniApps();
+      if (targetGroupId) {
+        if (selectedIdRef.current === targetGroupId) {
+          await refreshGroupMiniApps(targetGroupId);
+        }
+        const isPending = result.group_binding?.status === "pending";
+        showSocialNotice(
+          isPending
+            ? tRef.current("groupMiniAppSubmittedPendingNotice")
+            : tRef.current("groupMiniAppActivatedNotice"),
+          isPending ? "warn" : "info",
+        );
+      } else {
+        showSocialNotice(
+          tRef.current("miniAppInstalledToast", { name: item.name }),
+          "info",
+        );
+      }
+    },
+    [refreshGroupMiniApps, refreshMiniApps, showSocialNotice],
+  );
+
+  const handleQuickBuilderCreated = useCallback(
+    async (
+      result: MiniAppStoreInstallResultDto,
+      meta: { title: string; targetGroupId: string | null },
+    ) => {
+      await refreshMiniApps();
+      if (meta.targetGroupId) {
+        if (selectedIdRef.current === meta.targetGroupId) {
+          await refreshGroupMiniApps(meta.targetGroupId);
+        }
+        const isPending = result.group_binding?.status === "pending";
+        showSocialNotice(
+          isPending
+            ? tRef.current("groupMiniAppSubmittedPendingNotice")
+            : tRef.current("miniAppBuilderCreatedGroupToast", { name: meta.title }),
+          isPending ? "warn" : "info",
+        );
+      } else {
+        showSocialNotice(
+          tRef.current("miniAppBuilderCreatedPersonalToast", { name: meta.title }),
+          "info",
+        );
+      }
+    },
+    [refreshGroupMiniApps, refreshMiniApps, showSocialNotice],
+  );
+
+  const handlePostHubChallengeToGroup = useCallback(
+    async (groupId: string, challengeMessage: string) => {
+      await bridge.sendText(groupId, challengeMessage);
+    },
+    [],
   );
 
   const handleConfirmPostSummarySend = useCallback(
@@ -12382,6 +12518,7 @@ export default function App() {
             error={miniAppSessionError}
             permissions={activeMiniAppPermissions}
             forwardedEvent={forwardedToMiniApp}
+            groupDbEvent={groupDbUpdateForMiniApp}
             onSelectApp={(appId, opts) =>
               void openMiniAppWithPermissionCheck({
                 appId,
@@ -12412,6 +12549,7 @@ export default function App() {
             activeMiniAppId={activeMiniAppSession?.app_id ?? null}
             activeGroupId={activeThread?.kind === "group" ? activeThread.id : null}
             activeGroupTitle={activeThread?.kind === "group" ? activeThread.title : null}
+            groupTargets={miniAppGroupTargets}
             canBuildWithAi={Boolean(aiConfig?.enabled)}
             onChangeConfig={handleWebAppsCfgChange}
             onLaunch={handleActivateWebApp}
@@ -12441,19 +12579,16 @@ export default function App() {
                 threadTitle: activeThread?.title ?? null,
               })
             }
-            onInstallStoreAppToGroup={
-              activeThread?.kind === "group"
-                ? async (appId) => {
-                    try {
-                      await handleInstallGroupBuiltinMiniApp(activeThread.id, appId);
-                      showSocialNotice(t("groupMiniAppOvertimeInstalledNotice"), "info");
-                    } catch (err) {
-                      showError(err);
-                    }
-                  }
-                : undefined
-            }
+            onProbeGroupAdminRole={handleProbeGroupAdminRole}
+            onStoreAppInstalled={handleStoreAppInstalled}
             onBuildMiniAppWithAi={() => handleQuickBuildMiniAppWithAi()}
+            onOpenQuickBuilder={() =>
+              setMiniAppQuickBuilderCtx({
+                open: true,
+                groupId: activeThread?.kind === "group" ? activeThread.id : null,
+                groupTitle: activeThread?.kind === "group" ? activeThread.title : null,
+              })
+            }
             onCloseToChat={() => {
               setWebAppHubOpen(false);
               if (!selectedIdRef.current) {
@@ -14739,6 +14874,7 @@ export default function App() {
             error={miniAppSessionError}
             permissions={activeMiniAppPermissions}
             forwardedEvent={forwardedToMiniApp}
+            groupDbEvent={groupDbUpdateForMiniApp}
             onSelectApp={(appId, opts) =>
               void openMiniAppWithPermissionCheck({
                 appId,
@@ -15416,6 +15552,14 @@ export default function App() {
                           onQuickBuildMiniAppWithAi={(gid, title) =>
                             handleQuickBuildMiniAppWithAi(gid, title)
                           }
+                          onQuickBuildMiniAppFromTemplate={(gid, title) =>
+                            setMiniAppQuickBuilderCtx({
+                              open: true,
+                              groupId: gid,
+                              groupTitle: title,
+                            })
+                          }
+                          onPostHubChallengeToGroup={handlePostHubChallengeToGroup}
                         />
                       </Suspense>
                     </div>
@@ -17183,6 +17327,16 @@ export default function App() {
           onConfirmSend={(finalText) => void handleConfirmPostSummarySend(finalText)}
           onInsertToComposer={handleInsertPostSummaryToComposer}
           onCancel={() => setMiniAppPostSummaryReq(null)}
+        />
+        <MiniAppQuickBuilderModal
+          open={miniAppQuickBuilderCtx.open}
+          initialGroupId={miniAppQuickBuilderCtx.groupId}
+          initialGroupTitle={miniAppQuickBuilderCtx.groupTitle}
+          groupOptions={miniAppGroupTargets}
+          onClose={() =>
+            setMiniAppQuickBuilderCtx((prev) => ({ ...prev, open: false }))
+          }
+          onCreated={handleQuickBuilderCreated}
         />
       </Suspense>
 

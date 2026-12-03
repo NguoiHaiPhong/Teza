@@ -633,6 +633,194 @@ export function shortSha256(hash: string | null | undefined, length = 12): strin
   return clean.length > length ? `${clean.slice(0, length)}…` : clean;
 }
 
+// ==================== Store Version & Permission Escalation Helpers (Phase 3) ====================
+
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+}
+
+function parseSemver(raw: string | null | undefined): ParsedSemver | null {
+  const trimmed = (raw || "").trim().replace(/^v/i, "");
+  if (!trimmed) return null;
+  const noBuild = trimmed.split("+")[0] ?? "";
+  const dashIdx = noBuild.indexOf("-");
+  const core = dashIdx >= 0 ? noBuild.slice(0, dashIdx) : noBuild;
+  const pre = dashIdx >= 0 ? noBuild.slice(dashIdx + 1) : "";
+  const parts = core.split(".");
+  if (parts.length !== 3) return null;
+  const nums = parts.map((p) => (/^(0|[1-9]\d*)$/.test(p) ? Number(p) : NaN));
+  if (nums.some((n) => !Number.isSafeInteger(n) || n < 0)) return null;
+  const prerelease = pre ? pre.split(".").filter(Boolean) : [];
+  return {
+    major: nums[0],
+    minor: nums[1],
+    patch: nums[2],
+    prerelease,
+  };
+}
+
+/**
+ * Compares two SemVer strings. Returns >0 if `a > b`, <0 if `a < b`, 0 if equal.
+ * Falls back to lexicographic comparison if either version is non-SemVer.
+ */
+export function compareSemver(a: string, b: string): number {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) {
+    return a.trim().localeCompare(b.trim(), undefined, { numeric: true });
+  }
+  if (pa.major !== pb.major) return pa.major - pb.major;
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+  if (pa.patch !== pb.patch) return pa.patch - pb.patch;
+  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
+  if (pa.prerelease.length === 0) return 1;
+  if (pb.prerelease.length === 0) return -1;
+  const len = Math.max(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < len; i += 1) {
+    const ia = pa.prerelease[i];
+    const ib = pb.prerelease[i];
+    if (ia === undefined) return -1;
+    if (ib === undefined) return 1;
+    const na = /^\d+$/.test(ia) ? Number(ia) : null;
+    const nb = /^\d+$/.test(ib) ? Number(ib) : null;
+    if (na !== null && nb !== null) {
+      if (na !== nb) return na - nb;
+    } else if (na !== null) {
+      return -1;
+    } else if (nb !== null) {
+      return 1;
+    } else if (ia !== ib) {
+      return ia < ib ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+export function isStoreUpdateAvailable(
+  installedVersion: string | null | undefined,
+  candidateVersion: string | null | undefined,
+): boolean {
+  const inst = (installedVersion || "").trim();
+  const cand = (candidateVersion || "").trim();
+  if (!inst || !cand) return false;
+  return compareSemver(cand, inst) > 0;
+}
+
+export interface MiniAppPermissionEscalationReport {
+  requiresReapproval: boolean;
+  addedPermissions: string[];
+  addedSensitivePermissions: string[];
+  addedNetworkAllowlist: string[];
+}
+
+function normalizeAllowlistEntry(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\/+$/, "");
+}
+
+/**
+ * Compares a previously installed Mini App manifest against a candidate Store update.
+ * Flags `requiresReapproval = true` whenever ANY new sensitive/network permission or
+ * ANY new `networkAllowlist` domain/origin is introduced.
+ */
+export function detectPermissionEscalation(
+  previous: Pick<MiniAppManifestDto, "permissions" | "networkAllowlist"> | null | undefined,
+  next: Pick<MiniAppManifestDto, "permissions" | "networkAllowlist"> | null | undefined,
+): MiniAppPermissionEscalationReport {
+  if (!previous || !next) {
+    return {
+      requiresReapproval: false,
+      addedPermissions: [],
+      addedSensitivePermissions: [],
+      addedNetworkAllowlist: [],
+    };
+  }
+
+  const prevPerms = new Set(
+    (Array.isArray(previous.permissions) ? previous.permissions : [])
+      .map((p) => (typeof p === "string" ? p.trim().toLowerCase() : ""))
+      .filter(Boolean),
+  );
+  const addedPermissions: string[] = [];
+  const addedSensitivePermissions: string[] = [];
+  const seenNextPerms = new Set<string>();
+
+  for (const raw of Array.isArray(next.permissions) ? next.permissions : []) {
+    if (typeof raw !== "string") continue;
+    const clean = raw.trim();
+    const norm = clean.toLowerCase();
+    if (!clean || seenNextPerms.has(norm)) continue;
+    seenNextPerms.add(norm);
+    if (!prevPerms.has(norm)) {
+      addedPermissions.push(clean);
+      if (isSensitiveMiniAppPermission(clean)) {
+        addedSensitivePermissions.push(clean);
+      }
+    }
+  }
+
+  const prevAllow = new Set(
+    (Array.isArray(previous.networkAllowlist) ? previous.networkAllowlist : [])
+      .map((d) => (typeof d === "string" ? normalizeAllowlistEntry(d) : ""))
+      .filter(Boolean),
+  );
+  const addedNetworkAllowlist: string[] = [];
+  const seenNextAllow = new Set<string>();
+
+  for (const raw of Array.isArray(next.networkAllowlist) ? next.networkAllowlist : []) {
+    if (typeof raw !== "string") continue;
+    const clean = raw.trim();
+    const norm = normalizeAllowlistEntry(clean);
+    if (!clean || seenNextAllow.has(norm)) continue;
+    seenNextAllow.add(norm);
+    if (!prevAllow.has(norm)) {
+      addedNetworkAllowlist.push(clean);
+    }
+  }
+
+  return {
+    requiresReapproval: addedSensitivePermissions.length > 0 || addedNetworkAllowlist.length > 0,
+    addedPermissions,
+    addedSensitivePermissions,
+    addedNetworkAllowlist,
+  };
+}
+
+export function normalizeStoreSourceUrl(raw: string | null | undefined): string | null {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    if (!parsed.hostname) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function isValidMinisignPublicKey(raw: string | null | undefined): boolean {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return true;
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(trimmed)) return false;
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0 || lines.length > 2) return false;
+  const keyLine = lines.length === 2 ? lines[1] : lines[0];
+  return /^RW[A-Za-z0-9+/=]{40,120}$/.test(keyLine);
+}
+
+export function formatHubChallengeMessage(challengeCode: string): string {
+  const clean = (challengeCode || "").trim();
+  return clean ? clean : "";
+}
+
 /**
  * Generates a minimal offline interactive HTML preview when running outside Tauri
  * (browser dev mode) using the exact same `teza:rpc:req` + `channelToken` protocol.
