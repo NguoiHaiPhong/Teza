@@ -1840,6 +1840,7 @@ export const vi = {
   miniAppPreviewDraftToast: "Đang mở Sandbox Preview: {name}",
   miniAppComposerInsertedToast: "Đã chèn nội dung từ Mini App vào ô soạn thảo",
   miniAppMessageForwardedToast: "Đã gửi tin nhắn sang Mini App",
+  miniAppNoForwardTargetNotice: "Chưa có Mini App nào đang bật có quyền nhận tin nhắn gửi sang.",
   miniAppPostSummarySentToast: "Đã gửi bảng tổng hợp vào hội thoại",
   miniAppAiBuilderEnableHint: "Hãy bật \"Cho phép AI xây dựng Mini App\" trong Cài đặt AI để AI tự tạo & xem trước Mini App.",
   miniAppAiQuickPromptPersonal: "Hãy gọi miniapp_get_sdk_spec trước, sau đó xây dựng cho tôi 1 Mini App cá nhân gọn đẹp dùng teza-ui.css, kiểm định bằng miniapp_validate_draft và mở xem trước bằng miniapp_preview_draft.",

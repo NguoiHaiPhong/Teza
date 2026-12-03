@@ -1832,6 +1832,7 @@ export const en: Record<TranslationKey, string> = {
   miniAppPreviewDraftToast: "Opening Sandbox Preview: {name}",
   miniAppComposerInsertedToast: "Inserted Mini App output into composer",
   miniAppMessageForwardedToast: "Forwarded message to Mini App",
+  miniAppNoForwardTargetNotice: "No enabled Mini App declares permission to receive forwarded messages.",
   miniAppPostSummarySentToast: "Posted summary message to conversation",
   miniAppAiBuilderEnableHint: "Enable \"Allow AI to build Mini Apps\" in AI Settings so AI can create & preview Mini Apps.",
   miniAppAiQuickPromptPersonal: "Please call miniapp_get_sdk_spec first, then build a clean personal Mini App using teza-ui.css, validate with miniapp_validate_draft, and open it with miniapp_preview_draft.",

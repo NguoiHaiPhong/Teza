@@ -1,10 +1,13 @@
 import type {
+  MiniAppForwardedMessagePayload,
   MiniAppGroupBindingDto,
   MiniAppGroupBindingStatus,
   MiniAppManifestDto,
   MiniAppPermissionDto,
   MiniAppRpcResponseDto,
   MiniAppSessionDto,
+  ThemeMode,
+  ThreadKind,
 } from "../types.ts";
 
 // ==================== Sandbox & PostMessage Protocol Constants ====================
@@ -341,6 +344,136 @@ export function hasNetworkAccess(
   return hasAllowlist || hasPerm;
 }
 
+export function isMiniAppPermissionDeclared(
+  manifest: Pick<MiniAppManifestDto, "permissions"> | null | undefined,
+  permission: string,
+): boolean {
+  if (!manifest || !Array.isArray(manifest.permissions)) return false;
+  const target = (permission || "").trim().toLowerCase();
+  if (!target) return false;
+  return manifest.permissions.some(
+    (p) => typeof p === "string" && p.trim().toLowerCase() === target,
+  );
+}
+
+export function isMiniAppPermissionGranted(
+  manifest: Pick<MiniAppManifestDto, "permissions"> | null | undefined,
+  decisions: readonly MiniAppPermissionDto[] | null | undefined,
+  permission: string,
+  threadId?: string | null,
+): boolean {
+  if (!isMiniAppPermissionDeclared(manifest, permission)) return false;
+  if (!isSensitiveMiniAppPermission(permission)) return true;
+  if (!Array.isArray(decisions)) return false;
+  const target = permission.trim().toLowerCase();
+  const tid = (threadId ?? "").trim();
+  const exact = tid
+    ? decisions.find(
+        (d) => d.permission.trim().toLowerCase() === target && d.thread_id.trim() === tid,
+      )
+    : undefined;
+  const global = decisions.find(
+    (d) => d.permission.trim().toLowerCase() === target && d.thread_id.trim() === "",
+  );
+  const effective = exact ?? global;
+  return effective?.decision === "allow";
+}
+
+export function buildMiniAppThemePayload(
+  theme: ThemeMode,
+  vars: Record<string, string> = {},
+): {
+  theme: ThemeMode;
+  mode: "light" | "dark";
+  isDark: boolean;
+  vars: Record<string, string>;
+  tokens: {
+    accent: string;
+    bgStage: string;
+    bgSidebar: string;
+    bgSurface: string;
+    textPrimary: string;
+    textSecondary: string;
+    borderSubtle: string;
+    dangerBg: string;
+    dangerText: string;
+  };
+} {
+  const isDark = theme !== "light";
+  return {
+    theme,
+    mode: isDark ? "dark" : "light",
+    isDark,
+    vars: { ...vars },
+    tokens: {
+      accent: vars["--accent"] ?? "",
+      bgStage: vars["--bg-stage"] ?? "",
+      bgSidebar: vars["--bg-sidebar"] ?? "",
+      bgSurface: vars["--bg-surface"] ?? "",
+      textPrimary: vars["--text-primary"] ?? "",
+      textSecondary: vars["--text-secondary"] ?? "",
+      borderSubtle: vars["--border-subtle"] ?? "",
+      dangerBg: vars["--danger-bg"] ?? "",
+      dangerText: vars["--danger-text"] ?? "",
+    },
+  };
+}
+
+export interface MiniAppSdkThreadContextPayload {
+  threadId: string;
+  name: string;
+  isGroup: boolean;
+  title: string;
+  kind: ThreadKind;
+}
+
+export function buildMiniAppThreadContextPayload(
+  thread: { threadId: string; title: string; kind: ThreadKind } | null,
+): MiniAppSdkThreadContextPayload | null {
+  if (!thread) return null;
+  return {
+    threadId: thread.threadId,
+    name: thread.title,
+    isGroup: thread.kind === "group",
+    title: thread.title,
+    kind: thread.kind,
+  };
+}
+
+export interface MiniAppSdkForwardedMessagePayload {
+  msgId: string;
+  threadId: string;
+  senderId: string;
+  senderName: string;
+  text: string;
+  ts: number;
+  msgType?: string;
+  attachmentName?: string | null;
+}
+
+export function buildMiniAppForwardedMessagePayload(
+  msg: MiniAppForwardedMessagePayload,
+): MiniAppSdkForwardedMessagePayload {
+  return {
+    msgId: msg.msg_id,
+    threadId: msg.thread_id,
+    senderId: msg.sender_id,
+    senderName: msg.sender_name,
+    text: msg.text,
+    ts: msg.ts,
+    msgType: msg.msg_type,
+    attachmentName: msg.attachment_name ?? null,
+  };
+}
+
+export function escapeInlineScriptJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/<\//g, "<\\/")
+    .replace(/<!--/g, "<\\!--")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
 export function getMissingSensitivePermissions(
   manifest: Pick<MiniAppManifestDto, "permissions" | "networkAllowlist">,
   decisions: readonly MiniAppPermissionDto[],
@@ -511,8 +644,8 @@ export function buildMiniAppDemoSrcDoc(session: MiniAppSessionDto): string {
   const safeDesc = session.manifest.description.replace(/[<>&"]/g, (ch) =>
     ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : ch === "&" ? "&amp;" : "&quot;",
   );
-  const tokenJson = JSON.stringify(session.channel_token);
-  const appIdJson = JSON.stringify(session.app_id);
+  const tokenJson = escapeInlineScriptJson(session.channel_token);
+  const appIdJson = escapeInlineScriptJson(session.app_id);
 
   return `<!doctype html>
 <html lang="vi">
@@ -570,7 +703,7 @@ export function buildMiniAppDemoSrcDoc(session: MiniAppSessionDto): string {
       pending.delete(data.requestId);
       if (data.ok) p.resolve(data.result); else p.reject(data.error);
     } else if (data.type === "teza:event") {
-      if (data.event === "theme:changed" && data.payload && data.payload.isDark === false) {
+      if (data.event === "theme:changed" && data.payload && (data.payload.mode === "light" || data.payload.isDark === false)) {
         document.documentElement.style.setProperty("--bg", "#f8fafc");
         document.documentElement.style.setProperty("--card", "#ffffff");
         document.documentElement.style.setProperty("--text", "#0f172a");
@@ -578,11 +711,11 @@ export function buildMiniAppDemoSrcDoc(session: MiniAppSessionDto): string {
         document.documentElement.style.setProperty("--border", "rgba(15,23,42,0.12)");
       }
       if (data.event === "context:threadChanged" && data.payload) {
-        document.getElementById("ctx").textContent = "Hội thoại: " + (data.payload.title || data.payload.threadId || "—");
+        document.getElementById("ctx").textContent = "Hội thoại: " + (data.payload.name || data.payload.title || data.payload.threadId || "—");
       }
       if (data.event === "messages:forwarded" && data.payload) {
         const p = data.payload;
-        document.getElementById("log").textContent = "[Forwarded] " + (p.sender_name || "") + ": " + (p.text || "");
+        document.getElementById("log").textContent = "[Forwarded] " + (p.senderName || p.sender_name || "") + ": " + (p.text || "");
         const ta = document.getElementById("note");
         ta.value = (ta.value ? ta.value + "\\n" : "") + "- " + (p.text || "");
       }

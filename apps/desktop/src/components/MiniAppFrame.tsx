@@ -4,6 +4,7 @@ import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
 import type {
   MiniAppForwardedMessagePayload,
+  MiniAppPermissionDto,
   MiniAppRpcResponseDto,
   MiniAppSessionDto,
   ThemeMode,
@@ -13,9 +14,14 @@ import {
   MINIAPP_IFRAME_SANDBOX,
   assertSafeIframeSandbox,
   buildMiniAppDemoSrcDoc,
+  buildMiniAppForwardedMessagePayload,
   buildMiniAppHostEvent,
   buildMiniAppRpcResponse,
+  buildMiniAppThemePayload,
+  buildMiniAppThreadContextPayload,
   generateUtf8BomCsv,
+  isMiniAppPermissionDeclared,
+  isMiniAppPermissionGranted,
   isTrustedMiniAppIframeSource,
   sanitizeCsvFilename,
   validateMiniAppRpcRequest,
@@ -37,6 +43,7 @@ export interface MiniAppFrameProps {
   session: MiniAppSessionDto;
   theme: ThemeMode;
   activeThread: MiniAppActiveThreadContext | null;
+  permissions?: MiniAppPermissionDto[];
   forwardedEvent?: MiniAppForwardedEvent | null;
   isLocked?: boolean;
   onPermissionRequired?: (permission: string) => void;
@@ -44,27 +51,24 @@ export interface MiniAppFrameProps {
 }
 
 function readThemePalettePayload(theme: ThemeMode) {
-  const isDark = theme !== "light";
   if (typeof window === "undefined" || typeof document === "undefined") {
-    return { mode: theme, isDark };
+    return buildMiniAppThemePayload(theme);
   }
   const style = window.getComputedStyle(document.documentElement);
   const readVar = (name: string) => style.getPropertyValue(name).trim();
-  return {
-    mode: theme,
-    isDark,
-    tokens: {
-      accent: readVar("--accent"),
-      bgStage: readVar("--bg-stage"),
-      bgSidebar: readVar("--bg-sidebar"),
-      bgSurface: readVar("--bg-surface"),
-      textPrimary: readVar("--text-primary"),
-      textSecondary: readVar("--text-secondary"),
-      borderSubtle: readVar("--border-subtle"),
-      dangerBg: readVar("--danger-bg"),
-      dangerText: readVar("--danger-text"),
-    },
-  };
+  return buildMiniAppThemePayload(theme, {
+    "--accent": readVar("--accent"),
+    "--accent-soft": readVar("--accent-soft"),
+    "--text-on-accent": readVar("--text-on-accent"),
+    "--bg-stage": readVar("--bg-stage"),
+    "--bg-sidebar": readVar("--bg-sidebar"),
+    "--bg-surface": readVar("--bg-surface"),
+    "--text-primary": readVar("--text-primary"),
+    "--text-secondary": readVar("--text-secondary"),
+    "--border-subtle": readVar("--border-subtle"),
+    "--danger-bg": readVar("--danger-bg"),
+    "--danger-text": readVar("--danger-text"),
+  });
 }
 
 function triggerClientUtf8BomCsvDownload(
@@ -89,6 +93,7 @@ export function MiniAppFrame({
   session,
   theme,
   activeThread,
+  permissions = [],
   forwardedEvent = null,
   isLocked = false,
   onPermissionRequired,
@@ -229,41 +234,79 @@ export function MiniAppFrame({
     postHostEvent("theme:changed", readThemePalettePayload(theme));
   }, [iframeLoaded, isLocked, theme, postHostEvent]);
 
-  // Push active thread changes into the sandboxed iframe
+  const canPushThreadContext = useMemo(
+    () =>
+      isMiniAppPermissionGranted(
+        session.manifest,
+        permissions,
+        "thread:context",
+        activeThread?.threadId,
+      ),
+    [session.manifest, permissions, activeThread?.threadId],
+  );
+  const canPushThreadContextRef = useRef(canPushThreadContext);
+  canPushThreadContextRef.current = canPushThreadContext;
+
+  const canReceiveForwardedMessages = useMemo(
+    () => isMiniAppPermissionDeclared(session.manifest, "messages:selection"),
+    [session.manifest],
+  );
+  const canReceiveForwardedMessagesRef = useRef(canReceiveForwardedMessages);
+  canReceiveForwardedMessagesRef.current = canReceiveForwardedMessages;
+
+  // Push active thread changes into the sandboxed iframe ONLY when thread:context is declared AND granted
   useEffect(() => {
-    if (!iframeLoaded || isLocked) return;
-    postHostEvent("context:threadChanged", activeThread);
+    if (!iframeLoaded || isLocked || !canPushThreadContext) return;
+    postHostEvent("context:threadChanged", buildMiniAppThreadContextPayload(activeThread));
   }, [
     iframeLoaded,
     isLocked,
+    canPushThreadContext,
     activeThread?.threadId,
     activeThread?.title,
     activeThread?.kind,
     postHostEvent,
   ]);
 
-  // Push forwarded message events from MessageBubble context menu
+  // Push forwarded message events ONLY when messages:selection is declared in manifest
   useEffect(() => {
-    if (!forwardedEvent || isLocked) return;
+    if (!forwardedEvent || isLocked || !canReceiveForwardedMessages) return;
     if (forwardedEvent.seq <= lastDeliveredForwardSeqRef.current) return;
     if (!loadedRef.current) {
       pendingForwardRef.current = forwardedEvent;
       return;
     }
     lastDeliveredForwardSeqRef.current = forwardedEvent.seq;
-    postHostEvent("messages:forwarded", forwardedEvent.message);
-  }, [forwardedEvent, isLocked, postHostEvent]);
+    postHostEvent(
+      "messages:forwarded",
+      buildMiniAppForwardedMessagePayload(forwardedEvent.message),
+    );
+  }, [forwardedEvent, isLocked, canReceiveForwardedMessages, postHostEvent]);
 
   const handleIframeLoad = useCallback(() => {
     loadedRef.current = true;
     setIframeLoaded(true);
     postHostEvent("theme:changed", readThemePalettePayload(themeRef.current));
-    postHostEvent("context:threadChanged", activeThreadRef.current);
+    if (canPushThreadContextRef.current) {
+      postHostEvent(
+        "context:threadChanged",
+        buildMiniAppThreadContextPayload(activeThreadRef.current),
+      );
+    }
     const pending = pendingForwardRef.current;
-    if (pending && pending.seq > lastDeliveredForwardSeqRef.current) {
+    if (
+      pending &&
+      canReceiveForwardedMessagesRef.current &&
+      pending.seq > lastDeliveredForwardSeqRef.current
+    ) {
       pendingForwardRef.current = null;
       lastDeliveredForwardSeqRef.current = pending.seq;
-      postHostEvent("messages:forwarded", pending.message);
+      postHostEvent(
+        "messages:forwarded",
+        buildMiniAppForwardedMessagePayload(pending.message),
+      );
+    } else if (!canReceiveForwardedMessagesRef.current) {
+      pendingForwardRef.current = null;
     }
   }, [postHostEvent]);
 

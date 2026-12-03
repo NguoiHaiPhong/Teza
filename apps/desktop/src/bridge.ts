@@ -5281,7 +5281,15 @@ export const bridge = {
           const th = DEMO_THREADS.find((item) => item.id === tid);
           return {
             ok: true,
-            result: th ? { threadId: th.id, title: th.title, kind: th.kind } : null,
+            result: th
+              ? {
+                  threadId: th.id,
+                  name: th.title,
+                  isGroup: th.kind === "group",
+                  title: th.title,
+                  kind: th.kind,
+                }
+              : null,
           };
         }
         case "local.get":
@@ -5623,14 +5631,24 @@ export const bridge = {
     groupId: string,
     appId: string,
     version: string,
+    expectedSha256: string,
     approve: boolean,
     rejectReason = "",
   ): Promise<MiniAppGroupBindingDto> {
+    const cleanExpectedSha = expectedSha256.trim().toLowerCase();
     if (!isTauri()) {
       const list = DEMO_MINIAPP_GROUP_BINDINGS.get(groupId) ?? [];
       const idx = list.findIndex((b) => b.app_id === appId && b.version === version);
       if (idx < 0) {
         throw new Error(`Mini App binding not found: ${appId}@${version}`);
+      }
+      if (approve) {
+        const actualSha = list[idx].sha256.trim().toLowerCase();
+        if (!cleanExpectedSha || actualSha !== cleanExpectedSha) {
+          throw new Error(
+            `SHA-256 mismatch for ${appId}@${version}: package changed after inspection.`,
+          );
+        }
       }
       const next: MiniAppGroupBindingDto = {
         ...list[idx],
@@ -5647,6 +5665,7 @@ export const bridge = {
       groupId,
       appId,
       version,
+      expectedSha256: cleanExpectedSha,
       approve,
       rejectReason,
     });

@@ -259,6 +259,7 @@ export interface GroupAdminPanelProps {
     groupId: string,
     appId: string,
     version: string,
+    expectedSha256: string,
     approve: boolean,
     rejectReason?: string,
   ) => Promise<void>;
@@ -1233,7 +1234,14 @@ export function GroupAdminPanel({
     setMiniAppBusyKey(key);
     setMiniAppNotice(null);
     try {
-      await onReviewGroupMiniApp(groupId, binding.app_id, binding.version, approve, reason);
+      await onReviewGroupMiniApp(
+        groupId,
+        binding.app_id,
+        binding.version,
+        binding.sha256,
+        approve,
+        reason,
+      );
       setRejectingKey(null);
       setRejectReasonDraft("");
       setMiniAppNotice({

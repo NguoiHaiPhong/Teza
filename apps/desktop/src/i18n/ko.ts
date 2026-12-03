@@ -1833,6 +1833,7 @@ export const ko: Record<TranslationKey, string> = {
   miniAppPreviewDraftToast: "Sandbox Preview 열기: {name}",
   miniAppComposerInsertedToast: "미니 앱 내용을 입력창에 삽입했습니다",
   miniAppMessageForwardedToast: "메시지를 미니 앱으로 전달했습니다",
+  miniAppNoForwardTargetNotice: "전달된 메시지를 받을 권한이 있는 활성화된 미니 앱이 없습니다.",
   miniAppPostSummarySentToast: "요약 메시지를 대화에 전송했습니다",
   miniAppAiBuilderEnableHint: "AI 설정에서 \"AI의 미니 앱 제작 허용\"을 켜면 AI가 미니 앱을 생성하고 미리볼 수 있습니다.",
   miniAppAiQuickPromptPersonal: "먼저 miniapp_get_sdk_spec을 호출한 뒤 teza-ui.css를 사용해 깔끔한 개인 미니 앱을 작성하고, miniapp_validate_draft로 검증 후 miniapp_preview_draft로 미리보기를 열어주세요.",

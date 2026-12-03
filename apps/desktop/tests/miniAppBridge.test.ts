@@ -9,17 +9,24 @@ import {
   MINIAPP_SIDEPANEL_MIN_WIDTH,
   UTF8_BOM,
   assertSafeIframeSandbox,
+  buildMiniAppDemoSrcDoc,
+  buildMiniAppForwardedMessagePayload,
   buildMiniAppHostEvent,
   buildMiniAppRpcResponse,
+  buildMiniAppThemePayload,
+  buildMiniAppThreadContextPayload,
   canTransitionGroupBinding,
   categorizeMiniAppPermission,
   clampMiniAppSidePanelWidth,
   escapeCsvCell,
+  escapeInlineScriptJson,
   generateUtf8BomCsv,
   getGroupBindingStatusTone,
   getMissingSensitivePermissions,
   groupPermissionsByCategory,
   hasNetworkAccess,
+  isMiniAppPermissionDeclared,
+  isMiniAppPermissionGranted,
   isSensitiveMiniAppPermission,
   isTrustedMiniAppIframeSource,
   isUserGroupAdmin,
@@ -347,4 +354,194 @@ test("mergeComposerInsertText and clampMiniAppSidePanelWidth behave predictably"
   assert.equal(clampMiniAppSidePanelWidth(100), MINIAPP_SIDEPANEL_MIN_WIDTH);
   assert.equal(clampMiniAppSidePanelWidth(9999), MINIAPP_SIDEPANEL_MAX_WIDTH);
   assert.equal(clampMiniAppSidePanelWidth(450.4), 450);
+});
+
+test("SDK host push payload builders match teza-sdk.js and builtins.rs contracts", () => {
+  const darkTheme = buildMiniAppThemePayload("triforce", {
+    "--accent": "#cfa13a",
+    "--bg-stage": "#0b101b",
+    "--text-primary": "#f5f5f5",
+  });
+  assert.equal(darkTheme.theme, "triforce");
+  assert.equal(darkTheme.mode, "dark");
+  assert.equal(darkTheme.isDark, true);
+  assert.equal(darkTheme.vars["--accent"], "#cfa13a");
+  assert.equal(darkTheme.tokens.accent, "#cfa13a");
+
+  const lightTheme = buildMiniAppThemePayload("light", { "--accent": "#2e6da4" });
+  assert.equal(lightTheme.theme, "light");
+  assert.equal(lightTheme.mode, "light");
+  assert.equal(lightTheme.isDark, false);
+
+  const grpCtx = buildMiniAppThreadContextPayload({
+    threadId: "g123",
+    title: "Kỹ Thuật",
+    kind: "group",
+  });
+  assert.deepEqual(grpCtx, {
+    threadId: "g123",
+    name: "Kỹ Thuật",
+    isGroup: true,
+    title: "Kỹ Thuật",
+    kind: "group",
+  });
+
+  const dmCtx = buildMiniAppThreadContextPayload({
+    threadId: "u42",
+    title: "Minh",
+    kind: "direct",
+  });
+  assert.equal(dmCtx?.isGroup, false);
+  assert.equal(dmCtx?.name, "Minh");
+  assert.equal(buildMiniAppThreadContextPayload(null), null);
+
+  const fwd = buildMiniAppForwardedMessagePayload({
+    msg_id: "m99",
+    thread_id: "g123",
+    sender_id: "u7",
+    sender_name: "Nguyễn An",
+    text: "Nhớ nộp báo cáo trước 17h",
+    ts: 1700000000000,
+    msg_type: "chat.text",
+    attachment_name: null,
+  });
+  assert.deepEqual(fwd, {
+    msgId: "m99",
+    threadId: "g123",
+    senderId: "u7",
+    senderName: "Nguyễn An",
+    text: "Nhớ nộp báo cáo trước 17h",
+    ts: 1700000000000,
+    msgType: "chat.text",
+    attachmentName: null,
+  });
+});
+
+test("permission gating blocks unconsented thread:context and undeclared messages:selection pushes", () => {
+  const manifestWithBoth: MiniAppManifestDto = {
+    schemaVersion: 1,
+    id: "vn.teza.notes",
+    name: "Notes",
+    version: "1.0.0",
+    author: "Teza",
+    description: "",
+    scope: "personal",
+    placements: ["side-panel"],
+    entry: "index.html",
+    permissions: ["theme:read", "thread:context", "messages:selection"],
+    networkAllowlist: [],
+  };
+  const manifestMinimal: MiniAppManifestDto = {
+    ...manifestWithBoth,
+    id: "vn.teza.calc",
+    permissions: ["theme:read", "storage:local"],
+  };
+
+  assert.equal(isMiniAppPermissionDeclared(manifestWithBoth, "messages:selection"), true);
+  assert.equal(isMiniAppPermissionDeclared(manifestMinimal, "messages:selection"), false);
+
+  // Basic declared permission is granted; undeclared is never granted
+  assert.equal(isMiniAppPermissionGranted(manifestMinimal, [], "theme:read"), true);
+  assert.equal(isMiniAppPermissionGranted(manifestMinimal, [], "thread:context"), false);
+
+  // Sensitive thread:context denied/prompted until explicitly allowed
+  assert.equal(isMiniAppPermissionGranted(manifestWithBoth, [], "thread:context", "t1"), false);
+  assert.equal(
+    isMiniAppPermissionGranted(
+      manifestWithBoth,
+      [
+        {
+          app_id: manifestWithBoth.id,
+          thread_id: "",
+          permission: "thread:context",
+          decision: "prompt",
+          updated_at: 1,
+        },
+      ],
+      "thread:context",
+      "t1",
+    ),
+    false,
+  );
+  // Global allow works unless thread-specific deny overrides it
+  assert.equal(
+    isMiniAppPermissionGranted(
+      manifestWithBoth,
+      [
+        {
+          app_id: manifestWithBoth.id,
+          thread_id: "",
+          permission: "thread:context",
+          decision: "allow",
+          updated_at: 1,
+        },
+        {
+          app_id: manifestWithBoth.id,
+          thread_id: "t-secret",
+          permission: "thread:context",
+          decision: "deny",
+          updated_at: 2,
+        },
+      ],
+      "thread:context",
+      "t-normal",
+    ),
+    true,
+  );
+  assert.equal(
+    isMiniAppPermissionGranted(
+      manifestWithBoth,
+      [
+        {
+          app_id: manifestWithBoth.id,
+          thread_id: "",
+          permission: "thread:context",
+          decision: "allow",
+          updated_at: 1,
+        },
+        {
+          app_id: manifestWithBoth.id,
+          thread_id: "t-secret",
+          permission: "thread:context",
+          decision: "deny",
+          updated_at: 2,
+        },
+      ],
+      "thread:context",
+      "t-secret",
+    ),
+    false,
+  );
+});
+
+test("escapeInlineScriptJson and buildMiniAppDemoSrcDoc prevent script tag breakout", () => {
+  const escaped = escapeInlineScriptJson("</script><!--<script>alert(1)</script>");
+  assert.equal(escaped.includes("</script>"), false);
+  assert.equal(escaped.includes("<!--"), false);
+  assert.ok(escaped.includes("<\\/script>"));
+  assert.ok(escaped.includes("<\\!--"));
+
+  const srcDoc = buildMiniAppDemoSrcDoc({
+    session_id: "s1",
+    app_id: "evil</script><!--app",
+    entry_url: "demo://miniapp/test",
+    channel_token: "tok</script><!--123",
+    is_sandbox_preview: true,
+    manifest: {
+      schemaVersion: 1,
+      id: "evil.app",
+      name: "<img src=x>",
+      version: "1.0.0",
+      author: "Test",
+      description: "Desc",
+      scope: "personal",
+      placements: ["side-panel"],
+      entry: "index.html",
+      permissions: ["theme:read"],
+      networkAllowlist: [],
+    },
+  });
+  const scriptMatches = srcDoc.match(/<\/script>/gi) ?? [];
+  assert.equal(scriptMatches.length, 1, "srcDoc must contain only the single closing </script> tag");
+  assert.equal(srcDoc.includes("<!--"), false);
 });

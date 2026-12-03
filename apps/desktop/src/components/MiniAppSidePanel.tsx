@@ -180,7 +180,7 @@ export function MiniAppSidePanel({
       ? permissions.find((p) => p.permission === perm && p.thread_id === tid)
       : undefined;
     const global = permissions.find((p) => p.permission === perm && p.thread_id === "");
-    return exact?.decision ?? global?.decision ?? "ask";
+    return exact?.decision ?? global?.decision ?? "prompt";
   };
 
   const handleTogglePermission = async (perm: string) => {
@@ -522,6 +522,7 @@ export function MiniAppSidePanel({
             session={session}
             theme={theme}
             activeThread={activeThread}
+            permissions={permissions}
             forwardedEvent={forwardedEvent}
             isLocked={isLocked}
             onPermissionRequired={onPermissionRequired}

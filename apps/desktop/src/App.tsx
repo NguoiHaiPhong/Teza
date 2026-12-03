@@ -514,6 +514,7 @@ const VideoCallOverlay = lazy(() =>
 );
 import {
   getMissingSensitivePermissions,
+  isMiniAppPermissionDeclared,
   mergeComposerInsertText,
   partitionGroupBindings,
 } from "./utils/miniAppBridge";
@@ -7238,6 +7239,44 @@ export default function App() {
 
   const handleForwardMessageToMiniApp = useCallback(
     (msg: MessageDto) => {
+      const curSession = activeMiniAppSessionRef.current;
+      const activeAcceptsForward = Boolean(
+        miniAppSidePanelOpen &&
+          curSession &&
+          isMiniAppPermissionDeclared(curSession.manifest, "messages:selection"),
+      );
+
+      let targetAppId: string | null = activeAcceptsForward ? curSession?.app_id ?? null : null;
+      if (!targetAppId) {
+        const preferred =
+          miniAppsRef.current.find(
+            (a) =>
+              a.enabled &&
+              a.app_id === "vn.teza.thread-notes" &&
+              isMiniAppPermissionDeclared(a.manifest, "messages:selection"),
+          ) ??
+          miniAppsRef.current.find(
+            (a) =>
+              a.enabled &&
+              a.scope !== "group" &&
+              isMiniAppPermissionDeclared(a.manifest, "messages:selection"),
+          ) ??
+          miniAppsRef.current.find(
+            (a) => a.enabled && isMiniAppPermissionDeclared(a.manifest, "messages:selection"),
+          );
+        if (!preferred) {
+          showSocialNotice(tRef.current("miniAppNoForwardTargetNotice"), "warn");
+          return;
+        }
+        targetAppId = preferred.app_id;
+        void openMiniAppWithPermissionCheck({
+          appId: preferred.app_id,
+          mode: "side-panel",
+          manifestHint: preferred.manifest,
+          sha256Hint: preferred.sha256,
+        });
+      }
+
       const seq = ++forwardedMiniAppSeqRef.current;
       setForwardedToMiniApp({
         seq,
@@ -7252,25 +7291,9 @@ export default function App() {
           attachment_name: msg.attachment_name,
         },
       });
-      if (!miniAppSidePanelOpen || !activeMiniAppSessionRef.current) {
-        const preferred =
-          miniAppsRef.current.find(
-            (a) => a.enabled && a.app_id === "vn.teza.thread-notes",
-          ) ??
-          miniAppsRef.current.find((a) => a.enabled && a.scope !== "group") ??
-          miniAppsRef.current.find((a) => a.enabled);
-        if (preferred) {
-          void launchMiniAppSessionNow({
-            appId: preferred.app_id,
-            mode: "side-panel",
-          });
-        } else {
-          setMiniAppSidePanelOpen(true);
-        }
-      }
       showSocialNotice(tRef.current("miniAppMessageForwardedToast"), "info");
     },
-    [launchMiniAppSessionNow, miniAppSidePanelOpen, showSocialNotice],
+    [miniAppSidePanelOpen, openMiniAppWithPermissionCheck, showSocialNotice],
   );
 
   const handleInstallLocalMiniApp = useCallback(async () => {
@@ -7368,10 +7391,18 @@ export default function App() {
       groupId: string,
       appId: string,
       version: string,
+      expectedSha256: string,
       approve: boolean,
       rejectReason?: string,
     ) => {
-      await bridge.miniappGroupReview(groupId, appId, version, approve, rejectReason ?? "");
+      await bridge.miniappGroupReview(
+        groupId,
+        appId,
+        version,
+        expectedSha256,
+        approve,
+        rejectReason ?? "",
+      );
       await refreshGroupMiniApps(groupId);
     },
     [refreshGroupMiniApps],
