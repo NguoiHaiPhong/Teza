@@ -877,7 +877,9 @@ export function parseReminderPayload(
   if (!isReminderMessage(msg)) return null;
   if (msg.attachment_name?.startsWith(REMINDER_PREFIX)) {
     try {
-      const raw = JSON.parse(msg.attachment_name.slice(REMINDER_PREFIX.length)) as Partial<ReminderPayload>;
+      const raw = JSON.parse(msg.attachment_name.slice(REMINDER_PREFIX.length)) as Partial<
+        ReminderPayload & { eventId?: string | number; id?: string | number }
+      >;
       const cleanTitle = (raw.title || "").replace(/^⏰\s*/, "").trim() || "Nhắc hẹn";
       const scheduleText =
         typeof raw.scheduleText === "string" && raw.scheduleText.trim()
@@ -890,11 +892,18 @@ export function parseReminderPayload(
       if (startTime <= 0 && !scheduleText) {
         startTime = msg.ts;
       }
+      const rawReminderId = raw.reminderId ?? raw.eventId ?? raw.id;
+      const reminderId =
+        typeof rawReminderId === "string"
+          ? rawReminderId.trim()
+          : typeof rawReminderId === "number" && Number.isFinite(rawReminderId)
+            ? String(rawReminderId)
+            : "";
       const payload: ReminderPayload = {
         title: cleanTitle,
         startTime,
         repeat: typeof raw.repeat === "number" ? raw.repeat : 0,
-        reminderId: typeof raw.reminderId === "string" ? raw.reminderId : "",
+        reminderId,
       };
       if (scheduleText) {
         payload.scheduleText = scheduleText;

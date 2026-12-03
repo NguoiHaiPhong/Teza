@@ -58,9 +58,11 @@ import type {
   MessageDto,
   MessageMention,
   PollDto,
+  ReminderRsvpListDto,
   TextStyleSpanDto,
   ThreadKind,
 } from "../types";
+import { validateZaloGroupInviteUrl } from "../utils/qrSvg";
 import { useI18n } from "../i18n";
 import {
   extractStickerIdentity,
@@ -213,6 +215,12 @@ interface Props {
   discardDisabled?: boolean;
   onSaveFile?: (url: string, name: string, opts?: { threadId?: string; msgId?: string }) => void;
   onOpenExternal?: (url: string) => void;
+  onOpenGroupInviteLink?: (url: string) => void;
+  onReminderRsvp?: (
+    msg: MessageDto,
+    eventId: string,
+    accept: boolean,
+  ) => Promise<ReminderRsvpListDto | void>;
   onCopyError?: (err: unknown) => void;
   onVotePoll?: (
     msg: MessageDto,
@@ -1285,6 +1293,8 @@ export const MessageBubble = memo(function MessageBubble({
   discardDisabled = false,
   onSaveFile,
   onOpenExternal,
+  onOpenGroupInviteLink,
+  onReminderRsvp,
   onCopyError,
   onVotePoll,
   onAddPollOption,
@@ -1339,6 +1349,19 @@ export const MessageBubble = memo(function MessageBubble({
   const [tempRevealed, setTempRevealed] = useState(false);
   const [pollBusy, setPollBusy] = useState(false);
   const [pollError, setPollError] = useState<string | null>(null);
+  const [rsvpState, setRsvpState] = useState<{
+    acceptMembers: string[];
+    rejectMembers: string[];
+    myResponse: 0 | 1 | 2;
+    busy: boolean;
+    error: string | null;
+  }>({
+    acceptMembers: [],
+    rejectMembers: [],
+    myResponse: 0,
+    busy: false,
+    error: null,
+  });
   const [pollRetryTick, setPollRetryTick] = useState(0);
   const [newPollOption, setNewPollOption] = useState("");
   const [confirmLockPoll, setConfirmLockPoll] = useState(false);
@@ -1359,6 +1382,13 @@ export const MessageBubble = memo(function MessageBubble({
     setPhoneCopied(false);
     setCopiedCodeIdx(null);
     setReactionDetailPos(null);
+    setRsvpState({
+      acceptMembers: [],
+      rejectMembers: [],
+      myResponse: 0,
+      busy: false,
+      error: null,
+    });
     return () => {
       if (phoneCopiedTimerRef.current !== null) {
         window.clearTimeout(phoneCopiedTimerRef.current);
@@ -1946,10 +1976,66 @@ export const MessageBubble = memo(function MessageBubble({
   };
 
   const handleOpenExternalLink = (url: string) => {
+    if (onOpenGroupInviteLink) {
+      const inviteLink = validateZaloGroupInviteUrl(url);
+      if (inviteLink) {
+        onOpenGroupInviteLink(inviteLink);
+        return;
+      }
+    }
     if (onOpenExternal) {
       onOpenExternal(url);
     } else {
       void bridge.openExternalUrl(url).catch((err) => onCopyError?.(err));
+    }
+  };
+
+  const handleReminderRsvpClick = async (eventId: string, accept: boolean) => {
+    if (!onReminderRsvp || rsvpState.busy || !eventId) return;
+    setRsvpState((prev) => ({ ...prev, busy: true, error: null }));
+    try {
+      const res = await onReminderRsvp(msg, eventId, accept);
+      const myKey = (currentUserId || "me").trim().replace(/_\d+$/, "");
+      if (res && typeof res === "object") {
+        setRsvpState({
+          acceptMembers: Array.isArray(res.accept_members) ? res.accept_members : [],
+          rejectMembers: Array.isArray(res.reject_members) ? res.reject_members : [],
+          myResponse: accept ? 1 : 2,
+          busy: false,
+          error: null,
+        });
+      } else {
+        setRsvpState((prev) => {
+          const nextAccept = prev.acceptMembers.filter(
+            (u) => u.trim().replace(/_\d+$/, "") !== myKey,
+          );
+          const nextReject = prev.rejectMembers.filter(
+            (u) => u.trim().replace(/_\d+$/, "") !== myKey,
+          );
+          if (accept) nextAccept.push(myKey);
+          else nextReject.push(myKey);
+          return {
+            acceptMembers: nextAccept,
+            rejectMembers: nextReject,
+            myResponse: accept ? 1 : 2,
+            busy: false,
+            error: null,
+          };
+        });
+      }
+    } catch (err) {
+      const clean = String(err).replace(/^Error:\s*/i, "").trim();
+      setRsvpState((prev) => ({
+        ...prev,
+        busy: false,
+        error:
+          clean ||
+          (lang === "en"
+            ? "Failed to update RSVP"
+            : lang === "ko"
+              ? "참석 여부 업데이트 실패"
+              : "Không thể gửi phản hồi nhắc hẹn"),
+      }));
     }
   };
 
@@ -3227,7 +3313,15 @@ export const MessageBubble = memo(function MessageBubble({
                       ? t("repeatDaily")
                       : reminderData.repeat === 2
                         ? t("repeatWeekly")
-                        : t("repeatMonthly")}
+                        : reminderData.repeat === 3
+                          ? t("repeatMonthly")
+                          : reminderData.repeat === 4
+                            ? lang === "en"
+                              ? "Yearly"
+                              : lang === "ko"
+                                ? "매년"
+                                : "Hằng năm"
+                            : t("repeatMonthly")}
                   </span>
                 )}
               </div>
@@ -3239,6 +3333,100 @@ export const MessageBubble = memo(function MessageBubble({
                   {formatReminderCountdown(reminderData.startTime, Date.now(), lang)}
                 </div>
               )}
+              {threadKind === "group" &&
+                reminderData.reminderId &&
+                onReminderRsvp &&
+                !selectMode && (
+                  <div
+                    data-no-copy="true"
+                    className="mt-2 space-y-1.5 border-t pt-2"
+                    style={{ borderColor: "var(--border-subtle)" }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid={`msg-rsvp-accept-${reminderData.reminderId}`}
+                        disabled={rsvpState.busy}
+                        onClick={() => void handleReminderRsvpClick(reminderData.reminderId, true)}
+                        className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition disabled:opacity-55"
+                        style={
+                          rsvpState.myResponse === 1
+                            ? {
+                                background: "var(--accent)",
+                                color: "var(--text-on-accent)",
+                              }
+                            : {
+                                background: "var(--bg-sidebar)",
+                                color: "var(--text-primary)",
+                                border: "1px solid var(--border-subtle)",
+                              }
+                        }
+                      >
+                        {rsvpState.busy ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Check className="h-3 w-3" />
+                        )}
+                        <span>
+                          {lang === "en" ? "Join" : lang === "ko" ? "참석" : "Tham gia"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`msg-rsvp-reject-${reminderData.reminderId}`}
+                        disabled={rsvpState.busy}
+                        onClick={() => void handleReminderRsvpClick(reminderData.reminderId, false)}
+                        className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition disabled:opacity-55"
+                        style={
+                          rsvpState.myResponse === 2
+                            ? {
+                                background: "var(--danger-bg)",
+                                color: "var(--danger-text)",
+                                border: "1px solid rgba(244, 63, 94, 0.45)",
+                              }
+                            : {
+                                background: "var(--bg-sidebar)",
+                                color: "var(--text-secondary)",
+                                border: "1px solid var(--border-subtle)",
+                              }
+                        }
+                      >
+                        <X className="h-3 w-3" />
+                        <span>
+                          {lang === "en" ? "Decline" : lang === "ko" ? "불참" : "Từ chối"}
+                        </span>
+                      </button>
+                    </div>
+                    {(rsvpState.acceptMembers.length > 0 || rsvpState.rejectMembers.length > 0) && (
+                      <div
+                        className="flex flex-wrap items-center gap-1.5 text-[10.5px]"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <span style={{ color: "var(--status-success-text)" }}>
+                          {lang === "en"
+                            ? `${rsvpState.acceptMembers.length} going`
+                            : lang === "ko"
+                              ? `참석 ${rsvpState.acceptMembers.length}`
+                              : `${rsvpState.acceptMembers.length} tham gia`}
+                        </span>
+                        <span>·</span>
+                        <span>
+                          {lang === "en"
+                            ? `${rsvpState.rejectMembers.length} declined`
+                            : lang === "ko"
+                              ? `불참 ${rsvpState.rejectMembers.length}`
+                              : `${rsvpState.rejectMembers.length} từ chối`}
+                        </span>
+                      </div>
+                    )}
+                    {rsvpState.error && (
+                      <div className="text-[10.5px]" style={{ color: "var(--danger-text)" }}>
+                        {rsvpState.error}
+                      </div>
+                    )}
+                  </div>
+                )}
             </div>
           </div>
         ) : pollData ? (

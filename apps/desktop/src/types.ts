@@ -929,6 +929,73 @@ export interface PresenceUpdatedEvent {
   last_online_ts: number;
 }
 
+export interface GroupBlockedMemberDto {
+  uid: string;
+  display_name: string;
+  avatar: string;
+}
+
+export interface GroupBlockedMembersListDto {
+  members: GroupBlockedMemberDto[];
+  has_more: boolean;
+}
+
+export interface GroupLinkPreviewDto {
+  group_id: string;
+  name: string;
+  avatar: string;
+  desc: string;
+  creator_id: string;
+  total_members: number;
+  has_more_members: boolean;
+  is_member: boolean;
+  link: string;
+}
+
+export interface BoardTopicItemDto {
+  id: string;
+  group_id: string;
+  kind: "note" | "reminder" | "pin" | "poll" | string;
+  topic_type: number;
+  title: string;
+  extra: string;
+  emoji: string;
+  color: number;
+  start_time: number;
+  duration: number;
+  repeat: number;
+  repeat_rule: string;
+  is_pinned: boolean;
+  creator_id: string;
+  editor_id: string;
+  create_time: number;
+  edit_time: number;
+  accept_members: string[];
+  reject_members: string[];
+  my_response: number;
+  is_one_on_one: boolean;
+}
+
+export interface BoardListDto {
+  items: BoardTopicItemDto[];
+  has_more: boolean;
+  last_id: string;
+  last_type: number;
+}
+
+export interface ReminderRsvpListDto {
+  event_id: string;
+  accept_members: string[];
+  reject_members: string[];
+}
+
+export interface BoardUpdatedEvent {
+  thread_id: string;
+  kind: string;
+  action: string;
+  topic_id?: string | null;
+}
+
 import type {
   AiConfigDto as AutomationAiConfigDto,
   AiConfigUpdateDto as AutomationAiConfigUpdateDto,

@@ -1597,6 +1597,8 @@ pub(crate) async fn restart_ws_worker(
                     let mut read_synced_events: Vec<(String, bool)> = Vec::new();
                     let mut social_events: Vec<SocialWsEventDto> = Vec::new();
                     let mut poll_updated_events: Vec<(String, Option<i64>)> = Vec::new();
+                    let mut board_updated_events: Vec<zalo_core::chat::BoardUpdatedDto> =
+                        Vec::new();
                     let mut poll_detail_refresh_jobs: Vec<(String, i64)> = Vec::new();
                     let mut self_removed_thread_ids: Vec<String> = Vec::new();
                     let mut newly_hidden_thread_ids: Vec<String> = Vec::new();
@@ -2355,6 +2357,9 @@ pub(crate) async fn restart_ws_worker(
                                 WsParsedAction::PollUpdated { thread_id, poll_id } => {
                                     poll_updated_events.push((thread_id, poll_id));
                                 }
+                                WsParsedAction::BoardUpdated(ev) => {
+                                    board_updated_events.push(ev);
+                                }
                                 WsParsedAction::FileUploadDone { .. }
                                 | WsParsedAction::PhotoUploadDone(_)
                                 | WsParsedAction::VoiceUploadDone(_) => {}
@@ -2496,6 +2501,9 @@ pub(crate) async fn restart_ws_worker(
                     }
                     for ev in presence_events {
                         let _ = app.emit_to("main", "core://presence-updated", &ev);
+                    }
+                    for ev in board_updated_events {
+                        let _ = app.emit_to("main", "core://board-updated", &ev);
                     }
                     if resync_labels {
                         let _ = app.emit("core://labels-updated", ());

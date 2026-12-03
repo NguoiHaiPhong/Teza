@@ -11,9 +11,10 @@ use crate::chat::threads::{
     value_as_bool, value_as_i64,
 };
 use crate::chat::{
-    CreateGroupResultDto, GroupActionResultDto, GroupDeputyResultDto, GroupInvitationItemDto,
-    GroupInvitesListDto, GroupLinkDetailDto, GroupSettingsDto, PendingGroupMemberDto,
-    PendingGroupMembersResultDto, PendingReviewItemResultDto, ReviewPendingMembersResultDto,
+    CreateGroupResultDto, GroupActionResultDto, GroupBlockedMemberDto, GroupBlockedMembersListDto,
+    GroupDeputyResultDto, GroupInvitationItemDto, GroupInvitesListDto, GroupLinkDetailDto,
+    GroupLinkPreviewDto, GroupSettingsDto, PendingGroupMemberDto, PendingGroupMembersResultDto,
+    PendingReviewItemResultDto, ReviewPendingMembersResultDto,
 };
 use crate::session::Session;
 
@@ -1081,6 +1082,448 @@ pub async fn reject_group_invites(
     parse_group_action_response(&resp, first_gid, "Không thể từ chối lời mời vào nhóm")
 }
 
+const CHANGE_OWNER_SPEC: (GroupProtocolMethod, &str) =
+    (GroupProtocolMethod::PostForm, "api/group/change-owner");
+const DISPERSE_GROUP_SPEC: (GroupProtocolMethod, &str) =
+    (GroupProtocolMethod::PostForm, "api/group/disperse");
+const BLOCKED_MEMBERS_LIST_SPEC: (GroupProtocolMethod, &str) =
+    (GroupProtocolMethod::Get, "api/group/blockedmems/list");
+const BLOCKED_MEMBERS_ADD_SPEC: (GroupProtocolMethod, &str) =
+    (GroupProtocolMethod::Get, "api/group/blockedmems/add");
+const BLOCKED_MEMBERS_REMOVE_SPEC: (GroupProtocolMethod, &str) =
+    (GroupProtocolMethod::Get, "api/group/blockedmems/remove");
+const GROUP_LINK_GINFO_SPEC: (GroupProtocolMethod, &str) =
+    (GroupProtocolMethod::Get, "api/group/link/ginfo");
+const GROUP_LINK_JOIN_SPEC: (GroupProtocolMethod, &str) =
+    (GroupProtocolMethod::Get, "api/group/link/join");
+
+/// Build encrypted params for `POST {group}/api/group/change-owner` (`10063`).
+pub fn build_change_group_owner_body(
+    clean_gid: &str,
+    clean_new_owner_id: &str,
+    imei: &str,
+) -> Value {
+    obj(&[
+        ("grid", json!(clean_gid)),
+        ("newAdminId", json!(clean_new_owner_id)),
+        ("imei", json!(imei)),
+        ("language", json!("vi")),
+    ])
+}
+
+/// Build encrypted params for `POST {group}/api/group/disperse` (`11832`).
+pub fn build_disperse_group_body(clean_gid: &str, imei: &str) -> Value {
+    obj(&[("imei", json!(imei)), ("grid", json!(clean_gid))])
+}
+
+/// Build encrypted params for `GET {group}/api/group/blockedmems/list` (`11811`).
+pub fn build_blocked_group_members_list_body(clean_gid: &str, page: u32, imei: &str) -> Value {
+    obj(&[
+        ("grid", json!(clean_gid)),
+        ("page", json!(page.max(1))),
+        ("count", json!(50)),
+        ("imei", json!(imei)),
+    ])
+}
+
+/// Build encrypted params for `GET {group}/api/group/blockedmems/{add,remove}` (`11812`, `11813`).
+pub fn build_blocked_group_members_mutate_body(
+    clean_gid: &str,
+    clean_members: &[String],
+) -> Value {
+    obj(&[("grid", json!(clean_gid)), ("members", json!(clean_members))])
+}
+
+/// Validate and trim a Zalo group invite link (`https?://(zaloapp.com|zalo.me)/g/<code>`).
+pub fn validate_group_invite_link(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Liên kết mời nhóm không được để trống");
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| anyhow::anyhow!("Liên kết mời nhóm không hợp lệ"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("Liên kết mời nhóm phải bắt đầu bằng http:// hoặc https://");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        anyhow::bail!("Liên kết mời nhóm không hợp lệ");
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .unwrap_or_default();
+    if host != "zalo.me" && host != "zaloapp.com" {
+        anyhow::bail!("Chỉ hỗ trợ liên kết nhóm từ zalo.me hoặc zaloapp.com");
+    }
+    let rest = parsed
+        .path()
+        .strip_prefix("/g/")
+        .ok_or_else(|| anyhow::anyhow!("Liên kết mời nhóm không đúng định dạng /g/..."))?;
+    let code = rest.trim_end_matches('/');
+    if code.is_empty()
+        || code.len() > 128
+        || code.contains('/')
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        anyhow::bail!("Mã liên kết mời nhóm không hợp lệ");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Build encrypted params for `GET {group}/api/group/link/ginfo` (`11824`).
+pub fn build_group_link_info_body(clean_link: &str) -> Value {
+    obj(&[
+        ("link", json!(clean_link)),
+        ("avatar_size", json!(160)),
+        ("member_avatar_size", json!(160)),
+        ("mpage", json!(1)),
+    ])
+}
+
+/// Build encrypted params for `GET {group}/api/group/link/join` (`11825`).
+pub fn build_join_group_by_link_body(clean_link: &str) -> Value {
+    obj(&[("link", json!(clean_link)), ("clientLang", json!("vi"))])
+}
+
+/// Parse response from `GET {group}/api/group/blockedmems/list` (`11811`).
+pub fn parse_blocked_group_members_response(resp: &Value) -> Result<GroupBlockedMembersListDto> {
+    check_group_error(resp, "Không thể tải danh sách thành viên bị chặn")?;
+    let data_owned = resp.get("data").and_then(unwrap_json_field).map(|d| {
+        if let Some(inner) = d.get("data").and_then(unwrap_json_field) {
+            if inner.is_object() {
+                return inner;
+            }
+        }
+        d
+    });
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let has_more = data
+        .get("has_more")
+        .or_else(|| data.get("hasMore"))
+        .and_then(value_as_bool)
+        .unwrap_or(false);
+    let raw_list = data
+        .get("blocked_members")
+        .or_else(|| data.get("blockedMembers"))
+        .or_else(|| data.get("members"))
+        .or_else(|| data.get("users"))
+        .or_else(|| data.get("items"))
+        .and_then(unwrap_json_field);
+
+    let mut members = Vec::new();
+    if let Some(arr) = raw_list.as_ref().and_then(Value::as_array) {
+        for item in arr {
+            let (uid, display_name, avatar) = match item {
+                Value::String(s) => {
+                    let u = clean_uid(s);
+                    (u.clone(), u, String::new())
+                }
+                Value::Number(n) => {
+                    let u = n.to_string();
+                    (u.clone(), u, String::new())
+                }
+                Value::Object(_) => {
+                    let Some(u) = pick_str(item, &["id", "uid", "userId", "memberId"])
+                        .map(|s| clean_uid(&s))
+                        .filter(|s| !s.is_empty() && s != "0")
+                    else {
+                        continue;
+                    };
+                    let dpn = pick_str(
+                        item,
+                        &["dName", "dpn", "displayName", "display_name", "zaloName", "name"],
+                    )
+                    .unwrap_or_else(|| u.clone());
+                    let avt = pick_str(item, &["avatar", "avt", "profile_avatar"])
+                        .map(|s| normalize_avatar_url(&s))
+                        .unwrap_or_default();
+                    (u, dpn, avt)
+                }
+                _ => continue,
+            };
+            if uid.is_empty() || uid == "0" {
+                continue;
+            }
+            if members.iter().any(|m: &GroupBlockedMemberDto| m.uid == uid) {
+                continue;
+            }
+            members.push(GroupBlockedMemberDto {
+                uid,
+                display_name,
+                avatar,
+            });
+        }
+    }
+
+    Ok(GroupBlockedMembersListDto { members, has_more })
+}
+
+/// Parse response from `GET {group}/api/group/link/ginfo` (`11824`).
+pub fn parse_group_link_info_response(
+    resp: &Value,
+    clean_link: &str,
+    my_uid: Option<&str>,
+) -> Result<GroupLinkPreviewDto> {
+    ensure_not_expired(resp)?;
+    let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
+    if matches!(code, 227 | 228) {
+        anyhow::bail!("Liên kết mời không hợp lệ hoặc đã hết hạn");
+    }
+    check_group_error(resp, "Không thể xem thông tin nhóm từ liên kết")?;
+
+    let data_owned = resp.get("data").and_then(unwrap_json_field).map(|d| {
+        if let Some(inner) = d.get("data").and_then(unwrap_json_field) {
+            if inner.is_object() {
+                return inner;
+            }
+        }
+        d
+    });
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let group_id = pick_str(data, &["groupId", "grid", "group_id", "id"])
+        .map(|s| clean_group_id(&s).trim().to_string())
+        .filter(|s| !s.is_empty() && s != "0")
+        .unwrap_or_default();
+    let name = pick_str(data, &["name", "groupName", "displayName"])
+        .unwrap_or_else(|| format!("Nhóm {group_id}"));
+    let avatar = pick_str(data, &["fullAvt", "avt", "avatar", "groupAvatar", "thumb"])
+        .map(|u| normalize_avatar_url(&u))
+        .unwrap_or_default();
+    let desc = pick_str(data, &["desc", "description", "gdesc"]).unwrap_or_default();
+    let creator_id = pick_str(data, &["creatorId", "creator_id"])
+        .map(|s| clean_uid(&s))
+        .unwrap_or_default();
+    let current_mems_owned = data.get("currentMems").and_then(unwrap_json_field);
+    let current_mems = current_mems_owned.as_ref().and_then(Value::as_array);
+    let total_members = data
+        .get("totalMember")
+        .or_else(|| data.get("totalMembers"))
+        .or_else(|| data.get("total_members"))
+        .and_then(value_as_i64)
+        .map(|n| n.max(0) as u32)
+        .unwrap_or_else(|| current_mems.map(|a| a.len() as u32).unwrap_or(0));
+    let has_more_members = data
+        .get("hasMoreMember")
+        .or_else(|| data.get("has_more_member"))
+        .or_else(|| data.get("hasMoreMembers"))
+        .or_else(|| data.get("has_more_members"))
+        .and_then(value_as_bool)
+        .unwrap_or(false);
+
+    let explicit_is_member = data
+        .get("isMember")
+        .or_else(|| data.get("is_member"))
+        .or_else(|| data.get("isJoined"))
+        .and_then(value_as_bool);
+    let is_member = explicit_is_member.unwrap_or_else(|| {
+        let Some(clean_me) = my_uid
+            .map(clean_uid)
+            .filter(|s| !s.is_empty() && s != "0")
+        else {
+            return false;
+        };
+        if creator_id == clean_me {
+            return true;
+        }
+        current_mems.is_some_and(|arr| {
+            arr.iter().any(|entry| {
+                pick_str(entry, &["id", "uid", "userId"])
+                    .map(|s| clean_uid(&s))
+                    .is_some_and(|uid| uid == clean_me)
+            })
+        })
+    });
+    let link = pick_str(data, &["link", "url"]).unwrap_or_else(|| clean_link.to_string());
+
+    Ok(GroupLinkPreviewDto {
+        group_id,
+        name,
+        avatar,
+        desc,
+        creator_id,
+        total_members,
+        has_more_members,
+        is_member,
+        link,
+    })
+}
+
+/// Parse response from `GET {group}/api/group/link/join` (`11825`), mapping Zalo error codes
+/// `0`, `240` (pending approval), `178` (already a member), and `227`/`228` (invalid/expired).
+pub fn parse_join_group_by_link_response(resp: &Value) -> Result<GroupActionResultDto> {
+    ensure_not_expired(resp)?;
+    let data_owned = resp.get("data").and_then(unwrap_json_field);
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let group_id = pick_str(data, &["groupId", "grid", "group_id", "id"])
+        .map(|s| clean_group_id(&s).trim().to_string())
+        .filter(|s| !s.is_empty() && s != "0")
+        .unwrap_or_default();
+    let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
+    match code {
+        0 => Ok(GroupActionResultDto {
+            ok: true,
+            group_id,
+            message: "Đã tham gia nhóm".to_string(),
+        }),
+        240 => Ok(GroupActionResultDto {
+            ok: true,
+            group_id,
+            message: "Đã gửi yêu cầu tham gia, đang chờ trưởng/phó nhóm duyệt".to_string(),
+        }),
+        178 => Ok(GroupActionResultDto {
+            ok: true,
+            group_id,
+            message: "Bạn đã là thành viên của nhóm này".to_string(),
+        }),
+        227 | 228 => Ok(GroupActionResultDto {
+            ok: false,
+            group_id,
+            message: "Liên kết mời không hợp lệ hoặc đã hết hạn".to_string(),
+        }),
+        177 => Ok(GroupActionResultDto {
+            ok: false,
+            group_id,
+            message: "Nhóm đã đạt giới hạn thành viên tối đa".to_string(),
+        }),
+        _ => {
+            check_group_error(resp, "Không thể tham gia nhóm qua liên kết")?;
+            Ok(GroupActionResultDto {
+                ok: true,
+                group_id,
+                message: "Đã tham gia nhóm".to_string(),
+            })
+        }
+    }
+}
+
+/// Transfer group ownership to another member (`POST {group}/api/group/change-owner`, `10063`).
+pub async fn change_group_owner(
+    session: &Session,
+    group_id: &str,
+    new_owner_id: &str,
+) -> Result<GroupActionResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() || clean_gid == "0" {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let clean_new_owner = clean_uid(new_owner_id);
+    if clean_new_owner.is_empty() || clean_new_owner == "0" {
+        anyhow::bail!("Mã người nhận quyền trưởng nhóm không hợp lệ");
+    }
+    let my_uid = clean_uid(&session.profile.uid);
+    if !my_uid.is_empty() && clean_new_owner == my_uid {
+        anyhow::bail!("Bạn đã là trưởng nhóm hiện tại");
+    }
+    let body = build_change_group_owner_body(clean_gid, &clean_new_owner, &session.imei);
+    let resp = send_group_protocol_request(session, CHANGE_OWNER_SPEC, &body).await?;
+    parse_group_action_response(&resp, clean_gid, "Không thể chuyển quyền trưởng nhóm")
+}
+
+/// Disperse (permanently dissolve) a group (`POST {group}/api/group/disperse`, `11832`).
+pub async fn disperse_group(session: &Session, group_id: &str) -> Result<GroupActionResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() || clean_gid == "0" {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let body = build_disperse_group_body(clean_gid, &session.imei);
+    let resp = send_group_protocol_request(session, DISPERSE_GROUP_SPEC, &body).await?;
+    parse_group_action_response(&resp, clean_gid, "Không thể giải tán nhóm")
+}
+
+/// List blocked members of a group (`GET {group}/api/group/blockedmems/list`, `11811`).
+pub async fn list_blocked_group_members(
+    session: &Session,
+    group_id: &str,
+    page: u32,
+) -> Result<GroupBlockedMembersListDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() || clean_gid == "0" {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let body = build_blocked_group_members_list_body(clean_gid, page, &session.imei);
+    let resp = send_group_protocol_request(session, BLOCKED_MEMBERS_LIST_SPEC, &body).await?;
+    parse_blocked_group_members_response(&resp)
+}
+
+/// Add members to a group's blocked list (`GET {group}/api/group/blockedmems/add`, `11812`).
+pub async fn add_blocked_group_members(
+    session: &Session,
+    group_id: &str,
+    member_ids: &[String],
+) -> Result<GroupActionResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() || clean_gid == "0" {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let my_uid = (!session.profile.uid.trim().is_empty()).then_some(session.profile.uid.as_str());
+    let clean_members = clean_dedup_member_ids(member_ids, my_uid);
+    if clean_members.is_empty() {
+        anyhow::bail!("Vui lòng chọn ít nhất 1 thành viên");
+    }
+    let body = build_blocked_group_members_mutate_body(clean_gid, &clean_members);
+    let resp = send_group_protocol_request(session, BLOCKED_MEMBERS_ADD_SPEC, &body).await?;
+    parse_group_action_response(&resp, clean_gid, "Không thể chặn thành viên khỏi nhóm")
+}
+
+/// Remove members from a group's blocked list (`GET {group}/api/group/blockedmems/remove`, `11813`).
+pub async fn remove_blocked_group_members(
+    session: &Session,
+    group_id: &str,
+    member_ids: &[String],
+) -> Result<GroupActionResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() || clean_gid == "0" {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let clean_members = clean_dedup_member_ids(member_ids, None);
+    if clean_members.is_empty() {
+        anyhow::bail!("Vui lòng chọn ít nhất 1 thành viên");
+    }
+    let body = build_blocked_group_members_mutate_body(clean_gid, &clean_members);
+    let resp = send_group_protocol_request(session, BLOCKED_MEMBERS_REMOVE_SPEC, &body).await?;
+    parse_group_action_response(&resp, clean_gid, "Không thể bỏ chặn thành viên khỏi nhóm")
+}
+
+/// Preview group metadata from an invite link (`GET {group}/api/group/link/ginfo`, `11824`).
+pub async fn get_group_link_info(session: &Session, link: &str) -> Result<GroupLinkPreviewDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_link = validate_group_invite_link(link)?;
+    let body = build_group_link_info_body(&clean_link);
+    let resp = send_group_protocol_request(session, GROUP_LINK_GINFO_SPEC, &body).await?;
+    let my_uid = (!session.profile.uid.trim().is_empty()).then_some(session.profile.uid.as_str());
+    parse_group_link_info_response(&resp, &clean_link, my_uid)
+}
+
+/// Join a group using an invite link (`GET {group}/api/group/link/join`, `11825`).
+pub async fn join_group_by_link(session: &Session, link: &str) -> Result<GroupActionResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_link = validate_group_invite_link(link)?;
+    let body = build_join_group_by_link_body(&clean_link);
+    let resp = send_group_protocol_request(session, GROUP_LINK_JOIN_SPEC, &body).await?;
+    parse_join_group_by_link_response(&resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1667,5 +2110,257 @@ mod tests {
         assert_eq!(parsed.invitations[1].inviter_name, "lan_ai");
         assert_eq!(parsed.invitations[1].invite_type, 1);
         assert!(parsed.invitations[1].is_pending_review);
+    }
+
+    #[test]
+    fn change_owner_and_disperse_payloads_and_specs() {
+        assert_eq!(
+            CHANGE_OWNER_SPEC,
+            (GroupProtocolMethod::PostForm, "api/group/change-owner")
+        );
+        assert_eq!(
+            DISPERSE_GROUP_SPEC,
+            (GroupProtocolMethod::PostForm, "api/group/disperse")
+        );
+
+        let owner_body = build_change_group_owner_body("998877", "2002", "imei-owner");
+        assert_eq!(
+            owner_body,
+            json!({
+                "grid": "998877",
+                "newAdminId": "2002",
+                "imei": "imei-owner",
+                "language": "vi"
+            })
+        );
+
+        let disperse_body = build_disperse_group_body("998877", "imei-disperse");
+        assert_eq!(
+            disperse_body,
+            json!({
+                "imei": "imei-disperse",
+                "grid": "998877"
+            })
+        );
+    }
+
+    #[test]
+    fn blocked_members_list_add_remove_payloads_and_parser() {
+        assert_eq!(
+            BLOCKED_MEMBERS_LIST_SPEC,
+            (GroupProtocolMethod::Get, "api/group/blockedmems/list")
+        );
+        assert_eq!(
+            BLOCKED_MEMBERS_ADD_SPEC,
+            (GroupProtocolMethod::Get, "api/group/blockedmems/add")
+        );
+        assert_eq!(
+            BLOCKED_MEMBERS_REMOVE_SPEC,
+            (GroupProtocolMethod::Get, "api/group/blockedmems/remove")
+        );
+
+        // Page 0 clamps to 1.
+        let list_body_0 = build_blocked_group_members_list_body("554433", 0, "imei-blk");
+        assert_eq!(
+            list_body_0,
+            json!({
+                "grid": "554433",
+                "page": 1,
+                "count": 50,
+                "imei": "imei-blk"
+            })
+        );
+        let list_body_3 = build_blocked_group_members_list_body("554433", 3, "imei-blk");
+        assert_eq!(list_body_3["page"], 3);
+
+        let mutate_body =
+            build_blocked_group_members_mutate_body("554433", &["101".into(), "102".into()]);
+        assert_eq!(
+            mutate_body,
+            json!({
+                "grid": "554433",
+                "members": ["101", "102"]
+            })
+        );
+
+        let resp = json!({
+            "error_code": 0,
+            "data": {
+                "has_more": 1,
+                "blocked_members": [
+                    {
+                        "id": "101_0",
+                        "dName": "Nguyễn Spam",
+                        "avatar": "//s120-ava-talk.zadn.vn/spam.jpg"
+                    },
+                    {
+                        "uid": "102",
+                        "displayName": "Trần Quảng Cáo",
+                        "avatar": "https://s120-ava-talk.zadn.vn/default"
+                    },
+                    {
+                        "id": "101",
+                        "dName": "Duplicate"
+                    },
+                    "103_0"
+                ]
+            }
+        });
+        let parsed = parse_blocked_group_members_response(&resp).unwrap();
+        assert!(parsed.has_more);
+        assert_eq!(parsed.members.len(), 3);
+        assert_eq!(parsed.members[0].uid, "101");
+        assert_eq!(parsed.members[0].display_name, "Nguyễn Spam");
+        assert_eq!(
+            parsed.members[0].avatar,
+            "https://s120-ava-talk.zadn.vn/spam.jpg"
+        );
+        assert_eq!(parsed.members[1].uid, "102");
+        assert_eq!(parsed.members[1].display_name, "Trần Quảng Cáo");
+        assert_eq!(parsed.members[1].avatar, "");
+        assert_eq!(parsed.members[2].uid, "103");
+        assert_eq!(parsed.members[2].display_name, "103");
+    }
+
+    #[test]
+    fn group_invite_link_validation_preview_and_join_error_codes() {
+        assert_eq!(
+            GROUP_LINK_GINFO_SPEC,
+            (GroupProtocolMethod::Get, "api/group/link/ginfo")
+        );
+        assert_eq!(
+            GROUP_LINK_JOIN_SPEC,
+            (GroupProtocolMethod::Get, "api/group/link/join")
+        );
+
+        assert_eq!(
+            validate_group_invite_link("  https://zalo.me/g/teza_123-AB  ").unwrap(),
+            "https://zalo.me/g/teza_123-AB"
+        );
+        assert_eq!(
+            validate_group_invite_link("http://zaloapp.com/g/abc999").unwrap(),
+            "http://zaloapp.com/g/abc999"
+        );
+        assert!(validate_group_invite_link("").is_err());
+        assert!(validate_group_invite_link("https://evil.example/g/abc123").is_err());
+        assert!(validate_group_invite_link("https://zalo.me/0912345678").is_err());
+        assert!(validate_group_invite_link("https://zalo.me/g/").is_err());
+        assert!(validate_group_invite_link("https://zalo.me/g/abc/extra").is_err());
+        assert!(validate_group_invite_link("https://user:pass@zalo.me/g/abc").is_err());
+        assert!(validate_group_invite_link("javascript:alert(1)").is_err());
+
+        assert_eq!(
+            build_group_link_info_body("https://zalo.me/g/teza123"),
+            json!({
+                "link": "https://zalo.me/g/teza123",
+                "avatar_size": 160,
+                "member_avatar_size": 160,
+                "mpage": 1
+            })
+        );
+        assert_eq!(
+            build_join_group_by_link_body("https://zalo.me/g/teza123"),
+            json!({
+                "link": "https://zalo.me/g/teza123",
+                "clientLang": "vi"
+            })
+        );
+
+        let ginfo_resp = json!({
+            "error_code": 0,
+            "data": {
+                "groupId": "g778899",
+                "name": "Nhóm Công Nghệ",
+                "fullAvt": "//s160-ava-grp-talk.zadn.vn/grp.jpg",
+                "desc": "Thảo luận Rust & Tauri",
+                "creatorId": "5001_0",
+                "totalMember": 42,
+                "hasMoreMember": 1,
+                "currentMems": [
+                    { "id": "5001", "dName": "Trưởng nhóm" },
+                    { "id": "999_0", "dName": "Me" }
+                ]
+            }
+        });
+        let preview = parse_group_link_info_response(
+            &ginfo_resp,
+            "https://zalo.me/g/teza123",
+            Some("999"),
+        )
+        .unwrap();
+        assert_eq!(preview.group_id, "778899");
+        assert_eq!(preview.name, "Nhóm Công Nghệ");
+        assert_eq!(preview.avatar, "https://s160-ava-grp-talk.zadn.vn/grp.jpg");
+        assert_eq!(preview.desc, "Thảo luận Rust & Tauri");
+        assert_eq!(preview.creator_id, "5001");
+        assert_eq!(preview.total_members, 42);
+        assert!(preview.has_more_members);
+        assert!(preview.is_member);
+        assert_eq!(preview.link, "https://zalo.me/g/teza123");
+
+        let ginfo_not_member = parse_group_link_info_response(
+            &ginfo_resp,
+            "https://zalo.me/g/teza123",
+            Some("888"),
+        )
+        .unwrap();
+        assert!(!ginfo_not_member.is_member);
+
+        let ginfo_expired =
+            parse_group_link_info_response(&json!({ "error_code": 227 }), "https://zalo.me/g/x", None)
+                .unwrap_err();
+        assert!(ginfo_expired.to_string().contains("không hợp lệ hoặc đã hết hạn"));
+
+        // Join error code mapping: 0, 240, 178, 227, 228, and session expired 600.
+        let join_ok = parse_join_group_by_link_response(&json!({
+            "error_code": 0,
+            "data": { "groupId": "g778899" }
+        }))
+        .unwrap();
+        assert!(join_ok.ok);
+        assert_eq!(join_ok.group_id, "778899");
+        assert_eq!(join_ok.message, "Đã tham gia nhóm");
+
+        let join_pending = parse_join_group_by_link_response(&json!({
+            "error_code": 240,
+            "data": { "groupId": "778899" }
+        }))
+        .unwrap();
+        assert!(join_pending.ok);
+        assert_eq!(
+            join_pending.message,
+            "Đã gửi yêu cầu tham gia, đang chờ trưởng/phó nhóm duyệt"
+        );
+
+        let join_already = parse_join_group_by_link_response(&json!({
+            "error_code": 178,
+            "data": { "groupId": "778899" }
+        }))
+        .unwrap();
+        assert!(join_already.ok);
+        assert_eq!(join_already.message, "Bạn đã là thành viên của nhóm này");
+
+        let join_227 = parse_join_group_by_link_response(&json!({
+            "error_code": 227
+        }))
+        .unwrap();
+        assert!(!join_227.ok);
+        assert_eq!(join_227.message, "Liên kết mời không hợp lệ hoặc đã hết hạn");
+
+        let join_228 = parse_join_group_by_link_response(&json!({
+            "error_code": 228
+        }))
+        .unwrap();
+        assert!(!join_228.ok);
+        assert_eq!(join_228.message, "Liên kết mời không hợp lệ hoặc đã hết hạn");
+
+        let join_expired = parse_join_group_by_link_response(&json!({
+            "error_code": 600
+        }))
+        .unwrap_err();
+        assert!(matches!(
+            join_expired.downcast_ref::<SessionError>(),
+            Some(SessionError::Expired { code: 600 })
+        ));
     }
 }

@@ -1,5 +1,6 @@
 //! Domain models for Telegram-style folders, threads, messages, and Zalo chat/sync APIs.
 
+pub mod board;
 pub mod groups;
 pub mod messaging;
 pub mod parser;
@@ -431,6 +432,121 @@ pub struct GroupLinkDetailDto {
     pub link: String,
     #[serde(default)]
     pub expiration_date: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupBlockedMemberDto {
+    pub uid: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupBlockedMembersListDto {
+    #[serde(default)]
+    pub members: Vec<GroupBlockedMemberDto>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupLinkPreviewDto {
+    pub group_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub desc: String,
+    #[serde(default)]
+    pub creator_id: String,
+    #[serde(default)]
+    pub total_members: u32,
+    #[serde(default)]
+    pub has_more_members: bool,
+    #[serde(default)]
+    pub is_member: bool,
+    #[serde(default)]
+    pub link: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BoardTopicItemDto {
+    pub id: String,
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub topic_type: i32,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub extra: String,
+    #[serde(default)]
+    pub emoji: String,
+    #[serde(default)]
+    pub color: i64,
+    #[serde(default)]
+    pub start_time: i64,
+    #[serde(default)]
+    pub duration: i64,
+    #[serde(default)]
+    pub repeat: i32,
+    #[serde(default)]
+    pub repeat_rule: String,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub creator_id: String,
+    #[serde(default)]
+    pub editor_id: String,
+    #[serde(default)]
+    pub create_time: i64,
+    #[serde(default)]
+    pub edit_time: i64,
+    #[serde(default)]
+    pub accept_members: Vec<String>,
+    #[serde(default)]
+    pub reject_members: Vec<String>,
+    #[serde(default)]
+    pub my_response: i32,
+    #[serde(default)]
+    pub is_one_on_one: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BoardListDto {
+    #[serde(default)]
+    pub items: Vec<BoardTopicItemDto>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub last_id: String,
+    #[serde(default)]
+    pub last_type: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReminderRsvpListDto {
+    pub event_id: String,
+    #[serde(default)]
+    pub accept_members: Vec<String>,
+    #[serde(default)]
+    pub reject_members: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BoardUpdatedDto {
+    pub thread_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub topic_id: Option<String>,
 }
 
 fn is_zero_u8(v: &u8) -> bool {

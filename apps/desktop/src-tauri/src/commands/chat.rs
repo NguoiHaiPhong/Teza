@@ -8,14 +8,16 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
+use zalo_core::chat::board;
 use zalo_core::chat::messaging;
 use zalo_core::chat::parser::{
     clean_group_id, format_thread_preview, is_raw_numeric_id, pick_str, sticker_image_url,
 };
 use zalo_core::chat::threads;
 use zalo_core::chat::{
-    ChatFolderDto, FolderFilter, MessageDto, PollDto, TextStyleSpanDto, ThreadDetailsDto,
-    ThreadDto, ThreadKind,
+    BoardListDto, BoardTopicItemDto, BoardUpdatedDto, ChatFolderDto, FolderFilter,
+    GroupActionResultDto, MessageDto, PollDto, ReminderRsvpListDto, TextStyleSpanDto,
+    ThreadDetailsDto, ThreadDto, ThreadKind,
 };
 use zalo_core::data_dir::StoragePaths;
 use zalo_core::media_vault::MediaVault;
@@ -1697,15 +1699,17 @@ pub(crate) async fn reminder_create(
         }
     } else {
         let now_ms = chrono_now_ms();
+        let local_id = format!("local-rem-{now_ms}");
         let meta = serde_json::json!({
+            "id": local_id,
             "title": clean_title,
             "startTime": start_time_ms,
             "repeat": repeat,
-            "reminderId": format!("local-rem-{now_ms}"),
+            "reminderId": local_id,
         })
         .to_string();
         MessageDto {
-            msg_id: format!("local-rem-{now_ms}"),
+            msg_id: local_id,
             cli_msg_id: None,
             thread_id: thread_id.clone(),
             sender_id: "me".into(),
@@ -1723,7 +1727,377 @@ pub(crate) async fn reminder_create(
             ..Default::default()
         }
     };
-    persist_and_emit_sent_message(&app, &state, msg).await
+    let topic_id = msg
+        .msg_id
+        .strip_prefix("rem-")
+        .map(str::to_string)
+        .filter(|s| !s.is_empty());
+    let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
+    let _ = app.emit_to(
+        "main",
+        "core://board-updated",
+        &BoardUpdatedDto {
+            thread_id,
+            kind: "reminder".to_string(),
+            action: if kind == ThreadKind::Group {
+                "update_board".to_string()
+            } else {
+                "create_reminder11".to_string()
+            },
+            topic_id,
+        },
+    );
+    Ok(saved)
+}
+
+pub(crate) fn validate_board_topic_id_input(raw: &str) -> Result<String, String> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() {
+        return Err("Mã mục bảng tin không hợp lệ".into());
+    }
+    Ok(cleaned.to_string())
+}
+
+pub(crate) fn validate_board_title_input(raw: &str) -> Result<String, String> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() {
+        return Err("Nội dung không được để trống".into());
+    }
+    Ok(cleaned.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub(crate) async fn board_list(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    is_group: bool,
+    board_type: Option<i32>,
+    page: Option<u32>,
+    last_id: Option<String>,
+    last_type: Option<i32>,
+) -> Result<BoardListDto, String> {
+    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    let effective_thread_id = if is_group {
+        crate::commands::social::validate_social_group_id(&thread_id)?
+    } else {
+        let kind = {
+            let store = state.store.lock().await;
+            store
+                .get_thread_kind(&thread_id)
+                .ok()
+                .flatten()
+                .unwrap_or(ThreadKind::Direct)
+        };
+        if kind == ThreadKind::Cloud && !sess_snapshot.profile.send2me_id.trim().is_empty() {
+            sess_snapshot.profile.send2me_id.trim().to_string()
+        } else {
+            let trimmed = thread_id.trim();
+            if trimmed.is_empty() {
+                return Err("Mã hội thoại không hợp lệ".into());
+            }
+            trimmed.to_string()
+        }
+    };
+    match board::list_board(
+        &sess_snapshot,
+        &effective_thread_id,
+        is_group,
+        board_type.unwrap_or(0),
+        page.unwrap_or(1),
+        last_id.as_deref(),
+        last_type.unwrap_or(0),
+    )
+    .await
+    {
+        Ok(list) => Ok(list),
+        Err(e) => Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn board_create_note(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    title: String,
+    pin: Option<bool>,
+) -> Result<BoardTopicItemDto, String> {
+    let clean_gid = crate::commands::social::validate_social_group_id(&group_id)?;
+    let clean_title = validate_board_title_input(&title)?;
+    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    let item = match board::create_group_note(
+        &sess_snapshot,
+        &clean_gid,
+        &clean_title,
+        pin.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(it) => it,
+        Err(e) => return Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+    };
+    let _ = app.emit_to(
+        "main",
+        "core://board-updated",
+        &BoardUpdatedDto {
+            thread_id: clean_gid,
+            kind: "note".to_string(),
+            action: "update_board".to_string(),
+            topic_id: (!item.id.is_empty()).then(|| item.id.clone()),
+        },
+    );
+    Ok(item)
+}
+
+#[tauri::command]
+pub(crate) async fn board_update_note(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    topic_id: String,
+    title: String,
+    pin: Option<bool>,
+) -> Result<BoardTopicItemDto, String> {
+    let clean_gid = crate::commands::social::validate_social_group_id(&group_id)?;
+    let clean_topic_id = validate_board_topic_id_input(&topic_id)?;
+    let clean_title = validate_board_title_input(&title)?;
+    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    let item = match board::update_group_note(
+        &sess_snapshot,
+        &clean_gid,
+        &clean_topic_id,
+        &clean_title,
+        pin.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(it) => it,
+        Err(e) => return Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+    };
+    let _ = app.emit_to(
+        "main",
+        "core://board-updated",
+        &BoardUpdatedDto {
+            thread_id: clean_gid,
+            kind: "note".to_string(),
+            action: "update_board".to_string(),
+            topic_id: Some(item.id.clone()),
+        },
+    );
+    Ok(item)
+}
+
+#[tauri::command]
+pub(crate) async fn board_remove_topic(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    is_group: bool,
+    topic_id: String,
+) -> Result<GroupActionResultDto, String> {
+    let clean_topic_id = validate_board_topic_id_input(&topic_id)?;
+    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    let effective_thread_id = if is_group {
+        crate::commands::social::validate_social_group_id(&thread_id)?
+    } else {
+        let kind = {
+            let store = state.store.lock().await;
+            store
+                .get_thread_kind(&thread_id)
+                .ok()
+                .flatten()
+                .unwrap_or(ThreadKind::Direct)
+        };
+        if kind == ThreadKind::Cloud && !sess_snapshot.profile.send2me_id.trim().is_empty() {
+            sess_snapshot.profile.send2me_id.trim().to_string()
+        } else {
+            let trimmed = thread_id.trim();
+            if trimmed.is_empty() {
+                return Err("Mã hội thoại không hợp lệ".into());
+            }
+            trimmed.to_string()
+        }
+    };
+    let res = match board::remove_board_topic(
+        &sess_snapshot,
+        &effective_thread_id,
+        is_group,
+        &clean_topic_id,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+    };
+    if res.ok {
+        let _ = app.emit_to(
+            "main",
+            "core://board-updated",
+            &BoardUpdatedDto {
+                thread_id: if is_group {
+                    res.group_id.clone()
+                } else {
+                    thread_id
+                },
+                kind: if is_group {
+                    "note".to_string()
+                } else {
+                    "reminder".to_string()
+                },
+                action: if is_group {
+                    "remove_board".to_string()
+                } else {
+                    "remove_reminder11".to_string()
+                },
+                topic_id: Some(clean_topic_id),
+            },
+        );
+    }
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub(crate) async fn board_update_reminder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    is_group: bool,
+    topic_id: String,
+    title: String,
+    start_time: i64,
+    repeat: Option<i32>,
+    emoji: Option<String>,
+    pin: Option<bool>,
+) -> Result<BoardTopicItemDto, String> {
+    let clean_topic_id = validate_board_topic_id_input(&topic_id)?;
+    let clean_title = validate_board_title_input(&title)?;
+    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    let effective_thread_id = if is_group {
+        crate::commands::social::validate_social_group_id(&thread_id)?
+    } else {
+        let kind = {
+            let store = state.store.lock().await;
+            store
+                .get_thread_kind(&thread_id)
+                .ok()
+                .flatten()
+                .unwrap_or(ThreadKind::Direct)
+        };
+        if kind == ThreadKind::Cloud && !sess_snapshot.profile.send2me_id.trim().is_empty() {
+            sess_snapshot.profile.send2me_id.trim().to_string()
+        } else {
+            let trimmed = thread_id.trim();
+            if trimmed.is_empty() {
+                return Err("Mã hội thoại không hợp lệ".into());
+            }
+            trimmed.to_string()
+        }
+    };
+    let item = match board::update_reminder(
+        &sess_snapshot,
+        &effective_thread_id,
+        is_group,
+        &clean_topic_id,
+        &clean_title,
+        start_time,
+        repeat.unwrap_or(0),
+        emoji.as_deref(),
+        pin.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(it) => it,
+        Err(e) => return Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+    };
+    let _ = app.emit_to(
+        "main",
+        "core://board-updated",
+        &BoardUpdatedDto {
+            thread_id: if is_group {
+                effective_thread_id
+            } else {
+                thread_id
+            },
+            kind: "reminder".to_string(),
+            action: if is_group {
+                "update_board".to_string()
+            } else {
+                "update_reminder11".to_string()
+            },
+            topic_id: Some(item.id.clone()),
+        },
+    );
+    Ok(item)
+}
+
+#[tauri::command]
+pub(crate) async fn board_get_reminder_detail(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    event_id: String,
+) -> Result<BoardTopicItemDto, String> {
+    let clean_event_id = validate_board_topic_id_input(&event_id)?;
+    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    match board::get_reminder_detail(&sess_snapshot, &clean_event_id).await {
+        Ok(it) => Ok(it),
+        Err(e) => Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn board_reminder_rsvp(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    event_id: String,
+    accept: bool,
+) -> Result<ReminderRsvpListDto, String> {
+    let clean_gid = crate::commands::social::validate_social_group_id(&group_id)?;
+    let clean_event_id = validate_board_topic_id_input(&event_id)?;
+    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    let rsvp = match board::update_reminder_rsvp(
+        &sess_snapshot,
+        &clean_gid,
+        &clean_event_id,
+        accept,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+    };
+    let _ = app.emit_to(
+        "main",
+        "core://board-updated",
+        &BoardUpdatedDto {
+            thread_id: clean_gid,
+            kind: "reminder".to_string(),
+            action: if accept {
+                "accept_remind".to_string()
+            } else {
+                "reject_remind".to_string()
+            },
+            topic_id: Some(clean_event_id),
+        },
+    );
+    Ok(rsvp)
+}
+
+#[tauri::command]
+pub(crate) async fn board_reminder_rsvp_list(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    event_id: String,
+) -> Result<ReminderRsvpListDto, String> {
+    let clean_event_id = validate_board_topic_id_input(&event_id)?;
+    let sess_snapshot = crate::commands::social::require_authenticated_session(&state).await?;
+    match board::list_reminder_rsvp(&sess_snapshot, &clean_event_id).await {
+        Ok(r) => Ok(r),
+        Err(e) => Err(crate::commands::social::map_social_call_error(&app, &state, e).await),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

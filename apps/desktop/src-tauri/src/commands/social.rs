@@ -14,9 +14,10 @@ use zalo_core::chat::threads;
 use zalo_core::chat::{
     AddGroupMembersResultDto, BlockedUserDto, ContactFriendDto, CreateGroupResultDto, FolderFilter,
     FriendActionResultDto, FriendOnlineStatusDto, FriendRequestsListDto, GroupActionResultDto,
-    GroupDeputyResultDto, GroupInvitesListDto, GroupLinkDetailDto, GroupSettingsDto,
-    KickGroupMembersResultDto, LeaveGroupResultDto, PendingGroupMembersResultDto,
-    ReviewPendingMembersResultDto, ThreadDto, ThreadKind, UserProfileDto,
+    GroupBlockedMembersListDto, GroupDeputyResultDto, GroupInvitesListDto, GroupLinkDetailDto,
+    GroupLinkPreviewDto, GroupSettingsDto, KickGroupMembersResultDto, LeaveGroupResultDto,
+    PendingGroupMembersResultDto, ReviewPendingMembersResultDto, ThreadDto, ThreadKind,
+    UserProfileDto,
 };
 use zalo_core::session::Session;
 use zalo_core::store::MessageStore;
@@ -990,6 +991,211 @@ pub(crate) async fn group_disable_link(
     }
 }
 
+pub(crate) fn validate_group_invite_link_input(raw: &str) -> Result<String, String> {
+    groups::validate_group_invite_link(raw).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn group_change_owner(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    new_owner_id: String,
+) -> Result<GroupActionResultDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let clean_new_owner = validate_social_user_id(&new_owner_id)?;
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    let res = match groups::change_group_owner(&sess_snapshot, &clean_gid, &clean_new_owner).await {
+        Ok(r) => r,
+        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+    };
+    if res.ok {
+        let _ = app.emit(
+            "core://social-event",
+            &SocialWsEventDto {
+                kind: "group_admin_changed".to_string(),
+                thread_id: Some(res.group_id.clone()),
+                user_id: Some(clean_new_owner),
+                self_removed: false,
+            },
+        );
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub(crate) async fn group_disperse(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<GroupActionResultDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    let res = match groups::disperse_group(&sess_snapshot, &clean_gid).await {
+        Ok(r) => r,
+        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+    };
+    if res.ok {
+        let mut orphans = {
+            let mut store = state.store.lock().await;
+            let mut list = store.delete_thread(&res.group_id).unwrap_or_default();
+            let raw_trimmed = group_id.trim();
+            if !raw_trimmed.is_empty() && raw_trimmed != res.group_id {
+                if let Ok(extra) = store.delete_thread(raw_trimmed) {
+                    list.extend(extra);
+                }
+            }
+            list
+        };
+        orphans.sort();
+        orphans.dedup();
+        {
+            let mut active = state.active_thread_id.lock().await;
+            if active
+                .as_deref()
+                .is_some_and(|cur| cur == res.group_id || cur == group_id.trim())
+            {
+                *active = None;
+            }
+        }
+        if !orphans.is_empty() {
+            let vault = state.media_vault.read().await.clone();
+            vault.unlink_rel_paths(&orphans).await;
+        }
+        state.scheduler.notify_changed();
+        let _ = app.emit("core://schedule-updated", ());
+        let _ = app.emit(
+            "core://social-event",
+            &SocialWsEventDto {
+                kind: "group_dispersed".to_string(),
+                thread_id: Some(res.group_id.clone()),
+                user_id: None,
+                self_removed: true,
+            },
+        );
+        let _ = app.emit("core://threads-updated", ());
+        state.gdrive.notify_sync();
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub(crate) async fn group_blocked_members_list(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    page: Option<u32>,
+) -> Result<GroupBlockedMembersListDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    match groups::list_blocked_group_members(&sess_snapshot, &clean_gid, page.unwrap_or(1)).await {
+        Ok(r) => Ok(r),
+        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn group_blocked_members_add(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    member_ids: Vec<String>,
+) -> Result<GroupActionResultDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    let my_uid = (!sess_snapshot.profile.uid.trim().is_empty())
+        .then_some(sess_snapshot.profile.uid.as_str());
+    let clean_members = normalize_social_member_ids(&member_ids, my_uid)?;
+    let res = match groups::add_blocked_group_members(&sess_snapshot, &clean_gid, &clean_members)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+    };
+    if res.ok {
+        let _ = app.emit(
+            "core://social-event",
+            &SocialWsEventDto {
+                kind: "group_member_blocked".to_string(),
+                thread_id: Some(res.group_id.clone()),
+                user_id: clean_members.first().cloned(),
+                self_removed: false,
+            },
+        );
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub(crate) async fn group_blocked_members_remove(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    member_ids: Vec<String>,
+) -> Result<GroupActionResultDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let clean_members = normalize_group_action_member_ids(&member_ids)?;
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    let res =
+        match groups::remove_blocked_group_members(&sess_snapshot, &clean_gid, &clean_members).await
+        {
+            Ok(r) => r,
+            Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+        };
+    if res.ok {
+        let _ = app.emit(
+            "core://social-event",
+            &SocialWsEventDto {
+                kind: "group_member_unblocked".to_string(),
+                thread_id: Some(res.group_id.clone()),
+                user_id: clean_members.first().cloned(),
+                self_removed: false,
+            },
+        );
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub(crate) async fn group_link_preview(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    link: String,
+) -> Result<GroupLinkPreviewDto, String> {
+    let clean_link = validate_group_invite_link_input(&link)?;
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    match groups::get_group_link_info(&sess_snapshot, &clean_link).await {
+        Ok(r) => Ok(r),
+        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn group_link_join(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    link: String,
+) -> Result<GroupActionResultDto, String> {
+    let clean_link = validate_group_invite_link_input(&link)?;
+    let account_epoch = state.account.current_epoch();
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    let res = match groups::join_group_by_link(&sess_snapshot, &clean_link).await {
+        Ok(r) => r,
+        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+    };
+    if res.ok && state.account.current_epoch() == account_epoch {
+        let _ = app.emit("core://threads-updated", ());
+        spawn_best_effort_threads_refresh(
+            app,
+            account_epoch,
+            state.session.clone(),
+            state.store.clone(),
+            state.active_thread_id.clone(),
+        );
+    }
+    Ok(res)
+}
+
 #[tauri::command]
 pub(crate) async fn contacts_list_friends(
     app: AppHandle,
@@ -1217,5 +1423,20 @@ mod tests {
         // Oversized (> 10 MiB) rejected before decoding.
         let huge = "A".repeat(MAX_GROUP_AVATAR_BYTES.div_ceil(3) * 4 + 4);
         assert!(decode_group_avatar_base64(&huge).is_err());
+    }
+
+    #[test]
+    fn group_invite_link_input_validation_enforces_zalo_domains() {
+        assert_eq!(
+            validate_group_invite_link_input("  https://zalo.me/g/teza_abc-123  ").unwrap(),
+            "https://zalo.me/g/teza_abc-123"
+        );
+        assert_eq!(
+            validate_group_invite_link_input("https://zaloapp.com/g/xyz789").unwrap(),
+            "https://zaloapp.com/g/xyz789"
+        );
+        assert!(validate_group_invite_link_input("").is_err());
+        assert!(validate_group_invite_link_input("https://example.com/g/xyz").is_err());
+        assert!(validate_group_invite_link_input("https://zalo.me/u/xyz").is_err());
     }
 }

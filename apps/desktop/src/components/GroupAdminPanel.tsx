@@ -13,13 +13,16 @@ import {
 import {
   AlertCircle,
   AlertTriangle,
+  Ban,
   Blocks,
   Camera,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  Crown,
   Database,
+  Download,
   FlaskConical,
   FolderOpen,
   FolderUp,
@@ -30,13 +33,16 @@ import {
   Loader2,
   PanelRightOpen,
   Pencil,
+  QrCode,
   RefreshCw,
   Save,
+  Search,
   Send,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Undo2,
   UserCheck,
   Wand2,
   Wifi,
@@ -44,14 +50,17 @@ import {
   X,
 } from "lucide-react";
 import { bridge } from "../bridge";
-import { useI18n } from "../i18n";
+import { useI18n, type UiLanguage } from "../i18n";
 import type {
+  GroupBlockedMemberDto,
+  GroupBlockedMembersListDto,
   MiniAppGroupBindingDto,
   MiniAppGroupDriverKind,
   MiniAppGroupOverviewDto,
   MiniAppHubChallengeDto,
   MiniAppHubStatusDto,
   MiniAppHubVerifyResultDto,
+  ThreadMemberDto,
 } from "../types";
 import {
   formatHubChallengeMessage,
@@ -60,7 +69,8 @@ import {
   partitionGroupBindings,
   shortSha256,
 } from "../utils/miniAppBridge";
-import { isImeComposingEvent } from "../utils/searchNormalize";
+import { generateQrMatrix, generateQrSvg } from "../utils/qrSvg";
+import { isImeComposingEvent, matchesSearchQuery } from "../utils/searchNormalize";
 import { ThreadAvatar } from "./ThreadAvatar";
 
 const MAX_GROUP_NAME_LEN = 100;
@@ -279,6 +289,165 @@ export interface GroupAdminPanelProps {
   onQuickBuildMiniAppWithAi?: (groupId: string, groupTitle: string) => void;
   onQuickBuildMiniAppFromTemplate?: (groupId: string, groupTitle: string) => void;
   onPostHubChallengeToGroup?: (groupId: string, challengeMessage: string) => Promise<void>;
+  // Phase 2 (A4): Full Group Admin
+  isCreator?: boolean;
+  currentUserId?: string;
+  members?: ThreadMemberDto[];
+  onTransferOwner?: (groupId: string, newOwnerId: string) => Promise<void>;
+  onDisperseGroup?: (groupId: string) => Promise<void>;
+  onLoadBlockedMembers?: (groupId: string, page?: number) => Promise<GroupBlockedMembersListDto>;
+  onUnblockGroupMember?: (groupId: string, memberIds: string[]) => Promise<void>;
+}
+
+interface Phase2AdminCopy {
+  qrCardTitle: string;
+  qrCardHint: string;
+  qrDownloadPngBtn: string;
+  qrDownloadSuccess: string;
+  qrDownloadError: string;
+  blockedSectionTitle: string;
+  blockedRefreshAria: string;
+  blockedLoading: string;
+  blockedEmpty: string;
+  blockedUnblockBtn: string;
+  blockedLoadMoreBtn: string;
+  blockedUnblockSuccess: (name: string) => string;
+  blockedLoadError: string;
+  ownerTransferTitle: string;
+  ownerTransferSearchPlaceholder: string;
+  ownerTransferEmpty: string;
+  ownerTransferConfirm: (name: string) => string;
+  ownerTransferConfirmBtn: string;
+  ownerTransferCancelBtn: string;
+  ownerTransferSuccess: (name: string) => string;
+  ownerTransferError: string;
+  disperseTitle: string;
+  disperseBtn: string;
+  disperseStep1Warn: string;
+  disperseAckCheckbox: string;
+  disperseConfirmBtn: string;
+  disperseError: string;
+}
+
+const PHASE2_ADMIN_COPY: Record<UiLanguage, Phase2AdminCopy> = {
+  vi: {
+    qrCardTitle: "Mã QR nhóm",
+    qrCardHint: "Quét mã QR bằng Zalo để tham gia nhóm",
+    qrDownloadPngBtn: "Tải ảnh PNG",
+    qrDownloadSuccess: "Đã lưu ảnh mã QR nhóm.",
+    qrDownloadError: "Không thể xuất ảnh mã QR.",
+    blockedSectionTitle: "Thành viên bị chặn",
+    blockedRefreshAria: "Làm mới danh sách bị chặn",
+    blockedLoading: "Đang tải danh sách bị chặn...",
+    blockedEmpty: "Chưa có thành viên nào bị chặn quay lại nhóm.",
+    blockedUnblockBtn: "Bỏ chặn",
+    blockedLoadMoreBtn: "Tải thêm",
+    blockedUnblockSuccess: (name) => `Đã bỏ chặn ${name}.`,
+    blockedLoadError: "Không thể tải danh sách thành viên bị chặn.",
+    ownerTransferTitle: "Chuyển quyền trưởng nhóm",
+    ownerTransferSearchPlaceholder: "Tìm thành viên để chuyển quyền...",
+    ownerTransferEmpty: "Không có thành viên phù hợp để chuyển quyền.",
+    ownerTransferConfirm: (name) =>
+      `Chuyển quyền trưởng nhóm cho "${name}"? Bạn sẽ trở thành thành viên thường.`,
+    ownerTransferConfirmBtn: "Xác nhận chuyển",
+    ownerTransferCancelBtn: "Hủy",
+    ownerTransferSuccess: (name) => `Đã chuyển quyền trưởng nhóm cho ${name}.`,
+    ownerTransferError: "Không thể chuyển quyền trưởng nhóm.",
+    disperseTitle: "Giải tán nhóm",
+    disperseBtn: "Giải tán nhóm",
+    disperseStep1Warn:
+      "Giải tán nhóm sẽ xóa tất cả thành viên và đóng nhóm vĩnh viễn. Hành động này không thể hoàn tác.",
+    disperseAckCheckbox: "Tôi hiểu hậu quả và muốn giải tán nhóm này vĩnh viễn",
+    disperseConfirmBtn: "Xác nhận giải tán nhóm",
+    disperseError: "Không thể giải tán nhóm.",
+  },
+  en: {
+    qrCardTitle: "Group QR Code",
+    qrCardHint: "Scan this QR code with Zalo to join the group",
+    qrDownloadPngBtn: "Download PNG",
+    qrDownloadSuccess: "Saved group QR PNG.",
+    qrDownloadError: "Failed to export QR code PNG.",
+    blockedSectionTitle: "Blocked members",
+    blockedRefreshAria: "Refresh blocked members",
+    blockedLoading: "Loading blocked members...",
+    blockedEmpty: "No members are blocked from rejoining this group.",
+    blockedUnblockBtn: "Unblock",
+    blockedLoadMoreBtn: "Load more",
+    blockedUnblockSuccess: (name) => `Unblocked ${name}.`,
+    blockedLoadError: "Failed to load blocked members.",
+    ownerTransferTitle: "Transfer group ownership",
+    ownerTransferSearchPlaceholder: "Search member to transfer ownership...",
+    ownerTransferEmpty: "No eligible members found.",
+    ownerTransferConfirm: (name) =>
+      `Transfer group ownership to "${name}"? You will become a regular member.`,
+    ownerTransferConfirmBtn: "Confirm transfer",
+    ownerTransferCancelBtn: "Cancel",
+    ownerTransferSuccess: (name) => `Transferred ownership to ${name}.`,
+    ownerTransferError: "Failed to transfer group ownership.",
+    disperseTitle: "Disperse group",
+    disperseBtn: "Disperse group",
+    disperseStep1Warn:
+      "Dispersing this group removes all members and permanently closes the group. This cannot be undone.",
+    disperseAckCheckbox: "I understand and want to permanently disperse this group",
+    disperseConfirmBtn: "Confirm disperse group",
+    disperseError: "Failed to disperse group.",
+  },
+  ko: {
+    qrCardTitle: "그룹 QR 코드",
+    qrCardHint: "Zalo로 QR 코드를 스캔하여 그룹에 참여하세요",
+    qrDownloadPngBtn: "PNG 다운로드",
+    qrDownloadSuccess: "그룹 QR PNG를 저장했습니다.",
+    qrDownloadError: "QR 코드 PNG를 저장하지 못했습니다.",
+    blockedSectionTitle: "차단된 멤버",
+    blockedRefreshAria: "차단 목록 새로고침",
+    blockedLoading: "차단된 멤버 불러오는 중...",
+    blockedEmpty: "재참여가 차단된 멤버가 없습니다.",
+    blockedUnblockBtn: "차단 해제",
+    blockedLoadMoreBtn: "더 보기",
+    blockedUnblockSuccess: (name) => `${name}님의 차단을 해제했습니다.`,
+    blockedLoadError: "차단된 멤버 목록을 불러오지 못했습니다.",
+    ownerTransferTitle: "그룹장 권한 양도",
+    ownerTransferSearchPlaceholder: "권한을 양도할 멤버 검색...",
+    ownerTransferEmpty: "양도 가능한 멤버가 없습니다.",
+    ownerTransferConfirm: (name) =>
+      `"${name}"님에게 그룹장 권한을 양도할까요? 양도 후 일반 멤버로 변경됩니다.`,
+    ownerTransferConfirmBtn: "양도 확인",
+    ownerTransferCancelBtn: "취소",
+    ownerTransferSuccess: (name) => `${name}님에게 그룹장 권한을 양도했습니다.`,
+    ownerTransferError: "그룹장 권한을 양도하지 못했습니다.",
+    disperseTitle: "그룹 해산",
+    disperseBtn: "그룹 해산",
+    disperseStep1Warn:
+      "그룹을 해산하면 모든 멤버가 제거되고 그룹이 영구적으로 닫힙니다. 이 작업은 되돌릴 수 없습니다.",
+    disperseAckCheckbox: "위 내용을 이해했으며 이 그룹을 영구 해산합니다",
+    disperseConfirmBtn: "그룹 해산 확인",
+    disperseError: "그룹을 해산하지 못했습니다.",
+  },
+};
+
+function renderQrPngDataUrl(link: string, sizePx = 512): string {
+  const matrix = generateQrMatrix(link);
+  const n = matrix.length;
+  const quiet = 4;
+  const total = n + quiet * 2;
+  const scale = Math.max(4, Math.floor(sizePx / total));
+  const canvasSize = total * scale;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvasSize;
+  canvas.height = canvasSize;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas 2D context unavailable");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvasSize, canvasSize);
+  ctx.fillStyle = "#000000";
+  for (let r = 0; r < n; r += 1) {
+    for (let c = 0; c < n; c += 1) {
+      if (matrix[r][c]) {
+        ctx.fillRect((c + quiet) * scale, (r + quiet) * scale, scale, scale);
+      }
+    }
+  }
+  return canvas.toDataURL("image/png");
 }
 
 type ToggleableSettingKey = Exclude<keyof GroupAdminSettings, "lock_view_member">;
@@ -476,8 +645,16 @@ export function GroupAdminPanel({
   onQuickBuildMiniAppWithAi,
   onQuickBuildMiniAppFromTemplate,
   onPostHubChallengeToGroup,
+  isCreator = false,
+  currentUserId = "",
+  members = [],
+  onTransferOwner,
+  onDisperseGroup,
+  onLoadBlockedMembers,
+  onUnblockGroupMember,
 }: GroupAdminPanelProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const p2 = PHASE2_ADMIN_COPY[lang] ?? PHASE2_ADMIN_COPY.vi;
   const l = useMemo<GroupAdminLabels>(
     () => ({
       ...DEFAULT_GROUP_ADMIN_LABELS,
@@ -496,6 +673,7 @@ export function GroupAdminPanel({
   const pendingLoadSeqRef = useRef(0);
   const pendingReviewSeqRef = useRef(0);
   const linkSeqRef = useRef(0);
+  const blockedSeqRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
@@ -541,6 +719,30 @@ export function GroupAdminPanel({
   const [linkAction, setLinkAction] = useState<"enable" | "renew" | "disable" | null>(null);
   const [linkCopied, setLinkCopied] = useState(false);
   const [linkNotice, setLinkNotice] = useState<NoticeState | null>(null);
+  const [downloadingQr, setDownloadingQr] = useState(false);
+
+  // Section 4b: Blocked members state
+  const [blockedOpen, setBlockedOpen] = useState(false);
+  const [blockedLoaded, setBlockedLoaded] = useState(false);
+  const [blockedLoading, setBlockedLoading] = useState(false);
+  const [blockedLoadingMore, setBlockedLoadingMore] = useState(false);
+  const [blockedMembers, setBlockedMembers] = useState<GroupBlockedMemberDto[]>([]);
+  const [blockedPage, setBlockedPage] = useState(1);
+  const [blockedHasMore, setBlockedHasMore] = useState(false);
+  const [unblockingUid, setUnblockingUid] = useState<string | null>(null);
+  const [blockedNotice, setBlockedNotice] = useState<NoticeState | null>(null);
+
+  // Section 4c: Creator-only Transfer Owner & Disperse Group state
+  const [transferOpen, setTransferOpen] = useState(false);
+  const [transferQuery, setTransferQuery] = useState("");
+  const [transferTarget, setTransferTarget] = useState<ThreadMemberDto | null>(null);
+  const [transferring, setTransferring] = useState(false);
+  const [transferNotice, setTransferNotice] = useState<NoticeState | null>(null);
+
+  const [disperseConfirmOpen, setDisperseConfirmOpen] = useState(false);
+  const [disperseAckChecked, setDisperseAckChecked] = useState(false);
+  const [dispersing, setDispersing] = useState(false);
+  const [disperseError, setDisperseError] = useState<string | null>(null);
 
   // Section 5: Group Mini Apps tab state
   const hasMiniAppSupport = Boolean(
@@ -643,6 +845,7 @@ export function GroupAdminPanel({
     pendingLoadSeqRef.current += 1;
     pendingReviewSeqRef.current += 1;
     linkSeqRef.current += 1;
+    blockedSeqRef.current += 1;
     clearCopyTimer();
 
     setRenameOpen(false);
@@ -674,6 +877,25 @@ export function GroupAdminPanel({
     setLinkAction(null);
     setLinkCopied(false);
     setLinkNotice(null);
+    setDownloadingQr(false);
+    setBlockedOpen(false);
+    setBlockedLoaded(false);
+    setBlockedLoading(false);
+    setBlockedLoadingMore(false);
+    setBlockedMembers([]);
+    setBlockedPage(1);
+    setBlockedHasMore(false);
+    setUnblockingUid(null);
+    setBlockedNotice(null);
+    setTransferOpen(false);
+    setTransferQuery("");
+    setTransferTarget(null);
+    setTransferring(false);
+    setTransferNotice(null);
+    setDisperseConfirmOpen(false);
+    setDisperseAckChecked(false);
+    setDispersing(false);
+    setDisperseError(null);
     setRejectingKey(null);
     setRejectReasonDraft("");
     setMiniAppNotice(null);
@@ -1187,6 +1409,215 @@ export function GroupAdminPanel({
         tone: "error",
         text: formatErrorMessage(err, l, l.linkCopyError),
       });
+    }
+  };
+
+  // QR SVG data URL for active invite link
+  const inviteQrDataUrl = useMemo(() => {
+    const url = linkDetail?.enabled ? linkDetail.link?.trim() : "";
+    if (!url) return null;
+    try {
+      const svg = generateQrSvg(url, 168);
+      return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    } catch {
+      return null;
+    }
+  }, [linkDetail?.enabled, linkDetail?.link]);
+
+  const handleDownloadQrPng = async () => {
+    const url = linkDetail?.link?.trim();
+    if (!url || isLocked || downloadingQr) return;
+    setDownloadingQr(true);
+    setLinkNotice(null);
+    try {
+      const pngDataUrl = renderQrPngDataUrl(url, 512);
+      const slug =
+        groupTitle
+          .replace(/[Đđ]/g, (c) => (c === "Đ" ? "D" : "d"))
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .replace(/[^A-Za-z0-9]+/g, "_")
+          .replace(/^_+|_+$/g, "")
+          .slice(0, 32) || groupId;
+      const saved = await bridge.saveRemoteFile(pngDataUrl, `QR_${slug}.png`);
+      if (mountedRef.current && activeGroupIdRef.current === groupId && saved) {
+        setLinkNotice({ tone: "success", text: p2.qrDownloadSuccess });
+      }
+    } catch (err) {
+      if (mountedRef.current && activeGroupIdRef.current === groupId) {
+        setLinkNotice({
+          tone: "error",
+          text: formatErrorMessage(err, l, p2.qrDownloadError),
+        });
+      }
+    } finally {
+      if (mountedRef.current && activeGroupIdRef.current === groupId) {
+        setDownloadingQr(false);
+      }
+    }
+  };
+
+  // Section 4b: Blocked members handlers
+  const loadBlockedMembers = useCallback(
+    async (page = 1, append = false) => {
+      if (isLocked) return;
+      const targetGroupId = groupId;
+      const sessionSeq = requestSeqRef.current;
+      const seq = ++blockedSeqRef.current;
+
+      if (append) {
+        setBlockedLoadingMore(true);
+      } else {
+        setBlockedLoading(true);
+        setBlockedNotice(null);
+      }
+
+      try {
+        const res = onLoadBlockedMembers
+          ? await onLoadBlockedMembers(targetGroupId, page)
+          : await bridge.groupBlockedMembersList(targetGroupId, page);
+        if (isStaleRequest(targetGroupId, sessionSeq, blockedSeqRef, seq)) return;
+        const incoming = Array.isArray(res?.members) ? res.members : [];
+        if (append) {
+          setBlockedMembers((prev) => {
+            const seen = new Set(prev.map((m) => m.uid));
+            const merged = [...prev];
+            for (const m of incoming) {
+              if (!seen.has(m.uid)) {
+                seen.add(m.uid);
+                merged.push(m);
+              }
+            }
+            return merged;
+          });
+        } else {
+          setBlockedMembers(incoming);
+        }
+        setBlockedHasMore(Boolean(res?.has_more));
+        setBlockedPage(page);
+        setBlockedLoaded(true);
+      } catch (err) {
+        if (isStaleRequest(targetGroupId, sessionSeq, blockedSeqRef, seq)) return;
+        setBlockedNotice({
+          tone: "error",
+          text: formatErrorMessage(err, l, p2.blockedLoadError),
+        });
+      } finally {
+        if (!isStaleRequest(targetGroupId, sessionSeq, blockedSeqRef, seq)) {
+          setBlockedLoading(false);
+          setBlockedLoadingMore(false);
+        }
+      }
+    },
+    [groupId, isLocked, isStaleRequest, l, onLoadBlockedMembers, p2.blockedLoadError],
+  );
+
+  const handleToggleBlockedSection = () => {
+    if (isLocked) return;
+    const nextOpen = !blockedOpen;
+    setBlockedOpen(nextOpen);
+    if (nextOpen && !blockedLoaded && !blockedLoading) {
+      void loadBlockedMembers(1, false);
+    }
+  };
+
+  const handleRefreshBlocked = () => {
+    if (isLocked || blockedLoading || blockedLoadingMore || unblockingUid) return;
+    if (!blockedOpen) setBlockedOpen(true);
+    void loadBlockedMembers(1, false);
+  };
+
+  const handleUnblockMember = async (member: GroupBlockedMemberDto) => {
+    if (isLocked || unblockingUid) return;
+    const targetGroupId = groupId;
+    setUnblockingUid(member.uid);
+    setBlockedNotice(null);
+    try {
+      if (onUnblockGroupMember) {
+        await onUnblockGroupMember(targetGroupId, [member.uid]);
+      } else {
+        const res = await bridge.groupBlockedMembersRemove(targetGroupId, [member.uid]);
+        if (res && res.ok === false) {
+          throw new Error(res.message?.trim() || p2.blockedLoadError);
+        }
+      }
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGroupId) return;
+      setBlockedMembers((prev) => prev.filter((m) => m.uid !== member.uid));
+      setBlockedNotice({
+        tone: "success",
+        text: p2.blockedUnblockSuccess(member.display_name?.trim() || member.uid),
+      });
+    } catch (err) {
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGroupId) return;
+      setBlockedNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, p2.blockedLoadError),
+      });
+    } finally {
+      if (mountedRef.current && activeGroupIdRef.current === targetGroupId) {
+        setUnblockingUid(null);
+      }
+    }
+  };
+
+  // Section 4c: Creator-only Transfer Owner & Disperse Group handlers
+  const transferCandidates = useMemo(() => {
+    const cleanSelf = currentUserId.trim().replace(/_\d+$/, "");
+    const base = members.filter((m) => {
+      const cleanId = m.id.trim().replace(/_\d+$/, "");
+      return cleanId && cleanId !== cleanSelf;
+    });
+    const q = transferQuery.trim();
+    if (!q) return base;
+    return base.filter((m) => matchesSearchQuery(`${m.name}\n${m.id}`, q));
+  }, [members, currentUserId, transferQuery]);
+
+  const handleConfirmTransferOwner = async () => {
+    if (!isCreator || !transferTarget || !onTransferOwner || isLocked || transferring) return;
+    const targetGroupId = groupId;
+    const targetMember = transferTarget;
+    setTransferring(true);
+    setTransferNotice(null);
+    try {
+      await onTransferOwner(targetGroupId, targetMember.id);
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGroupId) return;
+      setTransferTarget(null);
+      setTransferOpen(false);
+      setTransferQuery("");
+      setTransferNotice({
+        tone: "success",
+        text: p2.ownerTransferSuccess(targetMember.name || targetMember.id),
+      });
+    } catch (err) {
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGroupId) return;
+      setTransferNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, p2.ownerTransferError),
+      });
+    } finally {
+      if (mountedRef.current && activeGroupIdRef.current === targetGroupId) {
+        setTransferring(false);
+      }
+    }
+  };
+
+  const handleConfirmDisperseGroup = async () => {
+    if (!isCreator || !onDisperseGroup || isLocked || dispersing || !disperseAckChecked) return;
+    const targetGroupId = groupId;
+    setDispersing(true);
+    setDisperseError(null);
+    try {
+      await onDisperseGroup(targetGroupId);
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGroupId) return;
+      setDisperseConfirmOpen(false);
+      setDisperseAckChecked(false);
+    } catch (err) {
+      if (!mountedRef.current || activeGroupIdRef.current !== targetGroupId) return;
+      setDisperseError(formatErrorMessage(err, l, p2.disperseError));
+    } finally {
+      if (mountedRef.current && activeGroupIdRef.current === targetGroupId) {
+        setDispersing(false);
+      }
     }
   };
 
@@ -3190,6 +3621,56 @@ export function GroupAdminPanel({
                         <span className="truncate">{l.linkDisableBtn}</span>
                       </button>
                     </div>
+
+                    {inviteQrDataUrl && (
+                      <div
+                        data-testid="group-admin-qr-card"
+                        className="mt-2 space-y-2 rounded-xl p-2.5 text-center"
+                        style={{
+                          background: "var(--bg-sidebar)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div className="flex items-center justify-center gap-1.5 text-[11.5px] font-semibold">
+                          <QrCode className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                          <span>{p2.qrCardTitle}</span>
+                        </div>
+                        <div className="mx-auto inline-flex rounded-xl bg-white p-2 shadow-xs">
+                          <img
+                            src={inviteQrDataUrl}
+                            alt={p2.qrCardTitle}
+                            width={156}
+                            height={156}
+                            className="h-[156px] w-[156px] select-none"
+                            style={{ imageRendering: "pixelated" }}
+                          />
+                        </div>
+                        <p
+                          className="text-[10.5px] leading-snug"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {p2.qrCardHint}
+                        </p>
+                        <button
+                          type="button"
+                          data-testid="group-admin-qr-download-btn"
+                          disabled={isLocked || downloadingQr}
+                          onClick={() => void handleDownloadQrPng()}
+                          className="hover-menu inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] font-semibold transition disabled:opacity-50"
+                          style={{
+                            background: "var(--accent-soft)",
+                            color: "var(--accent)",
+                          }}
+                        >
+                          {downloadingQr ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5" />
+                          )}
+                          <span>{p2.qrDownloadPngBtn}</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="space-y-2">
@@ -3222,6 +3703,467 @@ export function GroupAdminPanel({
               </div>
             )}
           </div>
+
+          {/* Section 4b: Blocked Members */}
+          <div
+            data-testid="group-admin-blocked-section"
+            className="overflow-hidden rounded-xl"
+            style={{
+              background: "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div className="flex items-center gap-1 px-2.5 py-2">
+              <button
+                type="button"
+                data-testid="group-admin-blocked-toggle"
+                aria-expanded={blockedOpen}
+                disabled={isLocked}
+                onClick={handleToggleBlockedSection}
+                className="hover-menu -my-1 -ml-1 flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg px-1 py-1 text-left transition disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <Ban className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                  <span
+                    className="truncate text-[12.5px] font-semibold"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {p2.blockedSectionTitle}
+                  </span>
+                  {blockedLoaded && (
+                    <span
+                      data-testid="group-admin-blocked-count"
+                      className="shrink-0 rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold leading-none"
+                      style={{
+                        background:
+                          blockedMembers.length > 0 ? "var(--danger-bg)" : "var(--bg-sidebar)",
+                        color:
+                          blockedMembers.length > 0
+                            ? "var(--danger-text)"
+                            : "var(--text-secondary)",
+                      }}
+                    >
+                      {blockedMembers.length}
+                    </span>
+                  )}
+                </span>
+                {blockedOpen ? (
+                  <ChevronDown
+                    className="h-3.5 w-3.5 shrink-0"
+                    style={{ color: "var(--text-secondary)" }}
+                  />
+                ) : (
+                  <ChevronRight
+                    className="h-3.5 w-3.5 shrink-0"
+                    style={{ color: "var(--text-secondary)" }}
+                  />
+                )}
+              </button>
+
+              <button
+                type="button"
+                data-testid="group-admin-blocked-refresh-btn"
+                aria-label={p2.blockedRefreshAria}
+                title={p2.blockedRefreshAria}
+                disabled={isLocked || blockedLoading || blockedLoadingMore || Boolean(unblockingUid)}
+                onClick={handleRefreshBlocked}
+                className="hover-menu shrink-0 rounded-lg p-1 transition disabled:cursor-not-allowed disabled:opacity-50"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${blockedLoading ? "animate-spin" : ""}`}
+                />
+              </button>
+            </div>
+
+            {blockedOpen && (
+              <div
+                className="space-y-2 border-t px-2.5 py-2.5"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                {blockedNotice && (
+                  <div
+                    role={blockedNotice.tone === "error" ? "alert" : "status"}
+                    className="flex items-start gap-1.5 rounded-lg px-2 py-1.5 text-[11.5px] leading-snug"
+                    style={getNoticeStyle(blockedNotice.tone)}
+                  >
+                    {blockedNotice.tone === "error" ? (
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="min-w-0 flex-1 break-words">{blockedNotice.text}</span>
+                  </div>
+                )}
+
+                {blockedLoading && !blockedLoaded ? (
+                  <div
+                    className="flex items-center justify-center gap-1.5 py-3 text-[11.5px]"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>{p2.blockedLoading}</span>
+                  </div>
+                ) : !blockedLoaded ? null : blockedMembers.length === 0 ? (
+                  <div
+                    className="py-2 text-center text-[11.5px] leading-snug"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {p2.blockedEmpty}
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
+                      {blockedMembers.map((member) => {
+                        const displayName = member.display_name?.trim() || member.uid;
+                        const isUnblocking = unblockingUid === member.uid;
+                        return (
+                          <div
+                            key={member.uid}
+                            data-testid={`group-admin-blocked-user-${member.uid}`}
+                            className="flex items-center gap-2 rounded-lg px-2 py-1.5"
+                            style={{ background: "var(--bg-sidebar)" }}
+                          >
+                            <ThreadAvatar
+                              avatar={member.avatar}
+                              title={displayName}
+                              kind="direct"
+                              size="sm"
+                            />
+                            <div
+                              className="min-w-0 flex-1 truncate text-[12px] font-medium"
+                              style={{ color: "var(--text-primary)" }}
+                              title={displayName}
+                            >
+                              {displayName}
+                            </div>
+                            <button
+                              type="button"
+                              data-testid={`group-admin-unblock-${member.uid}`}
+                              disabled={isLocked || Boolean(unblockingUid)}
+                              onClick={() => void handleUnblockMember(member)}
+                              className="hover-menu inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition disabled:opacity-50"
+                              style={{
+                                background: "var(--bg-surface)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              {isUnblocking ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Undo2 className="h-3 w-3" />
+                              )}
+                              <span>{p2.blockedUnblockBtn}</span>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {blockedHasMore && (
+                      <button
+                        type="button"
+                        disabled={isLocked || blockedLoadingMore}
+                        onClick={() => void loadBlockedMembers(blockedPage + 1, true)}
+                        className="hover-menu flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium transition disabled:opacity-50"
+                        style={{
+                          background: "var(--bg-sidebar)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        {blockedLoadingMore && <Loader2 className="h-3 w-3 animate-spin" />}
+                        <span>{p2.blockedLoadMoreBtn}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Section 4c: Creator-only Transfer Owner & Disperse Group */}
+          {isCreator && (onTransferOwner || onDisperseGroup) && (
+            <div className="space-y-2">
+              {onTransferOwner && (
+                <div
+                  data-testid="group-admin-transfer-section"
+                  className="overflow-hidden rounded-xl"
+                  style={{
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    data-testid="group-admin-transfer-toggle"
+                    aria-expanded={transferOpen}
+                    disabled={isLocked}
+                    onClick={() => {
+                      setTransferOpen((prev) => !prev);
+                      setTransferTarget(null);
+                      setTransferNotice(null);
+                    }}
+                    className="hover-menu flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Crown className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                      <span
+                        className="truncate text-[12.5px] font-semibold"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        {p2.ownerTransferTitle}
+                      </span>
+                    </span>
+                    {transferOpen ? (
+                      <ChevronDown
+                        className="h-3.5 w-3.5 shrink-0"
+                        style={{ color: "var(--text-secondary)" }}
+                      />
+                    ) : (
+                      <ChevronRight
+                        className="h-3.5 w-3.5 shrink-0"
+                        style={{ color: "var(--text-secondary)" }}
+                      />
+                    )}
+                  </button>
+
+                  {transferOpen && (
+                    <div
+                      className="space-y-2 border-t px-2.5 py-2.5"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                    >
+                      {transferNotice && (
+                        <div
+                          role={transferNotice.tone === "error" ? "alert" : "status"}
+                          className="flex items-start gap-1.5 rounded-lg px-2 py-1.5 text-[11.5px] leading-snug"
+                          style={getNoticeStyle(transferNotice.tone)}
+                        >
+                          {transferNotice.tone === "error" ? (
+                            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          ) : (
+                            <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          )}
+                          <span className="min-w-0 flex-1 break-words">{transferNotice.text}</span>
+                        </div>
+                      )}
+
+                      {transferTarget ? (
+                        <div
+                          className="space-y-2 rounded-lg p-2 text-[11.5px]"
+                          style={{
+                            background: "var(--bg-sidebar)",
+                            border: "1px solid var(--accent)",
+                          }}
+                        >
+                          <p className="leading-snug">
+                            {p2.ownerTransferConfirm(transferTarget.name || transferTarget.id)}
+                          </p>
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              disabled={transferring}
+                              onClick={() => setTransferTarget(null)}
+                              className="hover-menu rounded-lg px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
+                              style={{ background: "var(--bg-surface)" }}
+                            >
+                              {p2.ownerTransferCancelBtn}
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="group-admin-transfer-confirm-btn"
+                              disabled={transferring || isLocked}
+                              onClick={() => void handleConfirmTransferOwner()}
+                              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold disabled:opacity-50"
+                              style={{
+                                background: "var(--accent)",
+                                color: "var(--text-on-accent)",
+                              }}
+                            >
+                              {transferring && <Loader2 className="h-3 w-3 animate-spin" />}
+                              <span>{p2.ownerTransferConfirmBtn}</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          {members.length > 5 && (
+                            <div
+                              className="flex items-center gap-1.5 rounded-lg px-2 py-1"
+                              style={{
+                                background: "var(--bg-sidebar)",
+                                border: "1px solid var(--border-subtle)",
+                              }}
+                            >
+                              <Search
+                                className="h-3.5 w-3.5 shrink-0"
+                                style={{ color: "var(--text-secondary)" }}
+                              />
+                              <input
+                                type="text"
+                                value={transferQuery}
+                                onChange={(e) => setTransferQuery(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (isImeComposingEvent(e)) return;
+                                  if (e.key === "Escape" && transferQuery) {
+                                    e.preventDefault();
+                                    setTransferQuery("");
+                                  }
+                                }}
+                                placeholder={p2.ownerTransferSearchPlaceholder}
+                                className="min-w-0 flex-1 bg-transparent text-[11.5px] outline-none"
+                              />
+                            </div>
+                          )}
+
+                          {transferCandidates.length === 0 ? (
+                            <div
+                              className="py-2 text-center text-[11.5px]"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {p2.ownerTransferEmpty}
+                            </div>
+                          ) : (
+                            <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
+                              {transferCandidates.map((mem) => (
+                                <button
+                                  key={mem.id}
+                                  type="button"
+                                  data-testid={`group-admin-transfer-pick-${mem.id}`}
+                                  disabled={isLocked || transferring}
+                                  onClick={() => {
+                                    setTransferNotice(null);
+                                    setTransferTarget(mem);
+                                  }}
+                                  className="hover-menu flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition disabled:opacity-50"
+                                  style={{ background: "var(--bg-sidebar)" }}
+                                >
+                                  <ThreadAvatar
+                                    avatar={mem.avatar}
+                                    title={mem.name || mem.id}
+                                    kind="direct"
+                                    size="sm"
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate text-[12px] font-medium">
+                                      {mem.name || mem.id}
+                                    </div>
+                                    {mem.role && mem.role !== "Thành viên" && (
+                                      <div
+                                        className="text-[10.5px]"
+                                        style={{ color: "var(--accent)" }}
+                                      >
+                                        {mem.role}
+                                      </div>
+                                    )}
+                                  </div>
+                                  <Crown
+                                    className="h-3.5 w-3.5 shrink-0 opacity-60"
+                                    style={{ color: "var(--accent)" }}
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {onDisperseGroup && (
+                <div
+                  data-testid="group-admin-disperse-section"
+                  className="overflow-hidden rounded-xl p-2.5"
+                  style={{
+                    background: "var(--danger-bg)",
+                    border: "1px solid rgba(244, 63, 94, 0.35)",
+                  }}
+                >
+                  {!disperseConfirmOpen ? (
+                    <button
+                      type="button"
+                      data-testid="group-admin-disperse-open-btn"
+                      disabled={isLocked || dispersing}
+                      onClick={() => {
+                        setDisperseError(null);
+                        setDisperseAckChecked(false);
+                        setDisperseConfirmOpen(true);
+                      }}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg py-1 text-[12px] font-semibold transition hover:opacity-85 disabled:opacity-50"
+                      style={{ color: "var(--danger-text)" }}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>{p2.disperseBtn}</span>
+                    </button>
+                  ) : (
+                    <div className="space-y-2 text-[11.5px]">
+                      <div
+                        className="flex items-start gap-1.5 font-semibold"
+                        style={{ color: "var(--danger-text)" }}
+                      >
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                        <span>{p2.disperseTitle}</span>
+                      </div>
+                      <p
+                        className="leading-snug"
+                        style={{ color: "var(--danger-text)" }}
+                      >
+                        {p2.disperseStep1Warn}
+                      </p>
+                      <label
+                        className="flex cursor-pointer items-start gap-2 text-[11px] select-none"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        <input
+                          type="checkbox"
+                          data-testid="group-admin-disperse-ack"
+                          checked={disperseAckChecked}
+                          disabled={dispersing}
+                          onChange={(e) => setDisperseAckChecked(e.target.checked)}
+                          className="mt-0.5 h-3.5 w-3.5 rounded accent-rose-600"
+                        />
+                        <span>{p2.disperseAckCheckbox}</span>
+                      </label>
+                      {disperseError && (
+                        <div className="text-[11px] text-rose-400">{disperseError}</div>
+                      )}
+                      <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={dispersing}
+                          onClick={() => {
+                            setDisperseConfirmOpen(false);
+                            setDisperseAckChecked(false);
+                            setDisperseError(null);
+                          }}
+                          className="hover-menu rounded-lg px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
+                          style={{
+                            background: "var(--bg-surface)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          {p2.ownerTransferCancelBtn}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="group-admin-disperse-confirm-btn"
+                          disabled={!disperseAckChecked || dispersing || isLocked}
+                          onClick={() => void handleConfirmDisperseGroup()}
+                          className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          {dispersing && <Loader2 className="h-3 w-3 animate-spin" />}
+                          <span>{p2.disperseConfirmBtn}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
         </>

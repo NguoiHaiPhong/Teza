@@ -179,6 +179,7 @@ import type {
   CreateGroupSubmitResult,
 } from "./components/CreateGroupModal";
 import type { GroupAdminLabels, GroupAdminSettings } from "./components/GroupAdminPanel";
+import { extractZaloGroupInviteLink, validateZaloGroupInviteUrl } from "./utils/qrSvg";
 import {
   playCallCueTone,
   startIncomingRingtone,
@@ -461,6 +462,12 @@ const CreatePollModal = lazy(() =>
 );
 const GroupAdminPanel = lazy(() =>
   import("./components/GroupAdminPanel").then((m) => ({ default: m.GroupAdminPanel })),
+);
+const GroupBoardPanel = lazy(() =>
+  import("./components/GroupBoardPanel").then((m) => ({ default: m.GroupBoardPanel })),
+);
+const JoinGroupByLinkModal = lazy(() =>
+  import("./components/JoinGroupByLinkModal").then((m) => ({ default: m.JoinGroupByLinkModal })),
 );
 const CreateReminderModal = lazy(() =>
   import("./components/CreateReminderModal").then((m) => ({ default: m.CreateReminderModal })),
@@ -757,9 +764,13 @@ export default function App() {
   } | null>(null);
   const [kickBusy, setKickBusy] = useState(false);
   const [kickError, setKickError] = useState<string | null>(null);
+  const [kickBlockRejoin, setKickBlockRejoin] = useState(false);
   const [deputyBusyUid, setDeputyBusyUid] = useState<string | null>(null);
   const deputyBusyRef = useRef<string | null>(null);
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
+  const [joinGroupLinkOpen, setJoinGroupLinkOpen] = useState(false);
+  const [joinGroupInitialLink, setJoinGroupInitialLink] = useState("");
+  const [boardRefreshTick, setBoardRefreshTick] = useState(0);
   const [addMembersOpen, setAddMembersOpen] = useState(false);
   const [createReminderOpen, setCreateReminderOpen] = useState(false);
   const [sendContactCardOpen, setSendContactCardOpen] = useState(false);
@@ -1271,6 +1282,7 @@ export default function App() {
       Boolean(deleteForEveryoneTarget) ||
       Boolean(hiddenPinModal) ||
       createGroupOpen ||
+      joinGroupLinkOpen ||
       addMembersOpen ||
       createReminderOpen ||
       sendContactCardOpen ||
@@ -2709,9 +2721,12 @@ export default function App() {
     setKickTarget(null);
     setKickBusy(false);
     setKickError(null);
+    setKickBlockRejoin(false);
     deputyBusyRef.current = null;
     setDeputyBusyUid(null);
     setCreateGroupOpen(false);
+    setJoinGroupLinkOpen(false);
+    setJoinGroupInitialLink("");
     for (const timerId of recentlyLeftTimersRef.current.values()) {
       window.clearTimeout(timerId);
     }
@@ -4376,6 +4391,7 @@ export default function App() {
   const handleConfirmKickMember = useCallback(async () => {
     if (!kickTarget || kickBusy) return;
     const { groupId, member } = kickTarget;
+    const shouldBlockRejoin = kickBlockRejoin;
     setKickBusy(true);
     setKickError(null);
     try {
@@ -4384,6 +4400,17 @@ export default function App() {
         res.removed.includes(member.id) ||
         (res.removed.length > 0 && !res.failed.includes(member.id));
       if (removedOk) {
+        let blockWarn: string | null = null;
+        if (shouldBlockRejoin) {
+          try {
+            const blockRes = await bridge.groupBlockedMembersAdd(groupId, [member.id]);
+            if (blockRes && blockRes.ok === false) {
+              blockWarn = blockRes.message?.trim() || "Không thể chặn tham gia lại";
+            }
+          } catch (blockErr) {
+            blockWarn = String(blockErr).replace(/^Error:\s*/i, "").trim() || "Không thể chặn tham gia lại";
+          }
+        }
         setGroupMembersCache((prev) => {
           if (!(groupId in prev)) return prev;
           const next = { ...prev };
@@ -4405,8 +4432,16 @@ export default function App() {
         });
         setDetailsRefreshTick((n) => n + 1);
         setKickTarget(null);
+        setKickBlockRejoin(false);
         setKickError(null);
-        showSocialNotice(tRef.current("groupKickSuccess", { name: member.name }), "success");
+        if (blockWarn) {
+          showSocialNotice(
+            `${tRef.current("groupKickSuccess", { name: member.name })} (${blockWarn})`,
+            "warn",
+          );
+        } else {
+          showSocialNotice(tRef.current("groupKickSuccess", { name: member.name }), "success");
+        }
       } else {
         const msg = res.message?.trim() || tRef.current("groupKickFailed");
         setKickError(msg);
@@ -4419,7 +4454,7 @@ export default function App() {
     } finally {
       setKickBusy(false);
     }
-  }, [kickTarget, kickBusy, showSocialNotice]);
+  }, [kickTarget, kickBusy, kickBlockRejoin, showSocialNotice]);
 
   useEffect(() => {
     if (bootedRef.current) return;
@@ -5576,15 +5611,22 @@ export default function App() {
       .onSocialEvent((ev) => {
         if (cancelled) return;
         if (
-          (ev.kind === "group_left" || ev.kind === "group_member_removed") &&
-          ev.self_removed &&
+          (ev.kind === "group_left" ||
+            ev.kind === "group_member_removed" ||
+            ev.kind === "group_dispersed") &&
+          (ev.self_removed || ev.kind === "group_dispersed") &&
           ev.thread_id
         ) {
           const gid = ev.thread_id;
           const groupTitle =
             threadsRef.current.find((item) => item.id === gid)?.title || gid;
           removeGroupThreadLocally(gid);
-          if (!(ev.kind === "group_left" && recentlyLeftGroupIdsRef.current.has(gid))) {
+          if (
+            !(
+              (ev.kind === "group_left" || ev.kind === "group_dispersed") &&
+              recentlyLeftGroupIdsRef.current.has(gid)
+            )
+          ) {
             if (ev.kind === "group_left") {
               showSocialNotice(
                 tRef.current("groupLeftSuccess", { name: groupTitle }),
@@ -5604,7 +5646,11 @@ export default function App() {
           ev.kind === "group_updated" ||
           ev.kind === "group_member_removed" ||
           ev.kind === "group_member_joined" ||
-          ev.kind === "group_admin_changed"
+          ev.kind === "group_admin_changed" ||
+          ev.kind === "group_owner_changed" ||
+          ev.kind === "group_block_member" ||
+          ev.kind === "group_member_blocked" ||
+          ev.kind === "group_member_unblocked"
         ) {
           if (ev.thread_id) {
             const gid = ev.thread_id;
@@ -5741,6 +5787,7 @@ export default function App() {
   useEffect(() => {
     setKickTarget(null);
     setKickError(null);
+    setKickBlockRejoin(false);
   }, [selectedId, drawerOpen]);
 
   useEffect(() => {
@@ -7300,6 +7347,7 @@ export default function App() {
       lightboxState ||
       forwardMessages.length > 0 ||
       createGroupOpen ||
+      joinGroupLinkOpen ||
       addMembersOpen ||
       createReminderOpen ||
       sendContactCardOpen ||
@@ -8852,8 +8900,21 @@ export default function App() {
     [showError],
   );
 
+  const handleOpenGroupInviteLink = useCallback((url: string) => {
+    const clean = validateZaloGroupInviteUrl(url);
+    if (!clean) return;
+    setJoinGroupInitialLink(clean);
+    setJoinGroupLinkOpen(true);
+  }, []);
+
   const handleOpenExternalUrl = useCallback(
     (url: string) => {
+      const inviteLink = validateZaloGroupInviteUrl(url);
+      if (inviteLink) {
+        setJoinGroupInitialLink(inviteLink);
+        setJoinGroupLinkOpen(true);
+        return;
+      }
       void bridge.openExternalUrl(url).catch(showError);
     },
     [showError],
@@ -11320,6 +11381,82 @@ export default function App() {
     }
   }, []);
 
+  const handleTransferGroupOwner = useCallback(
+    async (groupId: string, newOwnerId: string) => {
+      const res = await bridge.groupChangeOwner(groupId, newOwnerId);
+      if (res && res.ok === false) {
+        throw new Error(res.message?.trim() || "Không thể chuyển quyền trưởng nhóm");
+      }
+      setThreadDetails((prev) => {
+        if (!prev || prev.thread_id !== groupId) return prev;
+        return {
+          ...prev,
+          creator_id: newOwnerId,
+          admin_ids: (prev.admin_ids ?? []).filter((id) => id !== newOwnerId),
+        };
+      });
+      setDetailsRefreshTick((n) => n + 1);
+      showSocialNotice(
+        lang === "en"
+          ? "Transferred group ownership."
+          : lang === "ko"
+            ? "그룹장 권한을 양도했습니다."
+            : "Đã chuyển quyền trưởng nhóm.",
+        "success",
+      );
+    },
+    [lang, showSocialNotice],
+  );
+
+  const handleDisperseGroup = useCallback(
+    async (groupId: string) => {
+      const targetTitle =
+        threadsRef.current.find((item) => item.id === groupId)?.title || groupId;
+      markRecentlyLeftGroup(groupId);
+      try {
+        const res = await bridge.groupDisperse(groupId);
+        if (res && res.ok === false) {
+          unmarkRecentlyLeftGroup(groupId);
+          throw new Error(res.message?.trim() || "Không thể giải tán nhóm");
+        }
+        removeGroupThreadLocally(groupId);
+        showSocialNotice(
+          lang === "en"
+            ? `Dispersed group "${targetTitle}".`
+            : lang === "ko"
+              ? `"${targetTitle}" 그룹을 해산했습니다.`
+              : `Đã giải tán nhóm "${targetTitle}".`,
+          "success",
+        );
+      } catch (err) {
+        unmarkRecentlyLeftGroup(groupId);
+        throw err;
+      }
+    },
+    [lang, markRecentlyLeftGroup, unmarkRecentlyLeftGroup, removeGroupThreadLocally, showSocialNotice],
+  );
+
+  const handleLoadGroupBlockedMembers = useCallback(
+    (groupId: string, page?: number) => bridge.groupBlockedMembersList(groupId, page),
+    [],
+  );
+
+  const handleUnblockGroupMember = useCallback(async (groupId: string, memberIds: string[]) => {
+    const res = await bridge.groupBlockedMembersRemove(groupId, memberIds);
+    if (res && res.ok === false) {
+      throw new Error(res.message?.trim() || "Không thể bỏ chặn thành viên");
+    }
+  }, []);
+
+  const handleReminderRsvp = useCallback(
+    async (msg: MessageDto, eventId: string, accept: boolean) => {
+      const rsvpList = await bridge.boardReminderRsvp(msg.thread_id, eventId, accept);
+      setBoardRefreshTick((n) => n + 1);
+      return rsvpList;
+    },
+    [],
+  );
+
   handleCaptureScreenRef.current = () => {
     void handleCaptureScreenRegion();
   };
@@ -11930,6 +12067,8 @@ export default function App() {
             discardDisabled={activeAttachmentUploadIds.has(m.msg_id)}
             onSaveFile={handleSaveRemoteFile}
             onOpenExternal={handleOpenExternalUrl}
+            onOpenGroupInviteLink={handleOpenGroupInviteLink}
+            onReminderRsvp={handleReminderRsvp}
             onCopyError={showError}
             onVotePoll={handleVotePoll}
             onAddPollOption={handleAddPollOption}
@@ -11995,6 +12134,8 @@ export default function App() {
       handleDiscardFailedMessage,
       activeAttachmentUploadIds,
       handleOpenExternalUrl,
+      handleOpenGroupInviteLink,
+      handleReminderRsvp,
       handleVotePoll,
       handleAddPollOption,
       handleLockPoll,
@@ -13184,6 +13325,10 @@ export default function App() {
               setFindUserOpen(true);
             }}
             onOpenCreateGroup={() => setCreateGroupOpen(true)}
+            onOpenJoinGroupByLink={() => {
+              setJoinGroupInitialLink("");
+              setJoinGroupLinkOpen(true);
+            }}
             onRefreshThreads={refreshThreadsSilently}
             onInvitesCountChanged={(count) => setPendingGroupInvitesCount(count)}
           />
@@ -13386,6 +13531,33 @@ export default function App() {
                 style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
               >
                 <UsersRound className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                data-testid="sidebar-join-group-link-btn"
+                onClick={() => {
+                  const found = extractZaloGroupInviteLink(filterText);
+                  setJoinGroupInitialLink(found ?? "");
+                  setJoinGroupLinkOpen(true);
+                }}
+                title={
+                  lang === "en"
+                    ? "Join group via invite link"
+                    : lang === "ko"
+                      ? "초대 링크로 그룹 참여"
+                      : "Tham gia nhóm bằng link mời"
+                }
+                aria-label={
+                  lang === "en"
+                    ? "Join group via invite link"
+                    : lang === "ko"
+                      ? "초대 링크로 그룹 참여"
+                      : "Tham gia nhóm bằng link mời"
+                }
+                className="hover-menu shrink-0 rounded-lg p-2 transition"
+                style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+              >
+                <Link2 className="h-4 w-4" />
               </button>
               <button
                 type="button"
@@ -16242,6 +16414,26 @@ export default function App() {
                     <div className="font-medium leading-snug" style={{ color: "var(--danger-text)" }}>
                       {t("groupKickConfirmDesc", { name: kickTarget.member.name })}
                     </div>
+                    <label
+                      className="mt-2 flex cursor-pointer items-center gap-2 text-[11.5px] select-none"
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      <input
+                        type="checkbox"
+                        data-testid="kick-block-rejoin-checkbox"
+                        checked={kickBlockRejoin}
+                        disabled={kickBusy}
+                        onChange={(e) => setKickBlockRejoin(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded accent-rose-600"
+                      />
+                      <span>
+                        {lang === "en"
+                          ? "Block from rejoining group"
+                          : lang === "ko"
+                            ? "그룹 재참여 차단"
+                            : "Chặn tham gia lại nhóm"}
+                      </span>
+                    </label>
                     {kickError && (
                       <div className="mt-1.5 text-[11px] leading-snug text-rose-400">
                         {kickError}
@@ -16253,6 +16445,7 @@ export default function App() {
                         disabled={kickBusy}
                         onClick={() => {
                           setKickTarget(null);
+                          setKickBlockRejoin(false);
                           setKickError(null);
                         }}
                         className="hover-menu rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-50"
@@ -16412,6 +16605,7 @@ export default function App() {
                                   disabled={kickBusy || isRowDeputyBusy || effectiveLocked}
                                   onClick={() => {
                                     setKickError(null);
+                                    setKickBlockRejoin(false);
                                     setKickTarget({ groupId: activeThread.id, member: mem });
                                   }}
                                   title={t("groupKickMemberTitle")}
@@ -16503,12 +16697,49 @@ export default function App() {
                             })
                           }
                           onPostHubChallengeToGroup={handlePostHubChallengeToGroup}
+                          isCreator={drawerPerms.isCreator}
+                          currentUserId={myProfile?.uid ?? ""}
+                          members={activeThreadDetails.members}
+                          onTransferOwner={handleTransferGroupOwner}
+                          onDisperseGroup={handleDisperseGroup}
+                          onLoadBlockedMembers={handleLoadGroupBlockedMembers}
+                          onUnblockGroupMember={handleUnblockGroupMember}
                         />
                       </Suspense>
                     </div>
                   );
                 })()}
               </div>
+            )}
+
+            {(activeThread.kind === "group" || activeThread.kind === "direct") && (
+              <Suspense fallback={null}>
+                <GroupBoardPanel
+                  threadId={activeThread.id}
+                  threadKind={activeThread.kind}
+                  isLocked={effectiveLocked}
+                  currentUserId={myProfile?.uid ?? ""}
+                  canCreateNote={
+                    activeThread.kind === "group"
+                      ? !activeThreadDetails?.settings?.lock_create_post || canManageActivePolls
+                      : false
+                  }
+                  canCreatePoll={
+                    activeThread.kind === "group"
+                      ? !activeThreadDetails?.settings?.lock_create_poll || canManageActivePolls
+                      : false
+                  }
+                  members={activeThreadDetails?.members ?? []}
+                  threadMessages={messages}
+                  refreshSignal={boardRefreshTick}
+                  onOpenCreateReminder={() => setCreateReminderOpen(true)}
+                  onOpenCreatePoll={
+                    activeThread.kind === "group" ? () => setCreatePollOpen(true) : undefined
+                  }
+                  onJumpToMsg={(msgId) => void jumpToMsg(msgId)}
+                  onOpenProfile={(uid) => pushDrawerProfile(uid)}
+                />
+              </Suspense>
             )}
 
             <div>
@@ -17272,7 +17503,26 @@ export default function App() {
               );
               setMessages((prev) => upsertMsg(prev, msg));
               setThreads((prev) => bumpThreadList(prev, msg, false));
+              setBoardRefreshTick((n) => n + 1);
               setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {joinGroupLinkOpen && (
+        <Suspense fallback={null}>
+          <JoinGroupByLinkModal
+            open={joinGroupLinkOpen}
+            initialLink={joinGroupInitialLink}
+            isLocked={effectiveLocked}
+            onClose={() => setJoinGroupLinkOpen(false)}
+            onJoined={() => {
+              void refreshThreadsSilently();
+            }}
+            onOpenGroup={(gid) => {
+              setContactsOpen(false);
+              openThreadById(gid);
             }}
           />
         </Suspense>

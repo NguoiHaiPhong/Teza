@@ -7,6 +7,7 @@ import {
   Clock,
   ExternalLink,
   Inbox,
+  Link2,
   Loader2,
   MessageSquare,
   Pin,
@@ -53,6 +54,7 @@ export interface ContactsViewProps {
   onOpenFriendRequests: () => void;
   onOpenFindUser: () => void;
   onOpenCreateGroup: () => void;
+  onOpenJoinGroupByLink?: () => void;
   onRefreshThreads: () => Promise<void> | void;
   /** Called with the latest count of pending group invitations whenever loaded or updated. */
   onInvitesCountChanged?: (count: number) => void;
@@ -73,6 +75,7 @@ interface ContactsCopy {
   contactsTitle: string;
   addFriendTitle: string;
   createGroupTitle: string;
+  joinGroupByLinkBtn: string;
   tabFriends: string;
   tabGroups: string;
   tabFriendRequests: string;
@@ -129,6 +132,7 @@ const COPY_BY_LANG: Record<UiLanguage, ContactsCopy> = {
     contactsTitle: "Danh bạ",
     addFriendTitle: "Thêm bạn mới",
     createGroupTitle: "Tạo nhóm mới",
+    joinGroupByLinkBtn: "Tham gia bằng link",
     tabFriends: "Danh sách bạn bè",
     tabGroups: "Nhóm & Cộng đồng",
     tabFriendRequests: "Lời mời kết bạn",
@@ -186,6 +190,7 @@ const COPY_BY_LANG: Record<UiLanguage, ContactsCopy> = {
     contactsTitle: "Contacts",
     addFriendTitle: "Add friend",
     createGroupTitle: "Create group",
+    joinGroupByLinkBtn: "Join by link",
     tabFriends: "Friends",
     tabGroups: "Groups & Communities",
     tabFriendRequests: "Friend Requests",
@@ -243,6 +248,7 @@ const COPY_BY_LANG: Record<UiLanguage, ContactsCopy> = {
     contactsTitle: "연락처",
     addFriendTitle: "친구 추가",
     createGroupTitle: "새 그룹 만들기",
+    joinGroupByLinkBtn: "링크로 참여",
     tabFriends: "친구 목록",
     tabGroups: "그룹 및 커뮤니티",
     tabFriendRequests: "친구 요청",
@@ -312,6 +318,7 @@ export function ContactsView({
   onOpenFriendRequests,
   onOpenFindUser,
   onOpenCreateGroup,
+  onOpenJoinGroupByLink,
   onRefreshThreads,
   onInvitesCountChanged,
 }: ContactsViewProps) {
@@ -1107,6 +1114,23 @@ export function ContactsView({
             )}
             {activeTab === "groups" && (
               <>
+                {onOpenJoinGroupByLink && (
+                  <button
+                    type="button"
+                    data-testid="contacts-join-group-link-btn"
+                    onClick={onOpenJoinGroupByLink}
+                    title={copy.joinGroupByLinkBtn}
+                    className="hover-menu flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    <Link2 className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">{copy.joinGroupByLinkBtn}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onOpenCreateGroup}

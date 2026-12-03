@@ -2901,3 +2901,66 @@ fn duplicate_ws_replay_does_not_drop_authoritative_server_timestamp_correction()
         &corrected_ws_echo
     ));
 }
+
+#[test]
+fn phase2_board_validation_and_ipc_dto_serialization_match_frontend_contract() {
+    assert_eq!(
+        super::validate_board_topic_id_input("  topic-42  ").unwrap(),
+        "topic-42"
+    );
+    assert!(super::validate_board_topic_id_input("   ").is_err());
+    assert_eq!(
+        super::validate_board_title_input("  Họp dự án  ").unwrap(),
+        "Họp dự án"
+    );
+    assert!(super::validate_board_title_input("").is_err());
+
+    let board_ev = zalo_core::chat::BoardUpdatedDto {
+        thread_id: "554433".into(),
+        kind: "reminder".into(),
+        action: "accept_remind".into(),
+        topic_id: Some("ev-77".into()),
+    };
+    let ev_json = serde_json::to_value(&board_ev).unwrap();
+    assert_eq!(
+        ev_json,
+        serde_json::json!({
+            "thread_id": "554433",
+            "kind": "reminder",
+            "action": "accept_remind",
+            "topic_id": "ev-77"
+        })
+    );
+
+    let rsvp = zalo_core::chat::ReminderRsvpListDto {
+        event_id: "ev-77".into(),
+        accept_members: vec!["101".into(), "202".into()],
+        reject_members: vec!["303".into()],
+    };
+    let rsvp_json = serde_json::to_value(&rsvp).unwrap();
+    assert_eq!(
+        rsvp_json,
+        serde_json::json!({
+            "event_id": "ev-77",
+            "accept_members": ["101", "202"],
+            "reject_members": ["303"]
+        })
+    );
+
+    let preview = zalo_core::chat::GroupLinkPreviewDto {
+        group_id: "554433".into(),
+        name: "Nhóm Dev".into(),
+        avatar: "https://s160-ava-grp-talk.zadn.vn/g.jpg".into(),
+        desc: "Mô tả".into(),
+        creator_id: "100".into(),
+        total_members: 12,
+        has_more_members: false,
+        is_member: true,
+        link: "https://zalo.me/g/teza123".into(),
+    };
+    let preview_json = serde_json::to_value(&preview).unwrap();
+    assert_eq!(preview_json["group_id"], "554433");
+    assert_eq!(preview_json["total_members"], 12);
+    assert_eq!(preview_json["has_more_members"], false);
+    assert_eq!(preview_json["is_member"], true);
+}

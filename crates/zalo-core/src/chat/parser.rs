@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::chat::{
-    sanitize_text_styles, MessageDto, MessageMention, PollDto, PollOptionDto, PresenceUpdatedDto,
-    QuoteRef, ReactionSummary, TextStyleSpanDto, ThreadDto, ThreadKind, TypingEventDto,
+    sanitize_text_styles, BoardUpdatedDto, MessageDto, MessageMention, PollDto, PollOptionDto,
+    PresenceUpdatedDto, QuoteRef, ReactionSummary, TextStyleSpanDto, ThreadDto, ThreadKind,
+    TypingEventDto,
 };
 use crate::socket::{
     WsEvent, CMD_AUTHEN, CMD_CLEAR_UNREAD_1_1, CMD_CLEAR_UNREAD_GROUP, CMD_CTRL_ACTION,
@@ -149,6 +150,7 @@ pub enum WsParsedAction {
         thread_id: String,
         poll_id: Option<i64>,
     },
+    BoardUpdated(BoardUpdatedDto),
     FileUploadDone {
         file_id: String,
         file_url: String,
@@ -981,16 +983,32 @@ fn extract_reminder_meta(
         .as_ref()
         .and_then(|o| o.get("params"))
         .and_then(unwrap_json_object);
+    let nested_topic = inner_params
+        .as_ref()
+        .and_then(|p| {
+            p.get("topic")
+                .or_else(|| p.get("groupTopic"))
+                .or_else(|| p.get("data"))
+                .and_then(unwrap_json_object)
+        })
+        .or_else(|| {
+            obj.as_ref().and_then(|o| {
+                o.get("topic")
+                    .or_else(|| o.get("groupTopic"))
+                    .or_else(|| o.get("data"))
+                    .and_then(unwrap_json_object)
+            })
+        });
 
     if !explicit {
         let action_is_reminder = outer_action
             .is_some_and(|s| s.to_ascii_lowercase().contains("reminder"))
-            || [obj.as_ref(), inner_params.as_ref()]
+            || [obj.as_ref(), inner_params.as_ref(), nested_topic.as_ref()]
                 .into_iter()
                 .flatten()
                 .filter_map(|v| pick_str(v, &["action", "msgAction", "type"]))
                 .any(|s| s.to_ascii_lowercase().contains("reminder"));
-        let thumb_is_reminder = [obj.as_ref(), inner_params.as_ref()]
+        let thumb_is_reminder = [obj.as_ref(), inner_params.as_ref(), nested_topic.as_ref()]
             .into_iter()
             .flatten()
             .filter_map(|v| pick_str(v, &["thumb", "href", "oriUrl"]))
@@ -1004,14 +1022,19 @@ fn extract_reminder_meta(
             || clock_card
             || obj.as_ref().is_some_and(|o| {
                 o.get("reminderId").is_some()
+                    || o.get("eventId").is_some()
                     || o.get("repeatMode").is_some()
                     || ((o.get("startTime").is_some() || o.get("remindTime").is_some())
                         && (o.get("title").is_some() || inner_params.is_some()))
             })
             || inner_params.as_ref().is_some_and(|p| {
                 p.get("reminderId").is_some()
+                    || p.get("eventId").is_some()
                     || ((p.get("startTime").is_some() || p.get("remindTime").is_some())
                         && p.get("title").is_some())
+            })
+            || nested_topic.as_ref().is_some_and(|t| {
+                t.get("reminderId").is_some() || t.get("eventId").is_some()
             });
         if !looks_like_reminder {
             return None;
@@ -1019,14 +1042,18 @@ fn extract_reminder_meta(
     }
 
     let find_str = |keys: &[&str]| -> Option<String> {
-        inner_params
+        nested_topic
             .as_ref()
-            .and_then(|p| pick_str(p, keys))
+            .and_then(|t| pick_str(t, keys))
+            .or_else(|| inner_params.as_ref().and_then(|p| pick_str(p, keys)))
             .or_else(|| obj.as_ref().and_then(|o| pick_str(o, keys)))
     };
     let find_i64 = |keys: &[&str]| -> Option<i64> {
         for key in keys {
-            for src in [inner_params.as_ref(), obj.as_ref()].into_iter().flatten() {
+            for src in [nested_topic.as_ref(), inner_params.as_ref(), obj.as_ref()]
+                .into_iter()
+                .flatten()
+            {
                 if let Some(val) = src.get(*key) {
                     if let Some(n) = val.as_i64().or_else(|| val.as_str()?.trim().parse().ok()) {
                         return Some(n);
@@ -1058,7 +1085,16 @@ fn extract_reminder_meta(
         .map(normalize_ts_ms)
         .unwrap_or(0);
     let repeat = find_i64(&["repeat", "repeatMode"]).unwrap_or(0) as i32;
-    let reminder_id = find_str(&["reminderId", "topicId", "id"]).unwrap_or_default();
+    let reminder_id = find_str(&[
+        "eventId",
+        "event_id",
+        "reminderId",
+        "reminder_id",
+        "topicId",
+        "topic_id",
+    ])
+    .or_else(|| find_str(&["id"]))
+    .unwrap_or_default();
     Some((title, start_time, repeat, reminder_id, schedule_text))
 }
 
@@ -3148,6 +3184,7 @@ pub fn parse_chat_message(
         sticker_meta = None;
         attachment_url = None;
         let mut meta_obj = serde_json::json!({
+            "id": rid,
             "title": title,
             "startTime": start_time,
             "repeat": repeat,
@@ -5649,6 +5686,7 @@ fn parse_social_control_event(
             "remove_member" | "block_member" => "group_member_removed",
             "join" => "group_member_joined",
             "add_admin" | "remove_admin" => "group_admin_changed",
+            "destroy" | "disperse" => "group_dispersed",
             _ => return None,
         };
         let raw_gid = pick_str(data_node, &["groupId", "grid", "group_id", "id"])?;
@@ -5661,12 +5699,23 @@ fn parse_social_control_event(
             resolved_sub.as_str(),
             "leave" | "remove_member" | "block_member"
         );
-        let self_removed = is_removal
-            && !my_uid.is_empty()
-            && updated_members.iter().any(|u| is_self_uid(u, my_uid));
+        let is_dispersed = matches!(resolved_sub.as_str(), "destroy" | "disperse");
+        let self_removed = is_dispersed
+            || (is_removal
+                && !my_uid.is_empty()
+                && updated_members.iter().any(|u| is_self_uid(u, my_uid)));
         let user_id = updated_members
             .first()
             .cloned()
+            .or_else(|| {
+                if resolved_sub == "add_admin" {
+                    pick_str(data_node, &["creatorId", "newAdminId"])
+                        .map(|s| clean_bare_uid(&s))
+                        .filter(|s| !s.is_empty() && s != "0")
+                } else {
+                    None
+                }
+            })
             .or_else(|| {
                 pick_str(data_node, &["sourceId", "actorId", "uid", "userId"])
                     .map(|s| clean_bare_uid(&s))
@@ -5678,6 +5727,161 @@ fn parse_social_control_event(
             user_id,
             self_removed,
         });
+    }
+
+    None
+}
+
+fn parse_board_control_event(
+    act_type: &str,
+    sub_act: &str,
+    data_node: &Value,
+    outer_item: &Value,
+    my_uid: &str,
+    send2me_id: &str,
+) -> Option<WsParsedAction> {
+    let resolved_sub = if !sub_act.is_empty() {
+        sub_act.to_string()
+    } else {
+        data_node
+            .get("act")
+            .or_else(|| data_node.get("action"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+
+    if matches!(act_type, "group" | "groupboard" | "group_board" | "board") {
+        if !matches!(
+            resolved_sub.as_str(),
+            "update_board"
+                | "remove_board"
+                | "update_topic"
+                | "remove_topic"
+                | "remind_topic"
+                | "accept_remind"
+                | "reject_remind"
+        ) {
+            return None;
+        }
+        let topic_node = data_node
+            .get("groupTopic")
+            .or_else(|| data_node.get("topic"))
+            .and_then(unwrap_json_object);
+        let outer_content = outer_item.get("content").and_then(unwrap_json_object);
+        let gid_keys = ["groupId", "grid", "group_id", "idTo", "toid", "threadId"];
+        let raw_gid = pick_str(data_node, &gid_keys)
+            .or_else(|| topic_node.as_ref().and_then(|t| pick_str(t, &gid_keys)))
+            .or_else(|| outer_content.as_ref().and_then(|c| pick_str(c, &gid_keys)))
+            .or_else(|| pick_str(outer_item, &gid_keys))?;
+        let thread_id = clean_group_id(&raw_gid).trim().to_string();
+        if thread_id.is_empty() || thread_id == "0" {
+            return None;
+        }
+
+        let topic_id = topic_node
+            .as_ref()
+            .and_then(|t| pick_str(t, &["topicId", "eventId", "reminderId", "id"]))
+            .or_else(|| pick_str(data_node, &["topicId", "eventId", "reminderId"]))
+            .or_else(|| {
+                pick_str(data_node, &["id"]).filter(|id| clean_group_id(id) != thread_id)
+            })
+            .filter(|s| !s.is_empty() && s != "0");
+
+        let start_time = topic_node
+            .as_ref()
+            .and_then(|t| {
+                t.get("startTime")
+                    .or_else(|| t.get("start_time"))
+                    .and_then(parse_json_i64)
+            })
+            .or_else(|| {
+                data_node
+                    .get("startTime")
+                    .or_else(|| data_node.get("start_time"))
+                    .and_then(parse_json_i64)
+            })
+            .unwrap_or(-1);
+        let topic_type = topic_node
+            .as_ref()
+            .and_then(|t| {
+                t.get("type")
+                    .or_else(|| t.get("boardType"))
+                    .and_then(parse_json_i64)
+            })
+            .or_else(|| {
+                data_node
+                    .get("topicType")
+                    .or_else(|| data_node.get("boardType"))
+                    .and_then(parse_json_i64)
+            })
+            .unwrap_or(0);
+
+        let kind = if matches!(
+            resolved_sub.as_str(),
+            "remind_topic" | "accept_remind" | "reject_remind"
+        ) || start_time > 0
+        {
+            "reminder"
+        } else if topic_type == 2 {
+            "pin"
+        } else if topic_type == 3 {
+            "poll"
+        } else {
+            "note"
+        };
+
+        return Some(WsParsedAction::BoardUpdated(BoardUpdatedDto {
+            thread_id,
+            kind: kind.to_string(),
+            action: resolved_sub,
+            topic_id,
+        }));
+    }
+
+    if matches!(act_type, "oneone" | "one_one" | "oneone_board") {
+        if !matches!(
+            resolved_sub.as_str(),
+            "create_reminder11"
+                | "update_reminder11"
+                | "remove_reminder11"
+                | "remind_reminder11"
+        ) {
+            return None;
+        }
+        let nested = data_node.get("data").and_then(unwrap_json_object);
+        let rem_node = nested.as_ref().unwrap_or(data_node);
+        let to_uid = pick_str(rem_node, &["toUid", "to_uid", "uid", "peerUid", "idTo"])
+            .or_else(|| pick_str(data_node, &["toUid", "to_uid", "uid", "peerUid", "idTo"]))
+            .map(|s| clean_bare_uid(&s))
+            .filter(|s| !s.is_empty() && s != "0");
+        let creator_uid = pick_str(rem_node, &["creatorUid", "creator_uid", "creatorId", "fromUid"])
+            .or_else(|| pick_str(data_node, &["creatorUid", "creator_uid", "creatorId", "fromUid"]))
+            .map(|s| clean_bare_uid(&s))
+            .filter(|s| !s.is_empty() && s != "0");
+
+        let clean_s2m = send2me_id.trim();
+        let thread_id = if !clean_s2m.is_empty() && to_uid.as_deref() == Some(clean_s2m) {
+            clean_s2m.to_string()
+        } else {
+            let peer = [to_uid.as_ref(), creator_uid.as_ref()]
+                .into_iter()
+                .flatten()
+                .find(|u| my_uid.is_empty() || !is_self_uid(u, my_uid))
+                .cloned();
+            peer.or(to_uid).or(creator_uid)?
+        };
+
+        let topic_id = pick_str(rem_node, &["reminderId", "eventId", "topicId", "id"])
+            .or_else(|| pick_str(data_node, &["reminderId", "eventId", "topicId"]))
+            .filter(|s| !s.is_empty() && s != "0");
+
+        return Some(WsParsedAction::BoardUpdated(BoardUpdatedDto {
+            thread_id,
+            kind: "reminder".to_string(),
+            action: resolved_sub,
+            topic_id,
+        }));
     }
 
     None
@@ -6091,10 +6295,35 @@ fn collect_controls_from_node(
                 parse_social_control_event(&act_type, &sub_act, &data_node, my_uid)
             {
                 out.push(social_action);
+            } else if let Some(board_action) = parse_board_control_event(
+                &act_type,
+                &sub_act,
+                &data_node,
+                item,
+                my_uid,
+                send2me_id,
+            ) {
+                out.push(board_action);
             } else if let Some(sync_action) =
                 parse_thread_sync_control_event(&act_type, &sub_act, &data_node, item, my_uid)
             {
                 out.push(sync_action);
+            }
+            continue;
+        }
+        if matches!(
+            act_type.as_str(),
+            "oneone" | "one_one" | "oneone_board" | "groupboard" | "group_board" | "board"
+        ) {
+            if let Some(board_action) = parse_board_control_event(
+                &act_type,
+                &sub_act,
+                &data_node,
+                item,
+                my_uid,
+                send2me_id,
+            ) {
+                out.push(board_action);
             }
             continue;
         }
@@ -10227,6 +10456,237 @@ mod tests {
             } if kind == "group_invite_updated"
                 && thread_id.as_deref() == Some("776655")
                 && user_id.as_deref() == Some("2006")
+        ));
+    }
+
+    #[test]
+    fn parses_reminder_message_preserving_event_id_and_id_field_for_rsvp() {
+        let rem_with_event_id = json!({
+            "msgId": "7010",
+            "uidFrom": "100",
+            "idTo": "g554433",
+            "msgType": "chat.reminder",
+            "ts": 1_765_000_000_000_i64,
+            "content": {
+                "title": "⏰ Họp kế hoạch tháng",
+                "params": "{\"eventId\":\"ev-888\",\"title\":\"Họp kế hoạch tháng\",\"startTime\":1800001000,\"repeat\":1}"
+            }
+        });
+        let parsed = parse_chat_message(&rem_with_event_id, None, "999", "", true).unwrap();
+        assert_eq!(parsed.msg_type, "chat.reminder");
+        let raw_meta = parsed
+            .attachment_name
+            .as_deref()
+            .unwrap()
+            .strip_prefix("teza-reminder:")
+            .unwrap();
+        let meta: Value = serde_json::from_str(raw_meta).unwrap();
+        assert_eq!(meta["id"], "ev-888");
+        assert_eq!(meta["reminderId"], "ev-888");
+        assert_eq!(meta["title"], "Họp kế hoạch tháng");
+        assert_eq!(meta["startTime"], 1_800_001_000_000_i64);
+        assert_eq!(meta["repeat"], 1);
+
+        // Nested `groupTopic` / `topic` object inside `params` also extracts `topicId` over generic `id`.
+        let rem_nested = json!({
+            "msgId": "7011",
+            "uidFrom": "100",
+            "idTo": "g554433",
+            "msgType": "chat.ecard",
+            "ts": 1_765_000_000_000_i64,
+            "content": {
+                "action": "reminder.create",
+                "id": "outer-msg-id",
+                "params": "{\"groupTopic\":{\"topicId\":\"tp-900\",\"title\":\"Kiểm tra server\",\"startTime\":1800002000000}}"
+            }
+        });
+        let parsed_nested = parse_chat_message(&rem_nested, None, "999", "", true).unwrap();
+        assert_eq!(parsed_nested.msg_type, "chat.reminder");
+        let meta_nested: Value = serde_json::from_str(
+            parsed_nested
+                .attachment_name
+                .as_deref()
+                .unwrap()
+                .strip_prefix("teza-reminder:")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_nested["id"], "tp-900");
+        assert_eq!(meta_nested["reminderId"], "tp-900");
+    }
+
+    #[test]
+    fn parses_ws_601_group_board_rsvp_owner_and_oneone_reminder_events() {
+        let ev = WsEvent {
+            cmd: CMD_CTRL_ACTION,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "controls": [
+                    {
+                        "act_type": "group",
+                        "content": {
+                            "act": "update_board",
+                            "data": "{\"groupId\":\"g554433\",\"groupTopic\":{\"id\":\"note-1\",\"type\":0,\"startTime\":-1}}"
+                        }
+                    },
+                    {
+                        "act_type": "group",
+                        "content": {
+                            "act": "update_board",
+                            "data": "{\"groupId\":\"554433\",\"groupTopic\":{\"id\":\"rem-2\",\"type\":0,\"startTime\":1800005000000}}"
+                        }
+                    },
+                    {
+                        "act_type": "group",
+                        "content": {
+                            "act": "remove_board",
+                            "data": "{\"groupId\":\"554433\",\"groupTopic\":{\"id\":\"note-1\",\"type\":0,\"startTime\":-1}}"
+                        }
+                    },
+                    {
+                        "act_type": "group",
+                        "content": {
+                            "act": "update_topic",
+                            "data": "{\"groupId\":\"554433\",\"topicId\":\"tp-3\"}"
+                        }
+                    },
+                    {
+                        "act_type": "group",
+                        "content": {
+                            "act": "remove_topic",
+                            "data": "{\"groupId\":\"554433\",\"topicId\":\"tp-3\"}"
+                        }
+                    },
+                    {
+                        "act_type": "group",
+                        "content": {
+                            "act": "remind_topic",
+                            "data": "{\"group_id\":\"554433\",\"topicId\":\"rem-2\"}"
+                        }
+                    },
+                    {
+                        "act_type": "group",
+                        "content": {
+                            "act": "accept_remind",
+                            "data": "{\"groupId\":\"554433\",\"topicId\":\"rem-2\",\"updateMembers\":[\"200\"]}"
+                        }
+                    },
+                    {
+                        "act_type": "group",
+                        "content": {
+                            "act": "reject_remind",
+                            "data": "{\"groupId\":\"554433\",\"topicId\":\"rem-2\",\"updateMembers\":[\"300\"]}"
+                        }
+                    },
+                    {
+                        "act_type": "group",
+                        "content": {
+                            "act": "add_admin",
+                            "data": "{\"groupId\":\"554433\",\"creatorId\":\"700\",\"sourceId\":\"999\"}"
+                        }
+                    },
+                    {
+                        "act_type": "oneone",
+                        "content": {
+                            "act": "create_reminder11",
+                            "data": "{\"reminderId\":\"oo-10\",\"creatorUid\":\"999\",\"toUid\":\"10088\"}"
+                        }
+                    },
+                    {
+                        "act_type": "oneone",
+                        "content": {
+                            "act": "update_reminder11",
+                            "data": "{\"reminderId\":\"oo-10\",\"creatorUid\":\"10088\",\"toUid\":\"999\"}"
+                        }
+                    },
+                    {
+                        "act_type": "oneone",
+                        "content": {
+                            "act": "remove_reminder11",
+                            "data": "{\"reminderId\":\"oo-10\",\"creatorUid\":\"999\",\"toUid\":\"10088\"}"
+                        }
+                    },
+                    {
+                        "act_type": "oneone",
+                        "content": {
+                            "act": "remind_reminder11",
+                            "data": "{\"reminderId\":\"oo-cloud\",\"creatorUid\":\"999\",\"toUid\":\"s2m-999\"}"
+                        }
+                    }
+                ]
+            }),
+        };
+
+        let actions = parse_ws_event(&ev, "999", "s2m-999");
+        assert_eq!(actions.len(), 13);
+
+        assert!(matches!(
+            &actions[0],
+            WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
+                if thread_id == "554433" && kind == "note" && action == "update_board" && topic_id.as_deref() == Some("note-1")
+        ));
+        assert!(matches!(
+            &actions[1],
+            WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
+                if thread_id == "554433" && kind == "reminder" && action == "update_board" && topic_id.as_deref() == Some("rem-2")
+        ));
+        assert!(matches!(
+            &actions[2],
+            WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
+                if thread_id == "554433" && kind == "note" && action == "remove_board" && topic_id.as_deref() == Some("note-1")
+        ));
+        assert!(matches!(
+            &actions[3],
+            WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
+                if thread_id == "554433" && kind == "note" && action == "update_topic" && topic_id.as_deref() == Some("tp-3")
+        ));
+        assert!(matches!(
+            &actions[4],
+            WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
+                if thread_id == "554433" && kind == "note" && action == "remove_topic" && topic_id.as_deref() == Some("tp-3")
+        ));
+        assert!(matches!(
+            &actions[5],
+            WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
+                if thread_id == "554433" && kind == "reminder" && action == "remind_topic" && topic_id.as_deref() == Some("rem-2")
+        ));
+        assert!(matches!(
+            &actions[6],
+            WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
+                if thread_id == "554433" && kind == "reminder" && action == "accept_remind" && topic_id.as_deref() == Some("rem-2")
+        ));
+        assert!(matches!(
+            &actions[7],
+            WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
+                if thread_id == "554433" && kind == "reminder" && action == "reject_remind" && topic_id.as_deref() == Some("rem-2")
+        ));
+        // `add_admin` owner transfer picks new `creatorId` ("700") instead of old `sourceId` ("999").
+        assert!(matches!(
+            &actions[8],
+            WsParsedAction::SocialEvent { kind, thread_id, user_id, self_removed: false }
+                if kind == "group_admin_changed" && thread_id.as_deref() == Some("554433") && user_id.as_deref() == Some("700")
+        ));
+        assert!(matches!(
+            &actions[9],
+            WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
+                if thread_id == "10088" && kind == "reminder" && action == "create_reminder11" && topic_id.as_deref() == Some("oo-10")
+        ));
+        // Incoming 1-1 reminder resolves peer thread_id from `creatorUid` ("10088") when `toUid == my_uid`.
+        assert!(matches!(
+            &actions[10],
+            WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
+                if thread_id == "10088" && kind == "reminder" && action == "update_reminder11" && topic_id.as_deref() == Some("oo-10")
+        ));
+        assert!(matches!(
+            &actions[11],
+            WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
+                if thread_id == "10088" && kind == "reminder" && action == "remove_reminder11" && topic_id.as_deref() == Some("oo-10")
+        ));
+        assert!(matches!(
+            &actions[12],
+            WsParsedAction::BoardUpdated(BoardUpdatedDto { thread_id, kind, action, topic_id })
+                if thread_id == "s2m-999" && kind == "reminder" && action == "remind_reminder11" && topic_id.as_deref() == Some("oo-cloud")
         ));
     }
 }

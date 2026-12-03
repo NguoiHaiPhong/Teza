@@ -8117,7 +8117,7 @@ const REMINDER_SRC_CHATBAR_ONEONE: i32 = 100;
 const REMINDER_SRC_CHATBAR_GROUP: i32 = 1;
 const REMINDER_PIN_ACT_CREATE: i32 = 0;
 
-fn group_board_service_hosts(session: &Session) -> Vec<String> {
+pub(super) fn group_board_service_hosts(session: &Session) -> Vec<String> {
     let mut hosts = Vec::new();
     for h in session.domains.candidates("group_board") {
         push_unique_host(&mut hosts, &h);
@@ -8127,11 +8127,12 @@ fn group_board_service_hosts(session: &Session) -> Vec<String> {
     hosts
 }
 
-fn build_reminder_repeat_rule(repeat: i32) -> &'static str {
+pub(super) fn build_reminder_repeat_rule(repeat: i32) -> &'static str {
     match repeat {
         1 => r#"["RRULE:FREQ=DAILY;INTERVAL=1;"]"#,
         2 => r#"["RRULE:FREQ=WEEKLY;INTERVAL=1;"]"#,
         3 => r#"["RRULE:FREQ=MONTHLY;INTERVAL=1;"]"#,
+        4 => r#"["RRULE:FREQ=YEARLY;INTERVAL=1;"]"#,
         _ => "",
     }
 }
@@ -8231,7 +8232,7 @@ fn build_group_reminder_body(
     ])
 }
 
-fn format_reminder_board_error(code: i64, raw_msg: Option<&str>) -> String {
+pub(super) fn format_reminder_board_error(code: i64, raw_msg: Option<&str>) -> String {
     match code {
         166 => format!("Chỉ trưởng nhóm hoặc phó nhóm mới có quyền tạo nhắc hẹn (mã {code})"),
         161 => format!("Nhóm không còn tồn tại (mã {code})"),
@@ -8348,7 +8349,7 @@ pub async fn create_reminder(
 
     let data = resp.get("data").unwrap_or(&resp);
     let reminder_id =
-        pick_str(data, &["id", "reminderId", "topicId"]).unwrap_or_default();
+        pick_str(data, &["id", "reminderId", "topicId", "eventId"]).unwrap_or_default();
     let now_ms = data
         .get("createTime")
         .and_then(value_as_i64)
@@ -8361,6 +8362,7 @@ pub async fn create_reminder(
         format!("rem-{now_ms}")
     };
     let meta = json!({
+        "id": reminder_id,
         "title": clean_title,
         "startTime": normalized_start,
         "repeat": clamped_repeat,

@@ -34,6 +34,9 @@ import type {
   AppUpdateInfo,
   AttachmentMeta,
   BlockedUserDto,
+  BoardListDto,
+  BoardTopicItemDto,
+  BoardUpdatedEvent,
   CallAudioTestResultDto,
   CallDevicesDto,
   CallStateDto,
@@ -59,10 +62,13 @@ import type {
   GDriveThreadUsageDto,
   GifItem,
   GroupActionResultDto,
+  GroupBlockedMemberDto,
+  GroupBlockedMembersListDto,
   GroupDeputyResultDto,
   GroupInvitationItemDto,
   GroupInvitesListDto,
   GroupLinkDetailDto,
+  GroupLinkPreviewDto,
   GroupSettingsDto,
   KickGroupMembersResultDto,
   LeaveGroupResultDto,
@@ -114,6 +120,7 @@ import type {
   RelayConfigSummary,
   RelayConfigUpdate,
   RelayTestResult,
+  ReminderRsvpListDto,
   ReviewPendingMembersResultDto,
   SavedFileResultDto,
   ScheduledMessageDto,
@@ -185,6 +192,7 @@ export type {
   AiSummaryDto,
 } from "./utils/automationHelpers.ts";
 import { matchesSearchQuery } from "./utils/searchNormalize.ts";
+import { validateZaloGroupInviteUrl } from "./utils/qrSvg.ts";
 import { filterDemoWebAppAccounts, upsertDemoWebAppAccount } from "./utils/webappAccounts.ts";
 
 function inferDownloadExtension(targetUrl: string): string | null {
@@ -1200,6 +1208,103 @@ const DEMO_GROUP_LINKS: Record<string, GroupLinkDetailDto> = {
 };
 const DEMO_SOCIAL_LISTENERS = new Set<(ev: SocialWsEventDto) => void>();
 const DEMO_PRESENCE_LISTENERS = new Set<(ev: PresenceUpdatedEvent) => void>();
+const DEMO_BOARD_LISTENERS = new Set<(ev: BoardUpdatedEvent) => void>();
+
+function emitDemoBoardUpdated(ev: BoardUpdatedEvent) {
+  for (const fn of DEMO_BOARD_LISTENERS) {
+    try {
+      fn(ev);
+    } catch {
+      // Ignore demo listener error
+    }
+  }
+}
+
+const DEMO_GROUP_BLOCKED: Record<string, GroupBlockedMemberDto[]> = {
+  "grp-rust-vn": [
+    {
+      uid: "u-blocked-99",
+      display_name: "Tài khoản Spam",
+      avatar: "",
+    },
+  ],
+};
+
+const DEMO_BOARD_TOPICS: Record<string, BoardTopicItemDto[]> = {
+  "grp-rust-vn": [
+    {
+      id: "demo-note-1",
+      group_id: "grp-rust-vn",
+      kind: "note",
+      topic_type: 0,
+      title: "Quy tắc nhóm: không spam link lạ, chia sẻ code dùng fenced block.",
+      extra: "",
+      emoji: "📌",
+      color: 0,
+      start_time: -1,
+      duration: 0,
+      repeat: 0,
+      repeat_rule: "",
+      is_pinned: true,
+      creator_id: "me",
+      editor_id: "me",
+      create_time: Date.now() - 86_400_000,
+      edit_time: Date.now() - 86_400_000,
+      accept_members: [],
+      reject_members: [],
+      my_response: 0,
+      is_one_on_one: false,
+    },
+    {
+      id: "demo-rem-1",
+      group_id: "grp-rust-vn",
+      kind: "reminder",
+      topic_type: 0,
+      title: "Review PR Release Teza Phase 2",
+      extra: "",
+      emoji: "⏰",
+      color: 0,
+      start_time: Date.now() + 2 * 3_600_000,
+      duration: 0,
+      repeat: 0,
+      repeat_rule: "",
+      is_pinned: false,
+      creator_id: "me",
+      editor_id: "me",
+      create_time: Date.now() - 3_600_000,
+      edit_time: Date.now() - 3_600_000,
+      accept_members: ["me", "u2"],
+      reject_members: [],
+      my_response: 1,
+      is_one_on_one: false,
+    },
+  ],
+  "dm-minh": [
+    {
+      id: "demo-rem-1on1-1",
+      group_id: "dm-minh",
+      kind: "reminder",
+      topic_type: 0,
+      title: "Gửi báo cáo tiến độ tuần",
+      extra: "",
+      emoji: "⏰",
+      color: 0,
+      start_time: Date.now() + 4 * 3_600_000,
+      duration: 0,
+      repeat: 2,
+      repeat_rule: "",
+      is_pinned: false,
+      creator_id: "me",
+      editor_id: "me",
+      create_time: Date.now() - 1_800_000,
+      edit_time: Date.now() - 1_800_000,
+      accept_members: [],
+      reject_members: [],
+      my_response: 0,
+      is_one_on_one: true,
+    },
+  ],
+};
 
 const DEMO_CONTACT_FRIENDS: ContactFriendDto[] = [
   {
@@ -2956,6 +3061,39 @@ export const bridge = {
         attachment_name: `teza-reminder:${meta}`,
       };
       DEMO_MESSAGES[threadId] = [...(DEMO_MESSAGES[threadId] ?? []), msg];
+      const remId = `demo-rem-${now}`;
+      const thread = DEMO_THREADS.find((t) => t.id === threadId);
+      const isOneOnOne = thread ? thread.kind !== "group" : false;
+      const topicItem: BoardTopicItemDto = {
+        id: remId,
+        group_id: threadId,
+        kind: "reminder",
+        topic_type: 0,
+        title: title.trim(),
+        extra: "",
+        emoji: "⏰",
+        color: 0,
+        start_time: startTimeMs,
+        duration: 0,
+        repeat,
+        repeat_rule: "",
+        is_pinned: false,
+        creator_id: "me",
+        editor_id: "me",
+        create_time: now,
+        edit_time: now,
+        accept_members: isOneOnOne ? [] : ["me"],
+        reject_members: [],
+        my_response: isOneOnOne ? 0 : 1,
+        is_one_on_one: isOneOnOne,
+      };
+      DEMO_BOARD_TOPICS[threadId] = [topicItem, ...(DEMO_BOARD_TOPICS[threadId] ?? [])];
+      emitDemoBoardUpdated({
+        thread_id: threadId,
+        kind: "reminder",
+        action: "create",
+        topic_id: remId,
+      });
       touchDemoThread(threadId, msg.text, msg.ts);
       return msg;
     }
@@ -4427,6 +4565,487 @@ export const bridge = {
       };
     }
     return listen<PresenceUpdatedEvent>("core://presence-updated", (event) => {
+      cb(event.payload);
+    });
+  },
+
+  // ==================== Phase 2: Full Group Admin (A4) & Group Board (A3) ====================
+  async groupChangeOwner(groupId: string, newOwnerId: string): Promise<GroupActionResultDto> {
+    if (!isTauri()) {
+      const cleanNewOwner = newOwnerId.trim();
+      const meta = DEMO_GROUP_MEMBERS[groupId];
+      if (meta && cleanNewOwner) {
+        meta.creator_id = cleanNewOwner;
+        meta.admin_ids = meta.admin_ids.filter((id) => id !== cleanNewOwner);
+        meta.members = meta.members.map((m) => ({
+          ...m,
+          role:
+            m.id === cleanNewOwner
+              ? "Trưởng nhóm"
+              : meta.admin_ids.includes(m.id)
+                ? "Phó nhóm"
+                : "Thành viên",
+        }));
+      }
+      emitDemoSocialEvent({
+        kind: "group_owner_changed",
+        thread_id: groupId,
+        user_id: cleanNewOwner || null,
+        self_removed: false,
+      });
+      return {
+        ok: true,
+        group_id: groupId,
+        message: "",
+      };
+    }
+    return invoke<GroupActionResultDto>("group_change_owner", { groupId, newOwnerId });
+  },
+  async groupDisperse(groupId: string): Promise<GroupActionResultDto> {
+    if (!isTauri()) {
+      const idx = DEMO_THREADS.findIndex((t) => t.id === groupId);
+      if (idx >= 0) DEMO_THREADS.splice(idx, 1);
+      delete DEMO_GROUP_MEMBERS[groupId];
+      delete DEMO_GROUP_SETTINGS[groupId];
+      delete DEMO_GROUP_PENDING[groupId];
+      delete DEMO_GROUP_LINKS[groupId];
+      delete DEMO_GROUP_BLOCKED[groupId];
+      delete DEMO_BOARD_TOPICS[groupId];
+      emitDemoSocialEvent({
+        kind: "group_dispersed",
+        thread_id: groupId,
+        user_id: null,
+        self_removed: true,
+      });
+      return {
+        ok: true,
+        group_id: groupId,
+        message: "",
+      };
+    }
+    return invoke<GroupActionResultDto>("group_disperse", { groupId });
+  },
+  async groupBlockedMembersList(
+    groupId: string,
+    page?: number,
+  ): Promise<GroupBlockedMembersListDto> {
+    const pageNum = page ?? 1;
+    if (!isTauri()) {
+      const all = DEMO_GROUP_BLOCKED[groupId] ?? [];
+      const pageSize = 50;
+      const start = Math.max(0, (pageNum - 1) * pageSize);
+      const slice = all.slice(start, start + pageSize).map((m) => ({ ...m }));
+      return {
+        members: slice,
+        has_more: start + pageSize < all.length,
+      };
+    }
+    return invoke<GroupBlockedMembersListDto>("group_blocked_members_list", {
+      groupId,
+      page: pageNum,
+    });
+  },
+  async groupBlockedMembersAdd(
+    groupId: string,
+    memberIds: string[],
+  ): Promise<GroupActionResultDto> {
+    if (!isTauri()) {
+      const list = DEMO_GROUP_BLOCKED[groupId] ?? [];
+      const existingUids = new Set(list.map((m) => m.uid));
+      const allKnownMembers = Object.values(DEMO_GROUP_MEMBERS).flatMap((g) => g.members);
+      for (const rawId of memberIds) {
+        const uid = rawId.trim();
+        if (!uid || existingUids.has(uid)) continue;
+        existingUids.add(uid);
+        const known = allKnownMembers.find((m) => m.id === uid);
+        const friend = DEMO_CONTACT_FRIENDS.find((f) => f.uid === uid);
+        list.push({
+          uid,
+          display_name: known?.name || friend?.display_name || `Người dùng ${uid}`,
+          avatar: known?.avatar || friend?.avatar || "",
+        });
+      }
+      DEMO_GROUP_BLOCKED[groupId] = list;
+      return {
+        ok: true,
+        group_id: groupId,
+        message: "",
+      };
+    }
+    return invoke<GroupActionResultDto>("group_blocked_members_add", { groupId, memberIds });
+  },
+  async groupBlockedMembersRemove(
+    groupId: string,
+    memberIds: string[],
+  ): Promise<GroupActionResultDto> {
+    if (!isTauri()) {
+      const removeSet = new Set(memberIds.map((id) => id.trim()).filter(Boolean));
+      DEMO_GROUP_BLOCKED[groupId] = (DEMO_GROUP_BLOCKED[groupId] ?? []).filter(
+        (m) => !removeSet.has(m.uid),
+      );
+      return {
+        ok: true,
+        group_id: groupId,
+        message: "",
+      };
+    }
+    return invoke<GroupActionResultDto>("group_blocked_members_remove", { groupId, memberIds });
+  },
+  async groupLinkPreview(link: string): Promise<GroupLinkPreviewDto> {
+    const cleanLink = link.trim();
+    if (!isTauri()) {
+      if (!validateZaloGroupInviteUrl(cleanLink)) {
+        throw new Error("Link nhóm Zalo không hợp lệ hoặc đã hết hạn (mã 227).");
+      }
+      const matchedEntry = Object.values(DEMO_GROUP_LINKS).find(
+        (d) => d.enabled && d.link.toLowerCase() === cleanLink.toLowerCase(),
+      );
+      if (matchedEntry) {
+        const thread = DEMO_THREADS.find((t) => t.id === matchedEntry.group_id);
+        const meta = DEMO_GROUP_MEMBERS[matchedEntry.group_id];
+        return {
+          group_id: matchedEntry.group_id,
+          name: thread?.title || "Nhóm Teza Demo",
+          avatar: thread?.avatar || "",
+          desc: "Nhóm thảo luận nội bộ trên Teza.",
+          creator_id: meta?.creator_id || "me",
+          total_members: meta?.members.length ?? 3,
+          has_more_members: false,
+          is_member: Boolean(thread),
+          link: cleanLink,
+        };
+      }
+      const slug = cleanLink.split("/g/")[1]?.split(/[?#]/)[0] || "demo";
+      return {
+        group_id: `grp-link-${slug}`,
+        name: `Cộng đồng Teza (${slug.slice(0, 8)})`,
+        avatar: "",
+        desc: "Nhóm chia sẻ kinh nghiệm & hỗ trợ người dùng Teza.",
+        creator_id: "u2",
+        total_members: 28,
+        has_more_members: true,
+        is_member: DEMO_THREADS.some((t) => t.id === `grp-link-${slug}`),
+        link: cleanLink,
+      };
+    }
+    return invoke<GroupLinkPreviewDto>("group_link_preview", { link: cleanLink });
+  },
+  async groupLinkJoin(link: string): Promise<GroupActionResultDto> {
+    const cleanLink = link.trim();
+    if (!isTauri()) {
+      const preview = await bridge.groupLinkPreview(cleanLink);
+      if (preview.is_member) {
+        return {
+          ok: true,
+          group_id: preview.group_id,
+          message: "Bạn đã ở trong nhóm này (178).",
+        };
+      }
+      DEMO_THREADS.unshift({
+        id: preview.group_id,
+        title: preview.name,
+        original_name: preview.name,
+        alias: "",
+        avatar: preview.avatar,
+        kind: "group",
+        last_preview: "Bạn đã tham gia nhóm qua link mời",
+        last_ts: Date.now(),
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false,
+        last_read_in_ts: 0,
+        peer_read_ts: 0,
+        muted_until_ts: 0,
+        is_archived: false,
+      });
+      return {
+        ok: true,
+        group_id: preview.group_id,
+        message: "",
+      };
+    }
+    return invoke<GroupActionResultDto>("group_link_join", { link: cleanLink });
+  },
+  async boardList(input: {
+    threadId: string;
+    isGroup: boolean;
+    boardType?: number;
+    page?: number;
+    lastId?: string;
+    lastType?: number;
+  }): Promise<BoardListDto> {
+    if (!isTauri()) {
+      const all = (DEMO_BOARD_TOPICS[input.threadId] ?? []).filter((item) =>
+        input.isGroup ? !item.is_one_on_one : item.is_one_on_one || item.kind === "reminder",
+      );
+      const filtered =
+        input.boardType === 2
+          ? all.filter((i) => i.kind === "poll")
+          : input.boardType === 3
+            ? all.filter((i) => i.kind === "pin" || i.is_pinned)
+            : all;
+      const items = filtered.map((item) => ({
+        ...item,
+        accept_members: [...item.accept_members],
+        reject_members: [...item.reject_members],
+      }));
+      const last = items[items.length - 1];
+      return {
+        items,
+        has_more: false,
+        last_id: last?.id ?? "",
+        last_type: last?.topic_type ?? 0,
+      };
+    }
+    return invoke<BoardListDto>("board_list", input);
+  },
+  async boardCreateNote(
+    groupId: string,
+    title: string,
+    pin?: boolean,
+  ): Promise<BoardTopicItemDto> {
+    if (!isTauri()) {
+      const now = Date.now();
+      const item: BoardTopicItemDto = {
+        id: `demo-note-${now}`,
+        group_id: groupId,
+        kind: "note",
+        topic_type: 0,
+        title: title.trim(),
+        extra: "",
+        emoji: pin ? "📌" : "📝",
+        color: 0,
+        start_time: -1,
+        duration: 0,
+        repeat: 0,
+        repeat_rule: "",
+        is_pinned: Boolean(pin),
+        creator_id: "me",
+        editor_id: "me",
+        create_time: now,
+        edit_time: now,
+        accept_members: [],
+        reject_members: [],
+        my_response: 0,
+        is_one_on_one: false,
+      };
+      DEMO_BOARD_TOPICS[groupId] = [item, ...(DEMO_BOARD_TOPICS[groupId] ?? [])];
+      emitDemoBoardUpdated({
+        thread_id: groupId,
+        kind: "note",
+        action: "create",
+        topic_id: item.id,
+      });
+      return { ...item };
+    }
+    return invoke<BoardTopicItemDto>("board_create_note", {
+      groupId,
+      title,
+      pin: Boolean(pin),
+    });
+  },
+  async boardUpdateNote(
+    groupId: string,
+    topicId: string,
+    title: string,
+    pin?: boolean,
+  ): Promise<BoardTopicItemDto> {
+    if (!isTauri()) {
+      const list = DEMO_BOARD_TOPICS[groupId] ?? [];
+      const now = Date.now();
+      let updated: BoardTopicItemDto | null = null;
+      DEMO_BOARD_TOPICS[groupId] = list.map((item) => {
+        if (item.id !== topicId) return item;
+        updated = {
+          ...item,
+          title: title.trim(),
+          is_pinned: pin !== undefined ? Boolean(pin) : item.is_pinned,
+          editor_id: "me",
+          edit_time: now,
+        };
+        return updated;
+      });
+      if (!updated) {
+        throw new Error(`Không tìm thấy ghi chú ${topicId}`);
+      }
+      emitDemoBoardUpdated({
+        thread_id: groupId,
+        kind: "note",
+        action: "update",
+        topic_id: topicId,
+      });
+      return { ...(updated as BoardTopicItemDto) };
+    }
+    return invoke<BoardTopicItemDto>("board_update_note", {
+      groupId,
+      topicId,
+      title,
+      pin: Boolean(pin),
+    });
+  },
+  async boardRemoveTopic(
+    threadId: string,
+    isGroup: boolean,
+    topicId: string,
+  ): Promise<GroupActionResultDto> {
+    if (!isTauri()) {
+      DEMO_BOARD_TOPICS[threadId] = (DEMO_BOARD_TOPICS[threadId] ?? []).filter(
+        (item) => item.id !== topicId,
+      );
+      emitDemoBoardUpdated({
+        thread_id: threadId,
+        kind: "topic",
+        action: "remove",
+        topic_id: topicId,
+      });
+      return {
+        ok: true,
+        group_id: threadId,
+        message: "",
+      };
+    }
+    return invoke<GroupActionResultDto>("board_remove_topic", {
+      threadId,
+      isGroup,
+      topicId,
+    });
+  },
+  async boardUpdateReminder(input: {
+    threadId: string;
+    isGroup: boolean;
+    topicId: string;
+    title: string;
+    startTime: number;
+    repeat?: number;
+    emoji?: string;
+    pin?: boolean;
+  }): Promise<BoardTopicItemDto> {
+    if (!isTauri()) {
+      const list = DEMO_BOARD_TOPICS[input.threadId] ?? [];
+      const now = Date.now();
+      let updated: BoardTopicItemDto | null = null;
+      DEMO_BOARD_TOPICS[input.threadId] = list.map((item) => {
+        if (item.id !== input.topicId) return item;
+        updated = {
+          ...item,
+          title: input.title.trim(),
+          start_time: input.startTime,
+          repeat: input.repeat ?? item.repeat,
+          emoji: input.emoji ?? item.emoji,
+          is_pinned: input.pin !== undefined ? Boolean(input.pin) : item.is_pinned,
+          editor_id: "me",
+          edit_time: now,
+        };
+        return updated;
+      });
+      if (!updated) {
+        throw new Error(`Không tìm thấy nhắc hẹn ${input.topicId}`);
+      }
+      emitDemoBoardUpdated({
+        thread_id: input.threadId,
+        kind: "reminder",
+        action: "update",
+        topic_id: input.topicId,
+      });
+      return { ...(updated as BoardTopicItemDto) };
+    }
+    return invoke<BoardTopicItemDto>("board_update_reminder", input);
+  },
+  async boardGetReminderDetail(eventId: string): Promise<BoardTopicItemDto> {
+    if (!isTauri()) {
+      for (const items of Object.values(DEMO_BOARD_TOPICS)) {
+        const found = items.find((i) => i.id === eventId);
+        if (found) {
+          return {
+            ...found,
+            accept_members: [...found.accept_members],
+            reject_members: [...found.reject_members],
+          };
+        }
+      }
+      throw new Error(`Không tìm thấy nhắc hẹn ${eventId}`);
+    }
+    return invoke<BoardTopicItemDto>("board_get_reminder_detail", { eventId });
+  },
+  async boardReminderRsvp(
+    groupId: string,
+    eventId: string,
+    accept: boolean,
+  ): Promise<ReminderRsvpListDto> {
+    if (!isTauri()) {
+      let acceptMembers: string[] = [];
+      let rejectMembers: string[] = [];
+      const list = DEMO_BOARD_TOPICS[groupId] ?? [];
+      let matched = false;
+      DEMO_BOARD_TOPICS[groupId] = list.map((item) => {
+        if (item.id !== eventId) return item;
+        matched = true;
+        const nextAccept = item.accept_members.filter((u) => u !== "me");
+        const nextReject = item.reject_members.filter((u) => u !== "me");
+        if (accept) {
+          nextAccept.push("me");
+        } else {
+          nextReject.push("me");
+        }
+        acceptMembers = [...nextAccept];
+        rejectMembers = [...nextReject];
+        return {
+          ...item,
+          accept_members: nextAccept,
+          reject_members: nextReject,
+          my_response: accept ? 1 : 2,
+        };
+      });
+      if (!matched) {
+        if (accept) acceptMembers = ["me"];
+        else rejectMembers = ["me"];
+      }
+      emitDemoBoardUpdated({
+        thread_id: groupId,
+        kind: "reminder",
+        action: accept ? "accept_remind" : "reject_remind",
+        topic_id: eventId,
+      });
+      return {
+        event_id: eventId,
+        accept_members: acceptMembers,
+        reject_members: rejectMembers,
+      };
+    }
+    return invoke<ReminderRsvpListDto>("board_reminder_rsvp", {
+      groupId,
+      eventId,
+      accept,
+    });
+  },
+  async boardReminderRsvpList(eventId: string): Promise<ReminderRsvpListDto> {
+    if (!isTauri()) {
+      for (const items of Object.values(DEMO_BOARD_TOPICS)) {
+        const found = items.find((i) => i.id === eventId);
+        if (found) {
+          return {
+            event_id: eventId,
+            accept_members: [...found.accept_members],
+            reject_members: [...found.reject_members],
+          };
+        }
+      }
+      return {
+        event_id: eventId,
+        accept_members: [],
+        reject_members: [],
+      };
+    }
+    return invoke<ReminderRsvpListDto>("board_reminder_rsvp_list", { eventId });
+  },
+  async onBoardUpdated(cb: (ev: BoardUpdatedEvent) => void): Promise<() => void> {
+    if (!isTauri()) {
+      DEMO_BOARD_LISTENERS.add(cb);
+      return () => {
+        DEMO_BOARD_LISTENERS.delete(cb);
+      };
+    }
+    return listen<BoardUpdatedEvent>("core://board-updated", (event) => {
       cb(event.payload);
     });
   },
