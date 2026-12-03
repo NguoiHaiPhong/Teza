@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -19,25 +20,39 @@ use serde::{Deserialize, Serialize};
 use crate::miniapps::manifest::{validate_app_id, validate_semver};
 use crate::miniapps::package::{
     parse_teza_app_zip_bytes, sha256_hex, verify_sha256_hex, PackedMiniApp,
+    MAX_PACKAGE_ARCHIVE_BYTES,
 };
 
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 32 * 1024;
 pub const MAX_ZALO_EVENT_MESSAGE_BYTES: usize = 48 * 1024;
+const MAX_REGISTRY_FILE_BYTES: u64 = 2 * 1024 * 1024;
+static NEXT_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum GroupDriverKind {
+    #[serde(rename = "zalo_native")]
     ZaloNative,
+    #[serde(rename = "shared_folder")]
     SharedFolder,
-    TezaHub,
+    #[serde(rename = "hub")]
+    Hub,
 }
 
 impl GroupDriverKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ZaloNative => "zalo-native",
-            Self::SharedFolder => "shared-folder",
-            Self::TezaHub => "teza-hub",
+            Self::ZaloNative => "zalo_native",
+            Self::SharedFolder => "shared_folder",
+            Self::Hub => "hub",
+        }
+    }
+
+    pub fn from_driver_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "zalo_native" => Some(Self::ZaloNative),
+            "shared_folder" => Some(Self::SharedFolder),
+            "hub" => Some(Self::Hub),
+            _ => None,
         }
     }
 }
@@ -473,6 +488,12 @@ impl SharedFolderDriver {
         if pending_meta.file_type().is_symlink() || !pending_meta.is_file() {
             bail!("Từ chối gói chờ duyệt không phải tệp thường hoặc là symlink");
         }
+        if pending_meta.len() > MAX_PACKAGE_ARCHIVE_BYTES {
+            bail!(
+                "Gói chờ duyệt vượt quá dung lượng tối đa {} MiB",
+                MAX_PACKAGE_ARCHIVE_BYTES / (1024 * 1024)
+            );
+        }
         let pkg_bytes = fs::read(&pending_pkg)?;
 
         let actual_sha = sha256_hex(&pkg_bytes);
@@ -503,6 +524,13 @@ impl SharedFolderDriver {
 
         let reg_path = adir.join("registry.json");
         let mut reg = if reg_path.exists() {
+            let reg_meta = fs::symlink_metadata(&reg_path)?;
+            if reg_meta.file_type().is_symlink() || !reg_meta.is_file() {
+                bail!("Từ chối registry.json không phải tệp thường hoặc là symlink");
+            }
+            if reg_meta.len() > MAX_REGISTRY_FILE_BYTES {
+                bail!("Tệp registry.json vượt quá giới hạn dung lượng an toàn");
+            }
             let raw = fs::read_to_string(&reg_path)?;
             serde_json::from_str::<ApprovedRegistryFile>(&raw).unwrap_or(ApprovedRegistryFile {
                 schema_version: 1,
@@ -540,17 +568,26 @@ impl SharedFolderDriver {
         Ok(approval)
     }
 
-    /// Reads `approved/registry.json` and loads the approved `.teza-app` ONLY if its SHA-256 matches!
+    /// Reads `approved/registry.json` and loads the approved `.teza-app` ONLY if its path,
+    /// manifest identity `(app_id, version)`, and `SHA-256` all match!
     pub fn load_verified_approved_package(
         &self,
         group_id: &str,
         app_id: &str,
         version: &str,
     ) -> Result<(GroupApprovalRecord, PackedMiniApp)> {
+        let expected_file_name = Self::package_file_name(app_id, version)?;
         let adir = self.approved_dir(group_id)?;
         let reg_path = adir.join("registry.json");
-        let reg_raw = fs::read_to_string(&reg_path)
+        let reg_meta = fs::symlink_metadata(&reg_path)
             .with_context(|| format!("Không tìm thấy registry duyệt nhóm: {}", reg_path.display()))?;
+        if reg_meta.file_type().is_symlink() || !reg_meta.is_file() {
+            bail!("Từ chối registry.json là symlink hoặc không phải tệp thường");
+        }
+        if reg_meta.len() > MAX_REGISTRY_FILE_BYTES {
+            bail!("Tệp registry.json vượt quá giới hạn dung lượng an toàn");
+        }
+        let reg_raw = fs::read_to_string(&reg_path)?;
         let reg: ApprovedRegistryFile = serde_json::from_str(&reg_raw)?;
         let record = reg
             .approvals
@@ -558,14 +595,32 @@ impl SharedFolderDriver {
             .find(|r| r.app_id == app_id && r.version == version)
             .ok_or_else(|| anyhow!("Mini App '{app_id}@{version}' chưa được duyệt trong nhóm"))?;
 
-        let file_name = record
-            .package_file
-            .clone()
-            .unwrap_or(Self::package_file_name(app_id, version)?);
+        let file_name = match record.package_file.as_deref() {
+            Some(raw_name) => {
+                if raw_name != expected_file_name
+                    || raw_name.contains('/')
+                    || raw_name.contains('\\')
+                    || raw_name.contains("..")
+                    || raw_name.contains(':')
+                {
+                    bail!(
+                        "Tên tệp gói trong registry.json không an toàn hoặc không khớp '{expected_file_name}': '{raw_name}'"
+                    );
+                }
+                raw_name.to_string()
+            }
+            None => expected_file_name,
+        };
         let pkg_path = adir.join(&file_name);
         let pkg_meta = fs::symlink_metadata(&pkg_path)?;
         if pkg_meta.file_type().is_symlink() || !pkg_meta.is_file() {
             bail!("Từ chối gói đã duyệt là symlink hoặc không phải tệp thường");
+        }
+        if pkg_meta.len() > MAX_PACKAGE_ARCHIVE_BYTES {
+            bail!(
+                "Gói đã duyệt vượt quá dung lượng tối đa {} MiB",
+                MAX_PACKAGE_ARCHIVE_BYTES / (1024 * 1024)
+            );
         }
         let pkg_bytes = fs::read(&pkg_path)?;
         let actual_sha = sha256_hex(&pkg_bytes);
@@ -577,6 +632,13 @@ impl SharedFolderDriver {
             );
         }
         let packed = parse_teza_app_zip_bytes(&pkg_bytes)?;
+        if packed.manifest.id != app_id || packed.manifest.version != version {
+            bail!(
+                "manifest.json bên trong gói đã duyệt ('{}@{}') không khớp mục đăng ký '{app_id}@{version}'",
+                packed.manifest.id,
+                packed.manifest.version
+            );
+        }
         Ok((record, packed))
     }
 }
@@ -598,6 +660,15 @@ impl GroupStorageDriver for SharedFolderDriver {
         line.push('\n');
 
         let user_log_path = dir.join(format!("{}.jsonl", event.actor_uid));
+        if user_log_path.exists() {
+            let meta = fs::symlink_metadata(&user_log_path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                bail!(
+                    "Từ chối ghi vào tệp log không phải tệp thường hoặc là symlink: {}",
+                    user_log_path.display()
+                );
+            }
+        }
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -630,6 +701,9 @@ impl GroupStorageDriver for SharedFolderDriver {
 
         let mut events = Vec::new();
         for log_path in log_files {
+            let Some(file_stem) = log_path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
             let f = File::open(&log_path)?;
             let reader = BufReader::new(f);
             for line_res in reader.lines() {
@@ -641,7 +715,8 @@ impl GroupStorageDriver for SharedFolderDriver {
                     continue;
                 }
                 if let Ok(ev) = serde_json::from_str::<GroupDbEvent>(trimmed) {
-                    if ev.group_id == group_id && ev.app_id == app_id {
+                    // Enforce per-user log ownership: `<uid>.jsonl` may ONLY emit events for `actor_uid == uid`.
+                    if ev.group_id == group_id && ev.app_id == app_id && ev.actor_uid == file_stem {
                         events.push(ev);
                     }
                 }
@@ -654,7 +729,21 @@ impl GroupStorageDriver for SharedFolderDriver {
 fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
     let parent = dest.parent().ok_or_else(|| anyhow!("Thiếu thư mục cha"))?;
     fs::create_dir_all(parent)?;
-    let tmp = dest.with_extension("tmp");
+    if dest.exists() {
+        let meta = fs::symlink_metadata(dest)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!(
+                "Từ chối ghi đè đích là symlink hoặc không phải tệp thường: {}",
+                dest.display()
+            );
+        }
+    }
+    let seq = NEXT_ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("teza_tmp");
+    let tmp = parent.join(format!(".{base_name}.{}.{seq}.tmp", std::process::id()));
     {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -1148,6 +1237,53 @@ mod tests {
         assert!(drv
             .load_verified_approved_package("g_1001", &packed.manifest.id, &packed.manifest.version)
             .is_err());
+
+        // P0-1: Forged `actor_uid` inside `u_emp1.jsonl` must be ignored by `list_events`.
+        let forged_ev = sample_event(
+            "ev_forged",
+            "u_admin",
+            "2026-12-03_forged",
+            GroupDbOperation::Put,
+            9999,
+            Some(serde_json::json!({"status": "approved"})),
+        );
+        let mut emp_log = OpenOptions::new()
+            .append(true)
+            .open(ev_dir.join("u_emp1.jsonl"))
+            .unwrap();
+        writeln!(emp_log, "{}", serde_json::to_string(&forged_ev).unwrap()).unwrap();
+        assert!(drv
+            .get_record("g_1001", BUILTIN_ID_OVERTIME_REGISTER, "entries", "2026-12-03_forged")
+            .unwrap()
+            .is_none());
+
+        // P0-1: Traversal in `registry.json` `packageFile` must be rejected!
+        let reg_path = dir.join("groups").join("g_1001").join("approved").join("registry.json");
+        let evil_reg = serde_json::json!({
+            "schemaVersion": 1,
+            "groupId": "g_1001",
+            "approvals": [{
+                "groupId": "g_1001",
+                "appId": packed.manifest.id,
+                "version": packed.manifest.version,
+                "sha256": packed.sha256,
+                "approvedByUid": "u_admin",
+                "approvedAtMs": 5000,
+                "packageFile": "../../outside.teza-app"
+            }]
+        });
+        fs::write(&reg_path, serde_json::to_vec_pretty(&evil_reg).unwrap()).unwrap();
+        assert!(drv
+            .load_verified_approved_package("g_1001", &packed.manifest.id, &packed.manifest.version)
+            .is_err());
+
+        // P1-5: GroupDriverKind serde values match core-store and frontend-ui exactly.
+        assert_eq!(serde_json::to_string(&GroupDriverKind::ZaloNative).unwrap(), "\"zalo_native\"");
+        assert_eq!(serde_json::to_string(&GroupDriverKind::SharedFolder).unwrap(), "\"shared_folder\"");
+        assert_eq!(serde_json::to_string(&GroupDriverKind::Hub).unwrap(), "\"hub\"");
+        assert_eq!(GroupDriverKind::from_driver_str("zalo_native"), Some(GroupDriverKind::ZaloNative));
+        assert_eq!(GroupDriverKind::from_driver_str("shared_folder"), Some(GroupDriverKind::SharedFolder));
+        assert_eq!(GroupDriverKind::from_driver_str("hub"), Some(GroupDriverKind::Hub));
 
         let _ = fs::remove_dir_all(&dir);
     }

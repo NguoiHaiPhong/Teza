@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use zalo_core::crypto::constant_time_eq;
 
 use crate::miniapps::manifest::{
-    validate_relative_asset_path, ManifestValidationOptions, MiniAppManifest,
+    check_allowed_asset_extension, validate_relative_asset_path, ManifestValidationOptions,
+    MiniAppManifest,
 };
 
 /// Maximum number of regular files allowed inside a `.teza-app` package or local Mini App directory.
@@ -743,6 +744,7 @@ pub fn parse_teza_app_zip_bytes_with_options(
 
         let norm_path = validate_relative_asset_path(raw_name)
             .with_context(|| format!("Đường dẫn tệp không an toàn trong gói: '{raw_name}'"))?;
+        check_allowed_asset_extension(&norm_path)?;
 
         if files.len() >= MAX_PACKAGE_FILES {
             bail!("Gói .teza-app vượt quá giới hạn tối đa {MAX_PACKAGE_FILES} tệp");
@@ -860,6 +862,7 @@ pub fn validate_package_file_map(
         if norm != *path {
             bail!("Đường dẫn tệp chưa được chuẩn hóa: '{path}'");
         }
+        check_allowed_asset_extension(&norm)?;
         if !lower_seen.insert(path.to_ascii_lowercase()) {
             bail!("Trùng đường dẫn tệp (không phân biệt hoa thường): '{path}'");
         }
@@ -1595,5 +1598,22 @@ mod tests {
             ("index.html", 0, 0o100_644 << 16, (3 << 8) | 20, html_b, crc32_ieee(html_b), 11 * 1024 * 1024),
         ]);
         assert!(parse_teza_app_zip_bytes(&bomb_zip).is_err());
+
+        // 5. Forbidden executable extensions rejected in both ZIP and file maps (P1-4)
+        for bad_ext in ["payload.exe", "assets/helper.dll", "run.bat", "setup.ps1", "drop.vbs"] {
+            let exe_zip = craft_raw_zip(&[
+                ("manifest.json", 0, 0o100_644 << 16, (3 << 8) | 20, manifest_b, crc32_ieee(manifest_b), manifest_b.len() as u32),
+                ("index.html", 0, 0o100_644 << 16, (3 << 8) | 20, html_b, crc32_ieee(html_b), html_b.len() as u32),
+                ("icon.svg", 0, 0o100_644 << 16, (3 << 8) | 20, icon_b, crc32_ieee(icon_b), icon_b.len() as u32),
+                (bad_ext, 0, 0o100_644 << 16, (3 << 8) | 20, b"MZ", crc32_ieee(b"MZ"), 2),
+            ]);
+            assert!(
+                parse_teza_app_zip_bytes(&exe_zip).is_err(),
+                "expected executable extension reject for {bad_ext}"
+            );
+            let mut map = minimal_files();
+            map.insert(bad_ext.into(), b"MZ".to_vec());
+            assert!(build_teza_app_zip_bytes(&map).is_err());
+        }
     }
 }

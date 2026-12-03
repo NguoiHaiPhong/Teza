@@ -36,11 +36,12 @@ pub use drivers::{
 };
 #[allow(unused_imports)]
 pub use manifest::{
-    is_always_blocked_ip, is_internal_tauri_or_localhost_host, is_non_public_ip, parse_http_url,
-    parse_ip_literal, validate_app_id, validate_ip_policy, validate_network_allowlist_entry,
-    validate_relative_asset_path, validate_semver, validate_target_host_policy,
-    ManifestValidationOptions, MiniAppManifest, MiniAppPermission, MiniAppPlacement, MiniAppScope,
-    ParsedHttpOriginPattern, ParsedHttpUrl, MINIAPP_SCHEMA_VERSION,
+    check_allowed_asset_extension, is_always_blocked_ip, is_internal_tauri_or_localhost_host,
+    is_non_public_ip, parse_http_url, parse_ip_literal, validate_app_id, validate_ip_policy,
+    validate_network_allowlist_entry, validate_relative_asset_path, validate_semver,
+    validate_target_host_policy, ManifestValidationOptions, MiniAppManifest, MiniAppPermission,
+    MiniAppPlacement, MiniAppScope, ParsedHttpOriginPattern, ParsedHttpUrl,
+    FORBIDDEN_ASSET_EXTENSIONS, MINIAPP_SCHEMA_VERSION,
 };
 #[allow(unused_imports)]
 pub use net_proxy::{

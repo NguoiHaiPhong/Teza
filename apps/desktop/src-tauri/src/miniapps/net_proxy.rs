@@ -285,14 +285,18 @@ mod tests {
         .unwrap();
         assert_eq!(ok2.timeout_ms, NET_PROXY_MAX_TIMEOUT_MS);
 
-        // Non-matching path, scheme, port, host, or suffix spoofing rejected.
+        // Non-matching path, path traversal, scheme, port, host, or suffix spoofing rejected.
         for bad_url in [
+            "https://api.example.com/v1/../admin",
+            "https://api.example.com/v1/%2e%2e/admin",
             "https://api.example.com/v2/rates",
             "http://api.example.com/v1/rates",
             "https://api.example.com:8443/v1/rates",
             "https://evil-partner.example.org/x",
             "https://partner.example.org/x",
             "https://other.example.com/v1/rates",
+            "http://127.1:8080/v1/rates",
+            "http://127.0.1/v1/rates",
         ] {
             assert!(
                 validate_url_against_manifest(&m, bad_url, false).is_err(),

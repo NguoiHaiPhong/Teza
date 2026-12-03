@@ -12,6 +12,24 @@ pub const MAX_MANIFEST_AUTHOR_CHARS: usize = 80;
 pub const MAX_MANIFEST_DESCRIPTION_CHARS: usize = 400;
 pub const MAX_NETWORK_ALLOWLIST_ENTRIES: usize = 32;
 
+/// Executable / scriptable OS file extensions forbidden inside `.teza-app` packages and AI drafts.
+pub const FORBIDDEN_ASSET_EXTENSIONS: &[&str] = &[
+    ".exe", ".dll", ".bat", ".cmd", ".ps1", ".sh", ".vbs", ".msi", ".com", ".scr", ".pif", ".hta",
+    ".jar", ".sys", ".drv", ".cpl", ".reg", ".lnk", ".wsf", ".wsh",
+];
+
+/// Rejects forbidden OS executable extensions in Mini App packages and drafts.
+pub fn check_allowed_asset_extension(rel_path: &str) -> Result<()> {
+    let lower = rel_path.trim().to_ascii_lowercase();
+    if FORBIDDEN_ASSET_EXTENSIONS
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        bail!("Loại tệp thực thi bị cấm trong gói Mini App: '{rel_path}'");
+    }
+    Ok(())
+}
+
 /// Where a Mini App can run: personal chats, group chats, or both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -642,6 +660,10 @@ pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
         format!("/{raw_path}")
     };
 
+    // Reject dot-segments (raw or percent-encoded `%2e`) and encoded path separators (`%2f`/`%5c`)
+    // so `/v1/../admin` or `/v1/%2e%2e/admin` cannot bypass path-prefix allowlists.
+    validate_http_url_path_no_traversal(&path)?;
+
     Ok(ParsedHttpUrl {
         scheme: scheme.to_string(),
         host,
@@ -649,6 +671,20 @@ pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
         path,
         query,
     })
+}
+
+fn validate_http_url_path_no_traversal(path: &str) -> Result<()> {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00") {
+        bail!("Đường dẫn URL chứa ký tự phân tách mã hóa bị cấm: '{path}'");
+    }
+    for seg in lower.split('/') {
+        let decoded_seg = seg.replace("%2e", ".");
+        if decoded_seg == "." || decoded_seg == ".." {
+            bail!("Đường dẫn URL không được chứa phân đoạn '.' hoặc '..': '{path}'");
+        }
+    }
+    Ok(())
 }
 
 /// Parse and validate one `networkAllowlist` entry.
@@ -757,7 +793,8 @@ fn parse_host_and_port(authority: &str) -> Result<(String, Option<u16>)> {
     if host.starts_with('.') || host.contains("..") {
         bail!("Tên miền không hợp lệ: '{host}'");
     }
-    for label in host.split('.') {
+    let labels: Vec<&str> = host.split('.').collect();
+    for label in &labels {
         if label.is_empty() || label.len() > 63 {
             bail!("Nhãn tên miền không hợp lệ trong '{host}'");
         }
@@ -770,6 +807,13 @@ fn parse_host_and_port(authority: &str) -> Result<(String, Option<u16>)> {
         {
             bail!("Tên miền chứa ký tự không hợp lệ: '{host}'");
         }
+    }
+    // Reject all-numeric final TLD label (blocks malformed/obfuscated numeric IPv4 shorthands).
+    if labels
+        .last()
+        .is_some_and(|tld| !tld.is_empty() && tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        bail!("Tên miền kết thúc bằng nhãn toàn số không hợp lệ: '{host}'");
     }
 
     Ok((host, port))
@@ -807,59 +851,63 @@ pub fn is_internal_tauri_or_localhost_host(host: &str) -> bool {
         || lower.ends_with(".localhost.localdomain")
 }
 
-/// Parses standard IPv4/IPv6 literals as well as obfuscated single-integer/hex/octal IPv4 encodings.
+/// Parses standard IPv4/IPv6 literals as well as obfuscated 1/2/3/4-part `inet_aton`
+/// decimal/hex/octal IPv4 shorthands (e.g. `2130706433`, `0x7f000001`, `127.1`, `127.0.1`, `0177.0.0.1`).
 pub fn parse_ip_literal(host: &str) -> Option<IpAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Some(ip);
     }
-    // Single decimal or hex integer IPv4 (e.g. `2130706433` or `0x7f000001`).
-    if let Some(hex) = host
-        .strip_prefix("0x")
-        .or_else(|| host.strip_prefix("0X"))
-    {
-        if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            if let Ok(val) = u32::from_str_radix(hex, 16) {
-                return Some(IpAddr::V4(Ipv4Addr::from(val)));
+
+    fn parse_inet_aton_part(part: &str) -> Option<u32> {
+        if part.is_empty() {
+            return None;
+        }
+        if let Some(hex) = part
+            .strip_prefix("0x")
+            .or_else(|| part.strip_prefix("0X"))
+        {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
             }
+            return u32::from_str_radix(hex, 16).ok();
         }
-    }
-    if !host.is_empty() && host.bytes().all(|b| b.is_ascii_digit()) {
-        if let Ok(val) = host.parse::<u32>() {
-            return Some(IpAddr::V4(Ipv4Addr::from(val)));
+        if part.len() > 1 && part.starts_with('0') {
+            if !part.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                return None;
+            }
+            return u32::from_str_radix(part, 8).ok();
         }
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u32>().ok()
     }
-    // Dotted octal/hex IPv4 (e.g. `0177.0.0.1` or `0x7f.0.0.1`).
+
     let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() == 4
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && (p.starts_with("0x") || p.starts_with("0X") || p.bytes().all(|b| b.is_ascii_digit())))
-    {
-        let mut octets = [0u8; 4];
-        let mut ok = true;
-        for (i, part) in parts.iter().enumerate() {
-            let parsed = if let Some(hex) = part
-                .strip_prefix("0x")
-                .or_else(|| part.strip_prefix("0X"))
-            {
-                u8::from_str_radix(hex, 16).ok()
-            } else if part.len() > 1 && part.starts_with('0') {
-                u8::from_str_radix(part, 8).ok()
-            } else {
-                part.parse::<u8>().ok()
-            };
-            if let Some(v) = parsed {
-                octets[i] = v;
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            return Some(IpAddr::V4(Ipv4Addr::from(octets)));
-        }
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
     }
-    None
+    let mut nums = [0u32; 4];
+    for (i, part) in parts.iter().enumerate() {
+        nums[i] = parse_inet_aton_part(part)?;
+    }
+
+    let addr = match parts.len() {
+        // `a` -> 32-bit integer
+        1 => nums[0],
+        // `a.b` -> a (8-bit) + b (24-bit), e.g. `127.1` -> `127.0.0.1`
+        2 if nums[0] <= 0xff && nums[1] <= 0x00ff_ffff => (nums[0] << 24) | nums[1],
+        // `a.b.c` -> a (8-bit) + b (8-bit) + c (16-bit), e.g. `127.0.1` -> `127.0.0.1`
+        3 if nums[0] <= 0xff && nums[1] <= 0xff && nums[2] <= 0xffff => {
+            (nums[0] << 24) | (nums[1] << 16) | nums[2]
+        }
+        // `a.b.c.d` -> 4 octets
+        4 if nums[0] <= 0xff && nums[1] <= 0xff && nums[2] <= 0xff && nums[3] <= 0xff => {
+            (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+        }
+        _ => return None,
+    };
+    Some(IpAddr::V4(Ipv4Addr::from(addr)))
 }
 
 /// Checks if an `IpAddr` is loopback, private (RFC1918 / ULA), link-local (including cloud metadata),
@@ -1086,6 +1134,11 @@ mod tests {
             "http://2130706433",
             "http://0x7f000001",
             "http://0177.0.0.1",
+            "http://127.1:8080",
+            "http://127.0.1",
+            "http://10.1",
+            "http://192.168.1",
+            "http://169.254.43518",
             "https://*.com",
             "https://user:pass@api.example.com",
             "ftp://api.example.com",
@@ -1094,6 +1147,25 @@ mod tests {
                 validate_network_allowlist_entry(blocked, false).is_err(),
                 "expected blocked allowlist entry: {blocked}"
             );
+        }
+
+        // URL path traversal (`..` / `%2e%2e` / `%2f`) rejected by `parse_http_url` (P1-3).
+        for bad_path_url in [
+            "https://api.example.com/v1/../admin",
+            "https://api.example.com/v1/%2e%2e/admin",
+            "https://api.example.com/v1/%2E%2E/admin",
+            "https://api.example.com/v1/./secret",
+            "https://api.example.com/v1/%2fadmin",
+            "http://127.1:8080/ping",
+            "http://127.0.1/ping",
+        ] {
+            let parsed = parse_http_url(bad_path_url);
+            if let Ok(u) = parsed {
+                assert!(
+                    validate_target_host_policy(&u.host, false).is_err(),
+                    "expected SSRF block for {bad_path_url}"
+                );
+            }
         }
 
         // Explicit private LAN opt-in allows RFC1918 while STILL blocking loopback/Tauri/metadata.

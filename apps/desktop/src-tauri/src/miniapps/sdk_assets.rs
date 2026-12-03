@@ -125,6 +125,9 @@ pub const TEZA_SDK_JS: &str = r#"(function () {
   function escapeCsvCell(value) {
     if (value === null || value === undefined) return '';
     var text = String(value);
+    if (/^[=+\-@\t\r]/.test(text)) {
+      text = "'" + text;
+    }
     if (/[",\r\n]/.test(text)) {
       return '"' + text.replace(/"/g, '""') + '"';
     }
@@ -1046,8 +1049,9 @@ mod tests {
         ] {
             assert!(TEZA_SDK_JS.contains(method), "missing RPC method {method}");
         }
-        // UTF-8 BOM for Excel CSV compatibility
+        // UTF-8 BOM and CSV formula-injection neutralization (P1-6)
         assert!(TEZA_SDK_JS.contains("\\uFEFF"));
+        assert!(TEZA_SDK_JS.contains("/^[=+\\-@\\t\\r]/"));
     }
 
     #[test]

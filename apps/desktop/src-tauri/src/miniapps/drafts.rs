@@ -11,19 +11,14 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::miniapps::manifest::{
-    is_windows_reserved_device_name, validate_relative_asset_path, MiniAppManifest,
-    MiniAppPermission,
+    check_allowed_asset_extension, is_windows_reserved_device_name, validate_relative_asset_path,
+    MiniAppManifest, MiniAppPermission,
 };
 use crate::miniapps::package::{MAX_PACKAGE_FILES, MAX_PACKAGE_UNCOMPRESSED_BYTES};
 
 pub const MAX_DRAFT_FILES: usize = MAX_PACKAGE_FILES;
 pub const MAX_DRAFT_TOTAL_BYTES: u64 = MAX_PACKAGE_UNCOMPRESSED_BYTES;
 pub const MAX_DRAFT_SINGLE_FILE_BYTES: u64 = 2 * 1024 * 1024;
-
-const FORBIDDEN_EXTENSIONS: &[&str] = &[
-    ".exe", ".dll", ".bat", ".cmd", ".ps1", ".sh", ".vbs", ".msi", ".com", ".scr", ".pif", ".hta",
-    ".jar", ".sys", ".drv", ".cpl", ".reg",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -888,11 +883,7 @@ pub fn validate_draft_id(draft_id: &str) -> Result<()> {
 }
 
 fn check_allowed_draft_extension(rel_path: &str) -> Result<()> {
-    let lower = rel_path.to_ascii_lowercase();
-    if FORBIDDEN_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
-        bail!("Loại tệp thực thi bị cấm trong vùng nháp Mini App: '{rel_path}'");
-    }
-    Ok(())
+    check_allowed_asset_extension(rel_path)
 }
 
 fn ensure_no_symlink_in_existing_ancestors(path: &Path) -> Result<()> {
@@ -956,6 +947,27 @@ fn collect_draft_files(
         if !meta.is_file() {
             continue;
         }
+        if files.len() >= MAX_DRAFT_FILES {
+            bail!("Bản nháp vượt quá giới hạn tối đa {MAX_DRAFT_FILES} tệp");
+        }
+        let file_len = meta.len();
+        if file_len > MAX_DRAFT_SINGLE_FILE_BYTES {
+            bail!(
+                "Tệp '{}' vượt quá giới hạn đơn tệp {} MiB",
+                path.display(),
+                MAX_DRAFT_SINGLE_FILE_BYTES / (1024 * 1024)
+            );
+        }
+        let next_total = total_bytes
+            .checked_add(file_len)
+            .ok_or_else(|| anyhow!("Tràn bộ đếm dung lượng bản nháp"))?;
+        if next_total > MAX_DRAFT_TOTAL_BYTES {
+            bail!(
+                "Tổng dung lượng bản nháp vượt quá {} MiB",
+                MAX_DRAFT_TOTAL_BYTES / (1024 * 1024)
+            );
+        }
+
         let rel = path
             .strip_prefix(root)
             .map_err(|_| anyhow!("Đường dẫn vượt ra ngoài thư mục bản nháp"))?;
@@ -965,7 +977,12 @@ fn collect_draft_files(
             .collect::<Vec<_>>()
             .join("/");
         let bytes = fs::read(&path)?;
-        *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if (bytes.len() as u64) > MAX_DRAFT_SINGLE_FILE_BYTES
+            || total_bytes.saturating_add(bytes.len() as u64) > MAX_DRAFT_TOTAL_BYTES
+        {
+            bail!("Dung lượng tệp '{rel_posix}' thay đổi vượt quá giới hạn an toàn");
+        }
+        *total_bytes += bytes.len() as u64;
         files.insert(rel_posix, bytes);
     }
     Ok(())
@@ -1044,6 +1061,12 @@ mod tests {
         let report = ws.validate_draft("my-draft").unwrap();
         assert!(report.valid, "errors: {:?}", report.errors);
         assert!(report.warnings.is_empty(), "warnings: {:?}", report.warnings);
+
+        // P1-4: Oversized file dropped directly on disk is refused before full read.
+        let oversized_path = ws.draft_dir("my-draft").unwrap().join("huge.txt");
+        let f = File::create(&oversized_path).unwrap();
+        f.set_len(MAX_DRAFT_SINGLE_FILE_BYTES + 1).unwrap();
+        assert!(ws.validate_draft("my-draft").is_err());
 
         let _ = fs::remove_dir_all(&data_dir);
     }

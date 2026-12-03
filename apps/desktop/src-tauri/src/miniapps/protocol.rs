@@ -23,10 +23,10 @@ pub const TEZA_APP_DEFAULT_SDK_SCRIPT_URL: &str = "http://teza-app.localhost/_sd
 /// - `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`
 /// - Zero external `http://` or `https://` origins (only `teza-app.localhost` / `teza-app:`)
 /// - Zero `'unsafe-eval'`
-pub const MINIAPP_HTML_CSP: &str = "default-src 'self' http://teza-app.localhost https://teza-app.localhost teza-app: data: blob:; script-src 'self' http://teza-app.localhost https://teza-app.localhost teza-app: 'unsafe-inline'; style-src 'self' http://teza-app.localhost https://teza-app.localhost teza-app: 'unsafe-inline'; img-src 'self' http://teza-app.localhost https://teza-app.localhost teza-app: data: blob:; font-src 'self' http://teza-app.localhost https://teza-app.localhost teza-app: data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
+pub const MINIAPP_HTML_CSP: &str = "default-src 'self' http://teza-app.localhost https://teza-app.localhost teza-app: data: blob:; script-src 'self' http://teza-app.localhost https://teza-app.localhost teza-app: 'unsafe-inline'; style-src 'self' http://teza-app.localhost https://teza-app.localhost teza-app: 'unsafe-inline'; img-src 'self' http://teza-app.localhost https://teza-app.localhost teza-app: data: blob:; font-src 'self' http://teza-app.localhost https://teza-app.localhost teza-app: data:; connect-src 'none'; frame-src 'none'; worker-src 'none'; child-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
 
 /// Ultra-strict CSP for non-HTML static assets (especially SVG files).
-pub const MINIAPP_ASSET_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
+pub const MINIAPP_ASSET_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MiniAppProtocolRoute {
@@ -190,9 +190,17 @@ pub fn parse_teza_app_uri(raw_uri: &str) -> Result<ParsedMiniAppRequest> {
         None => (without_frag, None),
     };
 
-    let (sdk_origin, raw_route_path) = if let Some(rest) = before_query.strip_prefix("http://teza-app.localhost") {
+    let (sdk_origin, raw_route_path) = if let Some(rest) =
+        before_query.strip_prefix("http://teza-app.localhost")
+    {
+        if !rest.is_empty() && !rest.starts_with('/') {
+            bail!("Host URI không hợp lệ (không khớp chính xác teza-app.localhost)");
+        }
         ("http://teza-app.localhost".to_string(), rest.to_string())
     } else if let Some(rest) = before_query.strip_prefix("https://teza-app.localhost") {
+        if !rest.is_empty() && !rest.starts_with('/') {
+            bail!("Host URI không hợp lệ (không khớp chính xác teza-app.localhost)");
+        }
         ("https://teza-app.localhost".to_string(), rest.to_string())
     } else if let Some(rest) = before_query.strip_prefix("teza-app://") {
         // Handle both `teza-app://localhost/_sdk/...` and `teza-app://_sdk/...`
@@ -391,20 +399,32 @@ pub fn inject_html_bootstrap(html: &str, channel_token: &str, sdk_script_url: &s
 
 fn find_head_open_tag_end(html: &str) -> Option<usize> {
     let lower = html.to_ascii_lowercase();
-    let mut search_from = 0;
-    while let Some(rel) = lower[search_from..].find("<head") {
-        let start = search_from + rel;
-        let after = start + 5;
-        let next_b = lower.as_bytes().get(after).copied();
-        if matches!(
-            next_b,
-            Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') | Some(b'/')
-        ) {
-            if let Some(gt_rel) = lower[after..].find('>') {
-                return Some(after + gt_rel + 1);
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(lt_rel) = lower[i..].find('<') else {
+            break;
+        };
+        let pos = i + lt_rel;
+        // Skip HTML comments (`<!-- ... -->`) so a commented `<head>` cannot trap injected SDK bootstrap.
+        if lower[pos..].starts_with("<!--") {
+            let end_rel = lower[pos + 4..].find("-->")?;
+            i = pos + 4 + end_rel + 3;
+            continue;
+        }
+        if lower[pos..].starts_with("<head") {
+            let after = pos + 5;
+            let next_b = bytes.get(after).copied();
+            if matches!(
+                next_b,
+                Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') | Some(b'/')
+            ) {
+                if let Some(gt_rel) = lower[after..].find('>') {
+                    return Some(after + gt_rel + 1);
+                }
             }
         }
-        search_from = after;
+        i = pos + 1;
     }
     None
 }
@@ -625,8 +645,10 @@ mod tests {
             }
         );
 
-        // Traversal & malformed URI rejections
+        // Traversal, host-prefix spoof & malformed URI rejections
         for bad in [
+            "http://teza-app.localhostevil.com/index.html",
+            "https://teza-app.localhost.attacker.example/index.html",
             "http://teza-app.localhost/_draft/my-draft/%2e%2e/secret.txt",
             "http://teza-app.localhost/builtin/vn.teza.thread-notes/../../etc/passwd",
             "http://evil.example/_sdk/teza-sdk.js",
@@ -649,6 +671,22 @@ mod tests {
             r#"<script>window.__TEZA_CHANNEL_TOKEN__="tok_secret_123";</script><script src="http://teza-app.localhost/_sdk/teza-sdk.js"></script>"#
         ));
         assert!(injected.contains(r#"href="http://teza-app.localhost/_sdk/teza-ui.css""#));
+
+        // Commented `<head>` must be skipped so injected bootstrap never lands inside an HTML comment (P0-2).
+        let commented_head = r#"<!doctype html><!-- <head>fake</head> --><html><head><title>Real</title></head><body>Hi</body></html>"#;
+        let injected_comment = inject_html_bootstrap(
+            commented_head,
+            "tok_real_head",
+            TEZA_APP_DEFAULT_SDK_SCRIPT_URL,
+        );
+        let comment_end = injected_comment.find("-->").unwrap();
+        let token_pos = injected_comment.find("window.__TEZA_CHANNEL_TOKEN__").unwrap();
+        assert!(token_pos > comment_end, "bootstrap must be injected after HTML comment");
+
+        // CSP locks down frames and workers in addition to connect-src (P0-2).
+        assert!(MINIAPP_HTML_CSP.contains("connect-src 'none'"));
+        assert!(MINIAPP_HTML_CSP.contains("frame-src 'none'"));
+        assert!(MINIAPP_HTML_CSP.contains("worker-src 'none'"));
 
         // Script breakout attempt in token is safely escaped.
         let safe = inject_html_bootstrap(raw_html, "</script><script>alert(1)", TEZA_APP_DEFAULT_SDK_SCRIPT_URL);
