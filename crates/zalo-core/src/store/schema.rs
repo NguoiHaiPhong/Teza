@@ -14,6 +14,7 @@ use crate::chat::strip_vi_accents;
 const CURRENT_SCHEMA_VERSION: &str = "5";
 const MIGRATED_V5_RICH_MSG_COLS_KEY: &str = "migrated_v5_rich_msg_cols_v1";
 const MIGRATED_V5_TEXT_STYLES_COL_KEY: &str = "migrated_v5_text_styles_col_v1";
+const MIGRATED_V5_MINIAPP_TABLES_KEY: &str = "migrated_v5_miniapp_tables_v1";
 const HIDDEN_CHAT_PIN_META_KEY: &str = "hidden_chat_pin_v1";
 const HIDDEN_CHAT_PIN_AAD: &[u8] = b"meta:hidden_chat_pin_v1";
 
@@ -220,6 +221,66 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS main.idx_api_idempotency_created_at
             ON api_idempotency(created_at);
+
+        CREATE TABLE IF NOT EXISTS main.miniapp_installs (
+            app_id TEXT PRIMARY KEY,
+            version TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            source TEXT NOT NULL,
+            manifest_json TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            installed_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS main.miniapp_permissions (
+            app_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL DEFAULT '',
+            permission TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (app_id, thread_id, permission)
+        );
+        CREATE INDEX IF NOT EXISTS main.idx_miniapp_permissions_app
+            ON miniapp_permissions(app_id, thread_id);
+
+        CREATE TABLE IF NOT EXISTS main.miniapp_local_kv (
+            app_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL DEFAULT '',
+            k TEXT NOT NULL,
+            v_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (app_id, thread_id, k)
+        );
+        CREATE INDEX IF NOT EXISTS main.idx_miniapp_local_kv_app_thread
+            ON miniapp_local_kv(app_id, thread_id);
+
+        CREATE TABLE IF NOT EXISTS main.miniapp_group_bindings (
+            group_id TEXT NOT NULL,
+            app_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            status TEXT NOT NULL,
+            submitted_by TEXT NOT NULL DEFAULT '',
+            approved_by TEXT NOT NULL DEFAULT '',
+            reject_reason TEXT NOT NULL DEFAULT '',
+            manifest_json TEXT NOT NULL,
+            package_path TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (group_id, app_id, version)
+        );
+        CREATE INDEX IF NOT EXISTS main.idx_miniapp_group_bindings_group_status
+            ON miniapp_group_bindings(group_id, status, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS main.miniapp_group_drivers (
+            group_id TEXT PRIMARY KEY,
+            driver_kind TEXT NOT NULL,
+            shared_folder_path TEXT NOT NULL DEFAULT '',
+            hub_url TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL
+        );
         "#,
     )?;
 
@@ -500,7 +561,8 @@ impl MessageStore {
                         | "backfilled_index_mask_v1"
                         | "backfilled_recalled_updated_ts_v1"
                         | "migrated_v5_rich_msg_cols_v1"
-                        | "migrated_v5_text_styles_col_v1" => continue,
+                        | "migrated_v5_text_styles_col_v1"
+                        | "migrated_v5_miniapp_tables_v1" => continue,
                         "keep_recalled_messages" => {
                             keep_recalled = !matches!(
                                 v.trim().to_ascii_lowercase().as_str(),
@@ -1357,7 +1419,8 @@ impl MessageStore {
                  'backfilled_index_mask_v1',
                  'repaired_inflated_unread_v1',
                  'migrated_v5_rich_msg_cols_v1',
-                 'migrated_v5_text_styles_col_v1'
+                 'migrated_v5_text_styles_col_v1',
+                 'migrated_v5_miniapp_tables_v1'
              )",
         ) {
             Ok(s) => s,
@@ -1378,6 +1441,7 @@ impl MessageStore {
         let mut has_unread_repair = false;
         let mut has_rich_msg_cols = false;
         let mut has_text_styles_col = false;
+        let mut has_miniapp_tables = false;
 
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
@@ -1391,6 +1455,7 @@ impl MessageStore {
                 "repaired_inflated_unread_v1" => has_unread_repair = v == "1",
                 MIGRATED_V5_RICH_MSG_COLS_KEY => has_rich_msg_cols = v == "1",
                 MIGRATED_V5_TEXT_STYLES_COL_KEY => has_text_styles_col = v == "1",
+                MIGRATED_V5_MINIAPP_TABLES_KEY => has_miniapp_tables = v == "1",
                 _ => {}
             }
         }
@@ -1403,6 +1468,7 @@ impl MessageStore {
             || !has_unread_repair
             || !has_rich_msg_cols
             || !has_text_styles_col
+            || !has_miniapp_tables
         {
             return Ok(false);
         }
@@ -1443,6 +1509,28 @@ impl MessageStore {
                 "text_styles_json",
             ] {
                 if !cols.contains(required) {
+                    return Ok(false);
+                }
+            }
+        }
+        // Belt-and-suspenders: verify all Mini Apps metadata tables exist in `main` before
+        // accepting the fast path so existing v5 DBs always run `init_v5_schema_on_conn`.
+        {
+            let mut tbl_stmt = self
+                .conn
+                .prepare("SELECT name FROM main.sqlite_master WHERE type = 'table'")?;
+            let tables: std::collections::HashSet<String> = tbl_stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            for required in [
+                "miniapp_installs",
+                "miniapp_permissions",
+                "miniapp_local_kv",
+                "miniapp_group_bindings",
+                "miniapp_group_drivers",
+            ] {
+                if !tables.contains(required) {
                     return Ok(false);
                 }
             }
@@ -1628,6 +1716,7 @@ impl MessageStore {
             ("backfill_read_watermarks_v1", "1"),
             (MIGRATED_V5_RICH_MSG_COLS_KEY, "1"),
             (MIGRATED_V5_TEXT_STYLES_COL_KEY, "1"),
+            (MIGRATED_V5_MINIAPP_TABLES_KEY, "1"),
         ] {
             self.conn.execute(
                 "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES (?1, ?2)",

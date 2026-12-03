@@ -9,6 +9,7 @@ mod gdrive;
 mod local_api;
 mod media;
 mod messages;
+mod miniapps;
 mod schedules;
 mod schema;
 mod threads;
@@ -60,6 +61,13 @@ pub use media::{
 pub use messages::{
     compute_message_index_mask, MSG_INDEX_FILE, MSG_INDEX_LINK, MSG_INDEX_PHOTO, MSG_INDEX_PINNED,
     MSG_INDEX_POLL, MSG_INDEX_VIDEO, MSG_INDEX_VOICE,
+};
+pub use miniapps::{
+    MiniAppGroupBindingRecord, MiniAppGroupDriverConfig, MiniAppInstallRecord, MiniAppKvEntry,
+    MiniAppPermissionRecord, MINIAPP_BINDING_APPROVED, MINIAPP_BINDING_PENDING,
+    MINIAPP_BINDING_REJECTED, MINIAPP_BINDING_REVOKED, MINIAPP_DRIVER_HUB,
+    MINIAPP_DRIVER_SHARED_FOLDER, MINIAPP_DRIVER_ZALO_NATIVE, MINIAPP_PERMISSION_ALLOW,
+    MINIAPP_PERMISSION_DENY, MINIAPP_PERMISSION_PROMPT,
 };
 pub use schedules::{
     compute_next_occurrence_in_tz, compute_next_occurrence_ts,

@@ -11346,3 +11346,401 @@ fn upsert_or_merge_reminder_deduplicates_both_orders_and_ecards_without_id() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn miniapps_installs_permissions_and_group_drivers_crud() {
+    let store = MessageStore::open(Path::new(":memory:")).expect("open in-memory store");
+
+    // 1. Installs CRUD + preserving installed_at on update + purge_data
+    let manifest_v1 = r#"{"schemaVersion":1,"id":"vn.teza.notes","name":"Notes","version":"1.0.0"}"#;
+    let manifest_v2 = r#"{"schemaVersion":1,"id":"vn.teza.notes","name":"Notes","version":"1.1.0"}"#;
+    let inserted = store
+        .upsert_miniapp_install(&MiniAppInstallRecord {
+            app_id: "vn.teza.notes".into(),
+            version: "1.0.0".into(),
+            sha256: "AA11BB22".into(),
+            scope: "personal".into(),
+            source: "builtin".into(),
+            manifest_json: manifest_v1.into(),
+            enabled: true,
+            installed_at: 1_700_000_100_000,
+            updated_at: 1_700_000_100_000,
+        })
+        .unwrap();
+    assert_eq!(inserted.sha256, "aa11bb22");
+    assert!(inserted.enabled);
+    assert_eq!(inserted.installed_at, 1_700_000_100_000);
+
+    let updated = store
+        .upsert_miniapp_install(&MiniAppInstallRecord {
+            app_id: "vn.teza.notes".into(),
+            version: "1.1.0".into(),
+            sha256: "cc33dd44".into(),
+            scope: "both".into(),
+            source: "local".into(),
+            manifest_json: manifest_v2.into(),
+            enabled: true,
+            installed_at: 1_700_999_999_999,
+            updated_at: 1_700_000_200_000,
+        })
+        .unwrap();
+    assert_eq!(updated.version, "1.1.0");
+    assert_eq!(updated.scope, "both");
+    assert_eq!(updated.installed_at, 1_700_000_100_000);
+    assert_eq!(updated.updated_at, 1_700_000_200_000);
+
+    assert!(store.set_miniapp_enabled("vn.teza.notes", false).unwrap());
+    assert!(!store.set_miniapp_enabled("vn.teza.nonexistent", true).unwrap());
+    let fetched = store.get_miniapp_install("vn.teza.notes").unwrap().unwrap();
+    assert!(!fetched.enabled);
+    assert_eq!(store.list_miniapp_installs().unwrap().len(), 1);
+
+    // Invalid scope or invalid JSON manifest rejected
+    assert!(store
+        .upsert_miniapp_install(&MiniAppInstallRecord {
+            scope: "invalid_scope".into(),
+            ..inserted.clone()
+        })
+        .is_err());
+    assert!(store
+        .upsert_miniapp_install(&MiniAppInstallRecord {
+            manifest_json: "{not json".into(),
+            ..inserted.clone()
+        })
+        .is_err());
+
+    // 2. Permissions CRUD + per-thread override resolution
+    store
+        .set_miniapp_permission("vn.teza.notes", None, "messages:read_recent", MINIAPP_PERMISSION_DENY)
+        .unwrap();
+    store
+        .set_miniapp_permission(
+            "vn.teza.notes",
+            Some("thread-1"),
+            "messages:read_recent",
+            MINIAPP_PERMISSION_ALLOW,
+        )
+        .unwrap();
+    store
+        .set_miniapp_permission("vn.teza.notes", None, "thread:context", MINIAPP_PERMISSION_ALLOW)
+        .unwrap();
+
+    // Thread-1 overrides app-wide deny -> allow
+    let eff_t1 = store
+        .resolve_miniapp_permission("vn.teza.notes", Some("thread-1"), "messages:read_recent")
+        .unwrap()
+        .unwrap();
+    assert_eq!(eff_t1.decision, MINIAPP_PERMISSION_ALLOW);
+    assert_eq!(eff_t1.thread_id, "thread-1");
+
+    // Thread-2 has no override -> falls back to app-wide deny
+    let eff_t2 = store
+        .resolve_miniapp_permission("vn.teza.notes", Some("thread-2"), "messages:read_recent")
+        .unwrap()
+        .unwrap();
+    assert_eq!(eff_t2.decision, MINIAPP_PERMISSION_DENY);
+    assert_eq!(eff_t2.thread_id, "");
+
+    assert_eq!(store.list_miniapp_permissions("vn.teza.notes", None).unwrap().len(), 3);
+    assert_eq!(store.list_miniapp_permissions("vn.teza.notes", Some("")).unwrap().len(), 2);
+    assert_eq!(store.list_miniapp_permissions("vn.teza.notes", Some("thread-1")).unwrap().len(), 1);
+    assert!(store
+        .set_miniapp_permission("vn.teza.notes", None, "thread:context", "maybe")
+        .is_err());
+
+    // Delete install with purge_data=true wipes permissions and KV
+    store
+        .set_miniapp_kv("vn.teza.notes", Some("thread-1"), "draft", r#"{"ok":true}"#)
+        .unwrap();
+    assert!(store.delete_miniapp_install("vn.teza.notes", true).unwrap());
+    assert!(store.get_miniapp_install("vn.teza.notes").unwrap().is_none());
+    assert!(store.list_miniapp_permissions("vn.teza.notes", None).unwrap().is_empty());
+    assert!(store.list_miniapp_kv("vn.teza.notes", Some("thread-1"), None).unwrap().is_empty());
+
+    // 3. Group Drivers CRUD + default fallback
+    let def_drv = store.get_or_default_miniapp_group_driver("grp-100").unwrap();
+    assert_eq!(def_drv.driver_kind, MINIAPP_DRIVER_ZALO_NATIVE);
+    assert_eq!(def_drv.updated_at, 0);
+
+    let saved_drv = store
+        .set_miniapp_group_driver(&MiniAppGroupDriverConfig {
+            group_id: "grp-100".into(),
+            driver_kind: MINIAPP_DRIVER_SHARED_FOLDER.into(),
+            shared_folder_path: r"\\NAS\TezaApps".into(),
+            hub_url: String::new(),
+            updated_at: 0,
+        })
+        .unwrap();
+    assert_eq!(saved_drv.driver_kind, MINIAPP_DRIVER_SHARED_FOLDER);
+    assert_eq!(saved_drv.shared_folder_path, r"\\NAS\TezaApps");
+    assert!(saved_drv.updated_at > 0);
+    assert_eq!(
+        store.get_miniapp_group_driver("grp-100").unwrap().unwrap(),
+        saved_drv
+    );
+    assert_eq!(store.list_miniapp_group_drivers().unwrap().len(), 1);
+    assert!(store
+        .set_miniapp_group_driver(&MiniAppGroupDriverConfig {
+            group_id: "grp-100".into(),
+            driver_kind: "ftp_unknown".into(),
+            shared_folder_path: String::new(),
+            hub_url: String::new(),
+            updated_at: 0,
+        })
+        .is_err());
+    assert!(store.delete_miniapp_group_driver("grp-100").unwrap());
+    assert!(store.get_miniapp_group_driver("grp-100").unwrap().is_none());
+}
+
+#[test]
+fn miniapps_local_kv_enforces_per_app_and_per_thread_isolation() {
+    let store = MessageStore::open(Path::new(":memory:")).expect("open in-memory store");
+
+    store
+        .set_miniapp_kv("vn.teza.notes", None, "note:1", r#"{"scope":"global"}"#)
+        .unwrap();
+    store
+        .set_miniapp_kv("vn.teza.notes", Some("thread-A"), "note:1", r#"{"scope":"A"}"#)
+        .unwrap();
+    store
+        .set_miniapp_kv("vn.teza.notes", Some("thread-A"), "note_2", r#"{"scope":"A2"}"#)
+        .unwrap();
+    store
+        .set_miniapp_kv("vn.teza.notes", Some("thread-A"), "NOTE:3", r#"{"scope":"upper"}"#)
+        .unwrap();
+    store
+        .set_miniapp_kv("vn.teza.notes", Some("thread-B"), "note:1", r#"{"scope":"B"}"#)
+        .unwrap();
+    store
+        .set_miniapp_kv("vn.teza.quote", Some("thread-A"), "note:1", r#"{"app":"quote"}"#)
+        .unwrap();
+
+    // Strict value isolation
+    assert_eq!(
+        store.get_miniapp_kv("vn.teza.notes", None, "note:1").unwrap().unwrap().value_json,
+        r#"{"scope":"global"}"#
+    );
+    assert_eq!(
+        store.get_miniapp_kv("vn.teza.notes", Some("thread-A"), "note:1").unwrap().unwrap().value_json,
+        r#"{"scope":"A"}"#
+    );
+    assert_eq!(
+        store.get_miniapp_kv("vn.teza.notes", Some("thread-B"), "note:1").unwrap().unwrap().value_json,
+        r#"{"scope":"B"}"#
+    );
+    assert_eq!(
+        store.get_miniapp_kv("vn.teza.quote", Some("thread-A"), "note:1").unwrap().unwrap().value_json,
+        r#"{"app":"quote"}"#
+    );
+
+    // Exact case-sensitive prefix listing (SQL `_` wildcard does not match `:`)
+    let colon_pref = store
+        .list_miniapp_kv("vn.teza.notes", Some("thread-A"), Some("note:"))
+        .unwrap();
+    assert_eq!(colon_pref.len(), 1);
+    assert_eq!(colon_pref[0].key, "note:1");
+
+    let underscore_pref = store
+        .list_miniapp_kv("vn.teza.notes", Some("thread-A"), Some("note_"))
+        .unwrap();
+    assert_eq!(underscore_pref.len(), 1);
+    assert_eq!(underscore_pref[0].key, "note_2");
+
+    // Clearing thread-A does not touch global, thread-B, or other apps
+    let cleared = store.clear_miniapp_kv("vn.teza.notes", Some("thread-A")).unwrap();
+    assert_eq!(cleared, 3);
+    assert!(store.list_miniapp_kv("vn.teza.notes", Some("thread-A"), None).unwrap().is_empty());
+    assert!(store.get_miniapp_kv("vn.teza.notes", None, "note:1").unwrap().is_some());
+    assert!(store.get_miniapp_kv("vn.teza.notes", Some("thread-B"), "note:1").unwrap().is_some());
+    assert!(store.get_miniapp_kv("vn.teza.quote", Some("thread-A"), "note:1").unwrap().is_some());
+
+    // Invalid JSON rejected
+    assert!(store
+        .set_miniapp_kv("vn.teza.notes", None, "bad", "not valid json")
+        .is_err());
+}
+
+#[test]
+fn miniapps_group_bindings_approval_rejection_revocation_and_sha256_lock() {
+    let store = MessageStore::open(Path::new(":memory:")).expect("open in-memory store");
+    let manifest = r#"{"schemaVersion":1,"id":"vn.teza.overtime","name":"Đăng ký tăng ca","version":"1.0.0","scope":"group"}"#;
+    let good_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let pending = store
+        .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+            group_id: "g-hr".into(),
+            app_id: "vn.teza.overtime".into(),
+            version: "1.0.0".into(),
+            sha256: good_sha.to_uppercase(),
+            status: MINIAPP_BINDING_PENDING.into(),
+            submitted_by: "u-member-1".into(),
+            approved_by: String::new(),
+            reject_reason: String::new(),
+            manifest_json: manifest.into(),
+            package_path: "groups/g-hr/pending/overtime.teza-app".into(),
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+        })
+        .unwrap();
+    assert_eq!(pending.status, MINIAPP_BINDING_PENDING);
+    assert_eq!(pending.sha256, good_sha);
+
+    // Tampered SHA-256 MUST fail approval and leave record pending
+    let bad_err = store
+        .approve_miniapp_group_binding(
+            "g-hr",
+            "vn.teza.overtime",
+            "1.0.0",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "u-admin-1",
+        )
+        .unwrap_err();
+    assert!(bad_err.to_string().contains("SHA-256"));
+    let still_pending = store
+        .get_miniapp_group_binding("g-hr", "vn.teza.overtime", "1.0.0")
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_pending.status, MINIAPP_BINDING_PENDING);
+    assert!(still_pending.approved_by.is_empty());
+
+    // Reject transition clears approved_by and records reason
+    let rejected = store
+        .reject_miniapp_group_binding(
+            "g-hr",
+            "vn.teza.overtime",
+            "1.0.0",
+            "Cần bỏ quyền net:fetch trước khi duyệt",
+        )
+        .unwrap();
+    assert_eq!(rejected.status, MINIAPP_BINDING_REJECTED);
+    assert!(rejected.approved_by.is_empty());
+    assert_eq!(rejected.reject_reason, "Cần bỏ quyền net:fetch trước khi duyệt");
+
+    // Approve transition with matching SHA-256 clears reject_reason & locks approver
+    let approved = store
+        .approve_miniapp_group_binding(
+            "g-hr",
+            "vn.teza.overtime",
+            "1.0.0",
+            good_sha,
+            "u-admin-1",
+        )
+        .unwrap();
+    assert_eq!(approved.status, MINIAPP_BINDING_APPROVED);
+    assert_eq!(approved.approved_by, "u-admin-1");
+    assert!(approved.reject_reason.is_empty());
+    assert_eq!(approved.created_at, 1_700_000_000_000);
+
+    // Filter queries
+    assert_eq!(
+        store.list_miniapp_group_bindings("g-hr", Some(MINIAPP_BINDING_APPROVED)).unwrap().len(),
+        1
+    );
+    assert!(store
+        .list_miniapp_group_bindings("g-hr", Some(MINIAPP_BINDING_PENDING))
+        .unwrap()
+        .is_empty());
+
+    // Revoke clears approved_by
+    let revoked = store
+        .revoke_miniapp_group_binding("g-hr", "vn.teza.overtime", "1.0.0", "Ngừng dùng bản cũ")
+        .unwrap();
+    assert_eq!(revoked.status, MINIAPP_BINDING_REVOKED);
+    assert!(revoked.approved_by.is_empty());
+    assert_eq!(revoked.reject_reason, "Ngừng dùng bản cũ");
+
+    // Delete bindings for app
+    let removed = store
+        .delete_miniapp_group_bindings_for_app("g-hr", "vn.teza.overtime")
+        .unwrap();
+    assert_eq!(removed, 1);
+    assert!(store.list_miniapp_group_bindings("g-hr", None).unwrap().is_empty());
+}
+
+#[test]
+fn existing_v5_encrypted_db_migrates_miniapp_tables_safely_on_reopen() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-miniapp-v5-mig-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("uid123_history.db");
+
+    // 1. Seed a real encrypted v5 DB and simulate a pre-Mini-Apps database (tables + sentinel absent)
+    {
+        let store = MessageStore::open(&db_path).expect("open fresh v5 store");
+        store
+            .upsert_thread(&ThreadDto {
+                id: "t-keep".into(),
+                title: "Phòng Hành Chính".into(),
+                avatar: String::new(),
+                kind: ThreadKind::Group,
+                last_preview: "Xin chào".into(),
+                last_ts: 1_700_000_500_000,
+                unread_count: 0,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+                is_hidden: false,
+                is_low_priority: false,
+            })
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE main.miniapp_installs;
+                 DROP TABLE main.miniapp_permissions;
+                 DROP TABLE main.miniapp_local_kv;
+                 DROP TABLE main.miniapp_group_bindings;
+                 DROP TABLE main.miniapp_group_drivers;
+                 DELETE FROM main.store_meta WHERE k = 'migrated_v5_miniapp_tables_v1';",
+            )
+            .expect("simulate pre-miniapps v5 DB");
+    }
+
+    // 2. Reopen -> fast path MUST NOT skip creating the 5 Mini App tables, while preserving all existing data
+    let secret_kv_marker = "MINIAPP_SECRET_OVERTIME_PAYLOAD_991188";
+    {
+        let reopened = MessageStore::open(&db_path).expect("reopen and migrate miniapp tables");
+        let threads = reopened.list_threads(FolderFilter::All).unwrap();
+        assert_eq!(
+            threads.iter().find(|t| t.id == "t-keep").map(|t| t.title.as_str()),
+            Some("Phòng Hành Chính")
+        );
+        let sentinel: Option<String> = reopened
+            .conn
+            .query_row(
+                "SELECT v FROM main.store_meta WHERE k = 'migrated_v5_miniapp_tables_v1' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(sentinel.as_deref(), Some("1"));
+
+        reopened
+            .set_miniapp_kv(
+                "vn.teza.notes",
+                Some("t-keep"),
+                "secret_note",
+                &format!(r#"{{"body":"{secret_kv_marker}"}}"#),
+            )
+            .unwrap();
+    }
+
+    // 3. Reopen again via fast path -> Mini App records persist & on-disk DB stays ChaCha20-Poly1305 encrypted
+    {
+        let fast_reopened = MessageStore::open(&db_path).expect("fast-path reopen");
+        let entry = fast_reopened
+            .get_miniapp_kv("vn.teza.notes", Some("t-keep"), "secret_note")
+            .unwrap()
+            .unwrap();
+        assert!(entry.value_json.contains(secret_kv_marker));
+    }
+    assert_split_v5_encrypted_on_disk(&db_path, &[secret_kv_marker, "Phòng Hành Chính"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
