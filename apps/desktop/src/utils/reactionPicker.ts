@@ -549,6 +549,7 @@ export function computeHoverReactionBarPlacement(params: {
   const gap = params.gap ?? 8;
   const minTopClearancePx = params.minTopClearancePx ?? 96;
   const pillWidth = Math.max(0, params.pillWidth);
+  const maxCornerOffset = Math.max(0, Math.round(params.rowWidth - pillWidth));
 
   if (params.isOutgoing) {
     const spaceLeft = params.bubbleLeftInRow - gap;
@@ -562,7 +563,7 @@ export function computeHoverReactionBarPlacement(params: {
     return {
       mode: params.bubbleTopInViewport >= minTopClearancePx ? "above-corner" : "below-corner",
       side: "left",
-      offsetPx: 0,
+      offsetPx: Math.max(0, Math.min(maxCornerOffset, Math.round(params.bubbleLeftInRow))),
     };
   }
 
@@ -577,7 +578,10 @@ export function computeHoverReactionBarPlacement(params: {
   return {
     mode: params.bubbleTopInViewport >= minTopClearancePx ? "above-corner" : "below-corner",
     side: "right",
-    offsetPx: 0,
+    offsetPx: Math.max(
+      0,
+      Math.min(maxCornerOffset, Math.round(params.rowWidth - params.bubbleRightInRow)),
+    ),
   };
 }
 

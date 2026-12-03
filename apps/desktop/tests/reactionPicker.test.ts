@@ -402,7 +402,7 @@ test("computeHoverReactionBarPlacement places 7-emoji bar beside short bubbles a
     { mode: "beside", side: "left", offsetPx: 228 },
   );
 
-  // Incoming wide bubble leaves < pillWidth -> floats cleanly at right top corner without clipping.
+  // Incoming wide bubble leaves < pillWidth -> anchors flush to bubble's right corner without clipping.
   assert.deepEqual(
     computeHoverReactionBarPlacement({
       isOutgoing: false,
@@ -412,7 +412,20 @@ test("computeHoverReactionBarPlacement places 7-emoji bar beside short bubbles a
       bubbleTopInViewport: 300,
       pillWidth: 224,
     }),
-    { mode: "above-corner", side: "right", offsetPx: 0 },
+    { mode: "above-corner", side: "right", offsetPx: 140 },
+  );
+
+  // Incoming medium-wide bubble just shy of pillWidth (spaceRight=224 < 228) stays attached to bubble corner (no gap).
+  assert.deepEqual(
+    computeHoverReactionBarPlacement({
+      isOutgoing: false,
+      rowWidth: 640,
+      bubbleLeftInRow: 36,
+      bubbleRightInRow: 408,
+      bubbleTopInViewport: 300,
+      pillWidth: 228,
+    }),
+    { mode: "above-corner", side: "right", offsetPx: 232 },
   );
 
   // Outgoing short bubble -> beside on the left.
@@ -428,7 +441,20 @@ test("computeHoverReactionBarPlacement places 7-emoji bar beside short bubbles a
     { mode: "beside", side: "right", offsetPx: 208 },
   );
 
-  // Outgoing wide bubble near top of viewport -> flips to below-corner so it never clips under header.
+  // Outgoing medium-wide bubble just shy of pillWidth (spaceLeft=224 < 228) anchors flush to bubble's left corner (x=232).
+  assert.deepEqual(
+    computeHoverReactionBarPlacement({
+      isOutgoing: true,
+      rowWidth: 640,
+      bubbleLeftInRow: 232,
+      bubbleRightInRow: 640,
+      bubbleTopInViewport: 300,
+      pillWidth: 228,
+    }),
+    { mode: "above-corner", side: "left", offsetPx: 232 },
+  );
+
+  // Outgoing wide bubble near top of viewport -> flips to below-corner aligned to bubble's left edge so it never clips under header.
   assert.deepEqual(
     computeHoverReactionBarPlacement({
       isOutgoing: true,
@@ -438,6 +464,30 @@ test("computeHoverReactionBarPlacement places 7-emoji bar beside short bubbles a
       bubbleTopInViewport: 60,
       pillWidth: 224,
     }),
-    { mode: "below-corner", side: "left", offsetPx: 0 },
+    { mode: "below-corner", side: "left", offsetPx: 168 },
+  );
+
+  // Ultra-narrow pane clamps corner offset to [0, rowWidth - pillWidth] so the pill never overflows either row edge.
+  assert.deepEqual(
+    computeHoverReactionBarPlacement({
+      isOutgoing: true,
+      rowWidth: 240,
+      bubbleLeftInRow: 100,
+      bubbleRightInRow: 240,
+      bubbleTopInViewport: 300,
+      pillWidth: 224,
+    }),
+    { mode: "above-corner", side: "left", offsetPx: 16 },
+  );
+  assert.deepEqual(
+    computeHoverReactionBarPlacement({
+      isOutgoing: false,
+      rowWidth: 240,
+      bubbleLeftInRow: 36,
+      bubbleRightInRow: 140,
+      bubbleTopInViewport: 300,
+      pillWidth: 224,
+    }),
+    { mode: "above-corner", side: "right", offsetPx: 16 },
   );
 });
