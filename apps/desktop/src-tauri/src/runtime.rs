@@ -105,6 +105,8 @@ pub struct AppState {
     pub webapp_op_lock: Arc<Mutex<()>>,
     pub webapp_epoch: Arc<AtomicU64>,
     pub webapp_base_urls: Arc<Mutex<HashMap<String, String>>>,
+    pub webapp_last_used_ms: Arc<Mutex<HashMap<String, u64>>>,
+    pub webapp_active_label: Arc<Mutex<Option<String>>>,
     pub webapp_last_popup_ms: Arc<AtomicU64>,
     pub webapp_accounts: Arc<Mutex<webapp_accounts::WebAppAccountStore>>,
     pub recent_saved_files: Arc<Mutex<VecDeque<PathBuf>>>,
@@ -2290,6 +2292,7 @@ pub(crate) async fn graceful_shutdown_services(state: &AppState) {
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
     cancel_all_upload_flags(&state.upload_cancel_flags).await;
     state.mcp_bridge.stop().await;
+    state.miniapps.stop_all_hub_realtime();
     state.zeroclaw_acp.shutdown_all().await;
     state.antigravity_acp.shutdown_all().await;
     let _ = state.local_api.stop().await;

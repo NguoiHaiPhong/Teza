@@ -1,5 +1,6 @@
 //! Embedded WebApp child webviews, autofill vault commands, and safe external URL opening.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, State, WebviewBuilder, WebviewUrl};
@@ -10,6 +11,98 @@ use crate::webapp_accounts;
 
 pub(crate) const WEBAPP_LABEL_PREFIX: &str = "teza-webapp-";
 pub(crate) const WEBAPP_POPUP_COOLDOWN_MS: u64 = 1500;
+/// Maximum number of warm child WebView2 instances kept resident in memory simultaneously.
+pub(crate) const MAX_WARM_WEBAPPS: usize = 3;
+/// Idle hidden child WebView2 instances older than 10 minutes are auto-suspended (closed) to reclaim RAM.
+pub(crate) const WEBAPP_IDLE_TTL_MS: u64 = 10 * 60 * 1000;
+pub(crate) const WEBAPP_IDLE_SWEEP_INTERVAL_SECS: u64 = 60;
+
+/// Pure deterministic LRU + idle-TTL eviction planner for warm child WebView2 instances.
+///
+/// Rules:
+/// - `protected_label` (the currently active/visible WebApp) is NEVER evicted.
+/// - Any non-protected WebApp whose idle age `now_ms - last_used_ms >= idle_ttl_ms` is evicted.
+/// - If the remaining warm count still exceeds `max_warm`, the least-recently-used non-protected
+///   WebApps are evicted oldest-first (ties broken lexicographically by label) until `<= max_warm`.
+pub(crate) fn select_lru_eviction_victims(
+    last_used_ms: &HashMap<String, u64>,
+    protected_label: Option<&str>,
+    max_warm: usize,
+    now_ms: u64,
+    idle_ttl_ms: u64,
+) -> Vec<String> {
+    let mut victims: Vec<String> = Vec::new();
+    let mut survivors: Vec<(&String, u64)> = Vec::new();
+
+    for (label, &ts) in last_used_ms {
+        let is_protected = protected_label == Some(label.as_str());
+        if !is_protected && idle_ttl_ms > 0 && now_ms.saturating_sub(ts) >= idle_ttl_ms {
+            victims.push(label.clone());
+        } else {
+            survivors.push((label, ts));
+        }
+    }
+
+    if survivors.len() > max_warm {
+        let mut evictable: Vec<(&String, u64)> = survivors
+            .iter()
+            .copied()
+            .filter(|(label, _)| protected_label != Some(label.as_str()))
+            .collect();
+        evictable.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+
+        let excess = survivors.len() - max_warm;
+        for (label, _) in evictable.into_iter().take(excess) {
+            victims.push(label.clone());
+        }
+    }
+
+    victims.sort();
+    victims.dedup();
+    victims
+}
+
+async fn evict_lru_webapps_locked(
+    app: &AppHandle,
+    state: &AppState,
+    protected_label: Option<&str>,
+    now_ms: u64,
+) {
+    let victims = {
+        let map = state.webapp_last_used_ms.lock().await;
+        select_lru_eviction_victims(
+            &map,
+            protected_label,
+            MAX_WARM_WEBAPPS,
+            now_ms,
+            WEBAPP_IDLE_TTL_MS,
+        )
+    };
+    if victims.is_empty() {
+        return;
+    }
+
+    let mut urls = state.webapp_base_urls.lock().await;
+    let mut lru = state.webapp_last_used_ms.lock().await;
+    for label in victims {
+        if protected_label == Some(label.as_str()) {
+            continue;
+        }
+        urls.remove(&label);
+        lru.remove(&label);
+        if let Some(wv) = app.get_webview(&label) {
+            let _ = wv.close();
+        }
+    }
+}
+
+/// Periodic background sweeper called from `lib.rs` setup to auto-suspend idle hidden WebApps.
+pub(crate) async fn sweep_idle_webapps(app: &AppHandle, state: &AppState) {
+    let _op = state.webapp_op_lock.lock().await;
+    let active = state.webapp_active_label.lock().await.clone();
+    let now = chrono_now_ms().max(1) as u64;
+    evict_lru_webapps_locked(app, state, active.as_deref(), now).await;
+}
 
 pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -68,6 +161,9 @@ pub(crate) fn validate_web_url(raw: &str) -> Result<tauri::Url, String> {
 pub(crate) fn hide_all_webapp_children(app: &AppHandle) {
     if let Some(st) = app.try_state::<AppState>() {
         st.webapp_epoch.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut active) = st.webapp_active_label.try_lock() {
+            *active = None;
+        }
     }
     for (label, wv) in app.webviews() {
         if label.starts_with(WEBAPP_LABEL_PREFIX) {
@@ -114,6 +210,7 @@ pub(crate) async fn webapp_open(
     }
 
     if let Some(wv) = app.get_webview(&label) {
+        let now_ms = chrono_now_ms().max(1) as u64;
         let url_changed = {
             let mut urls = state.webapp_base_urls.lock().await;
             let changed = urls.get(&label).map(String::as_str) != Some(parsed_url_str.as_str());
@@ -134,6 +231,13 @@ pub(crate) async fn webapp_open(
             return Ok(());
         }
         wv.show().map_err(|e| e.to_string())?;
+        state
+            .webapp_last_used_ms
+            .lock()
+            .await
+            .insert(label.clone(), now_ms);
+        *state.webapp_active_label.lock().await = Some(label.clone());
+        evict_lru_webapps_locked(&app, &state, Some(&label), now_ms).await;
         return Ok(());
     }
 
@@ -230,18 +334,27 @@ pub(crate) async fn webapp_open(
         )
         .map_err(|e| format!("Không thể nhúng Web App: {e}"))?;
 
+    let now_ms = chrono_now_ms().max(1) as u64;
     state
         .webapp_base_urls
         .lock()
         .await
-        .insert(label, parsed_url_str);
+        .insert(label.clone(), parsed_url_str);
+    state
+        .webapp_last_used_ms
+        .lock()
+        .await
+        .insert(label.clone(), now_ms);
+    *state.webapp_active_label.lock().await = Some(label.clone());
 
     #[cfg(windows)]
     webapp_accounts::enable_webview2_password_autosave(&child_wv);
 
     if state.webapp_epoch.load(Ordering::SeqCst) != my_epoch {
         let _ = child_wv.hide();
+        *state.webapp_active_label.lock().await = None;
     }
+    evict_lru_webapps_locked(&app, &state, Some(&label), now_ms).await;
     Ok(())
 }
 
@@ -307,6 +420,7 @@ pub(crate) async fn webapp_account_fill(
 #[tauri::command]
 pub(crate) async fn webapp_set_bounds(
     app: AppHandle,
+    state: State<'_, AppState>,
     id: String,
     x: f64,
     y: f64,
@@ -320,6 +434,8 @@ pub(crate) async fn webapp_set_bounds(
             .map_err(|e| e.to_string())?;
         wv.set_size(LogicalSize::new(safe_w, safe_h))
             .map_err(|e| e.to_string())?;
+        let now_ms = chrono_now_ms().max(1) as u64;
+        state.webapp_last_used_ms.lock().await.insert(label, now_ms);
     }
     Ok(())
 }
@@ -328,6 +444,7 @@ pub(crate) async fn webapp_set_bounds(
 pub(crate) async fn webapp_hide_all(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.webapp_epoch.fetch_add(1, Ordering::SeqCst);
     let _op = state.webapp_op_lock.lock().await;
+    *state.webapp_active_label.lock().await = None;
     for (label, wv) in app.webviews() {
         if label.starts_with(WEBAPP_LABEL_PREFIX) {
             let _ = wv.hide();
@@ -345,6 +462,13 @@ pub(crate) async fn webapp_close(
     let _op = state.webapp_op_lock.lock().await;
     let label = webapp_label(&id);
     state.webapp_base_urls.lock().await.remove(&label);
+    state.webapp_last_used_ms.lock().await.remove(&label);
+    {
+        let mut active = state.webapp_active_label.lock().await;
+        if active.as_deref() == Some(label.as_str()) {
+            *active = None;
+        }
+    }
     if let Some(wv) = app.get_webview(&label) {
         state.webapp_epoch.fetch_add(1, Ordering::SeqCst);
         wv.close().map_err(|e| e.to_string())?;
@@ -365,6 +489,12 @@ pub(crate) async fn webapp_navigate(
     let Some(wv) = app.get_webview(&label) else {
         return Ok(());
     };
+    let now_ms = chrono_now_ms().max(1) as u64;
+    state
+        .webapp_last_used_ms
+        .lock()
+        .await
+        .insert(label, now_ms);
     match action.as_str() {
         "back" => {
             let _ = wv.eval("window.history.back()");
@@ -393,4 +523,62 @@ pub(crate) async fn open_external_url(url: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || file_dialog::open_url_with_shell(&target))
         .await
         .map_err(|e| format!("Không mở được trình duyệt: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webapp_lru_evicts_least_recently_used_above_capacity_and_protects_active() {
+        let mut lru = HashMap::new();
+        lru.insert("w1".to_string(), 1_000);
+        lru.insert("w2".to_string(), 2_000);
+        lru.insert("w3".to_string(), 3_000);
+
+        // At capacity (3 == MAX_WARM_WEBAPPS) with fresh timestamps -> evict nothing
+        assert!(select_lru_eviction_victims(&lru, Some("w3"), MAX_WARM_WEBAPPS, 4_000, WEBAPP_IDLE_TTL_MS).is_empty());
+
+        // Adding 4th webview -> evicts w1 (oldest)
+        lru.insert("w4".to_string(), 4_000);
+        assert_eq!(
+            select_lru_eviction_victims(&lru, Some("w4"), MAX_WARM_WEBAPPS, 4_000, WEBAPP_IDLE_TTL_MS),
+            vec!["w1".to_string()]
+        );
+
+        // Re-touching w1 makes w2 the LRU victim
+        lru.insert("w1".to_string(), 5_000);
+        assert_eq!(
+            select_lru_eviction_victims(&lru, Some("w4"), MAX_WARM_WEBAPPS, 5_000, WEBAPP_IDLE_TTL_MS),
+            vec!["w2".to_string()]
+        );
+
+        // Even if active webview has the oldest timestamp, it is NEVER evicted
+        lru.insert("w4".to_string(), 100);
+        let victims = select_lru_eviction_victims(&lru, Some("w4"), MAX_WARM_WEBAPPS, 5_000, WEBAPP_IDLE_TTL_MS);
+        assert!(!victims.contains(&"w4".to_string()));
+        assert_eq!(victims, vec!["w2".to_string()]);
+    }
+
+    #[test]
+    fn webapp_idle_ttl_auto_suspends_hidden_tabs_without_evicting_active() {
+        let mut lru = HashMap::new();
+        let t0 = 1_000_000u64;
+        lru.insert("active".to_string(), t0);
+        lru.insert("stale_1".to_string(), t0);
+        lru.insert("fresh".to_string(), t0 + WEBAPP_IDLE_TTL_MS - 10_000);
+
+        let now = t0 + WEBAPP_IDLE_TTL_MS + 1;
+        // `active` is protected even though it exceeded TTL; `stale_1` is suspended; `fresh` stays warm.
+        assert_eq!(
+            select_lru_eviction_victims(&lru, Some("active"), MAX_WARM_WEBAPPS, now, WEBAPP_IDLE_TTL_MS),
+            vec!["stale_1".to_string()]
+        );
+
+        // When no webview is active (user returned to Chat), both `active` and `stale_1` expire.
+        assert_eq!(
+            select_lru_eviction_victims(&lru, None, MAX_WARM_WEBAPPS, now, WEBAPP_IDLE_TTL_MS),
+            vec!["active".to_string(), "stale_1".to_string()]
+        );
+    }
 }

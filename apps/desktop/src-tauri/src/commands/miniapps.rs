@@ -30,12 +30,17 @@ use crate::file_dialog;
 use crate::miniapps::builtins::{
     get_builtin_miniapp, pack_builtin_miniapp, BUILTIN_MINIAPPS,
 };
-use crate::miniapps::drafts::{validate_draft_id, DraftWorkspace};
+use crate::miniapps::drafts::{validate_draft_file_map, validate_draft_id, DraftWorkspace};
 use crate::miniapps::drivers::{
     encode_zalo_approval_message, encode_zalo_event_message,
     parse_and_verify_zalo_approval_message, reduce_group_db_events, GroupAdminRoleSet,
     GroupDbEvent, GroupDbFilter, GroupDbOperation, GroupDbRecord, GroupStorageDriver,
     SharedFolderDriver, ZaloNativeDriver,
+};
+use crate::miniapps::hub_driver::{
+    has_hub_token, load_all_hub_tokens_by_origin, load_hub_token, save_hub_token,
+    validate_and_canonicalize_hub_url, HubClient, HubRealtimeManager, MiniAppHubChallengeDto,
+    MiniAppHubStatusDto, MiniAppHubTokenStatusDto, MiniAppHubVerifyResultDto,
 };
 use crate::miniapps::manifest::{
     validate_app_id, validate_relative_asset_path, MiniAppManifest, MiniAppPermission,
@@ -45,14 +50,19 @@ use crate::miniapps::net_proxy::{
     NetFetchRequest, NetProxyPolicyOptions, NET_PROXY_MAX_RESPONSE_BODY_BYTES,
 };
 use crate::miniapps::package::{
-    load_local_miniapp_package, parse_teza_app_zip_bytes, sha256_file,
-    unpack_teza_app_bytes_to_dir, verify_sha256_hex, MAX_PACKAGE_ARCHIVE_BYTES,
+    build_teza_app_zip_bytes, load_local_miniapp_package, parse_teza_app_zip_bytes, sha256_file,
+    unpack_teza_app_bytes_to_dir, verify_sha256_hex, PackedMiniApp, MAX_PACKAGE_ARCHIVE_BYTES,
 };
 use crate::miniapps::protocol::{
     build_strict_csp_header, inject_html_bootstrap, parse_teza_app_uri, resolve_mime_type,
     MiniAppProtocolResolver, MiniAppProtocolResponse, MiniAppProtocolRoute, MINIAPP_HTML_CSP,
 };
 use crate::miniapps::sdk_assets::SKILL_MD_CONTENT;
+use crate::miniapps::store_client::{
+    download_and_verify_store_package, evaluate_permission_escalation, fetch_store_catalog,
+    load_store_sources, save_store_sources, MiniAppStoreCatalogDto, MiniAppStoreSourceDto,
+    MiniAppStoreSourceInput, StoreFetchOptions,
+};
 use crate::runtime::{chrono_now_ms, clear_expired_session, expired_code, main_window_hwnd, AppState};
 
 const MAX_ACTIVE_SESSIONS: usize = 32;
@@ -156,6 +166,16 @@ pub struct MiniAppGroupOverviewDto {
     pub group_id: String,
     pub driver: MiniAppGroupDriverConfig,
     pub bindings: Vec<MiniAppGroupBindingDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiniAppStoreInstallResultDto {
+    pub app_id: String,
+    pub version: String,
+    pub sha256: String,
+    pub scope: String,
+    pub installed_personal: bool,
+    pub group_binding: Option<MiniAppGroupBindingDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +290,7 @@ pub struct MiniAppActiveSession {
 }
 
 pub struct MiniAppManager {
+    data_dir: PathBuf,
     storage_dir: PathBuf,
     installed_dir: PathBuf,
     packages_dir: PathBuf,
@@ -277,6 +298,7 @@ pub struct MiniAppManager {
     resolver: MiniAppProtocolResolver,
     sessions: std::sync::Mutex<HashMap<String, MiniAppActiveSession>>,
     zalo_native_cache: Arc<ZaloNativeDriver>,
+    hub_realtime: HubRealtimeManager,
 }
 
 impl MiniAppManager {
@@ -287,6 +309,7 @@ impl MiniAppManager {
         let drafts = DraftWorkspace::from_data_dir(data_dir);
         let resolver = MiniAppProtocolResolver::new(&installed_dir, drafts.clone());
         Self {
+            data_dir: data_dir.to_path_buf(),
             storage_dir,
             installed_dir,
             packages_dir,
@@ -294,7 +317,42 @@ impl MiniAppManager {
             resolver,
             sessions: std::sync::Mutex::new(HashMap::new()),
             zalo_native_cache: Arc::new(ZaloNativeDriver::new()),
+            hub_realtime: HubRealtimeManager::new(),
         }
+    }
+
+    pub(crate) fn ensure_hub_realtime(
+        &self,
+        app: &AppHandle,
+        group_id: &str,
+        hub_url: &str,
+        relay: RelayConfig,
+    ) {
+        let Ok(Some(token)) = load_hub_token(&self.data_dir, hub_url) else {
+            return;
+        };
+        let app_for_emit = app.clone();
+        let _ = self.hub_realtime.ensure_subscribed(
+            group_id,
+            hub_url,
+            token,
+            relay,
+            Arc::new(move |ev| {
+                let _ = app_for_emit.emit("miniapp://group-updated", &ev);
+            }),
+        );
+    }
+
+    pub(crate) fn unsubscribe_hub_group(&self, group_id: &str) {
+        self.hub_realtime.unsubscribe_group(group_id);
+    }
+
+    pub(crate) fn disconnect_hub_url(&self, canonical_hub_url: &str) {
+        self.hub_realtime.disconnect_hub_url(canonical_hub_url);
+    }
+
+    pub(crate) fn stop_all_hub_realtime(&self) {
+        self.hub_realtime.stop_all();
     }
 
     #[allow(dead_code)]
@@ -386,6 +444,8 @@ impl MiniAppManager {
     pub fn clear_all_sessions(&self) {
         let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         map.clear();
+        drop(map);
+        self.hub_realtime.stop_all();
     }
 
     fn find_matching_session_for_route(
@@ -1168,6 +1228,7 @@ pub(crate) async fn miniapp_set_permission(
 
 #[tauri::command]
 pub(crate) async fn miniapp_open_session(
+    app: AppHandle,
     state: State<'_, AppState>,
     app_id: String,
     thread_id: Option<String>,
@@ -1335,12 +1396,9 @@ pub(crate) async fn miniapp_open_session(
                 Some(Arc::new(files)),
                 url,
             )
-        } else if let Some((manifest, builtin_sha, _)) = find_builtin_seed(&clean_app_id) {
-            if !verify_sha256_hex(&builtin_sha, &binding.sha256) {
-                return Err(format!(
-                    "Mã SHA-256 của Mini App dựng sẵn '{clean_app_id}' không khớp bản duyệt nhóm."
-                ));
-            }
+        } else if let Some((manifest, _, _)) = find_builtin_seed(&clean_app_id)
+            .filter(|(_, builtin_sha, _)| verify_sha256_hex(builtin_sha, &binding.sha256))
+        {
             let url = format!(
                 "{origin}/builtin/{}/{}?sid={session_id}",
                 manifest.id, manifest.entry
@@ -1373,11 +1431,48 @@ pub(crate) async fn miniapp_open_session(
                 Some(Arc::new(files)),
                 url,
             )
+        } else if driver_cfg.driver_kind == MINIAPP_DRIVER_HUB
+            && !driver_cfg.hub_url.trim().is_empty()
+        {
+            let relay = state.relay_cfg.lock().await.clone();
+            let hub_client = HubClient::from_data_dir(&state.paths.root, &driver_cfg.hub_url, relay)
+                .map_err(|e| e.to_string())?;
+            let (packed, archive_bytes) = hub_client
+                .download_group_app(&gid, &binding.app_id, &binding.version, &binding.sha256)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Ok(cache_path) =
+                state
+                    .miniapps
+                    .group_package_path(&gid, &binding.app_id, &binding.version)
+            {
+                let _ = tokio::task::spawn_blocking(move || {
+                    write_bytes_atomic(&cache_path, &archive_bytes)
+                })
+                .await;
+            }
+            let url = format!(
+                "{origin}/app/{}/{}?sid={session_id}",
+                packed.manifest.id, packed.manifest.entry
+            );
+            (
+                packed.manifest,
+                MiniAppSessionRouteKind::GroupPackage,
+                Some(Arc::new(packed.files)),
+                url,
+            )
         } else {
             return Err(format!(
                 "Không tìm thấy gói tệp cho Mini App nhóm '{clean_app_id}'."
             ));
         };
+
+        if driver_cfg.driver_kind == MINIAPP_DRIVER_HUB && !driver_cfg.hub_url.trim().is_empty() {
+            let relay = state.relay_cfg.lock().await.clone();
+            state
+                .miniapps
+                .ensure_hub_realtime(&app, &gid, &driver_cfg.hub_url, relay);
+        }
 
         let active = MiniAppActiveSession {
             session_id: session_id.clone(),
@@ -1409,51 +1504,61 @@ pub(crate) async fn miniapp_open_session(
         });
     }
 
-    // Case 3: Builtin Personal/Standalone Mini App
-    if let Some((manifest, _, _)) = find_builtin_seed(&clean_app_id) {
-        if !want_sandbox {
-            let store = state.store.lock().await;
-            if let Some(row) = store
-                .get_miniapp_install(&clean_app_id)
-                .map_err(|e| e.to_string())?
-            {
-                if !row.enabled {
-                    return Err(format!("Mini App '{}' đang bị tắt.", manifest.name));
+    // Case 3: Builtin Personal/Standalone Mini App (unless superseded by a Store/local upgrade)
+    let has_non_builtin_override = {
+        let store = state.store.lock().await;
+        store
+            .get_miniapp_install(&clean_app_id)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.source != "builtin")
+    };
+    if !has_non_builtin_override {
+        if let Some((manifest, _, _)) = find_builtin_seed(&clean_app_id) {
+            if !want_sandbox {
+                let store = state.store.lock().await;
+                if let Some(row) = store
+                    .get_miniapp_install(&clean_app_id)
+                    .map_err(|e| e.to_string())?
+                {
+                    if !row.enabled {
+                        return Err(format!("Mini App '{}' đang bị tắt.", manifest.name));
+                    }
                 }
             }
+            let entry_url = format!(
+                "{origin}/builtin/{}/{}?sid={session_id}",
+                manifest.id, manifest.entry
+            );
+            let active = MiniAppActiveSession {
+                session_id: session_id.clone(),
+                app_id: manifest.id.clone(),
+                thread_id: clean_thread_id.clone(),
+                group_id: None,
+                channel_token: channel_token.clone(),
+                is_draft_preview: false,
+                is_sandbox_preview: want_sandbox,
+                draft_id: None,
+                manifest: manifest.clone(),
+                route_kind: MiniAppSessionRouteKind::Builtin,
+                package_files: None,
+                created_at_ms: chrono_now_ms(),
+                sandbox_local_kv: HashMap::new(),
+                sandbox_group_db: HashMap::new(),
+            };
+            state.miniapps.register_session(active);
+            return Ok(MiniAppSessionDto {
+                session_id,
+                app_id: manifest.id.clone(),
+                entry_url,
+                channel_token,
+                is_sandbox_preview: want_sandbox,
+                draft_id: None,
+                thread_id: clean_thread_id,
+                group_id: None,
+                manifest,
+            });
         }
-        let entry_url = format!(
-            "{origin}/builtin/{}/{}?sid={session_id}",
-            manifest.id, manifest.entry
-        );
-        let active = MiniAppActiveSession {
-            session_id: session_id.clone(),
-            app_id: manifest.id.clone(),
-            thread_id: clean_thread_id.clone(),
-            group_id: None,
-            channel_token: channel_token.clone(),
-            is_draft_preview: false,
-            is_sandbox_preview: want_sandbox,
-            draft_id: None,
-            manifest: manifest.clone(),
-            route_kind: MiniAppSessionRouteKind::Builtin,
-            package_files: None,
-            created_at_ms: chrono_now_ms(),
-            sandbox_local_kv: HashMap::new(),
-            sandbox_group_db: HashMap::new(),
-        };
-        state.miniapps.register_session(active);
-        return Ok(MiniAppSessionDto {
-            session_id,
-            app_id: manifest.id.clone(),
-            entry_url,
-            channel_token,
-            is_sandbox_preview: want_sandbox,
-            draft_id: None,
-            thread_id: clean_thread_id,
-            group_id: None,
-            manifest,
-        });
     }
 
     // Case 4: Installed Local / AI Draft / Store Mini App (verify SHA-256 tamper lock!)
@@ -2285,6 +2390,7 @@ pub(crate) async fn miniapp_export_skill_md(
 
 #[tauri::command]
 pub(crate) async fn miniapp_group_list(
+    app: AppHandle,
     state: State<'_, AppState>,
     group_id: String,
 ) -> Result<MiniAppGroupOverviewDto, String> {
@@ -2304,15 +2410,92 @@ pub(crate) async fn miniapp_group_list(
             .unwrap_or_default()
     };
 
-    let (driver, records) = {
+    let driver = {
         let store = state.store.lock().await;
-        let driver = store
+        store
             .get_or_default_miniapp_group_driver(&gid)
-            .map_err(|e| e.to_string())?;
-        let records = store
+            .map_err(|e| e.to_string())?
+    };
+
+    if driver.driver_kind == MINIAPP_DRIVER_HUB && !driver.hub_url.trim().is_empty() {
+        let relay = state.relay_cfg.lock().await.clone();
+        state
+            .miniapps
+            .ensure_hub_realtime(&app, &gid, &driver.hub_url, relay.clone());
+        if let Ok(hub_client) = HubClient::from_data_dir(&state.paths.root, &driver.hub_url, relay)
+        {
+            if hub_client.has_token() {
+                if let Ok(remote_apps) = hub_client.list_group_apps(&gid).await {
+                    let remote_keys: std::collections::HashSet<(String, String)> = remote_apps
+                        .iter()
+                        .map(|i| (i.app_id.clone(), i.version.clone()))
+                        .collect();
+                    let mut removed_app_ids = Vec::new();
+                    {
+                        let store = state.store.lock().await;
+                        if let Ok(local_rows) = store.list_miniapp_group_bindings(&gid, None) {
+                            for local in local_rows {
+                                if !remote_keys
+                                    .contains(&(local.app_id.clone(), local.version.clone()))
+                                    && store
+                                        .delete_miniapp_group_binding(
+                                            &gid,
+                                            &local.app_id,
+                                            &local.version,
+                                        )
+                                        .unwrap_or(false)
+                                {
+                                    removed_app_ids.push(local.app_id);
+                                }
+                            }
+                        }
+                        for item in remote_apps {
+                            let existing = store
+                                .get_miniapp_group_binding(&gid, &item.app_id, &item.version)
+                                .ok()
+                                .flatten();
+                            // Never overwrite an already-approved local binding with a conflicting SHA-256.
+                            if let Some(ref ex) = existing {
+                                if ex.status == MINIAPP_BINDING_APPROVED
+                                    && !verify_sha256_hex(&ex.sha256, &item.sha256)
+                                {
+                                    continue;
+                                }
+                            }
+                            let existing_pkg_path = existing
+                                .as_ref()
+                                .filter(|ex| verify_sha256_hex(&ex.sha256, &item.sha256))
+                                .map(|ex| ex.package_path.clone())
+                                .unwrap_or_default();
+                            let _ = store.upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+                                group_id: gid.clone(),
+                                app_id: item.app_id,
+                                version: item.version,
+                                sha256: item.sha256,
+                                status: item.status,
+                                submitted_by: item.submitted_by,
+                                approved_by: item.approved_by,
+                                reject_reason: item.reject_reason,
+                                manifest_json: item.manifest_json,
+                                package_path: existing_pkg_path,
+                                created_at: item.created_at,
+                                updated_at: item.updated_at,
+                            });
+                        }
+                    }
+                    for removed_aid in removed_app_ids {
+                        state.miniapps.close_sessions_for_group_app(&gid, &removed_aid);
+                    }
+                }
+            }
+        }
+    }
+
+    let records = {
+        let store = state.store.lock().await;
+        store
             .list_miniapp_group_bindings(&gid, None)
-            .map_err(|e| e.to_string())?;
-        (driver, records)
+            .map_err(|e| e.to_string())?
     };
 
     let bindings = records
@@ -2329,6 +2512,7 @@ pub(crate) async fn miniapp_group_list(
 
 #[tauri::command]
 pub(crate) async fn miniapp_group_set_driver(
+    app: AppHandle,
     state: State<'_, AppState>,
     group_id: String,
     driver_kind: String,
@@ -2345,7 +2529,7 @@ pub(crate) async fn miniapp_group_set_driver(
         .map(str::trim)
         .unwrap_or("")
         .to_string();
-    let hub = hub_url.as_deref().map(str::trim).unwrap_or("").to_string();
+    let mut hub = hub_url.as_deref().map(str::trim).unwrap_or("").to_string();
 
     // Fail-closed: MUST verify caller is group creator or deputy admin
     let (_, my_uid, _, admins, _) = resolve_group_context(&state, &gid).await;
@@ -2357,22 +2541,32 @@ pub(crate) async fn miniapp_group_set_driver(
         validate_shared_folder_path(&folder)?;
     }
     if kind == MINIAPP_DRIVER_HUB && !hub.is_empty() {
-        let lower = hub.to_ascii_lowercase();
-        if !lower.starts_with("http://") && !lower.starts_with("https://") {
-            return Err("URL Teza Hub phải bắt đầu bằng http:// hoặc https://".into());
-        }
+        let (canonical, _) =
+            validate_and_canonicalize_hub_url(&hub).map_err(|e| e.to_string())?;
+        hub = canonical;
     }
 
-    let store = state.store.lock().await;
-    store
-        .set_miniapp_group_driver(&MiniAppGroupDriverConfig {
-            group_id: gid,
-            driver_kind: kind.to_string(),
-            shared_folder_path: folder,
-            hub_url: hub,
-            updated_at: chrono_now_ms(),
-        })
-        .map_err(|e| e.to_string())
+    let saved = {
+        let store = state.store.lock().await;
+        store
+            .set_miniapp_group_driver(&MiniAppGroupDriverConfig {
+                group_id: gid.clone(),
+                driver_kind: kind.to_string(),
+                shared_folder_path: folder,
+                hub_url: hub.clone(),
+                updated_at: chrono_now_ms(),
+            })
+            .map_err(|e| e.to_string())?
+    };
+
+    if kind == MINIAPP_DRIVER_HUB && !hub.is_empty() {
+        let relay = state.relay_cfg.lock().await.clone();
+        state.miniapps.ensure_hub_realtime(&app, &gid, &hub, relay);
+    } else {
+        state.miniapps.unsubscribe_hub_group(&gid);
+    }
+
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -2438,6 +2632,34 @@ pub(crate) async fn miniapp_group_submit_local(
             .map_err(|e| e.to_string())?
     };
 
+    let now = chrono_now_ms();
+    let mut effective_status = if is_admin {
+        MINIAPP_BINDING_APPROVED.to_string()
+    } else {
+        MINIAPP_BINDING_PENDING.to_string()
+    };
+    let mut effective_approved_by = if is_admin {
+        actor_uid.clone()
+    } else {
+        String::new()
+    };
+
+    if driver.driver_kind == MINIAPP_DRIVER_HUB && !driver.hub_url.trim().is_empty() {
+        let relay = state.relay_cfg.lock().await.clone();
+        let hub_client =
+            HubClient::from_data_dir(&state.paths.root, &driver.hub_url, relay.clone())
+                .map_err(|e| e.to_string())?;
+        let remote = hub_client
+            .submit_group_app(&gid, &archive_bytes, &packed.sha256)
+            .await
+            .map_err(|e| e.to_string())?;
+        effective_status = remote.status;
+        effective_approved_by = remote.approved_by;
+        state
+            .miniapps
+            .ensure_hub_realtime(&app, &gid, &driver.hub_url, relay);
+    }
+
     let pkg_path =
         state
             .miniapps
@@ -2448,7 +2670,6 @@ pub(crate) async fn miniapp_group_submit_local(
         .await
         .map_err(|e| e.to_string())??;
 
-    let now = chrono_now_ms();
     if driver.driver_kind == MINIAPP_DRIVER_SHARED_FOLDER
         && !driver.shared_folder_path.trim().is_empty()
     {
@@ -2477,16 +2698,6 @@ pub(crate) async fn miniapp_group_submit_local(
 
     let manifest_json = serde_json::to_string(&packed.manifest)
         .map_err(|e| format!("Không tuần tự hóa được manifest.json: {e}"))?;
-    let status = if is_admin {
-        MINIAPP_BINDING_APPROVED
-    } else {
-        MINIAPP_BINDING_PENDING
-    };
-    let approved_by = if is_admin {
-        actor_uid.clone()
-    } else {
-        String::new()
-    };
 
     let saved = {
         let store = state.store.lock().await;
@@ -2496,9 +2707,9 @@ pub(crate) async fn miniapp_group_submit_local(
                 app_id: packed.manifest.id.clone(),
                 version: packed.manifest.version.clone(),
                 sha256: packed.sha256.clone(),
-                status: status.to_string(),
+                status: effective_status,
                 submitted_by: actor_uid.clone(),
-                approved_by,
+                approved_by: effective_approved_by,
                 reject_reason: String::new(),
                 manifest_json,
                 package_path: pkg_path.to_string_lossy().into_owned(),
@@ -2566,12 +2777,12 @@ pub(crate) async fn miniapp_group_install_builtin(
     };
 
     // Only owner/admin can immediately activate; members submit to Pending queue.
-    let status = if is_admin {
-        MINIAPP_BINDING_APPROVED
+    let mut status = if is_admin {
+        MINIAPP_BINDING_APPROVED.to_string()
     } else {
-        MINIAPP_BINDING_PENDING
+        MINIAPP_BINDING_PENDING.to_string()
     };
-    let approved_by = if is_admin {
+    let mut approved_by = if is_admin {
         actor_uid.clone()
     } else {
         String::new()
@@ -2579,12 +2790,36 @@ pub(crate) async fn miniapp_group_install_builtin(
 
     let driver = {
         let store = state.store.lock().await;
+        ensure_group_binding_submission_allowed(
+            &store,
+            &gid,
+            &packed.manifest.id,
+            &packed.manifest.version,
+            &packed.sha256,
+            is_admin,
+        )?;
         store
             .get_or_default_miniapp_group_driver(&gid)
             .map_err(|e| e.to_string())?
     };
 
     let now = chrono_now_ms();
+    if driver.driver_kind == MINIAPP_DRIVER_HUB && !driver.hub_url.trim().is_empty() {
+        let relay = state.relay_cfg.lock().await.clone();
+        let hub_client =
+            HubClient::from_data_dir(&state.paths.root, &driver.hub_url, relay.clone())
+                .map_err(|e| e.to_string())?;
+        let remote = hub_client
+            .submit_group_app(&gid, &archive_bytes, &packed.sha256)
+            .await
+            .map_err(|e| e.to_string())?;
+        status = remote.status;
+        approved_by = remote.approved_by;
+        state
+            .miniapps
+            .ensure_hub_realtime(&app, &gid, &driver.hub_url, relay);
+    }
+
     if driver.driver_kind == MINIAPP_DRIVER_SHARED_FOLDER
         && !driver.shared_folder_path.trim().is_empty()
     {
@@ -2761,6 +2996,20 @@ pub(crate) async fn miniapp_group_review(
             .map_err(|e| e.to_string())??;
         }
 
+        if driver.driver_kind == MINIAPP_DRIVER_HUB && !driver.hub_url.trim().is_empty() {
+            let relay = state.relay_cfg.lock().await.clone();
+            let hub_client =
+                HubClient::from_data_dir(&state.paths.root, &driver.hub_url, relay.clone())
+                    .map_err(|e| e.to_string())?;
+            hub_client
+                .review_group_app(&gid, &aid, &ver, &expected_sha, true, None)
+                .await
+                .map_err(|e| e.to_string())?;
+            state
+                .miniapps
+                .ensure_hub_realtime(&app, &gid, &driver.hub_url, relay);
+        }
+
         let rec = {
             let store = state.store.lock().await;
             store
@@ -2787,6 +3036,22 @@ pub(crate) async fn miniapp_group_review(
         rec
     } else {
         ensure_group_binding_reject_allowed(&existing)?;
+        if driver.driver_kind == MINIAPP_DRIVER_HUB && !driver.hub_url.trim().is_empty() {
+            let relay = state.relay_cfg.lock().await.clone();
+            let hub_client = HubClient::from_data_dir(&state.paths.root, &driver.hub_url, relay)
+                .map_err(|e| e.to_string())?;
+            hub_client
+                .review_group_app(
+                    &gid,
+                    &aid,
+                    &ver,
+                    &expected_sha,
+                    false,
+                    reject_reason.as_deref(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         state.miniapps.close_sessions_for_group_app(&gid, &aid);
         let store = state.store.lock().await;
         store
@@ -2815,6 +3080,22 @@ pub(crate) async fn miniapp_group_remove(
     let (_, my_uid, _, admins, _) = resolve_group_context(&state, &gid).await;
     if !admins.is_admin(&my_uid) {
         return Err("Chỉ Trưởng nhóm hoặc Phó nhóm mới có quyền gỡ Mini App khỏi nhóm.".into());
+    }
+
+    let driver = {
+        let store = state.store.lock().await;
+        store
+            .get_or_default_miniapp_group_driver(&gid)
+            .map_err(|e| e.to_string())?
+    };
+    if driver.driver_kind == MINIAPP_DRIVER_HUB && !driver.hub_url.trim().is_empty() {
+        let relay = state.relay_cfg.lock().await.clone();
+        let hub_client = HubClient::from_data_dir(&state.paths.root, &driver.hub_url, relay)
+            .map_err(|e| e.to_string())?;
+        hub_client
+            .delete_group_app(&gid, &aid, version.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
     }
 
     state.miniapps.close_sessions_for_group_app(&gid, &aid);
@@ -3250,15 +3531,108 @@ async fn handle_group_db_rpc(
 
         MINIAPP_DRIVER_HUB => {
             if driver_cfg.hub_url.trim().is_empty() {
-                Ok(MiniAppRpcResponseDto::err(
+                return Ok(MiniAppRpcResponseDto::err(
                     "HUB_NOT_CONFIGURED",
-                    "Chưa cấu hình URL máy chủ Teza Hub cho nhóm này (sẽ hỗ trợ realtime ở Pha 4).",
-                ))
-            } else {
-                Ok(MiniAppRpcResponseDto::err(
-                    "HUB_DRIVER_PENDING_PHASE4",
-                    "Teza Hub Driver sẽ được kết nối ở Pha 4; hiện tại vui lòng dùng Zalo-Native hoặc Thư mục dùng chung.",
-                ))
+                    "Chưa cấu hình URL máy chủ Teza Hub cho nhóm này.",
+                ));
+            }
+            let relay = state.relay_cfg.lock().await.clone();
+            state
+                .miniapps
+                .ensure_hub_realtime(app, &gid, &driver_cfg.hub_url, relay.clone());
+            let hub_client =
+                match HubClient::from_data_dir(&state.paths.root, &driver_cfg.hub_url, relay) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return Ok(MiniAppRpcResponseDto::err("HUB_CONFIG_ERROR", err.to_string()));
+                    }
+                };
+            match method {
+                "groupDb.put" | "groupDb:put" => {
+                    let record_id = params
+                        .get("recordId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if record_id.is_empty() {
+                        return Ok(MiniAppRpcResponseDto::err(
+                            "INVALID_PARAMS",
+                            "Thiếu tham số recordId.",
+                        ));
+                    }
+                    let payload = params.get("payload").cloned().unwrap_or(Value::Null);
+                    match hub_client
+                        .group_db_put(&gid, &session.app_id, collection, record_id, &payload)
+                        .await
+                    {
+                        Ok(rec) => Ok(MiniAppRpcResponseDto::ok(
+                            serde_json::to_value(rec).unwrap_or(Value::Null),
+                        )),
+                        Err(err) => Ok(MiniAppRpcResponseDto::err("HUB_DB_ERROR", err.to_string())),
+                    }
+                }
+                "groupDb.get" | "groupDb:get" => {
+                    let record_id = params
+                        .get("recordId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if record_id.is_empty() {
+                        return Ok(MiniAppRpcResponseDto::err(
+                            "INVALID_PARAMS",
+                            "Thiếu tham số recordId.",
+                        ));
+                    }
+                    match hub_client
+                        .group_db_get(&gid, &session.app_id, collection, record_id)
+                        .await
+                    {
+                        Ok(rec) => Ok(MiniAppRpcResponseDto::ok(
+                            serde_json::to_value(rec).unwrap_or(Value::Null),
+                        )),
+                        Err(err) => Ok(MiniAppRpcResponseDto::err("HUB_DB_ERROR", err.to_string())),
+                    }
+                }
+                "groupDb.list" | "groupDb:list" => {
+                    let filter: GroupDbFilter = params
+                        .get("filter")
+                        .filter(|v| !v.is_null())
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    match hub_client
+                        .group_db_list(&gid, &session.app_id, collection, &filter)
+                        .await
+                    {
+                        Ok(list) => Ok(MiniAppRpcResponseDto::ok(
+                            serde_json::to_value(list).unwrap_or_else(|_| json!([])),
+                        )),
+                        Err(err) => Ok(MiniAppRpcResponseDto::err("HUB_DB_ERROR", err.to_string())),
+                    }
+                }
+                "groupDb.delete" | "groupDb:delete" => {
+                    let record_id = params
+                        .get("recordId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if record_id.is_empty() {
+                        return Ok(MiniAppRpcResponseDto::err(
+                            "INVALID_PARAMS",
+                            "Thiếu tham số recordId.",
+                        ));
+                    }
+                    match hub_client
+                        .group_db_delete(&gid, &session.app_id, collection, record_id)
+                        .await
+                    {
+                        Ok(deleted) => Ok(MiniAppRpcResponseDto::ok(Value::Bool(deleted))),
+                        Err(err) => Ok(MiniAppRpcResponseDto::err("HUB_DB_ERROR", err.to_string())),
+                    }
+                }
+                _ => Ok(MiniAppRpcResponseDto::err(
+                    "UNSUPPORTED_METHOD",
+                    format!("Phương thức groupDb không hỗ trợ: {method}"),
+                )),
             }
         }
 
@@ -3714,6 +4088,648 @@ fn ensure_group_binding_reject_allowed(
     Ok(())
 }
 
+// ============================================================================
+// Phase 3 (Teza Store), Phase 4 (Hub Setup/Challenge) & Phase 5 (Template API)
+// ============================================================================
+
+/// Collects currently installed personal/built-in manifests keyed by `app_id`
+/// for Store update & permission-escalation checks.
+fn collect_installed_manifests(store: &MessageStore) -> HashMap<String, MiniAppManifest> {
+    let mut map = HashMap::new();
+    for seed in cached_builtin_seeds() {
+        map.insert(seed.app_id.clone(), seed.manifest.clone());
+    }
+    if let Ok(rows) = store.list_miniapp_installs() {
+        for row in rows {
+            if let Ok(m) = MiniAppManifest::parse_and_validate(&row.manifest_json) {
+                map.insert(row.app_id, m);
+            }
+        }
+    }
+    map
+}
+
+/// Validates a map of No-Code / Template source files with `validate_draft_file_map`
+/// and packs them into a deterministic, verified `.teza-app` archive.
+pub(crate) fn validate_and_pack_template_files(
+    files: &HashMap<String, String>,
+) -> Result<(PackedMiniApp, Vec<u8>), String> {
+    if files.is_empty() {
+        return Err("Danh sách tệp Mini App không được để trống.".into());
+    }
+    if files.len() > crate::miniapps::package::MAX_PACKAGE_FILES {
+        return Err(format!(
+            "Số lượng tệp vượt quá giới hạn tối đa {}.",
+            crate::miniapps::package::MAX_PACKAGE_FILES
+        ));
+    }
+
+    let mut byte_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut total_bytes: usize = 0;
+    for (raw_path, content) in files {
+        let norm = validate_relative_asset_path(raw_path).map_err(|e| e.to_string())?;
+        if byte_map.contains_key(&norm) {
+            return Err(format!("Đường dẫn tệp bị trùng lặp sau khi chuẩn hóa: '{norm}'"));
+        }
+        total_bytes = total_bytes.saturating_add(content.len());
+        if total_bytes > MAX_PACKAGE_ARCHIVE_BYTES as usize {
+            return Err("Tổng dung lượng tệp Mini App vượt quá giới hạn tối đa 10 MB.".into());
+        }
+        byte_map.insert(norm, content.as_bytes().to_vec());
+    }
+
+    let report = validate_draft_file_map("template-builder", &byte_map);
+    if !report.valid || !report.errors.is_empty() {
+        let errs = report
+            .errors
+            .iter()
+            .take(5)
+            .map(|e| format!("[{}] {}: {}", e.code, e.file, e.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!("Mã nguồn Mini App không đạt kiểm định bảo mật: {errs}"));
+    }
+
+    let raw_manifest_bytes = byte_map
+        .get("manifest.json")
+        .ok_or_else(|| "Thiếu tệp bắt buộc manifest.json.".to_string())?;
+    let raw_manifest = std::str::from_utf8(raw_manifest_bytes)
+        .map_err(|_| "manifest.json phải mã hóa UTF-8 hợp lệ.".to_string())?;
+    let _manifest = MiniAppManifest::parse_and_validate(raw_manifest).map_err(|e| e.to_string())?;
+
+    let archive_bytes = build_teza_app_zip_bytes(&byte_map).map_err(|e| e.to_string())?;
+    let packed = parse_teza_app_zip_bytes(&archive_bytes).map_err(|e| e.to_string())?;
+    Ok((packed, archive_bytes))
+}
+
+/// Shared install/group-submit routine used by `miniapp_store_install` and `miniapp_create_from_files`,
+/// enforcing scope checks, P0-1 SHA-256 immutability, and full Hub/SharedFolder/ZaloNative routing.
+async fn install_or_submit_verified_package(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    packed: PackedMiniApp,
+    archive_bytes: Vec<u8>,
+    install_source: &str,
+    target_group_id: Option<String>,
+) -> Result<MiniAppStoreInstallResultDto, String> {
+    let clean_gid = target_group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if let Some(gid) = clean_gid {
+        if !packed.manifest.scope.supports_group() {
+            return Err(
+                "Mini App cài vào nhóm phải khai báo scope là \"group\" hoặc \"both\" trong manifest.json."
+                    .into(),
+            );
+        }
+        let (_, my_uid, my_name, admins, _) = resolve_group_context(state, &gid).await;
+        let is_admin = admins.is_admin(&my_uid);
+        let actor_uid = if my_uid.is_empty() {
+            "local_user".to_string()
+        } else {
+            my_uid.clone()
+        };
+
+        // P0-1: Check approved binding SHA-256 immutability BEFORE touching disk, NAS, or Hub!
+        let driver = {
+            let store = state.store.lock().await;
+            ensure_group_binding_submission_allowed(
+                &store,
+                &gid,
+                &packed.manifest.id,
+                &packed.manifest.version,
+                &packed.sha256,
+                is_admin,
+            )?;
+            store
+                .get_or_default_miniapp_group_driver(&gid)
+                .map_err(|e| e.to_string())?
+        };
+
+        let now = chrono_now_ms();
+        let mut effective_status = if is_admin {
+            MINIAPP_BINDING_APPROVED.to_string()
+        } else {
+            MINIAPP_BINDING_PENDING.to_string()
+        };
+        let mut effective_approved_by = if is_admin {
+            actor_uid.clone()
+        } else {
+            String::new()
+        };
+
+        if driver.driver_kind == MINIAPP_DRIVER_HUB && !driver.hub_url.trim().is_empty() {
+            let relay = state.relay_cfg.lock().await.clone();
+            let hub_client =
+                HubClient::from_data_dir(&state.paths.root, &driver.hub_url, relay.clone())
+                    .map_err(|e| e.to_string())?;
+            let remote = hub_client
+                .submit_group_app(&gid, &archive_bytes, &packed.sha256)
+                .await
+                .map_err(|e| e.to_string())?;
+            effective_status = remote.status;
+            effective_approved_by = remote.approved_by;
+            state
+                .miniapps
+                .ensure_hub_realtime(app, &gid, &driver.hub_url, relay);
+        }
+
+        let pkg_path = state.miniapps.group_package_path(
+            &gid,
+            &packed.manifest.id,
+            &packed.manifest.version,
+        )?;
+        let pkg_path_clone = pkg_path.clone();
+        let archive_clone = archive_bytes.clone();
+        tokio::task::spawn_blocking(move || write_bytes_atomic(&pkg_path_clone, &archive_clone))
+            .await
+            .map_err(|e| e.to_string())??;
+
+        if driver.driver_kind == MINIAPP_DRIVER_SHARED_FOLDER
+            && !driver.shared_folder_path.trim().is_empty()
+        {
+            let shared_path = driver.shared_folder_path.clone();
+            let gid_c = gid.clone();
+            let actor_c = actor_uid.clone();
+            let admins_c = admins.clone();
+            let app_id_c = packed.manifest.id.clone();
+            let ver_c = packed.manifest.version.clone();
+            let sha_c = packed.sha256.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let drv = SharedFolderDriver::new(&shared_path);
+                drv.submit_pending_package(&gid_c, &archive_bytes, &actor_c, now)
+                    .map_err(|e| e.to_string())?;
+                if is_admin {
+                    drv.approve_pending_package(
+                        &gid_c, &app_id_c, &ver_c, &sha_c, &actor_c, &admins_c, now,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+
+        let manifest_json = serde_json::to_string(&packed.manifest)
+            .map_err(|e| format!("Không tuần tự hóa được manifest.json: {e}"))?;
+        let saved = {
+            let store = state.store.lock().await;
+            store
+                .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+                    group_id: gid.clone(),
+                    app_id: packed.manifest.id.clone(),
+                    version: packed.manifest.version.clone(),
+                    sha256: packed.sha256.clone(),
+                    status: effective_status,
+                    submitted_by: actor_uid,
+                    approved_by: effective_approved_by,
+                    reject_reason: String::new(),
+                    manifest_json,
+                    package_path: pkg_path.to_string_lossy().into_owned(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .map_err(|e| e.to_string())?
+        };
+
+        if is_admin && driver.driver_kind == MINIAPP_DRIVER_ZALO_NATIVE {
+            let _ = post_and_pin_zalo_approval(
+                app,
+                state,
+                &gid,
+                &packed.manifest.id,
+                &packed.manifest.version,
+                &packed.sha256,
+                Some(&packed.manifest.name),
+            )
+            .await;
+        }
+
+        let scope = packed.manifest.scope.as_str().to_string();
+        let binding_dto = MiniAppGroupBindingDto {
+            group_id: saved.group_id,
+            app_id: saved.app_id.clone(),
+            version: saved.version.clone(),
+            sha256: saved.sha256.clone(),
+            status: saved.status,
+            submitted_by: saved.submitted_by,
+            submitted_by_name: Some(if my_name.trim().is_empty() {
+                "Bạn".to_string()
+            } else {
+                my_name
+            }),
+            approved_by: saved.approved_by,
+            reject_reason: saved.reject_reason,
+            manifest: packed.manifest,
+            package_path: Some(saved.package_path),
+            created_at: saved.created_at,
+            updated_at: saved.updated_at,
+        };
+
+        return Ok(MiniAppStoreInstallResultDto {
+            app_id: saved.app_id,
+            version: saved.version,
+            sha256: saved.sha256,
+            scope,
+            installed_personal: false,
+            group_binding: Some(binding_dto),
+        });
+    }
+
+    // Personal installation
+    if !packed.manifest.scope.supports_personal() {
+        return Err(
+            "Mini App này chỉ hỗ trợ chạy trong nhóm (scope=\"group\"); hãy chọn một nhóm để cài đặt."
+                .into(),
+        );
+    }
+
+    let app_id = packed.manifest.id.clone();
+    let version = packed.manifest.version.clone();
+    let sha256 = packed.sha256.clone();
+    let scope = packed.manifest.scope.as_str().to_string();
+    let manifest_json = serde_json::to_string(&packed.manifest)
+        .map_err(|e| format!("Không tuần tự hóa được manifest.json: {e}"))?;
+
+    let pkg_path = state.miniapps.personal_package_path(&app_id)?;
+    let install_dir = state.miniapps.installed_app_dir(&app_id)?;
+    let sha_c = sha256.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        write_bytes_atomic(&pkg_path, &archive_bytes)?;
+        unpack_teza_app_bytes_to_dir(&archive_bytes, &install_dir, Some(&sha_c))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    state.miniapps.close_sessions_for_app(&app_id);
+    let now = chrono_now_ms();
+    {
+        let store = state.store.lock().await;
+        store
+            .upsert_miniapp_install(&MiniAppInstallRecord {
+                app_id: app_id.clone(),
+                version: version.clone(),
+                sha256: sha256.clone(),
+                scope: scope.clone(),
+                source: install_source.to_string(),
+                manifest_json,
+                enabled: true,
+                installed_at: now,
+                updated_at: now,
+            })
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(MiniAppStoreInstallResultDto {
+        app_id,
+        version,
+        sha256,
+        scope,
+        installed_personal: true,
+        group_binding: None,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_store_list_sources(
+    state: State<'_, AppState>,
+) -> Result<Vec<MiniAppStoreSourceDto>, String> {
+    let root = state.paths.root.clone();
+    tokio::task::spawn_blocking(move || load_store_sources(&root))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_store_save_sources(
+    state: State<'_, AppState>,
+    sources: Vec<MiniAppStoreSourceInput>,
+) -> Result<Vec<MiniAppStoreSourceDto>, String> {
+    let root = state.paths.root.clone();
+    tokio::task::spawn_blocking(move || {
+        save_store_sources(&root, sources, StoreFetchOptions::default()).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_store_fetch_catalog(
+    state: State<'_, AppState>,
+    source_id: Option<String>,
+) -> Result<MiniAppStoreCatalogDto, String> {
+    let root = state.paths.root.clone();
+    let (sources, tokens_by_origin) = tokio::task::spawn_blocking(move || {
+        (
+            load_store_sources(&root),
+            load_all_hub_tokens_by_origin(&root),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let installed_manifests = {
+        let store = state.store.lock().await;
+        collect_installed_manifests(&store)
+    };
+    let relay = state.relay_cfg.lock().await.clone();
+
+    Ok(fetch_store_catalog(
+        &sources,
+        source_id.as_deref(),
+        &installed_manifests,
+        &relay,
+        &tokens_by_origin,
+        StoreFetchOptions::default(),
+    )
+    .await)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn miniapp_store_install(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+    app_id: String,
+    version: String,
+    target_group_id: Option<String>,
+    approve_permission_escalation: Option<bool>,
+) -> Result<MiniAppStoreInstallResultDto, String> {
+    let clean_source_id = source_id.trim().to_string();
+    let clean_app_id = app_id.trim().to_string();
+    let clean_version = version.trim().to_string();
+    if clean_source_id.is_empty() || clean_app_id.is_empty() || clean_version.is_empty() {
+        return Err("Thiếu thông tin source_id, app_id hoặc version.".into());
+    }
+    validate_app_id(&clean_app_id).map_err(|e| e.to_string())?;
+
+    let root = state.paths.root.clone();
+    let (sources, tokens_by_origin) = tokio::task::spawn_blocking(move || {
+        (
+            load_store_sources(&root),
+            load_all_hub_tokens_by_origin(&root),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let source = sources
+        .iter()
+        .find(|s| s.id == clean_source_id && s.enabled)
+        .cloned()
+        .ok_or_else(|| format!("Không tìm thấy nguồn Store đang bật '{clean_source_id}'."))?;
+
+    let installed_manifests = {
+        let store = state.store.lock().await;
+        collect_installed_manifests(&store)
+    };
+    let relay = state.relay_cfg.lock().await.clone();
+
+    let catalog = fetch_store_catalog(
+        std::slice::from_ref(&source),
+        Some(&source.id),
+        &installed_manifests,
+        &relay,
+        &tokens_by_origin,
+        StoreFetchOptions::default(),
+    )
+    .await;
+
+    let item = catalog
+        .items
+        .into_iter()
+        .find(|i| i.app_id == clean_app_id && i.version == clean_version)
+        .ok_or_else(|| {
+            format!(
+                "Không tìm thấy Mini App '{}@{}' trên nguồn Store '{}'.",
+                clean_app_id, clean_version, source.name
+            )
+        })?;
+
+    let bearer_token = crate::miniapps::manifest::parse_http_url(&source.url)
+        .ok()
+        .and_then(|p| {
+            let key = format!("{}://{}:{}", p.scheme, p.host, p.effective_port());
+            tokens_by_origin.get(&key).cloned()
+        });
+
+    let (packed, archive_bytes) = download_and_verify_store_package(
+        &source,
+        &item,
+        &relay,
+        bearer_token.as_deref(),
+        StoreFetchOptions::default(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Permission escalation check against existing personal install or existing approved group binding.
+    let clean_gid = target_group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let existing_manifest: Option<MiniAppManifest> = if let Some(ref gid) = clean_gid {
+        let store = state.store.lock().await;
+        store
+            .list_miniapp_group_bindings(gid, Some(MINIAPP_BINDING_APPROVED))
+            .ok()
+            .and_then(|rows| {
+                rows.into_iter()
+                    .filter(|r| r.app_id == packed.manifest.id)
+                    .max_by_key(|r| r.updated_at)
+                    .and_then(|r| MiniAppManifest::parse_and_validate(&r.manifest_json).ok())
+            })
+    } else {
+        installed_manifests.get(&packed.manifest.id).cloned()
+    };
+
+    ensure_store_permission_escalation_approved(
+        existing_manifest.as_ref(),
+        &packed.manifest,
+        approve_permission_escalation,
+    )?;
+
+    let install_source = if item.is_builtin { "builtin" } else { "store" };
+    install_or_submit_verified_package(
+        &app,
+        &state,
+        packed,
+        archive_bytes,
+        install_source,
+        clean_gid,
+    )
+    .await
+}
+
+fn ensure_store_permission_escalation_approved(
+    existing_manifest: Option<&MiniAppManifest>,
+    candidate_manifest: &MiniAppManifest,
+    approve_permission_escalation: Option<bool>,
+) -> Result<(), String> {
+    let escalation = evaluate_permission_escalation(existing_manifest, candidate_manifest);
+    if escalation.requires_permission_reapproval && approve_permission_escalation != Some(true) {
+        let mut details = Vec::new();
+        if !escalation.added_permissions.is_empty() {
+            details.push(format!(
+                "quyền nhạy cảm mới: {}",
+                escalation.added_permissions.join(", ")
+            ));
+        }
+        if !escalation.added_network_allowlist.is_empty() {
+            details.push(format!(
+                "tên miền mạng mới: {}",
+                escalation.added_network_allowlist.join(", ")
+            ));
+        }
+        return Err(format!(
+            "PERMISSION_ESCALATION_REQUIRED: Phiên bản {}@{} yêu cầu xác nhận bổ sung ({}).",
+            candidate_manifest.id,
+            candidate_manifest.version,
+            details.join("; ")
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_hub_save_token(
+    state: State<'_, AppState>,
+    hub_url: String,
+    token: String,
+) -> Result<MiniAppHubTokenStatusDto, String> {
+    let root = state.paths.root.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        save_hub_token(&root, &hub_url, &token).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    // Disconnect any active WS streams using the previous token (or cleared token) for this Hub URL.
+    state.miniapps.disconnect_hub_url(&res.hub_url);
+    Ok(res)
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_hub_status(
+    state: State<'_, AppState>,
+    hub_url: String,
+) -> Result<MiniAppHubStatusDto, String> {
+    let root = state.paths.root.clone();
+    let url_trimmed = hub_url.trim().to_string();
+    let relay = state.relay_cfg.lock().await.clone();
+    let has_tok = {
+        let r = root.clone();
+        let u = url_trimmed.clone();
+        tokio::task::spawn_blocking(move || has_hub_token(&r, &u))
+            .await
+            .unwrap_or(false)
+    };
+    let client = match HubClient::from_data_dir(&root, &url_trimmed, relay) {
+        Ok(c) => c,
+        Err(err) => {
+            return Ok(MiniAppHubStatusDto {
+                hub_url: url_trimmed,
+                has_token: has_tok,
+                reachable: false,
+                auth_mode: None,
+                e2ee_required: None,
+                error: Some(err.to_string()),
+            });
+        }
+    };
+    Ok(client.health_status().await)
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_hub_start_challenge(
+    state: State<'_, AppState>,
+    hub_url: String,
+    group_id: String,
+) -> Result<MiniAppHubChallengeDto, String> {
+    let gid = group_id.trim().to_string();
+    if gid.is_empty() {
+        return Err("group_id không được để trống.".into());
+    }
+    let (_, my_uid, _, admins, _) = resolve_group_context(&state, &gid).await;
+    if !admins.is_admin(&my_uid) {
+        return Err("Chỉ Trưởng nhóm hoặc Phó nhóm mới có thể tạo mã xác minh quyền Hub.".into());
+    }
+    let relay = state.relay_cfg.lock().await.clone();
+    let client =
+        HubClient::from_data_dir(&state.paths.root, &hub_url, relay).map_err(|e| e.to_string())?;
+    client
+        .start_challenge(&gid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_hub_verify_challenge(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hub_url: String,
+    group_id: String,
+    challenge_code: String,
+) -> Result<MiniAppHubVerifyResultDto, String> {
+    let gid = group_id.trim().to_string();
+    if gid.is_empty() {
+        return Err("group_id không được để trống.".into());
+    }
+    let (_, my_uid, _, admins, _) = resolve_group_context(&state, &gid).await;
+    if !admins.is_admin(&my_uid) {
+        return Err("Chỉ Trưởng nhóm hoặc Phó nhóm mới có thể xác minh quyền Hub cho nhóm.".into());
+    }
+    let relay = state.relay_cfg.lock().await.clone();
+    let client = HubClient::from_data_dir(&state.paths.root, &hub_url, relay.clone())
+        .map_err(|e| e.to_string())?;
+    let owner_uid = if !admins.creator_id.trim().is_empty() {
+        admins.creator_id.as_str()
+    } else {
+        my_uid.as_str()
+    };
+    let result = client
+        .verify_challenge(&gid, &challenge_code, Some(owner_uid), &admins.admin_ids, None)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if result.verified {
+        state
+            .miniapps
+            .ensure_hub_realtime(&app, &gid, client.canonical_url(), relay);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_create_from_files(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    files: HashMap<String, String>,
+    target_group_id: Option<String>,
+) -> Result<MiniAppStoreInstallResultDto, String> {
+    let (packed, archive_bytes) =
+        tokio::task::spawn_blocking(move || validate_and_pack_template_files(&files))
+            .await
+            .map_err(|e| e.to_string())??;
+
+    install_or_submit_verified_package(
+        &app,
+        &state,
+        packed,
+        archive_bytes,
+        "template",
+        target_group_id,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4075,5 +5091,178 @@ mod tests {
         assert_eq!(evil_js.status, 404);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn template_builder_create_from_files_packs_valid_and_rejects_unsafe_sources() {
+        let valid_manifest = r#"{
+            "schemaVersion": 1,
+            "id": "vn.teza.nocode-lunch",
+            "name": "Đặt cơm trưa nhóm",
+            "version": "1.0.0",
+            "author": "No-Code Builder",
+            "description": "Mẫu đặt cơm trưa",
+            "scope": "group",
+            "placements": ["side-panel", "full"],
+            "entry": "index.html",
+            "icon": "icon.svg",
+            "permissions": ["theme:read", "group:info", "group:db", "ui:export_csv"],
+            "networkAllowlist": []
+        }"#;
+        let valid_html = r#"<!doctype html><html><head><link rel="stylesheet" href="teza-app://_sdk/teza-ui.css"></head><body><div id="root"></div><script src="app.js" defer></script></body></html>"#;
+        let valid_js = "Teza.group.getInfo().then(function(){ return Teza.groupDb.list('orders'); });";
+        let valid_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#2563EB"/></svg>"##;
+
+        let mut ok_files = HashMap::new();
+        ok_files.insert("manifest.json".into(), valid_manifest.into());
+        ok_files.insert("index.html".into(), valid_html.into());
+        ok_files.insert("app.js".into(), valid_js.into());
+        ok_files.insert("icon.svg".into(), valid_svg.into());
+
+        let (packed1, bytes1) = validate_and_pack_template_files(&ok_files).unwrap();
+        let (packed2, bytes2) = validate_and_pack_template_files(&ok_files).unwrap();
+        assert_eq!(packed1.manifest.id, "vn.teza.nocode-lunch");
+        assert_eq!(packed1.sha256, packed2.sha256);
+        assert_eq!(bytes1, bytes2);
+
+        // External CDN script rejected
+        let mut cdn_files = ok_files.clone();
+        cdn_files.insert(
+            "index.html".into(),
+            r#"<!doctype html><html><head><script src="https://cdn.evil.com/x.js"></script></head><body></body></html>"#.into(),
+        );
+        assert!(validate_and_pack_template_files(&cdn_files).is_err());
+
+        // Raw fetch() rejected
+        let mut raw_fetch_files = ok_files.clone();
+        raw_fetch_files.insert("app.js".into(), "fetch('https://evil.com');".into());
+        assert!(validate_and_pack_template_files(&raw_fetch_files).is_err());
+
+        // window.__TAURI__ rejected
+        let mut tauri_files = ok_files.clone();
+        tauri_files.insert("app.js".into(), "window.__TAURI__.invoke('x');".into());
+        assert!(validate_and_pack_template_files(&tauri_files).is_err());
+
+        // Path traversal rejected
+        let mut trav_files = ok_files.clone();
+        trav_files.insert("../escape.js".into(), "console.log(1);".into());
+        assert!(validate_and_pack_template_files(&trav_files).is_err());
+
+        // Forbidden executable extension rejected
+        let mut exe_files = ok_files.clone();
+        exe_files.insert("payload.exe".into(), "MZ".into());
+        assert!(validate_and_pack_template_files(&exe_files).is_err());
+
+        // P0-1 immutability: once packed1 is approved in a group, a modified template with same id@version
+        // (different SHA-256) MUST be rejected before touching disk/Hub/NAS, even for admins.
+        let root = temp_dir("template-p0-1");
+        let store = MessageStore::open(&root.join("history.db")).unwrap();
+        store
+            .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+                group_id: "g_tpl".into(),
+                app_id: packed1.manifest.id.clone(),
+                version: packed1.manifest.version.clone(),
+                sha256: packed1.sha256.clone(),
+                status: MINIAPP_BINDING_APPROVED.into(),
+                submitted_by: "u_admin".into(),
+                approved_by: "u_admin".into(),
+                reject_reason: String::new(),
+                manifest_json: serde_json::to_string(&packed1.manifest).unwrap(),
+                package_path: String::new(),
+                created_at: 1000,
+                updated_at: 1000,
+            })
+            .unwrap();
+
+        let mut modified_files = ok_files.clone();
+        modified_files.insert(
+            "app.js".into(),
+            "Teza.group.getInfo().then(function(){ return Teza.groupDb.list('orders_v2'); });".into(),
+        );
+        let (packed_mod, _) = validate_and_pack_template_files(&modified_files).unwrap();
+        assert_ne!(packed_mod.sha256, packed1.sha256);
+        assert!(ensure_group_binding_submission_allowed(
+            &store,
+            "g_tpl",
+            &packed_mod.manifest.id,
+            &packed_mod.manifest.version,
+            &packed_mod.sha256,
+            true
+        )
+        .is_err());
+        assert!(ensure_group_binding_submission_allowed(
+            &store,
+            "g_tpl",
+            &packed1.manifest.id,
+            &packed1.manifest.version,
+            &packed1.sha256,
+            false
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn store_permission_escalation_guard_blocks_silent_upgrades_until_explicit_approval() {
+        let base = MiniAppManifest::parse_and_validate(
+            r#"{
+                "schemaVersion": 1,
+                "id": "vn.teza.guard-test",
+                "name": "Guard Test",
+                "version": "1.0.0",
+                "scope": "personal",
+                "placements": ["side-panel"],
+                "entry": "index.html",
+                "permissions": ["theme:read", "storage:local"],
+                "networkAllowlist": []
+            }"#,
+        )
+        .unwrap();
+        let benign_upgrade = MiniAppManifest::parse_and_validate(
+            r#"{
+                "schemaVersion": 1,
+                "id": "vn.teza.guard-test",
+                "name": "Guard Test",
+                "version": "1.1.0",
+                "scope": "personal",
+                "placements": ["side-panel"],
+                "entry": "index.html",
+                "permissions": ["theme:read", "storage:local", "ui:toast"],
+                "networkAllowlist": []
+            }"#,
+        )
+        .unwrap();
+        let escalated = MiniAppManifest::parse_and_validate(
+            r#"{
+                "schemaVersion": 1,
+                "id": "vn.teza.guard-test",
+                "name": "Guard Test",
+                "version": "2.0.0",
+                "scope": "personal",
+                "placements": ["side-panel"],
+                "entry": "index.html",
+                "permissions": ["theme:read", "storage:local", "net:fetch"],
+                "networkAllowlist": ["https://api.example.com"]
+            }"#,
+        )
+        .unwrap();
+
+        // Non-sensitive upgrade passes without explicit confirmation
+        assert!(ensure_store_permission_escalation_approved(Some(&base), &benign_upgrade, None).is_ok());
+
+        // Escalated upgrade MUST fail with PERMISSION_ESCALATION_REQUIRED when None or Some(false)
+        let err_none =
+            ensure_store_permission_escalation_approved(Some(&base), &escalated, None).unwrap_err();
+        assert!(err_none.starts_with("PERMISSION_ESCALATION_REQUIRED:"));
+        assert!(
+            ensure_store_permission_escalation_approved(Some(&base), &escalated, Some(false))
+                .is_err()
+        );
+
+        // Explicit approval allows upgrade
+        assert!(
+            ensure_store_permission_escalation_approved(Some(&base), &escalated, Some(true))
+                .is_ok()
+        );
     }
 }

@@ -179,6 +179,8 @@ pub fn run() {
         webapp_op_lock: Arc::new(Mutex::new(())),
         webapp_epoch: Arc::new(AtomicU64::new(0)),
         webapp_base_urls: Arc::new(Mutex::new(HashMap::new())),
+        webapp_last_used_ms: Arc::new(Mutex::new(HashMap::new())),
+        webapp_active_label: Arc::new(Mutex::new(None)),
         webapp_last_popup_ms: Arc::new(AtomicU64::new(0)),
         webapp_accounts: Arc::new(Mutex::new(webapp_accounts)),
         recent_saved_files: Arc::new(Mutex::new(VecDeque::new())),
@@ -445,9 +447,34 @@ pub fn run() {
             commands::miniapps::miniapp_group_install_builtin,
             commands::miniapps::miniapp_group_review,
             commands::miniapps::miniapp_group_remove,
+            commands::miniapps::miniapp_store_list_sources,
+            commands::miniapps::miniapp_store_save_sources,
+            commands::miniapps::miniapp_store_fetch_catalog,
+            commands::miniapps::miniapp_store_install,
+            commands::miniapps::miniapp_hub_save_token,
+            commands::miniapps::miniapp_hub_status,
+            commands::miniapps::miniapp_hub_start_challenge,
+            commands::miniapps::miniapp_hub_verify_challenge,
+            commands::miniapps::miniapp_create_from_files,
         ])
         .setup(move |app| {
             let _ = app.get_window("main");
+            // Periodic WebView2 LRU idle sweeper (suspends hidden WebApps idle >= 10 minutes).
+            {
+                let app_sweeper = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                        commands::webapp::WEBAPP_IDLE_SWEEP_INTERVAL_SECS,
+                    ));
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        if let Some(st) = app_sweeper.try_state::<AppState>() {
+                            commands::webapp::sweep_idle_webapps(&app_sweeper, &st).await;
+                        }
+                    }
+                });
+            }
             // Defer non-critical startup disk scrub & secondary servers off the first-paint critical path.
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(1500)).await;

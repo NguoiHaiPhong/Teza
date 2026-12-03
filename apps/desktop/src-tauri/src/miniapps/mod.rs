@@ -8,11 +8,13 @@
 pub mod builtins;
 pub mod drafts;
 pub mod drivers;
+pub mod hub_driver;
 pub mod manifest;
 pub mod net_proxy;
 pub mod package;
 pub mod protocol;
 pub mod sdk_assets;
+pub mod store_client;
 
 #[allow(unused_imports)]
 pub use builtins::{

@@ -15,6 +15,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+minisign-verify = "0.3"
 png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,9 +26,14 @@ tauri-plugin-process = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 tokio = { version = "1", features = ["fs", "io-util", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 teza-call = { path = "../../../crates/teza-call" }
 teza-video = { path = "../../../crates/teza-video" }
 zalo-core = { path = "../../../crates/zalo-core" }
+
+[dev-dependencies]
+ring = "0.17"
+teza-hub = { path = "../../../crates/teza-hub" }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
