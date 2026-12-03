@@ -21,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://teza-media.localhost https://teza-media.localhost teza-media: blob: data:; img-src 'self' data: blob: https: http://teza-media.localhost teza-media:; media-src 'self' data: blob: https: http://teza-media.localhost teza-media:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://teza-media.localhost https://teza-media.localhost teza-media: blob: data:; img-src 'self' data: blob: https: http://teza-media.localhost teza-media:; media-src 'self' data: blob: https: http://teza-media.localhost teza-media:; frame-src http://teza-app.localhost https://teza-app.localhost teza-app:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     }
   },
   "bundle": {

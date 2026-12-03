@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+pub use reqwest;
 use reqwest::{Client, ClientBuilder, Proxy, Url};
 use rustls::pki_types::ServerName;
 use rustls::RootCertStore;

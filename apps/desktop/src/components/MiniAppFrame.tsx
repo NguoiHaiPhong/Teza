@@ -173,7 +173,7 @@ export function MiniAppFrame({
       }
 
       void bridge
-        .miniappRpc(sessionId, method, params)
+        .miniappRpc(sessionId, method, params, channelToken)
         .then((res) => {
           if (
             !res.ok &&

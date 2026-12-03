@@ -41,6 +41,7 @@ pub(crate) use commands::media::{
     infer_mime_from_filename_and_bytes, open_media_vault_with_fallback,
     record_approved_attachment_path,
 };
+pub(crate) use commands::miniapps::{handle_teza_app_protocol, MiniAppManager};
 pub(crate) use commands::sync::{spawn_gdrive_background_sync_loop, GDriveRuntime};
 pub(crate) use commands::webapp::hide_all_webapp_children;
 pub(crate) use runtime::{
@@ -110,6 +111,7 @@ pub fn run() {
     let scheduler = scheduler::SchedulerHandle::new();
     let local_api = Arc::new(local_api::LocalApiManager::new(&paths));
     let mcp_bridge = Arc::new(mcp_bridge::TezaMcpBridge::new(paths.clone()));
+    let miniapps = Arc::new(MiniAppManager::new(&paths.root));
     let sess_arc = Arc::new(Mutex::new(session));
     let store_arc = Arc::new(Mutex::new(store));
     let store_reader_arc = Arc::new(RwLock::new(Arc::new(store_reader)));
@@ -193,6 +195,7 @@ pub fn run() {
         antigravity_installing: Arc::new(AtomicBool::new(false)),
         local_api,
         mcp_bridge,
+        miniapps,
     };
 
     let builder = tauri::Builder::default();
@@ -210,6 +213,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol("teza-media", handle_teza_media_protocol)
+        .register_asynchronous_uri_scheme_protocol("teza-app", handle_teza_app_protocol)
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             commands::chat::app_bootstrap_snapshot,
@@ -425,6 +429,22 @@ pub fn run() {
             commands::settings::local_api_delete_client,
             commands::settings::local_api_list_audit_logs,
             commands::settings::local_api_clear_audit_logs,
+            commands::miniapps::miniapp_list_installed,
+            commands::miniapps::miniapp_install_local,
+            commands::miniapps::miniapp_uninstall,
+            commands::miniapps::miniapp_set_enabled,
+            commands::miniapps::miniapp_list_permissions,
+            commands::miniapps::miniapp_set_permission,
+            commands::miniapps::miniapp_open_session,
+            commands::miniapps::miniapp_close_session,
+            commands::miniapps::miniapp_rpc,
+            commands::miniapps::miniapp_export_skill_md,
+            commands::miniapps::miniapp_group_list,
+            commands::miniapps::miniapp_group_set_driver,
+            commands::miniapps::miniapp_group_submit_local,
+            commands::miniapps::miniapp_group_install_builtin,
+            commands::miniapps::miniapp_group_review,
+            commands::miniapps::miniapp_group_remove,
         ])
         .setup(move |app| {
             let _ = app.get_window("main");

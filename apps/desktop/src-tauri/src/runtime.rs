@@ -121,6 +121,7 @@ pub struct AppState {
     pub antigravity_installing: Arc<AtomicBool>,
     pub local_api: Arc<local_api::LocalApiManager>,
     pub mcp_bridge: Arc<mcp_bridge::TezaMcpBridge>,
+    pub miniapps: Arc<crate::commands::miniapps::MiniAppManager>,
 }
 
 impl std::ops::Deref for AppState {
@@ -480,6 +481,7 @@ pub(crate) async fn clear_expired_session(
         cancel_all_ai_tokens(&st.ai_cancel_tokens).await;
         cancel_all_upload_flags(&st.upload_cancel_flags).await;
         st.mcp_bridge.reset_for_logout().await;
+        st.miniapps.clear_all_sessions();
         st.zeroclaw_acp.shutdown_all().await;
         st.antigravity_acp.shutdown_all().await;
         st.call_mgr.teardown_for_session(Some(app), sess_arc).await;

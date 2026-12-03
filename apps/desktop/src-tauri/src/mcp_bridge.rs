@@ -39,6 +39,14 @@ use tokio::sync::{oneshot, watch, Mutex, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::file_dialog;
+use crate::miniapps::builtins::{get_builtin_miniapp, BUILTIN_MINIAPPS};
+use crate::miniapps::drafts::DraftWorkspace;
+use crate::miniapps::drivers::{
+    encode_zalo_approval_message, GroupAdminRoleSet, SharedFolderDriver,
+};
+use crate::miniapps::manifest::MiniAppPermission;
+use crate::miniapps::package::{load_miniapp_from_dir, unpack_teza_app_bytes_to_dir};
+use crate::miniapps::sdk_assets::SDK_SPEC_MARKDOWN;
 use crate::scheduler::SchedulerHandle;
 use zalo_core::ai::{
     local_iso_date_and_hhmm, managed_ai_workspace_dir, sanitize_obsidian_vault_path,
@@ -55,7 +63,9 @@ use zalo_core::data_dir::StoragePaths;
 use zalo_core::media_vault::{constant_time_eq, generate_protocol_token, MediaVault};
 use zalo_core::session::{Session, SessionError};
 use zalo_core::store::{
-    MessageStore, NewScheduledMessageInput, MEDIA_LOCAL_STATE_LOCAL,
+    MessageStore, MiniAppGroupBindingRecord, MiniAppInstallRecord, NewScheduledMessageInput,
+    MEDIA_LOCAL_STATE_LOCAL, MINIAPP_BINDING_APPROVED, MINIAPP_BINDING_PENDING,
+    MINIAPP_DRIVER_SHARED_FOLDER, MINIAPP_DRIVER_ZALO_NATIVE,
 };
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -131,6 +141,17 @@ const OBSIDIAN_TOOLS: [&str; 4] = [
     "obsidian_read_note",
     "obsidian_write_note",
     "obsidian_append_daily_note",
+];
+
+const MINIAPP_DEV_TOOLS: [&str; 8] = [
+    "miniapp_get_sdk_spec",
+    "miniapp_list_drafts",
+    "miniapp_read_draft_file",
+    "miniapp_write_draft_file",
+    "miniapp_validate_draft",
+    "miniapp_preview_draft",
+    "miniapp_pack_and_install",
+    "miniapp_submit_to_group",
 ];
 
 // ============================================================================
@@ -343,10 +364,16 @@ impl McpApprovalManager {
         risk.eq_ignore_ascii_case("high")
             || matches!(
                 tool_name,
-                "leave_group" | "kick_group_member" | "kick_member"
+                "leave_group"
+                    | "kick_group_member"
+                    | "kick_member"
+                    | "miniapp_pack_and_install"
+                    | "miniapp_submit_to_group"
             )
             || grant_key.ends_with(":leave_group")
             || grant_key.ends_with(":kick_group_member")
+            || grant_key.starts_with("miniapp_pack_and_install")
+            || grant_key.starts_with("miniapp_submit_to_group")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1240,6 +1267,9 @@ pub fn exposed_tool_names_for_config(cfg: &AiConfig) -> Vec<String> {
     if !sanitize_obsidian_vault_path(&cfg.obsidian_vault_path).is_empty() {
         out.extend(OBSIDIAN_TOOLS.iter().map(|s| (*s).to_string()));
     }
+    if cfg.allow_miniapp_builder {
+        out.extend(MINIAPP_DEV_TOOLS.iter().map(|s| (*s).to_string()));
+    }
     out
 }
 
@@ -1254,6 +1284,9 @@ fn tool_category(tool_name: &str) -> &'static str {
 fn is_tool_exposed_for_config(tool_name: &str, cfg: &AiConfig) -> bool {
     if OBSIDIAN_TOOLS.contains(&tool_name) {
         return !sanitize_obsidian_vault_path(&cfg.obsidian_vault_path).is_empty();
+    }
+    if MINIAPP_DEV_TOOLS.contains(&tool_name) {
+        return cfg.allow_miniapp_builder;
     }
     is_tool_exposed(tool_name, cfg.teza_access_level, cfg.system_access_level)
 }
@@ -1635,6 +1668,86 @@ fn build_tool_schema(name: &str) -> Value {
                     "date": { "type": "string", "description": "Optional date in YYYY-MM-DD format; defaults to local today." }
                 },
                 "required": ["content"]
+            }),
+        ),
+        // ---- Group E: Teza Mini App Builder Tools (when allow_miniapp_builder == true) ----
+        "miniapp_get_sdk_spec" => (
+            "Return the authoritative Teza Mini Apps v1 manifest schema, window.Teza.* SDK reference, offline teza-ui.css classes, strict CSP rules, and golden templates (Personal & Group).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "section": { "type": "string", "enum": ["all", "sdk", "css", "manifest", "templates"] }
+                }
+            }),
+        ),
+        "miniapp_list_drafts" => (
+            "List Mini App draft projects inside the isolated <data_dir>/ai_workspace/miniapps/ sandbox directory.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        ),
+        "miniapp_read_draft_file" => (
+            "Read a UTF-8 source file from a Mini App draft workspace (<draft_id>/<path>).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "draft_id": { "type": "string", "description": "Draft folder slug (lowercase letters, digits, '-' or '_')." },
+                    "path": { "type": "string", "description": "Relative file path inside the draft (e.g. 'manifest.json', 'index.html', 'app.js')." }
+                },
+                "required": ["draft_id", "path"]
+            }),
+        ),
+        "miniapp_write_draft_file" => (
+            "Create or update a source file inside the isolated Mini App draft workspace (<data_dir>/ai_workspace/miniapps/<draft_id>/<path>).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "draft_id": { "type": "string", "description": "Draft folder slug (lowercase letters, digits, '-' or '_')." },
+                    "path": { "type": "string", "description": "Relative path inside draft (e.g. 'manifest.json', 'index.html', 'app.js', 'style.css', 'icon.svg')." },
+                    "content": { "type": "string", "description": "UTF-8 file contents to write." }
+                },
+                "required": ["draft_id", "path", "content"]
+            }),
+        ),
+        "miniapp_validate_draft" => (
+            "Run Teza's static security & manifest linter on a Mini App draft (checks manifest.json schema, permissions, external CDN links, forbidden __TAURI__/parent/eval/raw fetch usage, and file size caps).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "draft_id": { "type": "string", "description": "Draft folder slug to validate." }
+                },
+                "required": ["draft_id"]
+            }),
+        ),
+        "miniapp_preview_draft" => (
+            "Open a validated Mini App draft directly in Teza's MiniApp Side Panel in isolated Sandbox Preview mode so the user can test it interactively.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "draft_id": { "type": "string", "description": "Validated draft folder slug to preview." },
+                    "thread_id": { "type": "string", "description": "Optional conversation ID context for preview." },
+                    "group_id": { "type": "string", "description": "Optional group ID context when previewing a group Mini App." }
+                },
+                "required": ["draft_id"]
+            }),
+        ),
+        "miniapp_pack_and_install" => (
+            "Validate, pack a draft into a .teza-app archive (with SHA-256), and install it as a personal Mini App. ALWAYS requires explicit 1-click user approval showing permissions and networkAllowlist.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "draft_id": { "type": "string", "description": "Validated draft folder slug to pack and install." }
+                },
+                "required": ["draft_id"]
+            }),
+        ),
+        "miniapp_submit_to_group" => (
+            "Validate, pack a draft into a .teza-app archive (with SHA-256), and submit it to a Zalo group (activates for Group Owner/Admin, enters Pending review queue for Members). ALWAYS requires explicit 1-click user approval.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "draft_id": { "type": "string", "description": "Validated draft folder slug to pack and submit." },
+                    "group_id": { "type": "string", "description": "Target Zalo group thread ID." }
+                },
+                "required": ["draft_id", "group_id"]
             }),
         ),
         _ => (
@@ -2800,6 +2913,38 @@ async fn execute_mcp_tool_call(tool_name: &str, args: Value, ctx: &McpServerCont
         "obsidian_write_note" => tool_obsidian_write_note(&args, &cfg, &session_id, ctx).await,
         "obsidian_append_daily_note" => {
             tool_obsidian_append_daily_note(&args, &cfg, &session_id, ctx).await
+        }
+
+        // ---- Teza Mini App Builder Tools (`allow_miniapp_builder == true`) ----
+        "miniapp_get_sdk_spec" => wrap_auto(
+            tool_miniapp_get_sdk_spec(&args, ctx).await,
+            "Đọc tài liệu SDK Mini App",
+        ),
+        "miniapp_list_drafts" => wrap_auto(
+            tool_miniapp_list_drafts(ctx).await,
+            "Liệt kê bản nháp Mini App",
+        ),
+        "miniapp_read_draft_file" => wrap_auto(
+            tool_miniapp_read_draft_file(&args, ctx).await,
+            "Đọc tệp bản nháp Mini App",
+        ),
+        "miniapp_write_draft_file" => wrap_auto(
+            tool_miniapp_write_draft_file(&args, ctx).await,
+            "Ghi tệp bản nháp Mini App",
+        ),
+        "miniapp_validate_draft" => wrap_auto(
+            tool_miniapp_validate_draft(&args, ctx).await,
+            "Kiểm định bản nháp Mini App",
+        ),
+        "miniapp_preview_draft" => wrap_auto(
+            tool_miniapp_preview_draft(&args, ctx).await,
+            "Mở xem trước Sandbox Mini App",
+        ),
+        "miniapp_pack_and_install" => {
+            tool_miniapp_pack_and_install(&args, &session_id, ctx).await
+        }
+        "miniapp_submit_to_group" => {
+            tool_miniapp_submit_to_group(&args, &session_id, ctx).await
         }
 
         _ => Err((
@@ -6343,6 +6488,627 @@ async fn tool_obsidian_append_daily_note(
 }
 
 // ============================================================================
+// Teza Mini App Builder MCP Tools (`MINIAPP_DEV_TOOLS`, `allow_miniapp_builder`)
+// ============================================================================
+
+async fn tool_miniapp_get_sdk_spec(
+    args: &Value,
+    ctx: &McpServerContext,
+) -> Result<(String, Value), String> {
+    let section = opt_str(args, "section")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("all");
+    let drafts = DraftWorkspace::from_data_dir(&ctx.paths.root);
+    let perms: Vec<&str> = MiniAppPermission::all()
+        .iter()
+        .map(|p| p.as_str())
+        .collect();
+    let builtins: Vec<&str> = BUILTIN_MINIAPPS.iter().map(|b| b.id).collect();
+    Ok((
+        format!("Đọc đặc tả Teza Mini Apps SDK ({section})"),
+        json!({
+            "ok": true,
+            "section": section,
+            "sdk_version": "1.0.0",
+            "schema_version": 1,
+            "draft_workspace_dir": file_dialog::normalize_os_display_path(drafts.root_dir()).to_string_lossy(),
+            "supported_permissions": perms,
+            "builtin_app_ids": builtins,
+            "spec_markdown": SDK_SPEC_MARKDOWN,
+        }),
+    ))
+}
+
+async fn tool_miniapp_list_drafts(ctx: &McpServerContext) -> Result<(String, Value), String> {
+    let root = ctx.paths.root.clone();
+    let drafts = tokio::task::spawn_blocking(move || {
+        DraftWorkspace::from_data_dir(&root)
+            .list_drafts()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Lỗi đọc danh sách bản nháp Mini App: {e}"))??;
+    let count = drafts.len();
+    Ok((
+        format!("Liệt kê {count} bản nháp Mini App"),
+        json!({
+            "ok": true,
+            "count": count,
+            "drafts": drafts,
+        }),
+    ))
+}
+
+async fn tool_miniapp_read_draft_file(
+    args: &Value,
+    ctx: &McpServerContext,
+) -> Result<(String, Value), String> {
+    let draft_id = req_str(args, "draft_id")?;
+    let rel_path = req_str(args, "path")?;
+    let root = ctx.paths.root.clone();
+    let d_clone = draft_id.clone();
+    let p_clone = rel_path.clone();
+    let content = tokio::task::spawn_blocking(move || {
+        DraftWorkspace::from_data_dir(&root)
+            .read_draft_file(&d_clone, &p_clone)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Lỗi đọc tệp bản nháp Mini App: {e}"))??;
+    Ok((
+        format!("Đọc tệp bản nháp {draft_id}/{rel_path}"),
+        json!({
+            "ok": true,
+            "draft_id": draft_id,
+            "path": rel_path,
+            "bytes": content.len(),
+            "content": content,
+        }),
+    ))
+}
+
+async fn tool_miniapp_write_draft_file(
+    args: &Value,
+    ctx: &McpServerContext,
+) -> Result<(String, Value), String> {
+    let draft_id = req_str(args, "draft_id")?;
+    let rel_path = req_str(args, "path")?;
+    let content = args
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Thiếu tham số bắt buộc 'content'".to_string())?
+        .to_string();
+    let root = ctx.paths.root.clone();
+    let d_clone = draft_id.clone();
+    let p_clone = rel_path.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        DraftWorkspace::from_data_dir(&root)
+            .write_draft_file(&d_clone, &p_clone, &content)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Lỗi ghi tệp bản nháp Mini App: {e}"))??;
+    Ok((
+        format!("Ghi tệp bản nháp {draft_id}/{}", res.path),
+        json!({
+            "ok": true,
+            "draft_id": res.draft_id,
+            "path": res.path,
+            "bytes_written": res.bytes_written,
+            "total_draft_bytes": res.total_draft_bytes,
+            "file_count": res.file_count,
+        }),
+    ))
+}
+
+async fn tool_miniapp_validate_draft(
+    args: &Value,
+    ctx: &McpServerContext,
+) -> Result<(String, Value), String> {
+    let draft_id = req_str(args, "draft_id")?;
+    let root = ctx.paths.root.clone();
+    let d_clone = draft_id.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        DraftWorkspace::from_data_dir(&root)
+            .validate_draft(&d_clone)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Lỗi kiểm định bản nháp Mini App: {e}"))??;
+    let summary = if report.valid {
+        format!(
+            "Kiểm định bản nháp '{draft_id}': HỢP LỆ (0 lỗi, {} cảnh báo)",
+            report.warnings.len()
+        )
+    } else {
+        format!(
+            "Kiểm định bản nháp '{draft_id}': {} lỗi, {} cảnh báo",
+            report.errors.len(),
+            report.warnings.len()
+        )
+    };
+    Ok((
+        summary,
+        serde_json::to_value(report).map_err(|e| e.to_string())?,
+    ))
+}
+
+async fn tool_miniapp_preview_draft(
+    args: &Value,
+    ctx: &McpServerContext,
+) -> Result<(String, Value), String> {
+    let draft_id = req_str(args, "draft_id")?;
+    let thread_id = opt_str_owned(args, "thread_id");
+    let group_id = opt_str_owned(args, "group_id");
+    let root = ctx.paths.root.clone();
+    let d_clone = draft_id.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        DraftWorkspace::from_data_dir(&root)
+            .validate_draft(&d_clone)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Lỗi kiểm định trước khi xem trước: {e}"))??;
+
+    if !report.valid {
+        let errs = report
+            .errors
+            .iter()
+            .take(5)
+            .map(|e| format!("[{}] {}: {}", e.code, e.file, e.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "Bản nháp '{draft_id}' còn {} lỗi kiểm định, hãy sửa trước khi xem trước: {errs}",
+            report.errors.len()
+        ));
+    }
+
+    let manifest = report
+        .manifest
+        .ok_or_else(|| "Bản nháp thiếu manifest.json hợp lệ".to_string())?;
+    let resolved_tid = match thread_id {
+        Some(t) => Some(t),
+        None => ctx.deps.active_thread_id.lock().await.clone(),
+    };
+    let payload = json!({
+        "draft_id": draft_id,
+        "app_id": manifest.id,
+        "name": manifest.name,
+        "thread_id": resolved_tid,
+        "group_id": group_id,
+    });
+    ctx.sink.emit_json("miniapp://preview-draft", &payload);
+
+    Ok((
+        format!("Mở xem trước Sandbox Mini App '{}' ({draft_id})", manifest.name),
+        json!({
+            "ok": true,
+            "preview_opened": true,
+            "draft_id": draft_id,
+            "app_id": manifest.id,
+            "name": manifest.name,
+            "version": manifest.version,
+        }),
+    ))
+}
+
+fn write_miniapp_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Không tạo được thư mục chứa gói Mini App: {e}"))?;
+    }
+    if dest.exists() {
+        let meta = std::fs::symlink_metadata(dest)
+            .map_err(|e| format!("Không kiểm tra được tệp đích gói Mini App: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Từ chối ghi đè đích là symlink hoặc không phải tệp thường".into());
+        }
+    }
+    let seq = MCP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("miniapp");
+    let tmp = dest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("Không ghi được tệp gói tạm: {e}"))?;
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    std::fs::rename(&tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Không lưu được tệp gói Mini App: {e}")
+    })
+}
+
+async fn tool_miniapp_pack_and_install(
+    args: &Value,
+    session_id: &str,
+    ctx: &McpServerContext,
+) -> Result<(ApprovalOutcome, String, Value), (String, String, String)> {
+    let draft_id = req_str(args, "draft_id")
+        .map_err(|e| ("auto".into(), "Đóng gói & cài Mini App".into(), e))?;
+
+    let root = ctx.paths.root.clone();
+    let d_clone = draft_id.clone();
+    let (packed, archive_bytes) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let drafts = DraftWorkspace::from_data_dir(&root);
+        let report = drafts.validate_draft(&d_clone).map_err(|e| e.to_string())?;
+        if !report.valid {
+            let errs = report
+                .errors
+                .iter()
+                .take(5)
+                .map(|e| format!("[{}] {}: {}", e.code, e.file, e.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!(
+                "Bản nháp '{d_clone}' không vượt qua kiểm định bảo mật: {errs}"
+            ));
+        }
+        let dir = drafts.draft_dir(&d_clone).map_err(|e| e.to_string())?;
+        load_miniapp_from_dir(&dir).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| ("auto".into(), format!("Đóng gói bản nháp {draft_id}"), e.to_string()))?
+    .map_err(|e| ("blocked".into(), format!("Chặn cài bản nháp {draft_id}"), e))?;
+
+    if get_builtin_miniapp(&packed.manifest.id).is_some() {
+        return Err((
+            "blocked".into(),
+            format!("Chặn ghi đè Mini App dựng sẵn '{}'", packed.manifest.id),
+            format!(
+                "Không được phép ghi đè Mini App dựng sẵn '{}'; hãy đổi id trong manifest.json.",
+                packed.manifest.id
+            ),
+        ));
+    }
+
+    let perms: Vec<String> = packed
+        .manifest
+        .permissions
+        .iter()
+        .map(|p| p.as_str().to_string())
+        .collect();
+    let summary = format!(
+        "Cài Mini App cá nhân '{}' ({} v{})",
+        packed.manifest.name, packed.manifest.id, packed.manifest.version
+    );
+
+    // MANDATORY 1-click user approval — NEVER bypassed even in T3 Autonomous & NEVER allow-session!
+    let decision = maybe_require_approval(
+        ctx,
+        true,
+        session_id,
+        "miniapp_pack_and_install",
+        &format!(
+            "miniapp_pack_and_install:{}:{}",
+            packed.manifest.id, packed.manifest.version
+        ),
+        "teza",
+        "high",
+        "Cài đặt Mini App từ Trợ lý AI".into(),
+        summary.clone(),
+        json!({
+            "app_id": packed.manifest.id,
+            "app_name": packed.manifest.name,
+            "version": packed.manifest.version,
+            "scope": packed.manifest.scope.as_str(),
+            "draft_id": draft_id,
+            "sha256": packed.sha256,
+            "permissions": perms,
+            "network_allowlist": packed.manifest.network_allowlist,
+        }),
+    )
+    .await?;
+
+    let app_id = packed.manifest.id.clone();
+    let expected_sha = packed.sha256.clone();
+    let pkg_path = ctx
+        .paths
+        .root
+        .join("miniapps")
+        .join("packages")
+        .join("personal")
+        .join(format!("{app_id}.teza-app"));
+    let install_dir = ctx
+        .paths
+        .root
+        .join("miniapps")
+        .join("installed")
+        .join(&app_id);
+
+    let pkg_path_c = pkg_path.clone();
+    let install_dir_c = install_dir.clone();
+    let sha_c = expected_sha.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        write_miniapp_bytes_atomic(&pkg_path_c, &archive_bytes)?;
+        unpack_teza_app_bytes_to_dir(&archive_bytes, &install_dir_c, Some(&sha_c))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| (decision.audit_str().into(), summary.clone(), e.to_string()))?
+    .map_err(|e| (decision.audit_str().into(), summary.clone(), e))?;
+
+    let manifest_json = serde_json::to_string(&packed.manifest)
+        .map_err(|e| (decision.audit_str().into(), summary.clone(), e.to_string()))?;
+    let now = now_ms();
+    {
+        let store = ctx.deps.store.lock().await;
+        store
+            .upsert_miniapp_install(&MiniAppInstallRecord {
+                app_id: packed.manifest.id.clone(),
+                version: packed.manifest.version.clone(),
+                sha256: packed.sha256.clone(),
+                scope: packed.manifest.scope.as_str().to_string(),
+                source: "ai_draft".to_string(),
+                manifest_json,
+                enabled: true,
+                installed_at: now,
+                updated_at: now,
+            })
+            .map_err(|e| (decision.audit_str().into(), summary.clone(), e.to_string()))?;
+    }
+
+    Ok((
+        decision,
+        summary,
+        json!({
+            "ok": true,
+            "installed": true,
+            "app_id": packed.manifest.id,
+            "app_name": packed.manifest.name,
+            "version": packed.manifest.version,
+            "scope": packed.manifest.scope.as_str(),
+            "sha256": packed.sha256,
+            "package_path": file_dialog::normalize_os_display_path(&pkg_path).to_string_lossy(),
+        }),
+    ))
+}
+
+async fn tool_miniapp_submit_to_group(
+    args: &Value,
+    session_id: &str,
+    ctx: &McpServerContext,
+) -> Result<(ApprovalOutcome, String, Value), (String, String, String)> {
+    let draft_id = req_str(args, "draft_id")
+        .map_err(|e| ("auto".into(), "Nộp Mini App lên nhóm".into(), e))?;
+    let group_id = req_str(args, "group_id")
+        .map_err(|e| ("auto".into(), "Nộp Mini App lên nhóm".into(), e))?;
+    if group_id.contains("..")
+        || group_id.contains('/')
+        || group_id.contains('\\')
+        || group_id.contains(':')
+        || group_id.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return Err((
+            "blocked".into(),
+            "Nộp Mini App lên nhóm".into(),
+            format!("group_id không hợp lệ: '{group_id}'"),
+        ));
+    }
+
+    let root = ctx.paths.root.clone();
+    let d_clone = draft_id.clone();
+    let (packed, archive_bytes) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let drafts = DraftWorkspace::from_data_dir(&root);
+        let report = drafts.validate_draft(&d_clone).map_err(|e| e.to_string())?;
+        if !report.valid {
+            let errs = report
+                .errors
+                .iter()
+                .take(5)
+                .map(|e| format!("[{}] {}: {}", e.code, e.file, e.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!(
+                "Bản nháp '{d_clone}' không vượt qua kiểm định bảo mật: {errs}"
+            ));
+        }
+        let dir = drafts.draft_dir(&d_clone).map_err(|e| e.to_string())?;
+        load_miniapp_from_dir(&dir).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| ("auto".into(), format!("Đóng gói bản nháp {draft_id}"), e.to_string()))?
+    .map_err(|e| ("blocked".into(), format!("Chặn nộp bản nháp {draft_id}"), e))?;
+
+    if !packed.manifest.scope.supports_group() {
+        return Err((
+            "blocked".into(),
+            format!("Scope không hỗ trợ nhóm: {}", packed.manifest.id),
+            "Mini App nộp lên nhóm phải khai báo scope là \"group\" hoặc \"both\" trong manifest.json.".into(),
+        ));
+    }
+
+    // Resolve group name & caller admin status (fail-safe to Member -> Pending when unknown)
+    let (sess_snapshot, my_uid) = {
+        let sess = ctx.deps.session.lock().await;
+        (sess.clone_shallow(), sess.profile.uid.clone())
+    };
+    let (group_name, known_profiles, driver_cfg) = {
+        let store = ctx.deps.store.lock().await;
+        let title = store
+            .get_thread_by_id(&group_id)
+            .ok()
+            .flatten()
+            .map(|t| t.title)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| group_id.clone());
+        let known = store.resolve_known_profiles().unwrap_or_default();
+        let drv = store
+            .get_or_default_miniapp_group_driver(&group_id)
+            .map_err(|e| ("auto".into(), "Đọc cấu hình driver nhóm".into(), e.to_string()))?;
+        (title, known, drv)
+    };
+    let mut admins = GroupAdminRoleSet::default();
+    if sess_snapshot.is_authenticated() {
+        if let Ok(details) =
+            threads::fetch_group_details(&sess_snapshot, &group_id, &known_profiles).await
+        {
+            admins.creator_id = details.creator_id;
+            admins.admin_ids = details.admin_ids;
+        }
+    }
+    let is_admin = admins.is_admin(&my_uid);
+    let target_status = if is_admin {
+        MINIAPP_BINDING_APPROVED
+    } else {
+        MINIAPP_BINDING_PENDING
+    };
+
+    let perms: Vec<String> = packed
+        .manifest
+        .permissions
+        .iter()
+        .map(|p| p.as_str().to_string())
+        .collect();
+    let summary = format!(
+        "Nộp Mini App '{}' ({} v{}) lên nhóm '{}' [{}]",
+        packed.manifest.name, packed.manifest.id, packed.manifest.version, group_name, target_status
+    );
+
+    // MANDATORY 1-click user approval — NEVER bypassed even in T3 Autonomous & NEVER allow-session!
+    let decision = maybe_require_approval(
+        ctx,
+        true,
+        session_id,
+        "miniapp_submit_to_group",
+        &format!(
+            "miniapp_submit_to_group:{}:{}:{}",
+            group_id, packed.manifest.id, packed.manifest.version
+        ),
+        "teza",
+        "high",
+        "Nộp Mini App lên nhóm Zalo".into(),
+        summary.clone(),
+        json!({
+            "app_id": packed.manifest.id,
+            "app_name": packed.manifest.name,
+            "version": packed.manifest.version,
+            "scope": packed.manifest.scope.as_str(),
+            "draft_id": draft_id,
+            "group_id": group_id,
+            "group_name": group_name,
+            "target_status": target_status,
+            "sha256": packed.sha256,
+            "permissions": perms,
+            "network_allowlist": packed.manifest.network_allowlist,
+        }),
+    )
+    .await?;
+
+    let actor_uid = if my_uid.trim().is_empty() {
+        "local_user".to_string()
+    } else {
+        my_uid.clone()
+    };
+    let pkg_path = ctx
+        .paths
+        .root
+        .join("miniapps")
+        .join("packages")
+        .join("groups")
+        .join(&group_id)
+        .join(format!("{}_{}.teza-app", packed.manifest.id, packed.manifest.version));
+
+    let pkg_path_c = pkg_path.clone();
+    let archive_c = archive_bytes.clone();
+    tokio::task::spawn_blocking(move || write_miniapp_bytes_atomic(&pkg_path_c, &archive_c))
+        .await
+        .map_err(|e| (decision.audit_str().into(), summary.clone(), e.to_string()))?
+        .map_err(|e| (decision.audit_str().into(), summary.clone(), e))?;
+
+    let now = now_ms();
+    if driver_cfg.driver_kind == MINIAPP_DRIVER_SHARED_FOLDER
+        && !driver_cfg.shared_folder_path.trim().is_empty()
+    {
+        let shared_path = driver_cfg.shared_folder_path.clone();
+        let gid_c = group_id.clone();
+        let actor_c = actor_uid.clone();
+        let admins_c = admins.clone();
+        let app_id_c = packed.manifest.id.clone();
+        let ver_c = packed.manifest.version.clone();
+        let sha_c = packed.sha256.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let drv = SharedFolderDriver::new(&shared_path);
+            drv.submit_pending_package(&gid_c, &archive_bytes, &actor_c, now)
+                .map_err(|e| e.to_string())?;
+            if is_admin {
+                drv.approve_pending_package(
+                    &gid_c, &app_id_c, &ver_c, &sha_c, &actor_c, &admins_c, now,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| (decision.audit_str().into(), summary.clone(), e.to_string()))?
+        .map_err(|e| (decision.audit_str().into(), summary.clone(), e))?;
+    }
+
+    let manifest_json = serde_json::to_string(&packed.manifest)
+        .map_err(|e| (decision.audit_str().into(), summary.clone(), e.to_string()))?;
+    {
+        let store = ctx.deps.store.lock().await;
+        store
+            .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+                group_id: group_id.clone(),
+                app_id: packed.manifest.id.clone(),
+                version: packed.manifest.version.clone(),
+                sha256: packed.sha256.clone(),
+                status: target_status.to_string(),
+                submitted_by: actor_uid.clone(),
+                approved_by: if is_admin { actor_uid } else { String::new() },
+                reject_reason: String::new(),
+                manifest_json,
+                package_path: pkg_path.to_string_lossy().into_owned(),
+                created_at: now,
+                updated_at: now,
+            })
+            .map_err(|e| (decision.audit_str().into(), summary.clone(), e.to_string()))?;
+    }
+
+    if is_admin && driver_cfg.driver_kind == MINIAPP_DRIVER_ZALO_NATIVE && sess_snapshot.is_authenticated() {
+        if let Ok(msg_text) = encode_zalo_approval_message(
+            &packed.manifest.id,
+            &packed.manifest.version,
+            &packed.sha256,
+            Some(&packed.manifest.name),
+        ) {
+            if let Ok(sent_msg) =
+                messaging::send_text(&sess_snapshot, &group_id, ThreadKind::Group, &msg_text).await
+            {
+                let mut store = ctx.deps.store.lock().await;
+                let _ = store.upsert_message(&sent_msg);
+                drop(store);
+                let _ = threads::pin_group_message(&sess_snapshot, &group_id, &sent_msg).await;
+            }
+        }
+    }
+
+    Ok((
+        decision,
+        summary,
+        json!({
+            "ok": true,
+            "group_id": group_id,
+            "group_name": group_name,
+            "app_id": packed.manifest.id,
+            "app_name": packed.manifest.name,
+            "version": packed.manifest.version,
+            "sha256": packed.sha256,
+            "status": target_status,
+            "package_path": file_dialog::normalize_os_display_path(&pkg_path).to_string_lossy(),
+        }),
+    ))
+}
+
+// ============================================================================
 // Argument & Time Helpers
 // ============================================================================
 
@@ -8201,6 +8967,430 @@ mod tests {
             parsed2["messages"][0]["text"],
             "Tin nhắn cuộc trò chuyện đang mở"
         );
+
+        bridge.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn miniapp_builder_mcp_exposure_gating_independent_of_t0_s0() {
+        // 1. Default T0/S0 with allow_miniapp_builder = false exposes ZERO tools.
+        let cfg_off = AiConfig {
+            enabled: true,
+            teza_access_level: TezaAccessLevel::Isolated,
+            system_access_level: SystemAccessLevel::Safe,
+            allow_miniapp_builder: false,
+            ..AiConfig::default()
+        };
+        assert!(exposed_tool_names_for_config(&cfg_off).is_empty());
+
+        let (root, bridge, addr, _store, ai_cfg_arc, _events) =
+            spawn_test_bridge("miniapp-gating", cfg_off).await;
+        let token = bridge.bearer_token.clone();
+
+        let (st0, resp0) = post_mcp(
+            addr,
+            &token,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert_eq!(st0, 200);
+        assert_eq!(resp0["result"]["tools"].as_array().unwrap().len(), 0);
+
+        // Calling miniapp_get_sdk_spec while disabled MUST be rejected.
+        let (_, denied_call) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "miniapp_get_sdk_spec", "arguments": {} }
+            }),
+        )
+        .await;
+        assert_eq!(denied_call["result"]["isError"], true);
+
+        // 2. Enabling allow_miniapp_builder at T0/S0 exposes ONLY the 8 MINIAPP_DEV_TOOLS (no win_* or teza_*).
+        {
+            let mut cfg = ai_cfg_arc.lock().await;
+            cfg.allow_miniapp_builder = true;
+        }
+        let (st1, resp1) = post_mcp(
+            addr,
+            &token,
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert_eq!(st1, 200);
+        let names: Vec<String> = resp1["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(names.len(), MINIAPP_DEV_TOOLS.len());
+        for tool in MINIAPP_DEV_TOOLS {
+            assert!(names.contains(&tool.to_string()), "missing {tool}");
+        }
+        assert!(!names.contains(&"win_run_powershell".to_string()));
+        assert!(!names.contains(&"send_message".to_string()));
+
+        // miniapp_get_sdk_spec succeeds at T0/S0!
+        let (_, spec_resp) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "miniapp_get_sdk_spec", "arguments": { "section": "all" } }
+            }),
+        )
+        .await;
+        assert!(spec_resp["result"].get("isError").is_none());
+        let spec_json: Value = serde_json::from_str(
+            spec_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(spec_json["ok"], true);
+        assert!(spec_json["spec_markdown"]
+            .as_str()
+            .unwrap()
+            .contains("window.Teza"));
+
+        bridge.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn miniapp_builder_draft_containment_cdn_linter_preview_and_mandatory_approval_in_t3() {
+        // Even in T3 Autonomous + S2 Full, miniapp_pack_and_install & miniapp_submit_to_group
+        // MUST ALWAYS demand 1-click user approval and NEVER allow session grants!
+        let cfg = AiConfig {
+            enabled: true,
+            teza_access_level: TezaAccessLevel::Autonomous,
+            system_access_level: SystemAccessLevel::Full,
+            allow_miniapp_builder: true,
+            ..AiConfig::default()
+        };
+        let (root, bridge, addr, store_arc, _ai_cfg, events) =
+            spawn_test_bridge("miniapp-e2e", cfg).await;
+        let token = bridge.bearer_token.clone();
+
+        // 1. Draft path containment rejects traversal, absolute paths, and forbidden extensions.
+        for (draft, path) in [
+            ("../escape", "index.html"),
+            ("ok-draft", "../outside.js"),
+            ("ok-draft", "C:\\Windows\\win.ini"),
+            ("ok-draft", "payload.ps1"),
+            ("ok-draft", "evil.exe"),
+        ] {
+            let (_, resp) = post_mcp(
+                addr,
+                &token,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "miniapp_write_draft_file",
+                        "arguments": { "draft_id": draft, "path": path, "content": "bad" }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "expected reject for draft={draft} path={path}"
+            );
+        }
+
+        // 2. Write a draft containing external CDN <script> + window.__TAURI__ -> linter catches it!
+        let manifest_personal = r#"{
+            "schemaVersion": 1,
+            "id": "vn.teza.ai-test-app",
+            "name": "AI Test Mini App",
+            "version": "1.0.0",
+            "author": "AI Builder",
+            "description": "Mini App test tạo bởi MCP builder",
+            "scope": "both",
+            "placements": ["side-panel", "full"],
+            "entry": "index.html",
+            "icon": "icon.svg",
+            "permissions": ["theme:read", "storage:local", "group:db", "ui:toast"],
+            "networkAllowlist": []
+        }"#;
+        for (path, content) in [
+            ("manifest.json", manifest_personal),
+            (
+                "icon.svg",
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#2563EB"/></svg>"##,
+            ),
+            (
+                "index.html",
+                r#"<!doctype html><html><head><script src="https://cdn.jsdelivr.net/npm/vue@3"></script></head><body>Hi<script src="app.js"></script></body></html>"#,
+            ),
+            ("app.js", "window.__TAURI__.invoke('hack');"),
+        ] {
+            let (_, w_resp) = post_mcp(
+                addr,
+                &token,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "miniapp_write_draft_file",
+                        "arguments": { "draft_id": "ai-demo", "path": path, "content": content }
+                    }
+                }),
+            )
+            .await;
+            assert!(w_resp["result"].get("isError").is_none());
+        }
+
+        let (_, lint_bad_resp) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": { "name": "miniapp_validate_draft", "arguments": { "draft_id": "ai-demo" } }
+            }),
+        )
+        .await;
+        let lint_bad: Value = serde_json::from_str(
+            lint_bad_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lint_bad["valid"], false);
+        assert!(!lint_bad["errors"].as_array().unwrap().is_empty());
+
+        // Preview MUST be blocked while draft has linter errors!
+        let (_, bad_preview) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": { "name": "miniapp_preview_draft", "arguments": { "draft_id": "ai-demo" } }
+            }),
+        )
+        .await;
+        assert_eq!(bad_preview["result"]["isError"], true);
+
+        // 3. Fix index.html and app.js to clean offline SDK code -> validate passes & preview emits event!
+        for (path, content) in [
+            (
+                "index.html",
+                r#"<!doctype html><html><head><link rel="stylesheet" href="teza-app://_sdk/teza-ui.css"></head><body><div class="tz-card">OK</div><script src="app.js" defer></script></body></html>"#,
+            ),
+            ("app.js", "Teza.ui.toast('Xin chào', 'success');"),
+        ] {
+            let (_, w_resp) = post_mcp(
+                addr,
+                &token,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 14,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "miniapp_write_draft_file",
+                        "arguments": { "draft_id": "ai-demo", "path": path, "content": content }
+                    }
+                }),
+            )
+            .await;
+            assert!(w_resp["result"].get("isError").is_none());
+        }
+
+        let (_, lint_ok_resp) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": { "name": "miniapp_validate_draft", "arguments": { "draft_id": "ai-demo" } }
+            }),
+        )
+        .await;
+        let lint_ok: Value = serde_json::from_str(
+            lint_ok_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lint_ok["valid"], true);
+
+        // List & read draft files work
+        let (_, list_resp) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "tools/call",
+                "params": { "name": "miniapp_list_drafts", "arguments": {} }
+            }),
+        )
+        .await;
+        let list_json: Value = serde_json::from_str(
+            list_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_json["count"], 1);
+        assert_eq!(list_json["drafts"][0]["draftId"], "ai-demo");
+
+        // Preview emits `miniapp://preview-draft`
+        let (_, prev_resp) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 17,
+                "method": "tools/call",
+                "params": { "name": "miniapp_preview_draft", "arguments": { "draft_id": "ai-demo" } }
+            }),
+        )
+        .await;
+        assert!(prev_resp["result"].get("isError").is_none());
+        {
+            let evs = events.lock().unwrap();
+            assert!(
+                evs.iter().any(|(name, payload)| {
+                    name == "miniapp://preview-draft"
+                        && payload["draft_id"] == "ai-demo"
+                        && payload["app_id"] == "vn.teza.ai-test-app"
+                }),
+                "expected miniapp://preview-draft event in {evs:?}"
+            );
+        }
+
+        // 4. miniapp_pack_and_install MUST wait for approval EVEN in T3 Autonomous + S2 Full!
+        //    Also test that attempting `allow_session` is downgraded to `allow_once` with 0 session grants.
+        let tok_clone = token.clone();
+        let install_task = tokio::spawn(async move {
+            post_mcp(
+                addr,
+                &tok_clone,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 18,
+                    "method": "tools/call",
+                    "params": { "name": "miniapp_pack_and_install", "arguments": { "draft_id": "ai-demo" } }
+                }),
+            )
+            .await
+        });
+
+        let approval_id = loop {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let found = {
+                let evs = events.lock().unwrap();
+                evs.iter().rev().find_map(|(name, payload)| {
+                    if name == "core://ai-tool-approval"
+                        && payload["tool_name"] == "miniapp_pack_and_install"
+                    {
+                        assert_eq!(payload["risk"], "high");
+                        assert_eq!(payload["details"]["app_id"], "vn.teza.ai-test-app");
+                        assert_eq!(payload["details"]["scope"], "both");
+                        assert!(payload["details"]["permissions"].is_array());
+                        assert!(payload["details"]["network_allowlist"].is_array());
+                        payload["approval_id"].as_str().map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(id) = found {
+                break id;
+            }
+        };
+
+        assert!(bridge.resolve_approval(&approval_id, "allow_session").await);
+        let (st_inst, resp_inst) = install_task.await.unwrap();
+        assert_eq!(st_inst, 200);
+        assert!(resp_inst["result"].get("isError").is_none());
+        let inst_json: Value = serde_json::from_str(
+            resp_inst["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inst_json["installed"], true);
+        assert_eq!(inst_json["app_id"], "vn.teza.ai-test-app");
+        // Verify zero session grant was cached!
+        assert!(bridge.approvals.session_grants.lock().unwrap().is_empty());
+        // Verify persisted in SQLite!
+        {
+            let store = store_arc.lock().await;
+            let rec = store
+                .get_miniapp_install("vn.teza.ai-test-app")
+                .unwrap()
+                .expect("installed miniapp in store");
+            assert_eq!(rec.source, "ai_draft");
+            assert_eq!(rec.sha256, inst_json["sha256"].as_str().unwrap());
+        }
+
+        // 5. miniapp_submit_to_group MUST ALSO require approval in T3 Autonomous and save as `pending` for non-admin!
+        let tok_clone2 = token.clone();
+        let submit_task = tokio::spawn(async move {
+            post_mcp(
+                addr,
+                &tok_clone2,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 19,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "miniapp_submit_to_group",
+                        "arguments": { "draft_id": "ai-demo", "group_id": "g_team_01" }
+                    }
+                }),
+            )
+            .await
+        });
+
+        let grp_approval_id = loop {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let found = {
+                let evs = events.lock().unwrap();
+                evs.iter().rev().find_map(|(name, payload)| {
+                    if name == "core://ai-tool-approval"
+                        && payload["tool_name"] == "miniapp_submit_to_group"
+                    {
+                        assert_eq!(payload["risk"], "high");
+                        assert_eq!(payload["details"]["group_id"], "g_team_01");
+                        assert_eq!(payload["details"]["target_status"], "pending");
+                        payload["approval_id"].as_str().map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(id) = found {
+                break id;
+            }
+        };
+
+        assert!(bridge.resolve_approval(&grp_approval_id, "allow_once").await);
+        let (st_sub, resp_sub) = submit_task.await.unwrap();
+        assert_eq!(st_sub, 200);
+        assert!(resp_sub["result"].get("isError").is_none());
+        let sub_json: Value = serde_json::from_str(
+            resp_sub["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sub_json["status"], "pending");
+        {
+            let store = store_arc.lock().await;
+            let binding = store
+                .get_miniapp_group_binding("g_team_01", "vn.teza.ai-test-app", "1.0.0")
+                .unwrap()
+                .expect("group binding persisted");
+            assert_eq!(binding.status, MINIAPP_BINDING_PENDING);
+            assert!(binding.approved_by.is_empty());
+        }
 
         bridge.stop().await;
         let _ = std::fs::remove_dir_all(&root);

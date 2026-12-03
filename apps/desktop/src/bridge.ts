@@ -5264,6 +5264,7 @@ export const bridge = {
     sessionId: string,
     method: string,
     params?: Record<string, unknown>,
+    channelToken?: string,
   ): Promise<MiniAppRpcResponseDto> {
     if (!isTauri()) {
       const session = DEMO_MINIAPP_SESSIONS.get(sessionId);
@@ -5462,6 +5463,7 @@ export const bridge = {
       sessionId,
       method,
       params: params ?? {},
+      channelToken: channelToken ?? "",
     });
   },
   async miniappExportSkillMd(targetPath?: string | null): Promise<SavedFileResultDto | null> {

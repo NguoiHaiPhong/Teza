@@ -1,0 +1,3896 @@
+//! Tauri IPC commands, `teza-app://` protocol handler, `MiniAppManager`,
+//! permission-gated RPC dispatcher, SSRF-safe Relay-aware `net.fetch` proxy,
+//! and zero-server group storage integration (`ZaloNativeDriver` & `SharedFolderDriver`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager, State};
+use zalo_core::chat::{messaging, threads, MessageDto, ThreadKind};
+use zalo_core::crypto::constant_time_eq;
+use zalo_core::media_vault::generate_protocol_token;
+use zalo_core::relay::{reqwest, RelayConfig};
+use zalo_core::store::{
+    MessageStore, MiniAppGroupBindingRecord, MiniAppGroupDriverConfig, MiniAppInstallRecord,
+    MiniAppPermissionRecord, MINIAPP_BINDING_APPROVED, MINIAPP_BINDING_PENDING,
+    MINIAPP_DRIVER_HUB, MINIAPP_DRIVER_SHARED_FOLDER, MINIAPP_DRIVER_ZALO_NATIVE,
+    MINIAPP_PERMISSION_ALLOW, MINIAPP_PERMISSION_DENY, MINIAPP_PERMISSION_PROMPT,
+};
+
+use crate::commands::chat::persist_and_emit_sent_message;
+use crate::commands::media::{record_recent_saved_file, SavedFileResult};
+use crate::file_dialog;
+use crate::miniapps::builtins::{
+    get_builtin_miniapp, pack_builtin_miniapp, BUILTIN_MINIAPPS,
+};
+use crate::miniapps::drafts::{validate_draft_id, DraftWorkspace};
+use crate::miniapps::drivers::{
+    encode_zalo_approval_message, encode_zalo_event_message,
+    parse_and_verify_zalo_approval_message, reduce_group_db_events, GroupAdminRoleSet,
+    GroupDbEvent, GroupDbFilter, GroupDbOperation, GroupDbRecord, GroupStorageDriver,
+    SharedFolderDriver, ZaloNativeDriver,
+};
+use crate::miniapps::manifest::{
+    validate_app_id, validate_relative_asset_path, MiniAppManifest, MiniAppPermission,
+};
+use crate::miniapps::net_proxy::{
+    validate_net_fetch_request, validate_resolved_ip_for_net_fetch, validate_url_against_manifest,
+    NetFetchRequest, NetProxyPolicyOptions, NET_PROXY_MAX_RESPONSE_BODY_BYTES,
+};
+use crate::miniapps::package::{
+    load_local_miniapp_package, parse_teza_app_zip_bytes, sha256_file,
+    unpack_teza_app_bytes_to_dir, verify_sha256_hex, MAX_PACKAGE_ARCHIVE_BYTES,
+};
+use crate::miniapps::protocol::{
+    build_strict_csp_header, inject_html_bootstrap, parse_teza_app_uri, resolve_mime_type,
+    MiniAppProtocolResolver, MiniAppProtocolResponse, MiniAppProtocolRoute, MINIAPP_HTML_CSP,
+};
+use crate::miniapps::sdk_assets::SKILL_MD_CONTENT;
+use crate::runtime::{chrono_now_ms, clear_expired_session, expired_code, main_window_hwnd, AppState};
+
+const MAX_ACTIVE_SESSIONS: usize = 32;
+const MAX_COMPOSER_INSERT_BYTES: usize = 64 * 1024;
+const MAX_POST_SUMMARY_BYTES: usize = 16 * 1024;
+const MAX_CSV_EXPORT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_NET_FETCH_REDIRECTS: usize = 5;
+const ZALO_NATIVE_SCAN_LIMIT: usize = 1000;
+
+static MINIAPP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+struct BuiltinSeedMeta {
+    app_id: String,
+    version: String,
+    sha256: String,
+    scope: String,
+    manifest_json: String,
+    manifest: MiniAppManifest,
+}
+
+fn cached_builtin_seeds() -> &'static [BuiltinSeedMeta] {
+    static SEEDS: OnceLock<Vec<BuiltinSeedMeta>> = OnceLock::new();
+    SEEDS.get_or_init(|| {
+        BUILTIN_MINIAPPS
+            .iter()
+            .filter_map(|b| {
+                let (packed, _) = pack_builtin_miniapp(b.id).ok()?;
+                Some(BuiltinSeedMeta {
+                    app_id: packed.manifest.id.clone(),
+                    version: packed.manifest.version.clone(),
+                    sha256: packed.sha256,
+                    scope: packed.manifest.scope.as_str().to_string(),
+                    manifest_json: b.manifest_json.to_string(),
+                    manifest: packed.manifest,
+                })
+            })
+            .collect()
+    })
+}
+
+pub(crate) fn find_builtin_seed(app_id: &str) -> Option<(MiniAppManifest, String, String)> {
+    cached_builtin_seeds()
+        .iter()
+        .find(|s| s.app_id == app_id)
+        .map(|s| (s.manifest.clone(), s.sha256.clone(), s.manifest_json.clone()))
+}
+
+// ============================================================================
+// Public DTOs (Exact Contract with Frontend `types.ts` & `bridge.ts`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiniAppInstallDto {
+    pub app_id: String,
+    pub version: String,
+    pub sha256: String,
+    pub scope: String,
+    pub source: String,
+    pub manifest: MiniAppManifest,
+    pub enabled: bool,
+    pub installed_at: i64,
+    pub updated_at: i64,
+    pub is_builtin: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiniAppSessionDto {
+    pub session_id: String,
+    pub app_id: String,
+    pub entry_url: String,
+    pub channel_token: String,
+    pub is_sandbox_preview: bool,
+    pub draft_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub group_id: Option<String>,
+    pub manifest: MiniAppManifest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiniAppGroupBindingDto {
+    pub group_id: String,
+    pub app_id: String,
+    pub version: String,
+    pub sha256: String,
+    pub status: String,
+    pub submitted_by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submitted_by_name: Option<String>,
+    pub approved_by: String,
+    pub reject_reason: String,
+    pub manifest: MiniAppManifest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_path: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiniAppGroupOverviewDto {
+    pub group_id: String,
+    pub driver: MiniAppGroupDriverConfig,
+    pub bindings: Vec<MiniAppGroupBindingDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiniAppRpcErrorDto {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiniAppRpcResponseDto {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<MiniAppRpcErrorDto>,
+}
+
+impl MiniAppRpcResponseDto {
+    pub fn ok(result: Value) -> Self {
+        Self {
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            result: None,
+            error: Some(MiniAppRpcErrorDto {
+                code: code.into(),
+                message: message.into(),
+                permission: None,
+            }),
+        }
+    }
+
+    pub fn perm_err(
+        code: impl Into<String>,
+        permission: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            ok: false,
+            result: None,
+            error: Some(MiniAppRpcErrorDto {
+                code: code.into(),
+                message: message.into(),
+                permission: Some(permission.into()),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MiniAppComposerInsertEvent {
+    pub app_id: String,
+    pub thread_id: Option<String>,
+    pub text: String,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MiniAppChatPostSummaryEvent {
+    pub request_id: String,
+    pub app_id: String,
+    pub app_name: String,
+    pub thread_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MiniAppToastEvent {
+    pub app_id: String,
+    pub message: String,
+    pub tone: String,
+}
+
+// ============================================================================
+// Session Manager (`MiniAppManager`) & `teza-app://` Protocol Handler
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiniAppSessionRouteKind {
+    Builtin,
+    Installed,
+    Draft,
+    GroupPackage,
+}
+
+#[derive(Debug, Clone)]
+pub struct MiniAppActiveSession {
+    pub session_id: String,
+    pub app_id: String,
+    pub thread_id: Option<String>,
+    pub group_id: Option<String>,
+    pub channel_token: String,
+    pub is_draft_preview: bool,
+    pub is_sandbox_preview: bool,
+    pub draft_id: Option<String>,
+    pub manifest: MiniAppManifest,
+    pub route_kind: MiniAppSessionRouteKind,
+    /// Verified in-memory files for installed/group/pending `.teza-app` packages (TOCTOU & tamper proof).
+    pub package_files: Option<Arc<BTreeMap<String, Vec<u8>>>>,
+    pub created_at_ms: i64,
+    /// Ephemeral per-session storage used strictly when `is_sandbox_preview == true`.
+    pub sandbox_local_kv: HashMap<(String, String), Value>,
+    pub sandbox_group_db: HashMap<(String, String), GroupDbRecord>,
+}
+
+pub struct MiniAppManager {
+    storage_dir: PathBuf,
+    installed_dir: PathBuf,
+    packages_dir: PathBuf,
+    drafts: DraftWorkspace,
+    resolver: MiniAppProtocolResolver,
+    sessions: std::sync::Mutex<HashMap<String, MiniAppActiveSession>>,
+    zalo_native_cache: Arc<ZaloNativeDriver>,
+}
+
+impl MiniAppManager {
+    pub fn new(data_dir: &Path) -> Self {
+        let storage_dir = data_dir.join("miniapps");
+        let installed_dir = storage_dir.join("installed");
+        let packages_dir = storage_dir.join("packages");
+        let drafts = DraftWorkspace::from_data_dir(data_dir);
+        let resolver = MiniAppProtocolResolver::new(&installed_dir, drafts.clone());
+        Self {
+            storage_dir,
+            installed_dir,
+            packages_dir,
+            drafts,
+            resolver,
+            sessions: std::sync::Mutex::new(HashMap::new()),
+            zalo_native_cache: Arc::new(ZaloNativeDriver::new()),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn storage_dir(&self) -> &Path {
+        &self.storage_dir
+    }
+
+    #[allow(dead_code)]
+    pub fn installed_dir(&self) -> &Path {
+        &self.installed_dir
+    }
+
+    #[allow(dead_code)]
+    pub fn drafts(&self) -> &DraftWorkspace {
+        &self.drafts
+    }
+
+    pub fn personal_package_path(&self, app_id: &str) -> Result<PathBuf, String> {
+        validate_app_id(app_id).map_err(|e| e.to_string())?;
+        Ok(self
+            .packages_dir
+            .join("personal")
+            .join(format!("{app_id}.teza-app")))
+    }
+
+    pub fn group_package_path(
+        &self,
+        group_id: &str,
+        app_id: &str,
+        version: &str,
+    ) -> Result<PathBuf, String> {
+        let safe_gid = sanitize_path_segment(group_id, "group_id")?;
+        validate_app_id(app_id).map_err(|e| e.to_string())?;
+        let safe_ver = sanitize_path_segment(version, "version")?;
+        Ok(self
+            .packages_dir
+            .join("groups")
+            .join(safe_gid)
+            .join(format!("{app_id}_{safe_ver}.teza-app")))
+    }
+
+    pub fn installed_app_dir(&self, app_id: &str) -> Result<PathBuf, String> {
+        validate_app_id(app_id).map_err(|e| e.to_string())?;
+        Ok(self.installed_dir.join(app_id))
+    }
+
+    pub fn register_session(&self, session: MiniAppActiveSession) {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_ACTIVE_SESSIONS {
+            if let Some(oldest_id) = map
+                .values()
+                .min_by_key(|s| s.created_at_ms)
+                .map(|s| s.session_id.clone())
+            {
+                map.remove(&oldest_id);
+            }
+        }
+        map.insert(session.session_id.clone(), session);
+    }
+
+    pub fn get_session(&self, session_id: &str) -> Option<MiniAppActiveSession> {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(session_id.trim()).cloned()
+    }
+
+    pub fn with_session_mut<F, R>(&self, session_id: &str, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut MiniAppActiveSession) -> R,
+    {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.get_mut(session_id.trim()).map(f)
+    }
+
+    pub fn remove_session(&self, session_id: &str) -> bool {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(session_id.trim()).is_some()
+    }
+
+    pub fn close_sessions_for_app(&self, app_id: &str) {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, s| s.app_id != app_id);
+    }
+
+    pub fn close_sessions_for_group_app(&self, group_id: &str, app_id: &str) {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, s| !(s.app_id == app_id && s.group_id.as_deref() == Some(group_id)));
+    }
+
+    pub fn clear_all_sessions(&self) {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.clear();
+    }
+
+    fn find_matching_session_for_route(
+        &self,
+        sid: Option<&str>,
+        route: &MiniAppProtocolRoute,
+    ) -> Option<MiniAppActiveSession> {
+        let sid_clean = sid.map(str::trim).filter(|s| !s.is_empty())?;
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = map.get(sid_clean)?;
+        let matches = match route {
+            MiniAppProtocolRoute::Sdk { .. } => false,
+            MiniAppProtocolRoute::Builtin { app_id, .. } => {
+                session.route_kind == MiniAppSessionRouteKind::Builtin && session.app_id == *app_id
+            }
+            MiniAppProtocolRoute::Installed { app_id, .. } => {
+                matches!(
+                    session.route_kind,
+                    MiniAppSessionRouteKind::Installed | MiniAppSessionRouteKind::GroupPackage
+                ) && session.app_id == *app_id
+            }
+            MiniAppProtocolRoute::Draft { draft_id, .. } => {
+                session.is_draft_preview && session.draft_id.as_deref() == Some(draft_id.as_str())
+            }
+        };
+        if matches {
+            Some(session.clone())
+        } else {
+            None
+        }
+    }
+
+    fn has_active_draft_session(&self, draft_id: &str) -> bool {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .any(|s| s.is_draft_preview && s.draft_id.as_deref() == Some(draft_id))
+    }
+
+    fn find_active_package_asset(&self, app_id: &str, asset_path: &str) -> Option<Vec<u8>> {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        // Prefer the newest active session for `app_id` carrying verified in-memory files
+        // (supports previewing a new version of an already-installed app cleanly).
+        map.values()
+            .filter(|s| s.app_id == app_id)
+            .max_by_key(|s| s.created_at_ms)
+            .and_then(|s| s.package_files.as_ref())
+            .and_then(|files| files.get(asset_path).cloned())
+    }
+
+    /// Resolves a `teza-app://` or `http(s)://teza-app.localhost/...` protocol request.
+    ///
+    /// Security invariants:
+    /// - NEVER trusts `?token=` query params from the request URI (always strips query string).
+    /// - Injects `channel_token` into HTML documents ONLY when `?sid=<session_id>` matches an
+    ///   active session whose route (`app_id` / `draft_id` / `route_kind`) strictly matches the URI.
+    /// - Returns `403 Forbidden` for HTML documents missing a valid matching `sid`.
+    /// - Always applies `MINIAPP_HTML_CSP` / `MINIAPP_ASSET_CSP` + `X-Content-Type-Options: nosniff`.
+    pub fn resolve_protocol_request(
+        &self,
+        method_is_get_or_head: bool,
+        raw_uri: &str,
+    ) -> MiniAppProtocolResponse {
+        if !method_is_get_or_head {
+            return MiniAppProtocolResponse::error(405, "Method Not Allowed");
+        }
+
+        let parsed = match parse_teza_app_uri(raw_uri) {
+            Ok(p) => p,
+            Err(e) => return MiniAppProtocolResponse::error(400, format!("Bad Request: {e}")),
+        };
+
+        let uri_without_query = raw_uri
+            .trim()
+            .split('#')
+            .next()
+            .unwrap_or(raw_uri)
+            .split('?')
+            .next()
+            .unwrap_or(raw_uri);
+        let sid = extract_sid_from_uri(raw_uri);
+        let sdk_script_url = format!("{}/_sdk/teza-sdk.js", parsed.sdk_origin);
+
+        match &parsed.route {
+            MiniAppProtocolRoute::Sdk { .. } => {
+                self.resolver.resolve_request(uri_without_query, None)
+            }
+
+            MiniAppProtocolRoute::Builtin { asset_path, .. } => {
+                let is_html = resolve_mime_type(asset_path).starts_with("text/html");
+                if is_html {
+                    let Some(session) =
+                        self.find_matching_session_for_route(sid.as_deref(), &parsed.route)
+                    else {
+                        return MiniAppProtocolResponse::error(
+                            403,
+                            "Forbidden: missing or mismatched Mini App session",
+                        );
+                    };
+                    self.resolver
+                        .resolve_request(uri_without_query, Some(&session.channel_token))
+                } else {
+                    self.resolver.resolve_request(uri_without_query, None)
+                }
+            }
+
+            MiniAppProtocolRoute::Draft {
+                draft_id,
+                asset_path,
+            } => {
+                let is_html = resolve_mime_type(asset_path).starts_with("text/html");
+                if is_html {
+                    let Some(session) =
+                        self.find_matching_session_for_route(sid.as_deref(), &parsed.route)
+                    else {
+                        return MiniAppProtocolResponse::error(
+                            403,
+                            "Forbidden: missing or mismatched draft preview session",
+                        );
+                    };
+                    self.resolver
+                        .resolve_request(uri_without_query, Some(&session.channel_token))
+                } else if self.has_active_draft_session(draft_id) {
+                    self.resolver.resolve_request(uri_without_query, None)
+                } else {
+                    MiniAppProtocolResponse::error(403, "Forbidden: draft session is not active")
+                }
+            }
+
+            MiniAppProtocolRoute::Installed { app_id, asset_path } => {
+                let is_html = resolve_mime_type(asset_path).starts_with("text/html");
+                if is_html {
+                    let Some(session) =
+                        self.find_matching_session_for_route(sid.as_deref(), &parsed.route)
+                    else {
+                        return MiniAppProtocolResponse::error(
+                            403,
+                            "Forbidden: missing or mismatched Mini App session",
+                        );
+                    };
+                    if let Some(ref files) = session.package_files {
+                        return match files.get(asset_path) {
+                            Some(raw_bytes) => {
+                                let html = String::from_utf8_lossy(raw_bytes);
+                                let injected = inject_html_bootstrap(
+                                    &html,
+                                    &session.channel_token,
+                                    &sdk_script_url,
+                                );
+                                MiniAppProtocolResponse::ok(
+                                    resolve_mime_type(asset_path),
+                                    MINIAPP_HTML_CSP,
+                                    injected.into_bytes(),
+                                )
+                            }
+                            None => MiniAppProtocolResponse::error(404, "Mini App entry not found"),
+                        };
+                    }
+                    self.resolver
+                        .resolve_request(uri_without_query, Some(&session.channel_token))
+                } else {
+                    if let Some(bytes) = sid
+                        .as_deref()
+                        .and_then(|s| self.find_matching_session_for_route(Some(s), &parsed.route))
+                        .and_then(|s| s.package_files)
+                        .and_then(|files| files.get(asset_path).cloned())
+                        .or_else(|| self.find_active_package_asset(app_id, asset_path))
+                    {
+                        let mime = resolve_mime_type(asset_path);
+                        let csp = build_strict_csp_header(
+                            mime.contains("javascript") || mime.starts_with("text/css"),
+                        );
+                        return MiniAppProtocolResponse::ok(mime, csp, bytes);
+                    }
+                    self.resolver.resolve_request(uri_without_query, None)
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn handle_teza_app_protocol<R: tauri::Runtime>(
+    ctx: tauri::UriSchemeContext<'_, R>,
+    request: tauri::http::Request<Vec<u8>>,
+    responder: tauri::UriSchemeResponder,
+) {
+    let is_head = request.method() == tauri::http::Method::HEAD;
+    let allowed_method = request.method() == tauri::http::Method::GET || is_head;
+    let raw_uri = request.uri().to_string();
+    let mgr = ctx.app_handle().state::<AppState>().miniapps.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut resp = mgr.resolve_protocol_request(allowed_method, &raw_uri);
+        if is_head {
+            resp.body.clear();
+        }
+        responder.respond(resp.into_tauri_response());
+    });
+}
+
+fn extract_sid_from_uri(raw_uri: &str) -> Option<String> {
+    let without_frag = raw_uri.trim().split('#').next()?;
+    let (_, query) = without_frag.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "sid" || k == "session" {
+                let clean = v.trim();
+                if !clean.is_empty()
+                    && clean.len() <= 128
+                    && clean
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn protocol_origin() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "http://teza-app.localhost"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "teza-app://localhost"
+    }
+}
+
+fn sanitize_path_segment(raw: &str, label: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.is_empty() || clean.len() > 128 {
+        return Err(format!("{label} không hợp lệ"));
+    }
+    if clean.contains("..")
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains(':')
+        || clean.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return Err(format!("{label} chứa ký tự không an toàn"));
+    }
+    Ok(clean.to_string())
+}
+
+fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Không tạo được thư mục lưu gói: {e}"))?;
+    }
+    if dest.exists() {
+        let meta = fs::symlink_metadata(dest)
+            .map_err(|e| format!("Không kiểm tra được tệp đích: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Từ chối ghi đè đích là symlink hoặc không phải tệp thường".into());
+        }
+    }
+    let seq = MINIAPP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("miniapp");
+    let tmp = dest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    fs::write(&tmp, bytes).map_err(|e| format!("Không ghi được tệp tạm gói Mini App: {e}"))?;
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    fs::rename(&tmp, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Không lưu được gói Mini App: {e}")
+    })
+}
+
+fn verify_and_load_verified_package(
+    archive_path: &Path,
+    expected_sha256: &str,
+    expected_app_id: &str,
+    expected_version: Option<&str>,
+) -> Result<(MiniAppManifest, BTreeMap<String, Vec<u8>>), String> {
+    let meta = fs::symlink_metadata(archive_path)
+        .map_err(|_| format!("Không tìm thấy tệp gói Mini App: {}", archive_path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("Từ chối nạp gói Mini App là symlink hoặc không phải tệp thường".into());
+    }
+    if meta.len() > MAX_PACKAGE_ARCHIVE_BYTES {
+        return Err("Tệp gói Mini App vượt quá giới hạn dung lượng an toàn".into());
+    }
+    let actual_sha = sha256_file(archive_path).map_err(|e| e.to_string())?;
+    if !verify_sha256_hex(&actual_sha, expected_sha256) {
+        return Err(format!(
+            "Phát hiện gói Mini App '{expected_app_id}' đã bị chỉnh sửa sau khi cài/duyệt (SHA-256 sai lệch)."
+        ));
+    }
+    let bytes = fs::read(archive_path)
+        .map_err(|e| format!("Không đọc được gói Mini App: {e}"))?;
+    let packed = parse_teza_app_zip_bytes(&bytes).map_err(|e| e.to_string())?;
+    if packed.manifest.id != expected_app_id {
+        return Err(format!(
+            "manifest.json trong gói ('{}') không khớp app_id '{expected_app_id}'",
+            packed.manifest.id
+        ));
+    }
+    if let Some(ver) = expected_version {
+        if packed.manifest.version != ver {
+            return Err(format!(
+                "Phiên bản trong gói ('{}') không khớp phiên bản đã duyệt '{ver}'",
+                packed.manifest.version
+            ));
+        }
+    }
+    Ok((packed.manifest, packed.files))
+}
+
+fn verify_unpacked_dir_matches_package(
+    unpacked_dir: &Path,
+    expected_files: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    if !unpacked_dir.exists() {
+        return Ok(());
+    }
+    for (rel_path, expected_bytes) in expected_files {
+        let norm = validate_relative_asset_path(rel_path).map_err(|e| e.to_string())?;
+        let mut p = unpacked_dir.to_path_buf();
+        for seg in norm.split('/') {
+            p.push(seg);
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            return Err(format!(
+                "Phát hiện tệp Mini App đã cài bị xóa hoặc thiếu: '{norm}'"
+            ));
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("Phát hiện symlink trái phép trong Mini App: '{norm}'"));
+        }
+        let disk_bytes = fs::read(&p)
+            .map_err(|e| format!("Không kiểm tra được toàn vẹn tệp '{norm}': {e}"))?;
+        if disk_bytes != *expected_bytes {
+            return Err(format!(
+                "Phát hiện tệp Mini App '{norm}' trên đĩa bị chỉnh sửa trái phép (sai lệch toàn vẹn)."
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Group Role & DTO Mapping Helpers
+// ============================================================================
+
+async fn resolve_group_context(
+    state: &AppState,
+    group_id: &str,
+) -> (
+    String,
+    String,
+    String,
+    GroupAdminRoleSet,
+    Vec<zalo_core::chat::ThreadMemberDto>,
+) {
+    let (sess_snapshot, my_uid, my_name) = {
+        let sess = state.session.lock().await;
+        (
+            sess.clone_shallow(),
+            sess.profile.uid.clone(),
+            sess.profile.display_name.clone(),
+        )
+    };
+    let (thread_title, known_profiles) = {
+        let reader = state.store_reader.read().await.clone();
+        let gid = group_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let title = reader
+                .get_thread_title(&gid)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| gid.clone());
+            let known = reader.resolve_known_profiles().unwrap_or_default();
+            (title, known)
+        })
+        .await
+        .unwrap_or_else(|_| (group_id.to_string(), HashMap::new()))
+    };
+
+    let mut admins = GroupAdminRoleSet::default();
+    let mut members = Vec::new();
+    if sess_snapshot.is_authenticated() {
+        if let Ok(details) =
+            threads::fetch_group_details(&sess_snapshot, group_id, &known_profiles).await
+        {
+            admins.creator_id = details.creator_id;
+            admins.admin_ids = details.admin_ids;
+            members = details.members;
+        }
+    }
+    (thread_title, my_uid, my_name, admins, members)
+}
+
+fn binding_record_to_dto(
+    rec: MiniAppGroupBindingRecord,
+    known_profiles: &HashMap<String, (String, String)>,
+    my_uid: &str,
+    my_name: &str,
+) -> Option<MiniAppGroupBindingDto> {
+    let manifest = MiniAppManifest::parse_and_validate(&rec.manifest_json).ok()?;
+    let submitted_by_name = if !rec.submitted_by.is_empty() && rec.submitted_by == my_uid {
+        if my_name.trim().is_empty() {
+            Some("Bạn".to_string())
+        } else {
+            Some(my_name.to_string())
+        }
+    } else {
+        known_profiles
+            .get(&rec.submitted_by)
+            .map(|(name, _)| name.clone())
+            .filter(|n| !n.trim().is_empty())
+    };
+    let package_path = if rec.package_path.trim().is_empty() {
+        None
+    } else {
+        Some(rec.package_path)
+    };
+    Some(MiniAppGroupBindingDto {
+        group_id: rec.group_id,
+        app_id: rec.app_id,
+        version: rec.version,
+        sha256: rec.sha256,
+        status: rec.status,
+        submitted_by: rec.submitted_by,
+        submitted_by_name,
+        approved_by: rec.approved_by,
+        reject_reason: rec.reject_reason,
+        manifest,
+        package_path,
+        created_at: rec.created_at,
+        updated_at: rec.updated_at,
+    })
+}
+
+fn normalize_group_driver_kind(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "zalo_native" => Ok(MINIAPP_DRIVER_ZALO_NATIVE),
+        "shared_folder" => Ok(MINIAPP_DRIVER_SHARED_FOLDER),
+        "hub" | "teza_hub" => Ok(MINIAPP_DRIVER_HUB),
+        other => Err(format!("Storage Driver không hợp lệ: {other}")),
+    }
+}
+
+fn normalize_permission_decision_input(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "allow" => Ok(MINIAPP_PERMISSION_ALLOW),
+        "deny" => Ok(MINIAPP_PERMISSION_DENY),
+        "prompt" | "ask" => Ok(MINIAPP_PERMISSION_PROMPT),
+        other => Err(format!("Quyết định quyền không hợp lệ: {other}")),
+    }
+}
+
+fn build_install_list(store: &MessageStore) -> Result<Vec<MiniAppInstallDto>, String> {
+    let persisted = store.list_miniapp_installs().map_err(|e| e.to_string())?;
+    let mut by_id: HashMap<String, MiniAppInstallRecord> = persisted
+        .into_iter()
+        .map(|r| (r.app_id.clone(), r))
+        .collect();
+
+    let mut out = Vec::new();
+    for seed in cached_builtin_seeds() {
+        let override_row = by_id.remove(&seed.app_id);
+        let (enabled, installed_at, updated_at) = match override_row {
+            Some(row) => (row.enabled, row.installed_at, row.updated_at),
+            None => (true, 0, 0),
+        };
+        out.push(MiniAppInstallDto {
+            app_id: seed.app_id.clone(),
+            version: seed.version.clone(),
+            sha256: seed.sha256.clone(),
+            scope: seed.scope.clone(),
+            source: "builtin".to_string(),
+            manifest: seed.manifest.clone(),
+            enabled,
+            installed_at,
+            updated_at,
+            is_builtin: true,
+        });
+    }
+
+    let mut custom: Vec<MiniAppInstallRecord> = by_id.into_values().collect();
+    custom.sort_by(|a, b| {
+        b.installed_at
+            .cmp(&a.installed_at)
+            .then_with(|| a.app_id.cmp(&b.app_id))
+    });
+    for row in custom {
+        let Ok(manifest) = MiniAppManifest::parse_and_validate(&row.manifest_json) else {
+            continue;
+        };
+        out.push(MiniAppInstallDto {
+            app_id: row.app_id,
+            version: row.version,
+            sha256: row.sha256,
+            scope: row.scope,
+            source: row.source,
+            manifest,
+            enabled: row.enabled,
+            installed_at: row.installed_at,
+            updated_at: row.updated_at,
+            is_builtin: false,
+        });
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// 16 Tauri Commands (`miniapp_*`)
+// ============================================================================
+
+#[tauri::command]
+pub(crate) async fn miniapp_list_installed(
+    state: State<'_, AppState>,
+) -> Result<Vec<MiniAppInstallDto>, String> {
+    let store = state.store.lock().await;
+    build_install_list(&store)
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_install_local(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> Result<Option<MiniAppInstallDto>, String> {
+    let chosen_path = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let hwnd = main_window_hwnd(&app);
+            let picked = tokio::task::spawn_blocking(move || file_dialog::pick_single_file(hwnd))
+                .await
+                .map_err(|e| e.to_string())??;
+            match picked {
+                Some(p) => p,
+                None => return Ok(None),
+            }
+        }
+    };
+
+    let mgr = state.miniapps.clone();
+    let (packed, archive_bytes) = tokio::task::spawn_blocking(move || {
+        load_local_miniapp_package(&chosen_path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if get_builtin_miniapp(&packed.manifest.id).is_some() {
+        return Err(format!(
+            "Không thể ghi đè Mini App dựng sẵn '{}'. Vui lòng đổi mã id trong manifest.json.",
+            packed.manifest.id
+        ));
+    }
+
+    let app_id = packed.manifest.id.clone();
+    let pkg_path = mgr.personal_package_path(&app_id)?;
+    let install_dir = mgr.installed_app_dir(&app_id)?;
+    let expected_sha = packed.sha256.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        write_bytes_atomic(&pkg_path, &archive_bytes)?;
+        unpack_teza_app_bytes_to_dir(&archive_bytes, &install_dir, Some(&expected_sha))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let manifest_json = serde_json::to_string(&packed.manifest)
+        .map_err(|e| format!("Không tuần tự hóa được manifest.json: {e}"))?;
+    let now = chrono_now_ms();
+    let saved = {
+        let store = state.store.lock().await;
+        store
+            .upsert_miniapp_install(&MiniAppInstallRecord {
+                app_id: packed.manifest.id.clone(),
+                version: packed.manifest.version.clone(),
+                sha256: packed.sha256.clone(),
+                scope: packed.manifest.scope.as_str().to_string(),
+                source: "local".to_string(),
+                manifest_json,
+                enabled: true,
+                installed_at: now,
+                updated_at: now,
+            })
+            .map_err(|e| e.to_string())?
+    };
+
+    Ok(Some(MiniAppInstallDto {
+        app_id: saved.app_id,
+        version: saved.version,
+        sha256: saved.sha256,
+        scope: saved.scope,
+        source: saved.source,
+        manifest: packed.manifest,
+        enabled: saved.enabled,
+        installed_at: saved.installed_at,
+        updated_at: saved.updated_at,
+        is_builtin: false,
+    }))
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_uninstall(
+    state: State<'_, AppState>,
+    app_id: String,
+) -> Result<bool, String> {
+    let clean_id = app_id.trim().to_string();
+    validate_app_id(&clean_id).map_err(|e| e.to_string())?;
+    if get_builtin_miniapp(&clean_id).is_some() {
+        return Ok(false);
+    }
+
+    state.miniapps.close_sessions_for_app(&clean_id);
+    let deleted = {
+        let store = state.store.lock().await;
+        store
+            .delete_miniapp_install(&clean_id, true)
+            .map_err(|e| e.to_string())?
+    };
+
+    let install_dir = state.miniapps.installed_app_dir(&clean_id)?;
+    let pkg_path = state.miniapps.personal_package_path(&clean_id)?;
+    let _ = tokio::task::spawn_blocking(move || {
+        if install_dir.exists() {
+            let _ = fs::remove_dir_all(&install_dir);
+        }
+        if pkg_path.exists() {
+            let _ = fs::remove_file(&pkg_path);
+        }
+    })
+    .await;
+
+    Ok(deleted)
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_set_enabled(
+    state: State<'_, AppState>,
+    app_id: String,
+    enabled: bool,
+) -> Result<Option<MiniAppInstallDto>, String> {
+    let clean_id = app_id.trim().to_string();
+    validate_app_id(&clean_id).map_err(|e| e.to_string())?;
+
+    if !enabled {
+        state.miniapps.close_sessions_for_app(&clean_id);
+    }
+
+    let store = state.store.lock().await;
+    if let Some((manifest, sha256, manifest_json)) = find_builtin_seed(&clean_id) {
+        let now = chrono_now_ms();
+        let saved = store
+            .upsert_miniapp_install(&MiniAppInstallRecord {
+                app_id: clean_id.clone(),
+                version: manifest.version.clone(),
+                sha256,
+                scope: manifest.scope.as_str().to_string(),
+                source: "builtin".to_string(),
+                manifest_json,
+                enabled,
+                installed_at: now,
+                updated_at: now,
+            })
+            .map_err(|e| e.to_string())?;
+        return Ok(Some(MiniAppInstallDto {
+            app_id: saved.app_id,
+            version: saved.version,
+            sha256: saved.sha256,
+            scope: saved.scope,
+            source: "builtin".to_string(),
+            manifest,
+            enabled: saved.enabled,
+            installed_at: saved.installed_at,
+            updated_at: saved.updated_at,
+            is_builtin: true,
+        }));
+    }
+
+    let existed = store
+        .set_miniapp_enabled(&clean_id, enabled)
+        .map_err(|e| e.to_string())?;
+    if !existed {
+        return Ok(None);
+    }
+    let Some(row) = store
+        .get_miniapp_install(&clean_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let manifest = MiniAppManifest::parse_and_validate(&row.manifest_json)
+        .map_err(|e| e.to_string())?;
+    Ok(Some(MiniAppInstallDto {
+        app_id: row.app_id,
+        version: row.version,
+        sha256: row.sha256,
+        scope: row.scope,
+        source: row.source,
+        manifest,
+        enabled: row.enabled,
+        installed_at: row.installed_at,
+        updated_at: row.updated_at,
+        is_builtin: false,
+    }))
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_list_permissions(
+    state: State<'_, AppState>,
+    app_id: String,
+    thread_id: Option<String>,
+) -> Result<Vec<MiniAppPermissionRecord>, String> {
+    let clean_id = app_id.trim();
+    if clean_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let store = state.store.lock().await;
+    match thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tid) => {
+            let mut global = store
+                .list_miniapp_permissions(clean_id, Some(""))
+                .map_err(|e| e.to_string())?;
+            let scoped = store
+                .list_miniapp_permissions(clean_id, Some(tid))
+                .map_err(|e| e.to_string())?;
+            global.extend(scoped);
+            Ok(global)
+        }
+        None => store
+            .list_miniapp_permissions(clean_id, None)
+            .map_err(|e| e.to_string()),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_set_permission(
+    state: State<'_, AppState>,
+    app_id: String,
+    permission: String,
+    decision: String,
+    thread_id: Option<String>,
+) -> Result<MiniAppPermissionRecord, String> {
+    let clean_perm = permission.trim();
+    if MiniAppPermission::from_permission_str(clean_perm).is_none() {
+        return Err(format!("Quyền Mini App không hợp lệ: '{clean_perm}'"));
+    }
+    let normalized_decision = normalize_permission_decision_input(&decision)?;
+    let tid = thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let store = state.store.lock().await;
+    store
+        .set_miniapp_permission(app_id.trim(), tid, clean_perm, normalized_decision)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_open_session(
+    state: State<'_, AppState>,
+    app_id: String,
+    thread_id: Option<String>,
+    group_id: Option<String>,
+    draft_id: Option<String>,
+    sandbox_preview: Option<bool>,
+) -> Result<MiniAppSessionDto, String> {
+    let clean_draft_id = draft_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_group_id = group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_thread_id = thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let want_sandbox = sandbox_preview.unwrap_or(false) || clean_draft_id.is_some();
+
+    let channel_token =
+        generate_protocol_token().map_err(|e| format!("Không tạo được channel token: {e}"))?;
+    let sid_entropy =
+        generate_protocol_token().map_err(|e| format!("Không tạo được session id: {e}"))?;
+    let session_id = format!("ma_{}", &sid_entropy[..24]);
+    let origin = protocol_origin();
+
+    // Case 1: AI Draft Sandbox Preview
+    if let Some(did) = clean_draft_id {
+        validate_draft_id(&did).map_err(|e| e.to_string())?;
+        let drafts = state.miniapps.drafts().clone();
+        let did_clone = did.clone();
+        let manifest = tokio::task::spawn_blocking(move || -> Result<MiniAppManifest, String> {
+            let raw_manifest = drafts
+                .read_draft_file(&did_clone, "manifest.json")
+                .map_err(|e| e.to_string())?;
+            let manifest = MiniAppManifest::parse_and_validate(&raw_manifest)
+                .map_err(|e| e.to_string())?;
+            let _ = drafts
+                .read_draft_file_bytes(&did_clone, &manifest.entry)
+                .map_err(|e| format!("Bản nháp thiếu tệp entry '{}': {e}", manifest.entry))?;
+            Ok(manifest)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        let entry_url = format!("{origin}/_draft/{did}/{}?sid={session_id}", manifest.entry);
+        let active = MiniAppActiveSession {
+            session_id: session_id.clone(),
+            app_id: manifest.id.clone(),
+            thread_id: clean_thread_id.clone(),
+            group_id: clean_group_id.clone(),
+            channel_token: channel_token.clone(),
+            is_draft_preview: true,
+            is_sandbox_preview: true,
+            draft_id: Some(did.clone()),
+            manifest: manifest.clone(),
+            route_kind: MiniAppSessionRouteKind::Draft,
+            package_files: None,
+            created_at_ms: chrono_now_ms(),
+            sandbox_local_kv: HashMap::new(),
+            sandbox_group_db: HashMap::new(),
+        };
+        state.miniapps.register_session(active);
+        return Ok(MiniAppSessionDto {
+            session_id,
+            app_id: manifest.id.clone(),
+            entry_url,
+            channel_token,
+            is_sandbox_preview: true,
+            draft_id: Some(did),
+            thread_id: clean_thread_id,
+            group_id: clean_group_id,
+            manifest,
+        });
+    }
+
+    let clean_app_id = app_id.trim().to_string();
+    validate_app_id(&clean_app_id).map_err(|e| e.to_string())?;
+
+    // Case 2: Group Mini App (Approved live run OR Admin Sandbox Preview of pending/approved binding)
+    if let Some(gid) = clean_group_id.clone() {
+        let (bindings, driver_cfg) = {
+            let store = state.store.lock().await;
+            let list = store
+                .list_miniapp_group_bindings(&gid, None)
+                .map_err(|e| e.to_string())?;
+            let drv = store
+                .get_or_default_miniapp_group_driver(&gid)
+                .map_err(|e| e.to_string())?;
+            (list, drv)
+        };
+        let matching: Vec<MiniAppGroupBindingRecord> = bindings
+            .into_iter()
+            .filter(|b| b.app_id == clean_app_id)
+            .collect();
+        let binding = if want_sandbox {
+            matching
+                .iter()
+                .find(|b| b.status == MINIAPP_BINDING_PENDING)
+                .or_else(|| matching.iter().find(|b| b.status == MINIAPP_BINDING_APPROVED))
+                .or_else(|| matching.first())
+                .cloned()
+        } else {
+            matching
+                .into_iter()
+                .find(|b| b.status == MINIAPP_BINDING_APPROVED)
+        }
+        .ok_or_else(|| {
+            if want_sandbox {
+                format!("Không tìm thấy bản đề xuất Mini App '{clean_app_id}' trong nhóm")
+            } else {
+                format!(
+                    "Mini App '{clean_app_id}' chưa được Trưởng/Phó nhóm duyệt cho nhóm này."
+                )
+            }
+        })?;
+
+        let (manifest, route_kind, package_files, entry_url) = if !binding.package_path.trim().is_empty() {
+            let pkg_path = PathBuf::from(&binding.package_path);
+            let expected_sha = binding.sha256.clone();
+            let expected_id = binding.app_id.clone();
+            let expected_ver = binding.version.clone();
+            let driver_shared = if !want_sandbox
+                && driver_cfg.driver_kind == MINIAPP_DRIVER_SHARED_FOLDER
+                && !driver_cfg.shared_folder_path.trim().is_empty()
+            {
+                Some(driver_cfg.shared_folder_path.clone())
+            } else {
+                None
+            };
+            let gid_clone = gid.clone();
+            let (manifest, files) = tokio::task::spawn_blocking(move || {
+                if let Some(shared_path) = driver_shared {
+                    let drv = SharedFolderDriver::new(&shared_path);
+                    if let Ok((reg_rec, _)) =
+                        drv.load_verified_approved_package(&gid_clone, &expected_id, &expected_ver)
+                    {
+                        if !verify_sha256_hex(&reg_rec.sha256, &expected_sha) {
+                            return Err(
+                                "SHA-256 trên thư mục dùng chung không khớp bản duyệt cục bộ"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                verify_and_load_verified_package(
+                    &pkg_path,
+                    &expected_sha,
+                    &expected_id,
+                    Some(&expected_ver),
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+
+            let url = format!("{origin}/app/{}/{}?sid={session_id}", manifest.id, manifest.entry);
+            (
+                manifest,
+                MiniAppSessionRouteKind::GroupPackage,
+                Some(Arc::new(files)),
+                url,
+            )
+        } else if let Some((manifest, builtin_sha, _)) = find_builtin_seed(&clean_app_id) {
+            if !verify_sha256_hex(&builtin_sha, &binding.sha256) {
+                return Err(format!(
+                    "Mã SHA-256 của Mini App dựng sẵn '{clean_app_id}' không khớp bản duyệt nhóm."
+                ));
+            }
+            let url = format!(
+                "{origin}/builtin/{}/{}?sid={session_id}",
+                manifest.id, manifest.entry
+            );
+            (manifest, MiniAppSessionRouteKind::Builtin, None, url)
+        } else if driver_cfg.driver_kind == MINIAPP_DRIVER_SHARED_FOLDER
+            && !driver_cfg.shared_folder_path.trim().is_empty()
+        {
+            let shared_path = driver_cfg.shared_folder_path.clone();
+            let gid_clone = gid.clone();
+            let expected_id = binding.app_id.clone();
+            let expected_ver = binding.version.clone();
+            let expected_sha = binding.sha256.clone();
+            let (manifest, files) = tokio::task::spawn_blocking(move || {
+                let drv = SharedFolderDriver::new(&shared_path);
+                let (rec, packed) = drv
+                    .load_verified_approved_package(&gid_clone, &expected_id, &expected_ver)
+                    .map_err(|e| e.to_string())?;
+                if !verify_sha256_hex(&rec.sha256, &expected_sha) {
+                    return Err("SHA-256 trên thư mục dùng chung không khớp bản duyệt".into());
+                }
+                Ok::<_, String>((packed.manifest, packed.files))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            let url = format!("{origin}/app/{}/{}?sid={session_id}", manifest.id, manifest.entry);
+            (
+                manifest,
+                MiniAppSessionRouteKind::GroupPackage,
+                Some(Arc::new(files)),
+                url,
+            )
+        } else {
+            return Err(format!(
+                "Không tìm thấy gói tệp cho Mini App nhóm '{clean_app_id}'."
+            ));
+        };
+
+        let active = MiniAppActiveSession {
+            session_id: session_id.clone(),
+            app_id: manifest.id.clone(),
+            thread_id: clean_thread_id.clone().or_else(|| Some(gid.clone())),
+            group_id: Some(gid.clone()),
+            channel_token: channel_token.clone(),
+            is_draft_preview: false,
+            is_sandbox_preview: want_sandbox,
+            draft_id: None,
+            manifest: manifest.clone(),
+            route_kind,
+            package_files,
+            created_at_ms: chrono_now_ms(),
+            sandbox_local_kv: HashMap::new(),
+            sandbox_group_db: HashMap::new(),
+        };
+        state.miniapps.register_session(active);
+        return Ok(MiniAppSessionDto {
+            session_id,
+            app_id: manifest.id.clone(),
+            entry_url,
+            channel_token,
+            is_sandbox_preview: want_sandbox,
+            draft_id: None,
+            thread_id: clean_thread_id.or(Some(gid.clone())),
+            group_id: Some(gid),
+            manifest,
+        });
+    }
+
+    // Case 3: Builtin Personal/Standalone Mini App
+    if let Some((manifest, _, _)) = find_builtin_seed(&clean_app_id) {
+        if !want_sandbox {
+            let store = state.store.lock().await;
+            if let Some(row) = store
+                .get_miniapp_install(&clean_app_id)
+                .map_err(|e| e.to_string())?
+            {
+                if !row.enabled {
+                    return Err(format!("Mini App '{}' đang bị tắt.", manifest.name));
+                }
+            }
+        }
+        let entry_url = format!(
+            "{origin}/builtin/{}/{}?sid={session_id}",
+            manifest.id, manifest.entry
+        );
+        let active = MiniAppActiveSession {
+            session_id: session_id.clone(),
+            app_id: manifest.id.clone(),
+            thread_id: clean_thread_id.clone(),
+            group_id: None,
+            channel_token: channel_token.clone(),
+            is_draft_preview: false,
+            is_sandbox_preview: want_sandbox,
+            draft_id: None,
+            manifest: manifest.clone(),
+            route_kind: MiniAppSessionRouteKind::Builtin,
+            package_files: None,
+            created_at_ms: chrono_now_ms(),
+            sandbox_local_kv: HashMap::new(),
+            sandbox_group_db: HashMap::new(),
+        };
+        state.miniapps.register_session(active);
+        return Ok(MiniAppSessionDto {
+            session_id,
+            app_id: manifest.id.clone(),
+            entry_url,
+            channel_token,
+            is_sandbox_preview: want_sandbox,
+            draft_id: None,
+            thread_id: clean_thread_id,
+            group_id: None,
+            manifest,
+        });
+    }
+
+    // Case 4: Installed Local / AI Draft / Store Mini App (verify SHA-256 tamper lock!)
+    let installed = {
+        let store = state.store.lock().await;
+        store
+            .get_miniapp_install(&clean_app_id)
+            .map_err(|e| e.to_string())?
+    }
+    .ok_or_else(|| format!("Mini App '{clean_app_id}' chưa được cài đặt"))?;
+
+    if !installed.enabled && !want_sandbox {
+        return Err(format!("Mini App '{clean_app_id}' đang bị tắt."));
+    }
+
+    let pkg_path = state.miniapps.personal_package_path(&clean_app_id)?;
+    let install_dir = state.miniapps.installed_app_dir(&clean_app_id)?;
+    let expected_sha = installed.sha256.clone();
+    let expected_ver = installed.version.clone();
+    let app_id_clone = clean_app_id.clone();
+
+    let (manifest, files) = tokio::task::spawn_blocking(move || {
+        let (manifest, files) = verify_and_load_verified_package(
+            &pkg_path,
+            &expected_sha,
+            &app_id_clone,
+            Some(&expected_ver),
+        )?;
+        verify_unpacked_dir_matches_package(&install_dir, &files)?;
+        Ok::<_, String>((manifest, files))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let entry_url = format!("{origin}/app/{}/{}?sid={session_id}", manifest.id, manifest.entry);
+    let active = MiniAppActiveSession {
+        session_id: session_id.clone(),
+        app_id: manifest.id.clone(),
+        thread_id: clean_thread_id.clone(),
+        group_id: None,
+        channel_token: channel_token.clone(),
+        is_draft_preview: false,
+        is_sandbox_preview: want_sandbox,
+        draft_id: None,
+        manifest: manifest.clone(),
+        route_kind: MiniAppSessionRouteKind::Installed,
+        package_files: Some(Arc::new(files)),
+        created_at_ms: chrono_now_ms(),
+        sandbox_local_kv: HashMap::new(),
+        sandbox_group_db: HashMap::new(),
+    };
+    state.miniapps.register_session(active);
+
+    Ok(MiniAppSessionDto {
+        session_id,
+        app_id: manifest.id.clone(),
+        entry_url,
+        channel_token,
+        is_sandbox_preview: want_sandbox,
+        draft_id: None,
+        thread_id: clean_thread_id,
+        group_id: None,
+        manifest,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_close_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<bool, String> {
+    Ok(state.miniapps.remove_session(&session_id))
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_rpc(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    method: String,
+    params: Option<Value>,
+    channel_token: Option<String>,
+) -> Result<MiniAppRpcResponseDto, String> {
+    let Some(session) = state.miniapps.get_session(&session_id) else {
+        return Ok(MiniAppRpcResponseDto::err(
+            "INVALID_SESSION",
+            "Phiên Mini App không tồn tại hoặc đã đóng.",
+        ));
+    };
+
+    // Strict constant-time channel_token check
+    let provided_token = channel_token.as_deref().unwrap_or("");
+    if provided_token.is_empty()
+        || !constant_time_eq(provided_token.as_bytes(), session.channel_token.as_bytes())
+    {
+        return Ok(MiniAppRpcResponseDto::err(
+            "INVALID_CHANNEL_TOKEN",
+            "Mã xác thực kênh Mini App không hợp lệ.",
+        ));
+    }
+
+    let params_val = params.unwrap_or_else(|| json!({}));
+    let active_tid = {
+        let live = state.active_thread_id.lock().await.clone();
+        live.or_else(|| session.thread_id.clone())
+    };
+    let method_norm = method.trim();
+
+    match method_norm {
+        "theme.get" | "theme:get" => {
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                MiniAppPermission::ThemeRead,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            Ok(MiniAppRpcResponseDto::ok(json!({
+                "theme": "dark",
+                "mode": "dark",
+                "isDark": true,
+                "vars": {},
+            })))
+        }
+
+        "context.getActiveThread" | "context:getActiveThread" => {
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                MiniAppPermission::ThreadContext,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            if session.is_sandbox_preview {
+                let is_group = session.group_id.is_some();
+                return Ok(MiniAppRpcResponseDto::ok(json!({
+                    "threadId": "sandbox-thread",
+                    "name": "Hội thoại thử nghiệm (Sandbox)",
+                    "isGroup": is_group,
+                    "title": "Hội thoại thử nghiệm (Sandbox)",
+                    "kind": if is_group { "group" } else { "direct" },
+                })));
+            }
+            let Some(tid) = active_tid else {
+                return Ok(MiniAppRpcResponseDto::ok(Value::Null));
+            };
+            let thread_opt = {
+                let store = state.store.lock().await;
+                store.get_thread_by_id(&tid).ok().flatten()
+            };
+            let result = match thread_opt {
+                Some(th) => {
+                    let is_group = th.kind == ThreadKind::Group;
+                    let kind_str = match th.kind {
+                        ThreadKind::Direct => "direct",
+                        ThreadKind::Group => "group",
+                        ThreadKind::Cloud => "cloud",
+                    };
+                    json!({
+                        "threadId": th.id,
+                        "name": th.title,
+                        "isGroup": is_group,
+                        "title": th.title,
+                        "kind": kind_str,
+                    })
+                }
+                None => Value::Null,
+            };
+            Ok(MiniAppRpcResponseDto::ok(result))
+        }
+
+        "local.get" | "local:get" => {
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                MiniAppPermission::StorageLocal,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            let key = params_val
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if key.is_empty() {
+                return Ok(MiniAppRpcResponseDto::err("INVALID_PARAMS", "Thiếu tham số key"));
+            }
+            let per_thread = params_val
+                .get("perThread")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let scope_tid = if per_thread {
+                active_tid.as_deref().unwrap_or("")
+            } else {
+                ""
+            };
+            if session.is_sandbox_preview {
+                let val = state
+                    .miniapps
+                    .with_session_mut(&session.session_id, |s| {
+                        s.sandbox_local_kv
+                            .get(&(scope_tid.to_string(), key.to_string()))
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    })
+                    .unwrap_or(Value::Null);
+                return Ok(MiniAppRpcResponseDto::ok(val));
+            }
+            let store = state.store.lock().await;
+            let entry = store
+                .get_miniapp_kv(
+                    &session.app_id,
+                    if scope_tid.is_empty() { None } else { Some(scope_tid) },
+                    key,
+                )
+                .map_err(|e| e.to_string())?;
+            let val = entry
+                .and_then(|e| serde_json::from_str::<Value>(&e.value_json).ok())
+                .unwrap_or(Value::Null);
+            Ok(MiniAppRpcResponseDto::ok(val))
+        }
+
+        "local.set" | "local:set" => {
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                MiniAppPermission::StorageLocal,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            let key = params_val
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if key.is_empty() {
+                return Ok(MiniAppRpcResponseDto::err("INVALID_PARAMS", "Thiếu tham số key"));
+            }
+            let value = params_val.get("value").cloned().unwrap_or(Value::Null);
+            let per_thread = params_val
+                .get("perThread")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let scope_tid = if per_thread {
+                active_tid.as_deref().unwrap_or("")
+            } else {
+                ""
+            };
+            if session.is_sandbox_preview {
+                state.miniapps.with_session_mut(&session.session_id, |s| {
+                    s.sandbox_local_kv
+                        .insert((scope_tid.to_string(), key.to_string()), value);
+                });
+                return Ok(MiniAppRpcResponseDto::ok(Value::Bool(true)));
+            }
+            let value_json = serde_json::to_string(&value)
+                .map_err(|e| format!("Không tuần tự hóa được giá trị KV: {e}"))?;
+            let store = state.store.lock().await;
+            match store.set_miniapp_kv(
+                &session.app_id,
+                if scope_tid.is_empty() { None } else { Some(scope_tid) },
+                key,
+                &value_json,
+            ) {
+                Ok(_) => Ok(MiniAppRpcResponseDto::ok(Value::Bool(true))),
+                Err(e) => Ok(MiniAppRpcResponseDto::err("STORAGE_ERROR", e.to_string())),
+            }
+        }
+
+        "local.delete" | "local:delete" => {
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                MiniAppPermission::StorageLocal,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            let key = params_val
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if key.is_empty() {
+                return Ok(MiniAppRpcResponseDto::err("INVALID_PARAMS", "Thiếu tham số key"));
+            }
+            let per_thread = params_val
+                .get("perThread")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let scope_tid = if per_thread {
+                active_tid.as_deref().unwrap_or("")
+            } else {
+                ""
+            };
+            if session.is_sandbox_preview {
+                let removed = state
+                    .miniapps
+                    .with_session_mut(&session.session_id, |s| {
+                        s.sandbox_local_kv
+                            .remove(&(scope_tid.to_string(), key.to_string()))
+                            .is_some()
+                    })
+                    .unwrap_or(false);
+                return Ok(MiniAppRpcResponseDto::ok(Value::Bool(removed)));
+            }
+            let store = state.store.lock().await;
+            let removed = store
+                .delete_miniapp_kv(
+                    &session.app_id,
+                    if scope_tid.is_empty() { None } else { Some(scope_tid) },
+                    key,
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(MiniAppRpcResponseDto::ok(Value::Bool(removed)))
+        }
+
+        "local.list" | "local:list" => {
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                MiniAppPermission::StorageLocal,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            let prefix = params_val
+                .get("prefix")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let per_thread = params_val
+                .get("perThread")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let scope_tid = if per_thread {
+                active_tid.as_deref().unwrap_or("")
+            } else {
+                ""
+            };
+            if session.is_sandbox_preview {
+                let items = state
+                    .miniapps
+                    .with_session_mut(&session.session_id, |s| {
+                        let mut out: Vec<Value> = s
+                            .sandbox_local_kv
+                            .iter()
+                            .filter(|((tid, k), _)| tid == scope_tid && k.starts_with(prefix))
+                            .map(|((_, k), v)| json!({ "key": k, "value": v }))
+                            .collect();
+                        out.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+                        out
+                    })
+                    .unwrap_or_default();
+                return Ok(MiniAppRpcResponseDto::ok(Value::Array(items)));
+            }
+            let store = state.store.lock().await;
+            let entries = store
+                .list_miniapp_kv(
+                    &session.app_id,
+                    if scope_tid.is_empty() { None } else { Some(scope_tid) },
+                    if prefix.is_empty() { None } else { Some(prefix) },
+                )
+                .map_err(|e| e.to_string())?;
+            let out: Vec<Value> = entries
+                .into_iter()
+                .map(|e| {
+                    let parsed = serde_json::from_str::<Value>(&e.value_json).unwrap_or(Value::Null);
+                    json!({
+                        "key": e.key,
+                        "value": parsed,
+                        "updatedAt": e.updated_at,
+                    })
+                })
+                .collect();
+            Ok(MiniAppRpcResponseDto::ok(Value::Array(out)))
+        }
+
+        "composer.insertText" | "composer:insertText" | "composer:insert" => {
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                MiniAppPermission::ComposerInsert,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            let text = params_val
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if text.len() > MAX_COMPOSER_INSERT_BYTES {
+                return Ok(MiniAppRpcResponseDto::err(
+                    "TEXT_TOO_LARGE",
+                    "Nội dung chèn vào ô soạn thảo vượt quá 64 KiB.",
+                ));
+            }
+            let mode = match params_val.get("mode").and_then(Value::as_str) {
+                Some("replace") => "replace",
+                _ => "append",
+            };
+            let _ = app.emit(
+                "miniapp://composer-insert",
+                MiniAppComposerInsertEvent {
+                    app_id: session.app_id.clone(),
+                    thread_id: active_tid.clone(),
+                    text: text.to_string(),
+                    mode: mode.to_string(),
+                },
+            );
+            Ok(MiniAppRpcResponseDto::ok(Value::Bool(true)))
+        }
+
+        "messages.getRecent" | "messages:getRecent" => {
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                MiniAppPermission::MessagesReadRecent,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            if session.is_sandbox_preview {
+                return Ok(MiniAppRpcResponseDto::ok(json!([
+                    {
+                        "msgId": "sandbox-msg-1",
+                        "msg_id": "sandbox-msg-1",
+                        "senderId": "sandbox_member",
+                        "sender_id": "sandbox_member",
+                        "senderName": "Thành viên mẫu",
+                        "sender_name": "Thành viên mẫu",
+                        "text": "Tin nhắn mẫu trong chế độ Sandbox Preview",
+                        "ts": chrono_now_ms(),
+                        "isOutgoing": false,
+                        "is_outgoing": false,
+                    }
+                ])));
+            }
+            let Some(tid) = active_tid else {
+                return Ok(MiniAppRpcResponseDto::ok(json!([])));
+            };
+            let limit = params_val
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(20)
+                .clamp(1, 50) as usize;
+            let messages = {
+                let store = state.store.lock().await;
+                store
+                    .load_messages(&tid, None, limit)
+                    .map_err(|e| e.to_string())?
+            };
+            let out: Vec<Value> = messages
+                .into_iter()
+                .filter(|m| !m.is_recalled)
+                .map(|m| {
+                    json!({
+                        "msgId": m.msg_id,
+                        "msg_id": m.msg_id,
+                        "threadId": m.thread_id,
+                        "senderId": m.sender_id,
+                        "sender_id": m.sender_id,
+                        "senderName": m.sender_name,
+                        "sender_name": m.sender_name,
+                        "text": m.text,
+                        "ts": m.ts,
+                        "isOutgoing": m.is_outgoing,
+                        "is_outgoing": m.is_outgoing,
+                        "msgType": m.msg_type,
+                    })
+                })
+                .collect();
+            Ok(MiniAppRpcResponseDto::ok(Value::Array(out)))
+        }
+
+        "group.getInfo" | "group:getInfo" => {
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                MiniAppPermission::GroupInfo,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            if session.is_sandbox_preview {
+                let gid = session
+                    .group_id
+                    .clone()
+                    .unwrap_or_else(|| "sandbox-group".to_string());
+                return Ok(MiniAppRpcResponseDto::ok(json!({
+                    "groupId": gid,
+                    "name": "Nhóm thử nghiệm (Sandbox)",
+                    "myUid": "sandbox_admin",
+                    "myName": "Quản trị viên (Sandbox)",
+                    "myRole": "owner",
+                    "creatorId": "sandbox_admin",
+                    "adminIds": ["sandbox_admin"],
+                    "members": [
+                        { "id": "sandbox_admin", "name": "Quản trị viên (Sandbox)", "avatar": "", "role": "owner" },
+                        { "id": "sandbox_member", "name": "Nhân viên mẫu", "avatar": "", "role": "member" }
+                    ],
+                })));
+            }
+            let Some(gid) = session.group_id.clone().or(active_tid.clone()) else {
+                return Ok(MiniAppRpcResponseDto::err(
+                    "NO_GROUP_CONTEXT",
+                    "Mini App không gắn với nhóm Zalo nào.",
+                ));
+            };
+            let (name, my_uid, my_name, admins, members) =
+                resolve_group_context(&state, &gid).await;
+            let my_role = if !my_uid.is_empty() && my_uid == admins.creator_id {
+                "owner"
+            } else if admins.is_admin(&my_uid) {
+                "admin"
+            } else {
+                "member"
+            };
+            let members_json: Vec<Value> = members
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "id": m.id,
+                        "name": m.name,
+                        "avatar": m.avatar,
+                        "role": m.role,
+                    })
+                })
+                .collect();
+            Ok(MiniAppRpcResponseDto::ok(json!({
+                "groupId": gid,
+                "name": name,
+                "myUid": my_uid,
+                "myName": my_name,
+                "myRole": my_role,
+                "creatorId": admins.creator_id,
+                "adminIds": admins.admin_ids,
+                "members": members_json,
+            })))
+        }
+
+        "groupDb.put" | "groupDb:put" | "groupDb.get" | "groupDb:get" | "groupDb.list"
+        | "groupDb:list" | "groupDb.delete" | "groupDb:delete" => {
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                MiniAppPermission::GroupDb,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            handle_group_db_rpc(&app, &state, &session, method_norm, &params_val, active_tid.as_deref())
+                .await
+        }
+
+        "chat.postSummary" | "chat:postSummary" | "chat:post_summary" => {
+            if !session.manifest.has_permission(MiniAppPermission::ChatPostSummary) {
+                return Ok(MiniAppRpcResponseDto::perm_err(
+                    "PERMISSION_NOT_DECLARED",
+                    MiniAppPermission::ChatPostSummary.as_str(),
+                    "Mini App không khai báo quyền 'chat:post_summary'.",
+                ));
+            }
+            if !session.is_sandbox_preview {
+                let store = state.store.lock().await;
+                if let Ok(Some(rec)) = store.resolve_miniapp_permission(
+                    &session.app_id,
+                    active_tid.as_deref(),
+                    MiniAppPermission::ChatPostSummary.as_str(),
+                ) {
+                    if rec.decision == MINIAPP_PERMISSION_DENY {
+                        return Ok(MiniAppRpcResponseDto::perm_err(
+                            "PERMISSION_DENIED",
+                            MiniAppPermission::ChatPostSummary.as_str(),
+                            "Người dùng đã chặn quyền gửi tóm tắt cho Mini App này.",
+                        ));
+                    }
+                }
+            }
+            let text = params_val
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if text.is_empty() {
+                return Ok(MiniAppRpcResponseDto::err(
+                    "INVALID_PARAMS",
+                    "Nội dung tóm tắt không được để trống.",
+                ));
+            }
+            if text.len() > MAX_POST_SUMMARY_BYTES {
+                return Ok(MiniAppRpcResponseDto::err(
+                    "TEXT_TOO_LARGE",
+                    "Nội dung tóm tắt vượt quá giới hạn 16 KiB.",
+                ));
+            }
+            let target_tid = session
+                .group_id
+                .clone()
+                .or(active_tid)
+                .unwrap_or_default();
+            let seq = MINIAPP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let request_id = format!("ma-post-{}-{seq}", chrono_now_ms());
+            // NEVER silently send to Zalo — always emit to frontend confirmation modal!
+            let _ = app.emit(
+                "miniapp://chat-post-summary-request",
+                MiniAppChatPostSummaryEvent {
+                    request_id: request_id.clone(),
+                    app_id: session.app_id.clone(),
+                    app_name: session.manifest.name.clone(),
+                    thread_id: target_tid,
+                    text: text.to_string(),
+                },
+            );
+            Ok(MiniAppRpcResponseDto::ok(json!({
+                "pendingConfirmation": true,
+                "requestId": request_id,
+            })))
+        }
+
+        "net.fetch" | "net:fetch" => {
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                MiniAppPermission::NetFetch,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            if session.is_sandbox_preview {
+                return Ok(MiniAppRpcResponseDto::err(
+                    "SANDBOX_NET_BLOCKED",
+                    "Yêu cầu mạng Teza.net.fetch bị tắt trong chế độ Sandbox Preview.",
+                ));
+            }
+            let req: NetFetchRequest = match serde_json::from_value(params_val) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Ok(MiniAppRpcResponseDto::err(
+                        "INVALID_PARAMS",
+                        format!("Tham số Teza.net.fetch không hợp lệ: {e}"),
+                    ));
+                }
+            };
+            let relay_cfg = state.relay_cfg.lock().await.clone();
+            match execute_net_fetch(&session.manifest, &req, &relay_cfg).await {
+                Ok(res) => Ok(MiniAppRpcResponseDto::ok(res)),
+                Err(err_msg) => Ok(MiniAppRpcResponseDto::err("NET_FETCH_ERROR", err_msg)),
+            }
+        }
+
+        "ui.toast" | "ui:toast" => {
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                MiniAppPermission::UiToast,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            let msg = params_val
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let truncated: String = msg.chars().take(300).collect();
+            let tone = match params_val.get("tone").and_then(Value::as_str) {
+                Some("success") => "success",
+                Some("warn") => "warn",
+                Some("error") => "error",
+                _ => "info",
+            };
+            let _ = app.emit(
+                "miniapp://toast",
+                MiniAppToastEvent {
+                    app_id: session.app_id.clone(),
+                    message: truncated,
+                    tone: tone.to_string(),
+                },
+            );
+            Ok(MiniAppRpcResponseDto::ok(Value::Bool(true)))
+        }
+
+        "ui.exportCsv" | "ui:exportCsv" | "ui:export_csv" => {
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                MiniAppPermission::UiExportCsv,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            let raw_name = params_val
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("teza-export.csv");
+            let safe_name = sanitize_csv_filename(raw_name);
+
+            let csv_text = build_csv_from_rpc_params(&params_val)?;
+            if csv_text.len() > MAX_CSV_EXPORT_BYTES {
+                return Ok(MiniAppRpcResponseDto::err(
+                    "CSV_TOO_LARGE",
+                    "Tệp CSV xuất ra vượt quá giới hạn 10 MiB.",
+                ));
+            }
+
+            let hwnd = main_window_hwnd(&app);
+            let name_for_dialog = safe_name.clone();
+            let save_target = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>, String> {
+                match file_dialog::pick_save_file(hwnd, &name_for_dialog, Some("csv")) {
+                    Ok(opt) => Ok(opt),
+                    Err(_) => {
+                        // Non-Windows fallback: save safely under Downloads or data dir
+                        let base = std::env::var_os("USERPROFILE")
+                            .or_else(|| std::env::var_os("HOME"))
+                            .map(|h| PathBuf::from(h).join("Downloads"))
+                            .unwrap_or_else(std::env::temp_dir);
+                        Ok(Some(base.join(&name_for_dialog)))
+                    }
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+
+            let Some(dest_path) = save_target else {
+                return Ok(MiniAppRpcResponseDto::ok(json!({
+                    "saved": false,
+                    "cancelled": true,
+                })));
+            };
+
+            let csv_bytes = csv_text.into_bytes();
+            let dest_clone = dest_path.clone();
+            tokio::task::spawn_blocking(move || write_bytes_atomic(&dest_clone, &csv_bytes))
+                .await
+                .map_err(|e| e.to_string())??;
+
+            {
+                let mut saved = state.recent_saved_files.lock().await;
+                record_recent_saved_file(&mut saved, &dest_path);
+            }
+            let file_name = dest_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&safe_name)
+                .to_string();
+            Ok(MiniAppRpcResponseDto::ok(json!({
+                "saved": true,
+                "path": dest_path.to_string_lossy(),
+                "fileName": file_name,
+            })))
+        }
+
+        _ => Ok(MiniAppRpcResponseDto::err(
+            "UNSUPPORTED_METHOD",
+            format!("Phương thức RPC không được hỗ trợ: {method_norm}"),
+        )),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_export_skill_md(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target_path: Option<String>,
+) -> Result<Option<SavedFileResult>, String> {
+    let dest = match target_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let hwnd = main_window_hwnd(&app);
+            let picked = tokio::task::spawn_blocking(move || {
+                file_dialog::pick_save_file(hwnd, "SKILL.md", Some("md"))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            match picked {
+                Some(p) => p,
+                None => return Ok(None),
+            }
+        }
+    };
+
+    let dest_clone = dest.clone();
+    tokio::task::spawn_blocking(move || {
+        write_bytes_atomic(&dest_clone, SKILL_MD_CONTENT.as_bytes())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    {
+        let mut saved = state.recent_saved_files.lock().await;
+        record_recent_saved_file(&mut saved, &dest);
+    }
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("SKILL.md")
+        .to_string();
+    Ok(Some(SavedFileResult {
+        path: dest.to_string_lossy().into_owned(),
+        file_name,
+        can_open_directly: true,
+    }))
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_group_list(
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<MiniAppGroupOverviewDto, String> {
+    let gid = group_id.trim().to_string();
+    if gid.is_empty() {
+        return Err("group_id không được để trống".into());
+    }
+
+    let (my_uid, my_name) = {
+        let sess = state.session.lock().await;
+        (sess.profile.uid.clone(), sess.profile.display_name.clone())
+    };
+    let known_profiles = {
+        let reader = state.store_reader.read().await.clone();
+        tokio::task::spawn_blocking(move || reader.resolve_known_profiles().unwrap_or_default())
+            .await
+            .unwrap_or_default()
+    };
+
+    let (driver, records) = {
+        let store = state.store.lock().await;
+        let driver = store
+            .get_or_default_miniapp_group_driver(&gid)
+            .map_err(|e| e.to_string())?;
+        let records = store
+            .list_miniapp_group_bindings(&gid, None)
+            .map_err(|e| e.to_string())?;
+        (driver, records)
+    };
+
+    let bindings = records
+        .into_iter()
+        .filter_map(|rec| binding_record_to_dto(rec, &known_profiles, &my_uid, &my_name))
+        .collect();
+
+    Ok(MiniAppGroupOverviewDto {
+        group_id: gid,
+        driver,
+        bindings,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_group_set_driver(
+    state: State<'_, AppState>,
+    group_id: String,
+    driver_kind: String,
+    shared_folder_path: Option<String>,
+    hub_url: Option<String>,
+) -> Result<MiniAppGroupDriverConfig, String> {
+    let gid = group_id.trim().to_string();
+    if gid.is_empty() {
+        return Err("group_id không được để trống".into());
+    }
+    let kind = normalize_group_driver_kind(&driver_kind)?;
+    let folder = shared_folder_path
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let hub = hub_url.as_deref().map(str::trim).unwrap_or("").to_string();
+
+    // Enforce admin role when group role metadata is available from Zalo
+    let (_, my_uid, _, admins, _) = resolve_group_context(&state, &gid).await;
+    if !admins.creator_id.is_empty() && !admins.is_admin(&my_uid) {
+        return Err("Chỉ Trưởng nhóm hoặc Phó nhóm mới có quyền cấu hình Storage Driver.".into());
+    }
+
+    if kind == MINIAPP_DRIVER_SHARED_FOLDER {
+        validate_shared_folder_path(&folder)?;
+    }
+    if kind == MINIAPP_DRIVER_HUB && !hub.is_empty() {
+        let lower = hub.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return Err("URL Teza Hub phải bắt đầu bằng http:// hoặc https://".into());
+        }
+    }
+
+    let store = state.store.lock().await;
+    store
+        .set_miniapp_group_driver(&MiniAppGroupDriverConfig {
+            group_id: gid,
+            driver_kind: kind.to_string(),
+            shared_folder_path: folder,
+            hub_url: hub,
+            updated_at: chrono_now_ms(),
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_group_submit_local(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    path: Option<String>,
+) -> Result<Option<MiniAppGroupBindingDto>, String> {
+    let gid = group_id.trim().to_string();
+    if gid.is_empty() {
+        return Err("group_id không được để trống".into());
+    }
+
+    let chosen_path = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let hwnd = main_window_hwnd(&app);
+            let picked = tokio::task::spawn_blocking(move || file_dialog::pick_single_file(hwnd))
+                .await
+                .map_err(|e| e.to_string())??;
+            match picked {
+                Some(p) => p,
+                None => return Ok(None),
+            }
+        }
+    };
+
+    let (packed, archive_bytes) = tokio::task::spawn_blocking(move || {
+        load_local_miniapp_package(&chosen_path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let pkg_path =
+        state
+            .miniapps
+            .group_package_path(&gid, &packed.manifest.id, &packed.manifest.version)?;
+    let pkg_path_clone = pkg_path.clone();
+    let archive_clone = archive_bytes.clone();
+    tokio::task::spawn_blocking(move || write_bytes_atomic(&pkg_path_clone, &archive_clone))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    let (_, my_uid, my_name, admins, _) = resolve_group_context(&state, &gid).await;
+    let is_admin = admins.is_admin(&my_uid);
+    let actor_uid = if my_uid.is_empty() {
+        "local_user".to_string()
+    } else {
+        my_uid.clone()
+    };
+
+    let driver = {
+        let store = state.store.lock().await;
+        store
+            .get_or_default_miniapp_group_driver(&gid)
+            .map_err(|e| e.to_string())?
+    };
+
+    let now = chrono_now_ms();
+    if driver.driver_kind == MINIAPP_DRIVER_SHARED_FOLDER
+        && !driver.shared_folder_path.trim().is_empty()
+    {
+        let shared_path = driver.shared_folder_path.clone();
+        let gid_c = gid.clone();
+        let actor_c = actor_uid.clone();
+        let admins_c = admins.clone();
+        let app_id_c = packed.manifest.id.clone();
+        let ver_c = packed.manifest.version.clone();
+        let sha_c = packed.sha256.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let drv = SharedFolderDriver::new(&shared_path);
+            drv.submit_pending_package(&gid_c, &archive_bytes, &actor_c, now)
+                .map_err(|e| e.to_string())?;
+            if is_admin {
+                drv.approve_pending_package(
+                    &gid_c, &app_id_c, &ver_c, &sha_c, &actor_c, &admins_c, now,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
+
+    let manifest_json = serde_json::to_string(&packed.manifest)
+        .map_err(|e| format!("Không tuần tự hóa được manifest.json: {e}"))?;
+    let status = if is_admin {
+        MINIAPP_BINDING_APPROVED
+    } else {
+        MINIAPP_BINDING_PENDING
+    };
+    let approved_by = if is_admin {
+        actor_uid.clone()
+    } else {
+        String::new()
+    };
+
+    let saved = {
+        let store = state.store.lock().await;
+        store
+            .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+                group_id: gid.clone(),
+                app_id: packed.manifest.id.clone(),
+                version: packed.manifest.version.clone(),
+                sha256: packed.sha256.clone(),
+                status: status.to_string(),
+                submitted_by: actor_uid.clone(),
+                approved_by,
+                reject_reason: String::new(),
+                manifest_json,
+                package_path: pkg_path.to_string_lossy().into_owned(),
+                created_at: now,
+                updated_at: now,
+            })
+            .map_err(|e| e.to_string())?
+    };
+
+    if is_admin && driver.driver_kind == MINIAPP_DRIVER_ZALO_NATIVE {
+        let _ = post_and_pin_zalo_approval(
+            &app,
+            &state,
+            &gid,
+            &packed.manifest.id,
+            &packed.manifest.version,
+            &packed.sha256,
+            Some(&packed.manifest.name),
+        )
+        .await;
+    }
+
+    Ok(Some(MiniAppGroupBindingDto {
+        group_id: saved.group_id,
+        app_id: saved.app_id,
+        version: saved.version,
+        sha256: saved.sha256,
+        status: saved.status,
+        submitted_by: saved.submitted_by,
+        submitted_by_name: Some(if my_name.trim().is_empty() {
+            "Bạn".to_string()
+        } else {
+            my_name
+        }),
+        approved_by: saved.approved_by,
+        reject_reason: saved.reject_reason,
+        manifest: packed.manifest,
+        package_path: Some(saved.package_path),
+        created_at: saved.created_at,
+        updated_at: saved.updated_at,
+    }))
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_group_install_builtin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    app_id: String,
+) -> Result<MiniAppGroupBindingDto, String> {
+    let gid = group_id.trim().to_string();
+    if gid.is_empty() {
+        return Err("group_id không được để trống".into());
+    }
+    let clean_app_id = app_id.trim().to_string();
+    let (packed, archive_bytes) =
+        pack_builtin_miniapp(&clean_app_id).map_err(|e| e.to_string())?;
+
+    let (_, my_uid, my_name, admins, _) = resolve_group_context(&state, &gid).await;
+    let is_admin = admins.is_admin(&my_uid);
+    let actor_uid = if my_uid.is_empty() {
+        "local_user".to_string()
+    } else {
+        my_uid.clone()
+    };
+
+    // Only owner/admin can immediately activate; members submit to Pending queue.
+    let status = if is_admin {
+        MINIAPP_BINDING_APPROVED
+    } else {
+        MINIAPP_BINDING_PENDING
+    };
+    let approved_by = if is_admin {
+        actor_uid.clone()
+    } else {
+        String::new()
+    };
+
+    let driver = {
+        let store = state.store.lock().await;
+        store
+            .get_or_default_miniapp_group_driver(&gid)
+            .map_err(|e| e.to_string())?
+    };
+
+    let now = chrono_now_ms();
+    if driver.driver_kind == MINIAPP_DRIVER_SHARED_FOLDER
+        && !driver.shared_folder_path.trim().is_empty()
+    {
+        let shared_path = driver.shared_folder_path.clone();
+        let gid_c = gid.clone();
+        let actor_c = actor_uid.clone();
+        let admins_c = admins.clone();
+        let app_id_c = packed.manifest.id.clone();
+        let ver_c = packed.manifest.version.clone();
+        let sha_c = packed.sha256.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let drv = SharedFolderDriver::new(&shared_path);
+            drv.submit_pending_package(&gid_c, &archive_bytes, &actor_c, now)
+                .map_err(|e| e.to_string())?;
+            if is_admin {
+                drv.approve_pending_package(
+                    &gid_c, &app_id_c, &ver_c, &sha_c, &actor_c, &admins_c, now,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
+
+    let manifest_json = serde_json::to_string(&packed.manifest)
+        .map_err(|e| format!("Không tuần tự hóa được manifest.json: {e}"))?;
+
+    let saved = {
+        let store = state.store.lock().await;
+        store
+            .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+                group_id: gid.clone(),
+                app_id: packed.manifest.id.clone(),
+                version: packed.manifest.version.clone(),
+                sha256: packed.sha256.clone(),
+                status: status.to_string(),
+                submitted_by: actor_uid.clone(),
+                approved_by,
+                reject_reason: String::new(),
+                manifest_json,
+                package_path: String::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .map_err(|e| e.to_string())?
+    };
+
+    if is_admin && driver.driver_kind == MINIAPP_DRIVER_ZALO_NATIVE {
+        let _ = post_and_pin_zalo_approval(
+            &app,
+            &state,
+            &gid,
+            &packed.manifest.id,
+            &packed.manifest.version,
+            &packed.sha256,
+            Some(&packed.manifest.name),
+        )
+        .await;
+    }
+
+    Ok(MiniAppGroupBindingDto {
+        group_id: saved.group_id,
+        app_id: saved.app_id,
+        version: saved.version,
+        sha256: saved.sha256,
+        status: saved.status,
+        submitted_by: saved.submitted_by,
+        submitted_by_name: Some(if my_name.trim().is_empty() {
+            "Bạn".to_string()
+        } else {
+            my_name
+        }),
+        approved_by: saved.approved_by,
+        reject_reason: saved.reject_reason,
+        manifest: packed.manifest,
+        package_path: None,
+        created_at: saved.created_at,
+        updated_at: saved.updated_at,
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn miniapp_group_review(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    app_id: String,
+    version: String,
+    expected_sha256: String,
+    approve: bool,
+    reject_reason: Option<String>,
+) -> Result<MiniAppGroupBindingDto, String> {
+    let gid = group_id.trim().to_string();
+    let aid = app_id.trim().to_string();
+    let ver = version.trim().to_string();
+    let expected_sha = expected_sha256.trim().to_ascii_lowercase();
+
+    // Strict caller authorization: MUST be group creator or deputy admin
+    let (_, my_uid, my_name, admins, _) = resolve_group_context(&state, &gid).await;
+    if !admins.is_admin(&my_uid) {
+        return Err("Chỉ Trưởng nhóm hoặc Phó nhóm mới có quyền duyệt Mini App cho nhóm.".into());
+    }
+
+    let (existing, driver, known_profiles) = {
+        let store = state.store.lock().await;
+        let rec = store
+            .get_miniapp_group_binding(&gid, &aid, &ver)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Không tìm thấy bản đề xuất Mini App {aid}@{ver}"))?;
+        let drv = store
+            .get_or_default_miniapp_group_driver(&gid)
+            .map_err(|e| e.to_string())?;
+        drop(store);
+        let reader = state.store_reader.read().await.clone();
+        let known = tokio::task::spawn_blocking(move || {
+            reader.resolve_known_profiles().unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        (rec, drv, known)
+    };
+
+    let updated = if approve {
+        // Verify on-disk package bytes STILL match `expected_sha256` before committing approval!
+        if !existing.package_path.trim().is_empty() {
+            let pkg_path = PathBuf::from(&existing.package_path);
+            let sha_c = expected_sha.clone();
+            let aid_c = aid.clone();
+            let ver_c = ver.clone();
+            tokio::task::spawn_blocking(move || {
+                verify_and_load_verified_package(&pkg_path, &sha_c, &aid_c, Some(&ver_c))
+                    .map(|_| ())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+
+        // For SharedFolderDriver, promote & verify package in shared folder first so DB & NAS stay consistent.
+        if driver.driver_kind == MINIAPP_DRIVER_SHARED_FOLDER
+            && !driver.shared_folder_path.trim().is_empty()
+        {
+            let shared_path = driver.shared_folder_path.clone();
+            let gid_c = gid.clone();
+            let aid_c = aid.clone();
+            let ver_c = ver.clone();
+            let sha_c = expected_sha.clone();
+            let actor_c = my_uid.clone();
+            let admins_c = admins.clone();
+            let pkg_path_str = existing.package_path.clone();
+            let now = chrono_now_ms();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let drv = SharedFolderDriver::new(&shared_path);
+                let res = drv.approve_pending_package(
+                    &gid_c, &aid_c, &ver_c, &sha_c, &actor_c, &admins_c, now,
+                );
+                if res.is_err() && !pkg_path_str.trim().is_empty() {
+                    // Seed pending package into shared folder from local verified copy then approve.
+                    let bytes = fs::read(&pkg_path_str).map_err(|e| e.to_string())?;
+                    drv.submit_pending_package(&gid_c, &bytes, &actor_c, now)
+                        .map_err(|e| e.to_string())?;
+                    drv.approve_pending_package(
+                        &gid_c, &aid_c, &ver_c, &sha_c, &actor_c, &admins_c, now,
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    res.map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+
+        let rec = {
+            let store = state.store.lock().await;
+            store
+                .approve_miniapp_group_binding(&gid, &aid, &ver, &expected_sha, &my_uid)
+                .map_err(|e| e.to_string())?
+        };
+
+        if driver.driver_kind == MINIAPP_DRIVER_ZALO_NATIVE {
+            let app_display_name = MiniAppManifest::parse_and_validate(&rec.manifest_json)
+                .ok()
+                .map(|m| m.name);
+            let _ = post_and_pin_zalo_approval(
+                &app,
+                &state,
+                &gid,
+                &aid,
+                &ver,
+                &rec.sha256,
+                app_display_name.as_deref(),
+            )
+            .await;
+        }
+
+        rec
+    } else {
+        state.miniapps.close_sessions_for_group_app(&gid, &aid);
+        let store = state.store.lock().await;
+        store
+            .reject_miniapp_group_binding(&gid, &aid, &ver, reject_reason.as_deref().unwrap_or(""))
+            .map_err(|e| e.to_string())?
+    };
+
+    binding_record_to_dto(updated, &known_profiles, &my_uid, &my_name)
+        .ok_or_else(|| "Manifest của Mini App nhóm không hợp lệ".to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_group_remove(
+    state: State<'_, AppState>,
+    group_id: String,
+    app_id: String,
+    version: Option<String>,
+) -> Result<bool, String> {
+    let gid = group_id.trim().to_string();
+    let aid = app_id.trim().to_string();
+    if gid.is_empty() || aid.is_empty() {
+        return Ok(false);
+    }
+
+    let (_, my_uid, _, admins, _) = resolve_group_context(&state, &gid).await;
+    if !admins.creator_id.is_empty() && !admins.is_admin(&my_uid) {
+        return Err("Chỉ Trưởng nhóm hoặc Phó nhóm mới có quyền gỡ Mini App khỏi nhóm.".into());
+    }
+
+    state.miniapps.close_sessions_for_group_app(&gid, &aid);
+    let store = state.store.lock().await;
+    match version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => store
+            .delete_miniapp_group_binding(&gid, &aid, v)
+            .map_err(|e| e.to_string()),
+        None => Ok(store
+            .delete_miniapp_group_bindings_for_app(&gid, &aid)
+            .map_err(|e| e.to_string())?
+            > 0),
+    }
+}
+
+// ============================================================================
+// Permission Gate, GroupDB Router, Zalo Approval Pin, Net Fetch Proxy & CSV
+// ============================================================================
+
+async fn check_rpc_permission(
+    session: &MiniAppActiveSession,
+    perm: MiniAppPermission,
+    store: &Arc<tokio::sync::Mutex<MessageStore>>,
+    thread_id: Option<&str>,
+) -> Result<(), MiniAppRpcResponseDto> {
+    if !session.manifest.has_permission(perm) {
+        return Err(MiniAppRpcResponseDto::perm_err(
+            "PERMISSION_NOT_DECLARED",
+            perm.as_str(),
+            format!(
+                "Mini App '{}' chưa khai báo quyền '{}' trong manifest.json.",
+                session.manifest.id,
+                perm.as_str()
+            ),
+        ));
+    }
+    if perm.is_basic() {
+        return Ok(());
+    }
+    // Sandbox preview uses isolated simulated data (never real messages, group DB, or network).
+    if session.is_sandbox_preview {
+        return Ok(());
+    }
+    let decision_opt = {
+        let guard = store.lock().await;
+        guard
+            .resolve_miniapp_permission(&session.app_id, thread_id, perm.as_str())
+            .ok()
+            .flatten()
+    };
+    match decision_opt.as_ref().map(|r| r.decision.as_str()) {
+        Some(MINIAPP_PERMISSION_ALLOW) => Ok(()),
+        Some(MINIAPP_PERMISSION_DENY) => Err(MiniAppRpcResponseDto::perm_err(
+            "PERMISSION_DENIED",
+            perm.as_str(),
+            format!("Quyền '{}' đã bị từ chối cho Mini App này.", perm.as_str()),
+        )),
+        _ => Err(MiniAppRpcResponseDto::perm_err(
+            "PERMISSION_REQUIRED",
+            perm.as_str(),
+            format!("Cần cấp quyền '{}' trước khi sử dụng.", perm.as_str()),
+        )),
+    }
+}
+
+async fn handle_group_db_rpc(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    session: &MiniAppActiveSession,
+    method: &str,
+    params: &Value,
+    active_tid: Option<&str>,
+) -> Result<MiniAppRpcResponseDto, String> {
+    let collection = params
+        .get("collection")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if collection.is_empty() {
+        return Ok(MiniAppRpcResponseDto::err(
+            "INVALID_PARAMS",
+            "Thiếu tham số collection.",
+        ));
+    }
+
+    // Isolated in-memory Sandbox Preview GroupDB (zero side effects on real group!)
+    if session.is_sandbox_preview {
+        return Ok(handle_sandbox_group_db(
+            &state.miniapps,
+            &session.session_id,
+            method,
+            collection,
+            params,
+        ));
+    }
+
+    let Some(gid) = session
+        .group_id
+        .clone()
+        .or_else(|| active_tid.map(str::to_string))
+    else {
+        return Ok(MiniAppRpcResponseDto::err(
+            "NO_GROUP_CONTEXT",
+            "Mini App không có ngữ cảnh nhóm để truy cập groupDb.",
+        ));
+    };
+
+    let driver_cfg = {
+        let store = state.store.lock().await;
+        store
+            .get_or_default_miniapp_group_driver(&gid)
+            .map_err(|e| e.to_string())?
+    };
+
+    match driver_cfg.driver_kind.as_str() {
+        MINIAPP_DRIVER_SHARED_FOLDER => {
+            if driver_cfg.shared_folder_path.trim().is_empty() {
+                return Ok(MiniAppRpcResponseDto::err(
+                    "DRIVER_NOT_CONFIGURED",
+                    "Chưa cấu hình đường dẫn Thư mục dùng chung cho nhóm này.",
+                ));
+            }
+            let drv = SharedFolderDriver::new(&driver_cfg.shared_folder_path);
+            let (my_uid, my_name) = {
+                let sess = state.session.lock().await;
+                (
+                    if sess.profile.uid.is_empty() {
+                        "local_user".to_string()
+                    } else {
+                        sess.profile.uid.clone()
+                    },
+                    sess.profile.display_name.clone(),
+                )
+            };
+            let app_id = session.app_id.clone();
+            let col = collection.to_string();
+            let method_owned = method.to_string();
+            let params_clone = params.clone();
+
+            let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+                match method_owned.as_str() {
+                    "groupDb.put" | "groupDb:put" => {
+                        let record_id = params_clone
+                            .get("recordId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if record_id.is_empty() {
+                            return Err("Thiếu tham số recordId".into());
+                        }
+                        let payload = params_clone
+                            .get("payload")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let ts_ms = chrono_now_ms();
+                        let seq = MINIAPP_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let event_id = format!("ev_{ts_ms}_{seq}");
+                        let ev = GroupDbEvent {
+                            event_id: event_id.clone(),
+                            group_id: gid.clone(),
+                            app_id: app_id.clone(),
+                            collection: col.clone(),
+                            record_id: record_id.to_string(),
+                            op: GroupDbOperation::Put,
+                            actor_uid: my_uid.clone(),
+                            actor_name: my_name.clone(),
+                            ts_ms,
+                            payload: Some(payload.clone()),
+                        };
+                        drv.append_event(&ev).map_err(|e| e.to_string())?;
+                        let rec = GroupDbRecord {
+                            collection: col,
+                            record_id: record_id.to_string(),
+                            payload,
+                            updated_by_uid: my_uid,
+                            updated_by_name: my_name,
+                            updated_at_ms: ts_ms,
+                            last_event_id: event_id,
+                        };
+                        serde_json::to_value(rec).map_err(|e| e.to_string())
+                    }
+                    "groupDb.delete" | "groupDb:delete" => {
+                        let record_id = params_clone
+                            .get("recordId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if record_id.is_empty() {
+                            return Err("Thiếu tham số recordId".into());
+                        }
+                        let ts_ms = chrono_now_ms();
+                        let seq = MINIAPP_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let ev = GroupDbEvent {
+                            event_id: format!("ev_{ts_ms}_{seq}"),
+                            group_id: gid,
+                            app_id,
+                            collection: col,
+                            record_id: record_id.to_string(),
+                            op: GroupDbOperation::Delete,
+                            actor_uid: my_uid,
+                            actor_name: my_name,
+                            ts_ms,
+                            payload: None,
+                        };
+                        drv.append_event(&ev).map_err(|e| e.to_string())?;
+                        Ok(Value::Bool(true))
+                    }
+                    "groupDb.get" | "groupDb:get" => {
+                        let record_id = params_clone
+                            .get("recordId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let rec = drv
+                            .get_record(&gid, &app_id, &col, record_id)
+                            .map_err(|e| e.to_string())?;
+                        serde_json::to_value(rec).map_err(|e| e.to_string())
+                    }
+                    "groupDb.list" | "groupDb:list" => {
+                        let filter: Option<GroupDbFilter> = params_clone
+                            .get("filter")
+                            .filter(|v| !v.is_null())
+                            .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        let list = drv
+                            .list_records(&gid, &app_id, &col, filter.as_ref())
+                            .map_err(|e| e.to_string())?;
+                        serde_json::to_value(list).map_err(|e| e.to_string())
+                    }
+                    _ => Err(format!("Unsupported groupDb method: {method_owned}")),
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+
+            match res {
+                Ok(v) => Ok(MiniAppRpcResponseDto::ok(v)),
+                Err(e) => Ok(MiniAppRpcResponseDto::err("GROUP_DB_ERROR", e)),
+            }
+        }
+
+        MINIAPP_DRIVER_ZALO_NATIVE => {
+            match method {
+                "groupDb.get" | "groupDb:get" | "groupDb.list" | "groupDb:list" => {
+                    let messages: Vec<MessageDto> = {
+                        let store = state.store.lock().await;
+                        store
+                            .load_messages(&gid, None, ZALO_NATIVE_SCAN_LIMIT)
+                            .unwrap_or_default()
+                    };
+                    let drv = ZaloNativeDriver::new();
+                    for msg in &messages {
+                        if !msg.is_recalled {
+                            let _ = drv.ingest_zalo_message(
+                                &gid,
+                                &msg.sender_id,
+                                &msg.sender_name,
+                                &msg.text,
+                                msg.ts,
+                            );
+                        }
+                    }
+                    let mut all_events = drv
+                        .list_events(&gid, &session.app_id)
+                        .unwrap_or_default();
+                    if let Ok(cached) = state
+                        .miniapps
+                        .zalo_native_cache
+                        .list_events(&gid, &session.app_id)
+                    {
+                        all_events.extend(cached);
+                    }
+                    let reduced = reduce_group_db_events(&all_events);
+
+                    if method == "groupDb.get" || method == "groupDb:get" {
+                        let record_id = params
+                            .get("recordId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let rec = reduced
+                            .get(&(collection.to_string(), record_id.to_string()))
+                            .cloned();
+                        Ok(MiniAppRpcResponseDto::ok(
+                            serde_json::to_value(rec).unwrap_or(Value::Null),
+                        ))
+                    } else {
+                        let filter: Option<GroupDbFilter> = params
+                            .get("filter")
+                            .filter(|v| !v.is_null())
+                            .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        let mut records: Vec<GroupDbRecord> = reduced
+                            .into_values()
+                            .filter(|rec| rec.collection == collection)
+                            .filter(|rec| {
+                                if let Some(ref f) = filter {
+                                    if let Some(ref pfx) = f.prefix {
+                                        if !rec.record_id.starts_with(pfx) {
+                                            return false;
+                                        }
+                                    }
+                                    if let Some(ref uid) = f.updated_by_uid {
+                                        if rec.updated_by_uid != *uid {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                true
+                            })
+                            .collect();
+                        records.sort_by(|a, b| {
+                            b.updated_at_ms
+                                .cmp(&a.updated_at_ms)
+                                .then_with(|| a.record_id.cmp(&b.record_id))
+                        });
+                        Ok(MiniAppRpcResponseDto::ok(
+                            serde_json::to_value(records).unwrap_or_else(|_| json!([])),
+                        ))
+                    }
+                }
+
+                "groupDb.put" | "groupDb:put" | "groupDb.delete" | "groupDb:delete" => {
+                    let record_id = params
+                        .get("recordId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if record_id.is_empty() {
+                        return Ok(MiniAppRpcResponseDto::err(
+                            "INVALID_PARAMS",
+                            "Thiếu tham số recordId.",
+                        ));
+                    }
+                    let is_put = method == "groupDb.put" || method == "groupDb:put";
+                    let payload = if is_put {
+                        Some(params.get("payload").cloned().unwrap_or(Value::Null))
+                    } else {
+                        None
+                    };
+                    let sess_snapshot = {
+                        let sess = state.session.lock().await;
+                        sess.clone_shallow()
+                    };
+                    if !sess_snapshot.is_authenticated() {
+                        return Ok(MiniAppRpcResponseDto::err(
+                            "NOT_AUTHENTICATED",
+                            "Cần đăng nhập Zalo để ghi dữ liệu nhóm qua Zalo-Native (hoặc chuyển sang Thư mục dùng chung).",
+                        ));
+                    }
+                    let my_uid = sess_snapshot.profile.uid.clone();
+                    let my_name = sess_snapshot.profile.display_name.clone();
+                    let ts_ms = chrono_now_ms();
+                    let seq = MINIAPP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let event_id = format!("ev_{ts_ms}_{seq}");
+                    let ev = GroupDbEvent {
+                        event_id: event_id.clone(),
+                        group_id: gid.clone(),
+                        app_id: session.app_id.clone(),
+                        collection: collection.to_string(),
+                        record_id: record_id.to_string(),
+                        op: if is_put {
+                            GroupDbOperation::Put
+                        } else {
+                            GroupDbOperation::Delete
+                        },
+                        actor_uid: my_uid.clone(),
+                        actor_name: my_name.clone(),
+                        ts_ms,
+                        payload: payload.clone(),
+                    };
+
+                    let encoded = match encode_zalo_event_message(
+                        &ev,
+                        Some(&session.manifest.name),
+                        None,
+                    ) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            return Ok(MiniAppRpcResponseDto::err("GROUP_DB_ERROR", e.to_string()));
+                        }
+                    };
+
+                    match messaging::send_text(&sess_snapshot, &gid, ThreadKind::Group, &encoded)
+                        .await
+                    {
+                        Ok(sent_msg) => {
+                            let _ = persist_and_emit_sent_message(app, state, sent_msg).await;
+                            let _ = state.miniapps.zalo_native_cache.ingest_zalo_message(
+                                &gid, &my_uid, &my_name, &encoded, ts_ms,
+                            );
+                            if is_put {
+                                let rec = GroupDbRecord {
+                                    collection: collection.to_string(),
+                                    record_id: record_id.to_string(),
+                                    payload: payload.unwrap_or(Value::Null),
+                                    updated_by_uid: my_uid,
+                                    updated_by_name: my_name,
+                                    updated_at_ms: ts_ms,
+                                    last_event_id: event_id,
+                                };
+                                Ok(MiniAppRpcResponseDto::ok(
+                                    serde_json::to_value(rec).unwrap_or(Value::Null),
+                                ))
+                            } else {
+                                Ok(MiniAppRpcResponseDto::ok(Value::Bool(true)))
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(code) = expired_code(&err) {
+                                clear_expired_session(
+                                    app,
+                                    &state.session,
+                                    Some(&state.ws_task),
+                                    &state.paths,
+                                    format!("Phiên Zalo đã hết hạn (mã {code})."),
+                                    true,
+                                )
+                                .await;
+                            }
+                            Ok(MiniAppRpcResponseDto::err(
+                                "ZALO_SEND_ERROR",
+                                format!("Không gửi được sự kiện Mini App lên nhóm Zalo: {err}"),
+                            ))
+                        }
+                    }
+                }
+
+                _ => Ok(MiniAppRpcResponseDto::err(
+                    "UNSUPPORTED_METHOD",
+                    format!("Phương thức groupDb không hỗ trợ: {method}"),
+                )),
+            }
+        }
+
+        MINIAPP_DRIVER_HUB => {
+            if driver_cfg.hub_url.trim().is_empty() {
+                Ok(MiniAppRpcResponseDto::err(
+                    "HUB_NOT_CONFIGURED",
+                    "Chưa cấu hình URL máy chủ Teza Hub cho nhóm này (sẽ hỗ trợ realtime ở Pha 4).",
+                ))
+            } else {
+                Ok(MiniAppRpcResponseDto::err(
+                    "HUB_DRIVER_PENDING_PHASE4",
+                    "Teza Hub Driver sẽ được kết nối ở Pha 4; hiện tại vui lòng dùng Zalo-Native hoặc Thư mục dùng chung.",
+                ))
+            }
+        }
+
+        other => Ok(MiniAppRpcResponseDto::err(
+            "DRIVER_UNSUPPORTED",
+            format!("Storage Driver không được hỗ trợ: {other}"),
+        )),
+    }
+}
+
+fn handle_sandbox_group_db(
+    mgr: &MiniAppManager,
+    session_id: &str,
+    method: &str,
+    collection: &str,
+    params: &Value,
+) -> MiniAppRpcResponseDto {
+    match method {
+        "groupDb.put" | "groupDb:put" => {
+            let record_id = params
+                .get("recordId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if record_id.is_empty() {
+                return MiniAppRpcResponseDto::err("INVALID_PARAMS", "Thiếu tham số recordId.");
+            }
+            let payload = params.get("payload").cloned().unwrap_or(Value::Null);
+            let now = chrono_now_ms();
+            let seq = MINIAPP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let rec = GroupDbRecord {
+                collection: collection.to_string(),
+                record_id: record_id.to_string(),
+                payload,
+                updated_by_uid: "sandbox_admin".to_string(),
+                updated_by_name: "Quản trị viên (Sandbox)".to_string(),
+                updated_at_ms: now,
+                last_event_id: format!("sandbox_ev_{now}_{seq}"),
+            };
+            let rec_clone = rec.clone();
+            mgr.with_session_mut(session_id, |s| {
+                s.sandbox_group_db
+                    .insert((collection.to_string(), record_id.to_string()), rec_clone);
+            });
+            MiniAppRpcResponseDto::ok(serde_json::to_value(rec).unwrap_or(Value::Null))
+        }
+        "groupDb.get" | "groupDb:get" => {
+            let record_id = params
+                .get("recordId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let rec = mgr
+                .with_session_mut(session_id, |s| {
+                    s.sandbox_group_db
+                        .get(&(collection.to_string(), record_id.to_string()))
+                        .cloned()
+                })
+                .flatten();
+            MiniAppRpcResponseDto::ok(serde_json::to_value(rec).unwrap_or(Value::Null))
+        }
+        "groupDb.list" | "groupDb:list" => {
+            let filter: Option<GroupDbFilter> = params
+                .get("filter")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let list = mgr
+                .with_session_mut(session_id, |s| {
+                    let mut out: Vec<GroupDbRecord> = s
+                        .sandbox_group_db
+                        .values()
+                        .filter(|rec| rec.collection == collection)
+                        .filter(|rec| {
+                            if let Some(ref f) = filter {
+                                if let Some(ref pfx) = f.prefix {
+                                    if !rec.record_id.starts_with(pfx) {
+                                        return false;
+                                    }
+                                }
+                                if let Some(ref uid) = f.updated_by_uid {
+                                    if rec.updated_by_uid != *uid {
+                                        return false;
+                                    }
+                                }
+                            }
+                            true
+                        })
+                        .cloned()
+                        .collect();
+                    out.sort_by(|a, b| {
+                        b.updated_at_ms
+                            .cmp(&a.updated_at_ms)
+                            .then_with(|| a.record_id.cmp(&b.record_id))
+                    });
+                    out
+                })
+                .unwrap_or_default();
+            MiniAppRpcResponseDto::ok(serde_json::to_value(list).unwrap_or_else(|_| json!([])))
+        }
+        "groupDb.delete" | "groupDb:delete" => {
+            let record_id = params
+                .get("recordId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let deleted = mgr
+                .with_session_mut(session_id, |s| {
+                    s.sandbox_group_db
+                        .remove(&(collection.to_string(), record_id.to_string()))
+                        .is_some()
+                })
+                .unwrap_or(false);
+            MiniAppRpcResponseDto::ok(Value::Bool(deleted))
+        }
+        _ => MiniAppRpcResponseDto::err(
+            "UNSUPPORTED_METHOD",
+            format!("Phương thức groupDb không hỗ trợ: {method}"),
+        ),
+    }
+}
+
+async fn post_and_pin_zalo_approval(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    group_id: &str,
+    app_id: &str,
+    version: &str,
+    sha256: &str,
+    app_display_name: Option<&str>,
+) -> Result<(), String> {
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if !sess_snapshot.is_authenticated() {
+        return Ok(());
+    }
+    let msg_text = encode_zalo_approval_message(app_id, version, sha256, app_display_name)
+        .map_err(|e| e.to_string())?;
+    let sent = messaging::send_text(&sess_snapshot, group_id, ThreadKind::Group, &msg_text)
+        .await
+        .map_err(|e| e.to_string())?;
+    let saved = persist_and_emit_sent_message(app, state, sent).await?;
+    let _ = threads::pin_group_message(&sess_snapshot, group_id, &saved).await;
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn verify_zalo_approval_tag_from_message(
+    message_text: &str,
+    group_id: &str,
+    sender_uid: &str,
+    admins: &GroupAdminRoleSet,
+    msg_ts_ms: i64,
+) -> Result<Option<crate::miniapps::drivers::GroupApprovalRecord>, String> {
+    parse_and_verify_zalo_approval_message(message_text, group_id, sender_uid, admins, msg_ts_ms)
+        .map_err(|e| e.to_string())
+}
+
+fn validate_shared_folder_path(raw: &str) -> Result<(), String> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Err("Vui lòng chọn đường dẫn Thư mục dùng chung (NAS / LAN / Drive).".into());
+    }
+    if clean.contains("..") || clean.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err("Đường dẫn Thư mục dùng chung chứa ký tự không hợp lệ.".into());
+    }
+    let path = Path::new(clean);
+    if !path.is_absolute() {
+        return Err("Đường dẫn Thư mục dùng chung phải là đường dẫn tuyệt đối.".into());
+    }
+    Ok(())
+}
+
+/// Executes an allowlist- and SSRF-validated outbound HTTP request for `Teza.net.fetch`,
+/// automatically routing through `RelayConfig` when active and pinning DNS-validated IPs
+/// when connecting directly.
+pub(crate) async fn execute_net_fetch(
+    manifest: &MiniAppManifest,
+    req: &NetFetchRequest,
+    relay_cfg: &RelayConfig,
+) -> Result<Value, String> {
+    let validated = validate_net_fetch_request(manifest, req, NetProxyPolicyOptions::default())
+        .map_err(|e| e.to_string())?;
+
+    let mut current_url = validated.url.clone();
+    let mut current_parsed = validated.parsed_url.clone();
+    let mut current_method = validated.method.clone();
+    let mut current_body = validated.body.clone();
+    let mut current_headers = validated.headers.clone();
+
+    for hop in 0..=MAX_NET_FETCH_REDIRECTS {
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_millis(validated.timeout_ms))
+            .user_agent("Teza-MiniApp-Proxy/1.0");
+
+        if relay_cfg.enabled {
+            builder = relay_cfg
+                .apply_to_client_builder(builder)
+                .map_err(|e| format!("Lỗi áp dụng cấu hình Relay cho Teza.net.fetch: {e}"))?;
+        } else {
+            // Direct mode: resolve DNS explicitly, validate EVERY IP against SSRF rules,
+            // and pin the validated SocketAddr so DNS rebinding is impossible.
+            let effective_port = current_parsed.port.unwrap_or_else(|| {
+                if current_parsed.scheme.eq_ignore_ascii_case("https") {
+                    443
+                } else {
+                    80
+                }
+            });
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((current_parsed.host.as_str(), effective_port))
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "Không phân giải được tên miền '{}': {e}",
+                            current_parsed.host
+                        )
+                    })?
+                    .collect();
+            if addrs.is_empty() {
+                return Err(format!(
+                    "Tên miền '{}' không trả về địa chỉ IP hợp lệ.",
+                    current_parsed.host
+                ));
+            }
+            for addr in &addrs {
+                validate_resolved_ip_for_net_fetch(addr.ip(), false).map_err(|e| e.to_string())?;
+            }
+            builder = builder.resolve(&current_parsed.host, addrs[0]);
+        }
+
+        let client = builder
+            .build()
+            .map_err(|e| format!("Không khởi tạo được HTTP client: {e}"))?;
+        let req_method = reqwest::Method::from_bytes(current_method.as_bytes())
+            .map_err(|e| format!("Phương thức HTTP không hợp lệ: {e}"))?;
+
+        let mut req_builder = client.request(req_method, &current_url);
+        for (k, v) in &current_headers {
+            req_builder = req_builder.header(k.as_str(), v.as_str());
+        }
+        if let Some(ref b) = current_body {
+            req_builder = req_builder.body(b.clone());
+        }
+
+        let mut resp = req_builder
+            .send()
+            .await
+            .map_err(|e| format!("Yêu cầu mạng thất bại: {e}"))?;
+
+        let status = resp.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc_hdr) = resp.headers().get(reqwest::header::LOCATION) {
+                if hop >= MAX_NET_FETCH_REDIRECTS {
+                    return Err("Vượt quá số lần chuyển hướng (redirect) cho phép.".into());
+                }
+                let loc_str = loc_hdr
+                    .to_str()
+                    .map_err(|_| "Header Location chuyển hướng không hợp lệ".to_string())?;
+                let base_url = reqwest::Url::parse(&current_url)
+                    .map_err(|e| format!("URL gốc không hợp lệ: {e}"))?;
+                let next_url = base_url
+                    .join(loc_str)
+                    .map_err(|e| format!("URL chuyển hướng không hợp lệ: {e}"))?;
+                let next_url_str = next_url.to_string();
+                let next_parsed = validate_url_against_manifest(manifest, &next_url_str, false)
+                    .map_err(|e| format!("Chặn redirect ngoài allowlist/SSRF: {e}"))?;
+
+                // Strip Authorization on cross-origin redirect
+                if next_parsed.scheme != current_parsed.scheme
+                    || next_parsed.host != current_parsed.host
+                    || next_parsed.port != current_parsed.port
+                {
+                    current_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+                }
+                if status.as_u16() == 303
+                    || ((status.as_u16() == 301 || status.as_u16() == 302)
+                        && current_method == "POST")
+                {
+                    current_method = "GET".to_string();
+                    current_body = None;
+                }
+                current_url = next_url_str;
+                current_parsed = next_parsed;
+                continue;
+            }
+        }
+
+        let mut resp_headers = BTreeMap::new();
+        for (name, value) in resp.headers() {
+            let lower = name.as_str().to_ascii_lowercase();
+            if lower == "set-cookie" {
+                continue;
+            }
+            if let Ok(v) = value.to_str() {
+                resp_headers.insert(lower, v.to_string());
+            }
+        }
+
+        let mut body_bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Lỗi đọc dữ liệu phản hồi HTTP: {e}"))?
+        {
+            if body_bytes.len().saturating_add(chunk.len()) > NET_PROXY_MAX_RESPONSE_BODY_BYTES {
+                return Err(format!(
+                    "Phản hồi HTTP vượt quá giới hạn dung lượng {} MiB.",
+                    NET_PROXY_MAX_RESPONSE_BODY_BYTES / (1024 * 1024)
+                ));
+            }
+            body_bytes.extend_from_slice(&chunk);
+        }
+
+        let status_code = status.as_u16();
+        return Ok(json!({
+            "status": status_code,
+            "ok": (200..300).contains(&status_code),
+            "headers": resp_headers,
+            "body": String::from_utf8_lossy(&body_bytes),
+        }));
+    }
+
+    Err("Vượt quá số lần chuyển hướng tối đa.".into())
+}
+
+// ============================================================================
+// UTF-8 BOM CSV Sanitization & Generation (Formula-Injection Hardened)
+// ============================================================================
+
+pub(crate) fn sanitize_csv_filename(raw: &str) -> String {
+    let base = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>();
+    let cleaned = base.trim_start_matches('.').trim();
+    if cleaned.is_empty() {
+        "teza-export.csv".to_string()
+    } else if cleaned.to_ascii_lowercase().ends_with(".csv") {
+        cleaned.to_string()
+    } else {
+        format!("{cleaned}.csv")
+    }
+}
+
+pub(crate) fn escape_csv_cell(val: &Value) -> String {
+    let mut s = match val {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    if let Some(first) = s.chars().next() {
+        let dangerous = matches!(first, '=' | '+' | '@' | '\t' | '\r')
+            || (first == '-' && s.parse::<f64>().is_err());
+        if dangerous {
+            s.insert(0, '\'');
+        }
+    }
+    if s.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
+    }
+}
+
+fn build_csv_from_rpc_params(params: &Value) -> Result<String, String> {
+    let headers = params.get("headers").and_then(Value::as_array);
+    let rows = params.get("rows").and_then(Value::as_array);
+    if headers.is_some() || rows.is_some() {
+        let mut lines = Vec::new();
+        if let Some(hdrs) = headers {
+            if !hdrs.is_empty() {
+                let line = hdrs
+                    .iter()
+                    .map(escape_csv_cell)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                lines.push(line);
+            }
+        }
+        if let Some(row_list) = rows {
+            for row in row_list {
+                let cells = match row.as_array() {
+                    Some(arr) => arr.iter().map(escape_csv_cell).collect::<Vec<_>>(),
+                    None => vec![escape_csv_cell(row)],
+                };
+                lines.push(cells.join(","));
+            }
+        }
+        let mut out = String::from("\u{FEFF}");
+        out.push_str(&lines.join("\r\n"));
+        if !lines.is_empty() {
+            out.push_str("\r\n");
+        }
+        return Ok(out);
+    }
+
+    if let Some(raw_csv) = params.get("csvContent").and_then(Value::as_str) {
+        if raw_csv.starts_with('\u{FEFF}') {
+            return Ok(raw_csv.to_string());
+        }
+        return Ok(format!("\u{FEFF}{raw_csv}"));
+    }
+    Err("Thiếu dữ liệu headers/rows để xuất CSV.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::miniapps::builtins::BUILTIN_ID_THREAD_NOTES;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = MINIAPP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "teza-miniapp-cmd-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn protocol_handler_enforces_session_token_binding_and_blocks_leaks() {
+        let root = temp_dir("proto-token");
+        let mgr = MiniAppManager::new(&root);
+
+        let manifest = get_builtin_miniapp(BUILTIN_ID_THREAD_NOTES)
+            .unwrap()
+            .manifest()
+            .unwrap();
+        mgr.register_session(MiniAppActiveSession {
+            session_id: "ma_sess_001".into(),
+            app_id: BUILTIN_ID_THREAD_NOTES.into(),
+            thread_id: Some("t1".into()),
+            group_id: None,
+            channel_token: "secret_tok_abc123".into(),
+            is_draft_preview: false,
+            is_sandbox_preview: false,
+            draft_id: None,
+            manifest,
+            route_kind: MiniAppSessionRouteKind::Builtin,
+            package_files: None,
+            created_at_ms: 1000,
+            sandbox_local_kv: HashMap::new(),
+            sandbox_group_db: HashMap::new(),
+        });
+
+        // 1. Missing `sid` on HTML -> 403 Forbidden (even if caller tries to pass `?token=spoof`)
+        let no_sid = mgr.resolve_protocol_request(
+            true,
+            &format!("http://teza-app.localhost/builtin/{BUILTIN_ID_THREAD_NOTES}/index.html?token=spoof"),
+        );
+        assert_eq!(no_sid.status, 403);
+
+        // 2. Wrong app_id for `sid=ma_sess_001` -> 403 Forbidden (never leaks token to wrong app!)
+        let wrong_app = mgr.resolve_protocol_request(
+            true,
+            "http://teza-app.localhost/builtin/vn.teza.quick-quote/index.html?sid=ma_sess_001",
+        );
+        assert_eq!(wrong_app.status, 403);
+
+        // 3. Matching `sid` -> 200 OK with exact session channel_token injected and strict CSP
+        let ok = mgr.resolve_protocol_request(
+            true,
+            &format!("http://teza-app.localhost/builtin/{BUILTIN_ID_THREAD_NOTES}/index.html?sid=ma_sess_001&token=ignored_spoof"),
+        );
+        assert_eq!(ok.status, 200);
+        let html = String::from_utf8(ok.body).unwrap();
+        assert!(html.contains("window.__TEZA_CHANNEL_TOKEN__=\"secret_tok_abc123\""));
+        assert!(!html.contains("ignored_spoof"));
+        assert!(ok
+            .headers
+            .iter()
+            .any(|(k, v)| k == "content-security-policy" && v.contains("connect-src 'none'")));
+
+        // 4. Non-GET/HEAD rejected with 405
+        let post = mgr.resolve_protocol_request(
+            false,
+            "http://teza-app.localhost/_sdk/teza-sdk.js",
+        );
+        assert_eq!(post.status, 405);
+
+        // 5. SDK asset served with 200 and nosniff
+        let sdk = mgr.resolve_protocol_request(true, "http://teza-app.localhost/_sdk/teza-sdk.js");
+        assert_eq!(sdk.status, 200);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn csv_export_adds_utf8_bom_and_neutralizes_formula_injection() {
+        let params = json!({
+            "headers": ["Tên", "Ghi chú"],
+            "rows": [
+                ["Nguyễn A", "=CMD|' /C calc'!A0"],
+                ["Trần B", "-250"],
+                ["Lê C", "-SUM(A1:A2)"],
+                ["Phạm D", "+1+1"]
+            ]
+        });
+        let csv = build_csv_from_rpc_params(&params).unwrap();
+        assert!(csv.starts_with('\u{FEFF}'));
+        assert!(csv.contains("'=CMD|' /C calc'!A0"));
+        assert!(csv.contains("Trần B,-250"));
+        assert!(csv.contains("'-SUM(A1:A2)"));
+        assert!(csv.contains("'+1+1"));
+        assert_eq!(sanitize_csv_filename("../../evil<report>"), "evil_report_.csv");
+    }
+
+    #[test]
+    fn build_install_list_seeds_all_four_builtins_and_respects_enabled_override() {
+        let root = temp_dir("seed-builtins");
+        let store = MessageStore::open(&root.join("history.db")).unwrap();
+
+        let initial = build_install_list(&store).unwrap();
+        assert_eq!(initial.len(), 4);
+        assert!(initial.iter().all(|a| a.is_builtin && a.enabled));
+
+        let (manifest, sha, raw_json) = find_builtin_seed(BUILTIN_ID_THREAD_NOTES).unwrap();
+        store
+            .upsert_miniapp_install(&MiniAppInstallRecord {
+                app_id: manifest.id.clone(),
+                version: manifest.version.clone(),
+                sha256: sha,
+                scope: manifest.scope.as_str().into(),
+                source: "builtin".into(),
+                manifest_json: raw_json,
+                enabled: false,
+                installed_at: 100,
+                updated_at: 200,
+            })
+            .unwrap();
+
+        let after = build_install_list(&store).unwrap();
+        assert_eq!(after.len(), 4);
+        let tn = after
+            .iter()
+            .find(|a| a.app_id == BUILTIN_ID_THREAD_NOTES)
+            .unwrap();
+        assert!(!tn.enabled);
+        assert!(tn.is_builtin);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn rpc_permission_gate_and_package_tamper_detection_enforced() {
+        let root = temp_dir("perm-tamper");
+        let store = Arc::new(tokio::sync::Mutex::new(
+            MessageStore::open(&root.join("history.db")).unwrap(),
+        ));
+        let manifest = get_builtin_miniapp(BUILTIN_ID_THREAD_NOTES)
+            .unwrap()
+            .manifest()
+            .unwrap();
+        let session = MiniAppActiveSession {
+            session_id: "ma_perm_test".into(),
+            app_id: BUILTIN_ID_THREAD_NOTES.into(),
+            thread_id: Some("t_1".into()),
+            group_id: None,
+            channel_token: "tok_perm_1".into(),
+            is_draft_preview: false,
+            is_sandbox_preview: false,
+            draft_id: None,
+            manifest,
+            route_kind: MiniAppSessionRouteKind::Builtin,
+            package_files: None,
+            created_at_ms: 1000,
+            sandbox_local_kv: HashMap::new(),
+            sandbox_group_db: HashMap::new(),
+        };
+
+        // 1. Basic declared permission -> auto allowed
+        assert!(check_rpc_permission(&session, MiniAppPermission::StorageLocal, &store, Some("t_1")).await.is_ok());
+
+        // 2. Undeclared permission (`net:fetch`) -> PERMISSION_NOT_DECLARED
+        let undeclared = check_rpc_permission(&session, MiniAppPermission::NetFetch, &store, Some("t_1"))
+            .await
+            .unwrap_err();
+        assert_eq!(undeclared.error.as_ref().unwrap().code, "PERMISSION_NOT_DECLARED");
+
+        // 3. Declared sensitive (`thread:context`) without decision -> PERMISSION_REQUIRED
+        let req = check_rpc_permission(&session, MiniAppPermission::ThreadContext, &store, Some("t_1"))
+            .await
+            .unwrap_err();
+        assert_eq!(req.error.as_ref().unwrap().code, "PERMISSION_REQUIRED");
+        assert_eq!(
+            req.error.as_ref().unwrap().permission.as_deref(),
+            Some("thread:context")
+        );
+
+        // 4. Denied -> PERMISSION_DENIED
+        store
+            .lock()
+            .await
+            .set_miniapp_permission(BUILTIN_ID_THREAD_NOTES, Some("t_1"), "thread:context", "deny")
+            .unwrap();
+        let denied = check_rpc_permission(&session, MiniAppPermission::ThreadContext, &store, Some("t_1"))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.error.as_ref().unwrap().code, "PERMISSION_DENIED");
+
+        // 5. Allowed -> Ok
+        store
+            .lock()
+            .await
+            .set_miniapp_permission(BUILTIN_ID_THREAD_NOTES, Some("t_1"), "thread:context", "allow")
+            .unwrap();
+        assert!(check_rpc_permission(&session, MiniAppPermission::ThreadContext, &store, Some("t_1")).await.is_ok());
+
+        // 6. Tamper detection: 1-byte mutation in archive OR unpacked file is rejected
+        let (packed, mut archive_bytes) = pack_builtin_miniapp(BUILTIN_ID_THREAD_NOTES).unwrap();
+        let pkg_path = root.join("notes.teza-app");
+        let unpacked_dir = root.join("unpacked");
+        write_bytes_atomic(&pkg_path, &archive_bytes).unwrap();
+        unpack_teza_app_bytes_to_dir(&archive_bytes, &unpacked_dir, Some(&packed.sha256)).unwrap();
+
+        let (_m, files) = verify_and_load_verified_package(
+            &pkg_path,
+            &packed.sha256,
+            BUILTIN_ID_THREAD_NOTES,
+            Some(&packed.manifest.version),
+        )
+        .unwrap();
+        assert!(verify_unpacked_dir_matches_package(&unpacked_dir, &files).is_ok());
+
+        // Mutate 1 byte in unpacked `app.js` -> detected!
+        let app_js = unpacked_dir.join("app.js");
+        let mut js_bytes = fs::read(&app_js).unwrap();
+        js_bytes.push(b' ');
+        fs::write(&app_js, &js_bytes).unwrap();
+        assert!(verify_unpacked_dir_matches_package(&unpacked_dir, &files).is_err());
+
+        // Mutate 1 byte in archive `.teza-app` -> detected!
+        archive_bytes[0] ^= 0xFF;
+        write_bytes_atomic(&pkg_path, &archive_bytes).unwrap();
+        assert!(verify_and_load_verified_package(
+            &pkg_path,
+            &packed.sha256,
+            BUILTIN_ID_THREAD_NOTES,
+            Some(&packed.manifest.version),
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

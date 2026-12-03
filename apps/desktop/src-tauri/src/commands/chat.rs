@@ -458,6 +458,7 @@ pub(crate) async fn auth_logout(app: AppHandle, state: State<'_, AppState>) -> R
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
     cancel_all_upload_flags(&state.upload_cancel_flags).await;
     state.mcp_bridge.reset_for_logout().await;
+    state.miniapps.clear_all_sessions();
     state.zeroclaw_acp.shutdown_all().await;
     state.antigravity_acp.shutdown_all().await;
     state

@@ -242,6 +242,7 @@ pub(crate) async fn ai_update_config(
         || prev.zeroclaw_allowed_roots != staged.zeroclaw_allowed_roots
         || prev.zeroclaw_allowed_thread_ids != staged.zeroclaw_allowed_thread_ids
         || prev.obsidian_vault_path != staged.obsidian_vault_path
+        || prev.allow_miniapp_builder != staged.allow_miniapp_builder
         || prev.enabled != staged.enabled
         || prev.backend != staged.backend
         || prev.antigravity_path != staged.antigravity_path
