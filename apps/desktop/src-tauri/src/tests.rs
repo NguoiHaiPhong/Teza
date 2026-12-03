@@ -3016,3 +3016,229 @@ fn phase4_b11_batch_save_sanitizes_path_traversal_and_allocates_unique_suffixes(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase5_a6_1_preload_convers_store_apply_monotonic_seen_and_no_downgrade() {
+    use std::collections::HashMap;
+    use zalo_core::chat::threads::{
+        parse_preload_last_msgs_response, parse_preload_last_seen_response,
+    };
+    use zalo_core::chat::{MessageDto, ReactionSummary, ThreadDto, ThreadKind};
+    use zalo_core::store::MessageStore;
+
+    let dir = std::env::temp_dir().join(format!(
+        "teza-p5-preload-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("history.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "20001".into(),
+            title: "Minh".into(),
+            kind: ThreadKind::Direct,
+            last_preview: "Cũ".into(),
+            last_ts: 1_735_000_000_000,
+            unread_count: 2,
+            last_read_in_ts: 1_735_000_000_500,
+            peer_read_ts: 1_735_000_000_800,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "888111".into(),
+            title: "Team Dev".into(),
+            kind: ThreadKind::Group,
+            last_preview: String::new(),
+            last_ts: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    // Pre-existing richer message on 20001 that preloadconvers must NEVER downgrade.
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "900100".into(),
+            thread_id: "20001".into(),
+            sender_id: "20001".into(),
+            sender_name: "Minh".into(),
+            text: "Tài liệu gốc".into(),
+            msg_type: "share.file".into(),
+            ts: 1_735_000_000_000,
+            attachment_name: Some("spec_v2.pdf".into()),
+            reactions: vec![ReactionSummary {
+                emoji: "👍".into(),
+                count: 1,
+                me: true,
+            }],
+            ttl_ms: 86_400_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let latest_map = store.list_threads_with_latest_server_msg_id().unwrap();
+    assert_eq!(latest_map.len(), 2);
+    let m20001 = latest_map.iter().find(|(id, _, _)| id == "20001").unwrap();
+    assert_eq!(m20001.2.as_deref(), Some("900100"));
+    let m888111 = latest_map.iter().find(|(id, _, _)| id == "888111").unwrap();
+    assert_eq!(m888111.2, None);
+
+    let last_msgs_resp = serde_json::json!({
+        "error_code": 0,
+        "data": {
+            "msgs": [
+                {
+                    "msgId": "900100",
+                    "uidFrom": "20001",
+                    "idTo": "0",
+                    "msgType": "webchat",
+                    "content": "Tài liệu gốc",
+                    "ts": "1735000000000",
+                    "dName": "Minh"
+                },
+                {
+                    "msgId": "900101",
+                    "uidFrom": "20001",
+                    "idTo": "0",
+                    "msgType": "webchat",
+                    "content": "Tin nhắn mới từ preload",
+                    "ts": "1735100001000",
+                    "dName": "Minh"
+                }
+            ],
+            "groupMsgs": [
+                {
+                    "msgId": "900202",
+                    "uidFrom": "20001",
+                    "idTo": "888111",
+                    "msgType": "webchat",
+                    "content": "Sprint review 10h",
+                    "ts": "1735100002000",
+                    "dName": "Minh"
+                }
+            ]
+        }
+    });
+    let parsed_msgs =
+        parse_preload_last_msgs_response(&last_msgs_resp, "10000", "cloud-me", &HashMap::new())
+            .unwrap();
+
+    // Seen response includes advancing timestamps AND an older timestamp that must NOT regress!
+    let seen_resp = serde_json::json!({
+        "error_code": 0,
+        "data": {
+            "clearUnreadInfo": [
+                { "idTo": "20001", "lastMsgId": "900101", "isGroup": 0 },
+                { "idTo": "888111", "lastMsgId": "900202", "ts": 1735100003000_i64, "isGroup": 1 }
+            ],
+            "seens": [
+                { "idTo": "20001", "msgId": "900100", "ts": 1735000000100_i64, "isGroup": 0 },
+                { "idTo": "888111", "msgId": "900202", "ts": 1735100004000_i64, "isGroup": 1 }
+            ]
+        }
+    });
+    let seen_entries = parse_preload_last_seen_response(&seen_resp).unwrap();
+
+    let (result, inserted, seen_updates) =
+        super::apply_preload_convers_to_store(&mut store, Some(&parsed_msgs), &seen_entries);
+    assert_eq!(result.inserted_messages, 2);
+    assert_eq!(inserted.len(), 2);
+    assert_eq!(result.updated_threads, 2);
+    assert_eq!(result.updated_seen_threads, 2);
+    assert_eq!(seen_updates.len(), 2);
+
+    // Richer pre-existing message 900100 stayed completely intact!
+    let orig = store.get_message("20001", "900100").unwrap().unwrap();
+    assert_eq!(orig.attachment_name.as_deref(), Some("spec_v2.pdf"));
+    assert_eq!(orig.ttl_ms, 86_400_000);
+    assert_eq!(orig.reactions.len(), 1);
+
+    // Thread 20001: last_read_in_ts resolved via msg 900101's ts, peer_read_ts did NOT regress below 1_735_000_000_800!
+    let t1 = store.get_thread_by_id("20001").unwrap().unwrap();
+    assert_eq!(t1.last_ts, 1_735_100_001_000);
+    assert_eq!(t1.last_preview, "Tin nhắn mới từ preload");
+    assert_eq!(t1.last_read_in_ts, 1_735_100_001_000);
+    assert_eq!(t1.peer_read_ts, 1_735_000_000_800);
+
+    // Thread 888111: preview, last_ts, last_read_in_ts, and peer_read_ts all advanced cleanly!
+    let t2 = store.get_thread_by_id("888111").unwrap().unwrap();
+    assert_eq!(t2.last_ts, 1_735_100_002_000);
+    assert!(t2.last_preview.contains("Sprint review 10h"));
+    assert_eq!(t2.last_read_in_ts, 1_735_100_003_000);
+    assert_eq!(t2.peer_read_ts, 1_735_100_004_000);
+
+    // Re-applying older seen timestamps produces 0 updates (strictly monotonic).
+    let older_seen = parse_preload_last_seen_response(&serde_json::json!({
+        "error_code": 0,
+        "data": {
+            "clearUnreadInfo": [
+                { "idTo": "888111", "ts": 1735000000001_i64, "isGroup": 1 }
+            ],
+            "seens": [
+                { "idTo": "888111", "ts": 1735000000002_i64, "isGroup": 1 }
+            ]
+        }
+    }))
+    .unwrap();
+    let (res2, _, _) = super::apply_preload_convers_to_store(&mut store, None, &older_seen);
+    assert_eq!(res2.updated_seen_threads, 0);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase5_a6_1_ipc_dtos_serialize_exact_snake_case_and_default_filename() {
+    use zalo_core::chat::PreloadConversResultDto;
+    use zalo_core::history_backup::{LocalHistoryExportResultDto, LocalHistoryImportResultDto};
+
+    let preload_json = serde_json::to_value(PreloadConversResultDto {
+        updated_threads: 3,
+        inserted_messages: 5,
+        updated_seen_threads: 2,
+    })
+    .unwrap();
+    assert_eq!(preload_json["updated_threads"], 3);
+    assert_eq!(preload_json["inserted_messages"], 5);
+    assert_eq!(preload_json["updated_seen_threads"], 2);
+
+    let export_json = serde_json::to_value(LocalHistoryExportResultDto {
+        cancelled: false,
+        path: Some(r"C:\Backups\a.tezabak".into()),
+        thread_count: 10,
+        message_count: 420,
+        bytes_written: 8192,
+    })
+    .unwrap();
+    assert_eq!(export_json["cancelled"], false);
+    assert_eq!(export_json["path"], r"C:\Backups\a.tezabak");
+    assert_eq!(export_json["thread_count"], 10);
+    assert_eq!(export_json["message_count"], 420);
+    assert_eq!(export_json["bytes_written"], 8192);
+
+    let import_json = serde_json::to_value(LocalHistoryImportResultDto {
+        cancelled: false,
+        path: Some(r"C:\Backups\a.tezabak".into()),
+        imported_threads: 2,
+        imported_messages: 50,
+        skipped_messages: 15,
+    })
+    .unwrap();
+    assert_eq!(import_json["cancelled"], false);
+    assert_eq!(import_json["path"], r"C:\Backups\a.tezabak");
+    assert_eq!(import_json["imported_threads"], 2);
+    assert_eq!(import_json["imported_messages"], 50);
+    assert_eq!(import_json["skipped_messages"], 15);
+
+    let all_name = super::build_tezabak_default_filename(None, 1_764_430_205_000);
+    assert!(all_name.starts_with("teza_history_all_"));
+    assert!(all_name.ends_with(".tezabak"));
+
+    let scoped_name =
+        super::build_tezabak_default_filename(Some("Nhóm Kế Toán"), 1_764_430_205_000);
+    assert!(scoped_name.starts_with("teza_history_Nhom_Ke_Toan_"));
+    assert!(scoped_name.ends_with(".tezabak"));
+}

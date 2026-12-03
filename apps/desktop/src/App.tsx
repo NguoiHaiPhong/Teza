@@ -532,6 +532,14 @@ const SettingsModal = lazy(() =>
 const StickerStoreModal = lazy(() =>
   import("./components/StickerStoreModal").then((m) => ({ default: m.StickerStoreModal })),
 );
+const LocalHistoryBackupModal = lazy(() =>
+  import("./components/LocalHistoryBackupModal").then((m) => ({
+    default: m.LocalHistoryBackupModal,
+  })),
+);
+import { DirectHistoryRestoreBanner } from "./components/DirectHistoryRestoreBanner";
+import type { LocalHistoryBackupTab } from "./components/LocalHistoryBackupModal";
+import { shouldShowDirectHistoryRestoreBanner } from "./utils/historyRestore";
 const TranslateSettingsModal = lazy(() =>
   import("./components/TranslateSettingsModal").then((m) => ({
     default: m.TranslateSettingsModal,
@@ -841,6 +849,14 @@ export default function App() {
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("notifications");
+  const [dismissedRestoreBannerIds, setDismissedRestoreBannerIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [gdriveRestoreBusy, setGdriveRestoreBusy] = useState(false);
+  const [localBackupModalState, setLocalBackupModalState] = useState<{
+    open: boolean;
+    tab: LocalHistoryBackupTab;
+  }>({ open: false, tab: "export" });
   const [navDrawerOpen, setNavDrawerOpen] = useState(false);
   const [aiConfig, setAiConfig] = useState<AiConfigDto | null>(null);
   const [aiChatOpen, setAiChatOpen] = useState(false);
@@ -1302,6 +1318,7 @@ export default function App() {
       Boolean(miniAppPostSummaryReq) ||
       miniAppQuickBuilderCtx.open ||
       settingsOpen ||
+      localBackupModalState.open ||
       navDrawerOpen ||
       folderModalOpen ||
       quickMessagesModalOpen ||
@@ -2740,6 +2757,9 @@ export default function App() {
     setSidebarMutualGroupsByUid({});
     sidebarMutualCacheRef.current.clear();
     setSocialNotice(null);
+    setDismissedRestoreBannerIds(new Set());
+    setGdriveRestoreBusy(false);
+    setLocalBackupModalState({ open: false, tab: "export" });
     setLeaveGroupTarget(null);
     setLeaveGroupSilent(false);
     setLeaveGroupBusy(false);
@@ -4747,6 +4767,53 @@ export default function App() {
     [completeMarkReadForThread, showError, snapScrollToBottom],
   );
 
+  const handleRestoreHistoryFromGoogleDrive = useCallback(async () => {
+    if (gdriveRestoreBusy) return;
+    setGdriveRestoreBusy(true);
+    try {
+      const status = await bridge.gdriveGetStatus();
+      if (status.relay_blocked || relayCfg?.enabled) {
+        showSocialNotice(tRef.current("historyRestoreGDriveRelayBlockedToast"), "warn");
+        setFocusRelaySettings(false);
+        setSettingsInitialTab("storage");
+        setSettingsOpen(true);
+        return;
+      }
+      if (status.connected && status.vault_unlocked) {
+        showSocialNotice(tRef.current("historyRestoreGDriveStartedToast"), "info");
+        if (!status.syncing) {
+          const syncStatus = await bridge.gdriveSyncNow();
+          if (syncStatus.last_error) {
+            showError(syncStatus.last_error);
+          } else if (!syncStatus.syncing) {
+            showSocialNotice(tRef.current("historyRestoreGDriveDoneToast"), "success");
+          }
+        }
+        scheduleRefreshLocalThreads(true);
+        const curTid = selectedIdRef.current;
+        if (curTid) {
+          void reloadLatestMessages(curTid);
+        }
+        return;
+      }
+      showSocialNotice(tRef.current("historyRestoreGDriveSetupToast"), "info");
+      setFocusRelaySettings(false);
+      setSettingsInitialTab("storage");
+      setSettingsOpen(true);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setGdriveRestoreBusy(false);
+    }
+  }, [
+    gdriveRestoreBusy,
+    relayCfg?.enabled,
+    reloadLatestMessages,
+    scheduleRefreshLocalThreads,
+    showError,
+    showSocialNotice,
+  ]);
+
   const triggerNotifyPopup = useCallback((payload: NotifyToastPayload) => {
     if (isTauri()) {
       if (notifyPrefsRef.current.useCustomPopup) {
@@ -5970,6 +6037,7 @@ export default function App() {
     let unlistenThreadTtl: (() => void) | null = null;
     let unlistenMessagesExpired: (() => void) | null = null;
     let unlistenProfileUpdated: (() => void) | null = null;
+    let unlistenHistoryImported: (() => void) | null = null;
 
     void bridge
       .onQuickMessagesUpdated((data) => {
@@ -6049,14 +6117,63 @@ export default function App() {
       })
       .catch(() => undefined);
 
+    void bridge
+      .onHistoryImported((ev) => {
+        if (cancelled || !ev) return;
+        scheduleRefreshLocalThreads(true);
+        const curTid = selectedIdRef.current;
+        if (curTid) {
+          void bridge
+            .loadMessages(curTid, undefined, false)
+            .then((page) => {
+              if (cancelled || selectedIdRef.current !== curTid) return;
+              setMessages(
+                mergeOutboxIntoMessages(
+                  curTid,
+                  dedupeOptimisticPollMessages(page.messages),
+                  outboxByThreadRef.current,
+                ),
+              );
+              setHasMoreHistory(page.has_more);
+              setHasNewerHistory(false);
+            })
+            .catch(() => undefined);
+        }
+        if (ev.imported_messages > 0 || ev.imported_threads > 0) {
+          showSocialNotice(
+            tRef.current("localBackupImportedToast", {
+              messages: ev.imported_messages,
+              threads: ev.imported_threads,
+            }),
+            "success",
+          );
+        }
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenHistoryImported = fn;
+        }
+      })
+      .catch(() => undefined);
+
     return () => {
       cancelled = true;
       unlistenQuickMessages?.();
       unlistenThreadTtl?.();
       unlistenMessagesExpired?.();
       unlistenProfileUpdated?.();
+      unlistenHistoryImported?.();
     };
-  }, [authed, handleSelfProfileUpdated, setMessages, setThreads]);
+  }, [
+    authed,
+    handleSelfProfileUpdated,
+    scheduleRefreshLocalThreads,
+    setMessages,
+    setThreads,
+    showSocialNotice,
+  ]);
 
   useEffect(() => {
     if (!leaveGroupTarget || effectiveLocked) return;
@@ -7123,6 +7240,26 @@ export default function App() {
   const activeThread = useMemo(
     () => threads.find((t) => t.id === selectedId) ?? null,
     [threads, selectedId],
+  );
+  const showDirectHistoryRestoreBanner = useMemo(
+    () =>
+      shouldShowDirectHistoryRestoreBanner({
+        threadKind: activeThread?.kind,
+        hasMoreMessages: hasMoreHistory || hasNewerHistory,
+        isLoadingMessages: loadingMessages,
+        messageCount: messages.length,
+        dismissedThreadIds: dismissedRestoreBannerIds,
+        threadId: selectedId,
+      }),
+    [
+      activeThread?.kind,
+      hasMoreHistory,
+      hasNewerHistory,
+      loadingMessages,
+      messages.length,
+      dismissedRestoreBannerIds,
+      selectedId,
+    ],
   );
   const hasActiveThread = Boolean(activeThread);
   const activeCallCheck = useMemo(
@@ -12844,10 +12981,25 @@ export default function App() {
             appVersion={appVersion}
             availableUpdate={availableUpdate}
             onOpenUpdateModal={() => setUpdateModalOpen(true)}
+            onOpenLocalHistoryBackup={(tab) => setLocalBackupModalState({ open: true, tab })}
             onClose={() => {
               setSettingsOpen(false);
               setFocusRelaySettings(false);
             }}
+          />
+        </Suspense>
+      )}
+
+      {localBackupModalState.open && (
+        <Suspense fallback={null}>
+          <LocalHistoryBackupModal
+            open={localBackupModalState.open}
+            isLocked={effectiveLocked}
+            initialTab={localBackupModalState.tab}
+            activeThread={
+              activeThread ? { id: activeThread.id, title: activeThread.title } : null
+            }
+            onClose={() => setLocalBackupModalState((prev) => ({ ...prev, open: false }))}
           />
         </Suspense>
       )}
@@ -16091,8 +16243,30 @@ export default function App() {
                   <span>{t("loadingMessages")}</span>
                 </div>
               )}
+              {showDirectHistoryRestoreBanner && selectedId && (
+                <DirectHistoryRestoreBanner
+                  gdriveBusy={gdriveRestoreBusy}
+                  onRestoreGoogleDrive={() => void handleRestoreHistoryFromGoogleDrive()}
+                  onImportLocalBackup={() =>
+                    setLocalBackupModalState({ open: true, tab: "import" })
+                  }
+                  onDismiss={() => {
+                    const tid = selectedId;
+                    setDismissedRestoreBannerIds((prev) => {
+                      const next = new Set(prev);
+                      next.add(tid);
+                      return next;
+                    });
+                  }}
+                />
+              )}
               {!loadingMessages && messages.length === 0 && (
-                <div className="flex h-full items-center justify-center text-[14px]" style={{ color: "var(--text-secondary)" }}>
+                <div
+                  className={`flex items-center justify-center text-[14px] ${
+                    showDirectHistoryRestoreBanner ? "py-10" : "h-full"
+                  }`}
+                  style={{ color: "var(--text-secondary)" }}
+                >
                   {t("noMessagesYet")}
                 </div>
               )}

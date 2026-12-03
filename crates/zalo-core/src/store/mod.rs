@@ -7,6 +7,7 @@ mod crypto;
 mod fts;
 mod gdrive;
 mod local_api;
+mod local_backup;
 mod media;
 mod messages;
 mod miniapps;
@@ -55,6 +56,7 @@ pub use local_api::{
     generate_api_token, hash_api_token, ApiAuditLogDto, ApiClientDto, ApiIdempotencyRecord,
     CreatedApiClientDto,
 };
+pub use local_backup::LocalHistoryStoreImportStats;
 pub use media::{
     MediaObjectRecord, MediaVaultStatsDto, MessageMediaRecord, MEDIA_CDN_STATUS_EXPIRED,
     MEDIA_CDN_STATUS_OK, MEDIA_CDN_STATUS_UNKNOWN, MEDIA_LOCAL_STATE_LOCAL,
@@ -91,7 +93,7 @@ use messages::{
     summaries_to_reaction_actors_map,
 };
 use schedules::local_day_of_month;
-use threads::is_placeholder_thread_title;
+use threads::{is_placeholder_thread_title, is_raw_numeric_uid_like};
 
 #[cfg(test)]
 use ai::{
@@ -102,8 +104,6 @@ use ai::{
 use crypto::ENC_PREFIX;
 #[cfg(test)]
 use schedules::{resolve_local_datetime_in_tz, DAY_MS, WEEK_MS};
-#[cfg(test)]
-use threads::is_raw_numeric_uid_like;
 
 /// `(msg_id, cli_msg_id, sender_id, msg_type, ts)` for `seenv2` read receipts.
 pub type IncomingSeenMeta = (String, Option<String>, String, String, i64);

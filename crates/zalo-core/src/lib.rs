@@ -10,6 +10,7 @@ pub mod data_dir;
 pub mod dpapi;
 pub mod endpoints;
 pub mod gdrive;
+pub mod history_backup;
 pub mod login;
 pub mod media_vault;
 pub mod param_cipher;

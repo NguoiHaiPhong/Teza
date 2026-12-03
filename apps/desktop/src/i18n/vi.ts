@@ -2230,6 +2230,63 @@ export const vi = {
   notifyQuickReplySendTitle: "Gửi trả lời",
   notifyQuickReplyCancelTitle: "Đóng trả lời nhanh (Esc)",
   notifyQuickReplyFailed: "Gửi thất bại, thử lại.",
+
+  // Phase 5 — A6-1: New-Device 1-1 History Restore & Local Encrypted Backup (.tezabak)
+  historyRestoreBannerTitle: "Chưa có lịch sử trò chuyện cũ trên thiết bị này",
+  historyRestoreBannerDesc:
+    "Máy chủ Zalo không lưu lại lịch sử tin nhắn 1-1 trước thời điểm đăng nhập trên thiết bị mới. Từ bây giờ, mọi tin nhắn sẽ được Teza tự động lưu vĩnh viễn trong cơ sở dữ liệu SQLite mã hóa. Nếu bạn đã sao lưu trước đó, hãy khôi phục ngay bên dưới.",
+  historyRestoreGDriveBtn: "Khôi phục từ Google Drive",
+  historyRestoreGDriveBusyBtn: "Đang đồng bộ Drive...",
+  historyRestoreImportLocalBtn: "Nhập gói lịch sử mã hóa (.tezabak)",
+  historyRestoreDismissTitle: "Ẩn gợi ý cho hội thoại này trong phiên hiện tại",
+  historyRestoreGDriveStartedToast: "Đang đồng bộ và khôi phục lịch sử từ Google Drive...",
+  historyRestoreGDriveDoneToast: "Đã đồng bộ xong từ Google Drive.",
+  historyRestoreGDriveSetupToast:
+    "Hãy kết nối và mở khóa kho Google Drive trong Cài đặt để khôi phục lịch sử.",
+  historyRestoreGDriveRelayBlockedToast:
+    "Google Drive đang bị khóa khi bật mạng nội bộ (Relay). Mở Cài đặt Lưu trữ để kiểm tra.",
+  localBackupModalTitle: "Sao lưu & Khôi phục lịch sử mã hóa (.tezabak)",
+  localBackupModalSubtitle:
+    "Chuyển toàn bộ hoặc từng cuộc trò chuyện sang thiết bị mới mà không cần qua máy chủ trung gian.",
+  localBackupTabExport: "Xuất lịch sử mã hóa (.tezabak)",
+  localBackupTabImport: "Nhập lịch sử mã hóa (.tezabak)",
+  localBackupSecurityBadge: "PBKDF2-HMAC-SHA256 600k + AES-256-GCM",
+  localBackupSecurityNote:
+    "Tệp .tezabak được mã hóa đầu cuối hoàn toàn trên máy bạn; không chứa văn bản thuần trên đĩa.",
+  localBackupScopeLabel: "Phạm vi xuất lịch sử",
+  localBackupScopeAll: "Toàn bộ lịch sử tài khoản",
+  localBackupScopeAllDesc: "Bao gồm tất cả cuộc trò chuyện và tin nhắn đã lưu trên máy này.",
+  localBackupScopeThread: "Chỉ hội thoại hiện tại",
+  localBackupScopeThreadDesc: "Chỉ xuất lịch sử của \"{title}\".",
+  localBackupPassphraseLabel: "Mật khẩu mã hóa (tối thiểu 8 ký tự)",
+  localBackupImportPassphraseLabel: "Mật khẩu giải mã gói .tezabak",
+  localBackupPassphrasePlaceholder: "Nhập mật khẩu bảo vệ tệp sao lưu...",
+  localBackupConfirmPassphraseLabel: "Xác nhận mật khẩu mã hóa",
+  localBackupConfirmPassphrasePlaceholder: "Nhập lại mật khẩu để xác nhận...",
+  localBackupShowPassphrase: "Hiện mật khẩu",
+  localBackupHidePassphrase: "Ẩn mật khẩu",
+  localBackupErrPassphraseEmpty: "Vui lòng nhập mật khẩu.",
+  localBackupErrPassphraseTooShort: "Mật khẩu phải có ít nhất {min} ký tự.",
+  localBackupErrPassphraseMismatch: "Mật khẩu xác nhận không khớp.",
+  localBackupExportBtn: "Chọn nơi lưu & Xuất (.tezabak)",
+  localBackupExportingBtn: "Đang mã hóa & xuất...",
+  localBackupImportBtn: "Chọn tệp .tezabak & Nhập",
+  localBackupImportingBtn: "Đang giải mã & nhập...",
+  localBackupImportInfoTitle: "Gộp lịch sử an toàn & tự kiểm tra tài khoản",
+  localBackupImportInfoDesc:
+    "Quá trình nhập sẽ tự động gộp tin nhắn mà không tạo bản sao trùng lặp và chỉ chấp nhận gói sao lưu khớp với tài khoản Zalo đang đăng nhập.",
+  localBackupExportSuccessTitle: "Đã xuất gói lịch sử mã hóa thành công",
+  localBackupExportSuccessDetail: "{threads} hội thoại • {messages} tin nhắn • {size}",
+  localBackupImportSuccessTitle: "Đã khôi phục lịch sử trò chuyện thành công",
+  localBackupImportSuccessDetail: "{threads} hội thoại • +{messages} tin nhắn mới • {skipped} tin đã có",
+  localBackupCancelledInfo: "Đã hủy chọn tệp.",
+  localBackupImportedToast: "Đã nhập {messages} tin nhắn từ {threads} hội thoại vào lịch sử cục bộ.",
+  storageLocalBackupHeading: "Sao lưu & Khôi phục cục bộ (.tezabak)",
+  storageLocalBackupTitle: "Gói lịch sử trò chuyện mã hóa ngoại tuyến",
+  storageLocalBackupDesc:
+    "Xuất toàn bộ lịch sử tin nhắn SQLite thành tệp .tezabak mã hóa AES-256-GCM hoặc nhập gói từ thiết bị cũ để khôi phục tin nhắn 1-1 ngay lập tức.",
+  storageLocalBackupExportBtn: "Xuất lịch sử mã hóa",
+  storageLocalBackupImportBtn: "Nhập lịch sử mã hóa",
 } as const;
 
 export type TranslationKey = keyof typeof vi;

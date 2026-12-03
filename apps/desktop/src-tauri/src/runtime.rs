@@ -113,6 +113,7 @@ pub struct AccountRuntime {
     pub account_epoch: Arc<AtomicU64>,
     pub delta_seq: Arc<AtomicU64>,
     pub sticker_cache: Arc<Mutex<StickerRuntimeCache>>,
+    pub preload_convers_last_run: Arc<std::sync::Mutex<Option<(u64, std::time::Instant)>>>,
 }
 
 impl AccountRuntime {
@@ -128,6 +129,33 @@ impl AccountRuntime {
 
     pub fn next_delta_seq(&self) -> u64 {
         self.delta_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Atomically claim the post-sync `preloadconvers` background slot for the active account
+    /// epoch so initial sync triggers once per session (and rate-limits repeated refreshes).
+    pub fn try_claim_preload_convers_slot(&self, min_interval: std::time::Duration) -> bool {
+        let epoch = self.current_epoch();
+        let now = std::time::Instant::now();
+        let mut guard = self
+            .preload_convers_last_run
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((prev_epoch, prev_ts)) = *guard {
+            if prev_epoch == epoch && now.saturating_duration_since(prev_ts) < min_interval {
+                return false;
+            }
+        }
+        *guard = Some((epoch, now));
+        true
+    }
+
+    pub fn record_preload_convers_run(&self) {
+        let epoch = self.current_epoch();
+        let mut guard = self
+            .preload_convers_last_run
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some((epoch, std::time::Instant::now()));
     }
 }
 

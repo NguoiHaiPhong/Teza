@@ -1309,6 +1309,682 @@ pub async fn get_last_msgs(session: &Session) -> Result<Value> {
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Không thể tải danh sách tin nhắn gần nhất")))
 }
 
+/// Safe batch size per `GET {conversation}/api/preloadconvers/get-last-msgs` (`10053`) call
+/// (Zalo PC 26.11.12 caps `max_preload_msg: 40`; chunking at 50 keeps query strings compact).
+pub const PRELOAD_LAST_MSGS_BATCH_SIZE: usize = 50;
+/// Exact batch size per `GET {chat}/api/preloadconvers/get-last-seen` (`12009`) call
+/// verified from Zalo PC 26.11.12 `_fetchLastSeenThenProcess` (`v(group, 50)`, `v(oneone, 50)`).
+pub const PRELOAD_LAST_SEEN_BATCH_SIZE: usize = 50;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreloadSeenEntry {
+    /// Canonical bare thread ID (`clean_group_id` for groups, `clean_uid` for direct chats).
+    pub thread_id: String,
+    pub is_group: bool,
+    /// Server `lastMsgId` for own-read (`clearUnreadInfo` / `clearUnreads`).
+    pub last_msg_id: Option<String>,
+    /// Server `msgId` for peer-seen (`seens` / `seen` / `groupSeens`).
+    pub peer_seen_msg_id: Option<String>,
+    pub last_cli_msg_id: Option<String>,
+    /// Own last-read watermark (`last_read_in_ts`, from `clearUnreadInfo` / `clearUnreads`).
+    pub last_read_in_ts: i64,
+    /// Peer-seen watermark (`peer_read_ts`, from `seens` / `seen` / explicit peer-seen fields).
+    pub peer_read_ts: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PreloadLastMsgsResponse {
+    pub messages: Vec<MessageDto>,
+    pub seen_entries: Vec<PreloadSeenEntry>,
+    pub preview_threads: Vec<ThreadDto>,
+}
+
+fn is_valid_preload_server_msg_id(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty()
+        && t != "0"
+        && t != "-1"
+        && !t.starts_with("local-")
+        && !t.starts_with("out_")
+        && !t.starts_with("opt-")
+}
+
+/// Build the `threadIdLocalMsgId` map matching Zalo PC 26.11.12 `getLocalMsgIdForPreload`:
+/// - Direct chats: `"{bare_uid}_0" => local_msg_id_or_"0"`
+/// - Group chats:  `"{bare_gid}_1" => local_msg_id_or_"0"`
+///
+/// Cloud / invalid thread IDs are skipped.
+pub fn build_preload_last_msgs_map(
+    threads: &[(String, ThreadKind, Option<String>)],
+) -> Map<String, Value> {
+    let mut map = Map::new();
+    for (raw_id, kind, local_msg_id) in threads {
+        if *kind == ThreadKind::Cloud {
+            continue;
+        }
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty()
+            || trimmed == "0"
+            || trimmed == "-1"
+            || trimmed.eq_ignore_ascii_case("cloud-me")
+            || trimmed.to_ascii_lowercase().starts_with("cloud_")
+        {
+            continue;
+        }
+        let is_group = *kind == ThreadKind::Group
+            || trimmed.starts_with("group_")
+            || trimmed.starts_with('g')
+            || trimmed.starts_with('G');
+        let key = if is_group {
+            let bare = clean_group_id(trimmed).trim();
+            if bare.is_empty() || bare == "0" {
+                continue;
+            }
+            format!("{bare}_1")
+        } else {
+            let bare = clean_uid(trimmed);
+            if bare.is_empty() || bare == "0" {
+                continue;
+            }
+            format!("{bare}_0")
+        };
+        let msg_val = local_msg_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_valid_preload_server_msg_id(s))
+            .unwrap_or("0");
+        map.insert(key, json!(msg_val));
+    }
+    map
+}
+
+/// Build the exact encrypted-params JSON body for `GET {conversation}/api/preloadconvers/get-last-msgs` (`10053`):
+/// `{ "threadIdLocalMsgId": JSON.stringify(map), "imei": imei }`.
+pub fn build_preload_last_msgs_body(
+    thread_local_msg_map: &Map<String, Value>,
+    imei: &str,
+) -> Value {
+    let serialized = serde_json::to_string(thread_local_msg_map).unwrap_or_else(|_| "{}".into());
+    obj(&[
+        ("threadIdLocalMsgId", json!(serialized)),
+        ("imei", json!(imei)),
+    ])
+}
+
+/// Partition threads into `(group_ids, oneone_ids)` chunks (each capped at `batch_size`, default 50)
+/// with bare IDs matching Zalo PC 26.11.12 `_getConvToGet` / `_fetchLastSeenThenProcess`.
+pub fn build_preload_last_seen_chunks(
+    threads: &[(String, ThreadKind)],
+    batch_size: usize,
+) -> Vec<(Vec<String>, Vec<String>)> {
+    let step = batch_size.max(1);
+    let mut group_ids: Vec<String> = Vec::new();
+    let mut group_seen: HashSet<String> = HashSet::new();
+    let mut oneone_ids: Vec<String> = Vec::new();
+    let mut oneone_seen: HashSet<String> = HashSet::new();
+
+    for (raw_id, kind) in threads {
+        if *kind == ThreadKind::Cloud {
+            continue;
+        }
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty()
+            || trimmed == "0"
+            || trimmed == "-1"
+            || trimmed.eq_ignore_ascii_case("cloud-me")
+            || trimmed.to_ascii_lowercase().starts_with("cloud_")
+        {
+            continue;
+        }
+        let is_group = *kind == ThreadKind::Group
+            || trimmed.starts_with("group_")
+            || trimmed.starts_with('g')
+            || trimmed.starts_with('G');
+        if is_group {
+            let bare = clean_group_id(trimmed).trim().to_string();
+            if !bare.is_empty() && bare != "0" && group_seen.insert(bare.clone()) {
+                group_ids.push(bare);
+            }
+        } else {
+            let bare = clean_uid(trimmed);
+            if !bare.is_empty() && bare != "0" && oneone_seen.insert(bare.clone()) {
+                oneone_ids.push(bare);
+            }
+        }
+    }
+
+    let total_chunks = group_ids
+        .len()
+        .div_ceil(step)
+        .max(oneone_ids.len().div_ceil(step));
+    let mut out = Vec::with_capacity(total_chunks);
+    for idx in 0..total_chunks {
+        let g_start = (idx * step).min(group_ids.len());
+        let g_end = ((idx + 1) * step).min(group_ids.len());
+        let u_start = (idx * step).min(oneone_ids.len());
+        let u_end = ((idx + 1) * step).min(oneone_ids.len());
+        let g_slice = group_ids[g_start..g_end].to_vec();
+        let u_slice = oneone_ids[u_start..u_end].to_vec();
+        if !g_slice.is_empty() || !u_slice.is_empty() {
+            out.push((g_slice, u_slice));
+        }
+    }
+    out
+}
+
+/// Build the exact encrypted-params JSON body for `GET {chat}/api/preloadconvers/get-last-seen` (`12009`):
+/// `{ "param": JSON.stringify({ "group": [...], "oneone": [...] }) }`.
+pub fn build_preload_last_seen_body(group_ids: &[String], oneone_ids: &[String]) -> Value {
+    let inner = json!({
+        "group": group_ids,
+        "oneone": oneone_ids,
+    });
+    let serialized = serde_json::to_string(&inner)
+        .unwrap_or_else(|_| r#"{"group":[],"oneone":[]}"#.to_string());
+    obj(&[("param", json!(serialized))])
+}
+
+fn plausible_epoch_ms_from_cli_id(raw: &str) -> i64 {
+    let trimmed = raw.trim();
+    if trimmed.len() == 13 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(v) = trimmed.parse::<i64>() {
+            if (1_000_000_000_000..=4_102_444_800_000).contains(&v) {
+                return v;
+            }
+        }
+    }
+    0
+}
+
+fn extract_ts_from_keys(item: &Value, keys: &[&str]) -> i64 {
+    for k in keys {
+        if let Some(v) = item.get(*k) {
+            if let Some(n) = value_as_i64(v).filter(|&n| n > 0) {
+                return normalize_ts_ms(n);
+            }
+        }
+    }
+    0
+}
+
+fn parse_single_seen_item(
+    item: &Value,
+    default_is_group: Option<bool>,
+    is_peer_seen_bucket: bool,
+) -> Option<PreloadSeenEntry> {
+    let obj_map = item.as_object()?;
+    let raw_id = pick_str(
+        item,
+        &[
+            "idTo",
+            "toUid",
+            "threadId",
+            "convId",
+            "conversId",
+            "groupId",
+            "grid",
+            "uid",
+            "userId",
+            "id",
+        ],
+    )?;
+    let trimmed_id = raw_id.trim();
+    if trimmed_id.is_empty() || trimmed_id == "0" || trimmed_id == "-1" {
+        return None;
+    }
+    let is_group = default_is_group.unwrap_or_else(|| {
+        is_group_flag(item)
+            || obj_map.get("is_group").and_then(value_as_bool) == Some(true)
+            || obj_map.get("grid").is_some()
+            || obj_map.get("groupId").is_some()
+            || trimmed_id.starts_with("group_")
+            || trimmed_id.starts_with('g')
+            || trimmed_id.starts_with('G')
+    });
+    let thread_id = if is_group {
+        clean_group_id(trimmed_id).trim().to_string()
+    } else {
+        clean_uid(trimmed_id)
+    };
+    if thread_id.is_empty() || thread_id == "0" {
+        return None;
+    }
+
+    let raw_msg_id = pick_str(item, &["lastMsgId", "msgId", "globalMsgId", "realMsgId"])
+        .filter(|s| is_valid_preload_server_msg_id(s));
+    let last_cli_msg_id = pick_str(item, &["lastCliMsgId", "cliMsgId", "clientMsgId"])
+        .filter(|s| !s.is_empty() && s != "0" && s != "-1");
+    let cli_ts_fallback = last_cli_msg_id
+        .as_deref()
+        .map(plausible_epoch_ms_from_cli_id)
+        .unwrap_or(0);
+
+    let explicit_peer_ts = extract_ts_from_keys(
+        item,
+        &[
+            "peerSeenTs",
+            "peer_seen_ts",
+            "peerReadTs",
+            "peer_read_ts",
+            "seenTs",
+            "seen_ts",
+            "seenTime",
+            "seen_time",
+        ],
+    );
+    let generic_ts = extract_ts_from_keys(
+        item,
+        &[
+            "ts",
+            "time",
+            "readTs",
+            "read_ts",
+            "lastReadTs",
+            "last_read_ts",
+            "lastSeenTs",
+            "last_seen_ts",
+            "receiveAt",
+            "actionTime",
+            "updatedAt",
+        ],
+    );
+    let has_peer_seen_signal = is_peer_seen_bucket
+        || explicit_peer_ts > 0
+        || obj_map.get("seen").and_then(value_as_i64) == Some(1)
+        || obj_map
+            .get("seenUids")
+            .or_else(|| obj_map.get("seen_uids"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+
+    let (last_read_in_ts, peer_read_ts) = if is_peer_seen_bucket {
+        let peer_ts = explicit_peer_ts
+            .max(generic_ts)
+            .max(cli_ts_fallback);
+        (0, peer_ts)
+    } else {
+        let read_ts = generic_ts.max(cli_ts_fallback);
+        let peer_ts = if has_peer_seen_signal {
+            explicit_peer_ts.max(generic_ts).max(cli_ts_fallback)
+        } else {
+            explicit_peer_ts
+        };
+        (read_ts, peer_ts)
+    };
+
+    let (last_msg_id, peer_seen_msg_id) = if is_peer_seen_bucket {
+        (None, raw_msg_id)
+    } else if has_peer_seen_signal {
+        (raw_msg_id.clone(), raw_msg_id)
+    } else {
+        (raw_msg_id, None)
+    };
+
+    if last_msg_id.is_none()
+        && peer_seen_msg_id.is_none()
+        && last_cli_msg_id.is_none()
+        && last_read_in_ts <= 0
+        && peer_read_ts <= 0
+    {
+        return None;
+    }
+
+    Some(PreloadSeenEntry {
+        thread_id,
+        is_group,
+        last_msg_id,
+        peer_seen_msg_id,
+        last_cli_msg_id,
+        last_read_in_ts,
+        peer_read_ts,
+    })
+}
+
+fn merge_seen_entry(acc: &mut HashMap<(String, bool), PreloadSeenEntry>, entry: PreloadSeenEntry) {
+    let key = (entry.thread_id.clone(), entry.is_group);
+    match acc.get_mut(&key) {
+        Some(existing) => {
+            existing.last_read_in_ts = existing.last_read_in_ts.max(entry.last_read_in_ts);
+            existing.peer_read_ts = existing.peer_read_ts.max(entry.peer_read_ts);
+            if existing.last_msg_id.is_none() {
+                existing.last_msg_id = entry.last_msg_id;
+            }
+            if existing.peer_seen_msg_id.is_none() {
+                existing.peer_seen_msg_id = entry.peer_seen_msg_id;
+            }
+            if existing.last_cli_msg_id.is_none() {
+                existing.last_cli_msg_id = entry.last_cli_msg_id;
+            }
+        }
+        None => {
+            acc.insert(key, entry);
+        }
+    }
+}
+
+fn collect_seen_entries_from_node(
+    node: &Value,
+    depth: u8,
+    acc: &mut HashMap<(String, bool), PreloadSeenEntry>,
+) {
+    let owned = unwrap_json_field(node);
+    let current = owned.as_ref().unwrap_or(node);
+    match current {
+        Value::Array(arr) => {
+            for item in arr {
+                let item_owned = unwrap_json_field(item);
+                let eff = item_owned.as_ref().unwrap_or(item);
+                if let Some(entry) = parse_single_seen_item(eff, None, false) {
+                    merge_seen_entry(acc, entry);
+                }
+            }
+        }
+        Value::Object(map) => {
+            let bucket_specs: &[(&str, Option<bool>, bool)] = &[
+                ("clearUnreadInfo", None, false),
+                ("clearUnreads", None, false),
+                ("clear_unreads", None, false),
+                ("seens", None, true),
+                ("seen", None, true),
+                ("peerSeens", None, true),
+                ("groupSeens", Some(true), true),
+                ("group", Some(true), false),
+                ("oneone", Some(false), false),
+            ];
+            for &(bucket, default_grp, is_peer_bucket) in bucket_specs {
+                if let Some(raw) = map.get(bucket) {
+                    let unwrapped = unwrap_json_field(raw);
+                    let val = unwrapped.as_ref().unwrap_or(raw);
+                    if let Some(arr) = val.as_array() {
+                        for item in arr {
+                            let item_owned = unwrap_json_field(item);
+                            let eff = item_owned.as_ref().unwrap_or(item);
+                            if let Some(entry) =
+                                parse_single_seen_item(eff, default_grp, is_peer_bucket)
+                            {
+                                merge_seen_entry(acc, entry);
+                            }
+                        }
+                    }
+                }
+            }
+            if depth > 0 {
+                if let Some(inner) = map.get("data") {
+                    collect_seen_entries_from_node(inner, depth - 1, acc);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parse a `GET {conversation}/api/preloadconvers/get-last-msgs` (`10053`) JSON response
+/// into parsed rich `MessageDto` items, preview `ThreadDto` hints, and embedded seen/read entries.
+pub fn parse_preload_last_msgs_response(
+    resp: &Value,
+    my_uid: &str,
+    send2me_id: &str,
+    extra_names: &HashMap<String, String>,
+) -> Result<PreloadLastMsgsResponse> {
+    ensure_error_code_zero(resp, "preloadconvers/get-last-msgs lỗi")?;
+    let unwrapped = unwrap_data_str(resp.clone());
+    let mut preview_threads: Vec<ThreadDto> = Vec::new();
+    let (_rk, messages, _last_msg_ids) = apply_last_msgs_to_threads_with_ids(
+        &mut preview_threads,
+        &unwrapped,
+        my_uid,
+        send2me_id,
+        extra_names,
+    );
+    let mut seen_acc: HashMap<(String, bool), PreloadSeenEntry> = HashMap::new();
+    collect_seen_entries_from_node(&unwrapped, 3, &mut seen_acc);
+    let mut seen_entries: Vec<PreloadSeenEntry> = seen_acc.into_values().collect();
+    seen_entries.sort_by(|a, b| a.thread_id.cmp(&b.thread_id));
+    Ok(PreloadLastMsgsResponse {
+        messages,
+        seen_entries,
+        preview_threads,
+    })
+}
+
+/// Parse a `GET {chat}/api/preloadconvers/get-last-seen` (`12009`) JSON response into
+/// normalized monotonic seen/read watermark entries.
+pub fn parse_preload_last_seen_response(resp: &Value) -> Result<Vec<PreloadSeenEntry>> {
+    ensure_error_code_zero(resp, "preloadconvers/get-last-seen lỗi")?;
+    let unwrapped = unwrap_data_str(resp.clone());
+    let mut acc: HashMap<(String, bool), PreloadSeenEntry> = HashMap::new();
+    collect_seen_entries_from_node(&unwrapped, 3, &mut acc);
+    let mut out: Vec<PreloadSeenEntry> = acc.into_values().collect();
+    out.sort_by(|a, b| a.thread_id.cmp(&b.thread_id));
+    Ok(out)
+}
+
+async fn get_preload_last_msgs_chunk_raw(
+    session: &Session,
+    thread_local_msg_map: &Map<String, Value>,
+) -> Result<Value> {
+    let body = build_preload_last_msgs_body(thread_local_msg_map, &session.imei);
+    let params = session
+        .encoded_params(&body)
+        .map(|p| format!("params={p}"))
+        .unwrap_or_else(|_| Session::plain_params(&body));
+
+    let mut conv_hosts = session.domains.candidates("conversation");
+    if conv_hosts.is_empty() && !session.domains.conversation.is_empty() {
+        push_unique_host(&mut conv_hosts, &session.domains.conversation);
+    }
+    if conv_hosts.is_empty() {
+        anyhow::bail!("Thiếu cấu hình máy chủ conversation cho preloadconvers/get-last-msgs");
+    }
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for host in &conv_hosts {
+        let url = format!(
+            "{}/api/preloadconvers/get-last-msgs?{}&{params}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.get_json(&url).await {
+            Ok(raw) => {
+                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                ensure_not_expired(&resp)?;
+                let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
+                if code == 0 {
+                    return Ok(resp);
+                }
+                let msg = pick_str(&resp, &["error_message", "message"])
+                    .unwrap_or_else(|| format!("error_code={code}"));
+                last_err = Some(anyhow::anyhow!(
+                    "preloadconvers/get-last-msgs ({host}) lỗi {code}: {msg}"
+                ));
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!("Không thể tải preloadconvers/get-last-msgs từ máy chủ")
+    }))
+}
+
+/// Fetch `GET {conversation}/api/preloadconvers/get-last-msgs` (`10053`) in safe chunks of
+/// [`PRELOAD_LAST_MSGS_BATCH_SIZE`] threads (sending `"0"` for threads with no local messages yet).
+pub async fn preload_convers_last_msgs(
+    session: &Session,
+    thread_local_msgs: &[(String, ThreadKind, Option<String>)],
+    extra_names: &HashMap<String, String>,
+) -> Result<PreloadLastMsgsResponse> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let full_map = build_preload_last_msgs_map(thread_local_msgs);
+    let mut chunk_maps: Vec<Map<String, Value>> = Vec::new();
+    if full_map.is_empty() {
+        chunk_maps.push(Map::new());
+    } else {
+        let entries: Vec<(String, Value)> = full_map.into_iter().collect();
+        for chunk in entries.chunks(PRELOAD_LAST_MSGS_BATCH_SIZE) {
+            let mut m = Map::with_capacity(chunk.len());
+            for (k, v) in chunk {
+                m.insert(k.clone(), v.clone());
+            }
+            chunk_maps.push(m);
+        }
+    }
+
+    let mut all_messages: Vec<MessageDto> = Vec::new();
+    let mut seen_msg_keys: HashSet<(String, String)> = HashSet::new();
+    let mut seen_acc: HashMap<(String, bool), PreloadSeenEntry> = HashMap::new();
+    let mut preview_by_id: HashMap<String, ThreadDto> = HashMap::new();
+    let mut any_ok = false;
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for chunk_map in &chunk_maps {
+        match get_preload_last_msgs_chunk_raw(session, chunk_map).await {
+            Ok(resp) => {
+                match parse_preload_last_msgs_response(
+                    &resp,
+                    &session.profile.uid,
+                    &session.profile.send2me_id,
+                    extra_names,
+                ) {
+                    Ok(parsed) => {
+                        any_ok = true;
+                        for msg in parsed.messages {
+                            let key = (msg.thread_id.clone(), msg.msg_id.clone());
+                            if seen_msg_keys.insert(key) {
+                                all_messages.push(msg);
+                            }
+                        }
+                        for entry in parsed.seen_entries {
+                            merge_seen_entry(&mut seen_acc, entry);
+                        }
+                        for t in parsed.preview_threads {
+                            match preview_by_id.get_mut(&t.id) {
+                                Some(cur) => {
+                                    if t.last_ts > cur.last_ts
+                                        || (t.last_ts == cur.last_ts
+                                            && cur.last_preview.is_empty()
+                                            && !t.last_preview.is_empty())
+                                    {
+                                        *cur = t;
+                                    }
+                                }
+                                None => {
+                                    preview_by_id.insert(t.id.clone(), t);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if is_expired_err(&e) => return Err(e),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    if !any_ok {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+
+    let mut seen_entries: Vec<PreloadSeenEntry> = seen_acc.into_values().collect();
+    seen_entries.sort_by(|a, b| a.thread_id.cmp(&b.thread_id));
+    let mut preview_threads: Vec<ThreadDto> = preview_by_id.into_values().collect();
+    preview_threads.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.id.cmp(&b.id)));
+    Ok(PreloadLastMsgsResponse {
+        messages: all_messages,
+        seen_entries,
+        preview_threads,
+    })
+}
+
+/// Fetch `GET {chat}/api/preloadconvers/get-last-seen` (`12009`) in chunks of 50 group + 50 direct
+/// thread IDs, matching Zalo PC 26.11.12 `_fetchLastSeenThenProcess`.
+pub async fn preload_convers_last_seen(
+    session: &Session,
+    threads: &[(String, ThreadKind)],
+) -> Result<Vec<PreloadSeenEntry>> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let chunks = build_preload_last_seen_chunks(threads, PRELOAD_LAST_SEEN_BATCH_SIZE);
+    if chunks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut chat_hosts = session.domains.candidates("chat");
+    if chat_hosts.is_empty() && !session.domains.chat.is_empty() {
+        push_unique_host(&mut chat_hosts, &session.domains.chat);
+    }
+    if chat_hosts.is_empty() {
+        anyhow::bail!("Thiếu cấu hình máy chủ chat cho preloadconvers/get-last-seen");
+    }
+
+    let mut acc: HashMap<(String, bool), PreloadSeenEntry> = HashMap::new();
+    let mut any_ok = false;
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for (group_chunk, oneone_chunk) in &chunks {
+        let body = build_preload_last_seen_body(group_chunk, oneone_chunk);
+        let params = session
+            .encoded_params(&body)
+            .map(|p| format!("params={p}"))
+            .unwrap_or_else(|_| Session::plain_params(&body));
+
+        let mut chunk_ok = false;
+        for host in &chat_hosts {
+            let url = format!(
+                "{}/api/preloadconvers/get-last-seen?{}&{params}",
+                host.trim_end_matches('/'),
+                session.common_params()
+            );
+            match session.get_json(&url).await {
+                Ok(raw) => {
+                    let resp =
+                        unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                    ensure_not_expired(&resp)?;
+                    match parse_preload_last_seen_response(&resp) {
+                        Ok(entries) => {
+                            for entry in entries {
+                                merge_seen_entry(&mut acc, entry);
+                            }
+                            chunk_ok = true;
+                            any_ok = true;
+                            break;
+                        }
+                        Err(e) if is_expired_err(&e) => return Err(e),
+                        Err(e) => {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                Err(e) if is_expired_err(&e) => return Err(e),
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        if !chunk_ok {
+            eprintln!("[litechat][threads] preloadconvers/get-last-seen chunk failed");
+        }
+    }
+
+    if !any_ok {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+
+    let mut out: Vec<PreloadSeenEntry> = acc.into_values().collect();
+    out.sort_by(|a, b| a.thread_id.cmp(&b.thread_id));
+    Ok(out)
+}
+
 fn is_numeric_direct_uid(uid: &str) -> bool {
     !uid.is_empty() && uid != "0" && uid.chars().all(|c| c.is_ascii_digit())
 }
@@ -11946,5 +12622,216 @@ mod tests {
             Some("15/08/1995")
         );
         assert!(format_iso_dob_to_sdob("not-a-date").is_none());
+    }
+
+    #[test]
+    fn preloadconvers_get_last_msgs_request_builder_matches_zalo_pc_bundle_schema() {
+        let inputs = vec![
+            ("10001".to_string(), ThreadKind::Direct, Some("555001".to_string())),
+            ("10002".to_string(), ThreadKind::Direct, None),
+            ("10003".to_string(), ThreadKind::Direct, Some("local-temp-1".to_string())),
+            ("888111".to_string(), ThreadKind::Group, Some("777001".to_string())),
+            ("g888222".to_string(), ThreadKind::Group, None),
+            ("cloud-me".to_string(), ThreadKind::Cloud, Some("999".to_string())),
+            ("".to_string(), ThreadKind::Direct, Some("123".to_string())),
+        ];
+        let map = build_preload_last_msgs_map(&inputs);
+        assert_eq!(map.len(), 5);
+        assert_eq!(map.get("10001_0").and_then(Value::as_str), Some("555001"));
+        assert_eq!(map.get("10002_0").and_then(Value::as_str), Some("0"));
+        assert_eq!(map.get("10003_0").and_then(Value::as_str), Some("0"));
+        assert_eq!(map.get("888111_1").and_then(Value::as_str), Some("777001"));
+        assert_eq!(map.get("888222_1").and_then(Value::as_str), Some("0"));
+        assert!(!map.contains_key("cloud-me_0"));
+
+        let body = build_preload_last_msgs_body(&map, "imei-pc-261112");
+        assert_eq!(body["imei"], "imei-pc-261112");
+        let parsed_inner: Value =
+            serde_json::from_str(body["threadIdLocalMsgId"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_inner["10001_0"], "555001");
+        assert_eq!(parsed_inner["888222_1"], "0");
+    }
+
+    #[test]
+    fn preloadconvers_get_last_msgs_response_parser_handles_rich_types_seens_empty_error_and_expiry()
+    {
+        let mut names = HashMap::new();
+        names.insert("20001".to_string(), "Minh".to_string());
+        let resp = json!({
+            "error_code": 0,
+            "data": {
+                "msgs": [
+                    {
+                        "msgId": "900101",
+                        "cliMsgId": "1735100001000",
+                        "uidFrom": "20001",
+                        "idTo": "0",
+                        "msgType": "webchat",
+                        "content": "Chào buổi sáng",
+                        "ts": "1735100001000",
+                        "dName": "Minh",
+                        "ttl": 86400000
+                    }
+                ],
+                "groupMsgs": [
+                    {
+                        "msgId": "900202",
+                        "cliMsgId": "1735100002000",
+                        "uidFrom": "20001",
+                        "idTo": "888111",
+                        "msgType": "chat.photo",
+                        "content": {
+                            "href": "https://f10-zpg-r.zdn.vn/photo.jpg",
+                            "thumb": "https://f10-zpg-r.zdn.vn/thumb.jpg",
+                            "title": "Ảnh hiện trường"
+                        },
+                        "ts": "1735100002000",
+                        "dName": "Minh"
+                    }
+                ],
+                "clearUnreads": [
+                    {
+                        "idTo": "20001",
+                        "lastMsgId": "900101",
+                        "lastCliMsgId": "1735100001000",
+                        "isGroup": 0
+                    }
+                ],
+                "seens": [
+                    {
+                        "idTo": "888111",
+                        "msgId": "900202",
+                        "ts": 1735100005000_i64,
+                        "isGroup": 1
+                    }
+                ]
+            }
+        });
+
+        let parsed =
+            parse_preload_last_msgs_response(&resp, "10000", "cloud-me", &names).unwrap();
+        assert_eq!(parsed.messages.len(), 2);
+        let direct_msg = parsed
+            .messages
+            .iter()
+            .find(|m| m.msg_id == "900101")
+            .unwrap();
+        assert_eq!(direct_msg.thread_id, "20001");
+        assert_eq!(direct_msg.text, "Chào buổi sáng");
+        assert_eq!(direct_msg.ttl_ms, 86_400_000);
+
+        let group_msg = parsed
+            .messages
+            .iter()
+            .find(|m| m.msg_id == "900202")
+            .unwrap();
+        assert_eq!(group_msg.thread_id, "888111");
+        assert!(group_msg
+            .attachment_url
+            .as_deref()
+            .is_some_and(|u| u.contains("photo.jpg")));
+
+        assert_eq!(parsed.seen_entries.len(), 2);
+        let direct_seen = parsed
+            .seen_entries
+            .iter()
+            .find(|s| s.thread_id == "20001")
+            .unwrap();
+        assert_eq!(direct_seen.last_read_in_ts, 1_735_100_001_000);
+        let group_seen = parsed
+            .seen_entries
+            .iter()
+            .find(|s| s.thread_id == "888111")
+            .unwrap();
+        assert!(group_seen.is_group);
+        assert_eq!(group_seen.peer_read_ts, 1_735_100_005_000);
+
+        // Empty response is valid and returns empty vectors.
+        let empty = parse_preload_last_msgs_response(
+            &json!({ "error_code": 0, "data": {} }),
+            "10000",
+            "cloud-me",
+            &names,
+        )
+        .unwrap();
+        assert!(empty.messages.is_empty());
+        assert!(empty.seen_entries.is_empty());
+
+        // Non-zero error code fails cleanly.
+        assert!(parse_preload_last_msgs_response(
+            &json!({ "error_code": 500, "error_message": "server busy" }),
+            "10000",
+            "cloud-me",
+            &names,
+        )
+        .is_err());
+
+        // Session expired code propagates SessionError::Expired.
+        let exp_err = parse_preload_last_msgs_response(
+            &json!({ "error_code": -102, "error_message": "session expired" }),
+            "10000",
+            "cloud-me",
+            &names,
+        )
+        .unwrap_err();
+        assert!(is_expired_err(&exp_err));
+    }
+
+    #[test]
+    fn preloadconvers_get_last_seen_request_builder_chunks_and_parser_handles_schemas_and_expiry() {
+        let mut threads_in: Vec<(String, ThreadKind)> = Vec::new();
+        for i in 1..=120 {
+            threads_in.push((format!("g{}", 500_000 + i), ThreadKind::Group));
+        }
+        // Duplicate bare group id should be deduplicated cleanly.
+        threads_in.push(("500001".to_string(), ThreadKind::Group));
+        for i in 1..=65 {
+            threads_in.push((format!("{}", 100_000 + i), ThreadKind::Direct));
+        }
+        threads_in.push(("cloud-me".to_string(), ThreadKind::Cloud));
+
+        let chunks = build_preload_last_seen_chunks(&threads_in, PRELOAD_LAST_SEEN_BATCH_SIZE);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].0.len(), 50);
+        assert_eq!(chunks[0].1.len(), 50);
+        assert_eq!(chunks[0].0[0], "500001"); // bare group id, no `g` prefix!
+        assert_eq!(chunks[1].0.len(), 50);
+        assert_eq!(chunks[1].1.len(), 15);
+        assert_eq!(chunks[2].0.len(), 20);
+        assert!(chunks[2].1.is_empty());
+
+        let body = build_preload_last_seen_body(&chunks[0].0[..2], &chunks[0].1[..2]);
+        let inner: Value = serde_json::from_str(body["param"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["group"], json!(["500001", "500002"]));
+        assert_eq!(inner["oneone"], json!(["100001", "100002"]));
+
+        // Nested stringified JSON response matching Zalo PC `_fetchLastSeenFromServer`
+        let nested_resp = json!({
+            "error_code": 0,
+            "data": "{\"clearUnreadInfo\":[{\"idTo\":\"100001\",\"lastMsgId\":\"7771\",\"lastCliMsgId\":\"1735200001000\",\"isGroup\":0},{\"idTo\":\"500001\",\"lastMsgId\":\"8881\",\"ts\":1735200002000,\"isGroup\":1}],\"seens\":[{\"idTo\":\"100001\",\"msgId\":\"7770\",\"ts\":1735200000500,\"isGroup\":0}]}"
+        });
+        let entries = parse_preload_last_seen_response(&nested_resp).unwrap();
+        assert_eq!(entries.len(), 2);
+        let u1 = entries.iter().find(|e| e.thread_id == "100001").unwrap();
+        assert!(!u1.is_group);
+        assert_eq!(u1.last_msg_id.as_deref(), Some("7771"));
+        assert_eq!(u1.last_read_in_ts, 1_735_200_001_000);
+        assert_eq!(u1.peer_read_ts, 1_735_200_000_500);
+
+        let g1 = entries.iter().find(|e| e.thread_id == "500001").unwrap();
+        assert!(g1.is_group);
+        assert_eq!(g1.last_msg_id.as_deref(), Some("8881"));
+        assert_eq!(g1.last_read_in_ts, 1_735_200_002_000);
+
+        // Empty / error / expired handling
+        assert!(parse_preload_last_seen_response(&json!({ "error_code": 0, "data": {} }))
+            .unwrap()
+            .is_empty());
+        assert!(
+            parse_preload_last_seen_response(&json!({ "error_code": 112, "error_message": "err" }))
+                .is_err()
+        );
+        let exp = parse_preload_last_seen_response(&json!({ "error_code": 600 })).unwrap_err();
+        assert!(is_expired_err(&exp));
     }
 }

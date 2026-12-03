@@ -901,6 +901,14 @@ pub struct ZaloPrivacySettingsDto {
     pub raw: std::collections::HashMap<String, i32>,
 }
 
+/// Result summary returned by `history_preload_convers` (`10053` last-msgs + `12009` last-seen).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreloadConversResultDto {
+    pub updated_threads: usize,
+    pub inserted_messages: usize,
+    pub updated_seen_threads: usize,
+}
+
 const HANGUL_S_BASE: u32 = 0xAC00;
 const HANGUL_L_BASE: u32 = 0x1100;
 const HANGUL_V_BASE: u32 = 0x1161;

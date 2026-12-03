@@ -2115,7 +2115,7 @@ impl MessageStore {
         Self::decrypt_raw_message_tuple_with_cipher(&self.cipher, row)
     }
 
-    fn query_messages_with_conn<P: rusqlite::Params>(
+    pub(super) fn query_messages_with_conn<P: rusqlite::Params>(
         conn: &Connection,
         cipher: &DbCipher,
         sql: &str,

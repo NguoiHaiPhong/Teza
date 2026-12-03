@@ -1,10 +1,17 @@
 //! Encrypted Google Drive backup/sync runtime, background sync loop, and Tier-2 media rehydration.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Mutex, RwLock};
+use zalo_core::chat::parser::format_thread_preview;
+use zalo_core::chat::threads;
+use zalo_core::chat::{
+    format_local_filename_timestamp, PreloadConversResultDto, ThreadKind,
+};
 use zalo_core::data_dir::StoragePaths;
 use zalo_core::gdrive::{
     ensure_relay_disabled, load_or_create_device_id, CloudMasterKey, GDriveClient, GDriveConfigDto,
@@ -14,6 +21,10 @@ use zalo_core::gdrive::{
     GDRIVE_PHASE_REHYDRATING, GDRIVE_PHASE_SYNCING_HISTORY, GDRIVE_PHASE_UPLOADING_MEDIA,
     GDRIVE_PROVIDER_NAME, MIN_VAULT_PASSPHRASE_LEN,
 };
+use zalo_core::history_backup::{
+    build_archive_from_store, open_archive_bytes, seal_archive_bytes, validate_backup_passphrase,
+    write_tezabak_atomic, LocalHistoryExportResultDto, LocalHistoryImportResultDto,
+};
 use zalo_core::media_vault::MediaVault;
 use zalo_core::relay::RelayConfig;
 use zalo_core::session::{MediaDownloadError, Session};
@@ -22,8 +33,12 @@ use zalo_core::store::{
     MEDIA_LOCAL_STATE_LOCAL, MEDIA_LOCAL_STATE_MISSING,
 };
 
+use crate::commands::chat::persist_recovered_last_messages;
+use crate::delta::{emit_core_delta, CoreDeltaOp, ThreadDeltaPatch};
 use crate::file_dialog;
-use crate::runtime::{chrono_now_ms, AppState, TempFileGuard};
+use crate::runtime::{
+    chrono_now_ms, clear_expired_session, expired_code, main_window_hwnd, AppState, TempFileGuard,
+};
 
 pub(crate) const GDRIVE_MEDIA_SYNC_BATCH_LIMIT: usize = 50;
 pub(crate) const GDRIVE_CLOUD_DELETE_BATCH_LIMIT: usize = 100;
@@ -2223,4 +2238,444 @@ pub(crate) async fn gdrive_prune_cloud_older_than(
             .map_err(|e| e.to_string())?
     };
     execute_gdrive_prune_targets(&app, &state, targets).await
+}
+
+/// Cooldown window for the non-fatal background `preloadconvers` call triggered after `threads_sync`
+/// so initial sync hydrates last messages & seen timestamps once per session without spamming Zalo.
+pub(crate) const PRELOAD_CONVERS_POST_SYNC_COOLDOWN: Duration = Duration::from_secs(900);
+
+fn zeroize_passphrase_string(s: &mut String) {
+    // SAFETY: Overwriting UTF-8 string bytes with NUL bytes keeps valid UTF-8 and clears RAM before drop.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
+pub(crate) fn build_tezabak_default_filename(scope_title: Option<&str>, now_ms: i64) -> String {
+    let ts = format_local_filename_timestamp(now_ms);
+    let slug = scope_title
+        .map(|t| file_dialog::slugify_thread_title_for_filename(t, 32))
+        .filter(|s| !s.is_empty());
+    match slug {
+        Some(s) => format!("teza_history_{s}_{ts}.tezabak"),
+        None => format!("teza_history_all_{ts}.tezabak"),
+    }
+}
+
+pub(crate) fn apply_preload_convers_to_store(
+    store: &mut MessageStore,
+    last_msgs: Option<&threads::PreloadLastMsgsResponse>,
+    extra_seen_entries: &[threads::PreloadSeenEntry],
+) -> (
+    PreloadConversResultDto,
+    Vec<zalo_core::chat::MessageDto>,
+    Vec<(String, i64, i64)>,
+) {
+    let mut updated_thread_ids: HashSet<String> = HashSet::new();
+    let mut inserted_msgs: Vec<zalo_core::chat::MessageDto> = Vec::new();
+    let mut combined_seen: Vec<threads::PreloadSeenEntry> = Vec::new();
+
+    if let Some(parsed) = last_msgs {
+        inserted_msgs = persist_recovered_last_messages(store, &parsed.messages);
+        let mut preview_kind_map: HashMap<&str, ThreadKind> = HashMap::new();
+        for pt in &parsed.preview_threads {
+            preview_kind_map.insert(pt.id.as_str(), pt.kind);
+        }
+
+        for msg in &inserted_msgs {
+            let existing = store.get_thread_by_id(&msg.thread_id).ok().flatten();
+            let should_update = match existing.as_ref() {
+                None => msg.ts > 0,
+                Some(t) => {
+                    msg.ts > t.last_ts
+                        || (msg.ts == t.last_ts && t.last_preview.trim().is_empty())
+                }
+            };
+            if !should_update {
+                continue;
+            }
+            let kind = existing
+                .as_ref()
+                .map(|t| t.kind)
+                .or_else(|| preview_kind_map.get(msg.thread_id.as_str()).copied())
+                .unwrap_or(ThreadKind::Direct);
+            let preview = format_thread_preview(
+                &msg.text,
+                msg.is_outgoing,
+                &msg.sender_name,
+                kind == ThreadKind::Group,
+            );
+            if preview.is_empty() {
+                continue;
+            }
+            let fallback_title = (!msg.is_outgoing && !msg.sender_name.trim().is_empty())
+                .then_some(msg.sender_name.as_str());
+            if store
+                .update_thread_preview_with_fallback_kind_and_meta(
+                    &msg.thread_id,
+                    &preview,
+                    msg.ts,
+                    false,
+                    msg.is_outgoing,
+                    Some(kind),
+                    fallback_title,
+                    None,
+                )
+                .is_ok()
+            {
+                updated_thread_ids.insert(msg.thread_id.clone());
+            }
+        }
+
+        for pt in &parsed.preview_threads {
+            if pt.last_ts <= 0 || pt.last_preview.trim().is_empty() {
+                continue;
+            }
+            let existing = store.get_thread_by_id(&pt.id).ok().flatten();
+            let should_update = match existing.as_ref() {
+                None => true,
+                Some(t) => {
+                    pt.last_ts > t.last_ts
+                        || (pt.last_ts == t.last_ts && t.last_preview.trim().is_empty())
+                }
+            };
+            if !should_update {
+                continue;
+            }
+            let fallback_title = (!pt.title.trim().is_empty()).then_some(pt.title.as_str());
+            if store
+                .update_thread_preview_with_fallback_kind_and_meta(
+                    &pt.id,
+                    &pt.last_preview,
+                    pt.last_ts,
+                    false,
+                    pt.last_preview.starts_with("Bạn:"),
+                    Some(pt.kind),
+                    fallback_title,
+                    None,
+                )
+                .is_ok()
+            {
+                updated_thread_ids.insert(pt.id.clone());
+            }
+        }
+
+        combined_seen.extend(parsed.seen_entries.iter().cloned());
+    }
+
+    combined_seen.extend(extra_seen_entries.iter().cloned());
+    let seen_updates = store
+        .apply_preload_seen_entries(&combined_seen)
+        .unwrap_or_default();
+
+    let dto = PreloadConversResultDto {
+        updated_threads: updated_thread_ids.len(),
+        inserted_messages: inserted_msgs.len(),
+        updated_seen_threads: seen_updates.len(),
+    };
+    (dto, inserted_msgs, seen_updates)
+}
+
+pub(crate) async fn execute_preload_convers(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<PreloadConversResultDto, String> {
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        if !sess.is_authenticated() {
+            return Err("Chưa đăng nhập".into());
+        }
+        sess.clone_shallow()
+    };
+
+    let (thread_local_msgs, known_titles) = {
+        let store = state.store.lock().await;
+        let threads_info = store
+            .list_threads_with_latest_server_msg_id()
+            .map_err(|e| e.to_string())?;
+        let titles = store.resolve_known_titles().unwrap_or_default();
+        (threads_info, titles)
+    };
+    let seen_targets: Vec<(String, ThreadKind)> = thread_local_msgs
+        .iter()
+        .map(|(id, kind, _)| (id.clone(), *kind))
+        .collect();
+
+    let (last_msgs_res, last_seen_res) = tokio::join!(
+        threads::preload_convers_last_msgs(&sess_snapshot, &thread_local_msgs, &known_titles),
+        threads::preload_convers_last_seen(&sess_snapshot, &seen_targets),
+    );
+
+    // Propagate session expiration cleanly from either endpoint.
+    for err in [last_msgs_res.as_ref().err(), last_seen_res.as_ref().err()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(code) = expired_code(err) {
+            let reason = format!(
+                "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+            );
+            clear_expired_session(
+                app,
+                &state.session,
+                Some(&state.ws_task),
+                &state.paths,
+                reason.clone(),
+                true,
+            )
+            .await;
+            return Err(reason);
+        }
+    }
+
+    let (last_msgs_opt, last_msgs_err) = match last_msgs_res {
+        Ok(v) => (Some(v), None),
+        Err(e) => (None, Some(e)),
+    };
+    let (last_seen_vec, last_seen_err) = match last_seen_res {
+        Ok(v) => (v, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+
+    if last_msgs_opt.is_none() && last_seen_err.is_some() {
+        let msg = last_msgs_err
+            .map(|e| e.to_string())
+            .or_else(|| last_seen_err.map(|e| e.to_string()))
+            .unwrap_or_else(|| "Không thể đồng bộ tin nhắn gần nhất".into());
+        return Err(msg);
+    }
+    if let Some(ref e) = last_msgs_err {
+        eprintln!("[teza][preloadconvers] get-last-msgs non-fatal error: {e}");
+    }
+    if let Some(ref e) = last_seen_err {
+        eprintln!("[teza][preloadconvers] get-last-seen non-fatal error: {e}");
+    }
+
+    let (dto, inserted_msgs, seen_updates) = {
+        let mut store = state.store.lock().await;
+        apply_preload_convers_to_store(&mut store, last_msgs_opt.as_ref(), &last_seen_vec)
+    };
+
+    for msg in &inserted_msgs {
+        if let Ok(mut emitted) = serde_json::to_value(msg) {
+            if let Some(obj) = emitted.as_object_mut() {
+                obj.insert("is_live".into(), serde_json::Value::Bool(false));
+                obj.insert("suppress_unread".into(), serde_json::Value::Bool(true));
+            }
+            let _ = app.emit("core://message-new", emitted);
+        } else {
+            let _ = app.emit("core://message-new", msg);
+        }
+    }
+
+    let mut delta_ops: Vec<CoreDeltaOp> = Vec::new();
+    for (tid, read_in_ts, peer_read_ts) in &seen_updates {
+        delta_ops.push(CoreDeltaOp::ThreadPatch {
+            thread_id: tid.clone(),
+            patch: ThreadDeltaPatch {
+                last_read_in_ts: (*read_in_ts > 0).then_some(*read_in_ts),
+                peer_read_ts: (*peer_read_ts > 0).then_some(*peer_read_ts),
+                ..Default::default()
+            },
+        });
+    }
+    if dto.updated_threads > 0 || dto.inserted_messages > 0 || dto.updated_seen_threads > 0 {
+        delta_ops.push(CoreDeltaOp::ThreadsInvalidate);
+        emit_core_delta(app, &state.account, delta_ops);
+        let _ = app.emit("core://threads-updated", ());
+    }
+
+    Ok(dto)
+}
+
+#[tauri::command]
+pub(crate) async fn history_preload_convers(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PreloadConversResultDto, String> {
+    state.account.record_preload_convers_run();
+    execute_preload_convers(&app, &state).await
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HistoryImportedEventPayload {
+    imported_threads: usize,
+    imported_messages: usize,
+}
+
+#[tauri::command]
+pub(crate) async fn history_export_local_encrypted(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut passphrase: String,
+    thread_id: Option<String>,
+) -> Result<LocalHistoryExportResultDto, String> {
+    if let Err(e) = validate_backup_passphrase(&passphrase) {
+        zeroize_passphrase_string(&mut passphrase);
+        return Err(e.to_string());
+    }
+
+    let scope_tid = thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let scope_title: Option<String> = if let Some(ref tid) = scope_tid {
+        let store = state.store.lock().await;
+        match store.get_thread_by_id(tid).map_err(|e| e.to_string())? {
+            Some(t) => Some(t.title),
+            None => {
+                zeroize_passphrase_string(&mut passphrase);
+                return Err(format!("Không tìm thấy hội thoại cần xuất ({tid})"));
+            }
+        }
+    } else {
+        None
+    };
+
+    let default_name = build_tezabak_default_filename(scope_title.as_deref(), chrono_now_ms());
+    let owner_hwnd = main_window_hwnd(&app);
+    let picked = tokio::task::spawn_blocking(move || {
+        file_dialog::pick_save_tezabak_file(owner_hwnd, &default_name)
+    })
+    .await
+    .map_err(|e| format!("Hộp thoại lưu tệp lỗi: {e}"))??;
+
+    let Some(target_path) = picked else {
+        zeroize_passphrase_string(&mut passphrase);
+        return Ok(LocalHistoryExportResultDto {
+            cancelled: true,
+            path: None,
+            thread_count: 0,
+            message_count: 0,
+            bytes_written: 0,
+        });
+    };
+
+    let self_uid = {
+        let sess = state.session.lock().await;
+        sess.profile.uid.clone()
+    };
+
+    let archive = {
+        let store = state.store.lock().await;
+        match build_archive_from_store(&store, &self_uid, scope_tid.as_deref()) {
+            Ok(a) => a,
+            Err(e) => {
+                zeroize_passphrase_string(&mut passphrase);
+                return Err(e.to_string());
+            }
+        }
+    };
+    let thread_count = archive.threads.len();
+    let message_count = archive.messages.len();
+    let target_for_worker = target_path.clone();
+
+    let bytes_written = tokio::task::spawn_blocking(move || -> Result<u64, String> {
+        let seal_res = seal_archive_bytes(&archive, &passphrase);
+        zeroize_passphrase_string(&mut passphrase);
+        let sealed = seal_res.map_err(|e| e.to_string())?;
+        write_tezabak_atomic(&target_for_worker, &sealed).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Tiến trình mã hóa lịch sử lỗi: {e}"))??;
+
+    let display_path = file_dialog::normalize_os_display_path(&target_path)
+        .to_string_lossy()
+        .into_owned();
+
+    Ok(LocalHistoryExportResultDto {
+        cancelled: false,
+        path: Some(display_path),
+        thread_count,
+        message_count,
+        bytes_written,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn history_import_local_encrypted(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut passphrase: String,
+) -> Result<LocalHistoryImportResultDto, String> {
+    if let Err(e) = validate_backup_passphrase(&passphrase) {
+        zeroize_passphrase_string(&mut passphrase);
+        return Err(e.to_string());
+    }
+
+    let owner_hwnd = main_window_hwnd(&app);
+    let picked =
+        tokio::task::spawn_blocking(move || file_dialog::pick_open_tezabak_file(owner_hwnd))
+            .await
+            .map_err(|e| format!("Hộp thoại chọn tệp sao lưu lỗi: {e}"))??;
+
+    let Some(source_path) = picked else {
+        zeroize_passphrase_string(&mut passphrase);
+        return Ok(LocalHistoryImportResultDto {
+            cancelled: true,
+            path: None,
+            imported_threads: 0,
+            imported_messages: 0,
+            skipped_messages: 0,
+        });
+    };
+
+    let expected_self_uid = {
+        let sess = state.session.lock().await;
+        let trimmed = sess.profile.uid.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    };
+
+    let source_for_worker = source_path.clone();
+    let archive = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let blob_res = std::fs::read(&source_for_worker)
+            .map_err(|e| format!("Không thể đọc tệp sao lưu: {e}"));
+        let blob = match blob_res {
+            Ok(b) => b,
+            Err(err) => {
+                zeroize_passphrase_string(&mut passphrase);
+                return Err(err);
+            }
+        };
+        let open_res = open_archive_bytes(&blob, &passphrase, expected_self_uid.as_deref());
+        zeroize_passphrase_string(&mut passphrase);
+        open_res.map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Tiến trình giải mã lịch sử lỗi: {e}"))??;
+
+    let stats = {
+        let mut store = state.store.lock().await;
+        store
+            .import_local_history_data(&archive.threads, &archive.messages)
+            .map_err(|e| e.to_string())?
+    };
+
+    let _ = app.emit(
+        "core://history-imported",
+        HistoryImportedEventPayload {
+            imported_threads: stats.imported_threads,
+            imported_messages: stats.imported_messages,
+        },
+    );
+    emit_core_delta(&app, &state.account, vec![CoreDeltaOp::ThreadsInvalidate]);
+    let _ = app.emit("core://threads-updated", ());
+
+    let display_path = file_dialog::normalize_os_display_path(&source_path)
+        .to_string_lossy()
+        .into_owned();
+
+    Ok(LocalHistoryImportResultDto {
+        cancelled: false,
+        path: Some(display_path),
+        imported_threads: stats.imported_threads,
+        imported_messages: stats.imported_messages,
+        skipped_messages: stats.skipped_messages,
+    })
 }

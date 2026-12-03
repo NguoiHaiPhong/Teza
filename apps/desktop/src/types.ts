@@ -1537,3 +1537,27 @@ export interface BatchSaveFilesResultDto {
   saved_paths: string[];
   errors: string[];
 }
+
+// ==================== Phase 5: History Preload & Local Encrypted Backup (A6-1) ====================
+
+export interface PreloadConversResultDto {
+  updated_threads: number;
+  inserted_messages: number;
+  updated_seen_threads: number;
+}
+
+export interface LocalHistoryExportResultDto {
+  cancelled: boolean;
+  path: string | null;
+  thread_count: number;
+  message_count: number;
+  bytes_written: number;
+}
+
+export interface LocalHistoryImportResultDto {
+  cancelled: boolean;
+  path: string | null;
+  imported_threads: number;
+  imported_messages: number;
+  skipped_messages: number;
+}

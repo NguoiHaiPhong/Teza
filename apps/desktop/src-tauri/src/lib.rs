@@ -166,6 +166,7 @@ pub fn run() {
         account_epoch: Arc::new(AtomicU64::new(1)),
         delta_seq: Arc::new(AtomicU64::new(0)),
         sticker_cache: Arc::new(Mutex::new(runtime::StickerRuntimeCache::default())),
+        preload_convers_last_run: Arc::new(std::sync::Mutex::new(None)),
     };
     let state = AppState {
         paths,
@@ -422,6 +423,9 @@ pub fn run() {
             commands::sync::gdrive_delete_cloud_items,
             commands::sync::gdrive_delete_cloud_by_thread,
             commands::sync::gdrive_prune_cloud_older_than,
+            commands::sync::history_preload_convers,
+            commands::sync::history_export_local_encrypted,
+            commands::sync::history_import_local_encrypted,
             commands::ai::ai_get_config,
             commands::ai::ai_update_config,
             commands::ai::ai_probe_cli,

@@ -646,6 +646,22 @@ pub(crate) async fn threads_sync(
             }
         }
     }
+    if sess_snapshot.is_authenticated()
+        && state
+            .account
+            .try_claim_preload_convers_slot(crate::commands::sync::PRELOAD_CONVERS_POST_SYNC_COOLDOWN)
+    {
+        let app_bg = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(st) = app_bg.try_state::<AppState>() {
+                if let Err(e) =
+                    crate::commands::sync::execute_preload_convers(&app_bg, &st).await
+                {
+                    eprintln!("[teza][sync] post-sync preloadconvers non-fatal error: {e}");
+                }
+            }
+        });
+    }
     let reader = state.store_reader.read().await.clone();
     tokio::task::spawn_blocking(move || reader.list_threads(folder).map_err(|e| e.to_string()))
         .await

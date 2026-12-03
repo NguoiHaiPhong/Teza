@@ -2114,4 +2114,168 @@ impl MessageStore {
         Ok((row.0.max(0) as u64, row.1.max(0) as u64, row.2))
     }
 
+    /// Return all threads ordered by recency together with each thread's latest persisted server
+    /// `msg_id` (or `None` when the thread has no local server messages yet).
+    /// Used to build the exact `threadIdLocalMsgId` map for `preloadconvers/get-last-msgs` (`10053`).
+    pub fn list_threads_with_latest_server_msg_id(
+        &self,
+    ) -> Result<Vec<(String, ThreadKind, Option<String>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.kind,
+                    (SELECT m.msg_id FROM messages m
+                     WHERE m.thread_id = t.id
+                       AND m.msg_id != ''
+                       AND m.msg_id != '0'
+                       AND m.msg_id NOT LIKE 'local-%'
+                       AND m.msg_id NOT LIKE 'out_%'
+                       AND m.msg_id NOT LIKE 'opt-%'
+                     ORDER BY m.ts DESC, m.msg_id DESC
+                     LIMIT 1) AS latest_msg_id
+             FROM threads t
+             ORDER BY t.is_pinned DESC, t.last_ts DESC, t.id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let kind_str: String = r.get(1)?;
+                let msg_id: Option<String> = r.get(2)?;
+                let kind = match kind_str.as_str() {
+                    "group" => ThreadKind::Group,
+                    "cloud" => ThreadKind::Cloud,
+                    _ => ThreadKind::Direct,
+                };
+                Ok((id, kind, msg_id))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Monotonically advance `last_read_in_ts` and/or `peer_read_ts` on matching threads from
+    /// `preloadconvers/get-last-seen` (`12009`) or `get-last-msgs` (`10053`) seen buckets.
+    /// Timestamps NEVER regress. Returns `(thread_id, new_last_read_in_ts, new_peer_read_ts)`
+    /// for each thread whose watermark actually advanced.
+    pub fn apply_preload_seen_entries(
+        &mut self,
+        entries: &[crate::chat::threads::PreloadSeenEntry],
+    ) -> Result<Vec<(String, i64, i64)>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.transaction()?;
+        let mut updated: Vec<(String, i64, i64)> = Vec::new();
+        for entry in entries {
+            let clean_tid = entry.thread_id.trim();
+            if clean_tid.is_empty() || clean_tid == "0" {
+                continue;
+            }
+            let candidates: Vec<String> = if entry.is_group {
+                let bare = crate::chat::parser::clean_group_id(clean_tid).trim();
+                let mut v = vec![bare.to_string()];
+                let prefixed = format!("g{bare}");
+                if prefixed != bare {
+                    v.push(prefixed);
+                }
+                v
+            } else {
+                vec![clean_tid.to_string()]
+            };
+
+            let mut matched_row: Option<(String, i64, i64, i64, i64)> = None;
+            for cand in &candidates {
+                if let Some(row) = tx
+                    .prepare_cached(
+                        "SELECT id, last_read_in_ts, peer_read_ts, last_ts, unread_count
+                         FROM threads
+                         WHERE id = ?1
+                         LIMIT 1",
+                    )?
+                    .query_row(params![cand], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    })
+                    .optional()?
+                {
+                    matched_row = Some(row);
+                    break;
+                }
+            }
+            let Some((canonical_id, cur_read_in_ts, cur_peer_read_ts, cur_last_ts, cur_unread)) =
+                matched_row
+            else {
+                continue;
+            };
+
+            let mut next_read_in_ts = normalize_ts_ms(entry.last_read_in_ts);
+            if next_read_in_ts <= 0 {
+                if let Some(ref mid) = entry.last_msg_id {
+                    let msg_ts: Option<i64> = tx
+                        .prepare_cached(
+                            "SELECT ts FROM messages
+                             WHERE thread_id = ?1 AND (msg_id = ?2 OR cli_msg_id = ?2)
+                             LIMIT 1",
+                        )?
+                        .query_row(params![&canonical_id, mid], |r| r.get(0))
+                        .optional()?;
+                    if let Some(t) = msg_ts.filter(|&t| t > 0) {
+                        next_read_in_ts = normalize_ts_ms(t);
+                    }
+                }
+            }
+
+            let mut next_peer_read_ts = normalize_ts_ms(entry.peer_read_ts);
+            if next_peer_read_ts <= 0 {
+                if let Some(ref mid) = entry.peer_seen_msg_id {
+                    let msg_ts: Option<i64> = tx
+                        .prepare_cached(
+                            "SELECT ts FROM messages
+                             WHERE thread_id = ?1 AND (msg_id = ?2 OR cli_msg_id = ?2)
+                             LIMIT 1",
+                        )?
+                        .query_row(params![&canonical_id, mid], |r| r.get(0))
+                        .optional()?;
+                    if let Some(t) = msg_ts.filter(|&t| t > 0) {
+                        next_peer_read_ts = normalize_ts_ms(t);
+                    }
+                }
+            }
+
+            let final_read_in_ts = cur_read_in_ts.max(next_read_in_ts);
+            let final_peer_read_ts = cur_peer_read_ts.max(next_peer_read_ts);
+            if final_read_in_ts <= cur_read_in_ts && final_peer_read_ts <= cur_peer_read_ts {
+                continue;
+            }
+
+            let clear_unread = final_read_in_ts > cur_read_in_ts
+                && cur_unread > 0
+                && cur_last_ts > 0
+                && final_read_in_ts >= cur_last_ts;
+            if clear_unread {
+                tx.prepare_cached(
+                    "UPDATE threads
+                     SET last_read_in_ts = MAX(last_read_in_ts, ?2),
+                         peer_read_ts = MAX(peer_read_ts, ?3),
+                         unread_count = 0
+                     WHERE id = ?1",
+                )?
+                .execute(params![&canonical_id, final_read_in_ts, final_peer_read_ts])?;
+            } else {
+                tx.prepare_cached(
+                    "UPDATE threads
+                     SET last_read_in_ts = MAX(last_read_in_ts, ?2),
+                         peer_read_ts = MAX(peer_read_ts, ?3)
+                     WHERE id = ?1",
+                )?
+                .execute(params![&canonical_id, final_read_in_ts, final_peer_read_ts])?;
+            }
+            updated.push((canonical_id, final_read_in_ts, final_peer_read_ts));
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
 }

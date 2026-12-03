@@ -77,6 +77,8 @@ import type {
   LinkPreviewDto,
   LocalApiConfigDto,
   LocalApiStatusDto,
+  LocalHistoryExportResultDto,
+  LocalHistoryImportResultDto,
   MediaStorePageDto,
   MediaVaultConfigDto,
   MediaVaultStatsDto,
@@ -116,6 +118,7 @@ import type {
   PendingReviewItemResultDto,
   PhotoAlbumBundle,
   PollDto,
+  PreloadConversResultDto,
   PresenceUpdatedEvent,
   QuickMessageItemDto,
   QuickMessageListDto,
@@ -754,6 +757,22 @@ const DEMO_STICKERS_SYNCED_LISTENERS = new Set<
 const DEMO_BATCH_SAVE_PROGRESS_LISTENERS = new Set<
   (ev: { done: number; total: number; file_name: string }) => void
 >();
+const DEMO_HISTORY_IMPORTED_LISTENERS = new Set<
+  (ev: { imported_threads: number; imported_messages: number }) => void
+>();
+
+function emitDemoHistoryImported(payload: {
+  imported_threads: number;
+  imported_messages: number;
+}) {
+  for (const fn of DEMO_HISTORY_IMPORTED_LISTENERS) {
+    try {
+      fn(payload);
+    } catch {
+      // Ignore demo listener error
+    }
+  }
+}
 
 function buildDemoStickerPackDetail(seed: DemoStickerPackSeed): StickerPackDetailDto {
   const icon = makeDemoStickerSvg(seed.glyphs[0] ?? "😀", seed.bg);
@@ -7997,5 +8016,86 @@ export const bridge = {
 
   async notifyDismiss(): Promise<void> {
     return this.dismissNotifyPopup();
+  },
+
+  // ==================== Phase 5: History Preload & Local Encrypted Backup (A6-1) ====================
+
+  async historyPreloadConvers(): Promise<PreloadConversResultDto> {
+    if (!isTauri()) {
+      return {
+        updated_threads: 0,
+        inserted_messages: 0,
+        updated_seen_threads: 0,
+      };
+    }
+    return invoke<PreloadConversResultDto>("history_preload_convers");
+  },
+
+  async historyExportLocalEncrypted(
+    passphrase: string,
+    threadId?: string | null,
+  ): Promise<LocalHistoryExportResultDto> {
+    if (!isTauri()) {
+      if (!passphrase || Array.from(passphrase).length < 8) {
+        throw new Error("Mật khẩu mã hóa phải có ít nhất 8 ký tự.");
+      }
+      const cleanTid = threadId && threadId.trim() ? threadId.trim() : null;
+      const scopedThreads = cleanTid
+        ? DEMO_THREADS.filter((th) => th.id === cleanTid)
+        : DEMO_THREADS;
+      let msgCount = 0;
+      for (const th of scopedThreads) {
+        msgCount += (DEMO_MESSAGES[th.id] ?? []).length;
+      }
+      return {
+        cancelled: false,
+        path: cleanTid ? `teza-history-${cleanTid}.tezabak` : "teza-history-backup.tezabak",
+        thread_count: scopedThreads.length,
+        message_count: msgCount,
+        bytes_written: Math.max(512, scopedThreads.length * 256 + msgCount * 192),
+      };
+    }
+    return invoke<LocalHistoryExportResultDto>("history_export_local_encrypted", {
+      passphrase,
+      threadId: threadId ?? null,
+    });
+  },
+
+  async historyImportLocalEncrypted(passphrase: string): Promise<LocalHistoryImportResultDto> {
+    if (!isTauri()) {
+      if (!passphrase || Array.from(passphrase).length < 8) {
+        throw new Error("Mật khẩu giải mã phải có ít nhất 8 ký tự.");
+      }
+      const result: LocalHistoryImportResultDto = {
+        cancelled: false,
+        path: "teza-history-backup.tezabak",
+        imported_threads: Math.min(2, DEMO_THREADS.length),
+        imported_messages: 6,
+        skipped_messages: 2,
+      };
+      emitDemoHistoryImported({
+        imported_threads: result.imported_threads,
+        imported_messages: result.imported_messages,
+      });
+      return result;
+    }
+    return invoke<LocalHistoryImportResultDto>("history_import_local_encrypted", { passphrase });
+  },
+
+  async onHistoryImported(
+    cb: (data: { imported_threads: number; imported_messages: number }) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      DEMO_HISTORY_IMPORTED_LISTENERS.add(cb);
+      return () => {
+        DEMO_HISTORY_IMPORTED_LISTENERS.delete(cb);
+      };
+    }
+    return listen<{ imported_threads: number; imported_messages: number }>(
+      "core://history-imported",
+      (event) => {
+        cb(event.payload);
+      },
+    );
   },
 };
