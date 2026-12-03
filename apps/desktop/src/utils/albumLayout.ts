@@ -7,6 +7,7 @@ import {
   normalizeMediaRequestUrl,
 } from "./mediaCache.ts";
 import { getDisplayBodyText } from "./threadState.ts";
+import { isSpecialCardAttachmentName } from "./specialCards.ts";
 
 /** Maximum consecutive photos merged into one Telegram-style mosaic block. */
 export const MAX_ALBUM_SIZE = 10;
@@ -91,6 +92,7 @@ export function isAlbumPhotoCandidate(
   }
   const normalizedUrl = normalizeMediaRequestUrl(msg.attachment_url);
   if (!normalizedUrl) return false;
+  if (isSpecialCardAttachmentName(msg.attachment_name)) return false;
   if (isExternalLinkMessage(msg)) return false;
   if (isStickerOrAnimatedGif(msg, normalizedUrl)) return false;
 

@@ -33,6 +33,8 @@ import type {
   ApiClientDto,
   AppUpdateInfo,
   AttachmentMeta,
+  BatchSaveFileItemInput,
+  BatchSaveFilesResultDto,
   BlockedUserDto,
   BoardListDto,
   BoardTopicItemDto,
@@ -129,7 +131,10 @@ import type {
   ScreenCaptureDto,
   ShareFileLimitsDto,
   SocialWsEventDto,
+  StickerCategoryDto,
   StickerItem,
+  StickerPackDetailDto,
+  StickerPersonalizedStateDto,
   TextStyleSpanDto,
   ThreadDetailsDto,
   ThreadDto,
@@ -677,6 +682,138 @@ function emitDemoPrivacySettingsUpdated(settings: ZaloPrivacySettingsDto) {
   for (const fn of DEMO_PRIVACY_SETTINGS_LISTENERS) {
     try {
       fn(snap);
+    } catch {
+      // Ignore demo listener error
+    }
+  }
+}
+
+// ==================== Phase 4 Demo State (B10 Sticker Store, B11 Batch Save) ====================
+
+function makeDemoStickerSvg(glyph: string, bg: string, scale = 1, rotDeg = 0): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120"><rect width="120" height="120" rx="24" fill="${bg}"/><g transform="translate(60 64) rotate(${rotDeg}) scale(${scale})"><text x="0" y="16" text-anchor="middle" font-size="56">${glyph}</text></g></svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
+function makeDemoSpriteSvg(glyph: string, bg: string, frames = 4): string {
+  const width = 120 * frames;
+  const parts: string[] = [];
+  for (let i = 0; i < frames; i += 1) {
+    const x = i * 120;
+    const rot = i % 2 === 0 ? -8 : 8;
+    const sc = i % 2 === 0 ? 0.96 : 1.08;
+    parts.push(
+      `<g transform="translate(${x} 0)"><rect x="4" y="4" width="112" height="112" rx="22" fill="${bg}"/><g transform="translate(60 64) rotate(${rot}) scale(${sc})"><text x="0" y="16" text-anchor="middle" font-size="54">${glyph}</text></g></g>`,
+    );
+  }
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="120" viewBox="0 0 ${width} 120">${parts.join("")}</svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
+interface DemoStickerPackSeed {
+  id: number;
+  name: string;
+  desc: string;
+  bg: string;
+  glyphs: string[];
+  animated: boolean;
+}
+
+const DEMO_STICKER_PACK_SEEDS: DemoStickerPackSeed[] = [
+  {
+    id: 10101,
+    name: "Mèo Mập Vui Nhộn",
+    desc: "Bộ nhãn dán mèo động siêu dễ thương cho mọi cuộc trò chuyện",
+    bg: "#1e293b",
+    glyphs: ["😺", "😹", "😻", "😼", "😽", "🙀", "😿", "😾"],
+    animated: true,
+  },
+  {
+    id: 10102,
+    name: "Cảm Xúc Công Sở",
+    desc: "Deadline, cà phê sáng, chốt đơn và tăng ca cùng đồng nghiệp",
+    bg: "#0f172a",
+    glyphs: ["☕", "💻", "🔥", "✅", "🚀", "🎉", "🙏", "👍"],
+    animated: true,
+  },
+  {
+    id: 10103,
+    name: "Tình Yêu Ngọt Ngào",
+    desc: "Thả tim và gửi yêu thương mỗi ngày",
+    bg: "#3b0764",
+    glyphs: ["❤️", "🥰", "😘", "💐", "✨", "🥳", "🤗", "🫶"],
+    animated: false,
+  },
+];
+
+let DEMO_STICKER_VERSION = 1;
+let DEMO_INSTALLED_STICKER_CATES: number[] = [10101, 10102];
+const DEMO_STICKERS_SYNCED_LISTENERS = new Set<
+  (ev: { version: number; sticker_cates: number[] }) => void
+>();
+const DEMO_BATCH_SAVE_PROGRESS_LISTENERS = new Set<
+  (ev: { done: number; total: number; file_name: string }) => void
+>();
+
+function buildDemoStickerPackDetail(seed: DemoStickerPackSeed): StickerPackDetailDto {
+  const icon = makeDemoStickerSvg(seed.glyphs[0] ?? "😀", seed.bg);
+  const category: StickerCategoryDto = {
+    id: seed.id,
+    name: seed.name,
+    desc: seed.desc,
+    icon_url: icon,
+    icon_preview: icon,
+    total_stickers: seed.glyphs.length,
+    status: 1,
+    is_installed: DEMO_INSTALLED_STICKER_CATES.includes(seed.id),
+  };
+  const stickers: StickerItem[] = seed.glyphs.map((glyph, idx) => {
+    const id = seed.id * 100 + idx + 1;
+    const staticUrl = makeDemoStickerSvg(glyph, seed.bg);
+    return {
+      id,
+      cate_id: seed.id,
+      sticker_type: seed.animated ? 7 : 1,
+      url: staticUrl,
+      category: seed.name,
+      ...(seed.animated
+        ? {
+            sticker_sprite_url: makeDemoSpriteSvg(glyph, seed.bg, 4),
+            total_frames: 4,
+            duration: 240,
+            fkey: 0,
+            ext: 0,
+          }
+        : {
+            total_frames: 1,
+            ext: 0,
+          }),
+    };
+  });
+  return { category, stickers };
+}
+
+function buildDemoStickerPersonalizedState(): StickerPersonalizedStateDto {
+  const installed_packs = DEMO_INSTALLED_STICKER_CATES.map((cid) =>
+    DEMO_STICKER_PACK_SEEDS.find((s) => s.id === cid),
+  )
+    .filter((s): s is DemoStickerPackSeed => Boolean(s))
+    .map(buildDemoStickerPackDetail);
+  return {
+    version: DEMO_STICKER_VERSION,
+    sticker_cates: [...DEMO_INSTALLED_STICKER_CATES],
+    installed_packs,
+  };
+}
+
+function emitDemoStickersSynced() {
+  const payload = {
+    version: DEMO_STICKER_VERSION,
+    sticker_cates: [...DEMO_INSTALLED_STICKER_CATES],
+  };
+  for (const fn of DEMO_STICKERS_SYNCED_LISTENERS) {
+    try {
+      fn(payload);
     } catch {
       // Ignore demo listener error
     }
@@ -7701,5 +7838,164 @@ export const bridge = {
     return listen<ZaloPrivacySettingsDto>("core://privacy-settings-updated", (event) => {
       cb(event.payload);
     });
+  },
+
+  // ==================== Phase 4: Sticker Store (B10), Batch Save & Notify Quick Reply (B11) ====================
+
+  async stickerStoreList(forceRefresh?: boolean): Promise<StickerCategoryDto[]> {
+    if (!isTauri()) {
+      return DEMO_STICKER_PACK_SEEDS.map((seed) => buildDemoStickerPackDetail(seed).category);
+    }
+    return invoke<StickerCategoryDto[]>("sticker_store_list", {
+      forceRefresh: forceRefresh ?? false,
+    });
+  },
+
+  async stickerCategoryDetail(cateId: number): Promise<StickerPackDetailDto> {
+    if (!isTauri()) {
+      const seed =
+        DEMO_STICKER_PACK_SEEDS.find((s) => s.id === cateId) ?? DEMO_STICKER_PACK_SEEDS[0];
+      return buildDemoStickerPackDetail(seed);
+    }
+    return invoke<StickerPackDetailDto>("sticker_category_detail", { cateId });
+  },
+
+  async stickerDetailGet(stickerId: number): Promise<StickerItem> {
+    if (!isTauri()) {
+      for (const seed of DEMO_STICKER_PACK_SEEDS) {
+        const pack = buildDemoStickerPackDetail(seed);
+        const found = pack.stickers.find((s) => s.id === stickerId);
+        if (found) return found;
+      }
+      const fallbackList = await this.listStickers();
+      const found = fallbackList.find((s) => s.id === stickerId);
+      if (found) return found;
+      return {
+        id: stickerId,
+        cate_id: 0,
+        sticker_type: 1,
+        url: makeDemoStickerSvg("😀", "#1e293b"),
+        total_frames: 1,
+        ext: 0,
+      };
+    }
+    return invoke<StickerItem>("sticker_detail_get", { stickerId });
+  },
+
+  async stickerPersonalizedList(forceRefresh?: boolean): Promise<StickerPersonalizedStateDto> {
+    if (!isTauri()) {
+      return buildDemoStickerPersonalizedState();
+    }
+    return invoke<StickerPersonalizedStateDto>("sticker_personalized_list", {
+      forceRefresh: forceRefresh ?? false,
+    });
+  },
+
+  async stickerPersonalizedUpdate(
+    stickerCates: number[],
+  ): Promise<StickerPersonalizedStateDto> {
+    if (!isTauri()) {
+      const seen = new Set<number>();
+      DEMO_INSTALLED_STICKER_CATES = stickerCates.filter((id) => {
+        if (!Number.isFinite(id) || id <= 0 || seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+      DEMO_STICKER_VERSION += 1;
+      emitDemoStickersSynced();
+      return buildDemoStickerPersonalizedState();
+    }
+    return invoke<StickerPersonalizedStateDto>("sticker_personalized_update", { stickerCates });
+  },
+
+  async onStickersSynced(
+    cb: (data: { version: number; sticker_cates: number[] }) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      DEMO_STICKERS_SYNCED_LISTENERS.add(cb);
+      return () => {
+        DEMO_STICKERS_SYNCED_LISTENERS.delete(cb);
+      };
+    }
+    return listen<{ version: number; sticker_cates: number[] }>(
+      "core://stickers-synced",
+      (event) => {
+        cb(event.payload);
+      },
+    );
+  },
+
+  async saveRemoteFilesBatch(
+    items: BatchSaveFileItemInput[],
+  ): Promise<BatchSaveFilesResultDto> {
+    const normalizedItems: BatchSaveFileItemInput[] = items
+      .map((item) => {
+        const trimmed = (item.url || "").trim();
+        const targetUrl =
+          /^data:/i.test(trimmed) || /^blob:/i.test(trimmed)
+            ? trimmed
+            : trimmed.replace(/\\\//g, "/").replace(/^\/\//, "https://");
+        return {
+          url: targetUrl,
+          file_name: (item.file_name || "").trim() || "download",
+          msg_id: item.msg_id ?? null,
+        };
+      })
+      .filter((item) => item.url.length > 0);
+
+    if (!isTauri()) {
+      const savedPaths: string[] = [];
+      for (let i = 0; i < normalizedItems.length; i += 1) {
+        const item = normalizedItems[i];
+        const fileName = ensureDownloadFileName(item.file_name, item.url, {
+          msgId: item.msg_id ?? undefined,
+        });
+        savedPaths.push(fileName);
+        for (const fn of DEMO_BATCH_SAVE_PROGRESS_LISTENERS) {
+          try {
+            fn({ done: i + 1, total: normalizedItems.length, file_name: fileName });
+          } catch {
+            // Ignore demo listener error
+          }
+        }
+      }
+      return {
+        cancelled: false,
+        directory: normalizedItems.length > 0 ? "Downloads" : null,
+        saved_count: savedPaths.length,
+        failed_count: 0,
+        saved_paths: savedPaths,
+        errors: [],
+      };
+    }
+    return invoke<BatchSaveFilesResultDto>("save_remote_files_batch", {
+      items: normalizedItems,
+    });
+  },
+
+  async onBatchSaveProgress(
+    cb: (data: { done: number; total: number; file_name: string }) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      DEMO_BATCH_SAVE_PROGRESS_LISTENERS.add(cb);
+      return () => {
+        DEMO_BATCH_SAVE_PROGRESS_LISTENERS.delete(cb);
+      };
+    }
+    return listen<{ done: number; total: number; file_name: string }>(
+      "core://batch-save-progress",
+      (event) => {
+        cb(event.payload);
+      },
+    );
+  },
+
+  async notifySetQuickReplyMode(active: boolean): Promise<void> {
+    if (!isTauri()) return;
+    return invoke("notify_set_quick_reply_mode", { active });
+  },
+
+  async notifyDismiss(): Promise<void> {
+    return this.dismissNotifyPopup();
   },
 };

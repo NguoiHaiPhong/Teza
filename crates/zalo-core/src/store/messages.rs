@@ -213,6 +213,9 @@ pub fn compute_message_index_mask(
                 | "chat.web"
                 | "chat.location"
                 | "chat.location.new"
+                | "chat.list.action"
+                | "chat.webcontent"
+                | "chat.webcontent.v2"
                 | "chat.recommended"
                 | "chat.ecard"
         )
@@ -590,6 +593,21 @@ pub(super) fn merge_contact_card_attachment_name(
     Some((format!("teza-card:{merged}"), text))
 }
 
+fn is_rich_special_card_attachment_name(name: Option<&str>) -> bool {
+    name.is_some_and(|s| {
+        s.starts_with("teza-oa:")
+            || s.starts_with("teza-zinstant:")
+            || s.starts_with("teza-location:")
+    })
+}
+
+fn is_generic_special_card_placeholder_text(text: Option<&str>) -> bool {
+    matches!(
+        text.map(str::trim),
+        None | Some("") | Some("[Tin nhắn]") | Some("[Tin nhắn OA]") | Some("[Vị trí]")
+    )
+}
+
 fn extract_poll_id_from_message(msg: &MessageDto) -> Option<i64> {
     if let Some(dto) = parse_poll_dto_from_attachment_name(msg.attachment_name.as_deref()) {
         if dto.poll_id > 0 {
@@ -806,7 +824,27 @@ impl MessageStore {
                 existing_att_name_plain.as_deref(),
                 m.attachment_name.as_deref(),
             );
-        if card_backfilled {
+        let incoming_is_special_card =
+            is_rich_special_card_attachment_name(m.attachment_name.as_deref());
+        let existing_is_special_card =
+            is_rich_special_card_attachment_name(existing_att_name_plain.as_deref());
+        let special_card_upgraded = existing_row.is_some()
+            && !strip_recall_attachments
+            && !preserve_existing_recall
+            && !preserve_existing_content_on_recall
+            && incoming_is_special_card
+            && (!existing_is_special_card
+                || is_generic_special_card_placeholder_text(existing_text_plain.as_deref())
+                || existing_att_name_plain.as_deref() != m.attachment_name.as_deref());
+        let preserve_existing_special_card = existing_row.is_some()
+            && !strip_recall_attachments
+            && !preserve_existing_recall
+            && !preserve_existing_content_on_recall
+            && existing_is_special_card
+            && !incoming_is_special_card
+            && m.attachment_name.is_none()
+            && is_generic_special_card_placeholder_text(Some(m.text.as_str()));
+        if card_backfilled || special_card_upgraded {
             effective_force_updated = true;
         }
 
@@ -873,7 +911,10 @@ impl MessageStore {
         };
         let fts_text_norm = if strip_recall_attachments {
             String::new()
-        } else if preserve_existing_recall || preserve_existing_content_on_recall {
+        } else if preserve_existing_recall
+            || preserve_existing_content_on_recall
+            || preserve_existing_special_card
+        {
             existing_text_plain
                 .as_deref()
                 .map(strip_vi_accents)
@@ -914,7 +955,9 @@ impl MessageStore {
         let merged_index_mask = if let Some(cur) = &existing_row {
             let final_recalled = cur.is_recalled != 0 || m.is_recalled;
             let final_pinned = cur.is_pinned != 0 || m.is_pinned;
-            let keep_cur = preserve_existing_recall || preserve_existing_content_on_recall;
+            let keep_cur = preserve_existing_recall
+                || preserve_existing_content_on_recall
+                || preserve_existing_special_card;
             let final_msg_type = if keep_cur {
                 cur.msg_type.as_str()
             } else {
@@ -941,15 +984,17 @@ impl MessageStore {
                 None
             } else if keep_cur {
                 cur_att_url_plain
-            } else if matches!(
-                excluded_mt_lower.as_str(),
-                "chat.link"
-                    | "link"
-                    | "chat.location"
-                    | "chat.location.new"
-                    | "chat.recommended"
-                    | "chat.ecard"
-            ) {
+            } else if incoming_is_special_card
+                || matches!(
+                    excluded_mt_lower.as_str(),
+                    "chat.link"
+                        | "link"
+                        | "chat.location"
+                        | "chat.location.new"
+                        | "chat.recommended"
+                        | "chat.ecard"
+                )
+            {
                 insert_att_url_plain.map(str::to_string)
             } else {
                 insert_att_url_plain
@@ -960,6 +1005,8 @@ impl MessageStore {
                 None
             } else if keep_cur {
                 cur_att_name_plain
+            } else if incoming_is_special_card {
+                insert_att_name_plain.map(str::to_string)
             } else if matches!(
                 excluded_mt_lower.as_str(),
                 "chat.link"
@@ -996,6 +1043,8 @@ impl MessageStore {
             .unwrap_or("");
         let keep_existing_on_recall_flag = preserve_existing_content_on_recall as i64;
         let keep_recalled_flag = keep_recalled as i64;
+        let incoming_special_card_flag = incoming_is_special_card as i64;
+        let preserve_special_card_flag = preserve_existing_special_card as i64;
         let enc_mentions = if strip_recall_attachments || m.mentions.is_empty() {
             String::new()
         } else {
@@ -1044,12 +1093,12 @@ impl MessageStore {
             VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19, ?22, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
             ON CONFLICT(thread_id, msg_id) DO UPDATE SET
                 text = CASE
-                    WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?20 = 1 THEN messages.text
+                    WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?20 = 1 OR ?32 = 1 THEN messages.text
                     ELSE excluded.text
                 END,
                 text_norm = '',
                 msg_type = CASE
-                    WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?20 = 1 THEN messages.msg_type
+                    WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?20 = 1 OR ?32 = 1 THEN messages.msg_type
                     ELSE excluded.msg_type
                 END,
                 ts = CASE
@@ -1075,13 +1124,14 @@ impl MessageStore {
                 cli_msg_id = CASE WHEN excluded.cli_msg_id != '' THEN excluded.cli_msg_id ELSE messages.cli_msg_id END,
                 attachment_url = CASE
                     WHEN (?21 = 0 AND (messages.is_recalled = 1 OR excluded.is_recalled = 1)) OR LOWER(excluded.msg_type) IN ('chat.reminder', 'chat.poll', 'chat.card') THEN NULL
-                    WHEN ?20 = 1 OR (messages.is_recalled = 1 AND excluded.is_recalled = 0) THEN messages.attachment_url
-                    WHEN LOWER(excluded.msg_type) IN ('chat.link', 'link', 'chat.location', 'chat.location.new', 'chat.recommended', 'chat.ecard') THEN excluded.attachment_url
+                    WHEN ?20 = 1 OR ?32 = 1 OR (messages.is_recalled = 1 AND excluded.is_recalled = 0) THEN messages.attachment_url
+                    WHEN ?31 = 1 OR LOWER(excluded.msg_type) IN ('chat.link', 'link', 'chat.location', 'chat.location.new', 'chat.recommended', 'chat.ecard') THEN excluded.attachment_url
                     ELSE COALESCE(excluded.attachment_url, messages.attachment_url)
                 END,
                 attachment_name = CASE
                     WHEN ?21 = 0 AND (messages.is_recalled = 1 OR excluded.is_recalled = 1) THEN NULL
-                    WHEN ?20 = 1 OR (messages.is_recalled = 1 AND excluded.is_recalled = 0) THEN messages.attachment_name
+                    WHEN ?20 = 1 OR ?32 = 1 OR (messages.is_recalled = 1 AND excluded.is_recalled = 0) THEN messages.attachment_name
+                    WHEN ?31 = 1 THEN excluded.attachment_name
                     WHEN LOWER(excluded.msg_type) IN ('chat.link', 'link', 'chat.location', 'chat.location.new', 'chat.recommended', 'chat.ecard') AND excluded.attachment_url IS NULL THEN NULL
                     ELSE COALESCE(excluded.attachment_name, messages.attachment_name)
                 END,
@@ -1152,6 +1202,8 @@ impl MessageStore {
             enc_thumb_url,
             enc_text_styles,
             m.ttl_ms.max(0),
+            incoming_special_card_flag,
+            preserve_special_card_flag,
         ])?;
         drop(upsert_stmt);
         fts_upsert_row_in_tx(tx, &m.thread_id, &m.msg_id, ts, &sender_norm, &fts_text_norm)?;

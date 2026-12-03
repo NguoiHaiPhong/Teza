@@ -271,6 +271,190 @@ pub struct SavedFileResult {
     pub can_open_directly: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct BatchSaveFileItemInput {
+    pub url: String,
+    pub file_name: String,
+    #[serde(default)]
+    pub msg_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BatchSaveFilesResultDto {
+    pub cancelled: bool,
+    pub directory: Option<String>,
+    pub saved_count: usize,
+    pub failed_count: usize,
+    pub saved_paths: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchSaveProgressPayload {
+    pub done: usize,
+    pub total: usize,
+    pub file_name: String,
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn split_filename_stem_ext(name: &str) -> (&str, &str) {
+    if let Some(dot_idx) = name.rfind('.') {
+        if dot_idx > 0 {
+            let ext = &name[dot_idx + 1..];
+            if (1..=12).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return (&name[..dot_idx], &name[dot_idx..]);
+            }
+        }
+    }
+    (name, "")
+}
+
+/// Sanitize a batch download filename to eliminate path traversal, drive prefixes,
+/// forbidden OS characters, control chars, and Windows reserved device names.
+pub(crate) fn sanitize_batch_file_name(raw_name: &str, fallback_index: usize) -> String {
+    let no_ctrl: String = raw_name.chars().filter(|c| !c.is_control()).collect();
+    // Pick the final non-traversal path component after any `/` or `\`.
+    let last_segment = no_ctrl
+        .split(['/', '\\'])
+        .map(str::trim)
+        .rfind(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .unwrap_or("");
+
+    // Strip any leading Windows drive prefix like `C:` or `D:`
+    let without_drive = {
+        let bytes = last_segment.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            &last_segment[2..]
+        } else {
+            last_segment
+        }
+    };
+
+    let replaced: String = without_drive
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            other => other,
+        })
+        .collect();
+
+    let mut cleaned = replaced
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .trim_start_matches(['.', ' '])
+        .to_string();
+
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return format!("file_{fallback_index}");
+    }
+
+    let first_label = cleaned.split('.').next().unwrap_or(&cleaned);
+    if is_windows_reserved_device_name(first_label) {
+        cleaned = format!("_{cleaned}");
+    }
+
+    // Enforce bounded length while preserving file extension.
+    if cleaned.chars().count() > 180 {
+        let (stem, ext) = split_filename_stem_ext(&cleaned);
+        let max_stem = 180usize.saturating_sub(ext.chars().count()).max(1);
+        let truncated_stem: String = stem.chars().take(max_stem).collect();
+        cleaned = format!("{truncated_stem}{ext}");
+    }
+
+    cleaned
+}
+
+fn append_mime_ext_if_missing(name: &str, mime: &str) -> String {
+    let (_, existing_ext) = split_filename_stem_ext(name);
+    if !existing_ext.is_empty() {
+        return name.to_string();
+    }
+    let clean_mime = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let ext = match clean_mime.as_str() {
+        "image/jpeg" | "image/jpg" => ".jpg",
+        "image/png" => ".png",
+        "image/webp" => ".webp",
+        "image/gif" => ".gif",
+        "image/bmp" => ".bmp",
+        "video/mp4" => ".mp4",
+        "video/quicktime" => ".mov",
+        "video/webm" => ".webm",
+        "audio/aac" | "audio/x-aac" => ".aac",
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => ".m4a",
+        "audio/mpeg" => ".mp3",
+        "audio/ogg" => ".ogg",
+        "audio/amr" => ".amr",
+        "audio/wav" => ".wav",
+        "application/pdf" => ".pdf",
+        "application/zip" => ".zip",
+        _ => "",
+    };
+    if ext.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}{ext}")
+    }
+}
+
+/// Allocate a collision-free file path inside `dir`, suffixing ` (1)`, ` (2)`, ...
+/// against both existing files on disk and previously reserved filenames in the same batch.
+pub(crate) fn allocate_unique_batch_path(
+    dir: &Path,
+    sanitized_name: &str,
+    reserved: &mut HashSet<String>,
+) -> PathBuf {
+    let safe_name = sanitize_batch_file_name(sanitized_name, reserved.len() + 1);
+    let (stem, ext) = split_filename_stem_ext(&safe_name);
+    let mut attempt: usize = 0;
+    loop {
+        let candidate = if attempt == 0 {
+            safe_name.clone()
+        } else {
+            format!("{stem} ({attempt}){ext}")
+        };
+        let key = candidate.to_ascii_lowercase();
+        let target = dir.join(&candidate);
+        if !reserved.contains(&key) && !target.exists() {
+            reserved.insert(key);
+            return target;
+        }
+        attempt = attempt.saturating_add(1);
+    }
+}
+
 pub(crate) fn emit_download_progress(app: &AppHandle, payload: DownloadProgressPayload) {
     let _ = app.emit("core://download-progress", payload);
 }
@@ -776,6 +960,194 @@ pub(crate) async fn save_remote_file(
         file_name: saved_name,
         can_open_directly,
     }))
+}
+
+#[tauri::command]
+pub(crate) async fn save_remote_files_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    items: Vec<BatchSaveFileItemInput>,
+) -> Result<BatchSaveFilesResultDto, String> {
+    let total = items.len();
+    if total == 0 {
+        return Ok(BatchSaveFilesResultDto {
+            cancelled: false,
+            directory: None,
+            saved_count: 0,
+            failed_count: 0,
+            saved_paths: Vec::new(),
+            errors: Vec::new(),
+        });
+    }
+
+    let owner_hwnd = main_window_hwnd(&app);
+    let picked_dir = tokio::task::spawn_blocking(move || {
+        file_dialog::pick_directory_with_title(owner_hwnd, "Chọn thư mục lưu các tệp đã chọn")
+    })
+    .await
+    .map_err(|e| format!("Lỗi hộp thoại chọn thư mục: {e}"))??;
+
+    let Some(dir) = picked_dir else {
+        return Ok(BatchSaveFilesResultDto {
+            cancelled: true,
+            directory: None,
+            saved_count: 0,
+            failed_count: 0,
+            saved_paths: Vec::new(),
+            errors: Vec::new(),
+        });
+    };
+
+    let display_dir = file_dialog::normalize_os_display_path(&dir)
+        .to_string_lossy()
+        .into_owned();
+    let vault = state.media_vault.read().await.clone();
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    let active_tid = state.active_thread_id.lock().await.clone();
+
+    let mut reserved: HashSet<String> = HashSet::with_capacity(total);
+    let mut saved_paths: Vec<String> = Vec::with_capacity(total);
+    let mut errors: Vec<String> = Vec::new();
+
+    for (idx, item) in items.into_iter().enumerate() {
+        let safe_base_name = sanitize_batch_file_name(&item.file_name, idx + 1);
+        let raw_url = item.url.trim();
+        let mut progress_name = safe_base_name.clone();
+
+        let outcome: Result<(PathBuf, String), String> = if raw_url.is_empty() {
+            Err("URL tệp trống".to_string())
+        } else if raw_url
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        {
+            match zalo_core::session::decode_data_url_bytes(raw_url, 25 * 1024 * 1024) {
+                Ok((data, mime)) => {
+                    let final_name = append_mime_ext_if_missing(&safe_base_name, &mime);
+                    let target = allocate_unique_batch_path(&dir, &final_name, &mut reserved);
+                    tokio::fs::write(&target, &data)
+                        .await
+                        .map_err(|e| format!("Không ghi được tệp: {e}"))?;
+                    let saved_name = target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&final_name)
+                        .to_string();
+                    Ok((target, saved_name))
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        } else {
+            let unwrapped = unwrap_teza_media_url(raw_url);
+            match unwrapped {
+                Err(msg) => Err(msg),
+                Ok((effective_url, unwrapped_tid, unwrapped_mid)) => {
+                    match validate_teza_media_remote_url(&effective_url) {
+                        Err(msg) => Err(msg),
+                        Ok(validated_url) => {
+                            let resolved_mid = unwrapped_mid.or_else(|| {
+                                item.msg_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            });
+                            let resolved_tid = unwrapped_tid.or_else(|| active_tid.clone());
+                            let msg_ref_owned = match (resolved_tid, resolved_mid) {
+                                (Some(tid), Some(mid)) => Some((tid, mid)),
+                                _ => None,
+                            };
+                            let kind_hint =
+                                infer_media_kind_for_download(&safe_base_name, &validated_url);
+                            let msg_ref_borrowed = msg_ref_owned
+                                .as_ref()
+                                .map(|(tid, mid)| (tid.as_str(), mid.as_str()));
+
+                            match resolve_media_with_tier2_gdrive(
+                                Some(&app),
+                                &vault,
+                                &sess_snapshot,
+                                &state.store,
+                                &state.gdrive,
+                                &state.relay_cfg,
+                                &validated_url,
+                                kind_hint,
+                                msg_ref_borrowed,
+                                |_, _| {},
+                            )
+                            .await
+                            {
+                                Ok(obj) => {
+                                    let final_name =
+                                        append_mime_ext_if_missing(&safe_base_name, &obj.mime);
+                                    let target = allocate_unique_batch_path(
+                                        &dir,
+                                        &final_name,
+                                        &mut reserved,
+                                    );
+                                    vault
+                                        .export_to_path(&obj, &target)
+                                        .await
+                                        .map_err(|e| {
+                                            format!("Không xuất được tệp từ kho cục bộ: {e}")
+                                        })?;
+                                    let saved_name = target
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or(&final_name)
+                                        .to_string();
+                                    Ok((target, saved_name))
+                                }
+                                Err(e) => Err(e.to_string()),
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match outcome {
+            Ok((target, saved_name)) => {
+                progress_name = saved_name;
+                #[cfg(target_os = "windows")]
+                {
+                    let ads_path = mark_of_the_web_ads_path(&target);
+                    let _ = tokio::fs::write(&ads_path, b"[ZoneTransfer]\r\nZoneId=3\r\n").await;
+                }
+                {
+                    let mut recent = state.recent_saved_files.lock().await;
+                    record_recent_saved_file(&mut recent, &target);
+                }
+                let display_path = file_dialog::normalize_os_display_path(&target)
+                    .to_string_lossy()
+                    .into_owned();
+                saved_paths.push(display_path);
+            }
+            Err(err) => {
+                errors.push(format!("{safe_base_name}: {err}"));
+            }
+        }
+
+        let _ = app.emit(
+            "core://batch-save-progress",
+            BatchSaveProgressPayload {
+                done: idx + 1,
+                total,
+                file_name: progress_name,
+            },
+        );
+    }
+
+    Ok(BatchSaveFilesResultDto {
+        cancelled: false,
+        directory: Some(display_dir),
+        saved_count: saved_paths.len(),
+        failed_count: errors.len(),
+        saved_paths,
+        errors,
+    })
 }
 
 #[tauri::command]

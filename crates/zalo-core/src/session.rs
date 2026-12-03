@@ -1412,12 +1412,16 @@ impl Session {
     }
 
     pub fn encoded_params(&self, v: &Value) -> Result<String> {
+        self.encoded_raw_params(&v.to_string())
+    }
+
+    pub fn encoded_raw_params(&self, raw: &str) -> Result<String> {
         let key = self
             .secret_key
             .as_ref()
             .filter(|k| !k.is_empty())
             .ok_or_else(|| anyhow::anyhow!("Phiên chưa có secret key (zpw_enk)"))?;
-        let b64 = crypto::encode_aes(key, &v.to_string())?;
+        let b64 = crypto::encode_aes(key, raw)?;
         Ok(urlencode(&b64))
     }
 

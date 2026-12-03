@@ -348,6 +348,34 @@ export interface StickerItem {
   sticker_type: number;
   url: string;
   category?: string;
+  sticker_sprite_url?: string;
+  sticker_webp_url?: string;
+  total_frames?: number;
+  duration?: number;
+  fkey?: number;
+  ext?: number; // 0=PNG, 1=JPG, 2=WEBP
+}
+
+export interface StickerCategoryDto {
+  id: number;
+  name: string;
+  desc: string;
+  icon_url: string;
+  icon_preview: string;
+  total_stickers: number;
+  status: number;
+  is_installed: boolean;
+}
+
+export interface StickerPackDetailDto {
+  category: StickerCategoryDto;
+  stickers: StickerItem[];
+}
+
+export interface StickerPersonalizedStateDto {
+  version: number;
+  sticker_cates: number[];
+  installed_packs: StickerPackDetailDto[];
 }
 
 export interface GifItem {
@@ -1452,4 +1480,60 @@ export interface ZaloPrivacySettingsDto {
   display_on_recommend_friend: number; // 0 | 1
   setting_show_stranger_msg_directly: number; // 0 | 1
   raw: Record<string, number>;
+}
+
+// ==================== Phase 4: Special Cards (B8) & Batch Save (B11) ====================
+
+export interface OaListActionItemPayload {
+  item_type: string;
+  title: string;
+  description: string;
+  thumb: string;
+  href: string;
+  action: string;
+}
+
+export interface OaListActionPayload {
+  items: OaListActionItemPayload[];
+}
+
+export interface ZInstantButtonPayload {
+  title: string;
+  href: string;
+  action?: string;
+}
+
+export interface ZInstantPayload {
+  title: string;
+  message: string;
+  cta: string;
+  href: string;
+  icon: string;
+  thumb: string;
+  buttons: ZInstantButtonPayload[];
+}
+
+export interface LocationCardPayload {
+  latitude: number;
+  longitude: number;
+  place_id: string;
+  title: string;
+  description: string;
+  thumb: string;
+  maps_url: string;
+}
+
+export interface BatchSaveFileItemInput {
+  url: string;
+  file_name: string;
+  msg_id?: string | null;
+}
+
+export interface BatchSaveFilesResultDto {
+  cancelled: boolean;
+  directory: string | null;
+  saved_count: number;
+  failed_count: number;
+  saved_paths: string[];
+  errors: string[];
 }

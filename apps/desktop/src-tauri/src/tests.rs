@@ -2964,3 +2964,55 @@ fn phase2_board_validation_and_ipc_dto_serialization_match_frontend_contract() {
     assert_eq!(preview_json["has_more_members"], false);
     assert_eq!(preview_json["is_member"], true);
 }
+
+#[test]
+fn phase4_b11_batch_save_sanitizes_path_traversal_and_allocates_unique_suffixes() {
+    use std::collections::HashSet;
+
+    // Path traversal, drive prefixes, reserved chars, control chars, and Windows reserved device names
+    assert_eq!(
+        super::sanitize_batch_file_name("../../etc/passwd", 1),
+        "passwd"
+    );
+    assert_eq!(
+        super::sanitize_batch_file_name(r"C:\Windows\System32\cmd.exe", 2),
+        "cmd.exe"
+    );
+    assert_eq!(
+        super::sanitize_batch_file_name("C:secret.txt", 3),
+        "secret.txt"
+    );
+    assert_eq!(
+        super::sanitize_batch_file_name("report:2026*final?.pdf", 4),
+        "report_2026_final_.pdf"
+    );
+    assert_eq!(super::sanitize_batch_file_name("CON.txt", 5), "_CON.txt");
+    assert_eq!(super::sanitize_batch_file_name("NUL", 6), "_NUL");
+    assert_eq!(super::sanitize_batch_file_name("../../../", 7), "file_7");
+    assert_eq!(super::sanitize_batch_file_name("   \r\n  ", 8), "file_8");
+
+    // Collision suffixing against both pre-existing files on disk and in-batch duplicates
+    let dir = std::env::temp_dir().join(format!(
+        "teza-batch-save-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("photo.jpg"), b"existing").unwrap();
+
+    let mut reserved = HashSet::new();
+    let p1 = super::allocate_unique_batch_path(&dir, "photo.jpg", &mut reserved);
+    let p2 = super::allocate_unique_batch_path(&dir, "photo.jpg", &mut reserved);
+    let p3 = super::allocate_unique_batch_path(&dir, "PHOTO.JPG", &mut reserved);
+    assert_eq!(p1.file_name().unwrap().to_str().unwrap(), "photo (1).jpg");
+    assert_eq!(p2.file_name().unwrap().to_str().unwrap(), "photo (2).jpg");
+    assert_eq!(p3.file_name().unwrap().to_str().unwrap(), "PHOTO (3).JPG");
+
+    // Files without extension also suffix cleanly
+    let n1 = super::allocate_unique_batch_path(&dir, "README", &mut reserved);
+    let n2 = super::allocate_unique_batch_path(&dir, "README", &mut reserved);
+    assert_eq!(n1.file_name().unwrap().to_str().unwrap(), "README");
+    assert_eq!(n2.file_name().unwrap().to_str().unwrap(), "README (1)");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

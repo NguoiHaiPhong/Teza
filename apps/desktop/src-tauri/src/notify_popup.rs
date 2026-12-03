@@ -42,6 +42,7 @@ pub const NOTIFY_PAYLOAD_EVENT: &str = "core://notify-payload";
 pub const MIN_TOAST_DURATION_MS: u64 = 2_500;
 pub const MAX_TOAST_DURATION_MS: u64 = 15_000;
 pub const WATCHDOG_GRACE_MS: u64 = 3_000;
+pub const QUICK_REPLY_EXTRA_LOGICAL_HEIGHT: f64 = 44.0;
 #[cfg(target_os = "windows")]
 const MAIN_THREAD_OP_TIMEOUT_MS: u64 = 1_500;
 const DESTROY_WAIT_TIMEOUT_MS: u64 = 400;
@@ -69,6 +70,60 @@ pub const WIN32_SWP_ASYNCWINDOWPOS: u32 = 0x4000;
 pub fn apply_non_activating_popup_ex_style(ex_style: isize) -> isize {
     (ex_style | WIN32_WS_EX_NOACTIVATE | WIN32_WS_EX_TOOLWINDOW | WIN32_WS_EX_TOPMOST)
         & !WIN32_WS_EX_APPWINDOW
+}
+
+/// Compute the Windows `GWL_EXSTYLE` value when explicit quick-reply typing mode is active:
+/// clears `WS_EX_NOACTIVATE` so keyboard input works, while keeping
+/// `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` and clearing `WS_EX_APPWINDOW`.
+pub fn apply_focusable_popup_ex_style(ex_style: isize) -> isize {
+    (ex_style | WIN32_WS_EX_TOOLWINDOW | WIN32_WS_EX_TOPMOST)
+        & !(WIN32_WS_EX_NOACTIVATE | WIN32_WS_EX_APPWINDOW)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopupGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Compute expanded physical window geometry when quick-reply mode is enabled:
+/// - Grows height by `+44` logical px (scaled & clamped to `work_h`).
+/// - For `"bottom-left"` / `"bottom-right"`, shifts `y` UP by the exact height delta
+///   so the bottom edge stays anchored, clamped to `work_y` (never above work-area top).
+/// - For `"top-left"` / `"top-right"`, expands downward while clamping within work area.
+pub fn compute_quick_reply_geometry(
+    base: PopupGeometry,
+    work_y: i32,
+    work_h: u32,
+    scale: f64,
+    position: &str,
+) -> PopupGeometry {
+    let safe_scale = scale.max(0.5);
+    let extra_px = (QUICK_REPLY_EXTRA_LOGICAL_HEIGHT * safe_scale)
+        .round()
+        .max(1.0) as u32;
+    let max_h = work_h.max(1);
+    let new_h = base.height.saturating_add(extra_px).min(max_h);
+    let actual_delta = new_h.saturating_sub(base.height) as i32;
+    let is_bottom = matches!(
+        position.trim().to_ascii_lowercase().as_str(),
+        "bottom-left" | "bottom-right" | ""
+    );
+    let max_y = work_y.saturating_add((max_h as i32 - new_h as i32).max(0));
+    let raw_y = if is_bottom {
+        base.y.saturating_sub(actual_delta)
+    } else {
+        base.y
+    };
+    let new_y = raw_y.clamp(work_y, max_y);
+    PopupGeometry {
+        x: base.x,
+        y: new_y,
+        width: base.width,
+        height: new_h,
+    }
 }
 
 /// `SetWindowPos` flags used on Windows to flush extended-style frame changes
@@ -161,6 +216,16 @@ struct ShownPopupMeta {
     actual_h: u32,
 }
 
+#[derive(Debug, Clone, Default)]
+struct QuickReplyState {
+    active: bool,
+    base_geometry: Option<PopupGeometry>,
+    work_y: i32,
+    work_h: u32,
+    scale: f64,
+    position: String,
+}
+
 /// Cloneable serialized controller stored in `AppState` for the `"teza-notify"`
 /// toast window.
 #[derive(Debug, Clone)]
@@ -169,6 +234,7 @@ pub struct NotifyPopupController {
     generation: Arc<AtomicU64>,
     pending: Arc<Mutex<Option<NotifyToastPayload>>>,
     active_window_id: Arc<AtomicU64>,
+    quick_reply: Arc<Mutex<QuickReplyState>>,
 }
 
 impl Default for NotifyPopupController {
@@ -184,6 +250,7 @@ impl NotifyPopupController {
             generation: Arc::new(AtomicU64::new(0)),
             pending: Arc::new(Mutex::new(None)),
             active_window_id: Arc::new(AtomicU64::new(0)),
+            quick_reply: Arc::new(Mutex::new(QuickReplyState::default())),
         }
     }
 
@@ -207,9 +274,38 @@ impl NotifyPopupController {
         *self.pending.lock().await = Some(payload);
     }
 
+    async fn reset_quick_reply_state(&self) {
+        let mut qr = self.quick_reply.lock().await;
+        qr.active = false;
+        qr.base_geometry = None;
+    }
+
+    async fn record_base_geometry(
+        &self,
+        geometry: PopupGeometry,
+        work_y: i32,
+        work_h: u32,
+        scale: f64,
+        position: String,
+    ) {
+        let mut qr = self.quick_reply.lock().await;
+        qr.active = false;
+        qr.base_geometry = Some(geometry);
+        qr.work_y = work_y;
+        qr.work_h = work_h;
+        qr.scale = scale;
+        qr.position = position;
+    }
+
+    #[cfg(test)]
+    async fn is_quick_reply_active(&self) -> bool {
+        self.quick_reply.lock().await.active
+    }
+
     async fn invalidate_and_clear_pending(&self) -> u64 {
         let next_gen = self.begin_generation();
         *self.pending.lock().await = None;
+        self.reset_quick_reply_state().await;
         next_gen
     }
 
@@ -249,6 +345,7 @@ impl NotifyPopupController {
             return false;
         }
         *self.pending.lock().await = None;
+        self.reset_quick_reply_state().await;
         hide_fn().await;
         true
     }
@@ -290,6 +387,7 @@ impl NotifyPopupController {
         let meta = {
             let _op = self.op_lock.lock().await;
             let generation = self.begin_generation();
+            self.reset_quick_reply_state().await;
             self.stage_pending(payload.clone()).await;
 
             let target_mon = app
@@ -406,6 +504,20 @@ impl NotifyPopupController {
                     }
                 }
             };
+
+            self.record_base_geometry(
+                PopupGeometry {
+                    x: px,
+                    y: py,
+                    width: actual_w,
+                    height: actual_h,
+                },
+                work_y,
+                work_h,
+                scale,
+                payload.position.clone(),
+            )
+            .await;
 
             ShownPopupMeta {
                 generation,
@@ -524,6 +636,73 @@ impl NotifyPopupController {
             let _ = main_win.set_focus();
         }
         let _ = app.emit_to("main", "core://open-thread", thread_id);
+        Ok(())
+    }
+
+    /// Pure controller-state transition for quick-reply mode (must be called under `op_lock`).
+    ///
+    /// - When `active == true`: advances generation so auto-hide, watchdog, and shake timers
+    ///   stop firing while the user types, marks `quick_reply.active = true`, and returns the
+    ///   expanded physical geometry computed from the recorded base geometry.
+    /// - When `active == false`: clears `quick_reply.active = false` and returns the original
+    ///   base geometry to restore.
+    async fn transition_quick_reply_state(&self, active: bool) -> (bool, Option<PopupGeometry>) {
+        let mut qr = self.quick_reply.lock().await;
+        if active {
+            let was_active = qr.active;
+            self.begin_generation();
+            qr.active = true;
+            let expanded = qr.base_geometry.map(|base| {
+                compute_quick_reply_geometry(base, qr.work_y, qr.work_h, qr.scale, &qr.position)
+            });
+            (was_active, expanded)
+        } else {
+            let was_active = qr.active;
+            qr.active = false;
+            (was_active, qr.base_geometry)
+        }
+    }
+
+    /// Toggle inline quick-reply typing mode on the notification popup window.
+    ///
+    /// - `active == true`: cancels auto-hide/watchdog timers, expands height by `+44` logical px
+    ///   (shifting `y` upward when anchored to bottom corners, clamped to work-area top), clears
+    ///   `WS_EX_NOACTIVATE` on Windows, enables `set_focusable(true)`, and focuses the popup.
+    /// - `active == false`: restores `WS_EX_NOACTIVATE`, disables `set_focusable(false)`, and
+    ///   restores original popup height/position so subsequent toasts NEVER steal focus.
+    pub async fn set_quick_reply_mode(
+        &self,
+        app: &AppHandle,
+        active: bool,
+    ) -> Result<(), String> {
+        let _op = self.op_lock.lock().await;
+        let (was_active, target_geom) = self.transition_quick_reply_state(active).await;
+        let Some(win) = app.get_webview_window(NOTIFY_WINDOW_LABEL) else {
+            return Ok(());
+        };
+
+        if active {
+            if !was_active {
+                if let Some(geom) = target_geom {
+                    let _ = win.set_size(PhysicalSize::new(geom.width, geom.height));
+                    let _ = win.set_position(PhysicalPosition::new(geom.x, geom.y));
+                }
+            }
+            #[cfg(target_os = "windows")]
+            win32::set_popup_focusable_style(&win, true).await;
+            let _ = win.set_focusable(true);
+            let _ = win.set_focus();
+        } else {
+            let _ = win.set_focusable(false);
+            #[cfg(target_os = "windows")]
+            win32::set_popup_focusable_style(&win, false).await;
+            if was_active && win.is_visible().unwrap_or(false) {
+                if let Some(geom) = target_geom {
+                    let _ = win.set_size(PhysicalSize::new(geom.width, geom.height));
+                    let _ = win.set_position(PhysicalPosition::new(geom.x, geom.y));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -646,9 +825,10 @@ mod win32 {
     use tauri::WebviewWindow;
 
     use super::{
-        apply_non_activating_popup_ex_style, popup_force_hide_async_swp_flags,
-        popup_frame_sync_swp_flags, popup_hide_swp_flags, popup_reveal_swp_flags,
-        MAIN_THREAD_OP_TIMEOUT_MS, SHOW_TIMEOUT_ERR_MSG, WIN32_SW_HIDE, WIN32_SW_SHOWNOACTIVATE,
+        apply_focusable_popup_ex_style, apply_non_activating_popup_ex_style,
+        popup_force_hide_async_swp_flags, popup_frame_sync_swp_flags, popup_hide_swp_flags,
+        popup_reveal_swp_flags, MAIN_THREAD_OP_TIMEOUT_MS, SHOW_TIMEOUT_ERR_MSG, WIN32_SW_HIDE,
+        WIN32_SW_SHOWNOACTIVATE,
     };
 
     const GWL_EXSTYLE: i32 = -20;
@@ -793,6 +973,46 @@ mod win32 {
         }
     }
 
+    pub(super) async fn set_popup_focusable_style(win: &WebviewWindow, focusable: bool) {
+        let Ok(hwnd) = win.hwnd() else {
+            return;
+        };
+        let hwnd_raw = hwnd.0 as usize;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        if win
+            .run_on_main_thread(move || {
+                let hwnd_ptr = hwnd_raw as *mut c_void;
+                unsafe {
+                    if IsWindow(hwnd_ptr) != 0 {
+                        let cur_ex = get_ex_style(hwnd_ptr);
+                        let next_ex = if focusable {
+                            apply_focusable_popup_ex_style(cur_ex)
+                        } else {
+                            apply_non_activating_popup_ex_style(cur_ex)
+                        };
+                        if next_ex != cur_ex {
+                            set_ex_style(hwnd_ptr, next_ex);
+                        }
+                        let _ = SetWindowPos(
+                            hwnd_ptr,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            popup_hide_swp_flags() | super::WIN32_SWP_FRAMECHANGED,
+                        );
+                    }
+                }
+                let _ = tx.send(());
+            })
+            .is_err()
+        {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(MAIN_THREAD_OP_TIMEOUT_MS), rx).await;
+    }
+
     pub(super) async fn hide_popup_no_activate(win: &WebviewWindow) -> (bool, Option<bool>) {
         let Ok(hwnd) = win.hwnd() else {
             return (false, None);
@@ -806,6 +1026,8 @@ mod win32 {
                     if IsWindow(hwnd_ptr) == 0 {
                         (true, Some(false))
                     } else {
+                        // Always restore WS_EX_NOACTIVATE before hiding so future toasts never activate.
+                        apply_ex_style_if_needed(hwnd_ptr);
                         let _ = SetWindowPos(
                             hwnd_ptr,
                             HWND_NOTOPMOST,
@@ -895,6 +1117,7 @@ async fn show_popup_window(
 
 async fn hide_or_destroy_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(NOTIFY_WINDOW_LABEL) {
+        let _ = w.set_focusable(false);
         #[cfg(target_os = "windows")]
         let (hide_ok, visible_after) = win32::hide_popup_no_activate(&w).await;
         #[cfg(not(target_os = "windows"))]
@@ -916,6 +1139,7 @@ async fn hide_or_destroy_window(app: &AppHandle) {
 
 async fn watchdog_ensure_hidden_or_destroyed(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(NOTIFY_WINDOW_LABEL) {
+        let _ = w.set_focusable(false);
         if w.is_visible().unwrap_or(true) {
             #[cfg(target_os = "windows")]
             let (hide_ok, visible_after) = win32::hide_popup_no_activate(&w).await;
@@ -1332,6 +1556,139 @@ mod tests {
             assert!(g_after > g1);
             assert_eq!(calls.load(Ordering::SeqCst), 2);
             assert!(!ctrl.is_generation_current(g1));
+        });
+    }
+
+    #[test]
+    fn quick_reply_geometry_shifts_bottom_anchored_upward_and_clamps_to_work_area() {
+        // Bottom-right at 100% DPI: grows +44px height and moves y up by 44px keeping bottom anchored
+        let base = PopupGeometry {
+            x: 1580,
+            y: 920,
+            width: 320,
+            height: 84,
+        };
+        let expanded = compute_quick_reply_geometry(base, 0, 1040, 1.0, "bottom-right");
+        assert_eq!(expanded.width, 320);
+        assert_eq!(expanded.height, 128);
+        assert_eq!(expanded.y, 876);
+        assert_eq!(
+            expanded.y + expanded.height as i32,
+            base.y + base.height as i32
+        );
+
+        // Bottom-left at 150% DPI: grows +66px and shifts y up by 66px
+        let scaled = compute_quick_reply_geometry(
+            PopupGeometry {
+                x: 24,
+                y: 800,
+                width: 480,
+                height: 120,
+            },
+            0,
+            1040,
+            1.5,
+            "bottom-left",
+        );
+        assert_eq!(scaled.height, 186);
+        assert_eq!(scaled.y, 734);
+
+        // Bottom-anchored near top of short work area: y clamps to work_y (never goes above work area!)
+        let clamped_top = compute_quick_reply_geometry(
+            PopupGeometry {
+                x: 20,
+                y: 50,
+                width: 320,
+                height: 80,
+            },
+            40,
+            200,
+            1.0,
+            "bottom-right",
+        );
+        assert_eq!(clamped_top.height, 124);
+        assert_eq!(clamped_top.y, 40);
+
+        // Top-right keeps y anchored and expands downward
+        let top_right = compute_quick_reply_geometry(
+            PopupGeometry {
+                x: 1580,
+                y: 16,
+                width: 320,
+                height: 84,
+            },
+            0,
+            1040,
+            1.0,
+            "top-right",
+        );
+        assert_eq!(top_right.y, 16);
+        assert_eq!(top_right.height, 128);
+    }
+
+    #[test]
+    fn quick_reply_ex_style_and_state_transitions_reset_focus_safety() {
+        // Enabling quick reply clears WS_EX_NOACTIVATE while keeping TOOLWINDOW | TOPMOST
+        let non_act = apply_non_activating_popup_ex_style(WIN32_WS_EX_APPWINDOW);
+        assert_ne!(non_act & WIN32_WS_EX_NOACTIVATE, 0);
+
+        let focusable = apply_focusable_popup_ex_style(non_act);
+        assert_eq!(focusable & WIN32_WS_EX_NOACTIVATE, 0);
+        assert_eq!(focusable & WIN32_WS_EX_APPWINDOW, 0);
+        assert_ne!(focusable & WIN32_WS_EX_TOOLWINDOW, 0);
+        assert_ne!(focusable & WIN32_WS_EX_TOPMOST, 0);
+
+        // Disabling restores exact non-activating ex-style
+        let restored = apply_non_activating_popup_ex_style(focusable);
+        assert_eq!(restored, non_act);
+
+        // Controller state machine: entering quick reply bumps generation (pausing timers) and
+        // disabling / dismissing resets active flag & returns base geometry cleanly.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let ctrl = NotifyPopupController::new();
+            let g_show = ctrl.begin_generation();
+            let base = PopupGeometry {
+                x: 1500,
+                y: 900,
+                width: 320,
+                height: 80,
+            };
+            ctrl.record_base_geometry(base, 0, 1040, 1.0, "bottom-right".into())
+                .await;
+            assert!(!ctrl.is_quick_reply_active().await);
+
+            let (was_active, expanded) = ctrl.transition_quick_reply_state(true).await;
+            assert!(!was_active);
+            assert!(ctrl.is_quick_reply_active().await);
+            assert!(!ctrl.is_generation_current(g_show));
+            assert_eq!(
+                expanded,
+                Some(PopupGeometry {
+                    x: 1500,
+                    y: 856,
+                    width: 320,
+                    height: 124,
+                })
+            );
+
+            // Auto-hide timer armed at g_show can no longer fire while quick reply is active
+            assert!(!ctrl.serialized_hide_if_generation(g_show, || {}).await);
+
+            // Turning quick reply off returns original base geometry and clears active flag
+            let (was_active_off, restored_geom) = ctrl.transition_quick_reply_state(false).await;
+            assert!(was_active_off);
+            assert!(!ctrl.is_quick_reply_active().await);
+            assert_eq!(restored_geom, Some(base));
+
+            // Dismissing while quick reply is active also resets quick_reply state
+            let _ = ctrl.transition_quick_reply_state(true).await;
+            assert!(ctrl.is_quick_reply_active().await);
+            let _ = ctrl.serialized_dismiss(|| {}).await;
+            assert!(!ctrl.is_quick_reply_active().await);
         });
     }
 }

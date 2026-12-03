@@ -7,7 +7,10 @@ pub mod messaging;
 pub mod parser;
 pub mod profile_settings;
 pub mod quick_messages;
+pub mod stickers;
 pub mod threads;
+
+pub use stickers::{StickerCategoryDto, StickerPackDetailDto, StickerPersonalizedStateDto};
 
 use serde::{Deserialize, Serialize};
 

@@ -13,12 +13,14 @@ import {
   AlertTriangle,
   Ban,
   BarChart3,
+  Bell,
   Blocks,
   CalendarClock,
   Check,
   CheckCheck,
   CheckSquare,
   ChevronDown,
+  ChevronRight,
   Contact,
   Copy,
   CornerUpLeft,
@@ -32,8 +34,10 @@ import {
   Languages,
   Loader2,
   Lock,
+  MapPin,
   MessageSquare,
   MessagesSquare,
+  Newspaper,
   Phone,
   PhoneIncoming,
   PhoneMissed,
@@ -46,6 +50,7 @@ import {
   Repeat,
   RotateCcw,
   Search,
+  Sparkles,
   Timer,
   Trash2,
   User,
@@ -60,6 +65,7 @@ import type {
   MessageMention,
   PollDto,
   ReminderRsvpListDto,
+  StickerItem,
   TextStyleSpanDto,
   ThreadKind,
 } from "../types";
@@ -105,6 +111,13 @@ import {
   type ContactCardCandidateLike,
 } from "../utils/richMessage";
 import {
+  formatLocationCoords,
+  isDoodleMessageType,
+  parseLocationCardPayload,
+  parseOaListActionPayload,
+  parseZInstantPayload,
+} from "../utils/specialCards";
+import {
   buildRichTextBlocks,
   resolveRichTextColorCss,
   sanitizeTextStyleSpans,
@@ -147,10 +160,17 @@ import {
   type PopoverLayout,
 } from "../utils/reactionPicker";
 import { RelayImage, RelayVideo } from "./RelayImage";
+import { AnimatedSticker } from "./AnimatedSticker";
 import { ThreadAvatar } from "./ThreadAvatar";
 import { VoiceWaveformPlayer } from "./VoiceWaveformPlayer";
 import { DEFAULT_TIME_UNDOMSG_SECS } from "../utils/uploadLimits";
 import { formatMediaDuration } from "../utils/videoMeta";
+import { extractStickerIdsFromMessage } from "../utils/stickerAnim";
+import {
+  fetchStickerDetailCached,
+  getCachedStickerDetail,
+  isStickerDetailHydrated,
+} from "../utils/stickerCache";
 
 export interface MessageTranslationState {
   text?: string;
@@ -251,6 +271,7 @@ interface Props {
     opts: { kind: BlockedStickerKind; global: boolean },
   ) => void;
   onUnblockSticker?: (ruleId: string) => void;
+  onOpenStickerPack?: (cateId: number) => void;
 }
 
 function formatClock(ts: number): string {
@@ -1311,6 +1332,7 @@ export const MessageBubble = memo(function MessageBubble({
   blockedStickerMode = "collapse",
   onBlockSticker,
   onUnblockSticker,
+  onOpenStickerPack,
 }: Props) {
   const { lang, locale, t } = useI18n();
   const { emojiStyle } = useEmojiStyle();
@@ -1369,6 +1391,8 @@ export const MessageBubble = memo(function MessageBubble({
   const [confirmLockPoll, setConfirmLockPoll] = useState(false);
   const [phoneCopied, setPhoneCopied] = useState(false);
   const phoneCopiedTimerRef = useRef<number | null>(null);
+  const [coordsCopied, setCoordsCopied] = useState(false);
+  const coordsCopiedTimerRef = useRef<number | null>(null);
   const [copiedCodeIdx, setCopiedCodeIdx] = useState<number | null>(null);
   const codeCopiedTimerRef = useRef<number | null>(null);
   const hydratedPollIdsRef = useRef<Set<number>>(new Set());
@@ -1382,6 +1406,7 @@ export const MessageBubble = memo(function MessageBubble({
 
   useEffect(() => {
     setPhoneCopied(false);
+    setCoordsCopied(false);
     setCopiedCodeIdx(null);
     setReactionDetailPos(null);
     setRsvpState({
@@ -1395,6 +1420,10 @@ export const MessageBubble = memo(function MessageBubble({
       if (phoneCopiedTimerRef.current !== null) {
         window.clearTimeout(phoneCopiedTimerRef.current);
         phoneCopiedTimerRef.current = null;
+      }
+      if (coordsCopiedTimerRef.current !== null) {
+        window.clearTimeout(coordsCopiedTimerRef.current);
+        coordsCopiedTimerRef.current = null;
       }
       if (codeCopiedTimerRef.current !== null) {
         window.clearTimeout(codeCopiedTimerRef.current);
@@ -1495,7 +1524,38 @@ export const MessageBubble = memo(function MessageBubble({
   const contactCardData = rawContactCardData
     ? enrichContactCardFromCandidates(rawContactCardData, contactCardCandidates)
     : null;
-  const isRichCard = Boolean(reminderData || pollData || callData || contactCardData);
+  const oaListData =
+    !isRecalledTombstoneOnly && !reminderData && !pollData && !callData && !contactCardData
+      ? parseOaListActionPayload(msg.attachment_name)
+      : null;
+  const zInstantData =
+    !isRecalledTombstoneOnly &&
+    !reminderData &&
+    !pollData &&
+    !callData &&
+    !contactCardData &&
+    !oaListData
+      ? parseZInstantPayload(msg.attachment_name)
+      : null;
+  const locationCardData =
+    !isRecalledTombstoneOnly &&
+    !reminderData &&
+    !pollData &&
+    !callData &&
+    !contactCardData &&
+    !oaListData &&
+    !zInstantData
+      ? parseLocationCardPayload(msg.attachment_name)
+      : null;
+  const isRichCard = Boolean(
+    reminderData ||
+      pollData ||
+      callData ||
+      contactCardData ||
+      oaListData ||
+      zInstantData ||
+      locationCardData,
+  );
   const isBuzz = !isRichCard && isBuzzMessage(msg);
   const isStickerKind =
     !isRecalledTombstoneOnly && !isRichCard && isStickerMessage(msg, normalizedAttachmentUrl);
@@ -1514,6 +1574,39 @@ export const MessageBubble = memo(function MessageBubble({
   const isVoice = isVoiceKind && !mediaError;
   const isVideo = isVideoKind && !mediaError;
   const isImage = isImageKind && !mediaError;
+  const isDoodleImage = isImage && isDoodleMessageType(msg.msg_type);
+  const stickerIds = useMemo(
+    () => (isStickerKind ? extractStickerIdsFromMessage(msg) : { stickerId: null, cateId: null }),
+    [isStickerKind, msg.msg_type, msg.attachment_name, msg.attachment_url],
+  );
+  const [hydratedSticker, setHydratedSticker] = useState<StickerItem | null>(() =>
+    getCachedStickerDetail(stickerIds.stickerId),
+  );
+  useEffect(() => {
+    const sid = stickerIds.stickerId;
+    if (!isStickerKind || !sid) {
+      setHydratedSticker(null);
+      return;
+    }
+    const cached = getCachedStickerDetail(sid);
+    setHydratedSticker(cached);
+    if (isStickerDetailHydrated(sid)) {
+      return;
+    }
+    let cancelled = false;
+    void fetchStickerDetailCached(sid).then((detail) => {
+      if (!cancelled && detail) {
+        setHydratedSticker(detail);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isStickerKind, stickerIds.stickerId]);
+  const effectiveStickerCateId =
+    hydratedSticker && hydratedSticker.cate_id > 0
+      ? hydratedSticker.cate_id
+      : stickerIds.cateId;
   const isMediaFailed = isAnyMediaKind && mediaError;
   const nonMediaAction =
     !isRecalledTombstoneOnly && !isRichCard && !isAnyMediaKind
@@ -1951,6 +2044,22 @@ export const MessageBubble = memo(function MessageBubble({
         phoneCopiedTimerRef.current = window.setTimeout(() => {
           phoneCopiedTimerRef.current = null;
           setPhoneCopied(false);
+        }, 1800);
+      })
+      .catch((err) => onCopyError?.(err));
+  };
+
+  const handleCopyLocationCoords = (lat: number, lng: number) => {
+    const text = formatLocationCoords(lat, lng);
+    void copyTextReliable(text)
+      .then(() => {
+        setCoordsCopied(true);
+        if (coordsCopiedTimerRef.current !== null) {
+          window.clearTimeout(coordsCopiedTimerRef.current);
+        }
+        coordsCopiedTimerRef.current = window.setTimeout(() => {
+          coordsCopiedTimerRef.current = null;
+          setCoordsCopied(false);
         }, 1800);
       })
       .catch((err) => onCopyError?.(err));
@@ -2949,17 +3058,41 @@ export const MessageBubble = memo(function MessageBubble({
         )}
 
         {isSticker && normalizedAttachmentUrl && (
-          <RelayImage
-            key={mediaRetryKey}
-            src={normalizedAttachmentUrl}
-            threadId={msg.thread_id}
-            msgId={msg.msg_id}
-            alt={t("stickerAlt")}
-            referrerPolicy="no-referrer"
-            onFallbackFail={() => setMediaError(true)}
-            className="mb-1 h-32 w-32 object-contain drop-shadow-sm"
-            loading="lazy"
-          />
+          <div className="group/sticker relative mb-1 inline-block">
+            <AnimatedSticker
+              key={`${mediaRetryKey}-${hydratedSticker?.id ?? 0}`}
+              sticker={hydratedSticker}
+              fallbackUrl={normalizedAttachmentUrl}
+              size={128}
+              autoPlay={true}
+              maxLoops={5}
+              threadId={msg.thread_id}
+              msgId={msg.msg_id}
+              alt={t("stickerAlt")}
+              onFallbackFail={() => setMediaError(true)}
+              className="drop-shadow-sm"
+            />
+            {effectiveStickerCateId && onOpenStickerPack && !selectMode && (
+              <button
+                type="button"
+                data-testid="sticker-view-pack-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenStickerPack(effectiveStickerCateId);
+                }}
+                title={t("stickerViewPackMenu")}
+                aria-label={t("stickerViewPackMenu")}
+                className="absolute bottom-1 right-1 inline-flex h-6 w-6 items-center justify-center rounded-full opacity-0 shadow transition hover:scale-110 focus:opacity-100 group-hover/sticker:opacity-100"
+                style={{
+                  background: "var(--bg-panel-solid)",
+                  color: "var(--accent)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
         )}
 
         {isVoice && normalizedAttachmentUrl && (
@@ -3029,13 +3162,22 @@ export const MessageBubble = memo(function MessageBubble({
         {isImage && normalizedAttachmentUrl && (
           <button
             type="button"
+            data-doodle={isDoodleImage ? "true" : undefined}
             onClick={() =>
               onOpenImage(normalizedAttachmentUrl, msg.attachment_name || t("photoAlt"), {
                 threadId: msg.thread_id,
                 msgId: msg.msg_id,
               })
             }
-            className="relative mb-1 block overflow-hidden rounded-xl"
+            className={`relative mb-1 block overflow-hidden rounded-xl ${isDoodleImage ? "p-2 shadow-xs" : ""}`}
+            style={
+              isDoodleImage
+                ? {
+                    background: "rgba(248, 250, 252, 0.94)",
+                    border: "1px solid rgba(148, 163, 184, 0.28)",
+                  }
+                : undefined
+            }
           >
             <RelayImage
               key={mediaRetryKey}
@@ -3046,7 +3188,9 @@ export const MessageBubble = memo(function MessageBubble({
               alt={msg.attachment_name || t("photoAlt")}
               referrerPolicy="no-referrer"
               onFallbackFail={() => setMediaError(true)}
-              className="max-h-72 w-auto rounded-xl object-cover transition hover:brightness-95"
+              className={`max-h-72 w-auto rounded-lg transition hover:brightness-95 ${
+                isDoodleImage ? "object-contain" : "rounded-xl object-cover"
+              }`}
               loading="lazy"
             />
             {msg.send_status === "sending" && (
@@ -4175,6 +4319,432 @@ export const MessageBubble = memo(function MessageBubble({
                 </div>
               )}
           </div>
+        ) : oaListData ? (
+          <div
+            data-testid="oa-list-card"
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="my-0.5 w-[312px] max-w-full overflow-hidden rounded-xl shadow-xs"
+            style={{
+              background: msg.is_outgoing ? "rgba(0,0,0,0.18)" : "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            {(() => {
+              const first = oaListData.items[0];
+              const firstIsHeader = Boolean(
+                first &&
+                  (first.item_type.toLowerCase().includes("header") ||
+                    (oaListData.items.length > 1 && first.thumb)),
+              );
+              const headerItem = firstIsHeader ? first : null;
+              const childItems = firstIsHeader ? oaListData.items.slice(1) : oaListData.items;
+              return (
+                <>
+                  {headerItem ? (
+                    headerItem.thumb ? (
+                      <button
+                        type="button"
+                        disabled={selectMode || !headerItem.href}
+                        onClick={(e) => {
+                          if (selectMode || !headerItem.href) return;
+                          e.stopPropagation();
+                          handleOpenExternalLink(headerItem.href);
+                        }}
+                        title={headerItem.href ? t("oaListOpenLinkTitle") : undefined}
+                        className={`group/oa-hdr relative block w-full overflow-hidden text-left ${
+                          !selectMode && headerItem.href ? "cursor-pointer" : "cursor-default"
+                        }`}
+                      >
+                        <RelayImage
+                          src={headerItem.thumb}
+                          threadId={msg.thread_id}
+                          msgId={msg.msg_id}
+                          alt={headerItem.title || t("oaListCardBadge")}
+                          referrerPolicy="no-referrer"
+                          className="h-36 w-full object-cover transition duration-200 group-hover/oa-hdr:scale-[1.02]"
+                          loading="lazy"
+                        />
+                        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/50 to-transparent px-3 pb-2.5 pt-8">
+                          {headerItem.title && (
+                            <div className="line-clamp-2 text-[13.5px] font-semibold leading-snug text-white">
+                              {headerItem.title}
+                            </div>
+                          )}
+                          {headerItem.description && (
+                            <div className="mt-0.5 line-clamp-2 text-[11.5px] leading-snug text-white/80">
+                              {headerItem.description}
+                            </div>
+                          )}
+                        </div>
+                      </button>
+                    ) : (
+                      <div
+                        className="flex items-start justify-between gap-2 px-3 py-2.5"
+                        style={{
+                          background: "var(--accent-soft)",
+                          borderBottom: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className="inline-flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wide"
+                            style={{ color: "var(--accent)" }}
+                          >
+                            <Newspaper className="h-3 w-3 shrink-0" />
+                            <span>{t("oaListCardBadge")}</span>
+                          </div>
+                          {headerItem.title && (
+                            <div className="mt-0.5 text-[13.5px] font-semibold leading-snug">
+                              {headerItem.title}
+                            </div>
+                          )}
+                          {headerItem.description && (
+                            <div
+                              className="mt-0.5 line-clamp-2 text-[12px] leading-snug"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {headerItem.description}
+                            </div>
+                          )}
+                        </div>
+                        {headerItem.href && !selectMode && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenExternalLink(headerItem.href);
+                            }}
+                            title={t("oaListOpenLinkTitle")}
+                            className="hover-menu mt-0.5 shrink-0 rounded-md p-1 transition"
+                            style={{ color: "var(--accent)" }}
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    )
+                  ) : (
+                    <div
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wide"
+                      style={{
+                        background: "var(--accent-soft)",
+                        color: "var(--accent)",
+                        borderBottom: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <Newspaper className="h-3.5 w-3.5 shrink-0" />
+                      <span>{t("oaListCardBadge")}</span>
+                    </div>
+                  )}
+
+                  {childItems.length > 0 && (
+                    <div
+                      className="divide-y"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                    >
+                      {childItems.map((item, idx) => {
+                        const clickable = Boolean(item.href && !selectMode);
+                        return (
+                          <button
+                            key={`oa-item-${idx}`}
+                            type="button"
+                            disabled={!clickable}
+                            onClick={(e) => {
+                              if (!clickable) return;
+                              e.stopPropagation();
+                              handleOpenExternalLink(item.href);
+                            }}
+                            title={clickable ? t("oaListOpenLinkTitle") : undefined}
+                            className={`flex w-full items-center gap-2.5 px-3 py-2 text-left transition ${
+                              clickable ? "hover-menu cursor-pointer" : "cursor-default"
+                            }`}
+                            style={{ borderColor: "var(--border-subtle)" }}
+                          >
+                            <div className="min-w-0 flex-1">
+                              {item.title && (
+                                <div className="line-clamp-2 text-[13px] font-medium leading-snug">
+                                  {item.title}
+                                </div>
+                              )}
+                              {item.description && (
+                                <div
+                                  className="mt-0.5 line-clamp-2 text-[11.5px] leading-snug"
+                                  style={{ color: "var(--text-secondary)" }}
+                                >
+                                  {item.description}
+                                </div>
+                              )}
+                            </div>
+                            {item.thumb ? (
+                              <RelayImage
+                                src={item.thumb}
+                                threadId={msg.thread_id}
+                                msgId={msg.msg_id}
+                                alt={item.title || t("oaListCardBadge")}
+                                referrerPolicy="no-referrer"
+                                className="h-12 w-12 shrink-0 rounded-lg object-cover"
+                                loading="lazy"
+                              />
+                            ) : (
+                              clickable && (
+                                <ChevronRight
+                                  className="h-4 w-4 shrink-0 opacity-60"
+                                  style={{ color: "var(--text-secondary)" }}
+                                />
+                              )
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+          </div>
+        ) : zInstantData ? (
+          <div
+            data-testid="zinstant-card"
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="my-0.5 w-[300px] max-w-full overflow-hidden rounded-xl shadow-xs"
+            style={{
+              background: msg.is_outgoing ? "rgba(0,0,0,0.18)" : "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            {zInstantData.thumb && (
+              <div className="overflow-hidden border-b" style={{ borderColor: "var(--border-subtle)" }}>
+                <RelayImage
+                  src={zInstantData.thumb}
+                  threadId={msg.thread_id}
+                  msgId={msg.msg_id}
+                  alt={zInstantData.title || t("zInstantCardBadge")}
+                  referrerPolicy="no-referrer"
+                  className="max-h-36 w-full object-cover"
+                  loading="lazy"
+                />
+              </div>
+            )}
+            <div className="px-3 py-2.5">
+              <div className="flex items-start gap-2.5">
+                {zInstantData.icon ? (
+                  <RelayImage
+                    src={zInstantData.icon}
+                    threadId={msg.thread_id}
+                    msgId={msg.msg_id}
+                    alt={zInstantData.title || t("zInstantCardBadge")}
+                    referrerPolicy="no-referrer"
+                    className="mt-0.5 h-8 w-8 shrink-0 rounded-lg object-cover"
+                    loading="lazy"
+                  />
+                ) : (
+                  <span
+                    className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
+                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                  >
+                    <Bell className="h-3.5 w-3.5" />
+                  </span>
+                )}
+                <div className="min-w-0 flex-1">
+                  <div
+                    className="text-[10.5px] font-semibold uppercase tracking-wide"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    {t("zInstantCardBadge")}
+                  </div>
+                  {zInstantData.title && (
+                    <div className="mt-0.5 text-[13.5px] font-semibold leading-snug">
+                      {zInstantData.title}
+                    </div>
+                  )}
+                </div>
+              </div>
+              {zInstantData.message && (
+                <div
+                  className="mt-2 whitespace-pre-wrap break-words text-[12.5px] leading-[1.42]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {zInstantData.message}
+                </div>
+              )}
+            </div>
+            {(() => {
+              const allActions: Array<{ title: string; href: string }> = [
+                ...zInstantData.buttons.map((b) => ({ title: b.title, href: b.href })),
+              ];
+              if (
+                zInstantData.href &&
+                !allActions.some((a) => a.href === zInstantData.href)
+              ) {
+                allActions.unshift({
+                  title: zInstantData.cta || t("zInstantDefaultCta"),
+                  href: zInstantData.href,
+                });
+              }
+              if (allActions.length === 0) return null;
+              return (
+                <div
+                  className="divide-y border-t"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  {allActions.map((act, idx) => {
+                    const clickable = Boolean(act.href && !selectMode);
+                    return (
+                      <button
+                        key={`zinstant-btn-${idx}`}
+                        type="button"
+                        disabled={!clickable}
+                        onClick={(e) => {
+                          if (!clickable) return;
+                          e.stopPropagation();
+                          handleOpenExternalLink(act.href);
+                        }}
+                        className={`flex w-full items-center justify-center gap-1.5 px-3 py-2 text-[12.5px] font-semibold transition ${
+                          clickable ? "hover-menu cursor-pointer" : "cursor-default opacity-50"
+                        }`}
+                        style={{
+                          color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
+                          borderColor: "var(--border-subtle)",
+                        }}
+                      >
+                        <span className="truncate">{act.title}</span>
+                        {clickable && <ExternalLink className="h-3.5 w-3.5 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+          </div>
+        ) : locationCardData ? (
+          <div
+            data-testid="location-card"
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="my-0.5 w-[288px] max-w-full overflow-hidden rounded-xl shadow-xs"
+            style={{
+              background: msg.is_outgoing ? "rgba(0,0,0,0.18)" : "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div
+              className="flex items-center justify-between gap-2 px-3 py-1.5"
+              style={{
+                background: "var(--accent-soft)",
+                borderBottom: "1px solid var(--border-subtle)",
+              }}
+            >
+              <span
+                className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide"
+                style={{ color: "var(--accent)" }}
+              >
+                <MapPin className="h-3.5 w-3.5 shrink-0" />
+                <span>{t("locationCardBadge")}</span>
+              </span>
+              <span
+                className="truncate font-mono text-[10.5px] tabular-nums opacity-85"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {formatLocationCoords(locationCardData.latitude, locationCardData.longitude)}
+              </span>
+            </div>
+
+            {locationCardData.thumb && (
+              <button
+                type="button"
+                disabled={selectMode || !locationCardData.maps_url}
+                onClick={(e) => {
+                  if (selectMode || !locationCardData.maps_url) return;
+                  e.stopPropagation();
+                  handleOpenExternalLink(locationCardData.maps_url);
+                }}
+                className={`relative block w-full overflow-hidden border-b ${
+                  !selectMode && locationCardData.maps_url ? "cursor-pointer" : "cursor-default"
+                }`}
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                <RelayImage
+                  src={locationCardData.thumb}
+                  threadId={msg.thread_id}
+                  msgId={msg.msg_id}
+                  alt={locationCardData.title || t("locationCardFallbackTitle")}
+                  referrerPolicy="no-referrer"
+                  className="h-32 w-full object-cover transition hover:brightness-95"
+                  loading="lazy"
+                />
+              </button>
+            )}
+
+            <div className="px-3 py-2.5">
+              <div className="line-clamp-2 text-[13.5px] font-semibold leading-snug">
+                {locationCardData.title || t("locationCardFallbackTitle")}
+              </div>
+              {locationCardData.description && (
+                <div
+                  className="mt-0.5 line-clamp-2 text-[12px] leading-snug"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {locationCardData.description}
+                </div>
+              )}
+            </div>
+
+            {!selectMode && (
+              <div
+                className="grid grid-cols-2 divide-x border-t text-xs font-semibold"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                <button
+                  type="button"
+                  data-testid="location-open-maps-btn"
+                  disabled={!locationCardData.maps_url}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (locationCardData.maps_url) {
+                      handleOpenExternalLink(locationCardData.maps_url);
+                    }
+                  }}
+                  className="hover-menu flex items-center justify-center gap-1.5 px-2 py-2 transition disabled:opacity-45"
+                  style={{
+                    color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
+                    borderColor: "var(--border-subtle)",
+                  }}
+                >
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{t("locationOpenMapsBtn")}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="location-copy-coords-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleCopyLocationCoords(
+                      locationCardData.latitude,
+                      locationCardData.longitude,
+                    );
+                  }}
+                  className="hover-menu flex items-center justify-center gap-1.5 px-2 py-2 transition"
+                  style={{
+                    color: coordsCopied
+                      ? "var(--status-success-text)"
+                      : "var(--text-secondary)",
+                    borderColor: "var(--border-subtle)",
+                  }}
+                >
+                  {coordsCopied ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{t("locationCoordsCopied")}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{t("locationCopyCoordsBtn")}</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
         ) : isBuzz ? (
           <div className="my-0.5 inline-flex items-center gap-2 rounded-xl bg-amber-500/20 px-3 py-1.5 font-extrabold tracking-wider text-amber-400 ring-1 ring-amber-400/40">
             <Zap className="h-4 w-4 animate-pulse fill-amber-400 text-amber-300" />
@@ -5206,6 +5776,21 @@ export const MessageBubble = memo(function MessageBubble({
                 <CheckSquare className="h-3.5 w-3.5" /> {t("selectMultiple")}
               </button>
             )}
+            {isStickerKind &&
+              effectiveStickerCateId &&
+              onOpenStickerPack &&
+              !msg.is_recalled && (
+                <button
+                  onClick={() => {
+                    onOpenStickerPack(effectiveStickerCateId);
+                    setMenuPos(null);
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+                  style={{ color: "var(--accent)" }}
+                >
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" /> {t("stickerViewPackMenu")}
+                </button>
+              )}
             {canSaveMedia && (
               <button
                 onClick={handleSaveMedia}

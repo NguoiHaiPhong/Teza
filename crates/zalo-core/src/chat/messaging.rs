@@ -25,7 +25,7 @@ use crate::session::{
     is_server_clock_calibrated, server_now_ms, Session, SessionError, ShareFileLimits,
 };
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StickerItem {
     pub id: u64,
     pub cate_id: u64,
@@ -33,6 +33,18 @@ pub struct StickerItem {
     pub url: String,
     #[serde(default)]
     pub category: String,
+    #[serde(default)]
+    pub sticker_sprite_url: String,
+    #[serde(default)]
+    pub sticker_webp_url: String,
+    #[serde(default)]
+    pub total_frames: u32,
+    #[serde(default)]
+    pub duration: u32,
+    #[serde(default)]
+    pub fkey: u32,
+    #[serde(default)]
+    pub ext: u32,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -67,6 +79,7 @@ pub fn default_stickers() -> Vec<StickerItem> {
                 sticker_type: 1,
                 url,
                 category: "Mặc định".into(),
+                ..Default::default()
             })
         })
         .collect()
@@ -77,7 +90,7 @@ fn json_u64(v: &Value) -> Option<u64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
 }
 
-fn parse_single_sticker_value(
+pub(crate) fn parse_single_sticker_value(
     it: &Value,
     fallback_id: Option<u64>,
     category: &str,
@@ -93,6 +106,7 @@ fn parse_single_sticker_value(
             sticker_type: 1,
             url,
             category: category.to_string(),
+            ..Default::default()
         });
     }
     if !it.is_object() {
@@ -124,6 +138,14 @@ fn parse_single_sticker_value(
         .or_else(|| it.get("stickerType"))
         .and_then(json_u64)
         .unwrap_or(1);
+    let sticker_sprite_url = pick_str(it, &["stickerSpriteUrl", "sticker_sprite_url"])
+        .and_then(|u| crate::session::normalize_allowed_media_url(&u).ok())
+        .map(|u| u.to_string())
+        .unwrap_or_default();
+    let sticker_webp_url = pick_str(it, &["stickerWebpUrl", "sticker_webp_url"])
+        .and_then(|u| crate::session::normalize_allowed_media_url(&u).ok())
+        .map(|u| u.to_string())
+        .unwrap_or_default();
     let direct_url = pick_str(
         it,
         &[
@@ -137,12 +159,41 @@ fn parse_single_sticker_value(
     .and_then(|u| crate::session::normalize_allowed_media_url(&u).ok())
     .map(|u| u.to_string());
     let url = direct_url.or_else(|| sticker_image_url(id, cate_id))?;
+    let total_frames = it
+        .get("totalFrames")
+        .or_else(|| it.get("total_frames"))
+        .and_then(json_u64)
+        .map(|v| v.min(u32::MAX as u64) as u32)
+        .unwrap_or(0);
+    let duration = it
+        .get("duration")
+        .and_then(json_u64)
+        .map(|v| v.min(u32::MAX as u64) as u32)
+        .unwrap_or(0);
+    let fkey = it
+        .get("fkey")
+        .or_else(|| it.get("fKey"))
+        .and_then(json_u64)
+        .map(|v| v.min(u32::MAX as u64) as u32)
+        .unwrap_or(0);
+    let ext = it
+        .get("ext")
+        .and_then(json_u64)
+        .map(|v| v.min(u32::MAX as u64) as u32)
+        .unwrap_or(0);
+
     Some(StickerItem {
         id,
         cate_id,
         sticker_type,
         url,
         category: category.to_string(),
+        sticker_sprite_url,
+        sticker_webp_url,
+        total_frames,
+        duration,
+        fkey,
+        ext,
     })
 }
 
@@ -274,6 +325,24 @@ async fn hydrate_missing_sticker_details(
                 }
                 if crate::session::is_allowed_media_url(&hydrated.url) {
                     slot.url = hydrated.url;
+                }
+                if !hydrated.sticker_sprite_url.is_empty() {
+                    slot.sticker_sprite_url = hydrated.sticker_sprite_url;
+                }
+                if !hydrated.sticker_webp_url.is_empty() {
+                    slot.sticker_webp_url = hydrated.sticker_webp_url;
+                }
+                if hydrated.total_frames > 0 {
+                    slot.total_frames = hydrated.total_frames;
+                }
+                if hydrated.duration > 0 {
+                    slot.duration = hydrated.duration;
+                }
+                if hydrated.fkey > 0 {
+                    slot.fkey = hydrated.fkey;
+                }
+                if hydrated.ext > 0 {
+                    slot.ext = hydrated.ext;
                 }
             }
         }

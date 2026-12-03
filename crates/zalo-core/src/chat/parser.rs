@@ -1,7 +1,10 @@
 //! Parsing Zalo thread/message JSON payloads and WebSocket events into clean DTOs.
 
 use std::collections::HashMap;
+use std::io::Read;
 
+use base64::Engine as _;
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -179,6 +182,10 @@ pub enum WsParsedAction {
     PrivacySettingsUpdated {
         updates: HashMap<String, i32>,
     },
+    StickerSync {
+        version: i64,
+        sticker_cates: Vec<i64>,
+    },
 }
 
 pub fn pick_str(v: &Value, keys: &[&str]) -> Option<String> {
@@ -347,13 +354,815 @@ fn unwrap_json_object(v: &Value) -> Option<Value> {
         Value::String(s) => {
             let trimmed = s.trim();
             if trimmed.starts_with('{') && trimmed.ends_with('}') {
-                serde_json::from_str::<Value>(trimmed).ok()
+                serde_json::from_str::<Value>(trimmed).ok().filter(Value::is_object)
             } else {
                 None
             }
         }
         _ => None,
     }
+}
+
+fn unwrap_json_array(v: &Value) -> Option<Vec<Value>> {
+    match v {
+        Value::Array(arr) => Some(arr.clone()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .and_then(|parsed| parsed.as_array().cloned())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Hard cap (256 KiB) on decompressed ZInstant v2 payloads to prevent zip-bombs.
+pub const MAX_ZINSTANT_DECOMPRESSED_BYTES: usize = 262_144;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OaListActionItemPayload {
+    pub item_type: String,
+    pub title: String,
+    pub description: String,
+    pub thumb: String,
+    pub href: String,
+    pub action: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OaListActionPayload {
+    pub items: Vec<OaListActionItemPayload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZInstantButtonPayload {
+    pub title: String,
+    pub href: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub action: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZInstantPayload {
+    pub title: String,
+    pub message: String,
+    pub cta: String,
+    pub href: String,
+    pub icon: String,
+    pub thumb: String,
+    pub buttons: Vec<ZInstantButtonPayload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocationCardPayload {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub place_id: String,
+    pub title: String,
+    pub description: String,
+    pub thumb: String,
+    pub maps_url: String,
+}
+
+fn strip_control_chars(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() || c == '\n')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn sanitize_safe_external_href(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .replace(r"\/", "/");
+    if cleaned.is_empty() || cleaned.chars().any(char::is_whitespace) {
+        return String::new();
+    }
+    let Ok(url) = reqwest::Url::parse(&cleaned) else {
+        return String::new();
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return String::new();
+    }
+    url.to_string()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
+
+fn strip_html_blocks_case_insensitive(input: &str, tag: &str) -> String {
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}>");
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while cursor < input.len() {
+        let Some(rel_start) = lower[cursor..].find(&open_pat) else {
+            out.push_str(&input[cursor..]);
+            break;
+        };
+        let start = cursor + rel_start;
+        out.push_str(&input[cursor..start]);
+        let after_open = start + open_pat.len();
+        if let Some(rel_end) = lower[after_open..].find(&close_pat) {
+            cursor = after_open + rel_end + close_pat.len();
+        } else {
+            // Unclosed <script>/<style> block: drop the remainder to avoid leaking raw code.
+            break;
+        }
+    }
+    out
+}
+
+pub fn strip_html_to_plain_text(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let no_script = strip_html_blocks_case_insensitive(raw, "script");
+    let no_style = strip_html_blocks_case_insensitive(&no_script, "style");
+
+    let mut plain = String::with_capacity(no_style.len());
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+    for ch in no_style.chars() {
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+                let tag_low = tag_buf.trim().to_ascii_lowercase();
+                if tag_low.starts_with("br")
+                    || tag_low.starts_with("/p")
+                    || tag_low.starts_with("/div")
+                    || tag_low.starts_with("/li")
+                    || tag_low.starts_with("/tr")
+                {
+                    plain.push('\n');
+                }
+                tag_buf.clear();
+            } else if tag_buf.len() < 64 {
+                tag_buf.push(ch);
+            }
+        } else if ch == '<' {
+            in_tag = true;
+            tag_buf.clear();
+        } else {
+            plain.push(ch);
+        }
+    }
+
+    let decoded = plain
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
+
+    let mut lines: Vec<String> = Vec::new();
+    for line in decoded.lines() {
+        let cleaned_line: String = line
+            .chars()
+            .filter(|&c| !c.is_control())
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !cleaned_line.is_empty() {
+            lines.push(cleaned_line);
+        }
+    }
+    lines.join("\n")
+}
+
+fn try_read_bounded_decompress<R: Read>(reader: R) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let cap_plus_one = (MAX_ZINSTANT_DECOMPRESSED_BYTES as u64) + 1;
+    reader
+        .take(cap_plus_one)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("decompress failed: {e}"))?;
+    if out.len() > MAX_ZINSTANT_DECOMPRESSED_BYTES {
+        return Err(format!(
+            "ZInstant payload exceeds {} byte decompressed limit",
+            MAX_ZINSTANT_DECOMPRESSED_BYTES
+        ));
+    }
+    if out.is_empty() {
+        return Err("empty decompressed ZInstant payload".to_string());
+    }
+    Ok(out)
+}
+
+/// Decode a base64 / base64url zlib- or raw-deflate-compressed `chat.webcontent.v2`
+/// `zinstant_data.data` blob with a strict 256 KiB (`262_144` bytes) hard cap.
+pub fn decode_zinstant_compressed_data(encoded: &str) -> Result<String, String> {
+    let compact: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return Err("empty ZInstant compressed payload".to_string());
+    }
+    // Reject absurdly large base64 inputs upfront before base64 decoding (4 MiB base64 cap).
+    if compact.len() > 4 * 1024 * 1024 {
+        return Err("ZInstant base64 payload exceeds maximum size".to_string());
+    }
+    let compressed = base64::engine::general_purpose::URL_SAFE
+        .decode(&compact)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&compact))
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(&compact))
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&compact))
+        .map_err(|e| format!("invalid base64 in ZInstant payload: {e}"))?;
+
+    if compressed.is_empty() {
+        return Err("empty decoded ZInstant bytes".to_string());
+    }
+
+    // 1. Standard zlib stream (`ZlibDecoder`)
+    match try_read_bounded_decompress(ZlibDecoder::new(compressed.as_slice())) {
+        Ok(bytes) => return Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(err) if err.contains("exceeds") => return Err(err),
+        Err(_) => {}
+    }
+
+    // 2. Raw deflate fallback (`DeflateDecoder`)
+    match try_read_bounded_decompress(DeflateDecoder::new(compressed.as_slice())) {
+        Ok(bytes) => return Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(err) if err.contains("exceeds") => return Err(err),
+        Err(_) => {}
+    }
+
+    // 3. Optional gzip stream fallback when gzip magic header (`1f 8b`) is present
+    if compressed.len() >= 2 && compressed[0] == 0x1f && compressed[1] == 0x8b {
+        match try_read_bounded_decompress(GzDecoder::new(compressed.as_slice())) {
+            Ok(bytes) => return Ok(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(err) if err.contains("exceeds") => return Err(err),
+            Err(_) => {}
+        }
+    }
+
+    Err("unable to decompress ZInstant payload".to_string())
+}
+
+fn extract_oa_list_action_meta(
+    raw: Option<&Value>,
+    msg_type: &str,
+) -> Option<(OaListActionPayload, String, Option<String>)> {
+    let mt_low = msg_type.trim().to_ascii_lowercase();
+    let arr = raw.and_then(|rv| {
+        unwrap_json_array(rv).or_else(|| {
+            unwrap_json_object(rv).and_then(|o| {
+                o.get("items")
+                    .or_else(|| o.get("list"))
+                    .and_then(unwrap_json_array)
+            })
+        })
+    })?;
+    if arr.is_empty() {
+        return None;
+    }
+
+    let is_explicit_oa = mt_low == "chat.list.action";
+    let looks_like_oa_array = arr.iter().any(|el| {
+        unwrap_json_object(el)
+            .and_then(|o| pick_str(&o, &["type", "item_type", "itemType"]))
+            .is_some_and(|t| t.to_ascii_lowercase().starts_with("l.a."))
+    });
+    if !is_explicit_oa && !looks_like_oa_array {
+        return None;
+    }
+
+    let mut items: Vec<OaListActionItemPayload> = Vec::with_capacity(arr.len().min(32));
+    for el in arr.iter().take(32) {
+        let Some(obj) = unwrap_json_object(el) else {
+            continue;
+        };
+        let item_type = pick_str(&obj, &["type", "item_type", "itemType"])
+            .map(|s| strip_control_chars(&s))
+            .unwrap_or_default();
+        let title = pick_str(&obj, &["title", "name"])
+            .map(|s| truncate_chars(&strip_html_to_plain_text(&s), 300))
+            .unwrap_or_default();
+        let description = pick_str(&obj, &["description", "desc", "subTitle", "subtitle"])
+            .map(|s| truncate_chars(&strip_html_to_plain_text(&s), 800))
+            .unwrap_or_default();
+        let thumb = pick_str(&obj, &["thumb", "thumbUrl", "thumb_url", "image"])
+            .map(|u| normalize_media_url(&u))
+            .unwrap_or_default();
+        let raw_href = pick_str(&obj, &["href", "url", "link"]).or_else(|| {
+            obj.get("params")
+                .and_then(unwrap_json_object)
+                .and_then(|p| pick_str(&p, &["href", "url", "link"]))
+        });
+        let href = raw_href
+            .as_deref()
+            .map(sanitize_safe_external_href)
+            .unwrap_or_default();
+        let action = pick_str(&obj, &["action"])
+            .map(|s| strip_control_chars(&s))
+            .unwrap_or_default();
+
+        if title.is_empty() && description.is_empty() && thumb.is_empty() && href.is_empty() {
+            continue;
+        }
+        items.push(OaListActionItemPayload {
+            item_type,
+            title,
+            description,
+            thumb,
+            href,
+            action,
+        });
+    }
+
+    if items.is_empty() {
+        return None;
+    }
+
+    let summary_text = items
+        .iter()
+        .find(|it| {
+            !it.title.is_empty()
+                && matches!(
+                    it.item_type.to_ascii_lowercase().as_str(),
+                    "l.a.header.full" | "l.a.header.only"
+                )
+        })
+        .or_else(|| items.iter().find(|it| !it.title.is_empty()))
+        .map(|it| it.title.clone())
+        .or_else(|| {
+            items
+                .iter()
+                .find(|it| !it.description.is_empty())
+                .map(|it| it.description.clone())
+        })
+        .unwrap_or_else(|| "[Tin nhắn OA]".to_string());
+
+    let thumb_url = items
+        .iter()
+        .find(|it| !it.thumb.is_empty())
+        .map(|it| it.thumb.clone());
+
+    Some((OaListActionPayload { items }, summary_text, thumb_url))
+}
+
+fn pick_localized_plain_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    return pick_localized_plain_text(&parsed);
+                }
+            }
+            let clean = strip_html_to_plain_text(s);
+            (!clean.is_empty()).then_some(clean)
+        }
+        Value::Object(map) => {
+            for key in ["vi", "en", "title", "text", "value", "msg", "message", "label"] {
+                if let Some(child) = map.get(key) {
+                    if let Some(found) = pick_localized_plain_text(child) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn pick_themed_media_url(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let norm = normalize_media_url(s);
+            (!norm.is_empty()).then_some(norm)
+        }
+        Value::Object(map) => {
+            for key in ["light", "dark", "url", "src", "thumb", "icon", "href"] {
+                if let Some(child) = map.get(key) {
+                    if let Some(found) = pick_themed_media_url(child) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn pick_field_localized_text(nodes: &[Value], keys: &[&str]) -> String {
+    for node in nodes {
+        let Some(obj) = node.as_object() else {
+            continue;
+        };
+        for key in keys {
+            if let Some(val) = obj.get(*key) {
+                if let Some(text) = pick_localized_plain_text(val) {
+                    return text;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn pick_field_safe_href(nodes: &[Value], keys: &[&str]) -> String {
+    for node in nodes {
+        let Some(obj) = node.as_object() else {
+            continue;
+        };
+        for key in keys {
+            if let Some(val) = obj.get(*key) {
+                match val {
+                    Value::String(s) => {
+                        let safe = sanitize_safe_external_href(s);
+                        if !safe.is_empty() {
+                            return safe;
+                        }
+                    }
+                    Value::Object(inner) => {
+                        for inner_k in ["href", "url", "link", "clickData", "targetUrl"] {
+                            if let Some(s) = inner.get(inner_k).and_then(Value::as_str) {
+                                let safe = sanitize_safe_external_href(s);
+                                if !safe.is_empty() {
+                                    return safe;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn pick_field_media_url(nodes: &[Value], keys: &[&str]) -> String {
+    for node in nodes {
+        let Some(obj) = node.as_object() else {
+            continue;
+        };
+        for key in keys {
+            if let Some(val) = obj.get(*key) {
+                if let Some(url) = pick_themed_media_url(val) {
+                    return url;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn collect_zinstant_buttons(nodes: &[Value]) -> Vec<ZInstantButtonPayload> {
+    let mut buttons = Vec::new();
+    let mut push_btn = |obj: &Value| {
+        if buttons.len() >= 10 {
+            return;
+        }
+        let title = ["title", "text", "label", "name", "cta"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(pick_localized_plain_text))
+            .map(|s| truncate_chars(&s, 120))
+            .unwrap_or_default();
+        if title.is_empty() {
+            return;
+        }
+        let href = ["href", "url", "link", "clickData", "click_data", "targetUrl"]
+            .iter()
+            .find_map(|k| {
+                obj.get(*k)
+                    .and_then(Value::as_str)
+                    .map(sanitize_safe_external_href)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                obj.get("params")
+                    .and_then(unwrap_json_object)
+                    .and_then(|p| {
+                        ["href", "url", "link", "clickData"]
+                            .iter()
+                            .find_map(|k| {
+                                p.get(*k)
+                                    .and_then(Value::as_str)
+                                    .map(sanitize_safe_external_href)
+                                    .filter(|s| !s.is_empty())
+                            })
+                    })
+            })
+            .unwrap_or_default();
+        let action = pick_str(obj, &["action", "type"])
+            .map(|s| truncate_chars(&strip_control_chars(&s), 80))
+            .unwrap_or_default();
+        if !buttons
+            .iter()
+            .any(|b: &ZInstantButtonPayload| b.title == title && b.href == href)
+        {
+            buttons.push(ZInstantButtonPayload {
+                title,
+                href,
+                action,
+            });
+        }
+    };
+
+    for node in nodes {
+        let Some(obj) = node.as_object() else {
+            continue;
+        };
+        for list_key in ["buttons", "actions", "ctaButtons", "cta_buttons"] {
+            if let Some(arr) = obj.get(list_key).and_then(unwrap_json_array) {
+                for el in arr {
+                    if let Some(el_obj) = unwrap_json_object(&el) {
+                        push_btn(&el_obj);
+                    }
+                }
+            }
+        }
+    }
+    buttons
+}
+
+fn push_json_obj_if_present(dest: &mut Vec<Value>, v: Option<&Value>) {
+    if let Some(obj) = v.and_then(unwrap_json_object) {
+        dest.push(obj);
+    }
+}
+
+fn extract_zinstant_meta(
+    raw: Option<&Value>,
+    msg_type: &str,
+) -> Option<(ZInstantPayload, String, Option<String>)> {
+    let mt_low = msg_type.trim().to_ascii_lowercase();
+    let is_webcontent = mt_low == "chat.webcontent"
+        || mt_low == "chat.webcontent.v2"
+        || mt_low.starts_with("chat.webcontent.");
+    let content_obj = raw.and_then(unwrap_json_object);
+    let has_zinstant_keys = content_obj.as_ref().is_some_and(|o| {
+        o.get("zinstant_data").is_some() || o.get("zinstant_msg").is_some()
+    });
+    if !is_webcontent && !has_zinstant_keys {
+        return None;
+    }
+
+    let mut nodes: Vec<Value> = Vec::new();
+    let mut fallback_plain_text = String::new();
+
+    if let Some(ref c) = content_obj {
+        // v2: `zinstant_data.data` (base64 + zlib/deflate, strict 256 KiB cap)
+        if let Some(zd_obj) = c.get("zinstant_data").and_then(unwrap_json_object) {
+            if let Some(data_val) = zd_obj.get("data") {
+                if let Some(obj) = unwrap_json_object(data_val) {
+                    nodes.push(obj);
+                } else if let Some(raw_str) = data_val.as_str() {
+                    if let Ok(decoded) = decode_zinstant_compressed_data(raw_str) {
+                        let trimmed = decoded.trim();
+                        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                                push_json_obj_if_present(&mut nodes, parsed.get("bundle_data"));
+                                push_json_obj_if_present(&mut nodes, parsed.get("data"));
+                                push_json_obj_if_present(&mut nodes, parsed.get("content"));
+                                if parsed.is_object() {
+                                    nodes.push(parsed);
+                                }
+                            }
+                        } else {
+                            let plain = strip_html_to_plain_text(trimmed);
+                            if !plain.is_empty() {
+                                fallback_plain_text = plain;
+                            }
+                        }
+                    }
+                }
+            }
+            push_json_obj_if_present(&mut nodes, zd_obj.get("bundle_data"));
+            nodes.push(zd_obj);
+        } else if let Some(zd_str) = c.get("zinstant_data").and_then(Value::as_str) {
+            if let Ok(decoded) = decode_zinstant_compressed_data(zd_str) {
+                let trimmed = decoded.trim();
+                if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                        if parsed.is_object() {
+                            nodes.push(parsed);
+                        }
+                    }
+                } else {
+                    let plain = strip_html_to_plain_text(trimmed);
+                    if !plain.is_empty() {
+                        fallback_plain_text = plain;
+                    }
+                }
+            }
+        }
+
+        // v2: `zinstant_msg` (object or plain string)
+        if let Some(zm_val) = c.get("zinstant_msg") {
+            if let Some(zm_obj) = unwrap_json_object(zm_val) {
+                nodes.push(zm_obj);
+            } else if let Some(zm_str) = zm_val.as_str() {
+                let plain = strip_html_to_plain_text(zm_str);
+                if !plain.is_empty() && fallback_plain_text.is_empty() {
+                    fallback_plain_text = plain;
+                }
+            }
+        }
+
+        // v1: `content.params` (`bundle_data`, `pcItem`, `item`, `customMsg`)
+        if let Some(params_obj) = c.get("params").and_then(unwrap_json_object) {
+            if let Some(pc_item) = params_obj.get("pcItem").and_then(unwrap_json_object) {
+                push_json_obj_if_present(&mut nodes, pc_item.get("bundle_data"));
+                nodes.push(pc_item);
+            }
+            if let Some(item_obj) = params_obj.get("item").and_then(unwrap_json_object) {
+                push_json_obj_if_present(&mut nodes, item_obj.get("bundle_data"));
+                nodes.push(item_obj);
+            }
+            push_json_obj_if_present(&mut nodes, params_obj.get("bundle_data"));
+            if let Some(custom_msg) = params_obj.get("customMsg").and_then(unwrap_json_object) {
+                push_json_obj_if_present(&mut nodes, custom_msg.get("msg"));
+                nodes.push(custom_msg);
+            }
+            nodes.push(params_obj);
+        }
+
+        push_json_obj_if_present(&mut nodes, c.get("bundle_data"));
+        nodes.push(c.clone());
+    } else if let Some(Value::String(s)) = raw {
+        let plain = strip_html_to_plain_text(s);
+        if !plain.is_empty() {
+            fallback_plain_text = plain;
+        }
+    }
+
+    let title = truncate_chars(
+        &pick_field_localized_text(&nodes, &["title", "headerTitle", "header_title", "heading"]),
+        300,
+    );
+    let mut message = truncate_chars(
+        &pick_field_localized_text(
+            &nodes,
+            &[
+                "message",
+                "body",
+                "description",
+                "desc",
+                "subTitle",
+                "subtitle",
+                "preview_message",
+                "previewMessage",
+                "msg",
+                "text",
+            ],
+        ),
+        2000,
+    );
+    if message.is_empty() && !fallback_plain_text.is_empty() {
+        message = truncate_chars(&fallback_plain_text, 2000);
+    }
+    let cta = truncate_chars(
+        &pick_field_localized_text(
+            &nodes,
+            &["cta", "ctaText", "cta_text", "buttonText", "btnText", "actionTitle"],
+        ),
+        120,
+    );
+    let href = pick_field_safe_href(
+        &nodes,
+        &[
+            "href",
+            "clickData",
+            "click_data",
+            "url",
+            "link",
+            "targetUrl",
+            "actionUrl",
+        ],
+    );
+    let icon = pick_field_media_url(&nodes, &["icon", "iconUrl", "icon_url", "logo", "avatar"]);
+    let thumb = pick_field_media_url(
+        &nodes,
+        &["thumb", "thumbUrl", "thumb_url", "banner", "bannerUrl", "image", "imageUrl", "cover"],
+    );
+    let buttons = collect_zinstant_buttons(&nodes);
+
+    let summary_text = if !title.is_empty() {
+        title.clone()
+    } else if !message.is_empty() {
+        message.clone()
+    } else {
+        "[Tin nhắn OA]".to_string()
+    };
+
+    let thumb_url = if !thumb.is_empty() {
+        Some(thumb.clone())
+    } else if !icon.is_empty() {
+        Some(icon.clone())
+    } else {
+        None
+    };
+
+    let payload = ZInstantPayload {
+        title,
+        message,
+        cta,
+        href,
+        icon,
+        thumb,
+        buttons,
+    };
+    Some((payload, summary_text, thumb_url))
+}
+
+fn parse_json_finite_f64(v: &Value) -> Option<f64> {
+    let n = v
+        .as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+    n.is_finite().then_some(n)
+}
+
+fn extract_location_card_meta(
+    raw: Option<&Value>,
+    msg_type: &str,
+) -> Option<(LocationCardPayload, String, Option<String>)> {
+    let mt_low = msg_type.trim().to_ascii_lowercase();
+    if !matches!(
+        mt_low.as_str(),
+        "chat.location.new" | "chat.location" | "17" | "43"
+    ) {
+        return None;
+    }
+    let content_obj = raw.and_then(unwrap_json_object)?;
+    let params_obj = content_obj.get("params").and_then(unwrap_json_object);
+
+    let pick_coord = |keys: &[&str]| -> Option<f64> {
+        for src in [params_obj.as_ref(), Some(&content_obj)].into_iter().flatten() {
+            for key in keys {
+                if let Some(val) = src.get(*key).and_then(parse_json_finite_f64) {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    };
+
+    let latitude = pick_coord(&["latitude", "lat"])?;
+    let longitude = pick_coord(&["longitude", "lon", "lo", "lng"])?;
+    if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
+        return None;
+    }
+
+    let place_id = params_obj
+        .as_ref()
+        .and_then(|p| pick_str(p, &["placeId", "place_id"]))
+        .or_else(|| pick_str(&content_obj, &["placeId", "place_id"]))
+        .map(|s| strip_control_chars(&s))
+        .unwrap_or_default();
+    let title = pick_str(&content_obj, &["title", "name"])
+        .map(|s| truncate_chars(&strip_control_chars(&s), 300))
+        .unwrap_or_default();
+    let description = pick_str(&content_obj, &["description", "desc", "address"])
+        .map(|s| truncate_chars(&strip_control_chars(&s), 600))
+        .unwrap_or_default();
+    let thumb = pick_str(&content_obj, &["thumb", "thumbUrl", "thumb_url"])
+        .map(|u| normalize_media_url(&u))
+        .unwrap_or_default();
+    let maps_url = format!("https://maps.google.com/maps?q={latitude},{longitude}&z=14");
+
+    let summary_text = if !title.is_empty() {
+        title.clone()
+    } else if !description.is_empty() {
+        description.clone()
+    } else {
+        "[Vị trí]".to_string()
+    };
+    let thumb_url = (!thumb.is_empty()).then_some(thumb.clone());
+
+    let payload = LocationCardPayload {
+        latitude,
+        longitude,
+        place_id,
+        title,
+        description,
+        thumb,
+        maps_url,
+    };
+    Some((payload, summary_text, thumb_url))
 }
 
 fn value_as_bool_flag(v: &Value) -> bool {
@@ -2722,7 +3531,9 @@ fn extract_thumb_url(
     primary_url: Option<&str>,
 ) -> Option<String> {
     let mt = msg_type.trim().to_ascii_lowercase();
-    let wants_thumb = mt.contains("video")
+    let is_doodle = matches!(mt.as_str(), "chat.doodle" | "doodle" | "5" | "37");
+    let wants_thumb = is_doodle
+        || mt.contains("video")
         || mt.contains("link")
         || mt.contains("recommended")
         || matches!(mt.as_str(), "18" | "44" | "40");
@@ -2740,7 +3551,26 @@ fn extract_thumb_url(
     {
         if let Some(raw) = pick_str(src, &["thumb", "thumbUrl", "thumb_url", "thumbnail", "rawThumbUrl"]) {
             let norm = normalize_media_url(&raw);
-            if !norm.is_empty() && primary_url.map(|p| p != norm).unwrap_or(true) {
+            if !norm.is_empty() && (is_doodle || primary_url.map(|p| p != norm).unwrap_or(true)) {
+                return Some(norm);
+            }
+        }
+    }
+    if is_doodle {
+        for src in [content_obj.as_ref(), content_params.as_ref(), Some(it)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(raw) = pick_str(src, &["href", "oriUrl", "url"]) {
+                let norm = normalize_media_url(&raw);
+                if !norm.is_empty() {
+                    return Some(norm);
+                }
+            }
+        }
+        if let Some(primary) = primary_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = normalize_media_url(primary);
+            if !norm.is_empty() {
                 return Some(norm);
             }
         }
@@ -3091,6 +3921,42 @@ pub fn parse_chat_message(
     } else {
         None
     };
+    let oa_list_meta = if !is_tombstone
+        && !is_rtf_content
+        && reminder_meta.is_none()
+        && poll_meta.is_none()
+        && call_meta.is_none()
+        && contact_card_meta.is_none()
+    {
+        extract_oa_list_action_meta(raw_content, &msg_type)
+    } else {
+        None
+    };
+    let zinstant_meta = if !is_tombstone
+        && !is_rtf_content
+        && reminder_meta.is_none()
+        && poll_meta.is_none()
+        && call_meta.is_none()
+        && contact_card_meta.is_none()
+        && oa_list_meta.is_none()
+    {
+        extract_zinstant_meta(raw_content, &msg_type)
+    } else {
+        None
+    };
+    let location_card_meta = if !is_tombstone
+        && !is_rtf_content
+        && reminder_meta.is_none()
+        && poll_meta.is_none()
+        && call_meta.is_none()
+        && contact_card_meta.is_none()
+        && oa_list_meta.is_none()
+        && zinstant_meta.is_none()
+    {
+        extract_location_card_meta(raw_content, &msg_type)
+    } else {
+        None
+    };
     #[cfg(debug_assertions)]
     if let Some(ref card) = contact_card_meta {
         if card.user_id.is_empty() {
@@ -3178,6 +4044,9 @@ pub fn parse_chat_message(
         && poll_meta.is_none()
         && call_meta.is_none()
         && contact_card_meta.is_none()
+        && oa_list_meta.is_none()
+        && zinstant_meta.is_none()
+        && location_card_meta.is_none()
         && sticker_meta.is_none()
         && (action_looks_like_link
             || content_looks_like_external_web_link(raw_content, Some(it), &msg_type));
@@ -3192,6 +4061,9 @@ pub fn parse_chat_message(
         || poll_meta.is_some()
         || call_meta.is_some()
         || contact_card_meta.is_some()
+        || oa_list_meta.is_some()
+        || zinstant_meta.is_some()
+        || location_card_meta.is_some()
     {
         (None, None)
     } else {
@@ -3199,6 +4071,8 @@ pub fn parse_chat_message(
             .map(|rv| extract_attachment(rv, &msg_type))
             .unwrap_or((None, None))
     };
+
+    let mut special_card_thumb_url: Option<String> = None;
 
     if is_tombstone {
         sticker_meta = None;
@@ -3249,18 +4123,48 @@ pub fn parse_chat_message(
             meta_obj["oaShortLink"] = Value::String(card.oa_short_link.clone());
         }
         attachment_name = Some(format!("teza-card:{meta_obj}"));
+    } else if let Some((ref oa_payload, _, ref oa_thumb)) = oa_list_meta {
+        msg_type = "chat.list.action".to_string();
+        sticker_meta = None;
+        attachment_url = None;
+        if let Ok(json_str) = serde_json::to_string(oa_payload) {
+            attachment_name = Some(format!("teza-oa:{json_str}"));
+        }
+        special_card_thumb_url = oa_thumb.clone();
+    } else if let Some((ref zi_payload, _, ref zi_thumb)) = zinstant_meta {
+        if !msg_type
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("chat.webcontent")
+        {
+            msg_type = "chat.webcontent".to_string();
+        }
+        sticker_meta = None;
+        attachment_url = None;
+        if let Ok(json_str) = serde_json::to_string(zi_payload) {
+            attachment_name = Some(format!("teza-zinstant:{json_str}"));
+        }
+        special_card_thumb_url = zi_thumb.clone();
+    } else if let Some((ref loc_payload, _, ref loc_thumb)) = location_card_meta {
+        if matches!(msg_type.trim(), "17" | "43") {
+            msg_type = "chat.location.new".to_string();
+        }
+        sticker_meta = None;
+        attachment_url = None;
+        if let Ok(json_str) = serde_json::to_string(loc_payload) {
+            attachment_name = Some(format!("teza-location:{json_str}"));
+        }
+        special_card_thumb_url = loc_thumb.clone();
     } else if let Some((sid, cid, stype)) = sticker_meta {
         msg_type = "chat.sticker".to_string();
         if attachment_url.is_none() {
             attachment_url = sticker_image_url(sid, cid);
         }
-        if attachment_name.is_none() {
-            attachment_name = if stype > 1 {
-                Some(format!("sticker_{cid}_{sid}_t{stype}.png"))
-            } else {
-                Some(format!("sticker_{cid}_{sid}.png"))
-            };
-        }
+        attachment_name = if stype > 1 {
+            Some(format!("sticker_{cid}_{sid}_t{stype}.png"))
+        } else {
+            Some(format!("sticker_{cid}_{sid}.png"))
+        };
     }
 
     let is_file_type = matches!(
@@ -3312,6 +4216,12 @@ pub fn parse_chat_message(
         } else {
             "[Danh thiếp]".to_string()
         }
+    } else if let Some((_, ref oa_summary, _)) = oa_list_meta {
+        oa_summary.clone()
+    } else if let Some((_, ref zi_summary, _)) = zinstant_meta {
+        zi_summary.clone()
+    } else if let Some((_, ref loc_summary, _)) = location_card_meta {
+        loc_summary.clone()
     } else if sticker_meta.is_some() {
         "[Nhãn dán]".to_string()
     } else if is_file_type {
@@ -3347,6 +4257,9 @@ pub fn parse_chat_message(
     let mt_lower = msg_type.trim().to_ascii_lowercase();
     let is_link_capable =
         !is_rtf_content
+            && oa_list_meta.is_none()
+            && zinstant_meta.is_none()
+            && location_card_meta.is_none()
             && (is_link_or_card_msg_type(&mt_lower)
                 || action_looks_like_link
                 || is_detected_external_link);
@@ -3395,6 +4308,9 @@ pub fn parse_chat_message(
                 }
             }
             "chat.location" | "chat.location.new" | "17" | "43" => "[Vị trí]".into(),
+            "chat.list.action" | "chat.webcontent" | "chat.webcontent.v2" => {
+                "[Tin nhắn OA]".into()
+            }
             "chat.poll" => "[Bình chọn]".into(),
             "chat.reminder" => "[Nhắc hẹn]".into(),
             "chat.ecard" => "[Thiệp chúc]".into(),
@@ -3574,7 +4490,8 @@ pub fn parse_chat_message(
     let thumb_url = if is_tombstone {
         None
     } else {
-        extract_thumb_url(it, raw_content, &msg_type, attachment_url.as_deref())
+        special_card_thumb_url
+            .or_else(|| extract_thumb_url(it, raw_content, &msg_type, attachment_url.as_deref()))
     };
     let text_styles = if is_tombstone {
         None
@@ -6474,6 +7391,67 @@ fn parse_my_settings_control_events(
     }
 }
 
+fn parse_sticker_control_events(
+    sub_act: &str,
+    data_node: &Value,
+    outer_item: &Value,
+    out: &mut Vec<WsParsedAction>,
+) {
+    let entries: Vec<&Value> = if let Some(arr) = data_node.as_array() {
+        arr.iter().collect()
+    } else if let Some(arr) = outer_item.get("data").and_then(Value::as_array) {
+        arr.iter().collect()
+    } else {
+        vec![data_node]
+    };
+
+    for entry in entries {
+        let act = entry
+            .get("act")
+            .or_else(|| entry.get("action"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sub_act.trim().to_ascii_lowercase());
+        if act != "sync" {
+            continue;
+        }
+        let nested = entry.get("data").map(unwrap_json_value);
+        let payload = nested
+            .as_ref()
+            .filter(|v| v.is_object())
+            .unwrap_or(entry);
+        let version = payload
+            .get("version")
+            .or_else(|| entry.get("version"))
+            .and_then(parse_json_i64)
+            .unwrap_or(0);
+        let mut sticker_cates = Vec::new();
+        for key in ["stickerCates", "sticker_cates", "cates"] {
+            if let Some(arr) = payload
+                .get(key)
+                .map(unwrap_json_value)
+                .and_then(|v| v.as_array().cloned())
+            {
+                for el in arr {
+                    if let Some(id) = parse_json_i64(&el).filter(|&n| n > 0) {
+                        if !sticker_cates.contains(&id) {
+                            sticker_cates.push(id);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        if version > 0 || !sticker_cates.is_empty() {
+            out.push(WsParsedAction::StickerSync {
+                version,
+                sticker_cates,
+            });
+        }
+    }
+}
+
 fn collect_controls_from_node(
     node: &Value,
     my_uid: &str,
@@ -6527,6 +7505,10 @@ fn collect_controls_from_node(
         }
         if act_type == "my_settings" {
             parse_my_settings_control_events(&data_node, item, out);
+            continue;
+        }
+        if act_type == "sticker" {
+            parse_sticker_control_events(&sub_act, &data_node, item, out);
             continue;
         }
         if let Some(poll_action) =
@@ -11099,6 +12081,354 @@ mod tests {
             WsParsedAction::PrivacySettingsUpdated { updates }
                 if updates.get("show_online_status") == Some(&0)
                     && updates.get("receive_message") == Some(&2)
+        )));
+    }
+
+    #[test]
+    fn phase4_b8_parses_oa_list_action_array_and_filters_unsafe_hrefs() {
+        let raw_msg = json!({
+            "msgId": "oa-list-1",
+            "uidFrom": "oa-100",
+            "idTo": "999",
+            "msgType": "chat.list.action",
+            "ts": 1_765_100_000_000_i64,
+            "content": [
+                {
+                    "type": "l.a.header.full",
+                    "title": "Khuyến mãi <b>tháng 12</b>",
+                    "description": "Giảm 50% cho đơn đầu tiên",
+                    "thumb": "https://s160-ava-talk.zadn.vn/oa-banner.jpg",
+                    "href": "https://zalo.me/promo?id=12\r\n",
+                    "action": "oa.open.url"
+                },
+                {
+                    "type": "l.a.child.full",
+                    "title": "Liên kết độc hại bị lọc",
+                    "description": "Không cho javascript scheme",
+                    "thumb": "https://s160-ava-talk.zadn.vn/child1.jpg",
+                    "href": "javascript:alert(1)",
+                    "action": "oa.open.url"
+                },
+                {
+                    "type": "l.a.child.full",
+                    "title": "Xem chi tiết",
+                    "description": "Trang chính thức",
+                    "thumb": "http://f10-zpc.zdn.vn/child2.jpg",
+                    "href": "http://example.com/details",
+                    "action": "oa.open.url"
+                }
+            ]
+        });
+
+        let msg = parse_chat_message(&raw_msg, None, "999", "", false).unwrap();
+        assert_eq!(msg.msg_type, "chat.list.action");
+        assert_eq!(msg.text, "Khuyến mãi tháng 12");
+        assert!(msg.attachment_url.is_none());
+        assert_eq!(
+            msg.thumb_url.as_deref(),
+            Some("https://s160-ava-talk.zadn.vn/oa-banner.jpg")
+        );
+        let att_name = msg.attachment_name.as_deref().expect("teza-oa payload");
+        let payload_json = att_name.strip_prefix("teza-oa:").expect("teza-oa: prefix");
+        let payload: OaListActionPayload = serde_json::from_str(payload_json).unwrap();
+        assert_eq!(payload.items.len(), 3);
+        assert_eq!(payload.items[0].item_type, "l.a.header.full");
+        assert_eq!(payload.items[0].href, "https://zalo.me/promo?id=12");
+        assert_eq!(payload.items[1].href, "", "javascript: href must be stripped");
+        assert_eq!(payload.items[2].href, "http://example.com/details");
+        assert_eq!(
+            payload.items[2].thumb,
+            "https://f10-zpc.zdn.vn/child2.jpg",
+            "allowed Zalo CDN http thumb upgrades to https"
+        );
+
+        // Stringified JSON array content + empty titles fallback to "[Tin nhắn OA]"
+        let raw_str_arr = json!({
+            "msgId": "oa-list-2",
+            "uidFrom": "oa-100",
+            "idTo": "999",
+            "msgType": "chat.list.action",
+            "ts": 1_765_100_001_000_i64,
+            "content": "[{\"type\":\"l.a.header.only\",\"thumb\":\"https://f10-zpc.zdn.vn/only.png\",\"href\":\"data:text/html,evil\"}]"
+        });
+        let msg2 = parse_chat_message(&raw_str_arr, None, "999", "", false).unwrap();
+        assert_eq!(msg2.text, "[Tin nhắn OA]");
+        let p2: OaListActionPayload = serde_json::from_str(
+            msg2.attachment_name
+                .as_deref()
+                .unwrap()
+                .strip_prefix("teza-oa:")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p2.items.len(), 1);
+        assert_eq!(p2.items[0].href, "");
+    }
+
+    #[test]
+    fn phase4_b8_parses_zinstant_v1_and_v2_zlib_and_rejects_zip_bomb_over_256kib() {
+        use flate2::write::{DeflateEncoder, ZlibEncoder};
+        use flate2::Compression;
+        use std::io::Write;
+
+        // 1. chat.webcontent (v1) with stringified params + bundle_data + localized vi/en + unsafe HTML/href
+        let bundle_data = json!({
+            "title": { "vi": "<b>Thông báo</b><script>alert(1)</script> hóa đơn" },
+            "message": { "vi": "Thanh toán trước <i>30/12</i> &amp; nhận ưu đãi" },
+            "cta": { "vi": "Thanh toán ngay", "en": "Pay now" },
+            "clickData": "https://pay.zalo.me/bill/123",
+            "icon": { "light": "https://res-zalo.zadn.vn/zds/ic_warn.png" },
+            "buttons": [
+                { "title": "Xem hóa đơn", "href": "https://pay.zalo.me/view/123", "action": "open" },
+                { "title": "XSS", "href": "javascript:evil()" }
+            ]
+        });
+        let v1_msg = json!({
+            "msgId": "zi-v1-1",
+            "uidFrom": "oa-200",
+            "idTo": "999",
+            "msgType": "chat.webcontent",
+            "ts": 1_765_100_010_000_i64,
+            "content": {
+                "params": serde_json::to_string(&json!({
+                    "pcItem": { "bundle_data": serde_json::to_string(&bundle_data).unwrap() }
+                })).unwrap()
+            }
+        });
+        let parsed_v1 = parse_chat_message(&v1_msg, None, "999", "", false).unwrap();
+        assert_eq!(parsed_v1.msg_type, "chat.webcontent");
+        assert_eq!(parsed_v1.text, "Thông báo hóa đơn");
+        assert!(!parsed_v1.text.contains("<script>"));
+        let p_v1: ZInstantPayload = serde_json::from_str(
+            parsed_v1
+                .attachment_name
+                .as_deref()
+                .unwrap()
+                .strip_prefix("teza-zinstant:")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p_v1.title, "Thông báo hóa đơn");
+        assert_eq!(p_v1.message, "Thanh toán trước 30/12 & nhận ưu đãi");
+        assert_eq!(p_v1.cta, "Thanh toán ngay");
+        assert_eq!(p_v1.href, "https://pay.zalo.me/bill/123");
+        assert_eq!(p_v1.icon, "https://res-zalo.zadn.vn/zds/ic_warn.png");
+        assert_eq!(p_v1.buttons.len(), 2);
+        assert_eq!(p_v1.buttons[0].href, "https://pay.zalo.me/view/123");
+        assert_eq!(p_v1.buttons[1].href, "");
+
+        // 2. chat.webcontent.v2 with base64url zlib-compressed JSON payload
+        let inner_v2 = serde_json::to_vec(&json!({
+            "title": "Xác nhận giao hàng",
+            "message": "Đơn hàng #9988 đang trên đường giao",
+            "cta": "Theo dõi",
+            "href": "https://track.example.com/9988",
+            "thumb": "https://f10-zpc.zdn.vn/delivery.png"
+        }))
+        .unwrap();
+        let mut zlib_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib_enc.write_all(&inner_v2).unwrap();
+        let zlib_b64url =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(zlib_enc.finish().unwrap());
+
+        let v2_msg = json!({
+            "msgId": "zi-v2-1",
+            "uidFrom": "oa-200",
+            "idTo": "999",
+            "msgType": "chat.webcontent.v2",
+            "ts": 1_765_100_020_000_i64,
+            "content": {
+                "zinstant_msg": "Fallback preview",
+                "zinstant_data": { "data": zlib_b64url }
+            }
+        });
+        let parsed_v2 = parse_chat_message(&v2_msg, None, "999", "", false).unwrap();
+        assert_eq!(parsed_v2.msg_type, "chat.webcontent.v2");
+        assert_eq!(parsed_v2.text, "Xác nhận giao hàng");
+        assert_eq!(
+            parsed_v2.thumb_url.as_deref(),
+            Some("https://f10-zpc.zdn.vn/delivery.png")
+        );
+        let p_v2: ZInstantPayload = serde_json::from_str(
+            parsed_v2
+                .attachment_name
+                .as_deref()
+                .unwrap()
+                .strip_prefix("teza-zinstant:")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p_v2.message, "Đơn hàng #9988 đang trên đường giao");
+        assert_eq!(p_v2.href, "https://track.example.com/9988");
+
+        // 3. Raw deflate fallback also decodes cleanly
+        let mut raw_enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        raw_enc.write_all(br#"{"title":"Deflate OK"}"#).unwrap();
+        let raw_b64 =
+            base64::engine::general_purpose::STANDARD.encode(raw_enc.finish().unwrap());
+        assert_eq!(
+            decode_zinstant_compressed_data(&raw_b64).unwrap(),
+            r#"{"title":"Deflate OK"}"#
+        );
+
+        // 4. Zip-bomb protection: >256 KiB (e.g. 512 KiB of zeroes compressing to <1 KiB) MUST be rejected!
+        let bomb_plain = vec![b'A'; MAX_ZINSTANT_DECOMPRESSED_BYTES + 65_536];
+        let mut bomb_enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        bomb_enc.write_all(&bomb_plain).unwrap();
+        let bomb_compressed = bomb_enc.finish().unwrap();
+        assert!(
+            bomb_compressed.len() < 4096,
+            "sanity check: highly compressible zip-bomb"
+        );
+        let bomb_b64 = base64::engine::general_purpose::URL_SAFE.encode(&bomb_compressed);
+        let bomb_err = decode_zinstant_compressed_data(&bomb_b64)
+            .expect_err("payload >256 KiB must be rejected");
+        assert!(bomb_err.contains("262144") || bomb_err.contains("exceeds"));
+
+        // Outer parse_chat_message handles the zip-bomb gracefully using zinstant_msg fallback
+        let bomb_msg = json!({
+            "msgId": "zi-v2-bomb",
+            "uidFrom": "oa-200",
+            "idTo": "999",
+            "msgType": "chat.webcontent.v2",
+            "ts": 1_765_100_030_000_i64,
+            "content": {
+                "zinstant_msg": "Thông báo an toàn",
+                "zinstant_data": { "data": bomb_b64 }
+            }
+        });
+        let parsed_bomb = parse_chat_message(&bomb_msg, None, "999", "", false).unwrap();
+        assert_eq!(parsed_bomb.msg_type, "chat.webcontent.v2");
+        assert_eq!(parsed_bomb.text, "Thông báo an toàn");
+        let p_bomb: ZInstantPayload = serde_json::from_str(
+            parsed_bomb
+                .attachment_name
+                .as_deref()
+                .unwrap()
+                .strip_prefix("teza-zinstant:")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p_bomb.message, "Thông báo an toàn");
+        assert!(p_bomb.message.len() < 256);
+    }
+
+    #[test]
+    fn phase4_b8_parses_location_card_validates_coords_and_doodle_thumb() {
+        let loc_new = json!({
+            "msgId": "loc-new-1",
+            "uidFrom": "100",
+            "idTo": "999",
+            "msgType": "chat.location.new",
+            "ts": 1_765_100_040_000_i64,
+            "content": {
+                "title": "Chợ Bến Thành",
+                "description": "Lê Lợi, Quận 1, TP.HCM",
+                "thumb": "https://f10-zpc.zdn.vn/map-thumb.jpg",
+                "params": "{\"latitude\":10.7725,\"longitude\":106.698,\"placeId\":\"ChIJ123\"}"
+            }
+        });
+        let parsed = parse_chat_message(&loc_new, None, "999", "", false).unwrap();
+        assert_eq!(parsed.msg_type, "chat.location.new");
+        assert_eq!(parsed.text, "Chợ Bến Thành");
+        assert!(parsed.attachment_url.is_none());
+        assert_eq!(
+            parsed.thumb_url.as_deref(),
+            Some("https://f10-zpc.zdn.vn/map-thumb.jpg")
+        );
+        let loc_payload: LocationCardPayload = serde_json::from_str(
+            parsed
+                .attachment_name
+                .as_deref()
+                .unwrap()
+                .strip_prefix("teza-location:")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!((loc_payload.latitude - 10.7725).abs() < 1e-6);
+        assert!((loc_payload.longitude - 106.698).abs() < 1e-6);
+        assert_eq!(loc_payload.place_id, "ChIJ123");
+        assert_eq!(
+            loc_payload.maps_url,
+            "https://maps.google.com/maps?q=10.7725,106.698&z=14"
+        );
+
+        // Invalid coordinates (>90 / >180) MUST NOT produce a teza-location card
+        let bad_loc = json!({
+            "msgId": "loc-bad-1",
+            "uidFrom": "100",
+            "idTo": "999",
+            "msgType": "chat.location.new",
+            "ts": 1_765_100_041_000_i64,
+            "content": {
+                "title": "Invalid Place",
+                "params": { "lat": 95.5, "lon": 190.2 }
+            }
+        });
+        let parsed_bad = parse_chat_message(&bad_loc, None, "999", "", false).unwrap();
+        assert!(
+            parsed_bad
+                .attachment_name
+                .as_deref()
+                .is_none_or(|n| !n.starts_with("teza-location:")),
+            "out-of-range coordinates must be rejected"
+        );
+
+        // chat.doodle keeps image extraction AND populates thumb_url fallback from href
+        let doodle = json!({
+            "msgId": "doodle-1",
+            "uidFrom": "100",
+            "idTo": "999",
+            "msgType": "chat.doodle",
+            "ts": 1_765_100_042_000_i64,
+            "content": {
+                "href": "https://f10-zpc.zdn.vn/doodle-draw.png"
+            }
+        });
+        let parsed_doodle = parse_chat_message(&doodle, None, "999", "", false).unwrap();
+        assert_eq!(parsed_doodle.msg_type, "chat.doodle");
+        assert_eq!(
+            parsed_doodle.attachment_url.as_deref(),
+            Some("https://f10-zpc.zdn.vn/doodle-draw.png")
+        );
+        assert_eq!(
+            parsed_doodle.thumb_url.as_deref(),
+            Some("https://f10-zpc.zdn.vn/doodle-draw.png")
+        );
+    }
+
+    #[test]
+    fn phase4_b10_parses_ws_sticker_sync_control_event() {
+        let ev = WsEvent {
+            version: 1,
+            cmd: CMD_CTRL_ACTION,
+            sub_cmd: 0,
+            payload: json!({
+                "data": {
+                    "controls": [
+                        {
+                            "content": {
+                                "act_type": "sticker",
+                                "data": [
+                                    {
+                                        "act": "sync",
+                                        "data": {
+                                            "version": 17,
+                                            "stickerCates": [10123, 10456, 10123, 0]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }),
+        };
+        let actions = parse_ws_event(&ev, "999", "s2m-999");
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            WsParsedAction::StickerSync { version, sticker_cates }
+                if *version == 17 && sticker_cates == &vec![10123, 10456]
         )));
     }
 }

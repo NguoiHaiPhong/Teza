@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 
 use zalo_core::ai::{AiCancelToken, AiConfig, ZeroClawAcpManager};
 use zalo_core::antigravity_acp::AntigravityAcpManager;
+use zalo_core::chat::messaging::StickerItem;
 use zalo_core::chat::parser::{
     clean_group_id, format_thread_preview, is_raw_numeric_id, normalize_avatar_url,
     normalize_ts_ms, parse_ws_event, pick_str, WsParsedAction,
@@ -21,7 +22,7 @@ use zalo_core::chat::parser::{
 use zalo_core::chat::profile_settings;
 use zalo_core::chat::threads;
 use zalo_core::chat::{
-    ChatFolderDto, MessageDto, QuickMessageListDto, ThreadDto, ThreadKind,
+    ChatFolderDto, MessageDto, QuickMessageListDto, StickerCategoryDto, ThreadDto, ThreadKind,
 };
 use zalo_core::data_dir::StoragePaths;
 use zalo_core::media_vault::MediaVault;
@@ -55,6 +56,41 @@ pub struct StagedRawUpload {
     pub created_ms: i64,
 }
 
+#[derive(Debug, Default)]
+pub struct StickerRuntimeCache {
+    pub epoch: u64,
+    pub categories: Option<(std::time::Instant, Vec<StickerCategoryDto>)>,
+    pub category_by_id: HashMap<i64, StickerCategoryDto>,
+    pub pack_stickers: HashMap<i64, (std::time::Instant, Vec<StickerItem>)>,
+    pub sticker_details: HashMap<i64, StickerItem>,
+    pub personalized: Option<(std::time::Instant, i64, Vec<i64>)>,
+}
+
+impl StickerRuntimeCache {
+    pub fn ensure_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.categories = None;
+            self.category_by_id.clear();
+            self.pack_stickers.clear();
+            self.sticker_details.clear();
+            self.personalized = None;
+        }
+    }
+
+    pub fn update_installed_flags(&mut self, sticker_cates: &[i64]) {
+        let installed: std::collections::HashSet<i64> = sticker_cates.iter().copied().collect();
+        if let Some((_, ref mut list)) = self.categories {
+            for cat in list.iter_mut() {
+                cat.is_installed = installed.contains(&cat.id);
+            }
+        }
+        for cat in self.category_by_id.values_mut() {
+            cat.is_installed = installed.contains(&cat.id);
+        }
+    }
+}
+
 /// Per-account isolated runtime boundary (inspired by `tdesktop`'s `Main::Domain`).
 ///
 /// Groups every session, SQLite store/WAL reader, encrypted media vault, GDrive sync,
@@ -76,6 +112,7 @@ pub struct AccountRuntime {
     pub ai_session_epochs: Arc<Mutex<HashMap<String, u64>>>,
     pub account_epoch: Arc<AtomicU64>,
     pub delta_seq: Arc<AtomicU64>,
+    pub sticker_cache: Arc<Mutex<StickerRuntimeCache>>,
 }
 
 impl AccountRuntime {
@@ -1618,6 +1655,7 @@ pub(crate) async fn restart_ws_worker(
                     let mut gdrive_mutation_touched = false;
                     let mut quick_messages_updated: Option<QuickMessageListDto> = None;
                     let mut thread_ttl_updates: Vec<(String, i64)> = Vec::new();
+                    let mut stickers_synced_events: Vec<(i64, Vec<i64>)> = Vec::new();
                     let mut self_profile_refresh_needed = false;
                     let mut privacy_settings_delta: HashMap<String, i32> = HashMap::new();
                     {
@@ -2400,10 +2438,44 @@ pub(crate) async fn restart_ws_worker(
                                         privacy_settings_delta.insert(k, v);
                                     }
                                 }
+                                WsParsedAction::StickerSync {
+                                    version,
+                                    sticker_cates,
+                                } => {
+                                    let _ = store.set_sticker_personalized_meta(
+                                        version,
+                                        &sticker_cates,
+                                    );
+                                    stickers_synced_events.push((version, sticker_cates));
+                                }
                                 WsParsedAction::FileUploadDone { .. }
                                 | WsParsedAction::PhotoUploadDone(_)
                                 | WsParsedAction::VoiceUploadDone(_) => {}
                             }
+                        }
+                    }
+                    if !stickers_synced_events.is_empty() {
+                        if let Some(st) = app.try_state::<AppState>() {
+                            let cur_epoch = st.account.current_epoch();
+                            let mut cache = st.account.sticker_cache.lock().await;
+                            cache.ensure_epoch(cur_epoch);
+                            if let Some((last_ver, last_cates)) = stickers_synced_events.last() {
+                                cache.personalized = Some((
+                                    std::time::Instant::now(),
+                                    *last_ver,
+                                    last_cates.clone(),
+                                ));
+                                cache.update_installed_flags(last_cates);
+                            }
+                        }
+                        for (version, sticker_cates) in stickers_synced_events {
+                            let _ = app.emit(
+                                "core://stickers-synced",
+                                serde_json::json!({
+                                    "version": version,
+                                    "sticker_cates": sticker_cates,
+                                }),
+                            );
                         }
                     }
                     if let Some(list) = quick_messages_updated {

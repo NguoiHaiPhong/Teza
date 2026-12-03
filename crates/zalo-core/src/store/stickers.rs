@@ -1,0 +1,226 @@
+//! Encrypted SQLite caching (`main.sticker_cache` + `main.store_meta`) for
+//! animated sticker metadata, personalized sticker pack lists, and store categories.
+
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension};
+
+use super::{MessageStore, MessageStoreReader};
+use crate::chat::messaging::StickerItem;
+use crate::chat::StickerCategoryDto;
+
+const STICKER_PERSONALIZED_META_KEY: &str = "sticker_personalized_state_v1";
+const STICKER_STORE_CATEGORIES_META_KEY: &str = "sticker_store_categories_v1";
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct StoredPersonalizedMeta {
+    version: i64,
+    sticker_cates: Vec<i64>,
+}
+
+fn row_to_sticker_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<StickerItem> {
+    let sticker_id: i64 = r.get(0)?;
+    let cate_id: i64 = r.get(1)?;
+    let sticker_type: i64 = r.get(2)?;
+    let url: String = r.get(3)?;
+    let sticker_sprite_url: String = r.get(4)?;
+    let sticker_webp_url: String = r.get(5)?;
+    let total_frames: i64 = r.get(6)?;
+    let duration: i64 = r.get(7)?;
+    let fkey: i64 = r.get(8)?;
+    let ext: i64 = r.get(9)?;
+    Ok(StickerItem {
+        id: sticker_id.max(0) as u64,
+        cate_id: cate_id.max(0) as u64,
+        sticker_type: sticker_type.max(0) as u64,
+        url,
+        category: String::new(),
+        sticker_sprite_url,
+        sticker_webp_url,
+        total_frames: total_frames.clamp(0, u32::MAX as i64) as u32,
+        duration: duration.clamp(0, u32::MAX as i64) as u32,
+        fkey: fkey.clamp(0, u32::MAX as i64) as u32,
+        ext: ext.clamp(0, u32::MAX as i64) as u32,
+    })
+}
+
+impl MessageStore {
+    pub(super) fn get_cached_sticker_with_conn(
+        conn: &Connection,
+        sticker_id: i64,
+    ) -> Result<Option<StickerItem>> {
+        if sticker_id <= 0 {
+            return Ok(None);
+        }
+        let item = conn
+            .query_row(
+                "SELECT sticker_id, cate_id, sticker_type, url, sticker_sprite_url, sticker_webp_url, total_frames, duration, fkey, ext
+                 FROM main.sticker_cache
+                 WHERE sticker_id = ?1
+                 LIMIT 1",
+                params![sticker_id],
+                row_to_sticker_item,
+            )
+            .optional()?;
+        Ok(item)
+    }
+
+    pub fn get_cached_sticker(&self, sticker_id: i64) -> Result<Option<StickerItem>> {
+        Self::get_cached_sticker_with_conn(&self.conn, sticker_id)
+    }
+
+    pub fn upsert_cached_sticker(&self, item: &StickerItem) -> Result<()> {
+        if item.id == 0 {
+            return Ok(());
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.conn.execute(
+            "INSERT INTO main.sticker_cache
+                (sticker_id, cate_id, sticker_type, url, sticker_sprite_url, sticker_webp_url, total_frames, duration, fkey, ext, updated_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(sticker_id) DO UPDATE SET
+                cate_id = CASE WHEN excluded.cate_id > 0 THEN excluded.cate_id ELSE sticker_cache.cate_id END,
+                sticker_type = CASE WHEN excluded.sticker_type > 0 THEN excluded.sticker_type ELSE sticker_cache.sticker_type END,
+                url = CASE WHEN excluded.url != '' THEN excluded.url ELSE sticker_cache.url END,
+                sticker_sprite_url = CASE WHEN excluded.sticker_sprite_url != '' THEN excluded.sticker_sprite_url ELSE sticker_cache.sticker_sprite_url END,
+                sticker_webp_url = CASE WHEN excluded.sticker_webp_url != '' THEN excluded.sticker_webp_url ELSE sticker_cache.sticker_webp_url END,
+                total_frames = CASE WHEN excluded.total_frames > 0 THEN excluded.total_frames ELSE sticker_cache.total_frames END,
+                duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE sticker_cache.duration END,
+                fkey = CASE WHEN excluded.total_frames > 0 OR excluded.fkey > 0 THEN excluded.fkey ELSE sticker_cache.fkey END,
+                ext = CASE WHEN excluded.ext > 0 OR excluded.sticker_sprite_url != '' THEN excluded.ext ELSE sticker_cache.ext END,
+                updated_ts = excluded.updated_ts",
+            params![
+                item.id as i64,
+                item.cate_id as i64,
+                item.sticker_type as i64,
+                item.url,
+                item.sticker_sprite_url,
+                item.sticker_webp_url,
+                i64::from(item.total_frames),
+                i64::from(item.duration),
+                i64::from(item.fkey),
+                i64::from(item.ext),
+                now_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_cached_stickers_batch(&mut self, items: &[StickerItem]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO main.sticker_cache
+                    (sticker_id, cate_id, sticker_type, url, sticker_sprite_url, sticker_webp_url, total_frames, duration, fkey, ext, updated_ts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(sticker_id) DO UPDATE SET
+                    cate_id = CASE WHEN excluded.cate_id > 0 THEN excluded.cate_id ELSE sticker_cache.cate_id END,
+                    sticker_type = CASE WHEN excluded.sticker_type > 0 THEN excluded.sticker_type ELSE sticker_cache.sticker_type END,
+                    url = CASE WHEN excluded.url != '' THEN excluded.url ELSE sticker_cache.url END,
+                    sticker_sprite_url = CASE WHEN excluded.sticker_sprite_url != '' THEN excluded.sticker_sprite_url ELSE sticker_cache.sticker_sprite_url END,
+                    sticker_webp_url = CASE WHEN excluded.sticker_webp_url != '' THEN excluded.sticker_webp_url ELSE sticker_cache.sticker_webp_url END,
+                    total_frames = CASE WHEN excluded.total_frames > 0 THEN excluded.total_frames ELSE sticker_cache.total_frames END,
+                    duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE sticker_cache.duration END,
+                    fkey = CASE WHEN excluded.total_frames > 0 OR excluded.fkey > 0 THEN excluded.fkey ELSE sticker_cache.fkey END,
+                    ext = CASE WHEN excluded.ext > 0 OR excluded.sticker_sprite_url != '' THEN excluded.ext ELSE sticker_cache.ext END,
+                    updated_ts = excluded.updated_ts",
+            )?;
+            for item in items {
+                if item.id == 0 {
+                    continue;
+                }
+                stmt.execute(params![
+                    item.id as i64,
+                    item.cate_id as i64,
+                    item.sticker_type as i64,
+                    item.url,
+                    item.sticker_sprite_url,
+                    item.sticker_webp_url,
+                    i64::from(item.total_frames),
+                    i64::from(item.duration),
+                    i64::from(item.fkey),
+                    i64::from(item.ext),
+                    now_ms,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_cached_stickers_by_cate(&self, cate_id: i64) -> Result<Vec<StickerItem>> {
+        if cate_id <= 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT sticker_id, cate_id, sticker_type, url, sticker_sprite_url, sticker_webp_url, total_frames, duration, fkey, ext
+             FROM main.sticker_cache
+             WHERE cate_id = ?1
+             ORDER BY sticker_id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![cate_id], row_to_sticker_item)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_sticker_personalized_meta(&self) -> Result<(i64, Vec<i64>)> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT v FROM main.store_meta WHERE k = ?1 LIMIT 1",
+                params![STICKER_PERSONALIZED_META_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let parsed = raw
+            .and_then(|s| serde_json::from_str::<StoredPersonalizedMeta>(&s).ok())
+            .unwrap_or_default();
+        Ok((parsed.version, parsed.sticker_cates))
+    }
+
+    pub fn set_sticker_personalized_meta(&self, version: i64, sticker_cates: &[i64]) -> Result<()> {
+        let meta = StoredPersonalizedMeta {
+            version: version.max(0),
+            sticker_cates: sticker_cates.to_vec(),
+        };
+        let json_str = serde_json::to_string(&meta)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES (?1, ?2)",
+            params![STICKER_PERSONALIZED_META_KEY, json_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_cached_sticker_categories(&self) -> Result<Vec<StickerCategoryDto>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT v FROM main.store_meta WHERE k = ?1 LIMIT 1",
+                params![STICKER_STORE_CATEGORIES_META_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(raw
+            .and_then(|s| serde_json::from_str::<Vec<StickerCategoryDto>>(&s).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn set_cached_sticker_categories(&self, cates: &[StickerCategoryDto]) -> Result<()> {
+        let json_str = serde_json::to_string(cates)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES (?1, ?2)",
+            params![STICKER_STORE_CATEGORIES_META_KEY, json_str],
+        )?;
+        Ok(())
+    }
+}
+
+impl MessageStoreReader {
+    pub fn get_cached_sticker(&self, sticker_id: i64) -> Result<Option<StickerItem>> {
+        self.with_conn(|conn| MessageStore::get_cached_sticker_with_conn(conn, sticker_id))
+    }
+}

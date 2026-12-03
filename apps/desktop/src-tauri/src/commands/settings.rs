@@ -61,6 +61,15 @@ pub(crate) async fn notify_click(
 }
 
 #[tauri::command]
+pub(crate) async fn notify_set_quick_reply_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    active: bool,
+) -> Result<(), String> {
+    state.notify_popup.set_quick_reply_mode(&app, active).await
+}
+
+#[tauri::command]
 pub(crate) async fn app_get_keep_recalled_messages(state: State<'_, AppState>) -> Result<bool, String> {
     let store = state.store.lock().await;
     Ok(store.get_keep_recalled_messages())

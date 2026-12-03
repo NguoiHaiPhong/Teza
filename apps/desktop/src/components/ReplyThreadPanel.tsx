@@ -98,6 +98,8 @@ interface Props {
     opts: { kind: BlockedStickerKind; global: boolean },
   ) => void;
   onUnblockSticker?: (ruleId: string) => void;
+  onOpenStickerPack?: (cateId: number) => void;
+  onOpenStickerStore?: (cateId?: number | null) => void;
   onRtfExpandedChange?: (open: boolean) => void;
   onError: (err: unknown) => void;
 }
@@ -160,6 +162,8 @@ export function ReplyThreadPanel({
   blockedStickerMode = "collapse",
   onBlockSticker,
   onUnblockSticker,
+  onOpenStickerPack,
+  onOpenStickerStore,
   onRtfExpandedChange,
   onError,
 }: Props) {
@@ -489,6 +493,7 @@ export function ReplyThreadPanel({
                   blockedStickerMode={blockedStickerMode}
                   onBlockSticker={onBlockSticker}
                   onUnblockSticker={onUnblockSticker}
+                  onOpenStickerPack={onOpenStickerPack}
                 />
               </div>
             );
@@ -526,6 +531,7 @@ export function ReplyThreadPanel({
               }
             : onSendSticker
         }
+        onOpenStickerStore={onOpenStickerStore}
         onSendGif={
           onSendGif
             ? async (gif) => {

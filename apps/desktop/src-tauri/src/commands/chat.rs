@@ -15,11 +15,13 @@ use zalo_core::chat::parser::{
     clean_group_id, format_thread_preview, is_raw_numeric_id, pick_str, sticker_image_url,
 };
 use zalo_core::chat::quick_messages;
+use zalo_core::chat::stickers;
 use zalo_core::chat::threads;
 use zalo_core::chat::{
     BoardListDto, BoardTopicItemDto, BoardUpdatedDto, ChatFolderDto, FolderFilter,
     GroupActionResultDto, MessageDto, PollDto, QuickMessageItemDto, QuickMessageListDto,
-    ReminderRsvpListDto, TextStyleSpanDto, ThreadDetailsDto, ThreadDto, ThreadKind,
+    ReminderRsvpListDto, StickerCategoryDto, StickerPackDetailDto, StickerPersonalizedStateDto,
+    TextStyleSpanDto, ThreadDetailsDto, ThreadDto, ThreadKind,
 };
 use zalo_core::data_dir::StoragePaths;
 use zalo_core::media_vault::MediaVault;
@@ -5386,12 +5388,29 @@ pub(crate) async fn stickers_list(state: State<'_, AppState>) -> Result<Vec<mess
             .list_recent_stickers_with_types(40)
             .unwrap_or_default()
             .into_iter()
-            .map(|(id, cate_id, sticker_type, url)| messaging::StickerItem {
-                id,
-                cate_id,
-                sticker_type,
-                url,
-                category: "Gần đây".into(),
+            .map(|(id, cate_id, sticker_type, url)| {
+                if let Ok(Some(mut cached)) = store.get_cached_sticker(id as i64) {
+                    if cached.cate_id == 0 {
+                        cached.cate_id = cate_id;
+                    }
+                    if cached.sticker_type == 0 {
+                        cached.sticker_type = sticker_type;
+                    }
+                    if cached.url.is_empty() {
+                        cached.url = url;
+                    }
+                    cached.category = "Gần đây".into();
+                    cached
+                } else {
+                    messaging::StickerItem {
+                        id,
+                        cate_id,
+                        sticker_type,
+                        url,
+                        category: "Gần đây".into(),
+                        ..Default::default()
+                    }
+                }
             })
             .collect()
     };
@@ -5402,6 +5421,480 @@ pub(crate) async fn stickers_list(state: State<'_, AppState>) -> Result<Vec<mess
     messaging::list_stickers(&sess_snapshot, recent)
         .await
         .map_err(|e| e.to_string())
+}
+
+const STICKER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+async fn handle_sticker_session_expired(
+    app: &AppHandle,
+    state: &AppState,
+    err: &anyhow::Error,
+) -> Option<String> {
+    let code = expired_code(err)?;
+    let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
+    clear_expired_session(
+        app,
+        &state.session,
+        Some(&state.ws_task),
+        &state.paths,
+        reason.clone(),
+        true,
+    )
+    .await;
+    Some(reason)
+}
+
+async fn load_personalized_ids_cached(
+    app: &AppHandle,
+    state: &AppState,
+    sess_snapshot: &Session,
+    force_refresh: bool,
+) -> Result<(i64, Vec<i64>), String> {
+    let epoch = state.account.current_epoch();
+    if !force_refresh {
+        let mut cache = state.account.sticker_cache.lock().await;
+        cache.ensure_epoch(epoch);
+        if let Some((cached_at, ver, ref cates)) = cache.personalized {
+            if cached_at.elapsed() < STICKER_CACHE_TTL {
+                return Ok((ver, cates.clone()));
+            }
+        }
+    }
+
+    if sess_snapshot.is_authenticated() {
+        match stickers::fetch_personalized_sticker_list(sess_snapshot).await {
+            Ok((ver, cates)) => {
+                {
+                    let store = state.store.lock().await;
+                    let _ = store.set_sticker_personalized_meta(ver, &cates);
+                }
+                let mut cache = state.account.sticker_cache.lock().await;
+                cache.ensure_epoch(epoch);
+                cache.personalized = Some((std::time::Instant::now(), ver, cates.clone()));
+                cache.update_installed_flags(&cates);
+                return Ok((ver, cates));
+            }
+            Err(err) => {
+                if let Some(reason) = handle_sticker_session_expired(app, state, &err).await {
+                    return Err(reason);
+                }
+                if force_refresh {
+                    return Err(err.to_string());
+                }
+            }
+        }
+    }
+
+    let (ver, cates) = {
+        let store = state.store.lock().await;
+        store.get_sticker_personalized_meta().unwrap_or_default()
+    };
+    let mut cache = state.account.sticker_cache.lock().await;
+    cache.ensure_epoch(epoch);
+    cache.personalized = Some((std::time::Instant::now(), ver, cates.clone()));
+    cache.update_installed_flags(&cates);
+    Ok((ver, cates))
+}
+
+async fn load_pack_detail_inner(
+    app: &AppHandle,
+    state: &AppState,
+    sess_snapshot: &Session,
+    cate_id: i64,
+    installed_set: &HashSet<i64>,
+) -> Result<StickerPackDetailDto, String> {
+    if cate_id <= 0 {
+        return Err("Mã bộ sticker không hợp lệ".into());
+    }
+    let epoch = state.account.current_epoch();
+
+    let (cached_cat, cached_stickers) = {
+        let mut cache = state.account.sticker_cache.lock().await;
+        cache.ensure_epoch(epoch);
+        let cat = cache.category_by_id.get(&cate_id).cloned().or_else(|| {
+            cache
+                .categories
+                .as_ref()
+                .and_then(|(_, list)| list.iter().find(|c| c.id == cate_id).cloned())
+        });
+        let stks = cache
+            .pack_stickers
+            .get(&cate_id)
+            .filter(|(ts, _)| ts.elapsed() < STICKER_CACHE_TTL)
+            .map(|(_, list)| list.clone());
+        (cat, stks)
+    };
+
+    let mut category = if let Some(c) = cached_cat {
+        c
+    } else if sess_snapshot.is_authenticated() {
+        match stickers::fetch_sticker_category_detail(sess_snapshot, cate_id).await {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(reason) = handle_sticker_session_expired(app, state, &err).await {
+                    return Err(reason);
+                }
+                StickerCategoryDto {
+                    id: cate_id,
+                    name: format!("Bộ sticker #{cate_id}"),
+                    ..Default::default()
+                }
+            }
+        }
+    } else {
+        StickerCategoryDto {
+            id: cate_id,
+            name: format!("Bộ sticker #{cate_id}"),
+            ..Default::default()
+        }
+    };
+    category.is_installed = installed_set.contains(&cate_id);
+
+    let stickers_vec = if let Some(list) = cached_stickers {
+        list
+    } else if sess_snapshot.is_authenticated() {
+        match stickers::fetch_category_stickers(sess_snapshot, cate_id).await {
+            Ok(list) => {
+                if !list.is_empty() {
+                    let mut store = state.store.lock().await;
+                    let _ = store.upsert_cached_stickers_batch(&list);
+                }
+                let mut cache = state.account.sticker_cache.lock().await;
+                cache.ensure_epoch(epoch);
+                cache.category_by_id.insert(cate_id, category.clone());
+                cache
+                    .pack_stickers
+                    .insert(cate_id, (std::time::Instant::now(), list.clone()));
+                for item in &list {
+                    cache.sticker_details.insert(item.id as i64, item.clone());
+                }
+                list
+            }
+            Err(err) => {
+                if let Some(reason) = handle_sticker_session_expired(app, state, &err).await {
+                    return Err(reason);
+                }
+                let fallback = {
+                    let store = state.store.lock().await;
+                    store.list_cached_stickers_by_cate(cate_id).unwrap_or_default()
+                };
+                if fallback.is_empty() {
+                    return Err(err.to_string());
+                }
+                fallback
+            }
+        }
+    } else {
+        let store = state.store.lock().await;
+        store.list_cached_stickers_by_cate(cate_id).unwrap_or_default()
+    };
+
+    if category.total_stickers == 0 && !stickers_vec.is_empty() {
+        category.total_stickers = stickers_vec.len() as u32;
+    }
+
+    Ok(StickerPackDetailDto {
+        category,
+        stickers: stickers_vec,
+    })
+}
+
+async fn hydrate_personalized_state(
+    app: &AppHandle,
+    state: &AppState,
+    sess_snapshot: &Session,
+    version: i64,
+    sticker_cates: Vec<i64>,
+) -> Result<StickerPersonalizedStateDto, String> {
+    let installed_set: HashSet<i64> = sticker_cates.iter().copied().collect();
+    let mut installed_packs = Vec::with_capacity(sticker_cates.len());
+    for &cid in &sticker_cates {
+        match load_pack_detail_inner(app, state, sess_snapshot, cid, &installed_set).await {
+            Ok(pack) => installed_packs.push(pack),
+            Err(err) => {
+                if err.contains("Phiên đăng nhập đã hết hạn") {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Ok(StickerPersonalizedStateDto {
+        version,
+        sticker_cates,
+        installed_packs,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn sticker_store_list(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force_refresh: Option<bool>,
+) -> Result<Vec<StickerCategoryDto>, String> {
+    let force = force_refresh.unwrap_or(false);
+    let epoch = state.account.current_epoch();
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+
+    let installed_cates = match load_personalized_ids_cached(&app, &state, &sess_snapshot, false)
+        .await
+    {
+        Ok((_, cates)) => cates,
+        Err(err) if err.contains("Phiên đăng nhập đã hết hạn") => return Err(err),
+        Err(_) => Vec::new(),
+    };
+    let installed_set: HashSet<i64> = installed_cates.iter().copied().collect();
+
+    if !force {
+        let mut cache = state.account.sticker_cache.lock().await;
+        cache.ensure_epoch(epoch);
+        if let Some((cached_at, ref list)) = cache.categories {
+            if cached_at.elapsed() < STICKER_CACHE_TTL && !list.is_empty() {
+                let mut out = list.clone();
+                for cat in &mut out {
+                    cat.is_installed = installed_set.contains(&cat.id);
+                }
+                return Ok(out);
+            }
+        }
+    }
+
+    let mut categories = if sess_snapshot.is_authenticated() {
+        match stickers::fetch_sticker_category_list_v2(&sess_snapshot).await {
+            Ok(list) => {
+                let store = state.store.lock().await;
+                let _ = store.set_cached_sticker_categories(&list);
+                list
+            }
+            Err(err) => {
+                if let Some(reason) = handle_sticker_session_expired(&app, &state, &err).await {
+                    return Err(reason);
+                }
+                if force {
+                    return Err(err.to_string());
+                }
+                let cached = {
+                    let store = state.store.lock().await;
+                    store.get_cached_sticker_categories().unwrap_or_default()
+                };
+                if cached.is_empty() {
+                    return Err(err.to_string());
+                }
+                cached
+            }
+        }
+    } else {
+        let store = state.store.lock().await;
+        store.get_cached_sticker_categories().unwrap_or_default()
+    };
+
+    for cat in &mut categories {
+        cat.is_installed = installed_set.contains(&cat.id);
+    }
+
+    {
+        let mut cache = state.account.sticker_cache.lock().await;
+        cache.ensure_epoch(epoch);
+        for cat in &categories {
+            cache.category_by_id.insert(cat.id, cat.clone());
+        }
+        cache.categories = Some((std::time::Instant::now(), categories.clone()));
+    }
+
+    Ok(categories)
+}
+
+#[tauri::command]
+pub(crate) async fn sticker_category_detail(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    cate_id: i64,
+) -> Result<StickerPackDetailDto, String> {
+    if cate_id <= 0 {
+        return Err("Mã bộ sticker không hợp lệ".into());
+    }
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    let installed_cates = match load_personalized_ids_cached(&app, &state, &sess_snapshot, false)
+        .await
+    {
+        Ok((_, cates)) => cates,
+        Err(err) if err.contains("Phiên đăng nhập đã hết hạn") => return Err(err),
+        Err(_) => Vec::new(),
+    };
+    let installed_set: HashSet<i64> = installed_cates.into_iter().collect();
+    load_pack_detail_inner(&app, &state, &sess_snapshot, cate_id, &installed_set).await
+}
+
+#[tauri::command]
+pub(crate) async fn sticker_detail_get(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    sticker_id: i64,
+) -> Result<messaging::StickerItem, String> {
+    if sticker_id <= 0 {
+        return Err("Mã sticker không hợp lệ".into());
+    }
+    let epoch = state.account.current_epoch();
+
+    // 1. RAM cache hit
+    {
+        let mut cache = state.account.sticker_cache.lock().await;
+        cache.ensure_epoch(epoch);
+        if let Some(hit) = cache.sticker_details.get(&sticker_id) {
+            return Ok(hit.clone());
+        }
+    }
+
+    // 2. Encrypted SQLite `main.sticker_cache` hit
+    {
+        let reader = state.account.store_reader.read().await.clone();
+        if let Ok(Some(hit)) = reader.get_cached_sticker(sticker_id) {
+            let mut cache = state.account.sticker_cache.lock().await;
+            cache.ensure_epoch(epoch);
+            cache.sticker_details.insert(sticker_id, hit.clone());
+            return Ok(hit);
+        }
+    }
+
+    // 3. Remote fetch (`GET /api/message/sticker/sticker_detail`, `11279`)
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    if sess_snapshot.is_authenticated() {
+        match stickers::fetch_sticker_detail_full(&sess_snapshot, sticker_id).await {
+            Ok(item) => {
+                {
+                    let store = state.store.lock().await;
+                    let _ = store.upsert_cached_sticker(&item);
+                }
+                let mut cache = state.account.sticker_cache.lock().await;
+                cache.ensure_epoch(epoch);
+                cache.sticker_details.insert(sticker_id, item.clone());
+                return Ok(item);
+            }
+            Err(err) => {
+                if let Some(reason) = handle_sticker_session_expired(&app, &state, &err).await {
+                    return Err(reason);
+                }
+                // Graceful static fallback when offline or deleted sticker
+            }
+        }
+    }
+
+    let sid_u64 = sticker_id as u64;
+    let url = sticker_image_url(sid_u64, 0)
+        .ok_or_else(|| format!("Không tìm thấy sticker #{sticker_id}"))?;
+    Ok(messaging::StickerItem {
+        id: sid_u64,
+        cate_id: 0,
+        sticker_type: 1,
+        url,
+        ..Default::default()
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn sticker_personalized_list(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force_refresh: Option<bool>,
+) -> Result<StickerPersonalizedStateDto, String> {
+    let force = force_refresh.unwrap_or(false);
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    let (version, sticker_cates) =
+        load_personalized_ids_cached(&app, &state, &sess_snapshot, force).await?;
+    hydrate_personalized_state(&app, &state, &sess_snapshot, version, sticker_cates).await
+}
+
+#[tauri::command]
+pub(crate) async fn sticker_personalized_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    sticker_cates: Vec<i64>,
+) -> Result<StickerPersonalizedStateDto, String> {
+    let mut clean_cates: Vec<i64> = Vec::with_capacity(sticker_cates.len());
+    for cid in sticker_cates {
+        if cid > 0 && !clean_cates.contains(&cid) {
+            clean_cates.push(cid);
+        }
+    }
+    let epoch = state.account.current_epoch();
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+
+    let (new_version, confirmed_cates) = if sess_snapshot.is_authenticated() {
+        let cur_ver = match load_personalized_ids_cached(&app, &state, &sess_snapshot, false).await {
+            Ok((v, _)) => v,
+            Err(err) if err.contains("Phiên đăng nhập đã hết hạn") => return Err(err),
+            Err(_) => 0,
+        };
+        let effective_ver = if cur_ver > 0 {
+            cur_ver
+        } else {
+            match stickers::fetch_personalized_sticker_list(&sess_snapshot).await {
+                Ok((v, _)) => v,
+                Err(err) => {
+                    if let Some(reason) = handle_sticker_session_expired(&app, &state, &err).await {
+                        return Err(reason);
+                    }
+                    0
+                }
+            }
+        };
+        match stickers::update_personalized_sticker_list(&sess_snapshot, effective_ver, &clean_cates)
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(reason) = handle_sticker_session_expired(&app, &state, &err).await {
+                    return Err(reason);
+                }
+                return Err(err.to_string());
+            }
+        }
+    } else {
+        let (cur_ver, _) = {
+            let store = state.store.lock().await;
+            store.get_sticker_personalized_meta().unwrap_or_default()
+        };
+        (cur_ver.saturating_add(1), clean_cates)
+    };
+
+    {
+        let store = state.store.lock().await;
+        let _ = store.set_sticker_personalized_meta(new_version, &confirmed_cates);
+    }
+    {
+        let mut cache = state.account.sticker_cache.lock().await;
+        cache.ensure_epoch(epoch);
+        cache.personalized = Some((
+            std::time::Instant::now(),
+            new_version,
+            confirmed_cates.clone(),
+        ));
+        cache.update_installed_flags(&confirmed_cates);
+    }
+
+    let _ = app.emit(
+        "core://stickers-synced",
+        serde_json::json!({
+            "version": new_version,
+            "sticker_cates": confirmed_cates,
+        }),
+    );
+
+    hydrate_personalized_state(&app, &state, &sess_snapshot, new_version, confirmed_cates).await
 }
 
 #[tauri::command]

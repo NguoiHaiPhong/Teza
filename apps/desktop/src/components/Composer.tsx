@@ -15,6 +15,7 @@ import type {
   QuickMessageItemDto,
   ShareFileLimitsDto,
   StickerItem,
+  StickerPackDetailDto,
   TextStyleSpanDto,
   ThreadMemberDto,
   UploadProgressEntry,
@@ -98,10 +99,12 @@ import {
   validateFileAgainstLimits,
 } from "../utils/uploadLimits";
 import type { DraftTranslateLabels } from "./DraftTranslateBar";
+import { AnimatedSticker } from "./AnimatedSticker";
 import { RelayImage } from "./RelayImage";
 import { EmojiGlyph, RetroEmoticon } from "./RetroEmoticon";
 import { ThreadAvatar } from "./ThreadAvatar";
 import type { VoiceRecorderLabels, VoiceRecordingResult } from "./VoiceRecorderBar";
+import { seedStickerDetailCache } from "../utils/stickerCache";
 
 const VoiceRecorderBar = lazy(() =>
   import("./VoiceRecorderBar").then((m) => ({ default: m.VoiceRecorderBar })),
@@ -212,6 +215,7 @@ interface Props {
   onCancelUpload?: (uploadId: string) => void;
   mentionMembers?: ThreadMemberDto[];
   onSendSticker?: (sticker: StickerItem) => Promise<unknown>;
+  onOpenStickerStore?: (cateId?: number | null) => void;
   onSendGif?: (gif: GifItem) => Promise<unknown>;
   onSendVoice?: (res: VoiceRecordingResult) => Promise<void>;
   onCancelReply: () => void;
@@ -291,6 +295,7 @@ export function Composer({
   onCancelUpload,
   mentionMembers = [],
   onSendSticker,
+  onOpenStickerStore,
   onSendGif,
   onSendVoice,
   onCancelReply,
@@ -550,6 +555,9 @@ export function Composer({
   const [stickersLoading, setStickersLoading] = useState(false);
   const [stickerQuery, setStickerQuery] = useState("");
   const [stickerCategory, setStickerCategory] = useState<(typeof STICKER_CATEGORY_TABS)[number]>("Tất cả");
+  const [installedStickerPacks, setInstalledStickerPacks] = useState<StickerPackDetailDto[]>([]);
+  const [installedPacksLoaded, setInstalledPacksLoaded] = useState(false);
+  const [activeStickerPackId, setActiveStickerPackId] = useState<number | "default">("default");
   const [searchedStickers, setSearchedStickers] = useState<StickerItem[] | null>(null);
   const [stickersSearching, setStickersSearching] = useState(false);
   const [gifs, setGifs] = useState<GifItem[] | null>(null);
@@ -1405,6 +1413,7 @@ export function Composer({
       .listStickers()
       .then((list) => {
         if (!cancelled) {
+          seedStickerDetailCache(list);
           setStickers(list);
           setStickersLoading(false);
         }
@@ -1422,6 +1431,61 @@ export function Composer({
     };
   }, [emojiOpen, pickerMode, stickers, onSendSticker, onError]);
 
+  const refreshInstalledStickerPacks = useCallback(
+    async (forceRefresh = false) => {
+      if (!onSendSticker) return;
+      try {
+        const state = await bridge.stickerPersonalizedList(forceRefresh);
+        const packs = Array.isArray(state.installed_packs) ? state.installed_packs : [];
+        for (const pack of packs) {
+          seedStickerDetailCache(pack.stickers, { hydrated: true });
+        }
+        setInstalledStickerPacks(packs);
+        setInstalledPacksLoaded(true);
+        setActiveStickerPackId((cur) => {
+          if (cur === "default") return cur;
+          return packs.some((p) => p.category.id === cur) ? cur : "default";
+        });
+      } catch {
+        setInstalledPacksLoaded(true);
+      }
+    },
+    [onSendSticker],
+  );
+
+  useEffect(() => {
+    if (!emojiOpen || pickerMode !== "sticker" || installedPacksLoaded || !onSendSticker) return;
+    void refreshInstalledStickerPacks(false);
+  }, [emojiOpen, pickerMode, installedPacksLoaded, onSendSticker, refreshInstalledStickerPacks]);
+
+  useEffect(() => {
+    if (!onSendSticker) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const onLocalSync = () => {
+      if (!disposed) {
+        void refreshInstalledStickerPacks(false);
+      }
+    };
+    window.addEventListener("teza:stickers-updated", onLocalSync);
+    void bridge
+      .onStickersSynced(() => {
+        if (!disposed) {
+          void refreshInstalledStickerPacks(false);
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      window.removeEventListener("teza:stickers-updated", onLocalSync);
+      unlisten?.();
+    };
+  }, [onSendSticker, refreshInstalledStickerPacks]);
+
   useEffect(() => {
     if (!emojiOpen || pickerMode !== "sticker" || !onSendSticker) return;
     const trimmed = stickerQuery.trim();
@@ -1437,6 +1501,7 @@ export function Composer({
         .searchStickers(trimmed)
         .then((list) => {
           if (!cancelled) {
+            seedStickerDetailCache(list);
             setSearchedStickers(list);
             setStickersSearching(false);
           }
@@ -1534,12 +1599,21 @@ export function Composer({
     return activeEmojiCategory ? activeEmojiCategory.items.map((item) => item.emoji) : [];
   }, [emojiQuery, emojiTab, recentEmojis, activeEmojiCategory]);
 
+  const activeInstalledPack = useMemo(
+    () =>
+      activeStickerPackId === "default"
+        ? null
+        : installedStickerPacks.find((p) => p.category.id === activeStickerPackId) ?? null,
+    [activeStickerPackId, installedStickerPacks],
+  );
+
   const visibleStickers = useMemo(() => {
     if (stickerQuery.trim()) return searchedStickers ?? [];
+    if (activeInstalledPack) return activeInstalledPack.stickers;
     if (!stickers) return [];
     if (stickerCategory === "Tất cả") return stickers;
     return stickers.filter((s) => (s.category ?? "Mặc định") === stickerCategory);
-  }, [stickerQuery, searchedStickers, stickers, stickerCategory]);
+  }, [stickerQuery, searchedStickers, activeInstalledPack, stickers, stickerCategory]);
 
   const visibleGifs = useMemo(() => {
     if (gifQuery.trim()) return searchedGifs ?? [];
@@ -4617,13 +4691,12 @@ export function Composer({
                   onClick={() => handleSendSuggestedSticker(s)}
                   className="hover-surface flex h-14 w-14 shrink-0 items-center justify-center rounded-xl p-1 transition hover:scale-110"
                 >
-                  <RelayImage
-                    src={s.url}
+                  <AnimatedSticker
+                    sticker={s}
+                    size={48}
+                    autoPlay={false}
+                    maxLoops={3}
                     alt={`Sticker ${s.id}`}
-                    loading="lazy"
-                    decoding="async"
-                    referrerPolicy="no-referrer"
-                    className="h-12 w-12 object-contain"
                   />
                 </button>
               ))}
@@ -4945,7 +5018,7 @@ export function Composer({
                   })}
                 </div>
 
-                {!stickerQuery.trim() && (
+                {!stickerQuery.trim() && activeStickerPackId === "default" && (
                   <div className="mb-2 flex gap-1 overflow-x-auto pb-0.5">
                     {STICKER_CATEGORY_TABS.map((cat) => {
                       const active = stickerCategory === cat;
@@ -4967,7 +5040,30 @@ export function Composer({
                   </div>
                 )}
 
-                {(stickerQuery.trim() ? stickersSearching : stickersLoading) ? (
+                {!stickerQuery.trim() && activeInstalledPack && (
+                  <div className="mb-2 flex items-center justify-between gap-2 px-0.5">
+                    <span className="truncate text-[11.5px] font-semibold">
+                      {activeInstalledPack.category.name}
+                    </span>
+                    {onOpenStickerStore && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          closeEmojiPicker();
+                          onOpenStickerStore(activeInstalledPack.category.id);
+                        }}
+                        className="shrink-0 text-[11px] font-medium hover:underline"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        {t("stickerViewPackMenu")}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {(stickerQuery.trim()
+                  ? stickersSearching
+                  : activeStickerPackId === "default" && stickersLoading) ? (
                   <div
                     className="flex h-48 items-center justify-center gap-2 text-xs"
                     style={{ color: "var(--text-secondary)" }}
@@ -4983,7 +5079,7 @@ export function Composer({
                     {stickerQuery.trim() ? t("noStickerFound") : t("noStickersAvailable")}
                   </div>
                 ) : (
-                  <div className="grid max-h-60 grid-cols-4 gap-2 overflow-y-auto pr-1">
+                  <div className="grid max-h-56 grid-cols-4 gap-2 overflow-y-auto pr-1">
                     {visibleStickers.map((s, idx) => (
                       <button
                         key={`${s.cate_id}-${s.id}-${idx}`}
@@ -5002,18 +5098,110 @@ export function Composer({
                         }}
                         className="hover-surface flex items-center justify-center rounded-xl p-1.5 transition hover:scale-105"
                       >
-                        <RelayImage
-                          src={s.url}
+                        <AnimatedSticker
+                          sticker={s}
+                          size={56}
+                          autoPlay={false}
+                          maxLoops={3}
                           alt={`Sticker ${s.id}`}
-                          loading="lazy"
-                          decoding="async"
-                          referrerPolicy="no-referrer"
-                          className="h-14 w-14 object-contain"
                         />
                       </button>
                     ))}
                   </div>
                 )}
+
+                {/* Installed sticker packs horizontal icon rail + Store "+" button */}
+                <div
+                  data-testid="composer-sticker-pack-rail"
+                  className="mt-2 flex items-center gap-1 border-t pt-2"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto pb-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStickerQuery("");
+                        setActiveStickerPackId("default");
+                      }}
+                      title={t("stickerPackRailRecent")}
+                      aria-label={t("stickerPackRailRecent")}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition"
+                      style={{
+                        background:
+                          activeStickerPackId === "default" && !stickerQuery.trim()
+                            ? "var(--accent-soft)"
+                            : "transparent",
+                        color:
+                          activeStickerPackId === "default" && !stickerQuery.trim()
+                            ? "var(--accent)"
+                            : "var(--text-secondary)",
+                      }}
+                    >
+                      <Clock className="h-4 w-4" />
+                    </button>
+                    {installedStickerPacks.map((pack) => {
+                      const active =
+                        !stickerQuery.trim() && activeStickerPackId === pack.category.id;
+                      const iconSrc =
+                        pack.category.icon_url ||
+                        pack.category.icon_preview ||
+                        pack.stickers[0]?.url ||
+                        "";
+                      return (
+                        <button
+                          key={pack.category.id}
+                          type="button"
+                          onClick={() => {
+                            setStickerQuery("");
+                            setActiveStickerPackId(pack.category.id);
+                          }}
+                          title={pack.category.name}
+                          aria-label={pack.category.name}
+                          className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg p-1 transition"
+                          style={{
+                            background: active ? "var(--accent-soft)" : "transparent",
+                            boxShadow: active ? "inset 0 0 0 1px var(--accent)" : undefined,
+                          }}
+                        >
+                          {iconSrc ? (
+                            <RelayImage
+                              src={iconSrc}
+                              alt={pack.category.name}
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                              className="h-6 w-6 object-contain"
+                            />
+                          ) : (
+                            <Sparkles
+                              className="h-3.5 w-3.5"
+                              style={{ color: "var(--accent)" }}
+                            />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {onOpenStickerStore && (
+                    <button
+                      type="button"
+                      data-testid="composer-open-sticker-store-btn"
+                      onClick={() => {
+                        closeEmojiPicker();
+                        onOpenStickerStore(null);
+                      }}
+                      title={t("stickerStoreOpenBtnTitle")}
+                      aria-label={t("stickerStoreOpenBtnTitle")}
+                      className="hover-surface flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition"
+                      style={{
+                        background: "var(--bg-surface)",
+                        color: "var(--accent)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <Plus className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
               </>
             ) : (
               <>

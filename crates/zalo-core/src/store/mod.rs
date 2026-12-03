@@ -13,6 +13,7 @@ mod miniapps;
 mod quick_messages;
 mod schedules;
 mod schema;
+mod stickers;
 mod threads;
 #[cfg(test)]
 mod tests;

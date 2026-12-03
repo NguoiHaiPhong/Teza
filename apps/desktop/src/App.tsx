@@ -33,6 +33,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Cloud,
   Copy,
   Download,
   ExternalLink,
@@ -354,6 +355,7 @@ import {
   type WebAppItem,
   type WebAppsConfig,
 } from "./utils/webApps";
+import { collectDownloadableBatchItems } from "./utils/batchSelect";
 import type {
   AccountProfile,
   AiApprovalDecision,
@@ -364,6 +366,7 @@ import type {
   AntigravityInstallProgressDto,
   ZeroClawInstallProgressDto,
   AppUpdateInfo,
+  BatchSaveFileItemInput,
   BuiltInRailFolderId,
   CallDevicesDto,
   CallEventEnvelopeDto,
@@ -525,6 +528,9 @@ const ScreenshotEditorModal = lazy(() =>
 );
 const SettingsModal = lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })),
+);
+const StickerStoreModal = lazy(() =>
+  import("./components/StickerStoreModal").then((m) => ({ default: m.StickerStoreModal })),
 );
 const TranslateSettingsModal = lazy(() =>
   import("./components/TranslateSettingsModal").then((m) => ({
@@ -917,6 +923,14 @@ export default function App() {
   const [quickMessages, setQuickMessages] = useState<QuickMessageItemDto[]>([]);
   const [quickMessagesLoading, setQuickMessagesLoading] = useState(false);
   const [quickMessagesModalOpen, setQuickMessagesModalOpen] = useState(false);
+  const [stickerStoreOpen, setStickerStoreOpen] = useState(false);
+  const [stickerStoreInitialCateId, setStickerStoreInitialCateId] = useState<number | null>(null);
+  const [batchDownloadProgress, setBatchDownloadProgress] = useState<{
+    done: number;
+    total: number;
+    file_name: string;
+  } | null>(null);
+  const [savingToCloud, setSavingToCloud] = useState(false);
   const [threadTtlSavingId, setThreadTtlSavingId] = useState<string | null>(null);
   const drawerTtlSectionRef = useRef<HTMLDivElement | null>(null);
   const [railDisplayMode, setRailDisplayMode] = useState<RailDisplayMode>(() => {
@@ -1291,6 +1305,7 @@ export default function App() {
       navDrawerOpen ||
       folderModalOpen ||
       quickMessagesModalOpen ||
+      stickerStoreOpen ||
       quickSearchOpen ||
       findUserOpen ||
       friendRequestsOpen ||
@@ -2810,6 +2825,10 @@ export default function App() {
     setQuickMessages([]);
     setQuickMessagesLoading(false);
     setQuickMessagesModalOpen(false);
+    setStickerStoreOpen(false);
+    setStickerStoreInitialCateId(null);
+    setBatchDownloadProgress(null);
+    setSavingToCloud(false);
     setThreadTtlSavingId(null);
     setShowScrollDown(false);
     setUnreadBelow(0);
@@ -7634,6 +7653,7 @@ export default function App() {
       settingsOpen ||
       folderModalOpen ||
       quickMessagesModalOpen ||
+      stickerStoreOpen ||
       quickSearchOpen ||
       findUserOpen ||
       friendRequestsOpen ||
@@ -9757,6 +9777,127 @@ export default function App() {
       showError(err);
     }
   }, [selectedMsgIds, showError, refreshPinnedMessages]);
+
+  const handleOpenStickerStore = useCallback((cateId?: number | null) => {
+    setStickerStoreInitialCateId(cateId && cateId > 0 ? cateId : null);
+    setStickerStoreOpen(true);
+  }, []);
+
+  const handleOpenStickerPack = useCallback((cateId: number) => {
+    if (cateId > 0) {
+      setStickerStoreInitialCateId(cateId);
+      setStickerStoreOpen(true);
+    }
+  }, []);
+
+  const handleBatchDownloadSelected = useCallback(
+    async (items: BatchSaveFileItemInput[]) => {
+      if (items.length === 0 || batchDownloadProgress !== null) return;
+      setBatchDownloadProgress({ done: 0, total: items.length, file_name: items[0]?.file_name ?? "" });
+      let unlisten: (() => void) | undefined;
+      try {
+        unlisten = await bridge
+          .onBatchSaveProgress((ev) => {
+            setBatchDownloadProgress(ev);
+          })
+          .catch(() => undefined);
+        const result = await bridge.saveRemoteFilesBatch(items);
+        if (result.cancelled) {
+          return;
+        }
+        setSelectMode(false);
+        setSelectedMsgIds(new Set());
+        const revealTarget = result.saved_paths[result.saved_paths.length - 1] || "";
+        const openFolderAction =
+          result.saved_count > 0 && revealTarget
+            ? {
+                label: tRef.current("batchDownloadOpenFolderBtn"),
+                onClick: () => {
+                  void bridge.revealSavedFile(revealTarget).catch(showError);
+                },
+              }
+            : undefined;
+        if (result.saved_count > 0 && result.failed_count === 0) {
+          showSocialNotice(
+            tRef.current("batchDownloadSuccessToast", { saved: result.saved_count }),
+            "success",
+            openFolderAction,
+          );
+        } else if (result.saved_count > 0) {
+          showSocialNotice(
+            tRef.current("batchDownloadPartialToast", {
+              saved: result.saved_count,
+              failed: result.failed_count,
+            }),
+            "warn",
+            openFolderAction,
+          );
+        } else {
+          showSocialNotice(
+            tRef.current("batchDownloadFailedToast", {
+              failed: Math.max(1, result.failed_count),
+            }),
+            "error",
+          );
+        }
+      } catch (err) {
+        showError(err);
+      } finally {
+        unlisten?.();
+        setBatchDownloadProgress(null);
+      }
+    },
+    [batchDownloadProgress, showError, showSocialNotice],
+  );
+
+  const handleSaveSelectedToCloud = useCallback(
+    async (msgs: MessageDto[]) => {
+      if (msgs.length === 0 || savingToCloud) return;
+      const cloudThread = threads.find((th) => th.kind === "cloud");
+      if (!cloudThread) {
+        showSocialNotice(tRef.current("saveToCloudNotFoundError"), "error");
+        return;
+      }
+      setSavingToCloud(true);
+      try {
+        let savedCount = 0;
+        let lastErr: unknown = null;
+        for (const msg of msgs) {
+          if (msg.is_recalled || msg.send_status) continue;
+          const srcTid = msg.thread_id || selectedIdRef.current || selectedId || "";
+          try {
+            const sent = await bridge.forwardMessage(srcTid, msg.msg_id, cloudThread.id, {
+              text: msg.text,
+              msgType: msg.msg_type,
+              attachmentUrl: msg.attachment_url,
+              attachmentName: msg.attachment_name,
+            });
+            savedCount += 1;
+            setThreads((prev) => bumpThreadList(prev, sent, false));
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+        if (savedCount === 0) {
+          throw lastErr ?? new Error(tRef.current("saveToCloudNotFoundError"));
+        }
+        setSelectMode(false);
+        setSelectedMsgIds(new Set());
+        showSocialNotice(
+          tRef.current("saveToCloudSuccessToast", { count: savedCount }),
+          "success",
+        );
+        if (lastErr && savedCount < msgs.length) {
+          showError(lastErr);
+        }
+      } catch (err) {
+        showError(err);
+      } finally {
+        setSavingToCloud(false);
+      }
+    },
+    [savingToCloud, threads, selectedId, showError, showSocialNotice],
+  );
 
   const handleVotePoll = useCallback(
     async (msg: MessageDto, optionIds: number[]): Promise<boolean | string> => {
@@ -12384,12 +12525,14 @@ export default function App() {
             blockedStickerMode={blockedStickersCfg.mode}
             onBlockSticker={handleBlockSticker}
             onUnblockSticker={handleUnblockSticker}
+            onOpenStickerPack={handleOpenStickerPack}
           />
         </>
       );
     },
     [
       activeThread,
+      handleOpenStickerPack,
       openDatePickerForTs,
       t,
       lang,
@@ -15104,6 +15247,8 @@ export default function App() {
               onBlockSticker={handleBlockSticker}
               onRtfExpandedChange={setThreadRtfModalOpen}
               onUnblockSticker={handleUnblockSticker}
+              onOpenStickerPack={handleOpenStickerPack}
+              onOpenStickerStore={handleOpenStickerStore}
               onError={showError}
             />
             </Suspense>
@@ -16063,14 +16208,75 @@ export default function App() {
                 <div className="text-[14px] font-medium">
                   {t("selectedMessagesCount", { count: selectedMsgIds.size })}
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {(() => {
                     const copyableList = messages.filter(
                       (x) => selectedMsgIds.has(x.msg_id) && !x.is_recalled,
                     );
                     const forwardableList = copyableList.filter((x) => !x.send_status);
+                    const downloadableItems = collectDownloadableBatchItems(copyableList);
+                    const batchBusy = batchDownloadProgress !== null;
                     return (
                       <>
+                        <button
+                          type="button"
+                          data-testid="select-mode-download-btn"
+                          disabled={downloadableItems.length === 0 || batchBusy}
+                          onClick={() => void handleBatchDownloadSelected(downloadableItems)}
+                          className="hover-surface flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13.5px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45"
+                          style={{
+                            background: "var(--bg-surface)",
+                            color: "var(--text-primary)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {batchBusy ? (
+                            <>
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                              <span>
+                                {t("batchDownloadingProgress", {
+                                  done: batchDownloadProgress.done,
+                                  total: batchDownloadProgress.total,
+                                })}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <Download className="h-4 w-4" />
+                              <span>
+                                {t("batchDownloadSelectedBtn", {
+                                  count: downloadableItems.length,
+                                })}
+                              </span>
+                            </>
+                          )}
+                        </button>
+                        {activeThread.kind !== "cloud" && (
+                          <button
+                            type="button"
+                            data-testid="select-mode-save-cloud-btn"
+                            disabled={forwardableList.length === 0 || savingToCloud}
+                            onClick={() => void handleSaveSelectedToCloud(forwardableList)}
+                            className="hover-surface flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13.5px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45"
+                            style={{
+                              background: "var(--bg-surface)",
+                              color: "var(--accent)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            {savingToCloud ? (
+                              <>
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                                <span>{t("savingToCloudBtn")}</span>
+                              </>
+                            ) : (
+                              <>
+                                <Cloud className="h-4 w-4" />
+                                <span>{t("saveToCloudSelectedBtn")}</span>
+                              </>
+                            )}
+                          </button>
+                        )}
                         <button
                           type="button"
                           data-testid="select-mode-copy-btn"
@@ -16160,6 +16366,7 @@ export default function App() {
                 onCancelUpload={handleCancelUpload}
                 mentionMembers={composerMentionMembers}
                 onSendSticker={handleSendSticker}
+                onOpenStickerStore={handleOpenStickerStore}
                 onSendGif={handleSendGif}
                 onSendVoice={handleSendVoice}
                 onCancelReply={() => setReplyTo(null)}
@@ -18172,6 +18379,24 @@ export default function App() {
             onItemsChange={setQuickMessages}
             onSelectInsert={activeThread ? handleInsertQuickMessageFromModal : undefined}
             onClose={() => setQuickMessagesModalOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {stickerStoreOpen && !effectiveLocked && (
+        <Suspense fallback={null}>
+          <StickerStoreModal
+            open={stickerStoreOpen}
+            initialCateId={stickerStoreInitialCateId}
+            onClose={() => {
+              setStickerStoreOpen(false);
+              setStickerStoreInitialCateId(null);
+            }}
+            onSendSticker={
+              activeThread ? (sticker) => void handleSendSticker(sticker) : undefined
+            }
+            onShowNotice={showSocialNotice}
+            onError={showError}
           />
         </Suspense>
       )}

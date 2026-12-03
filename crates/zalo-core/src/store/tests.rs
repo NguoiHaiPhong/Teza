@@ -12807,3 +12807,169 @@ fn fast_path_startup_migrates_pre_phase3_v5_db_cleanly() {
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase4_special_card_upsert_upgrades_placeholder_rows_and_preserves_location_payload() {
+    let dir = phase3_temp_dir("phase4_special_card_upgrade");
+    let db_path = dir.join("history.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    // 1. Existing placeholder row previously stored as "[Tin nhắn]" with empty attachment_name
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "oa-upg-1".into(),
+            thread_id: "oa-thread".into(),
+            sender_id: "oa-1".into(),
+            sender_name: "Official Account".into(),
+            text: "[Tin nhắn]".into(),
+            msg_type: "chat.list.action".into(),
+            ts: 1_765_200_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Incoming upgraded row with rich teza-oa: JSON + title + thumb_url
+    let oa_att = r#"teza-oa:{"items":[{"item_type":"l.a.header.full","title":"Ưu đãi mới","description":"Chi tiết","thumb":"https://f10-zpc.zdn.vn/oa.jpg","href":"https://zalo.me/oa","action":"oa.open.url"}]}"#;
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "oa-upg-1".into(),
+            thread_id: "oa-thread".into(),
+            sender_id: "oa-1".into(),
+            sender_name: "Official Account".into(),
+            text: "Ưu đãi mới".into(),
+            msg_type: "chat.list.action".into(),
+            ts: 1_765_200_000_000,
+            attachment_name: Some(oa_att.into()),
+            thumb_url: Some("https://f10-zpc.zdn.vn/oa.jpg".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let upgraded = store.get_message("oa-thread", "oa-upg-1").unwrap().unwrap();
+    assert_eq!(upgraded.text, "Ưu đãi mới");
+    assert_eq!(upgraded.attachment_name.as_deref(), Some(oa_att));
+    assert_eq!(
+        upgraded.thumb_url.as_deref(),
+        Some("https://f10-zpc.zdn.vn/oa.jpg")
+    );
+
+    // Subsequent sparse placeholder sync must NOT downgrade the upgraded card
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "oa-upg-1".into(),
+            thread_id: "oa-thread".into(),
+            sender_id: "oa-1".into(),
+            sender_name: "Official Account".into(),
+            text: "[Tin nhắn]".into(),
+            msg_type: "chat.list.action".into(),
+            ts: 1_765_200_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+    let kept = store.get_message("oa-thread", "oa-upg-1").unwrap().unwrap();
+    assert_eq!(kept.text, "Ưu đãi mới");
+    assert_eq!(kept.attachment_name.as_deref(), Some(oa_att));
+
+    // 2. chat.location.new with attachment_url = None must upgrade & keep teza-location: across conflict
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "loc-upg-1".into(),
+            thread_id: "u55".into(),
+            sender_id: "u55".into(),
+            sender_name: "Peer".into(),
+            text: "[Vị trí]".into(),
+            msg_type: "chat.location.new".into(),
+            ts: 1_765_200_001_000,
+            ..Default::default()
+        })
+        .unwrap();
+    let loc_att = r#"teza-location:{"latitude":10.77,"longitude":106.7,"place_id":"p1","title":"Quận 1","description":"TP.HCM","thumb":"https://f10-zpc.zdn.vn/map.jpg","maps_url":"https://maps.google.com/maps?q=10.77,106.7&z=14"}"#;
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "loc-upg-1".into(),
+            thread_id: "u55".into(),
+            sender_id: "u55".into(),
+            sender_name: "Peer".into(),
+            text: "Quận 1".into(),
+            msg_type: "chat.location.new".into(),
+            ts: 1_765_200_001_000,
+            attachment_url: None,
+            attachment_name: Some(loc_att.into()),
+            thumb_url: Some("https://f10-zpc.zdn.vn/map.jpg".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let loc_row = store.get_message("u55", "loc-upg-1").unwrap().unwrap();
+    assert_eq!(loc_row.text, "Quận 1");
+    assert_eq!(loc_row.attachment_name.as_deref(), Some(loc_att));
+    assert_eq!(
+        loc_row.thumb_url.as_deref(),
+        Some("https://f10-zpc.zdn.vn/map.jpg")
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fast_path_startup_migrates_pre_phase4_v5_db_for_sticker_cache_cleanly() {
+    let dir = phase3_temp_dir("phase4_sticker_cache_migration");
+    let db_path = dir.join("history.db");
+
+    {
+        let store = MessageStore::open(&db_path).unwrap();
+        // Simulate a pre-Phase-4 v5 database: drop `main.sticker_cache` and remove Phase 4 sentinel.
+        store
+            .conn
+            .execute_batch(
+                "
+                DROP TABLE IF EXISTS main.sticker_cache;
+                DELETE FROM main.store_meta WHERE k = 'migrated_v5_phase4_sticker_cache_v1';
+                ",
+            )
+            .unwrap();
+    }
+
+    // Reopening via deferred-FTS startup path must detect missing `main.sticker_cache` and migrate cleanly
+    let mut reopened = MessageStore::open_deferred_fts(&db_path).unwrap();
+    let sample = crate::chat::messaging::StickerItem {
+        id: 50501,
+        cate_id: 10200,
+        sticker_type: 7,
+        url: "https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid=50501&size=130".into(),
+        category: String::new(),
+        sticker_sprite_url: "https://zalo-api.zadn.vn/api/emoticon/sprite?eid=50501".into(),
+        sticker_webp_url: "https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid=50501".into(),
+        total_frames: 12,
+        duration: 120,
+        fkey: 3,
+        ext: 2,
+    };
+    reopened
+        .upsert_cached_stickers_batch(std::slice::from_ref(&sample))
+        .unwrap();
+
+    let fetched = reopened.get_cached_sticker(50501).unwrap().unwrap();
+    assert_eq!(fetched.id, 50501);
+    assert_eq!(fetched.cate_id, 10200);
+    assert_eq!(fetched.total_frames, 12);
+    assert_eq!(fetched.duration, 120);
+    assert_eq!(fetched.fkey, 3);
+    assert_eq!(fetched.ext, 2);
+    assert_eq!(fetched.sticker_sprite_url, sample.sticker_sprite_url);
+
+    let by_cate = reopened.list_cached_stickers_by_cate(10200).unwrap();
+    assert_eq!(by_cate.len(), 1);
+    assert_eq!(by_cate[0].id, 50501);
+
+    reopened
+        .set_sticker_personalized_meta(9, &[10200, 10300])
+        .unwrap();
+    assert_eq!(
+        reopened.get_sticker_personalized_meta().unwrap(),
+        (9, vec![10200, 10300])
+    );
+
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
