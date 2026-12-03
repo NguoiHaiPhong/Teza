@@ -351,6 +351,7 @@ pub fn run() {
             commands::settings::clipboard_copy_rgba_image,
             commands::settings::clipboard_copy_rgba_image_b64,
             commands::settings::capture_screen,
+            commands::settings::capture_screen_region,
             commands::webapp::webapp_open,
             commands::webapp::webapp_set_bounds,
             commands::webapp::webapp_hide_all,

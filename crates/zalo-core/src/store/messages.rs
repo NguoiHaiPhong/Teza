@@ -6,10 +6,12 @@ use super::{
     fts_delete_row_in_tx, fts_upsert_row_in_tx, is_placeholder_thread_title, msg_aad, thread_aad,
     translation_aad, DbCipher, ImageDownloadContext, IncomingSeenMeta, MessageStore,
 };
-use crate::chat::parser::{canonicalize_reaction_emoji, clean_group_id, normalize_ts_ms};
+use crate::chat::parser::{
+    canonicalize_reaction_emoji, clean_group_id, format_thread_preview, normalize_ts_ms,
+};
 use crate::chat::{
-    strip_vi_accents, MessageDto, MessageMention, PollDto, QuoteRef, ReactionActorSummary,
-    ReactionSummary,
+    sanitize_text_styles, strip_vi_accents, MessageDto, MessageMention, PollDto, QuoteRef,
+    ReactionActorSummary, ReactionSummary, TextStyleSpanDto, ThreadDto,
 };
 use crate::translate::TranslationResult;
 
@@ -266,6 +268,219 @@ pub fn compute_message_index_mask(
 
 fn is_synthetic_poll_msg_id(msg_id: &str) -> bool {
     msg_id.starts_with("poll-") || msg_id.starts_with("local-poll-")
+}
+
+pub fn is_synthetic_reminder_msg_id(msg_id: &str) -> bool {
+    msg_id.starts_with("rem-") || msg_id.starts_with("local-rem-")
+}
+
+#[derive(Debug, Clone, Default)]
+struct ReminderPayloadMeta {
+    title: String,
+    start_time: i64,
+    repeat: i32,
+    reminder_id: String,
+    schedule_text: String,
+}
+
+fn normalize_reminder_title_for_dedupe(raw: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        let trimmed = s.trim_start_matches('⏰').trim();
+        let lowered = trimmed.to_lowercase();
+        if lowered.starts_with("nhắc hẹn:") {
+            s = trimmed["nhắc hẹn:".len()..].trim();
+        } else if lowered.starts_with("nhac hen:") {
+            s = trimmed["nhac hen:".len()..].trim();
+        } else if lowered.starts_with("reminder:") {
+            s = trimmed["reminder:".len()..].trim();
+        } else {
+            s = trimmed;
+            break;
+        }
+    }
+    let unquoted = s.trim_matches('"').trim_matches('\'').trim();
+    unquoted
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn is_generic_reminder_title(norm: &str) -> bool {
+    norm.is_empty()
+        || norm == "nhắc hẹn"
+        || norm == "nhac hen"
+        || norm == "[nhắc hẹn]"
+        || norm == "reminder"
+        || norm == "[reminder]"
+}
+
+fn parse_reminder_meta_from_message(msg: &MessageDto) -> ReminderPayloadMeta {
+    let mut out = ReminderPayloadMeta::default();
+    if let Some(raw_json) = msg
+        .attachment_name
+        .as_deref()
+        .and_then(|s| s.strip_prefix("teza-reminder:"))
+    {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) {
+            if let Some(obj) = val.as_object() {
+                if let Some(t) = obj.get("title").and_then(|v| v.as_str()) {
+                    out.title = t.trim().to_string();
+                }
+                if let Some(st) = obj
+                    .get("startTime")
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+                {
+                    out.start_time = if st > 0 { normalize_ts_ms(st) } else { 0 };
+                }
+                if let Some(rep) = obj
+                    .get("repeat")
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+                {
+                    out.repeat = rep as i32;
+                }
+                if let Some(rid) = obj.get("reminderId") {
+                    if let Some(s) = rid.as_str() {
+                        out.reminder_id = s.trim().to_string();
+                    } else if let Some(n) = rid.as_i64() {
+                        out.reminder_id = n.to_string();
+                    }
+                }
+                if let Some(sched) = obj.get("scheduleText").and_then(|v| v.as_str()) {
+                    out.schedule_text = sched.trim().to_string();
+                }
+            }
+        }
+    }
+    if out.title.is_empty() {
+        let fallback = msg.text.trim();
+        if !fallback.is_empty() {
+            let norm = normalize_reminder_title_for_dedupe(fallback);
+            if !is_generic_reminder_title(&norm) {
+                let cleaned = fallback
+                    .trim_start_matches("Nhắc hẹn:")
+                    .trim_start_matches("nhắc hẹn:")
+                    .trim_start_matches('⏰')
+                    .trim();
+                out.title = cleaned.to_string();
+            }
+        }
+    }
+    if out.reminder_id.is_empty() {
+        if let Some(rest) = msg.msg_id.strip_prefix("rem-") {
+            let trimmed = rest.trim();
+            // Ignore fallback epoch-ms IDs like `rem-1764680000000` (13 digits starting with '1').
+            let looks_like_epoch_ms = trimmed.len() == 13
+                && trimmed.starts_with('1')
+                && trimmed.chars().all(|c| c.is_ascii_digit());
+            if !trimmed.is_empty() && !looks_like_epoch_ms {
+                out.reminder_id = trimmed.to_string();
+            }
+        }
+    }
+    out
+}
+
+fn reminders_match_for_dedupe(syn: &MessageDto, real: &MessageDto) -> bool {
+    let syn_meta = parse_reminder_meta_from_message(syn);
+    let real_meta = parse_reminder_meta_from_message(real);
+
+    if !syn_meta.reminder_id.is_empty() && !real_meta.reminder_id.is_empty() {
+        return syn_meta.reminder_id == real_meta.reminder_id;
+    }
+
+    let ts_delta = (normalize_ts_ms(real.ts) - normalize_ts_ms(syn.ts)).abs();
+    if ts_delta > 180_000 {
+        return false;
+    }
+
+    if syn_meta.start_time > 0
+        && real_meta.start_time > 0
+        && (syn_meta.start_time - real_meta.start_time).abs() > 60_000
+    {
+        return false;
+    }
+
+    let syn_title = normalize_reminder_title_for_dedupe(&syn_meta.title);
+    let real_title = normalize_reminder_title_for_dedupe(&real_meta.title);
+    if !is_generic_reminder_title(&syn_title) && !is_generic_reminder_title(&real_title) {
+        if syn_title == real_title {
+            return true;
+        }
+        // Some Zalo reminder notifications wrap title in extra text (e.g. `"Bạn đã tạo nhắc hẹn: <title>"`).
+        if ts_delta <= 30_000 && (real_title.contains(&syn_title) || syn_title.contains(&real_title))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    // If real ecard carries generic title, match only within a tight 15s echo window.
+    if ts_delta <= 15_000 && !is_generic_reminder_title(&syn_title) {
+        let sched_norm = normalize_reminder_title_for_dedupe(&real_meta.schedule_text);
+        if sched_norm.contains(&syn_title) || is_generic_reminder_title(&real_title) {
+            return true;
+        }
+    }
+    false
+}
+
+fn merge_reminder_meta_into_target(target: &mut MessageDto, donor: &MessageDto) {
+    let target_meta = parse_reminder_meta_from_message(target);
+    let donor_meta = parse_reminder_meta_from_message(donor);
+
+    let target_norm = normalize_reminder_title_for_dedupe(&target_meta.title);
+    let donor_norm = normalize_reminder_title_for_dedupe(&donor_meta.title);
+    let title = if !is_generic_reminder_title(&target_norm) {
+        target_meta.title
+    } else if !is_generic_reminder_title(&donor_norm) {
+        donor_meta.title
+    } else if !target_meta.title.is_empty() {
+        target_meta.title
+    } else if !donor_meta.title.is_empty() {
+        donor_meta.title
+    } else {
+        "Nhắc hẹn".to_string()
+    };
+
+    let start_time = if target_meta.start_time > 0 {
+        target_meta.start_time
+    } else {
+        donor_meta.start_time
+    };
+    let repeat = if target_meta.repeat > 0 {
+        target_meta.repeat
+    } else {
+        donor_meta.repeat
+    };
+    let reminder_id = if !target_meta.reminder_id.is_empty() {
+        target_meta.reminder_id
+    } else {
+        donor_meta.reminder_id
+    };
+    let schedule_text = if !target_meta.schedule_text.is_empty() {
+        target_meta.schedule_text
+    } else {
+        donor_meta.schedule_text
+    };
+
+    let mut meta_obj = serde_json::json!({
+        "title": title,
+        "startTime": start_time,
+        "repeat": repeat,
+        "reminderId": reminder_id,
+    });
+    if !schedule_text.is_empty() {
+        meta_obj["scheduleText"] = serde_json::Value::String(schedule_text);
+    }
+
+    target.msg_type = "chat.reminder".to_string();
+    target.attachment_url = None;
+    target.attachment_name = Some(format!("teza-reminder:{meta_obj}"));
+    if target.text.trim().is_empty() || is_generic_reminder_title(&normalize_reminder_title_for_dedupe(&target.text)) {
+        target.text = format!("Nhắc hẹn: {title}");
+    }
 }
 
 pub(super) fn parse_poll_dto_from_attachment_name(attachment_name: Option<&str>) -> Option<PollDto> {
@@ -532,6 +747,17 @@ impl MessageStore {
             })
             .optional()?;
 
+        if existing_row.is_none() && !m.msg_id.trim().is_empty() {
+            let tombstoned: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM gdrive_deleted_messages WHERE thread_id = ?1 AND msg_id = ?2)",
+                )?
+                .query_row(params![&m.thread_id, &m.msg_id], |r| r.get(0))?;
+            if tombstoned {
+                return Ok(None);
+            }
+        }
+
         let existing_att_name_plain = existing_row.as_ref().and_then(|cur| {
             cur.enc_att_name
                 .as_deref()
@@ -795,11 +1021,24 @@ impl MessageStore {
         } else {
             String::new()
         };
+        let enc_text_styles = if strip_recall_attachments {
+            None
+        } else {
+            let clean_styles = m
+                .text_styles
+                .as_deref()
+                .map(|s| sanitize_text_styles(s, effective_text.encode_utf16().count()))
+                .filter(|v| !v.is_empty());
+            let styles_json = clean_styles
+                .as_ref()
+                .and_then(|v| serde_json::to_string(v).ok());
+            cipher.encrypt_opt(&aad, styles_json.as_deref())?
+        };
 
         let mut upsert_stmt = tx.prepare_cached(
             r#"
-            INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, text_norm, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, updated_ts, index_mask, mentions_json, group_layout_id, urgency, duration_ms, thumb_url)
-            VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19, ?22, ?24, ?25, ?26, ?27, ?28)
+            INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, text_norm, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, updated_ts, index_mask, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, text_styles_json)
+            VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?19, ?22, ?24, ?25, ?26, ?27, ?28, ?29)
             ON CONFLICT(thread_id, msg_id) DO UPDATE SET
                 text = CASE
                     WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?20 = 1 THEN messages.text
@@ -809,6 +1048,15 @@ impl MessageStore {
                 msg_type = CASE
                     WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?20 = 1 THEN messages.msg_type
                     ELSE excluded.msg_type
+                END,
+                ts = CASE
+                    WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0)
+                      OR ?20 = 1
+                      OR excluded.is_recalled = 1
+                      OR excluded.ts <= 0
+                      OR LOWER(messages.msg_type) = 'chat.poll'
+                    THEN messages.ts
+                    ELSE excluded.ts
                 END,
                 is_recalled = MAX(messages.is_recalled, excluded.is_recalled),
                 is_pinned = MAX(messages.is_pinned, excluded.is_pinned),
@@ -861,6 +1109,11 @@ impl MessageStore {
                     WHEN ?21 = 0 AND (messages.is_recalled = 1 OR excluded.is_recalled = 1) THEN ''
                     WHEN excluded.thumb_url != '' THEN excluded.thumb_url
                     ELSE messages.thumb_url
+                END,
+                text_styles_json = CASE
+                    WHEN ?21 = 0 AND (messages.is_recalled = 1 OR excluded.is_recalled = 1) THEN NULL
+                    WHEN (messages.is_recalled = 1 AND excluded.is_recalled = 0) OR ?20 = 1 THEN messages.text_styles_json
+                    ELSE COALESCE(excluded.text_styles_json, messages.text_styles_json)
                 END
             "#,
         )?;
@@ -893,6 +1146,7 @@ impl MessageStore {
             urgency,
             duration_ms,
             enc_thumb_url,
+            enc_text_styles,
         ])?;
         drop(upsert_stmt);
         fts_upsert_row_in_tx(tx, &m.thread_id, &m.msg_id, ts, &sender_norm, &fts_text_norm)?;
@@ -1175,7 +1429,7 @@ impl MessageStore {
         let mut stmt = tx.prepare(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing,
                     is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id,
-                    mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+                    mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
              FROM messages
              WHERE thread_id = ?1
                AND (index_mask & 64) != 0
@@ -1483,6 +1737,177 @@ impl MessageStore {
         Ok(())
     }
 
+    fn query_reminder_candidates_in_tx(
+        &self,
+        tx: &Transaction<'_>,
+        tid_candidates: &[String],
+    ) -> Result<Vec<MessageDto>> {
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut out: Vec<MessageDto> = Vec::new();
+        let mut stmt = tx.prepare(
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing,
+                    is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id,
+                    mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
+             FROM messages
+             WHERE thread_id = ?1
+               AND (LOWER(msg_type) = 'chat.reminder' OR msg_id LIKE 'rem-%' OR msg_id LIKE 'local-rem-%')
+             ORDER BY ts ASC, msg_id ASC",
+        )?;
+        for tid in tid_candidates {
+            let mut rows = stmt.query(params![tid])?;
+            while let Some(row) = rows.next()? {
+                let dto = self.decrypt_raw_message_tuple(row)?;
+                if seen.insert((dto.thread_id.clone(), dto.msg_id.clone())) {
+                    out.push(dto);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically upserts a `chat.reminder` message while deduplicating synthetic optimistic
+    /// `rem-*` / `local-rem-*` rows against real server reminder cards in both arrival orders:
+    /// - Real server message arrives after synthetic `rem-*`: merges rich metadata (`startTime`,
+    ///   `repeat`, `reminderId`) into the real row and deletes the synthetic duplicate(s).
+    /// - Synthetic `rem-*` arrives after real server WS echo: merges into the existing real row
+    ///   in place and never inserts `rem-*`.
+    ///
+    /// Returns `(saved_message, was_updated_existing, deleted_synthetic_msg_ids)`.
+    pub fn upsert_or_merge_reminder_message(
+        &self,
+        incoming: &MessageDto,
+    ) -> Result<(MessageDto, bool, Vec<String>)> {
+        let tid_candidates = poll_thread_id_candidates(&incoming.thread_id, None);
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let candidates = self.query_reminder_candidates_in_tx(&tx, &tid_candidates)?;
+
+        let mut deleted_ids: Vec<String> = Vec::new();
+        let (mut saved, was_updated_existing) = if is_synthetic_reminder_msg_id(&incoming.msg_id) {
+            // Synthetic `rem-*` arrived (e.g. HTTP 200 returned after WS already delivered the real card).
+            let existing_real = candidates
+                .into_iter()
+                .rev()
+                .find(|row| !is_synthetic_reminder_msg_id(&row.msg_id) && reminders_match_for_dedupe(incoming, row));
+            if let Some(mut real_row) = existing_real {
+                merge_reminder_meta_into_target(&mut real_row, incoming);
+                (real_row, true)
+            } else {
+                let existed: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_id = ?1 AND msg_id = ?2)",
+                    params![&incoming.thread_id, &incoming.msg_id],
+                    |r| r.get::<_, i64>(0),
+                )? != 0;
+                (incoming.clone(), existed)
+            }
+        } else {
+            // Real server `chat.reminder` arrived: absorb and delete any matching synthetic `rem-*` rows.
+            let existed_exact: Option<MessageDto> = candidates
+                .iter()
+                .find(|row| row.thread_id == incoming.thread_id && row.msg_id == incoming.msg_id)
+                .cloned();
+            let mut target = incoming.clone();
+            if let Some(ref cur) = existed_exact {
+                merge_reminder_meta_into_target(&mut target, cur);
+            }
+            let mut to_delete: Vec<(String, String)> = Vec::new();
+            for row in &candidates {
+                if is_synthetic_reminder_msg_id(&row.msg_id)
+                    && reminders_match_for_dedupe(row, incoming)
+                {
+                    merge_reminder_meta_into_target(&mut target, row);
+                    to_delete.push((row.thread_id.clone(), row.msg_id.clone()));
+                    deleted_ids.push(row.msg_id.clone());
+                }
+            }
+            for (del_tid, del_mid) in &to_delete {
+                Self::delete_message_row_in_tx(&tx, del_tid, del_mid)?;
+            }
+            (target, existed_exact.is_some())
+        };
+
+        let Some((ts, _sender_norm, _text_norm, _)) =
+            Self::upsert_message_row_in_tx(&self.cipher, &tx, &saved, was_updated_existing)?
+        else {
+            tx.commit()?;
+            return Ok((saved, true, deleted_ids));
+        };
+        saved.ts = ts;
+        tx.commit()?;
+        Ok((saved, was_updated_existing, deleted_ids))
+    }
+
+    pub(super) fn has_synthetic_reminder_messages_with_conn(
+        conn: &Connection,
+        thread_id: &str,
+    ) -> Result<bool> {
+        let tid_candidates = poll_thread_id_candidates(thread_id, None);
+        if tid_candidates.is_empty() {
+            return Ok(false);
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM messages
+                WHERE thread_id = ?1
+                  AND (msg_id LIKE 'rem-%' OR msg_id LIKE 'local-rem-%')
+            )",
+        )?;
+        for tid in &tid_candidates {
+            let exists: i64 = stmt.query_row(params![tid], |r| r.get(0))?;
+            if exists != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn has_synthetic_reminder_messages(&self, thread_id: &str) -> Result<bool> {
+        Self::has_synthetic_reminder_messages_with_conn(&self.conn, thread_id)
+    }
+
+    /// Cleans up pre-existing synthetic `rem-*` / `local-rem-*` duplicates in SQLite that have a
+    /// matching real server `chat.reminder` row in the same thread.
+    pub fn dedupe_duplicate_reminder_messages_in_thread(&self, thread_id: &str) -> Result<usize> {
+        let tid_candidates = poll_thread_id_candidates(thread_id, None);
+        if tid_candidates.is_empty() {
+            return Ok(0);
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let candidates = self.query_reminder_candidates_in_tx(&tx, &tid_candidates)?;
+        let (synthetic_rows, mut real_rows): (Vec<MessageDto>, Vec<MessageDto>) = candidates
+            .into_iter()
+            .partition(|m| is_synthetic_reminder_msg_id(&m.msg_id));
+        if synthetic_rows.is_empty() || real_rows.is_empty() {
+            return Ok(0);
+        }
+
+        let mut to_delete: Vec<(String, String)> = Vec::new();
+        let mut updated_real_indices: HashSet<usize> = HashSet::new();
+        for syn in &synthetic_rows {
+            if let Some((real_idx, _)) = real_rows
+                .iter()
+                .enumerate()
+                .find(|(_, real)| reminders_match_for_dedupe(syn, real))
+            {
+                merge_reminder_meta_into_target(&mut real_rows[real_idx], syn);
+                updated_real_indices.insert(real_idx);
+                to_delete.push((syn.thread_id.clone(), syn.msg_id.clone()));
+            }
+        }
+
+        if to_delete.is_empty() {
+            return Ok(0);
+        }
+
+        for idx in updated_real_indices {
+            let _ = Self::upsert_message_row_in_tx(&self.cipher, &tx, &real_rows[idx], true)?;
+        }
+        for (del_tid, del_mid) in &to_delete {
+            Self::delete_message_row_in_tx(&tx, del_tid, del_mid)?;
+        }
+        tx.commit()?;
+        Ok(to_delete.len())
+    }
+
     pub(super) fn decrypt_raw_message_tuple_with_cipher(
         cipher: &DbCipher,
         row: &rusqlite::Row<'_>,
@@ -1560,6 +1985,15 @@ impl MessageStore {
                 .map(|plain| reaction_actors_to_summaries(&parse_reaction_actors_json(&plain)))
                 .unwrap_or_default()
         };
+        let raw_text_styles: Option<String> = row.get(21).unwrap_or(None);
+        let text_styles = raw_text_styles
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| cipher.decrypt_or_legacy(&aad, raw).ok())
+            .and_then(|plain| serde_json::from_str::<Vec<TextStyleSpanDto>>(&plain).ok())
+            .map(|spans| sanitize_text_styles(&spans, text.encode_utf16().count()))
+            .filter(|spans| !spans.is_empty());
 
         Ok(MessageDto {
             msg_id,
@@ -1583,6 +2017,7 @@ impl MessageStore {
             duration_ms,
             thumb_url,
             reaction_actors,
+            text_styles,
         })
     }
 
@@ -1618,7 +2053,7 @@ impl MessageStore {
         let mut msgs = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
              FROM messages WHERE thread_id = ?1 AND msg_id = ?2 LIMIT 1",
             params![thread_id, msg_id],
         )?;
@@ -1812,7 +2247,7 @@ impl MessageStore {
                     return Ok(Some(m));
                 }
                 let mut by_cli = self.query_messages(
-                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
                      FROM messages WHERE thread_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
                     params![*tid, clean_mid],
                 )?;
@@ -1822,7 +2257,7 @@ impl MessageStore {
             }
             if let Some(cid) = clean_cid {
                 let mut by_cli = self.query_messages(
-                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
                      FROM messages WHERE thread_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
                     params![*tid, cid],
                 )?;
@@ -1846,7 +2281,7 @@ impl MessageStore {
         if let Some(ts_val) = ts_probe {
             for tid in &tid_candidates {
                 let mut by_ts = self.query_messages(
-                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
                      FROM messages WHERE thread_id = ?1 AND ts = ?2 AND cli_msg_id = '' LIMIT 1",
                     params![*tid, ts_val],
                 )?;
@@ -1914,6 +2349,7 @@ impl MessageStore {
             msg.attachment_url = None;
             msg.attachment_name = None;
             msg.quote = None;
+            msg.text_styles = None;
         }
         let _ = self.upsert_message_inner(&msg, true)?;
         if !keep_recalled {
@@ -1982,6 +2418,7 @@ impl MessageStore {
             msg.attachment_url = None;
             msg.attachment_name = None;
             msg.quote = None;
+            msg.text_styles = None;
         }
         let _ = Self::upsert_message_row_in_tx(&self.cipher, &tx, &msg, true)?;
         if !keep_recalled {
@@ -2074,6 +2511,7 @@ impl MessageStore {
                      quote_json = NULL,
                      attachment_url = NULL,
                      attachment_name = NULL,
+                     text_styles_json = NULL,
                      updated_ts = ?4,
                      index_mask = ?5
                  WHERE thread_id = ?1 AND msg_id = ?2",
@@ -2147,6 +2585,7 @@ impl MessageStore {
                          local_mutation_ts = MAX(gdrive_deleted_messages.local_mutation_ts, excluded.local_mutation_ts)",
                     params![&canonical_tid, &canonical_mid, deleted_ts, mut_ts],
                 )?;
+                let _ = Self::recompute_thread_preview_in_tx(&tx, &self.cipher, &canonical_tid)?;
             }
         }
         tx.commit()?;
@@ -2221,35 +2660,298 @@ impl MessageStore {
             )?;
 
             if affected > 0 {
-                let remaining: i64 = tx
+                let thread_last_ts: i64 = tx
                     .query_row(
-                        "SELECT COUNT(*) FROM messages WHERE thread_id = ?1",
+                        "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
                         params![*tid],
                         |r| r.get(0),
                     )
+                    .optional()?
                     .unwrap_or(0);
-                if remaining == 0 {
-                    let thread_last_ts: i64 = tx
-                        .query_row(
-                            "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
-                            params![*tid],
-                            |r| r.get(0),
-                        )
-                        .optional()?
-                        .unwrap_or(0);
-                    if thread_last_ts <= cutoff_ts {
-                        let t_aad = thread_aad(tid);
-                        let enc_empty = self.cipher.encrypt_str(&t_aad, "")?;
-                        tx.execute(
-                            "UPDATE threads SET last_preview = ?2 WHERE id = ?1",
-                            params![*tid, enc_empty],
-                        )?;
-                    }
+                if thread_last_ts <= cutoff_ts {
+                    let _ = Self::recompute_thread_preview_in_tx(&tx, &self.cipher, tid)?;
                 }
             }
         }
         tx.commit()?;
         Ok(total_deleted)
+    }
+
+    fn format_stored_message_preview_text(
+        text: &str,
+        msg_type: &str,
+        attachment_name: Option<&str>,
+        is_recalled: bool,
+    ) -> String {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        if is_recalled {
+            return "[Tin nhắn đã thu hồi]".to_string();
+        }
+        if let Some(att) = attachment_name.map(str::trim).filter(|s| !s.is_empty()) {
+            let is_internal_meta = att.starts_with("teza-card:")
+                || att.starts_with("teza-poll:")
+                || att.starts_with("teza-reminder:")
+                || att.starts_with("teza-sticker:");
+            if !is_internal_meta {
+                return format!("[Tệp: {att}]");
+            }
+        }
+        match msg_type.trim().to_ascii_lowercase().as_str() {
+            "chat.photo" | "photo" => "[Hình ảnh]".to_string(),
+            "chat.video.msg" | "video" => "[Video]".to_string(),
+            "chat.voice" | "voice" => "[Tin nhắn thoại]".to_string(),
+            "chat.sticker" | "sticker" => "[Sticker]".to_string(),
+            "chat.gif" | "gif" => "[GIF]".to_string(),
+            "chat.recommended" | "chat.card" => "[Danh thiếp]".to_string(),
+            "chat.poll" => "[Bình chọn]".to_string(),
+            "chat.reminder" => "[Nhắc hẹn]".to_string(),
+            "chat.location" | "chat.location.new" => "[Vị trí]".to_string(),
+            "share.file" | "chat.file" => "[Tệp đính kèm]".to_string(),
+            other if !other.is_empty() => format!("[{other}]"),
+            _ => String::new(),
+        }
+    }
+
+    /// Recomputes `threads.last_preview` and `threads.last_ts` for `thread_id` from the newest
+    /// surviving row in `hist.messages` (or clears them to `""` / `0` when no messages remain).
+    pub(super) fn recompute_thread_preview_in_tx(
+        tx: &Transaction<'_>,
+        cipher: &DbCipher,
+        thread_id: &str,
+    ) -> Result<bool> {
+        let Some(kind_str): Option<String> = tx
+            .query_row(
+                "SELECT kind FROM threads WHERE id = ?1 LIMIT 1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+
+        type LatestMsgRow = (String, String, String, String, i64, i64, i64, Option<String>);
+        let latest: Option<LatestMsgRow> = tx
+            .query_row(
+                "SELECT msg_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, attachment_name
+                 FROM messages
+                 WHERE thread_id = ?1
+                 ORDER BY ts DESC, msg_id DESC
+                 LIMIT 1",
+                params![thread_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let t_aad = thread_aad(thread_id);
+        if let Some((
+            msg_id,
+            enc_sender_name,
+            enc_text,
+            msg_type,
+            raw_ts,
+            is_outgoing_i64,
+            is_recalled_i64,
+            enc_att_name,
+        )) = latest
+        {
+            let m_aad = msg_aad(thread_id, &msg_id);
+            let sender_name = cipher
+                .decrypt_or_legacy(&m_aad, &enc_sender_name)
+                .unwrap_or_default();
+            let text = cipher
+                .decrypt_or_legacy(&m_aad, &enc_text)
+                .unwrap_or_default();
+            let att_name = enc_att_name
+                .as_deref()
+                .and_then(|s| cipher.decrypt_or_legacy(&m_aad, s).ok());
+            let raw_preview = Self::format_stored_message_preview_text(
+                &text,
+                &msg_type,
+                att_name.as_deref(),
+                is_recalled_i64 != 0,
+            );
+            let is_outgoing = is_outgoing_i64 != 0;
+            let preview = format_thread_preview(
+                &raw_preview,
+                is_outgoing,
+                &sender_name,
+                kind_str == "group",
+            );
+            let enc_preview = cipher.encrypt_str(&t_aad, &preview)?;
+            let ts = normalize_ts_ms(raw_ts);
+            tx.execute(
+                "UPDATE threads
+                 SET last_preview = ?2,
+                     last_ts = ?3,
+                     unread_count = CASE
+                         WHEN ?4 = 1 OR (?3 > 0 AND last_read_in_ts >= ?3) THEN 0
+                         ELSE unread_count
+                     END
+                 WHERE id = ?1",
+                params![thread_id, enc_preview, ts, is_outgoing as i64],
+            )?;
+        } else {
+            let enc_empty = cipher.encrypt_str(&t_aad, "")?;
+            tx.execute(
+                "UPDATE threads
+                 SET last_preview = ?2,
+                     last_ts = 0,
+                     unread_count = 0
+                 WHERE id = ?1",
+                params![thread_id, enc_empty],
+            )?;
+        }
+        Ok(true)
+    }
+
+    pub fn recompute_thread_preview(&mut self, thread_id: &str) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let updated = Self::recompute_thread_preview_in_tx(&tx, &self.cipher, thread_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn is_message_deleted(&self, thread_id: &str, msg_id: &str) -> bool {
+        let tid = thread_id.trim();
+        let mid = msg_id.trim();
+        if tid.is_empty() || mid.is_empty() {
+            return false;
+        }
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM gdrive_deleted_messages WHERE thread_id = ?1 AND msg_id = ?2)",
+                params![tid, mid],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// Strips `last_preview` / `last_ts` from synced thread snapshots whose winning remote
+    /// `lastmsgs` entry matches a local deletion tombstone in `gdrive_deleted_messages`, preventing
+    /// stale server caches (especially on `Cloud của tôi` or `onlyMe` deletes) from resurrecting a
+    /// deleted message in the sidebar thread list.
+    pub fn filter_tombstoned_synced_threads(
+        &self,
+        threads: &mut [ThreadDto],
+        last_msg_ids: &HashMap<String, String>,
+    ) -> Result<Vec<String>> {
+        if threads.is_empty() || last_msg_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM gdrive_deleted_messages WHERE thread_id = ?1 AND msg_id = ?2)",
+        )?;
+        let mut suppressed = Vec::new();
+        for t in threads.iter_mut() {
+            let bare_tid = clean_group_id(&t.id);
+            let Some(msg_id) = last_msg_ids
+                .get(&t.id)
+                .or_else(|| last_msg_ids.get(bare_tid))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && *s != "0")
+            else {
+                continue;
+            };
+            let is_deleted = stmt
+                .query_row(params![&t.id, msg_id], |r| r.get::<_, bool>(0))
+                .unwrap_or(false)
+                || (!bare_tid.is_empty()
+                    && bare_tid != t.id
+                    && stmt
+                        .query_row(params![bare_tid, msg_id], |r| r.get::<_, bool>(0))
+                        .unwrap_or(false));
+            if is_deleted {
+                t.last_preview.clear();
+                t.last_ts = 0;
+                suppressed.push(t.id.clone());
+            }
+        }
+        Ok(suppressed)
+    }
+
+    /// Self-heals threads whose sidebar preview (`threads.last_preview` / `threads.last_ts`) is
+    /// stuck on a deleted message: targets ONLY threads that have a tombstone in
+    /// `gdrive_deleted_messages` covering `threads.last_ts` while no surviving message in
+    /// `hist.messages` reaches `threads.last_ts`, so fresh 1-1 threads without cached messages are
+    /// never wiped.
+    pub fn repair_stale_deleted_thread_previews(&mut self) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let stale_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT t.id
+                 FROM threads t
+                 WHERE EXISTS (
+                     SELECT 1 FROM gdrive_deleted_messages d
+                     WHERE d.thread_id = t.id
+                 )
+                 AND t.last_ts > COALESCE(
+                     (SELECT MAX(m.ts) FROM messages m WHERE m.thread_id = t.id),
+                     0
+                 )
+                 AND COALESCE(
+                     (SELECT MAX(d.deleted_ts) FROM gdrive_deleted_messages d WHERE d.thread_id = t.id),
+                     0
+                 ) >= t.last_ts",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut repaired = 0usize;
+        for tid in &stale_ids {
+            if Self::recompute_thread_preview_in_tx(&tx, &self.cipher, tid)? {
+                repaired += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(repaired)
+    }
+
+    /// Reconciles `threads.last_preview` / `threads.last_ts` after an authoritative latest-page
+    /// remote history fetch (e.g. `Cloud của tôi` or `Group`) when `threads.last_ts` still points
+    /// past the newest surviving local message (for example after deleting the latest message on
+    /// Zalo mobile/PC).
+    pub fn reconcile_authoritative_thread_preview(&mut self, thread_id: &str) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let Some(thread_last_ts): Option<i64> = tx
+            .query_row(
+                "SELECT COALESCE(last_ts, 0) FROM threads WHERE id = ?1 LIMIT 1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let max_msg_ts: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(ts), 0) FROM messages WHERE thread_id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if thread_last_ts > max_msg_ts {
+            let changed = Self::recompute_thread_preview_in_tx(&tx, &self.cipher, thread_id)?;
+            tx.commit()?;
+            return Ok(changed);
+        }
+        tx.commit()?;
+        Ok(false)
     }
 
     pub fn delete_message(&mut self, thread_id: &str, msg_id: &str) -> Result<bool> {
@@ -2287,6 +2989,7 @@ impl MessageStore {
                      local_mutation_ts = MAX(gdrive_deleted_messages.local_mutation_ts, excluded.local_mutation_ts)",
                 params![thread_id, msg_id, deleted_ts, mut_ts],
             )?;
+            let _ = Self::recompute_thread_preview_in_tx(&tx, &self.cipher, thread_id)?;
         }
         tx.commit()?;
 
@@ -3012,7 +3715,7 @@ impl MessageStore {
         let media_rows = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
              FROM messages
              WHERE thread_id = ?1
                AND is_recalled = 0
@@ -3024,7 +3727,7 @@ impl MessageStore {
         let file_rows = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
              FROM messages
              WHERE thread_id = ?1
                AND is_recalled = 0
@@ -3073,7 +3776,7 @@ impl MessageStore {
         let rows = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
              FROM messages
              WHERE thread_id = ?1
                AND is_recalled = 0
@@ -3116,7 +3819,7 @@ impl MessageStore {
     ) -> Result<Vec<(u64, u64, u64, String)>> {
         let scan_limit = limit.saturating_mul(5).max(150) as i64;
         let rows = self.query_messages(
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
              FROM messages
              WHERE is_recalled = 0
                AND attachment_url IS NOT NULL
@@ -3200,7 +3903,7 @@ impl MessageStore {
         // Note: `attachment_url` and `attachment_name` are encrypted at rest in SQLite,
         // so filter `chat.gif`/`chat.photo` candidates in SQL and inspect decrypted URLs/names in Rust.
         let rows = self.query_messages(
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
              FROM messages
              WHERE is_recalled = 0
                AND attachment_url IS NOT NULL
@@ -3262,7 +3965,7 @@ impl MessageStore {
         let mut msgs = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
              FROM messages
              WHERE thread_id = ?1
                AND is_recalled = 0
@@ -3292,7 +3995,7 @@ impl MessageStore {
             Some(cutoff_id) if before_ts.is_some() => Self::query_messages_with_conn(
                 conn,
                 cipher,
-                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
                  FROM messages
                  WHERE thread_id = ?1 AND (ts, msg_id) < (?2, ?3)
                  ORDER BY ts DESC, msg_id DESC
@@ -3302,7 +4005,7 @@ impl MessageStore {
             _ => Self::query_messages_with_conn(
                 conn,
                 cipher,
-                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
                  FROM messages
                  WHERE thread_id = ?1 AND ts < ?2
                  ORDER BY ts DESC, msg_id DESC
@@ -3376,7 +4079,7 @@ impl MessageStore {
             let mut before = Self::query_messages_with_conn(
                 conn,
                 cipher,
-                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
                  FROM messages WHERE thread_id = ?1 AND ts < ?2
                  ORDER BY ts DESC, msg_id DESC LIMIT ?3",
                 params![thread_id, target_ts, context_before as i64],
@@ -3391,7 +4094,7 @@ impl MessageStore {
         let mut after = Self::query_messages_with_conn(
             conn,
             cipher,
-            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json, reactions_json, attachment_url, attachment_name, cli_msg_id, mentions_json, group_layout_id, urgency, duration_ms, thumb_url, reaction_actors_json, text_styles_json
              FROM messages WHERE thread_id = ?1 AND ts >= ?2
              ORDER BY ts ASC, msg_id ASC LIMIT ?3",
             params![thread_id, target_ts, fetch_after],

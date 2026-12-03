@@ -271,7 +271,9 @@ export function normalizeAllowedThreadIds(ids: readonly string[] | null | undefi
 
 export function stripToolPrefix(toolName: string | null | undefined): string {
   if (typeof toolName !== "string") return "";
-  return toolName.trim().replace(/^(?:mcp__)?teza__/i, "");
+  return toolName
+    .trim()
+    .replace(/^(?:mcp(?:__|_|\/|:|\.))?teza(?:__|_|\/|:|\.)/i, "");
 }
 
 const TOOL_LABELS: Readonly<Record<string, Record<UiLanguage, string>>> = {

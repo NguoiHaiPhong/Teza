@@ -4,7 +4,9 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type MouseEvent as ReactMouseEvent,
+  type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -51,7 +53,14 @@ import {
   Zap,
 } from "lucide-react";
 import { bridge } from "../bridge";
-import type { ConnectionStatus, MessageDto, MessageMention, PollDto, ThreadKind } from "../types";
+import type {
+  ConnectionStatus,
+  MessageDto,
+  MessageMention,
+  PollDto,
+  TextStyleSpanDto,
+  ThreadKind,
+} from "../types";
 import { useI18n } from "../i18n";
 import {
   extractStickerIdentity,
@@ -90,6 +99,14 @@ import {
   splitTextPhoneNumbers,
   type ContactCardCandidateLike,
 } from "../utils/richMessage";
+import {
+  buildRichTextBlocks,
+  resolveRichTextColorCss,
+  sanitizeTextStyleSpans,
+  sliceInlineRunsForSubrange,
+  splitMessageCodeSegments,
+  type RichTextInlineRun,
+} from "../utils/richText";
 import { tokenizeMentions, type MentionCandidate } from "../utils/mentions";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import {
@@ -571,6 +588,618 @@ function renderLinkedText(
   });
 }
 
+function sliceMentionsForRange(
+  mentions: readonly MessageMention[] | undefined,
+  rangeStart: number,
+  rangeEnd: number,
+): MessageMention[] | undefined {
+  if (!mentions || mentions.length === 0 || rangeEnd <= rangeStart) return undefined;
+  const sliced: MessageMention[] = [];
+  for (const m of mentions) {
+    const mStart = m.pos;
+    const mEnd = m.pos + m.len;
+    if (mEnd <= rangeStart || mStart >= rangeEnd) continue;
+    const clampedStart = Math.max(rangeStart, mStart);
+    const clampedEnd = Math.min(rangeEnd, mEnd);
+    if (clampedEnd > clampedStart) {
+      sliced.push({
+        ...m,
+        pos: clampedStart - rangeStart,
+        len: clampedEnd - clampedStart,
+      });
+    }
+  }
+  return sliced.length > 0 ? sliced : undefined;
+}
+
+function sliceStylesForRange(
+  styles: readonly TextStyleSpanDto[] | undefined,
+  rangeStart: number,
+  rangeEnd: number,
+): TextStyleSpanDto[] {
+  if (!styles || styles.length === 0 || rangeEnd <= rangeStart) return [];
+  const sliced: TextStyleSpanDto[] = [];
+  for (const s of styles) {
+    const sStart = s.start;
+    const sEnd = s.start + s.len;
+    if (sEnd <= rangeStart || sStart >= rangeEnd) continue;
+    const clampedStart = Math.max(rangeStart, sStart);
+    const clampedEnd = Math.min(rangeEnd, sEnd);
+    if (clampedEnd > clampedStart) {
+      sliced.push({
+        start: clampedStart - rangeStart,
+        len: clampedEnd - clampedStart,
+        st: s.st,
+      });
+    }
+  }
+  return sliced;
+}
+
+function renderLinkedTextWithInlineCode(
+  text: string,
+  isOutgoing: boolean,
+  emojiStyle: EmojiStyle,
+  mentionMembers: MentionCandidate[],
+  onOpenProfile: ((userId: string) => void) | undefined,
+  selectMode: boolean,
+  viewProfileTitle: string,
+  highlightQuery?: string,
+  largeEmoticons = false,
+  allowAll = true,
+  onOpenExternal?: (url: string) => void,
+  onLookupPhone?: (phone: string) => void,
+  onCopyError?: (err: unknown) => void,
+  lookupPhoneTitle?: string,
+  copyPhoneTitle?: string,
+  structuredMentions?: readonly MessageMention[],
+): ReactNode {
+  if (!text.includes("`")) {
+    return renderLinkedText(
+      text,
+      isOutgoing,
+      emojiStyle,
+      mentionMembers,
+      onOpenProfile,
+      selectMode,
+      viewProfileTitle,
+      highlightQuery,
+      largeEmoticons,
+      allowAll,
+      onOpenExternal,
+      onLookupPhone,
+      onCopyError,
+      lookupPhoneTitle,
+      copyPhoneTitle,
+      structuredMentions,
+    );
+  }
+  const segs = splitMessageCodeSegments(text);
+  const hasInlineCode = segs.some((s) => s.kind === "inline_code");
+  if (!hasInlineCode) {
+    return renderLinkedText(
+      text,
+      isOutgoing,
+      emojiStyle,
+      mentionMembers,
+      onOpenProfile,
+      selectMode,
+      viewProfileTitle,
+      highlightQuery,
+      largeEmoticons,
+      allowAll,
+      onOpenExternal,
+      onLookupPhone,
+      onCopyError,
+      lookupPhoneTitle,
+      copyPhoneTitle,
+      structuredMentions,
+    );
+  }
+  return segs.map((seg, idx) => {
+    if (seg.kind === "inline_code") {
+      return (
+        <code
+          key={`ic-${idx}`}
+          className="mx-[1px] rounded-[5px] px-1.5 py-[1px] font-mono text-[0.87em]"
+          style={{
+            background: "var(--chip-bg)",
+            border: "1px solid var(--chip-border)",
+          }}
+        >
+          {renderHighlightedPlain(seg.code, highlightQuery)}
+        </code>
+      );
+    }
+    const segText = seg.kind === "text" ? seg.text : text.slice(seg.start, seg.end);
+    return (
+      <span key={`tx-${idx}`}>
+        {renderLinkedText(
+          segText,
+          isOutgoing,
+          emojiStyle,
+          mentionMembers,
+          onOpenProfile,
+          selectMode,
+          viewProfileTitle,
+          highlightQuery,
+          largeEmoticons,
+          allowAll,
+          onOpenExternal,
+          onLookupPhone,
+          onCopyError,
+          lookupPhoneTitle,
+          copyPhoneTitle,
+          sliceMentionsForRange(structuredMentions, seg.start, seg.end),
+        )}
+      </span>
+    );
+  });
+}
+
+interface TextHighlightRange {
+  start: number;
+  end: number;
+}
+
+function findHighlightRanges(text: string, query?: string): TextHighlightRange[] {
+  const q = query?.trim();
+  if (!q || !text) return [];
+  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(escaped, "gi");
+  const ranges: TextHighlightRange[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    if (match[0].length === 0) break;
+    ranges.push({ start: match.index, end: match.index + match[0].length });
+  }
+  return ranges;
+}
+
+function renderStyledInlineSlice(
+  runs: readonly RichTextInlineRun[],
+  subStart: number,
+  subEnd: number,
+  isOutgoing: boolean,
+  keyPrefix: string,
+  preserveEntityColor: boolean,
+): ReactNode {
+  const subRuns = sliceInlineRunsForSubrange(runs, subStart, subEnd);
+  return subRuns.map((run, idx) => {
+    let node: ReactNode = run.text;
+    if (run.strike) node = <s>{node}</s>;
+    if (run.underline) node = <u>{node}</u>;
+    if (run.italic) node = <em>{node}</em>;
+    if (run.bold) node = <strong>{node}</strong>;
+
+    const applyColor = !preserveEntityColor && Boolean(run.color);
+    const spanStyle: CSSProperties | undefined =
+      applyColor || run.fontSizePx
+        ? {
+            ...(applyColor && run.color
+              ? { color: resolveRichTextColorCss(run.color, isOutgoing) }
+              : {}),
+            ...(run.fontSizePx ? { fontSize: `${run.fontSizePx}px`, lineHeight: 1.35 } : {}),
+          }
+        : undefined;
+
+    if (!spanStyle) {
+      return <span key={`${keyPrefix}-r-${idx}`}>{node}</span>;
+    }
+    return (
+      <span key={`${keyPrefix}-r-${idx}`} style={spanStyle}>
+        {node}
+      </span>
+    );
+  });
+}
+
+function renderStyledSubrangeWithHighlights(
+  runs: readonly RichTextInlineRun[],
+  highlightRanges: readonly TextHighlightRange[],
+  subStart: number,
+  subEnd: number,
+  isOutgoing: boolean,
+  keyPrefix: string,
+  preserveEntityColor: boolean,
+): ReactNode {
+  if (subEnd <= subStart) return null;
+  if (highlightRanges.length === 0) {
+    return renderStyledInlineSlice(
+      runs,
+      subStart,
+      subEnd,
+      isOutgoing,
+      keyPrefix,
+      preserveEntityColor,
+    );
+  }
+
+  const out: ReactNode[] = [];
+  let cursor = subStart;
+  let segIdx = 0;
+
+  for (let i = 0; i < highlightRanges.length; i++) {
+    const hr = highlightRanges[i];
+    if (hr.end <= cursor) continue;
+    if (hr.start >= subEnd) break;
+    const mStart = Math.max(cursor, hr.start);
+    const mEnd = Math.min(subEnd, hr.end);
+    if (mStart > cursor) {
+      out.push(
+        <span key={`${keyPrefix}-p-${segIdx++}`}>
+          {renderStyledInlineSlice(
+            runs,
+            cursor,
+            mStart,
+            isOutgoing,
+            `${keyPrefix}-pi-${segIdx}`,
+            preserveEntityColor,
+          )}
+        </span>,
+      );
+    }
+    if (mEnd > mStart) {
+      out.push(
+        <mark
+          key={`${keyPrefix}-m-${segIdx++}`}
+          className="rounded bg-amber-400/35 px-0.5 text-inherit"
+        >
+          {renderStyledInlineSlice(
+            runs,
+            mStart,
+            mEnd,
+            isOutgoing,
+            `${keyPrefix}-mi-${segIdx}`,
+            preserveEntityColor,
+          )}
+        </mark>,
+      );
+      cursor = mEnd;
+    }
+  }
+
+  if (cursor < subEnd) {
+    out.push(
+      <span key={`${keyPrefix}-p-${segIdx++}`}>
+        {renderStyledInlineSlice(
+          runs,
+          cursor,
+          subEnd,
+          isOutgoing,
+          `${keyPrefix}-pe-${segIdx}`,
+          preserveEntityColor,
+        )}
+      </span>,
+    );
+  }
+
+  return out;
+}
+
+/**
+ * Entity-first rich-text line renderer: resolves inline code, URLs, mentions, phone numbers,
+ * retro emoticons, and search highlights against the full line text FIRST, then intersects
+ * inline style runs inside each entity so style boundaries never break links, mentions,
+ * phones, inline code, or cross-run search highlights.
+ */
+function renderRichTextLine(
+  lineText: string,
+  lineStart: number,
+  lineRuns: readonly RichTextInlineRun[],
+  keyPrefix: string,
+  isOutgoing: boolean,
+  emojiStyle: EmojiStyle,
+  mentionMembers: MentionCandidate[],
+  onOpenProfile: ((userId: string) => void) | undefined,
+  selectMode: boolean,
+  viewProfileTitle: string,
+  highlightQuery?: string,
+  allowAll = true,
+  onOpenExternal?: (url: string) => void,
+  onLookupPhone?: (phone: string) => void,
+  onCopyError?: (err: unknown) => void,
+  lookupPhoneTitle?: string,
+  copyPhoneTitle?: string,
+  structuredMentions?: readonly MessageMention[],
+): ReactNode {
+  if (!lineText) return null;
+
+  const relRuns: RichTextInlineRun[] = lineRuns.map((r) => ({
+    ...r,
+    start: r.start - lineStart,
+    end: r.end - lineStart,
+  }));
+  const lineMentions = sliceMentionsForRange(
+    structuredMentions,
+    lineStart,
+    lineStart + lineText.length,
+  );
+  const highlightRanges = findHighlightRanges(lineText, highlightQuery);
+  const linkColor = isOutgoing ? "var(--link-out)" : "var(--link-in)";
+  const mentionColor = isOutgoing ? "var(--link-out)" : "var(--accent)";
+
+  const codeSegs = lineText.includes("`")
+    ? splitMessageCodeSegments(lineText)
+    : [{ kind: "text" as const, text: lineText, start: 0, end: lineText.length }];
+
+  const renderPlainRange = (
+    plainText: string,
+    rangeStart: number,
+    rangeEnd: number,
+    plainKey: string,
+  ): ReactNode => {
+    if (emojiStyle !== "retro") {
+      return renderStyledSubrangeWithHighlights(
+        relRuns,
+        highlightRanges,
+        rangeStart,
+        rangeEnd,
+        isOutgoing,
+        plainKey,
+        false,
+      );
+    }
+    const emoTokens = tokenizeRetroEmoticons(plainText);
+    if (!emoTokens.some((tok) => tok.kind === "emoticon")) {
+      return renderStyledSubrangeWithHighlights(
+        relRuns,
+        highlightRanges,
+        rangeStart,
+        rangeEnd,
+        isOutgoing,
+        plainKey,
+        false,
+      );
+    }
+    let emoCursor = rangeStart;
+    return emoTokens.map((tok, eIdx) => {
+      if (tok.kind === "emoticon") {
+        emoCursor += tok.raw.length;
+        return (
+          <RetroEmoticon
+            key={`${plainKey}-em-${eIdx}`}
+            id={tok.emoticon.id}
+            size={22}
+            className="mx-[1px]"
+            title={`${tok.emoticon.label} (${tok.emoticon.primaryShortcut})`}
+          />
+        );
+      }
+      const eStart = emoCursor;
+      emoCursor += tok.text.length;
+      const eEnd = emoCursor;
+      return (
+        <span key={`${plainKey}-et-${eIdx}`}>
+          {renderStyledSubrangeWithHighlights(
+            relRuns,
+            highlightRanges,
+            eStart,
+            eEnd,
+            isOutgoing,
+            `${plainKey}-et-${eIdx}`,
+            false,
+          )}
+        </span>
+      );
+    });
+  };
+
+  return codeSegs.map((seg, sIdx) => {
+    if (seg.kind === "inline_code") {
+      return (
+        <code
+          key={`${keyPrefix}-ic-${sIdx}`}
+          className="mx-[1px] rounded-[5px] px-1.5 py-[1px] font-mono text-[0.87em]"
+          style={{
+            background: "var(--chip-bg)",
+            border: "1px solid var(--chip-border)",
+          }}
+        >
+          {renderStyledSubrangeWithHighlights(
+            relRuns,
+            highlightRanges,
+            seg.start + 1,
+            seg.end - 1,
+            isOutgoing,
+            `${keyPrefix}-ic-${sIdx}`,
+            false,
+          )}
+        </code>
+      );
+    }
+
+    const segText = seg.kind === "text" ? seg.text : lineText.slice(seg.start, seg.end);
+    const linkParts = splitTextLinks(segText);
+    let linkCursor = seg.start;
+
+    return (
+      <span key={`${keyPrefix}-cs-${sIdx}`}>
+        {linkParts.map((part, lIdx) => {
+          const partStart = linkCursor;
+          linkCursor += part.text.length;
+          const partEnd = linkCursor;
+
+          if (part.url) {
+            const targetUrl = part.url;
+            return (
+              <a
+                key={`${keyPrefix}-ln-${sIdx}-${lIdx}`}
+                href={targetUrl}
+                target="_blank"
+                rel="noreferrer"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (selectMode) return;
+                  if (onOpenExternal) {
+                    onOpenExternal(targetUrl);
+                  } else {
+                    void bridge.openExternalUrl(targetUrl);
+                  }
+                }}
+                className="underline underline-offset-2 hover:opacity-80"
+                style={{ color: linkColor }}
+              >
+                {renderStyledSubrangeWithHighlights(
+                  relRuns,
+                  highlightRanges,
+                  partStart,
+                  partEnd,
+                  isOutgoing,
+                  `${keyPrefix}-ln-${sIdx}-${lIdx}`,
+                  true,
+                )}
+              </a>
+            );
+          }
+
+          const partMentions = sliceMentionsForRange(lineMentions, partStart, partEnd);
+          const mentionTokens = tokenizeMentions(part.text, mentionMembers, {
+            allowAll,
+            structuredMentions: partMentions,
+          });
+          let mentionCursor = partStart;
+
+          return (
+            <span key={`${keyPrefix}-lp-${sIdx}-${lIdx}`}>
+              {mentionTokens.map((tok, mIdx) => {
+                const tokStart = mentionCursor;
+                mentionCursor += tok.text.length;
+                const tokEnd = mentionCursor;
+
+                if (tok.kind === "mention") {
+                  const inner = renderStyledSubrangeWithHighlights(
+                    relRuns,
+                    highlightRanges,
+                    tokStart,
+                    tokEnd,
+                    isOutgoing,
+                    `${keyPrefix}-mn-${sIdx}-${lIdx}-${mIdx}`,
+                    true,
+                  );
+                  if (tok.userId && onOpenProfile && !selectMode) {
+                    const targetUid = tok.userId;
+                    return (
+                      <button
+                        key={`${keyPrefix}-mn-${sIdx}-${lIdx}-${mIdx}`}
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenProfile(targetUid);
+                        }}
+                        title={
+                          tok.displayName
+                            ? `${tok.displayName} — ${viewProfileTitle}`
+                            : viewProfileTitle
+                        }
+                        className="inline cursor-pointer font-semibold hover:underline focus:outline-none"
+                        style={{ color: mentionColor }}
+                      >
+                        {inner}
+                      </button>
+                    );
+                  }
+                  return (
+                    <span
+                      key={`${keyPrefix}-mn-${sIdx}-${lIdx}-${mIdx}`}
+                      className="font-semibold"
+                      style={{ color: mentionColor }}
+                    >
+                      {inner}
+                    </span>
+                  );
+                }
+
+                const phoneParts = splitTextPhoneNumbers(tok.text);
+                if (phoneParts.length === 1 && !phoneParts[0].phone) {
+                  return (
+                    <span key={`${keyPrefix}-mt-${sIdx}-${lIdx}-${mIdx}`}>
+                      {renderPlainRange(
+                        tok.text,
+                        tokStart,
+                        tokEnd,
+                        `${keyPrefix}-mt-${sIdx}-${lIdx}-${mIdx}`,
+                      )}
+                    </span>
+                  );
+                }
+
+                let phoneCursor = tokStart;
+                return (
+                  <span key={`${keyPrefix}-mp-${sIdx}-${lIdx}-${mIdx}`}>
+                    {phoneParts.map((phonePart, pIdx) => {
+                      const pStart = phoneCursor;
+                      phoneCursor += phonePart.text.length;
+                      const pEnd = phoneCursor;
+
+                      if (phonePart.phone) {
+                        const targetPhone = phonePart.phone;
+                        const inner = renderStyledSubrangeWithHighlights(
+                          relRuns,
+                          highlightRanges,
+                          pStart,
+                          pEnd,
+                          isOutgoing,
+                          `${keyPrefix}-ph-${sIdx}-${lIdx}-${mIdx}-${pIdx}`,
+                          true,
+                        );
+                        if (selectMode) {
+                          return (
+                            <span
+                              key={`${keyPrefix}-ph-${sIdx}-${lIdx}-${mIdx}-${pIdx}`}
+                              className="text-is-phone-number tabular-nums"
+                              style={{ color: linkColor }}
+                            >
+                              {inner}
+                            </span>
+                          );
+                        }
+                        return (
+                          <button
+                            key={`${keyPrefix}-ph-${sIdx}-${lIdx}-${mIdx}-${pIdx}`}
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (onLookupPhone) {
+                                onLookupPhone(targetPhone);
+                              } else {
+                                void copyTextReliable(targetPhone).catch((err) =>
+                                  onCopyError?.(err),
+                                );
+                              }
+                            }}
+                            title={onLookupPhone ? lookupPhoneTitle : copyPhoneTitle}
+                            className="text-is-phone-number inline cursor-pointer tabular-nums underline-offset-2 hover:underline focus:outline-none"
+                            style={{ color: linkColor }}
+                          >
+                            {inner}
+                          </button>
+                        );
+                      }
+
+                      return (
+                        <span key={`${keyPrefix}-pt-${sIdx}-${lIdx}-${mIdx}-${pIdx}`}>
+                          {renderPlainRange(
+                            phonePart.text,
+                            pStart,
+                            pEnd,
+                            `${keyPrefix}-pt-${sIdx}-${lIdx}-${mIdx}-${pIdx}`,
+                          )}
+                        </span>
+                      );
+                    })}
+                  </span>
+                );
+              })}
+            </span>
+          );
+        })}
+      </span>
+    );
+  });
+}
+
 function isImageAttachment(msg: MessageDto, normalizedUrl: string): boolean {
   if (!normalizedUrl) return false;
   if (isStickerMessage(msg, normalizedUrl)) return false;
@@ -693,14 +1322,21 @@ export const MessageBubble = memo(function MessageBubble({
   const [confirmLockPoll, setConfirmLockPoll] = useState(false);
   const [phoneCopied, setPhoneCopied] = useState(false);
   const phoneCopiedTimerRef = useRef<number | null>(null);
+  const [copiedCodeIdx, setCopiedCodeIdx] = useState<number | null>(null);
+  const codeCopiedTimerRef = useRef<number | null>(null);
   const hydratedPollIdsRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
     setPhoneCopied(false);
+    setCopiedCodeIdx(null);
     return () => {
       if (phoneCopiedTimerRef.current !== null) {
         window.clearTimeout(phoneCopiedTimerRef.current);
         phoneCopiedTimerRef.current = null;
+      }
+      if (codeCopiedTimerRef.current !== null) {
+        window.clearTimeout(codeCopiedTimerRef.current);
+        codeCopiedTimerRef.current = null;
       }
     };
   }, [msg.msg_id]);
@@ -898,11 +1534,44 @@ export const MessageBubble = memo(function MessageBubble({
     Boolean(displayText) &&
     displayText.trim().replace(/\/+$/, "") === externalLinkTargetUrl.trim().replace(/\/+$/, "");
   const renderedDisplayText = hideRedundantExternalUrlBody ? "" : displayText;
+  const activeTextStyles = useMemo(() => {
+    if (
+      !renderedDisplayText ||
+      isReplaced ||
+      isRecalledTombstoneOnly ||
+      renderedDisplayText !== msg.text ||
+      !msg.text_styles ||
+      msg.text_styles.length === 0
+    ) {
+      return [];
+    }
+    return sanitizeTextStyleSpans(renderedDisplayText, msg.text_styles);
+  }, [renderedDisplayText, isReplaced, isRecalledTombstoneOnly, msg.text, msg.text_styles]);
+
+  const fencedCodeBlocks = useMemo(() => {
+    if (!renderedDisplayText || !renderedDisplayText.includes("```")) return [];
+    return splitMessageCodeSegments(renderedDisplayText).filter((seg) => seg.kind === "code_block");
+  }, [renderedDisplayText]);
+
+  const hasBlockRichContent = useMemo(() => {
+    if (fencedCodeBlocks.length > 0) return true;
+    if (activeTextStyles.length === 0) return false;
+    if (renderedDisplayText.includes("\n")) return true;
+    return activeTextStyles.some(
+      (sp) =>
+        sp.st.includes("lst_1") ||
+        sp.st.includes("lst_2") ||
+        sp.st.includes("ind_"),
+    );
+  }, [fencedCodeBlocks.length, activeTextStyles, renderedDisplayText]);
+
   const isPureEmoticon =
     emojiStyle === "retro" &&
     !msg.is_recalled &&
     !isRichCard &&
     !isBuzz &&
+    activeTextStyles.length === 0 &&
+    fencedCodeBlocks.length === 0 &&
     Boolean(renderedDisplayText && isPureRetroEmoticonMessage(renderedDisplayText));
   const isPlainSticker =
     isSticker &&
@@ -1241,6 +1910,7 @@ export const MessageBubble = memo(function MessageBubble({
       !isBuzz &&
       !isPureEmoticon &&
       !isRichCard &&
+      !hasBlockRichContent &&
       !isPlainSticker &&
       !hasTranslationPanel &&
       visibleReactions.length === 0 &&
@@ -3128,24 +3798,319 @@ export const MessageBubble = memo(function MessageBubble({
               } ${replaceWithTranslation && translation?.loading ? "opacity-75" : ""}`}
             >
               {!isE2eeUnsupported &&
-                renderLinkedText(
-                  renderedDisplayText,
-                  msg.is_outgoing,
-                  emojiStyle,
-                  mentionMembers,
-                  onOpenProfile,
-                  selectMode,
-                  t("viewMemberProfileTitle"),
-                  highlightQuery,
-                  isPureEmoticon,
-                  threadKind === "group",
-                  handleOpenExternalLink,
-                  onLookupPhone,
-                  onCopyError,
-                  t("lookupPhoneAction"),
-                  t("copyPhoneNumber"),
-                  !isReplaced && renderedDisplayText === msg.text ? msg.mentions : undefined,
-                )}
+                (() => {
+                  const activeMentions =
+                    !isReplaced && renderedDisplayText === msg.text ? msg.mentions : undefined;
+
+                  const renderProseSlice = (
+                    sliceText: string,
+                    sliceOffset: number,
+                    sliceKey: string,
+                    allowInlineSinglePara: boolean,
+                  ): ReactNode => {
+                    if (!sliceText) return null;
+                    const sliceEnd = sliceOffset + sliceText.length;
+                    const sliceMentions = sliceMentionsForRange(
+                      activeMentions,
+                      sliceOffset,
+                      sliceEnd,
+                    );
+                    const sliceStyles = sliceStylesForRange(
+                      activeTextStyles,
+                      sliceOffset,
+                      sliceEnd,
+                    );
+
+                    if (sliceStyles.length === 0) {
+                      return (
+                        <span key={sliceKey}>
+                          {renderLinkedTextWithInlineCode(
+                            sliceText,
+                            msg.is_outgoing,
+                            emojiStyle,
+                            mentionMembers,
+                            onOpenProfile,
+                            selectMode,
+                            t("viewMemberProfileTitle"),
+                            highlightQuery,
+                            isPureEmoticon,
+                            threadKind === "group",
+                            handleOpenExternalLink,
+                            onLookupPhone,
+                            onCopyError,
+                            t("lookupPhoneAction"),
+                            t("copyPhoneNumber"),
+                            sliceMentions,
+                          )}
+                        </span>
+                      );
+                    }
+
+                    const blocks = buildRichTextBlocks(sliceText, sliceStyles);
+                    const renderLine = (
+                      lineStart: number,
+                      lineEnd: number,
+                      runs: readonly RichTextInlineRun[],
+                      lineKey: string,
+                    ): ReactNode =>
+                      renderRichTextLine(
+                        sliceText.slice(lineStart, lineEnd),
+                        lineStart,
+                        runs,
+                        lineKey,
+                        msg.is_outgoing,
+                        emojiStyle,
+                        mentionMembers,
+                        onOpenProfile,
+                        selectMode,
+                        t("viewMemberProfileTitle"),
+                        highlightQuery,
+                        threadKind === "group",
+                        handleOpenExternalLink,
+                        onLookupPhone,
+                        onCopyError,
+                        t("lookupPhoneAction"),
+                        t("copyPhoneNumber"),
+                        sliceMentions,
+                      );
+
+                    if (
+                      allowInlineSinglePara &&
+                      blocks.length === 1 &&
+                      blocks[0].kind === "paragraph" &&
+                      blocks[0].indentLevel === 0
+                    ) {
+                      return (
+                        <span key={sliceKey}>
+                          {renderLine(
+                            blocks[0].lineStart,
+                            blocks[0].lineEnd,
+                            blocks[0].runs,
+                            `${sliceKey}-p0`,
+                          )}
+                        </span>
+                      );
+                    }
+
+                    return (
+                      <div key={sliceKey} className="space-y-0.5">
+                        {blocks.map((block, bIdx) => {
+                          if (block.kind === "bullet_list") {
+                            return (
+                              <ul
+                                key={`${sliceKey}-ul-${bIdx}`}
+                                className="my-0.5 list-disc space-y-0.5 pl-5"
+                              >
+                                {block.items.map((item, iIdx) => (
+                                  <li
+                                    key={`${sliceKey}-uli-${bIdx}-${iIdx}`}
+                                    style={
+                                      item.indentLevel > 0
+                                        ? { marginLeft: `${item.indentLevel * 14}px` }
+                                        : undefined
+                                    }
+                                  >
+                                    {renderLine(
+                                      item.lineStart,
+                                      item.lineEnd,
+                                      item.runs,
+                                      `${sliceKey}-ulr-${bIdx}-${iIdx}`,
+                                    )}
+                                    {item.continuationLines?.map((cl, clIdx) => (
+                                      <span key={`${sliceKey}-ulc-${bIdx}-${iIdx}-${clIdx}`}>
+                                        <br />
+                                        {cl.runs.length > 0
+                                          ? renderLine(
+                                              cl.lineStart,
+                                              cl.lineEnd,
+                                              cl.runs,
+                                              `${sliceKey}-ulcr-${bIdx}-${iIdx}-${clIdx}`,
+                                            )
+                                          : "\u00A0"}
+                                      </span>
+                                    ))}
+                                  </li>
+                                ))}
+                              </ul>
+                            );
+                          }
+                          if (block.kind === "ordered_list") {
+                            return (
+                              <ol
+                                key={`${sliceKey}-ol-${bIdx}`}
+                                className="my-0.5 list-decimal space-y-0.5 pl-5"
+                              >
+                                {block.items.map((item, iIdx) => (
+                                  <li
+                                    key={`${sliceKey}-oli-${bIdx}-${iIdx}`}
+                                    style={
+                                      item.indentLevel > 0
+                                        ? { marginLeft: `${item.indentLevel * 14}px` }
+                                        : undefined
+                                    }
+                                  >
+                                    {renderLine(
+                                      item.lineStart,
+                                      item.lineEnd,
+                                      item.runs,
+                                      `${sliceKey}-olr-${bIdx}-${iIdx}`,
+                                    )}
+                                    {item.continuationLines?.map((cl, clIdx) => (
+                                      <span key={`${sliceKey}-olc-${bIdx}-${iIdx}-${clIdx}`}>
+                                        <br />
+                                        {cl.runs.length > 0
+                                          ? renderLine(
+                                              cl.lineStart,
+                                              cl.lineEnd,
+                                              cl.runs,
+                                              `${sliceKey}-olcr-${bIdx}-${iIdx}-${clIdx}`,
+                                            )
+                                          : "\u00A0"}
+                                      </span>
+                                    ))}
+                                  </li>
+                                ))}
+                              </ol>
+                            );
+                          }
+                          return (
+                            <div
+                              key={`${sliceKey}-p-${bIdx}`}
+                              style={
+                                block.indentLevel > 0
+                                  ? { paddingLeft: `${block.indentLevel * 14}px` }
+                                  : undefined
+                              }
+                            >
+                              {block.runs.length > 0
+                                ? renderLine(
+                                    block.lineStart,
+                                    block.lineEnd,
+                                    block.runs,
+                                    `${sliceKey}-pr-${bIdx}`,
+                                  )
+                                : "\u00A0"}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  };
+
+                  if (fencedCodeBlocks.length === 0) {
+                    return renderProseSlice(renderedDisplayText, 0, "body", true);
+                  }
+
+                  const nodes: ReactNode[] = [];
+                  let cursor = 0;
+                  fencedCodeBlocks.forEach((cb, cbIdx) => {
+                    if (cb.start > cursor) {
+                      let sStart = cursor;
+                      let sEnd = cb.start;
+                      if (cbIdx > 0 && renderedDisplayText[sStart] === "\r") sStart += 1;
+                      if (cbIdx > 0 && renderedDisplayText[sStart] === "\n") sStart += 1;
+                      if (sEnd > sStart && renderedDisplayText[sEnd - 1] === "\n") sEnd -= 1;
+                      if (sEnd > sStart && renderedDisplayText[sEnd - 1] === "\r") sEnd -= 1;
+                      if (sEnd > sStart) {
+                        nodes.push(
+                          renderProseSlice(
+                            renderedDisplayText.slice(sStart, sEnd),
+                            sStart,
+                            `pre-${cbIdx}`,
+                            false,
+                          ),
+                        );
+                      }
+                    }
+                    const isCopied = copiedCodeIdx === cbIdx;
+                    nodes.push(
+                      <div
+                        key={`cb-${cbIdx}`}
+                        data-testid="msg-code-block"
+                        className="my-1.5 overflow-hidden rounded-xl border"
+                        style={{
+                          background: "var(--quote-bg)",
+                          borderColor: "var(--border-subtle)",
+                        }}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                      >
+                        <div
+                          className="flex items-center justify-between gap-2 px-2.5 py-1 text-[11px]"
+                          style={{
+                            borderBottom: "1px solid var(--border-subtle)",
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          <span className="truncate font-mono font-medium">
+                            {cb.language || t("rtfCodeBlockPlainLabel")}
+                          </span>
+                          {!selectMode && (
+                            <button
+                              type="button"
+                              data-testid="msg-code-copy-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void copyTextReliable(cb.code)
+                                  .then(() => {
+                                    setCopiedCodeIdx(cbIdx);
+                                    if (codeCopiedTimerRef.current !== null) {
+                                      window.clearTimeout(codeCopiedTimerRef.current);
+                                    }
+                                    codeCopiedTimerRef.current = window.setTimeout(() => {
+                                      codeCopiedTimerRef.current = null;
+                                      setCopiedCodeIdx(null);
+                                    }, 1800);
+                                  })
+                                  .catch((err) => onCopyError?.(err));
+                              }}
+                              title={isCopied ? t("rtfCodeBlockCopied") : t("rtfCodeBlockCopy")}
+                              className="hover-surface inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition"
+                              style={{
+                                color: isCopied
+                                  ? "var(--status-success-text)"
+                                  : "var(--text-secondary)",
+                              }}
+                            >
+                              {isCopied ? (
+                                <>
+                                  <Check className="h-3 w-3" />
+                                  <span>{t("rtfCodeBlockCopied")}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3 w-3" />
+                                  <span>{t("rtfCodeBlockCopy")}</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
+                        <pre className="overflow-x-auto whitespace-pre px-3 py-2 font-mono text-[12.5px] leading-[1.45] select-text">
+                          <code>{renderHighlightedPlain(cb.code, highlightQuery)}</code>
+                        </pre>
+                      </div>,
+                    );
+                    cursor = cb.end;
+                  });
+
+                  if (cursor < renderedDisplayText.length) {
+                    let sStart = cursor;
+                    if (renderedDisplayText[sStart] === "\r") sStart += 1;
+                    if (renderedDisplayText[sStart] === "\n") sStart += 1;
+                    if (sStart < renderedDisplayText.length) {
+                      nodes.push(
+                        renderProseSlice(
+                          renderedDisplayText.slice(sStart),
+                          sStart,
+                          "post-cb",
+                          false,
+                        ),
+                      );
+                    }
+                  }
+
+                  return nodes;
+                })()}
               {useInlineMeta && (
                 <span
                   aria-hidden="true"

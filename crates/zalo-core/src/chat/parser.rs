@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::chat::{
-    MessageDto, MessageMention, PollDto, PollOptionDto, QuoteRef, ReactionSummary, ThreadDto,
-    ThreadKind, TypingEventDto,
+    sanitize_text_styles, MessageDto, MessageMention, PollDto, PollOptionDto, QuoteRef,
+    ReactionSummary, TextStyleSpanDto, ThreadDto, ThreadKind, TypingEventDto,
 };
 use crate::socket::{
     WsEvent, CMD_AUTHEN, CMD_CLEAR_UNREAD_1_1, CMD_CLEAR_UNREAD_GROUP, CMD_CTRL_ACTION,
@@ -1759,6 +1759,18 @@ pub fn extract_content_text(v: &Value) -> Option<String> {
             Some(s.clone())
         }
         Value::Object(_) => {
+            if v.get("action")
+                .and_then(Value::as_str)
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("rtf"))
+            {
+                if let Some(title) = v
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    return Some(title.to_string());
+                }
+            }
             if let Some(s) = pick_str(
                 v,
                 &[
@@ -2662,6 +2674,114 @@ fn extract_thumb_url(
     None
 }
 
+fn parse_style_span_value(item: &Value) -> Option<TextStyleSpanDto> {
+    let start = item
+        .get("start")
+        .and_then(parse_json_i64)
+        .filter(|&n| n >= 0)
+        .and_then(|n| usize::try_from(n).ok())?;
+    let len = item
+        .get("len")
+        .and_then(parse_json_i64)
+        .filter(|&n| n > 0)
+        .and_then(|n| usize::try_from(n).ok())?;
+    let st = item.get("st").and_then(Value::as_str)?.trim();
+    if st.is_empty() {
+        return None;
+    }
+    Some(TextStyleSpanDto {
+        start,
+        len,
+        st: st.to_string(),
+    })
+}
+
+fn parse_styles_from_container(v: &Value) -> Vec<TextStyleSpanDto> {
+    let unwrapped = unwrap_json_value(v);
+    let arr_opt = match &unwrapped {
+        Value::Array(arr) => Some(arr),
+        Value::Object(obj) => obj.get("styles").and_then(Value::as_array),
+        _ => None,
+    };
+    let Some(arr) = arr_opt else {
+        return Vec::new();
+    };
+    arr.iter().filter_map(parse_style_span_value).collect()
+}
+
+fn extract_text_styles(
+    it: &Value,
+    raw_content: Option<&Value>,
+    text: &str,
+) -> Option<Vec<TextStyleSpanDto>> {
+    let text_utf16_len = text.encode_utf16().count();
+    if text_utf16_len == 0 {
+        return None;
+    }
+
+    let try_container = |val: &Value| -> Option<Vec<TextStyleSpanDto>> {
+        let raw = parse_styles_from_container(val);
+        if raw.is_empty() {
+            return None;
+        }
+        let sanitized = sanitize_text_styles(&raw, text_utf16_len);
+        (!sanitized.is_empty()).then_some(sanitized)
+    };
+
+    if let Some(content_obj) = raw_content.and_then(unwrap_json_object) {
+        if let Some(params_val) = content_obj.get("params") {
+            let params_unwrapped = unwrap_json_value(params_val);
+            if let Some(found) = try_container(&params_unwrapped) {
+                return Some(found);
+            }
+            for key in ["textProperties", "text_properties"] {
+                if let Some(tp) = params_unwrapped.get(key) {
+                    if let Some(found) = try_container(tp) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        for key in ["textProperties", "text_properties"] {
+            if let Some(tp) = content_obj.get(key) {
+                if let Some(found) = try_container(tp) {
+                    return Some(found);
+                }
+            }
+        }
+        if let Some(styles_val) = content_obj.get("styles") {
+            if let Some(found) = try_container(styles_val) {
+                return Some(found);
+            }
+        }
+    }
+
+    for key in ["textProperties", "text_properties"] {
+        if let Some(tp) = it.get(key) {
+            if let Some(found) = try_container(tp) {
+                return Some(found);
+            }
+        }
+    }
+
+    for container_key in ["propertyExt", "extMsgProp", "paramsExt", "params"] {
+        if let Some(ext) = it.get(container_key).and_then(unwrap_json_object) {
+            for tp_key in ["textProperties", "text_properties"] {
+                if let Some(tp) = ext.get(tp_key) {
+                    if let Some(found) = try_container(tp) {
+                        return Some(found);
+                    }
+                }
+            }
+            if let Some(found) = try_container(&ext) {
+                return Some(found);
+            }
+        }
+    }
+
+    None
+}
+
 fn is_e2ee_message_payload(it: &Value, msg_type: &str) -> bool {
     let mt = msg_type.trim().to_ascii_lowercase();
     if mt == "chat.e2ee" || mt.contains("e2ee") {
@@ -2762,12 +2882,25 @@ pub fn parse_chat_message(
     let is_delete_everyone = matches!(mt_trimmed_lower.as_str(), "chat.delete.everyone" | "-27");
     let is_tombstone = is_undo || is_delete_everyone;
 
-    let mut sticker_meta = if is_tombstone {
+    let rtf_content_obj = if is_tombstone {
+        None
+    } else {
+        raw_content.and_then(unwrap_json_object).filter(|o| {
+            pick_str(o, &["action"]).is_some_and(|a| a.eq_ignore_ascii_case("rtf"))
+        })
+    };
+    let is_rtf_content = rtf_content_obj.is_some();
+    if is_rtf_content {
+        msg_type = "chat.text".to_string();
+    }
+
+    let mut sticker_meta = if is_tombstone || is_rtf_content {
         None
     } else {
         raw_content.and_then(extract_sticker_info)
     };
     if !is_tombstone
+        && !is_rtf_content
         && sticker_meta.is_none()
         && matches!(mt_trimmed_lower.as_str(), "chat.sticker" | "sticker" | "4" | "36")
     {
@@ -2788,27 +2921,32 @@ pub fn parse_chat_message(
         || (!send2me_id.is_empty() && clean_uid_from_hint == send2me_id);
 
     let outer_action = pick_str(it, &["action", "msgAction", "subType"]);
-    let reminder_meta = if !is_tombstone {
+    let reminder_meta = if !is_tombstone && !is_rtf_content {
         extract_reminder_meta(raw_content, &msg_type, outer_action.as_deref())
     } else {
         None
     };
-    let poll_meta = if !is_tombstone && reminder_meta.is_none() {
+    let poll_meta = if !is_tombstone && !is_rtf_content && reminder_meta.is_none() {
         extract_poll_meta(raw_content, &msg_type, outer_action.as_deref())
     } else {
         None
     };
-    let call_meta = if !is_tombstone && reminder_meta.is_none() && poll_meta.is_none() {
-        extract_call_meta(raw_content, &msg_type, is_outgoing_hint)
-    } else {
-        None
-    };
-    let contact_card_meta =
-        if !is_tombstone && reminder_meta.is_none() && poll_meta.is_none() && call_meta.is_none() {
-            extract_contact_card_meta(raw_content, Some(it), &msg_type, outer_action.as_deref())
+    let call_meta =
+        if !is_tombstone && !is_rtf_content && reminder_meta.is_none() && poll_meta.is_none() {
+            extract_call_meta(raw_content, &msg_type, is_outgoing_hint)
         } else {
             None
         };
+    let contact_card_meta = if !is_tombstone
+        && !is_rtf_content
+        && reminder_meta.is_none()
+        && poll_meta.is_none()
+        && call_meta.is_none()
+    {
+        extract_contact_card_meta(raw_content, Some(it), &msg_type, outer_action.as_deref())
+    } else {
+        None
+    };
     #[cfg(debug_assertions)]
     if let Some(ref card) = contact_card_meta {
         if card.user_id.is_empty() {
@@ -2891,6 +3029,7 @@ pub fn parse_chat_message(
             .is_some_and(|a| a.to_ascii_lowercase().contains("link"));
 
     let is_detected_external_link = !is_tombstone
+        && !is_rtf_content
         && reminder_meta.is_none()
         && poll_meta.is_none()
         && call_meta.is_none()
@@ -2904,6 +3043,7 @@ pub fn parse_chat_message(
     }
 
     let (mut attachment_url, mut attachment_name) = if is_tombstone
+        || is_rtf_content
         || reminder_meta.is_some()
         || poll_meta.is_some()
         || call_meta.is_some()
@@ -3047,13 +3187,24 @@ pub fn parse_chat_message(
                 })
             })
             .unwrap_or_default()
+    } else if let Some(ref rtf_obj) = rtf_content_obj {
+        rtf_obj
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| raw_content.and_then(extract_content_text))
+            .unwrap_or_default()
     } else {
         raw_content.and_then(extract_content_text).unwrap_or_default()
     };
 
     let mt_lower = msg_type.trim().to_ascii_lowercase();
     let is_link_capable =
-        is_link_or_card_msg_type(&mt_lower) || action_looks_like_link || is_detected_external_link;
+        !is_rtf_content
+            && (is_link_or_card_msg_type(&mt_lower)
+                || action_looks_like_link
+                || is_detected_external_link);
 
     if !is_tombstone && contact_card_meta.is_none() && is_link_capable {
         if let Some(link_url) = extract_link_href(raw_content, Some(it)) {
@@ -3223,6 +3374,7 @@ pub fn parse_chat_message(
             duration_ms: None,
             thumb_url: None,
             reaction_actors: Vec::new(),
+            text_styles: None,
         });
     }
 
@@ -3247,6 +3399,11 @@ pub fn parse_chat_message(
     } else {
         extract_thumb_url(it, raw_content, &msg_type, attachment_url.as_deref())
     };
+    let text_styles = if is_tombstone {
+        None
+    } else {
+        extract_text_styles(it, raw_content, &text)
+    };
 
     Some(MessageDto {
         msg_id,
@@ -3270,6 +3427,7 @@ pub fn parse_chat_message(
         duration_ms,
         thumb_url,
         reaction_actors: Vec::new(),
+        text_styles,
     })
 }
 
@@ -3336,6 +3494,7 @@ pub fn parse_ws_event(ev: &WsEvent, my_uid: &str, send2me_id: &str) -> Vec<WsPar
                         msg.thumb_url = None;
                         msg.quote = None;
                         msg.mentions.clear();
+                        msg.text_styles = None;
                     }
                 }
             }
@@ -9301,5 +9460,133 @@ mod tests {
             }
             other => panic!("expected fsending event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_rtf_content_and_top_level_text_properties_styles() {
+        // 1. Incoming `content: { action: "rtf", title, params: "{\"styles\":[...],\"ver\":1}" }`
+        let rtf_item = json!({
+            "msgId": "rtf-1",
+            "uidFrom": "222",
+            "idTo": "111",
+            "msgType": "webchat",
+            "ts": "1796000000100",
+            "content": {
+                "action": "rtf",
+                "title": "Xin chào 😀 Teza",
+                "params": "{\"styles\":[{\"start\":0,\"len\":8,\"st\":\"b,c_DB342E,<script>\"},{\"start\":12,\"len\":20,\"st\":\"i,f_18,f_99\"}],\"ver\":1}"
+            }
+        });
+        let parsed_rtf = parse_chat_message(&rtf_item, None, "111", "", false).unwrap();
+        assert_eq!(parsed_rtf.msg_type, "chat.text");
+        assert_eq!(parsed_rtf.text, "Xin chào 😀 Teza");
+        assert_eq!(parsed_rtf.attachment_url, None);
+        assert_eq!(parsed_rtf.attachment_name, None);
+        // UTF-16 len of "Xin chào 😀 Teza": 9 ("Xin chào ") + 2 ("😀") + 5 (" Teza") = 16
+        assert_eq!(
+            parsed_rtf.text_styles,
+            Some(vec![
+                TextStyleSpanDto {
+                    start: 0,
+                    len: 8,
+                    st: "b,c_db342e".into(),
+                },
+                TextStyleSpanDto {
+                    start: 12,
+                    len: 4,
+                    st: "i,f_18".into(),
+                },
+            ])
+        );
+
+        // 2. Incoming stringified `content` with object `params` and URL title stays `chat.text`
+        let rtf_url_item = json!({
+            "msgId": "rtf-2",
+            "uidFrom": "222",
+            "idTo": "111",
+            "msgType": "chat.text",
+            "ts": "1796000000200",
+            "content": "{\"action\":\"rtf\",\"title\":\"https://example.com\",\"params\":{\"styles\":[{\"start\":0,\"len\":19,\"st\":\"u,lst_1,ind_10\"}],\"ver\":0}}"
+        });
+        let parsed_rtf_url = parse_chat_message(&rtf_url_item, None, "111", "", false).unwrap();
+        assert_eq!(parsed_rtf_url.msg_type, "chat.text");
+        assert_eq!(parsed_rtf_url.text, "https://example.com");
+        assert_eq!(parsed_rtf_url.attachment_url, None);
+        assert_eq!(parsed_rtf_url.attachment_name, None);
+        assert_eq!(
+            parsed_rtf_url.text_styles,
+            Some(vec![TextStyleSpanDto {
+                start: 0,
+                len: 19,
+                st: "u,lst_1,ind_10".into(),
+            }])
+        );
+
+        // 3. Top-level `textProperties` (JSON string) on plain text message
+        let top_tp_item = json!({
+            "msgId": "rtf-3",
+            "uidFrom": "222",
+            "idTo": "111",
+            "msgType": "chat.text",
+            "ts": "1796000000300",
+            "content": "Tin nhắn nổi bật",
+            "textProperties": "{\"styles\":[{\"start\":0,\"len\":8,\"st\":\"b,s\"}],\"ver\":0}"
+        });
+        let parsed_top = parse_chat_message(&top_tp_item, None, "111", "", false).unwrap();
+        assert_eq!(parsed_top.msg_type, "chat.text");
+        assert_eq!(parsed_top.text, "Tin nhắn nổi bật");
+        assert_eq!(
+            parsed_top.text_styles,
+            Some(vec![TextStyleSpanDto {
+                start: 0,
+                len: 8,
+                st: "b,s".into(),
+            }])
+        );
+
+        // 4. `propertyExt.textProperties` (JSON object)
+        let ext_tp_item = json!({
+            "msgId": "rtf-4",
+            "uidFrom": "222",
+            "idTo": "111",
+            "msgType": "chat.text",
+            "ts": "1796000000400",
+            "content": "Gạch đầu dòng",
+            "propertyExt": {
+                "textProperties": {
+                    "styles": [{ "start": 0, "len": 13, "st": "lst_2,ind_20" }],
+                    "ver": 0
+                }
+            }
+        });
+        let parsed_ext = parse_chat_message(&ext_tp_item, None, "111", "", false).unwrap();
+        assert_eq!(
+            parsed_ext.text_styles,
+            Some(vec![TextStyleSpanDto {
+                start: 0,
+                len: 13,
+                st: "lst_2,ind_20".into(),
+            }])
+        );
+
+        // 5. `params.styles` (stringified params)
+        let params_styles_item = json!({
+            "msgId": "rtf-5",
+            "uidFrom": "222",
+            "idTo": "111",
+            "msgType": "chat.text",
+            "ts": "1796000000500",
+            "content": "Mục một",
+            "params": "{\"styles\":[{\"start\":0,\"len\":7,\"st\":\"b,br\"}]}"
+        });
+        let parsed_params = parse_chat_message(&params_styles_item, None, "111", "", false).unwrap();
+        assert_eq!(
+            parsed_params.text_styles,
+            Some(vec![TextStyleSpanDto {
+                start: 0,
+                len: 7,
+                st: "b,br".into(),
+            }])
+        );
     }
 }

@@ -477,6 +477,98 @@ pub struct MediaStorePageDto {
     pub last_id: Option<String>,
 }
 
+pub const MAX_TEXT_STYLE_SPANS: usize = 512;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TextStyleSpanDto {
+    pub start: usize,
+    pub len: usize,
+    pub st: String,
+}
+
+fn sanitize_single_style_token(raw: &str) -> Option<String> {
+    let tok = raw.trim();
+    match tok {
+        "b" | "i" | "u" | "s" | "lst_1" | "lst_2" | "br" => Some(tok.to_string()),
+        _ => {
+            if let Some(rest) = tok.strip_prefix("f_") {
+                if !rest.is_empty()
+                    && !rest.starts_with('0')
+                    && rest.bytes().all(|b| b.is_ascii_digit())
+                {
+                    if let Ok(px) = rest.parse::<u16>() {
+                        if (10..=48).contains(&px) {
+                            return Some(format!("f_{px}"));
+                        }
+                    }
+                }
+                None
+            } else if let Some(rest) = tok.strip_prefix("c_").or_else(|| tok.strip_prefix("C_")) {
+                if rest.len() == 6 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    Some(format!("c_{}", rest.to_ascii_lowercase()))
+                } else {
+                    None
+                }
+            } else if let Some(rest) = tok.strip_prefix("ind_") {
+                if !rest.is_empty()
+                    && !rest.starts_with('0')
+                    && rest.bytes().all(|b| b.is_ascii_digit())
+                {
+                    if let Ok(level) = rest.parse::<u16>() {
+                        if (10..=50).contains(&level) {
+                            return Some(format!("ind_{level}"));
+                        }
+                    }
+                }
+                None
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Sanitize Zalo PC 26.11.12 rich-text style spans against a strict token allowlist
+/// and clamp UTF-16 `start`/`len` offsets safely to `text_utf16_len` (capped at 512 spans).
+pub fn sanitize_text_styles(
+    styles: &[TextStyleSpanDto],
+    text_utf16_len: usize,
+) -> Vec<TextStyleSpanDto> {
+    if text_utf16_len == 0 || styles.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(styles.len().min(MAX_TEXT_STYLE_SPANS));
+    for span in styles {
+        if out.len() >= MAX_TEXT_STYLE_SPANS {
+            break;
+        }
+        if span.start >= text_utf16_len || span.len == 0 {
+            continue;
+        }
+        let clamped_len = span.len.min(text_utf16_len - span.start);
+        if clamped_len == 0 {
+            continue;
+        }
+        let mut clean_tokens: Vec<String> = Vec::new();
+        for part in span.st.split(',') {
+            if let Some(valid) = sanitize_single_style_token(part) {
+                if !clean_tokens.iter().any(|existing| existing == &valid) {
+                    clean_tokens.push(valid);
+                }
+            }
+        }
+        if clean_tokens.is_empty() {
+            continue;
+        }
+        out.push(TextStyleSpanDto {
+            start: span.start,
+            len: clamped_len,
+            st: clean_tokens.join(","),
+        });
+    }
+    out
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MessageDto {
     pub msg_id: String,
@@ -507,6 +599,8 @@ pub struct MessageDto {
     pub thumb_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reaction_actors: Vec<ReactionActorSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_styles: Option<Vec<TextStyleSpanDto>>,
 }
 
 const HANGUL_S_BASE: u32 = 0xAC00;
@@ -879,5 +973,107 @@ mod tests {
         assert_eq!(&from_ms[13..14], "-");
         assert_eq!(&from_ms[16..17], "-");
         assert_eq!(format_local_filename_timestamp(0).len(), 19);
+    }
+
+    #[test]
+    fn sanitize_text_styles_validates_tokens_clamps_utf16_and_caps_512() {
+        // 1. Valid tokens, case-normalized hex color, deduplication, and XSS/invalid stripping
+        let text = "Hello 😀 World"; // UTF-16 len: 6 ("Hello ") + 2 ("😀") + 6 (" World") = 14
+        let utf16_len = text.encode_utf16().count();
+        assert_eq!(utf16_len, 14);
+
+        let input = vec![
+            TextStyleSpanDto {
+                start: 0,
+                len: 5,
+                st: "b, i, b, u, s, c_DB342E, c_db342e, f_18, ind_20, lst_1, br".into(),
+            },
+            // XSS & out-of-range tokens mixed with one valid token
+            TextStyleSpanDto {
+                start: 6,
+                len: 20, // clamps to 14 - 6 = 8
+                st: "<script>alert(1)</script>,javascript:void(0),f_9,f_49,f_014,c_fff,c_gggggg,c_123456;color:red,ind_5,ind_60,lst_3,lst_2,f_10,f_48,ind_10,ind_50".into(),
+            },
+            // Only invalid tokens -> dropped
+            TextStyleSpanDto {
+                start: 0,
+                len: 3,
+                st: "expression(alert(1)),url(https://evil.test),color:red".into(),
+            },
+            // Zero length -> dropped
+            TextStyleSpanDto {
+                start: 2,
+                len: 0,
+                st: "b".into(),
+            },
+            // Start >= text_utf16_len -> dropped
+            TextStyleSpanDto {
+                start: 14,
+                len: 1,
+                st: "b".into(),
+            },
+            TextStyleSpanDto {
+                start: 999,
+                len: 5,
+                st: "i".into(),
+            },
+        ];
+
+        let sanitized = sanitize_text_styles(&input, utf16_len);
+        assert_eq!(sanitized.len(), 2);
+        assert_eq!(
+            sanitized[0],
+            TextStyleSpanDto {
+                start: 0,
+                len: 5,
+                st: "b,i,u,s,c_db342e,f_18,ind_20,lst_1,br".into(),
+            }
+        );
+        assert_eq!(
+            sanitized[1],
+            TextStyleSpanDto {
+                start: 6,
+                len: 8,
+                st: "lst_2,f_10,f_48,ind_10,ind_50".into(),
+            }
+        );
+
+        // 2. Empty text always returns empty
+        assert!(sanitize_text_styles(&input, 0).is_empty());
+
+        // 3. Hard cap at 512 spans
+        let many: Vec<TextStyleSpanDto> = (0..600)
+            .map(|i| TextStyleSpanDto {
+                start: i % 10,
+                len: 1,
+                st: "b".into(),
+            })
+            .collect();
+        let capped = sanitize_text_styles(&many, 20);
+        assert_eq!(capped.len(), MAX_TEXT_STYLE_SPANS);
+
+        // 4. MessageDto omits text_styles when None and roundtrips when Some
+        let plain_dto = MessageDto {
+            msg_id: "m1".into(),
+            text: "hi".into(),
+            ..Default::default()
+        };
+        let plain_json = serde_json::to_string(&plain_dto).unwrap();
+        assert!(!plain_json.contains("text_styles"));
+
+        let styled_dto = MessageDto {
+            msg_id: "m2".into(),
+            text: "hi".into(),
+            text_styles: Some(vec![TextStyleSpanDto {
+                start: 0,
+                len: 2,
+                st: "b,c_db342e".into(),
+            }]),
+            ..Default::default()
+        };
+        let styled_json = serde_json::to_string(&styled_dto).unwrap();
+        assert!(styled_json.contains("\"text_styles\""));
+        let decoded: MessageDto = serde_json::from_str(&styled_json).unwrap();
+        assert_eq!(decoded.text_styles, styled_dto.text_styles);
     }
 }

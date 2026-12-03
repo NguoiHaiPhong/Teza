@@ -50,6 +50,7 @@ interface Props {
   canRecapture?: boolean;
   onToggleHideWindow: (val: boolean) => void;
   onRecapture?: (opts: { monitorIndex: number | null; captureAll: boolean }) => void;
+  onRecaptureRegion?: () => void;
   onClose: () => void;
   onAttach: (
     attachment: PendingAttachment,
@@ -141,6 +142,7 @@ export function ScreenshotEditorModal({
   canRecapture = false,
   onToggleHideWindow,
   onRecapture,
+  onRecaptureRegion,
   onClose,
   onAttach,
   onSend,
@@ -877,12 +879,16 @@ export function ScreenshotEditorModal({
               <button
                 type="button"
                 disabled={capturing}
-                onClick={() =>
-                  onRecapture({
-                    monitorIndex: activeMonitorIndex,
-                    captureAll: activeMonitorIndex === null && monitors.length > 1,
-                  })
-                }
+                onClick={() => {
+                  if (onRecaptureRegion) {
+                    onRecaptureRegion();
+                  } else {
+                    onRecapture({
+                      monitorIndex: activeMonitorIndex,
+                      captureAll: activeMonitorIndex === null && monitors.length > 1,
+                    });
+                  }
+                }}
                 className="hover-surface flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-50"
                 style={{
                   background: "var(--bg-surface)",

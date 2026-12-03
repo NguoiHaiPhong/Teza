@@ -5,8 +5,10 @@ import { isThreadCurrentlyMuted } from "./notifyPrefs.ts";
 import {
   CONTACT_CARD_PREFIX,
   POLL_PREFIX,
+  REMINDER_PREFIX,
   parseContactCardPayload,
   parsePollPayload,
+  parseReminderPayload,
 } from "./richMessage.ts";
 import { looksLikeInternationalPhoneQuery } from "./searchNormalize.ts";
 
@@ -46,6 +48,141 @@ export function formatThreadTime(ts: number, lang: UiLanguage = "vi"): string {
 
 export function isOptimisticPollMsgId(msgId: string): boolean {
   return msgId.startsWith("poll-") || msgId.startsWith("local-poll-");
+}
+
+export function isOptimisticReminderMsgId(msgId: string): boolean {
+  return msgId.startsWith("rem-") || msgId.startsWith("local-rem-");
+}
+
+function normalizeReminderTitle(raw: string): string {
+  let s = raw.trim();
+  while (true) {
+    const trimmed = s.replace(/^⏰+\s*/u, "").trim();
+    const low = trimmed.toLowerCase();
+    if (low.startsWith("nhắc hẹn:")) {
+      s = trimmed.slice("nhắc hẹn:".length).trim();
+    } else if (low.startsWith("nhac hen:")) {
+      s = trimmed.slice("nhac hen:".length).trim();
+    } else if (low.startsWith("reminder:")) {
+      s = trimmed.slice("reminder:".length).trim();
+    } else {
+      s = trimmed;
+      break;
+    }
+  }
+  return s
+    .replace(/^["']+|["']+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function isGenericReminderTitle(norm: string): boolean {
+  return (
+    !norm ||
+    norm === "nhắc hẹn" ||
+    norm === "nhac hen" ||
+    norm === "[nhắc hẹn]" ||
+    norm === "reminder" ||
+    norm === "[reminder]"
+  );
+}
+
+function isReminderMessage(m: MessageDto): boolean {
+  return (
+    m.msg_type.toLowerCase() === "chat.reminder" ||
+    Boolean(m.attachment_name?.startsWith(REMINDER_PREFIX)) ||
+    isOptimisticReminderMsgId(m.msg_id)
+  );
+}
+
+function extractReminderMetaForDedupe(m: MessageDto): {
+  title: string;
+  startTime: number;
+  repeat: number;
+  reminderId: string;
+  scheduleText: string;
+} {
+  const parsed = parseReminderPayload(m);
+  let reminderId = (parsed?.reminderId ?? "").trim();
+  if (!reminderId && m.msg_id.startsWith("rem-")) {
+    const rest = m.msg_id.slice("rem-".length).trim();
+    const looksLikeEpochMs = /^1\d{12}$/.test(rest);
+    if (rest && !looksLikeEpochMs) {
+      reminderId = rest;
+    }
+  }
+  const title = (parsed?.title ?? m.text ?? "").trim();
+  return {
+    title,
+    startTime: parsed?.startTime ?? 0,
+    repeat: parsed?.repeat ?? 0,
+    reminderId,
+    scheduleText: (parsed?.scheduleText ?? "").trim(),
+  };
+}
+
+function remindersMatchForDedupe(syn: MessageDto, real: MessageDto, clockOffsetMs = 0): boolean {
+  if (syn.thread_id !== real.thread_id) return false;
+  const sm = extractReminderMetaForDedupe(syn);
+  const rm = extractReminderMetaForDedupe(real);
+  if (sm.reminderId && rm.reminderId) {
+    return sm.reminderId === rm.reminderId;
+  }
+  const safeOffset = Number.isFinite(clockOffsetMs) ? clockOffsetMs : 0;
+  const rawDelta = Math.abs(real.ts - syn.ts);
+  const offsetDelta = Math.abs(real.ts - (syn.ts + safeOffset));
+  const tsDelta = Math.min(rawDelta, offsetDelta);
+  if (tsDelta > 180_000) return false;
+  if (sm.startTime > 0 && rm.startTime > 0 && Math.abs(sm.startTime - rm.startTime) > 60_000) {
+    return false;
+  }
+  const synNorm = normalizeReminderTitle(sm.title);
+  const realNorm = normalizeReminderTitle(rm.title);
+  if (!isGenericReminderTitle(synNorm) && !isGenericReminderTitle(realNorm)) {
+    if (synNorm === realNorm) return true;
+    if (tsDelta <= 30_000 && (realNorm.includes(synNorm) || synNorm.includes(realNorm))) {
+      return true;
+    }
+    return false;
+  }
+  if (tsDelta <= 15_000 && !isGenericReminderTitle(synNorm)) {
+    const schedNorm = normalizeReminderTitle(rm.scheduleText);
+    return schedNorm.includes(synNorm) || isGenericReminderTitle(realNorm);
+  }
+  return false;
+}
+
+function mergeReminderMessages(target: MessageDto, donor: MessageDto): MessageDto {
+  const tm = extractReminderMetaForDedupe(target);
+  const dm = extractReminderMetaForDedupe(donor);
+  const tNorm = normalizeReminderTitle(tm.title);
+  const dNorm = normalizeReminderTitle(dm.title);
+  const title = !isGenericReminderTitle(tNorm)
+    ? tm.title
+    : !isGenericReminderTitle(dNorm)
+      ? dm.title
+      : tm.title || dm.title || "Nhắc hẹn";
+  const merged: Record<string, unknown> = {
+    title,
+    startTime: tm.startTime > 0 ? tm.startTime : dm.startTime,
+    repeat: tm.repeat > 0 ? tm.repeat : dm.repeat,
+    reminderId: tm.reminderId || dm.reminderId,
+  };
+  const sched = tm.scheduleText || dm.scheduleText;
+  if (sched) {
+    merged.scheduleText = sched;
+  }
+  return {
+    ...target,
+    msg_type: "chat.reminder",
+    attachment_url: null,
+    attachment_name: `${REMINDER_PREFIX}${JSON.stringify(merged)}`,
+    text:
+      !target.text.trim() || isGenericReminderTitle(normalizeReminderTitle(target.text))
+        ? `Nhắc hẹn: ${title}`
+        : target.text,
+  };
 }
 
 export function isPollVoteActivityQuestion(raw: string): boolean {
@@ -319,7 +456,42 @@ function mergeContactCardMessages(existing: MessageDto, incoming: MessageDto): M
   };
 }
 
-export function upsertMsg(list: MessageDto[], incoming: MessageDto): MessageDto[] {
+function preserveTextStylesIfSparse(existing: MessageDto, incoming: MessageDto): MessageDto {
+  if (
+    !incoming.is_recalled &&
+    (!incoming.text_styles || incoming.text_styles.length === 0) &&
+    existing.text_styles &&
+    existing.text_styles.length > 0 &&
+    incoming.text === existing.text
+  ) {
+    return {
+      ...incoming,
+      text_styles: existing.text_styles,
+    };
+  }
+  return incoming;
+}
+
+export function compareMessages(a: MessageDto, b: MessageDto): number {
+  if (a.ts !== b.ts) return a.ts - b.ts;
+  const aOpt = a.msg_id.startsWith("opt-");
+  const bOpt = b.msg_id.startsWith("opt-");
+  if (aOpt !== bOpt) return aOpt ? 1 : -1;
+  if (a.msg_id === b.msg_id) return 0;
+  const aNum = /^\d+$/.test(a.msg_id);
+  const bNum = /^\d+$/.test(b.msg_id);
+  if (aNum && bNum) {
+    if (a.msg_id.length !== b.msg_id.length) return a.msg_id.length - b.msg_id.length;
+    return a.msg_id < b.msg_id ? -1 : 1;
+  }
+  return a.msg_id < b.msg_id ? -1 : 1;
+}
+
+export function upsertMsg(
+  list: MessageDto[],
+  incoming: MessageDto,
+  clockOffsetMs = 0,
+): MessageDto[] {
   const { pollId: incomingPollId, poll: incomingPoll } = extractPollIdForDedupe(incoming);
 
   const idx = list.findIndex((m) => m.msg_id === incoming.msg_id);
@@ -335,10 +507,13 @@ export function upsertMsg(list: MessageDto[], incoming: MessageDto): MessageDto[
     } else if (existing.attachment_name?.startsWith(CONTACT_CARD_PREFIX)) {
       replacement = mergeContactCardMessages(existing, incoming);
     }
-    next[idx] = replacement;
-    return incomingPollId > 0
-      ? dedupePollGroups(next, { threadId: incoming.thread_id, pollId: incomingPollId })
-      : next;
+    const merged = preserveTextStylesIfSparse(existing, replacement);
+    next[idx] = merged;
+    const out =
+      incomingPollId > 0
+        ? dedupePollGroups(next, { threadId: incoming.thread_id, pollId: incomingPollId })
+        : next;
+    return merged.ts !== existing.ts ? out.sort(compareMessages) : out;
   }
 
   let base = list;
@@ -445,21 +620,62 @@ export function upsertMsg(list: MessageDto[], incoming: MessageDto): MessageDto[
     }
   }
 
+  if (isReminderMessage(toInsert)) {
+    if (!isOptimisticReminderMsgId(toInsert.msg_id)) {
+      const matchingSynIndices: number[] = [];
+      for (let i = 0; i < base.length; i++) {
+        const m = base[i];
+        if (
+          isOptimisticReminderMsgId(m.msg_id) &&
+          remindersMatchForDedupe(m, toInsert, clockOffsetMs)
+        ) {
+          matchingSynIndices.push(i);
+        }
+      }
+      if (matchingSynIndices.length > 0) {
+        for (const synIdx of matchingSynIndices) {
+          toInsert = mergeReminderMessages(toInsert, base[synIdx]);
+        }
+        const dropped = new Set(matchingSynIndices);
+        base = base.filter((_, i) => !dropped.has(i));
+      }
+    } else {
+      const realIdx = base.findIndex(
+        (m) =>
+          !isOptimisticReminderMsgId(m.msg_id) &&
+          isReminderMessage(m) &&
+          remindersMatchForDedupe(toInsert, m, clockOffsetMs),
+      );
+      if (realIdx >= 0) {
+        const next = [...base];
+        next[realIdx] = mergeReminderMessages(base[realIdx], toInsert);
+        return next;
+      }
+    }
+  }
+
   if (toInsert.is_outgoing && !toInsert.msg_id.startsWith("opt-")) {
     const incomingText = toInsert.text.trim();
-    const optIdx = base.findIndex(
-      (m) =>
-        m.is_outgoing &&
-        m.msg_id.startsWith("opt-") &&
-        m.thread_id === toInsert.thread_id &&
-        m.text.trim() === incomingText &&
-        Math.abs(toInsert.ts - m.ts) < 30_000,
-    );
+    const incomingCliId = toInsert.cli_msg_id?.trim() ?? "";
+    const safeOffset = Number.isFinite(clockOffsetMs) ? clockOffsetMs : 0;
+    const optIdx = base.findIndex((m) => {
+      if (!m.is_outgoing || !m.msg_id.startsWith("opt-") || m.thread_id !== toInsert.thread_id) {
+        return false;
+      }
+      const optCliId = m.cli_msg_id?.trim() ?? "";
+      if (incomingCliId && optCliId) {
+        return incomingCliId === optCliId;
+      }
+      if (m.text.trim() !== incomingText) return false;
+      const rawDelta = Math.abs(toInsert.ts - m.ts);
+      const offsetDelta = Math.abs(toInsert.ts - (m.ts + safeOffset));
+      return Math.min(rawDelta, offsetDelta) < 30_000;
+    });
     if (optIdx >= 0) {
       base = [...base.slice(0, optIdx), ...base.slice(optIdx + 1)];
     }
   }
-  return [...base, toInsert].sort((a, b) => a.ts - b.ts);
+  return [...base, toInsert].sort(compareMessages);
 }
 
 export function compareThreads(a: ThreadDto, b: ThreadDto): number {
@@ -1097,10 +1313,13 @@ export function reconcileUpdatedMessage(
       next[idx] = withMergedPollPayload(normalized, mergePollDto(existingPoll, incomingPoll));
       return dedupePollGroups(next, { threadId: normalized.thread_id, pollId: incomingPoll.poll_id });
     }
-    next[idx] = list[idx].attachment_name?.startsWith(CONTACT_CARD_PREFIX)
-      ? mergeContactCardMessages(list[idx], normalized)
+    const existing = list[idx];
+    const merged = existing.attachment_name?.startsWith(CONTACT_CARD_PREFIX)
+      ? mergeContactCardMessages(existing, normalized)
       : normalized;
-    return next;
+    const finalMsg = preserveTextStylesIfSparse(existing, merged);
+    next[idx] = finalMsg;
+    return finalMsg.ts !== existing.ts ? next.sort(compareMessages) : next;
   }
   const { pollId: incomingPollId, poll: incomingPoll } = extractPollIdForDedupe(normalized);
   if (incomingPoll && incomingPollId > 0) {

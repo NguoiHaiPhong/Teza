@@ -118,7 +118,12 @@ test("getAccessBadgeTone computes accurate overall and per-axis tones", () => {
 test("formatToolDisplayName maps prefixed and unprefixed MCP tools across vi, en, and ko", () => {
   assert.equal(stripToolPrefix("teza__search_messages"), "search_messages");
   assert.equal(stripToolPrefix("mcp__teza__win_run_powershell"), "win_run_powershell");
+  assert.equal(stripToolPrefix("mcp_teza_get_messages"), "get_messages");
+  assert.equal(stripToolPrefix("mcp_teza_list_threads"), "list_threads");
+  assert.equal(stripToolPrefix("teza/get_account_info"), "get_account_info");
   assert.equal(stripToolPrefix("send_message"), "send_message");
+  assert.equal(formatToolDisplayName("mcp_teza_get_messages", "vi"), "Đọc lịch sử tin nhắn");
+  assert.equal(formatToolDisplayName("mcp_teza_list_threads", "en"), "List conversations");
 
   const coreTools = [
     "get_account_info",

@@ -3,12 +3,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use reqwest::cookie::{CookieStore, Jar};
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, COOKIE, ORIGIN, REFERER};
+use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, COOKIE, DATE, ORIGIN, REFERER};
 use reqwest::multipart::{Form, Part};
 use reqwest::{redirect, Client, Method};
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,103 @@ use crate::relay::RelayConfig;
 
 pub const ZPW_VER: &str = "697";
 pub const ZPW_TYPE: &str = "30";
+
+/// Minimum plausible epoch ms (2020-01-01T00:00:00Z) for server clock calibration samples.
+const MIN_VALID_SERVER_EPOCH_MS: i64 = 1_577_836_800_000;
+/// Process-wide server clock offset (`server_ms - local_ms`), calibrated automatically from
+/// Zalo HTTP `Date` headers and live WebSocket message timestamps so workstations behind a
+/// corporate relay without NTP/Internet still produce chronologically accurate timestamps.
+static SERVER_CLOCK_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
+/// Calibration precision tier: `0` = uncalibrated, `1` = HTTP `Date` (±500ms), `2` = live WS ms.
+static SERVER_CLOCK_PRECISION: AtomicU8 = AtomicU8::new(0);
+
+/// Returns the estimated `server_ms - local_ms` clock offset in milliseconds (`0` when uncalibrated).
+pub fn server_clock_offset_ms() -> i64 {
+    SERVER_CLOCK_OFFSET_MS.load(Ordering::Relaxed)
+}
+
+/// Returns `true` once at least one Zalo server clock sample (HTTP `Date` or live WS) was observed.
+pub fn is_server_clock_calibrated() -> bool {
+    SERVER_CLOCK_PRECISION.load(Ordering::Relaxed) > 0
+}
+
+/// Returns current UTC time in milliseconds adjusted to Zalo's server clock.
+pub fn server_now_ms() -> i64 {
+    chrono::Utc::now()
+        .timestamp_millis()
+        .saturating_add(server_clock_offset_ms())
+}
+
+pub(crate) fn compute_http_date_clock_update(
+    date_header: &str,
+    local_now_ms: i64,
+    cur_offset_ms: i64,
+    cur_precision: u8,
+) -> Option<(i64, u8)> {
+    let dt = chrono::DateTime::parse_from_rfc2822(date_header.trim()).ok()?;
+    // HTTP `Date` truncates sub-second precision; midpoint (+500ms) minimizes worst-case error.
+    let server_ms = dt.timestamp_millis().saturating_add(500);
+    if server_ms < MIN_VALID_SERVER_EPOCH_MS {
+        return None;
+    }
+    let sample_offset = server_ms.saturating_sub(local_now_ms);
+    if cur_precision == 0 || sample_offset.saturating_sub(cur_offset_ms).abs() > 1_500 {
+        Some((sample_offset, 1))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn compute_live_ts_clock_update(
+    server_ts_ms: i64,
+    local_now_ms: i64,
+    cur_offset_ms: i64,
+    cur_precision: u8,
+) -> Option<(i64, u8)> {
+    let norm_ts = crate::chat::parser::normalize_ts_ms(server_ts_ms);
+    if norm_ts < MIN_VALID_SERVER_EPOCH_MS {
+        return None;
+    }
+    let sample_offset = norm_ts.saturating_sub(local_now_ms);
+    // When HTTP `Date` already anchored our clock, ignore WS pushes delayed by >5s (e.g. reconnect bursts).
+    if cur_precision == 0 || sample_offset.saturating_sub(cur_offset_ms).abs() <= 5_000 {
+        Some((sample_offset, 2))
+    } else {
+        None
+    }
+}
+
+/// Calibrate process-wide server clock offset from an HTTP `Date` header returned by Zalo.
+pub fn observe_http_date_header(date_header: &str) -> Option<i64> {
+    let local_now_ms = chrono::Utc::now().timestamp_millis();
+    let cur_offset = SERVER_CLOCK_OFFSET_MS.load(Ordering::Relaxed);
+    let cur_prec = SERVER_CLOCK_PRECISION.load(Ordering::Relaxed);
+    if let Some((next_offset, next_prec)) =
+        compute_http_date_clock_update(date_header, local_now_ms, cur_offset, cur_prec)
+    {
+        SERVER_CLOCK_OFFSET_MS.store(next_offset, Ordering::Relaxed);
+        SERVER_CLOCK_PRECISION.store(next_prec, Ordering::Relaxed);
+        Some(next_offset)
+    } else {
+        None
+    }
+}
+
+/// Refine process-wide server clock offset from a freshly pushed live Zalo WebSocket message.
+pub fn observe_live_server_ts_ms(server_ts_ms: i64) -> Option<i64> {
+    let local_now_ms = chrono::Utc::now().timestamp_millis();
+    let cur_offset = SERVER_CLOCK_OFFSET_MS.load(Ordering::Relaxed);
+    let cur_prec = SERVER_CLOCK_PRECISION.load(Ordering::Relaxed);
+    if let Some((next_offset, next_prec)) =
+        compute_live_ts_clock_update(server_ts_ms, local_now_ms, cur_offset, cur_prec)
+    {
+        SERVER_CLOCK_OFFSET_MS.store(next_offset, Ordering::Relaxed);
+        SERVER_CLOCK_PRECISION.store(next_prec, Ordering::Relaxed);
+        Some(next_offset)
+    } else {
+        None
+    }
+}
 
 /// Returns `true` when `error_code` indicates an expired or invalid `zpw_sek` session key.
 pub fn is_session_expired_code(code: i64) -> bool {
@@ -1557,6 +1655,9 @@ impl Session {
             .send()
             .await
             .map_err(|e| SessionError::Network(e.to_string()))?;
+        if let Some(date_hdr) = resp.headers().get(DATE).and_then(|v| v.to_str().ok()) {
+            observe_http_date_header(date_hdr);
+        }
         let status = resp.status().as_u16();
         let text = resp
             .text()
@@ -1878,6 +1979,9 @@ impl Session {
     }
 
     async fn decode_http_response(resp: reqwest::Response) -> Result<Value> {
+        if let Some(date_hdr) = resp.headers().get(DATE).and_then(|v| v.to_str().ok()) {
+            observe_http_date_header(date_hdr);
+        }
         let status = resp.status().as_u16();
         let text = resp
             .text()
@@ -4492,5 +4596,46 @@ mod tests {
         assert_eq!(legacy_loaded.sharefile_limits(), ShareFileLimits::default());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_clock_calibration_handles_relay_pc_drift_and_ignores_delayed_ws_pushes() {
+        // Simulated relay workstation whose local clock is 3 minutes (180_000ms) FAST.
+        let server_utc_sec = 1_796_200_000i64; // 2026-12-02T...
+        let date_hdr = chrono::DateTime::<chrono::Utc>::from_timestamp(server_utc_sec, 0)
+            .unwrap()
+            .to_rfc2822();
+        let local_fast_ms = server_utc_sec * 1000 + 180_000;
+
+        // 1. First HTTP Date header immediately detects the -179_500ms offset (midpoint +500ms).
+        let (off1, prec1) = compute_http_date_clock_update(&date_hdr, local_fast_ms, 0, 0).unwrap();
+        assert_eq!(prec1, 1);
+        assert_eq!(off1, -179_500);
+
+        // 2. Subsequent HTTP Date within ±1.5s does not jitter precision-2 calibration.
+        assert_eq!(
+            compute_http_date_clock_update(&date_hdr, local_fast_ms + 300, off1, 2),
+            None
+        );
+
+        // 3. Live WS push within ±5s refines offset to millisecond precision (tier 2).
+        let live_ws_ts = server_utc_sec * 1000 + 420;
+        let (off2, prec2) = compute_live_ts_clock_update(live_ws_ts, local_fast_ms, off1, prec1)
+            .unwrap();
+        assert_eq!(prec2, 2);
+        assert_eq!(off2, -179_580);
+
+        // 4. Delayed/replayed WS push from 60 seconds ago is rejected once HTTP Date anchored clock.
+        let stale_ws_ts = server_utc_sec * 1000 - 60_000;
+        assert_eq!(
+            compute_live_ts_clock_update(stale_ws_ts, local_fast_ms, off2, prec2),
+            None
+        );
+
+        // 5. Invalid/pre-2020 dates are rejected.
+        assert_eq!(
+            compute_http_date_clock_update("Wed, 01 Jan 2010 00:00:00 GMT", local_fast_ms, 0, 0),
+            None
+        );
     }
 }

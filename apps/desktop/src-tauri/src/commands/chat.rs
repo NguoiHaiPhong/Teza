@@ -14,7 +14,8 @@ use zalo_core::chat::parser::{
 };
 use zalo_core::chat::threads;
 use zalo_core::chat::{
-    ChatFolderDto, FolderFilter, MessageDto, PollDto, ThreadDetailsDto, ThreadDto, ThreadKind,
+    ChatFolderDto, FolderFilter, MessageDto, PollDto, TextStyleSpanDto, ThreadDetailsDto,
+    ThreadDto, ThreadKind,
 };
 use zalo_core::data_dir::StoragePaths;
 use zalo_core::media_vault::MediaVault;
@@ -106,6 +107,12 @@ fn spawn_authenticated_background_boot(
             SessionStatus::Valid => {
                 if !is_same_epoch() {
                     return;
+                }
+                if zalo_core::session::is_server_clock_calibrated() {
+                    let _ = app_bg.emit(
+                        "core://server-clock-offset",
+                        zalo_core::session::server_clock_offset_ms(),
+                    );
                 }
                 let profile_changed = sess_snapshot.profile.uid != initial_profile.uid
                     || sess_snapshot.profile.display_name != initial_profile.display_name
@@ -490,7 +497,7 @@ pub(crate) async fn threads_sync(
         }
         sess.clone_shallow()
     };
-    let remote = match threads::sync_threads_full(&sess_snapshot).await {
+    let mut remote = match threads::sync_threads_full(&sess_snapshot).await {
         Ok(res) => res,
         Err(e) => {
             if let Some(code) = expired_code(&e) {
@@ -501,8 +508,15 @@ pub(crate) async fn threads_sync(
             return Err(format!("Đồng bộ danh bạ lỗi: {e}"));
         }
     };
+    if zalo_core::session::is_server_clock_calibrated() {
+        let _ = app.emit(
+            "core://server-clock-offset",
+            zalo_core::session::server_clock_offset_ms(),
+        );
+    }
     let (unresolved, inserted_last_msgs) = {
         let mut store = state.store.lock().await;
+        let _ = store.filter_tombstoned_synced_threads(&mut remote.threads, &remote.last_msg_ids);
         let batch: Vec<(&ThreadDto, bool, bool)> = remote
             .threads
             .iter()
@@ -528,6 +542,7 @@ pub(crate) async fn threads_sync(
         let inserted = store
             .insert_missing_messages_batch(&remote.last_messages)
             .unwrap_or_default();
+        let _ = store.repair_stale_deleted_thread_previews();
         let unres = store
             .list_unresolved_direct_thread_ids(60)
             .unwrap_or_default();
@@ -1597,7 +1612,7 @@ pub(crate) async fn reminder_create(
     if clean_title.is_empty() {
         return Err("Nội dung nhắc hẹn không được để trống".into());
     }
-    let now_ms = chrono_now_ms();
+    let now_ms = zalo_core::session::server_now_ms();
     let start_time_ms = threads::validate_reminder_start_time(
         start_time_ms,
         now_ms,
@@ -1856,6 +1871,15 @@ pub(crate) fn is_synthetic_poll_msg_id(msg_id: &str) -> bool {
     msg_id.starts_with("poll-") || msg_id.starts_with("local-poll-")
 }
 
+pub(crate) fn is_reminder_for_dedupe(msg: &MessageDto) -> bool {
+    msg.msg_type.eq_ignore_ascii_case("chat.reminder")
+        || msg
+            .attachment_name
+            .as_deref()
+            .is_some_and(|s| s.starts_with("teza-reminder:"))
+        || zalo_core::store::is_synthetic_reminder_msg_id(&msg.msg_id)
+}
+
 pub(crate) fn real_poll_id_for_dedupe(msg: &MessageDto) -> Option<i64> {
     if is_synthetic_poll_msg_id(&msg.msg_id) {
         return None;
@@ -1884,6 +1908,12 @@ pub(crate) fn upsert_incoming_message_with_orphans(
     if let Some(poll_id) = real_poll_id_for_dedupe(msg) {
         let (merged, was_updated_existing) = store
             .upsert_or_merge_poll_message(&msg.thread_id, poll_id, msg)
+            .map_err(|e| e.to_string())?;
+        *msg = merged;
+        Ok((was_updated_existing, Vec::new()))
+    } else if is_reminder_for_dedupe(msg) {
+        let (merged, was_updated_existing, _deleted_ids) = store
+            .upsert_or_merge_reminder_message(msg)
             .map_err(|e| e.to_string())?;
         *msg = merged;
         Ok((was_updated_existing, Vec::new()))
@@ -2297,6 +2327,7 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
 
     let mut orphaned_media_paths: Vec<String> = Vec::new();
     let mut newly_recalled = false;
+    let mut repaired_thread: Option<ThreadDto> = None;
     {
         let mut store = store_arc.lock().await;
         let cleared_before_ts = store.get_thread_cleared_before_ts(thread_id);
@@ -2317,7 +2348,7 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
             {
                 newly_recalled = true;
             }
-            if real_poll_id_for_dedupe(m).is_some() {
+            if real_poll_id_for_dedupe(m).is_some() || is_reminder_for_dedupe(m) {
                 poll_indices.push(idx);
             } else {
                 non_poll_batch.push(m.clone());
@@ -2342,6 +2373,9 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
         {
             let _ = store.dedupe_duplicate_poll_messages_in_thread(thread_id);
         }
+        if store.has_synthetic_reminder_messages(thread_id).unwrap_or(false) {
+            let _ = store.dedupe_duplicate_reminder_messages_in_thread(thread_id);
+        }
         if let Some(max_out_ts) = remote_msgs
             .iter()
             .filter(|m| m.is_outgoing && is_not_cleared(m.ts))
@@ -2355,7 +2389,7 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
         if update_preview {
             if let Some(newest) = remote_msgs
                 .iter()
-                .filter(|m| is_not_cleared(m.ts))
+                .filter(|m| is_not_cleared(m.ts) && !store.is_message_deleted(thread_id, &m.msg_id))
                 .max_by_key(|m| m.ts)
             {
                 let raw_text = if newest.text.is_empty() {
@@ -2386,7 +2420,32 @@ pub(crate) async fn resolve_and_upsert_remote_messages(
                     let _ = app.emit("core://threads-updated", ());
                 }
             }
+            if matches!(kind, ThreadKind::Cloud | ThreadKind::Group)
+                && store
+                    .reconcile_authoritative_thread_preview(thread_id)
+                    .unwrap_or(false)
+            {
+                repaired_thread = store.get_thread_by_id(thread_id).ok().flatten();
+            }
         }
+    }
+    if let Some(t) = repaired_thread {
+        if let Some(st) = app.try_state::<AppState>() {
+            emit_core_delta(
+                app,
+                &st.account,
+                vec![CoreDeltaOp::ThreadPatch {
+                    thread_id: t.id.clone(),
+                    patch: ThreadDeltaPatch {
+                        last_preview: Some(t.last_preview),
+                        last_ts: Some(t.last_ts),
+                        unread_count: Some(t.unread_count),
+                        ..Default::default()
+                    },
+                }],
+            );
+        }
+        let _ = app.emit("core://threads-updated", ());
     }
     if !orphaned_media_paths.is_empty() {
         orphaned_media_paths.sort();
@@ -2427,6 +2486,37 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
                 .await;
                 hit
             } else {
+                if ctx.kind == ThreadKind::Cloud {
+                    let repaired_thread = {
+                        let mut store = ctx.store.lock().await;
+                        if store
+                            .reconcile_authoritative_thread_preview(&ctx.thread_id)
+                            .unwrap_or(false)
+                        {
+                            store.get_thread_by_id(&ctx.thread_id).ok().flatten()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(t) = repaired_thread {
+                        if let Some(st) = ctx.app.try_state::<AppState>() {
+                            emit_core_delta(
+                                &ctx.app,
+                                &st.account,
+                                vec![CoreDeltaOp::ThreadPatch {
+                                    thread_id: t.id.clone(),
+                                    patch: ThreadDeltaPatch {
+                                        last_preview: Some(t.last_preview),
+                                        last_ts: Some(t.last_ts),
+                                        unread_count: Some(t.unread_count),
+                                        ..Default::default()
+                                    },
+                                }],
+                            );
+                        }
+                        let _ = ctx.app.emit("core://threads-updated", ());
+                    }
+                }
                 false
             };
             Some(page.has_more && !hit_clear_watermark)
@@ -2474,8 +2564,9 @@ pub(crate) async fn messages_load(
                 .flatten()
                 .unwrap_or(ThreadKind::Direct);
             let needs_dedupe = before_ts.is_none()
-                && (tid.starts_with('g') || kind == ThreadKind::Group)
-                && r.has_duplicate_poll_messages(&tid).unwrap_or(false);
+                && (((tid.starts_with('g') || kind == ThreadKind::Group)
+                    && r.has_duplicate_poll_messages(&tid).unwrap_or(false))
+                    || r.has_synthetic_reminder_messages(&tid).unwrap_or(false));
             let msgs = r
                 .load_messages_before(&tid, before_ts, b_mid.as_deref(), limit + 1)
                 .map_err(|e| e.to_string())?;
@@ -2487,9 +2578,13 @@ pub(crate) async fn messages_load(
     if needs_poll_dedupe {
         let deduped = {
             let store = state.store.lock().await;
-            store
+            let poll_d = store
                 .dedupe_duplicate_poll_messages_in_thread(&thread_id)
-                .unwrap_or(0)
+                .unwrap_or(0);
+            let rem_d = store
+                .dedupe_duplicate_reminder_messages_in_thread(&thread_id)
+                .unwrap_or(0);
+            poll_d + rem_d
         };
         if deduped > 0 {
             let r = reader.clone();
@@ -2711,8 +2806,9 @@ pub(crate) async fn messages_load_around(
         let r = reader.clone();
         let tid = thread_id.clone();
         tokio::task::spawn_blocking(move || {
-            (tid.starts_with('g') || r.get_thread_kind(&tid).ok().flatten() == Some(ThreadKind::Group))
-                && r.has_duplicate_poll_messages(&tid).unwrap_or(false)
+            ((tid.starts_with('g') || r.get_thread_kind(&tid).ok().flatten() == Some(ThreadKind::Group))
+                && r.has_duplicate_poll_messages(&tid).unwrap_or(false))
+                || r.has_synthetic_reminder_messages(&tid).unwrap_or(false)
         })
         .await
         .unwrap_or(false)
@@ -2720,6 +2816,7 @@ pub(crate) async fn messages_load_around(
     if needs_dedupe {
         let store = state.store.lock().await;
         let _ = store.dedupe_duplicate_poll_messages_in_thread(&thread_id);
+        let _ = store.dedupe_duplicate_reminder_messages_in_thread(&thread_id);
     }
     let tid = thread_id.clone();
     tokio::task::spawn_blocking(move || -> Result<MessagesAroundResult, String> {
@@ -2853,6 +2950,47 @@ fn shift_mentions_for_trimmed_start(
     list
 }
 
+pub(crate) fn shift_text_styles_for_trimmed_text(
+    raw_text: &str,
+    trimmed: &str,
+    styles: Option<Vec<TextStyleSpanDto>>,
+) -> Option<Vec<TextStyleSpanDto>> {
+    let list = styles?;
+    if list.is_empty() {
+        return None;
+    }
+    let stripped_bytes = raw_text.len().saturating_sub(raw_text.trim_start().len());
+    let stripped_utf16 = if stripped_bytes > 0 {
+        raw_text[..stripped_bytes].encode_utf16().count()
+    } else {
+        0
+    };
+    let shifted: Vec<TextStyleSpanDto> = if stripped_utf16 == 0 {
+        list
+    } else {
+        list.into_iter()
+            .filter_map(|span| {
+                let end = span.start.saturating_add(span.len);
+                if end <= stripped_utf16 {
+                    return None;
+                }
+                let new_start = span.start.saturating_sub(stripped_utf16);
+                let new_end = end.saturating_sub(stripped_utf16);
+                let new_len = new_end.saturating_sub(new_start);
+                (new_len > 0).then_some(TextStyleSpanDto {
+                    start: new_start,
+                    len: new_len,
+                    st: span.st,
+                })
+            })
+            .collect()
+    };
+    let sanitized =
+        zalo_core::chat::sanitize_text_styles(&shifted, trimmed.encode_utf16().count());
+    (!sanitized.is_empty()).then_some(sanitized)
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn message_send_text(
     app: AppHandle,
@@ -2861,12 +2999,14 @@ pub(crate) async fn message_send_text(
     text: String,
     mentions: Option<Vec<messaging::OutgoingMention>>,
     urgency: Option<u8>,
+    text_styles: Option<Vec<TextStyleSpanDto>>,
 ) -> Result<MessageDto, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("Tin nhắn không được để trống".into());
     }
     let shifted_mentions = shift_mentions_for_trimmed_start(&text, mentions);
+    let clean_text_styles = shift_text_styles_for_trimmed_text(&text, trimmed, text_styles);
     let clean_urgency = urgency.filter(|u| matches!(u, 1 | 2)).unwrap_or(0);
     let kind = {
         let store = state.store.lock().await;
@@ -2882,13 +3022,14 @@ pub(crate) async fn message_send_text(
     };
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_text_with_options(
+        match messaging::send_text_with_styles(
             &sess_snapshot,
             &thread_id,
             kind,
             trimmed,
             &shifted_mentions,
             clean_urgency,
+            clean_text_styles.as_deref(),
         )
         .await
         {
@@ -2930,6 +3071,7 @@ pub(crate) async fn message_send_text(
                 })
                 .collect(),
             urgency: clean_urgency,
+            text_styles: clean_text_styles,
             ..Default::default()
         }
     };
@@ -2973,12 +3115,14 @@ pub(crate) async fn message_send_quote(
     quoted_msg_type: Option<String>,
     quoted_attach_json: Option<String>,
     urgency: Option<u8>,
+    text_styles: Option<Vec<TextStyleSpanDto>>,
 ) -> Result<MessageDto, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("Tin nhắn không được để trống".into());
     }
     let shifted_mentions = shift_mentions_for_trimmed_start(&text, mentions);
+    let clean_text_styles = shift_text_styles_for_trimmed_text(&text, trimmed, text_styles);
     let clean_urgency = urgency.filter(|u| matches!(u, 1 | 2)).unwrap_or(0);
     let (kind, quoted) = {
         let store = state.store.lock().await;
@@ -3004,7 +3148,7 @@ pub(crate) async fn message_send_quote(
     };
 
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_quote_with_options(
+        match messaging::send_quote_with_styles(
             &sess_snapshot,
             &thread_id,
             kind,
@@ -3014,6 +3158,7 @@ pub(crate) async fn message_send_quote(
             effective_msg_type.as_deref(),
             effective_attach_json.as_deref(),
             clean_urgency,
+            clean_text_styles.as_deref(),
         )
         .await
         {
@@ -3059,6 +3204,7 @@ pub(crate) async fn message_send_quote(
                 })
                 .collect(),
             urgency: clean_urgency,
+            text_styles: clean_text_styles,
             ..Default::default()
         }
     };
@@ -3890,7 +4036,7 @@ pub(crate) async fn message_delete_local(
     msg_id: String,
     only_me: Option<bool>,
 ) -> Result<(), String> {
-    let (orphaned_paths, msg_meta, kind) = {
+    let (orphaned_paths, msg_meta, kind, updated_thread) = {
         let mut store = state.store.lock().await;
         let msg_meta = store
             .get_message_by_ids(&thread_id, &msg_id, None)
@@ -3907,7 +4053,8 @@ pub(crate) async fn message_delete_local(
         store
             .delete_message(&thread_id, &msg_id)
             .map_err(|e| e.to_string())?;
-        (orphans, msg_meta, kind)
+        let updated_thread = store.get_thread_by_id(&thread_id).ok().flatten();
+        (orphans, msg_meta, kind, updated_thread)
     };
     if !orphaned_paths.is_empty() {
         let vault = state.media_vault.read().await.clone();
@@ -3917,6 +4064,22 @@ pub(crate) async fn message_delete_local(
         "core://message-deleted",
         serde_json::json!({ "thread_id": thread_id, "msg_id": msg_id }),
     );
+    if let Some(t) = updated_thread {
+        emit_core_delta(
+            &app,
+            &state.account,
+            vec![CoreDeltaOp::ThreadPatch {
+                thread_id: t.id.clone(),
+                patch: ThreadDeltaPatch {
+                    last_preview: Some(t.last_preview),
+                    last_ts: Some(t.last_ts),
+                    unread_count: Some(t.unread_count),
+                    ..Default::default()
+                },
+            }],
+        );
+    }
+    let _ = app.emit("core://threads-updated", ());
     state.gdrive.notify_sync();
 
     if is_server_msg_id(&msg_id) {
@@ -4259,8 +4422,11 @@ pub(crate) async fn message_send_link(
     preview: zalo_core::chat::LinkPreviewDto,
     mentions: Option<Vec<messaging::OutgoingMention>>,
     urgency: Option<u8>,
+    text_styles: Option<Vec<zalo_core::chat::TextStyleSpanDto>>,
 ) -> Result<MessageDto, String> {
+    let trimmed = text.trim();
     let shifted_mentions = shift_mentions_for_trimmed_start(&text, mentions);
+    let shifted_styles = shift_text_styles_for_trimmed_text(&text, trimmed, text_styles);
     let clean_urgency = urgency.filter(|u| matches!(u, 1 | 2)).unwrap_or(0);
     let kind = {
         let store = state.store.lock().await;
@@ -4275,14 +4441,15 @@ pub(crate) async fn message_send_link(
         sess.clone_shallow()
     };
     let msg = if sess_snapshot.is_authenticated() {
-        match messaging::send_link_message(
+        match messaging::send_link_message_with_styles(
             &sess_snapshot,
             &thread_id,
             kind,
-            text.trim(),
+            trimmed,
             &preview,
             &shifted_mentions,
             clean_urgency,
+            shifted_styles.as_deref(),
         )
         .await
         {
@@ -4308,17 +4475,23 @@ pub(crate) async fn message_send_link(
         }
     } else {
         let now_ms = chrono_now_ms();
+        let demo_text = if trimmed.is_empty() {
+            preview.href.clone()
+        } else {
+            trimmed.to_string()
+        };
+        let demo_styles = if trimmed.is_empty() {
+            None
+        } else {
+            shifted_styles
+        };
         MessageDto {
             msg_id: format!("local-{now_ms}"),
             cli_msg_id: None,
             thread_id: thread_id.clone(),
             sender_id: "me".into(),
             sender_name: "Bạn".into(),
-            text: if text.trim().is_empty() {
-                preview.href.clone()
-            } else {
-                text.trim().to_string()
-            },
+            text: demo_text,
             msg_type: "chat.link".into(),
             ts: now_ms,
             is_outgoing: true,
@@ -4330,6 +4503,7 @@ pub(crate) async fn message_send_link(
             attachment_name: Some(preview.title.clone()),
             urgency: clean_urgency,
             thumb_url: (!preview.thumb.trim().is_empty()).then(|| preview.thumb.clone()),
+            text_styles: demo_styles,
             ..Default::default()
         }
     };
@@ -4950,16 +5124,43 @@ pub(crate) async fn persist_and_emit_sent_message(
     msg: MessageDto,
 ) -> Result<MessageDto, String> {
     let mut store = state.store.lock().await;
-    store.upsert_message(&msg).map_err(|e| e.to_string())?;
-    let preview = format_thread_preview(&msg.text, true, "", false);
+    let (saved_msg, merged_into_existing) = if is_reminder_for_dedupe(&msg) {
+        let (merged, updated_existing, _deleted) = store
+            .upsert_or_merge_reminder_message(&msg)
+            .map_err(|e| e.to_string())?;
+        (merged, updated_existing)
+    } else {
+        store.upsert_message(&msg).map_err(|e| e.to_string())?;
+        (msg, false)
+    };
+    let preview = format_thread_preview(&saved_msg.text, true, "", false);
     let created = store
-        .update_thread_preview_returning_created(&msg.thread_id, &preview, msg.ts, false, true)
+        .update_thread_preview_returning_created(
+            &saved_msg.thread_id,
+            &preview,
+            saved_msg.ts,
+            false,
+            true,
+        )
         .unwrap_or(false);
-    let _ = app.emit("core://message-new", &msg);
+    let _ = app.emit(
+        if merged_into_existing {
+            "core://message-updated"
+        } else {
+            "core://message-new"
+        },
+        &saved_msg,
+    );
+    if zalo_core::session::is_server_clock_calibrated() {
+        let _ = app.emit(
+            "core://server-clock-offset",
+            zalo_core::session::server_clock_offset_ms(),
+        );
+    }
     if created {
         let _ = app.emit("core://threads-updated", ());
     }
-    Ok(msg)
+    Ok(saved_msg)
 }
 
 pub(crate) const MAX_SEARCH_GLOBAL_LIMIT: usize = 200;
@@ -5239,6 +5440,48 @@ mod tests {
         assert_eq!(
             resolve_delete_owner_id(Some("555"), false, "g2002", ThreadKind::Group, "12345"),
             "555"
+        );
+    }
+
+    #[test]
+    fn shift_text_styles_for_trimmed_text_shifts_clamps_and_sanitizes() {
+        let raw = "  Hello World  ";
+        let trimmed = raw.trim();
+        let styles = vec![
+            // Entirely inside leading spaces -> dropped
+            TextStyleSpanDto {
+                start: 0,
+                len: 2,
+                st: "b".into(),
+            },
+            // Starts inside leading spaces and crosses into "Hello" -> shifts to 0..5
+            TextStyleSpanDto {
+                start: 1,
+                len: 6,
+                st: "b,c_DB342E,bad_tok".into(),
+            },
+            // Extends into trailing spaces -> clamps to end of trimmed text (6..11)
+            TextStyleSpanDto {
+                start: 8,
+                len: 7,
+                st: "i,f_18".into(),
+            },
+        ];
+        let out = shift_text_styles_for_trimmed_text(raw, trimmed, Some(styles)).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                TextStyleSpanDto {
+                    start: 0,
+                    len: 5,
+                    st: "b,c_db342e".into(),
+                },
+                TextStyleSpanDto {
+                    start: 6,
+                    len: 5,
+                    st: "i,f_18".into(),
+                },
+            ]
         );
     }
 }

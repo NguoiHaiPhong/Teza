@@ -8,6 +8,7 @@ import type {
   PendingAttachment,
   ShareFileLimitsDto,
   StickerItem,
+  TextStyleSpanDto,
   ThreadKind,
   ThreadMemberDto,
   UploadProgressEntry,
@@ -59,8 +60,10 @@ interface Props {
   onJumpToMsgInMainChat: (msgId: string) => void;
   onSendThreadReply: (
     text: string,
-    quoteTarget: MessageDto,
+    quoteTarget: MessageDto | null,
     mentions?: OutgoingMention[],
+    urgency?: number,
+    textStyles?: TextStyleSpanDto[],
   ) => Promise<boolean | void>;
   onSendThreadAttachment: (att: PendingAttachment, caption: string, rootMsgId: string) => Promise<boolean>;
   onBuzz: () => Promise<void>;
@@ -95,6 +98,7 @@ interface Props {
     opts: { kind: BlockedStickerKind; global: boolean },
   ) => void;
   onUnblockSticker?: (ruleId: string) => void;
+  onRtfExpandedChange?: (open: boolean) => void;
   onError: (err: unknown) => void;
 }
 
@@ -156,6 +160,7 @@ export function ReplyThreadPanel({
   blockedStickerMode = "collapse",
   onBlockSticker,
   onUnblockSticker,
+  onRtfExpandedChange,
   onError,
 }: Props) {
   const { lang, t } = useI18n();
@@ -530,8 +535,14 @@ export function ReplyThreadPanel({
             : undefined
         }
         onCancelReply={() => setReplyTarget(rootMessage)}
-        onSendText={async (text, mentions) => {
-          const ok = await onSendThreadReply(text, effectiveReplyTarget, mentions);
+        onSendText={async (text, mentions, urgency, textStyles) => {
+          const ok = await onSendThreadReply(
+            text,
+            effectiveReplyTarget,
+            mentions,
+            urgency,
+            textStyles,
+          );
           if (ok !== false) {
             setReplyTarget(rootMessage);
           }
@@ -551,6 +562,7 @@ export function ReplyThreadPanel({
         globalPasteFallback={globalPasteFallback && !isLocked && !hasBlockingOverlay}
         hasBlockingOverlay={hasBlockingOverlay}
         isLocked={isLocked}
+        onRtfExpandedChange={onRtfExpandedChange}
         placeholder={t("replyInThreadPlaceholder", { name: effectiveReplyTarget.sender_name })}
         onError={onError}
       />

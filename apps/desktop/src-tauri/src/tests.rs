@@ -2870,3 +2870,34 @@ fn extract_created_remote_label_id_handles_single_object_and_multi_label_arrays(
         Some("95")
     );
 }
+
+#[test]
+fn duplicate_ws_replay_does_not_drop_authoritative_server_timestamp_correction() {
+    let local_sent = zalo_core::chat::MessageDto {
+        msg_id: "7450000000501".into(),
+        cli_msg_id: Some("1796500120000".into()),
+        thread_id: "dm-relay".into(),
+        sender_id: "me".into(),
+        sender_name: "Bạn".into(),
+        text: "Xin chào".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_796_500_120_000,
+        is_outgoing: true,
+        ..Default::default()
+    };
+    let same_ts_replay = local_sent.clone();
+    assert!(super::is_duplicate_ws_message_replay(
+        &local_sent,
+        &same_ts_replay
+    ));
+
+    // WS echo carrying Zalo's real server timestamp must NOT be skipped as duplicate.
+    let corrected_ws_echo = zalo_core::chat::MessageDto {
+        ts: 1_796_500_001_000,
+        ..local_sent.clone()
+    };
+    assert!(!super::is_duplicate_ws_message_replay(
+        &local_sent,
+        &corrected_ws_echo
+    ));
+}

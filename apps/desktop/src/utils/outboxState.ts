@@ -4,7 +4,9 @@ import type {
   OutgoingMention,
   PendingAttachment,
   PhotoAlbumBundle,
+  TextStyleSpanDto,
 } from "../types.ts";
+import { compareMessages } from "./threadState.ts";
 
 export const MAX_STAGED_ATTACHMENTS = 20;
 export const ATTACHMENT_AUTO_RETRY_MAX = 2;
@@ -176,6 +178,7 @@ export interface OutboxEntry {
   quoteTarget?: MessageDto | null;
   mentions?: OutgoingMention[];
   urgency?: number;
+  textStyles?: TextStyleSpanDto[];
   attachment?: OutboxAttachmentPayload;
   gif?: OutboxGifPayload;
 }
@@ -569,6 +572,7 @@ export function reconcileOutboxWithIncomingMessage(
 function isLikelyReconciledSendingEntry(
   entry: OutboxEntry,
   candidate: MessageDto,
+  clockOffsetMs = 0,
 ): boolean {
   if (entry.msg.send_status !== "sending") return false;
   if (!candidate.is_outgoing) return false;
@@ -587,8 +591,14 @@ function isLikelyReconciledSendingEntry(
     return false;
   }
 
-  // Allow modest clock skew while preventing an earlier identical message from hiding a new send.
-  if (candidate.ts < entry.msg.ts - 5_000 || candidate.ts > entry.msg.ts + 30_000) {
+  // Allow modest clock skew (both calibrated and pre-calibration local clock) while preventing
+  // an earlier identical message from hiding a new send.
+  const safeOffset = Number.isFinite(clockOffsetMs) ? clockOffsetMs : 0;
+  const rawMatch = candidate.ts >= entry.msg.ts - 5_000 && candidate.ts <= entry.msg.ts + 30_000;
+  const offsetBase = entry.msg.ts + safeOffset;
+  const offsetMatch =
+    safeOffset !== 0 && candidate.ts >= offsetBase - 5_000 && candidate.ts <= offsetBase + 30_000;
+  if (!rawMatch && !offsetMatch) {
     return false;
   }
 
@@ -619,6 +629,7 @@ export function mergeOutboxIntoMessages(
   threadId: string,
   baseMessages: MessageDto[],
   outbox: OutboxByThread,
+  clockOffsetMs = 0,
 ): MessageDto[] {
   const entries = outbox[threadId];
   if (!entries || entries.length === 0) {
@@ -637,7 +648,7 @@ export function mergeOutboxIntoMessages(
     // when both the optimistic sending bubble and the WS server echo are present).
     if (entry.msg.send_status === "sending") {
       const matchedReal = merged.find(
-        (m) => !usedRealIds.has(m.msg_id) && isLikelyReconciledSendingEntry(entry, m),
+        (m) => !usedRealIds.has(m.msg_id) && isLikelyReconciledSendingEntry(entry, m, clockOffsetMs),
       );
       if (matchedReal) {
         usedRealIds.add(matchedReal.msg_id);
@@ -665,7 +676,7 @@ export function mergeOutboxIntoMessages(
     return baseMessages;
   }
 
-  return merged.sort((a, b) => a.ts - b.ts);
+  return merged.sort(compareMessages);
 }
 
 export function summarizeThreadOutbox(

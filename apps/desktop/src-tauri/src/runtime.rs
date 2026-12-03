@@ -30,8 +30,8 @@ use zalo_core::translate::TranslateConfig;
 
 use crate::commands::ai::{bump_all_ai_session_epochs, cancel_all_ai_tokens};
 use crate::commands::chat::{
-    is_server_msg_id, parse_message_poll_dto, real_poll_id_for_dedupe, update_local_poll_message,
-    upsert_incoming_message, upsert_incoming_message_with_orphans,
+    is_reminder_for_dedupe, is_server_msg_id, parse_message_poll_dto, real_poll_id_for_dedupe,
+    update_local_poll_message, upsert_incoming_message, upsert_incoming_message_with_orphans,
 };
 use crate::commands::media::{
     classify_ws_auto_cache_kind, rebind_media_vault_unlocked, should_auto_cache_kind,
@@ -550,6 +550,7 @@ pub(crate) fn is_duplicate_ws_message_replay(
 ) -> bool {
     existing.is_recalled == incoming.is_recalled
         && existing.is_pinned == incoming.is_pinned
+        && (incoming.ts <= 0 || existing.ts == incoming.ts)
         && existing.text == incoming.text
         && existing.msg_type == incoming.msg_type
         && existing.attachment_url == incoming.attachment_url
@@ -1367,6 +1368,7 @@ pub(crate) async fn restart_ws_worker(
                         struct StagedWsMessage {
                             msg: MessageDto,
                             already_in_store: bool,
+                            prev_ts: Option<i64>,
                             transitioned_to_recalled: bool,
                             is_group: bool,
                             was_updated_existing_poll: bool,
@@ -1409,6 +1411,7 @@ pub(crate) async fn restart_ws_worker(
                                         continue;
                                     }
                                     let already_in_store = existing_msg.is_some();
+                                    let prev_ts = existing_msg.as_ref().map(|m| m.ts);
                                     let transitioned_to_recalled = msg.is_recalled
                                         && existing_msg
                                             .as_ref()
@@ -1441,10 +1444,34 @@ pub(crate) async fn restart_ws_worker(
                                         staged_msgs.push(StagedWsMessage {
                                             msg: *msg,
                                             already_in_store,
+                                            prev_ts,
                                             transitioned_to_recalled,
                                             is_group,
                                             was_updated_existing_poll,
                                             incoming_poll_sparse,
+                                        });
+                                    } else if is_reminder_for_dedupe(&msg) {
+                                        let (merged_msg, was_updated_existing_rem, deleted_syn_ids) =
+                                            store
+                                                .upsert_or_merge_reminder_message(&msg)
+                                                .unwrap_or(((*msg).clone(), false, Vec::new()));
+                                        for del_mid in deleted_syn_ids {
+                                            let _ = app.emit(
+                                                "core://message-deleted",
+                                                serde_json::json!({
+                                                    "thread_id": merged_msg.thread_id,
+                                                    "msg_id": del_mid,
+                                                }),
+                                            );
+                                        }
+                                        staged_msgs.push(StagedWsMessage {
+                                            msg: merged_msg,
+                                            already_in_store: already_in_store || was_updated_existing_rem,
+                                            prev_ts,
+                                            transitioned_to_recalled,
+                                            is_group,
+                                            was_updated_existing_poll: false,
+                                            incoming_poll_sparse: false,
                                         });
                                     } else {
                                         if !msg.msg_id.is_empty() {
@@ -1486,6 +1513,7 @@ pub(crate) async fn restart_ws_worker(
                                         staged_msgs.push(StagedWsMessage {
                                             msg: *msg,
                                             already_in_store,
+                                            prev_ts,
                                             transitioned_to_recalled,
                                             is_group,
                                             was_updated_existing_poll: false,
@@ -1513,6 +1541,7 @@ pub(crate) async fn restart_ws_worker(
                             let StagedWsMessage {
                                 msg,
                                 already_in_store,
+                                prev_ts,
                                 transitioned_to_recalled,
                                 is_group,
                                 was_updated_existing_poll,
@@ -1533,7 +1562,8 @@ pub(crate) async fn restart_ws_worker(
                             if already_in_store {
                                 // Emit the persisted SQLite row so `keep_recalled_messages` keeps
                                 // original text/media intact in the live UI, and refresh sidebar
-                                // preview when a recall hides content (`keep_recalled == false`).
+                                // preview when a recall hides content (`keep_recalled == false`) or
+                                // when server WS echo corrects a skewed local outgoing timestamp.
                                 let emitted = if msg.is_recalled && transitioned_to_recalled {
                                     let keep_rec = store.get_keep_recalled_messages();
                                     if !keep_rec {
@@ -1551,6 +1581,14 @@ pub(crate) async fn restart_ws_worker(
                                         .flatten()
                                         .unwrap_or(msg)
                                 };
+                                if prev_ts.is_some_and(|old_ts| {
+                                    old_ts > emitted.ts && emitted.ts > 0
+                                }) && store
+                                    .reconcile_authoritative_thread_preview(&emitted.thread_id)
+                                    .unwrap_or(false)
+                                {
+                                    threads_touched = true;
+                                }
                                 let _ = app.emit("core://message-updated", &emitted);
                                 continue;
                             }
@@ -1658,6 +1696,13 @@ pub(crate) async fn restart_ws_worker(
                                 already_cleared || msg_already_read,
                                 msg.is_recalled,
                             );
+                            if is_live_flag == Some(true) && msg.ts > 1_000_000_000_000 {
+                                if let Some(next_offset) =
+                                    zalo_core::session::observe_live_server_ts_ms(msg.ts)
+                                {
+                                    let _ = app.emit("core://server-clock-offset", next_offset);
+                                }
+                            }
                             // Suppress frontend unread increments ONLY for historical/already-read/
                             // replayed rows — NOT merely because Rust thought the thread was
                             // active/focused (the user may be scrolled up in the active thread).

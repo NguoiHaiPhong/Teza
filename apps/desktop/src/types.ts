@@ -231,6 +231,12 @@ export interface MessageMention {
   type?: number;
 }
 
+export interface TextStyleSpanDto {
+  start: number;
+  len: number;
+  st: string;
+}
+
 export interface ReactionActorSummary {
   actor_id: string;
   emoji: string;
@@ -305,6 +311,7 @@ export interface MessageDto {
   attachment_url: string | null;
   attachment_name: string | null;
   mentions?: MessageMention[];
+  text_styles?: TextStyleSpanDto[] | null;
   group_layout_id?: string | null;
   urgency?: number;
   duration_ms?: number | null;
@@ -423,6 +430,25 @@ export interface MonitorInfoDto {
 
 export interface ScreenCaptureDto {
   data_url: string;
+  width: number;
+  height: number;
+  monitors: MonitorInfoDto[];
+  active_monitor_index: number | null;
+}
+
+export interface RegionOverlayLabelsDto {
+  hint: string;
+  attach: string;
+  edit: string;
+  copy: string;
+  cancel: string;
+  monitor_prefix: string;
+}
+
+export interface RegionCaptureDto {
+  cancelled: boolean;
+  action: "attach" | "edit" | "copy" | "cancel";
+  data_url: string | null;
   width: number;
   height: number;
   monitors: MonitorInfoDto[];

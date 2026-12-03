@@ -9,6 +9,7 @@ import {
   applyPollUpdateToMessages,
   applyThreadReadSync,
   bumpThreadList,
+  compareMessages,
   compareThreads,
   computeLayoutMode,
   computeThreadRenderLimitForTarget,
@@ -1573,4 +1574,173 @@ test("getDisplayBodyText strips Zalo CDN graphic URLs from birthday chat.ecard r
     }),
     "Xem thêm tại\nhttps://example.org/event",
   );
+});
+
+test("upsertMsg and reconcileUpdatedMessage preserve text_styles on sparse echoes with identical text and clear on recall or text change", () => {
+  const styles = [{ start: 0, len: 5, st: "b" }];
+  const styled = makeMsg({
+    msg_id: "m-style-1",
+    text: "Hello world",
+    text_styles: styles,
+  });
+
+  // 1. Sparse WS echo (undefined or empty text_styles, same text, not recalled) preserves existing styles
+  const afterUndefined = upsertMsg([styled], makeMsg({ msg_id: "m-style-1", text: "Hello world" }));
+  assert.deepEqual(afterUndefined[0].text_styles, styles);
+
+  const afterEmpty = upsertMsg(
+    [styled],
+    makeMsg({ msg_id: "m-style-1", text: "Hello world", text_styles: [] }),
+  );
+  assert.deepEqual(afterEmpty[0].text_styles, styles);
+
+  // 2. Reaction/pin update via reconcileUpdatedMessage also preserves existing styles
+  const afterReaction = reconcileUpdatedMessage(
+    [styled],
+    makeMsg({
+      msg_id: "m-style-1",
+      text: "Hello world",
+      reactions: [{ emoji: "❤️", count: 1 }],
+      text_styles: null,
+    }),
+  );
+  assert.deepEqual(afterReaction[0].text_styles, styles);
+  assert.equal(afterReaction[0].reactions.length, 1);
+
+  // 3. Explicit incoming styles replace existing styles
+  const updatedStyles = [{ start: 6, len: 5, st: "i" }];
+  const afterExplicit = upsertMsg(
+    [styled],
+    makeMsg({ msg_id: "m-style-1", text: "Hello world", text_styles: updatedStyles }),
+  );
+  assert.deepEqual(afterExplicit[0].text_styles, updatedStyles);
+
+  // 4. Recalled echo clears styles (even if text somehow matched)
+  const afterRecall = upsertMsg(
+    [styled],
+    makeMsg({ msg_id: "m-style-1", text: "Hello world", is_recalled: true, text_styles: null }),
+  );
+  assert.equal(afterRecall[0].text_styles, null);
+
+  // 5. Text change without incoming styles does not carry stale offsets across
+  const afterTextEdit = upsertMsg(
+    [styled],
+    makeMsg({ msg_id: "m-style-1", text: "Changed text", text_styles: null }),
+  );
+  assert.equal(afterTextEdit[0].text_styles, null);
+});
+
+test("upsertMsg and reconcileUpdatedMessage re-sort chronologically when server echo corrects skewed relay ts", () => {
+  // Outgoing message saved with skewed relay PC clock (+2 min) initially sits after peer reply.
+  const peerReply = makeMsg({
+    msg_id: "7450000000102",
+    is_outgoing: false,
+    text: "Mình trả lời sau",
+    ts: 1_796_500_005_000,
+  });
+  const skewedOut = makeMsg({
+    msg_id: "7450000000101",
+    cli_msg_id: "1796500120000",
+    is_outgoing: true,
+    text: "Mình gửi trước",
+    ts: 1_796_500_120_000,
+  });
+  const initial = [peerReply, skewedOut];
+
+  // 1. `reconcileUpdatedMessage` (core://message-updated) corrects ts -> re-sorts immediately!
+  const afterUpdated = reconcileUpdatedMessage(initial, {
+    ...skewedOut,
+    ts: 1_796_500_001_000,
+  });
+  assert.deepEqual(
+    afterUpdated.map((m) => m.msg_id),
+    ["7450000000101", "7450000000102"],
+  );
+
+  // 2. `upsertMsg` (core://thread-messages-synced) also re-sorts when existing msg_id changes ts!
+  const afterUpsert = upsertMsg(initial, {
+    ...skewedOut,
+    ts: 1_796_500_001_000,
+  });
+  assert.deepEqual(
+    afterUpsert.map((m) => m.msg_id),
+    ["7450000000101", "7450000000102"],
+  );
+
+  // 3. `upsertMsg` reconciles optimistic message even under 2-minute PC clock skew when clockOffsetMs is provided.
+  const skewedOpt = makeMsg({
+    msg_id: "opt-1",
+    is_outgoing: true,
+    text: "Tin gửi qua relay",
+    ts: 1_796_500_120_000,
+  });
+  const serverConfirmed = makeMsg({
+    msg_id: "7450000000201",
+    is_outgoing: true,
+    text: "Tin gửi qua relay",
+    ts: 1_796_500_000_500,
+  });
+  const reconciled = upsertMsg([peerReply, skewedOpt], serverConfirmed, -120_000);
+  assert.deepEqual(
+    reconciled.map((m) => m.msg_id),
+    ["7450000000201", "7450000000102"],
+  );
+
+  // 4. `compareMessages` tie-breaks identical timestamps deterministically by numeric msg_id and puts opt- after real IDs.
+  const sameTs = [
+    makeMsg({ msg_id: "opt-99", ts: 1_796_500_000_000 }),
+    makeMsg({ msg_id: "1000", ts: 1_796_500_000_000 }),
+    makeMsg({ msg_id: "999", ts: 1_796_500_000_000 }),
+  ].sort(compareMessages);
+  assert.deepEqual(
+    sameTs.map((m) => m.msg_id),
+    ["999", "1000", "opt-99"],
+  );
+});
+
+test("upsertMsg deduplicates optimistic rem-* reminder against real server reminder echo in both orders", () => {
+  const dueTs = 1_796_700_000_000;
+  const syn = makeMsg({
+    msg_id: "rem-55",
+    thread_id: "dm-1",
+    msg_type: "chat.reminder",
+    text: "Nhắc hẹn: Gửi báo giá",
+    ts: 1_796_600_000_000,
+    is_outgoing: true,
+    attachment_name: `teza-reminder:${JSON.stringify({
+      title: "Gửi báo giá",
+      startTime: dueTs,
+      repeat: 1,
+      reminderId: "55",
+    })}`,
+  });
+  const realEcard = makeMsg({
+    msg_id: "8012345678955",
+    thread_id: "dm-1",
+    msg_type: "chat.reminder",
+    text: "⏰ Gửi báo giá",
+    ts: 1_796_600_001_500,
+    is_outgoing: true,
+    attachment_name: `teza-reminder:${JSON.stringify({
+      title: "Gửi báo giá",
+      startTime: 0,
+      repeat: 0,
+      reminderId: "",
+      scheduleText: "Thứ Tư lúc 20:00",
+    })}`,
+  });
+
+  // Order 1: synthetic first, then real WS ecard -> collapses to 1 real row with merged metadata
+  const order1 = upsertMsg([syn], realEcard);
+  assert.equal(order1.length, 1);
+  assert.equal(order1[0].msg_id, "8012345678955");
+  assert.ok(order1[0].attachment_name?.includes(`"startTime":${dueTs}`));
+  assert.ok(order1[0].attachment_name?.includes(`"reminderId":"55"`));
+  assert.ok(order1[0].attachment_name?.includes("Thứ Tư lúc 20:00"));
+
+  // Order 2: real WS ecard arrives BEFORE HTTP 200 synthetic `rem-55` -> merges in place, stays 1 row
+  const order2 = upsertMsg([realEcard], syn);
+  assert.equal(order2.length, 1);
+  assert.equal(order2[0].msg_id, "8012345678955");
+  assert.ok(order2[0].attachment_name?.includes(`"repeat":1`));
 });

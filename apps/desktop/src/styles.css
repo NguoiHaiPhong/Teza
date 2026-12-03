@@ -995,6 +995,58 @@ body.fx-off .fay-trail {
   animation: teza-setting-pulse 1.8s ease-out both;
 }
 
+/* ==================== TELEGRAM-GRADE WYSIWYG RICH TEXT EDITOR ==================== */
+.teza-rt-editor {
+  position: relative;
+  outline: none;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  cursor: text;
+}
+
+.teza-rt-editor[data-empty="true"]::before {
+  content: attr(data-placeholder);
+  position: absolute;
+  top: var(--teza-rt-pad-y, 8px);
+  left: var(--teza-rt-pad-x, 12px);
+  right: var(--teza-rt-pad-x, 12px);
+  color: var(--text-muted, var(--text-secondary));
+  opacity: 0.72;
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.teza-rt-line {
+  position: relative;
+  min-height: 1.45em;
+}
+
+.teza-rt-bullet::before {
+  content: "•";
+  position: absolute;
+  left: var(--teza-bullet-left, 4px);
+  top: 0;
+  color: var(--accent);
+  font-weight: 700;
+  pointer-events: none;
+  user-select: none;
+}
+
+.teza-rt-ordered::before {
+  content: attr(data-list-num);
+  position: absolute;
+  left: var(--teza-bullet-left, 2px);
+  top: 0;
+  color: var(--accent);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  user-select: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .buzz-shaking,
   .notify-buzz-shaking,

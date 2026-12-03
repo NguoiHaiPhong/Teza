@@ -651,6 +651,11 @@ export const vi = {
 
   // Screenshot capture & editor
   composerScreenshotTitle: "Chụp & cắt màn hình (Ctrl+Shift+S)",
+  screenshotMenuHideWindow: "Chụp không kèm cửa sổ Teza",
+  screenshotMenuIncludeWindow: "Chụp kèm cửa sổ Teza",
+  screenshotOverlayHint: "Kéo để chọn vùng chụp  •  Nhấp đúp / Ctrl+A chụp cả màn hình  •  Esc hủy",
+  screenshotOverlayMonitorPrefix: "Màn hình",
+  screenshotOverlayEditBtn: "Chỉnh sửa",
   editImageBtn: "Chỉnh sửa ảnh",
   screenshotEditorTitle: "Chỉnh sửa ảnh chụp",
   screenshotAllMonitors: "Tất cả",
@@ -987,7 +992,7 @@ export const vi = {
   saveVoiceMenu: "Lưu tin nhắn thoại",
   saveStickerMenu: "Lưu nhãn dán",
   composerScheduleTitle: "Hẹn giờ gửi tin nhắn",
-  composerUtilitiesMenuTitle: "Tiện ích (Nhắc hẹn, Bình chọn, Hẹn giờ)",
+  composerUtilitiesMenuTitle: "Thêm tính năng (Đính kèm, Tin nhắn thoại, Định dạng, Nhắc hẹn...)",
   navAiAssistantMenu: "Trợ lý AI",
   navAiOptionalBadge: "Tùy chọn",
   navScheduledMessagesMenu: "Tin nhắn hẹn giờ",
@@ -1404,6 +1409,7 @@ export const vi = {
   hiddenChatPinResetConfirmPrompt: "Bỏ ẩn mọi cuộc trò chuyện và xóa mã PIN?",
 
   // Dynamic large file upload & progress (Gói 3)
+  composerAttachMenuLabel: "Đính kèm tệp / hình ảnh",
   composerAttachTitleDynamic: "Đính kèm tệp hoặc hình ảnh (tối đa {limit})",
   composerAttachmentTooLargeDynamicError: "Tệp \"{name}\" quá lớn ({size}, tối đa {limit})",
   composerAttachmentRestrictedExtError:
@@ -1737,6 +1743,57 @@ export const vi = {
   unreadFilterQuickPill: "Chưa đọc ({count})",
   unreadFilterEmptyTitle: "Không có hội thoại chưa đọc",
   unreadFilterEmptyDesc: "Tất cả hội thoại trong mục này đã được đọc.",
+
+  // Rich Text Formatting (Zalo PC 26.11.12 + Telegram Markdown)
+  rtfToolbarToggleTitle: "Định dạng văn bản (Aa)",
+  rtfToolbarAriaLabel: "Thanh công cụ định dạng văn bản",
+  rtfBoldTitle: "In đậm (Ctrl+B)",
+  rtfItalicTitle: "In nghiêng (Ctrl+I)",
+  rtfUnderlineTitle: "Gạch chân (Ctrl+U)",
+  rtfStrikeTitle: "Gạch ngang (Ctrl+Shift+X)",
+  rtfFontSizeTitle: "Cỡ chữ",
+  rtfSizeSmall: "Nhỏ",
+  rtfSizeNormal: "Thường",
+  rtfSizeLarge: "Lớn",
+  rtfSizeHeading: "Tiêu đề",
+  rtfColorTitle: "Màu chữ",
+  rtfColorShort: "Màu",
+  rtfColorReset: "Mặc định",
+  rtfColorRed: "Đỏ",
+  rtfColorOrange: "Cam",
+  rtfColorGreen: "Xanh lá",
+  rtfColorBlue: "Xanh dương",
+  rtfColorPurple: "Tím",
+  rtfColorSlate: "Xám",
+  rtfBulletListTitle: "Danh sách chấm (Ctrl+Shift+8)",
+  rtfOrderedListTitle: "Danh sách số (Ctrl+Shift+7)",
+  rtfIndentIncTitle: "Tăng thụt lề",
+  rtfIndentDecTitle: "Giảm thụt lề",
+  rtfClearFormatTitle: "Xóa định dạng",
+  rtfClearShort: "Xóa",
+  rtfMarkdownToggleTitle:
+    "Tự động chuyển Markdown (**đậm**, *nghiêng*, __gạch chân__, ~~gạch ngang~~, danh sách)",
+  rtfPreviewLabel: "Xem trước",
+  rtfSelectionBarAriaLabel: "Định dạng nhanh vùng chọn",
+  rtfCodeBlockCopy: "Sao chép mã",
+  rtfCodeBlockCopied: "Đã chép",
+  rtfCodeBlockPlainLabel: "Mã",
+  rtfModalTitle: "Soạn thảo định dạng",
+  rtfModalCollapseTitle: "Thu gọn về thanh nhập nhỏ (giữ nguyên nội dung & định dạng)",
+  rtfModalCollapseBtn: "Thu gọn",
+  rtfModalShortcutHint: "Enter để xuống dòng · Ctrl+Enter để gửi · Esc thu gọn",
+  rtfModalEmptyPreviewHint:
+    "Bôi đen văn bản để chọn định dạng phía trên, hoặc dùng **đậm**, *nghiêng*, __gạch chân__, ~~gạch ngang~~.",
+  rtfModalPlaceholder:
+    "Nhập tin nhắn có định dạng...\nHỗ trợ **đậm**, *nghiêng*, - danh sách, 1. đánh số, màu chữ, cỡ chữ trực tiếp.",
+  rtfUndoTitle: "Hoàn tác (Ctrl+Z)",
+  rtfRedoTitle: "Làm lại (Ctrl+Y)",
+  rtfContextFormatHeading: "Định dạng",
+  rtfContextCut: "Cắt",
+  rtfContextCopy: "Sao chép",
+  rtfContextPaste: "Dán",
+  rtfContextSelectAll: "Chọn tất cả",
+  rtfContextOpenModal: "Mở khung soạn thảo lớn (Aa)",
 } as const;
 
 export type TranslationKey = keyof typeof vi;

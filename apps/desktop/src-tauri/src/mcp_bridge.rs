@@ -2617,6 +2617,26 @@ fn mcp_tool_result(data: &Value, is_error: bool) -> Value {
     }
 }
 
+fn normalize_mcp_tool_call_name(raw_name: &str) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix("mcp__teza__")
+        .or_else(|| lower.strip_prefix("mcp_teza_"))
+        .or_else(|| lower.strip_prefix("mcp:teza:"))
+        .or_else(|| lower.strip_prefix("mcp/teza/"))
+        .or_else(|| lower.strip_prefix("mcp.teza."))
+        .or_else(|| lower.strip_prefix("teza__"))
+        .or_else(|| lower.strip_prefix("teza/"))
+        .or_else(|| lower.strip_prefix("teza:"))
+        .or_else(|| lower.strip_prefix("teza."))
+        .unwrap_or(&lower);
+    stripped.trim().to_string()
+}
+
 async fn handle_jsonrpc_message(msg: Value, ctx: &McpServerContext) -> HttpResponse {
     let Some(obj) = msg.as_object() else {
         return HttpResponse::json(
@@ -2676,7 +2696,7 @@ async fn handle_jsonrpc_message(msg: Value, ctx: &McpServerContext) -> HttpRespo
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let tool_name = raw_name.strip_prefix("teza__").unwrap_or(raw_name);
+            let tool_name = normalize_mcp_tool_call_name(raw_name);
             if tool_name.is_empty() {
                 return HttpResponse::json(
                     200,
@@ -2687,7 +2707,7 @@ async fn handle_jsonrpc_message(msg: Value, ctx: &McpServerContext) -> HttpRespo
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-            let result = execute_mcp_tool_call(tool_name, args, ctx).await;
+            let result = execute_mcp_tool_call(&tool_name, args, ctx).await;
             HttpResponse::json(200, &jsonrpc_result(id, result))
         }
         _ => HttpResponse::json(
@@ -2962,20 +2982,36 @@ async fn persist_sent_message(
     ctx: &McpServerContext,
     msg: MessageDto,
 ) -> Result<MessageDto, String> {
-    let created = {
+    let (saved_msg, merged_into_existing, created) = {
         let mut store = ctx.deps.store.lock().await;
-        store.upsert_message(&msg).map_err(|e| e.to_string())?;
-        let preview = format_thread_preview(&msg.text, true, "", false);
-        store
-            .update_thread_preview_returning_created(&msg.thread_id, &preview, msg.ts, false, true)
-            .unwrap_or(false)
+        let (saved, merged_existing) = if crate::commands::chat::is_reminder_for_dedupe(&msg) {
+            let (m, updated_existing, _deleted) = store
+                .upsert_or_merge_reminder_message(&msg)
+                .map_err(|e| e.to_string())?;
+            (m, updated_existing)
+        } else {
+            store.upsert_message(&msg).map_err(|e| e.to_string())?;
+            (msg, false)
+        };
+        let preview = format_thread_preview(&saved.text, true, "", false);
+        let created = store
+            .update_thread_preview_returning_created(&saved.thread_id, &preview, saved.ts, false, true)
+            .unwrap_or(false);
+        (saved, merged_existing, created)
     };
-    ctx.sink.emit_json("core://message-new", &msg);
+    ctx.sink.emit_json(
+        if merged_into_existing {
+            "core://message-updated"
+        } else {
+            "core://message-new"
+        },
+        &saved_msg,
+    );
     if created {
         ctx.sink.emit_json("core://threads-updated", &Value::Null);
     }
     ctx.sink.notify_gdrive_sync();
-    Ok(msg)
+    Ok(saved_msg)
 }
 
 // ============================================================================
@@ -3071,11 +3107,45 @@ fn thread_summary_json(t: &ThreadDto) -> Value {
     })
 }
 
+async fn resolve_mcp_thread_id(raw_id: &str, ctx: &McpServerContext) -> Result<String, String> {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() {
+        return Err("Thiếu tham số bắt buộc 'thread_id'".into());
+    }
+    if trimmed.eq_ignore_ascii_case("active") || trimmed.eq_ignore_ascii_case("current") {
+        let active = ctx.deps.active_thread_id.lock().await.clone();
+        return active
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "Hiện chưa mở cuộc trò chuyện nào trong Teza; hãy gọi list_threads để lấy thread_id cụ thể.".into()
+            });
+    }
+    let store = ctx.deps.store.lock().await;
+    if store.get_thread_by_id(trimmed).ok().flatten().is_some() {
+        return Ok(trimmed.to_string());
+    }
+    let clean_target = clean_group_id(trimmed).trim().to_string();
+    if !clean_target.is_empty() {
+        if let Ok(threads) = store.list_threads(FolderFilter::All) {
+            if let Some(matched) = threads.into_iter().find(|t| {
+                !t.is_hidden
+                    && (t.id.eq_ignore_ascii_case(trimmed)
+                        || clean_group_id(&t.id).trim() == clean_target)
+            }) {
+                return Ok(matched.id);
+            }
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 async fn tool_get_thread_details(
     args: &Value,
     ctx: &McpServerContext,
 ) -> Result<(String, Value), String> {
-    let thread_id = req_str(args, "thread_id")?;
+    let raw_thread_id = req_str(args, "thread_id")?;
+    let thread_id = resolve_mcp_thread_id(&raw_thread_id, ctx).await?;
     let (thread_opt, kind, pinned_msgs, media_items, file_items, link_items, known_profiles) = {
         let store = ctx.deps.store.lock().await;
         let thread_opt = store
@@ -3175,13 +3245,22 @@ fn message_compact_json(m: &MessageDto) -> Value {
 }
 
 async fn tool_get_messages(args: &Value, ctx: &McpServerContext) -> Result<(String, Value), String> {
-    let thread_id = req_str(args, "thread_id")?;
+    let raw_thread_id = req_str(args, "thread_id")?;
+    let thread_id = resolve_mcp_thread_id(&raw_thread_id, ctx).await?;
     let limit = opt_usize(args, "limit").unwrap_or(40).clamp(1, 150);
-    let before_ts = opt_i64(args, "before_ts").map(normalize_ts_ms);
+    let before_ts = opt_i64(args, "before_ts")
+        .filter(|&ts| ts > 0)
+        .map(normalize_ts_ms);
     let include_recalled = opt_bool(args, "include_recalled").unwrap_or(false);
 
-    let msgs = {
+    let (thread_title, msgs) = {
         let store = ctx.deps.store.lock().await;
+        let title = store
+            .get_thread_by_id(&thread_id)
+            .ok()
+            .flatten()
+            .map(|t| t.title)
+            .filter(|s| !s.trim().is_empty());
         let fetch_limit = if include_recalled {
             limit
         } else {
@@ -3197,13 +3276,14 @@ async fn tool_get_messages(args: &Value, ctx: &McpServerContext) -> Result<(Stri
                 loaded.drain(0..excess);
             }
         }
-        loaded
+        (title, loaded)
     };
     let items: Vec<Value> = msgs.iter().map(message_compact_json).collect();
     Ok((
         format!("Đọc {} tin nhắn từ {thread_id}", items.len()),
         json!({
             "thread_id": thread_id,
+            "thread_title": thread_title,
             "count": items.len(),
             "messages": items,
         }),
@@ -3215,10 +3295,10 @@ async fn tool_search_messages(
     ctx: &McpServerContext,
 ) -> Result<(String, Value), String> {
     let query = req_str(args, "query")?;
-    let thread_filter = opt_str(args, "thread_id")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let thread_filter = match opt_str_owned(args, "thread_id") {
+        Some(raw_tid) => Some(resolve_mcp_thread_id(&raw_tid, ctx).await?),
+        None => None,
+    };
     let limit = opt_usize(args, "limit").unwrap_or(30).clamp(1, 100);
     let include_recalled = opt_bool(args, "include_recalled").unwrap_or(false);
 
@@ -4095,6 +4175,7 @@ async fn tool_recall_or_delete_message(
             "core://message-deleted",
             &json!({ "thread_id": msg.thread_id, "msg_id": msg.msg_id }),
         );
+        ctx.sink.emit_json("core://threads-updated", &Value::Null);
         ctx.sink.notify_gdrive_sync();
         Ok((
             decision,
@@ -4635,7 +4716,7 @@ async fn tool_create_reminder(
 
     let start_time_ms = threads::validate_reminder_start_time(
         normalize_ts_ms(start_raw),
-        now_ms(),
+        zalo_core::session::server_now_ms(),
         threads::REMINDER_MIN_LEAD_MS,
     )
     .map_err(|e| ("auto".into(), "Tạo nhắc hẹn".into(), e.to_string()))?;
@@ -6272,13 +6353,25 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn opt_str_owned(args: &Value, key: &str) -> Option<String> {
+    match args.get(key)? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Some(u.to_string())
+            } else {
+                n.as_i64().map(|i| i.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
 fn req_str(args: &Value, key: &str) -> Result<String, String> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| format!("Thiếu tham số bắt buộc '{key}'"))
+    opt_str_owned(args, key).ok_or_else(|| format!("Thiếu tham số bắt buộc '{key}'"))
 }
 
 fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -6290,17 +6383,36 @@ fn opt_bool(args: &Value, key: &str) -> Option<bool> {
 }
 
 fn opt_usize(args: &Value, key: &str) -> Option<usize> {
-    args.get(key)
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
+    opt_u64(args, key).and_then(|n| usize::try_from(n).ok())
 }
 
 fn opt_u64(args: &Value, key: &str) -> Option<u64> {
-    args.get(key).and_then(Value::as_u64)
+    match args.get(key)? {
+        Value::Number(n) => n.as_u64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0 && *f <= u64::MAX as f64)
+                .map(|f| f as u64)
+        }),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
 }
 
 fn opt_i64(args: &Value, key: &str) -> Option<i64> {
-    args.get(key).and_then(Value::as_i64)
+    match args.get(key)? {
+        Value::Number(n) => n.as_i64().or_else(|| {
+            n.as_f64()
+                .filter(|f| {
+                    f.is_finite()
+                        && f.fract() == 0.0
+                        && *f >= i64::MIN as f64
+                        && *f <= i64::MAX as f64
+                })
+                .map(|f| f as i64)
+        }),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -7946,6 +8058,149 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(resolved_matches.len(), 1);
+
+        bridge.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn mcp_get_messages_handles_antigravity_prefix_numeric_ids_zero_cursor_and_group_aliases() {
+        let cfg = AiConfig {
+            teza_access_level: TezaAccessLevel::ReadOnly,
+            system_access_level: SystemAccessLevel::Safe,
+            ..AiConfig::default()
+        };
+        let (root, bridge, addr, store_arc, _, _) =
+            spawn_test_bridge("get_messages_resilient", cfg).await;
+        let token = bridge.bearer_token_for_test().to_string();
+
+        {
+            let mut store = store_arc.lock().await;
+            store
+                .upsert_thread(&ThreadDto {
+                    id: "t-1".into(),
+                    title: "Active Chat".into(),
+                    avatar: String::new(),
+                    kind: ThreadKind::Direct,
+                    last_preview: "Active msg".into(),
+                    last_ts: 1_700_000_001_000,
+                    unread_count: 0,
+                    is_pinned: false,
+                    is_muted: false,
+                    last_read_in_ts: 0,
+                    peer_read_ts: 0,
+                    muted_until_ts: 0,
+                    is_archived: false,
+                    is_hidden: false,
+                    is_low_priority: false,
+                })
+                .unwrap();
+            store
+                .upsert_message(&MessageDto {
+                    msg_id: "m-active-1".into(),
+                    thread_id: "t-1".into(),
+                    sender_id: "u1".into(),
+                    sender_name: "Alice".into(),
+                    text: "Tin nhắn cuộc trò chuyện đang mở".into(),
+                    msg_type: "text".into(),
+                    ts: 1_700_000_001_000,
+                    ..MessageDto::default()
+                })
+                .unwrap();
+
+            store
+                .upsert_thread(&ThreadDto {
+                    id: "g987654".into(),
+                    title: "Nhóm Dự Án".into(),
+                    avatar: String::new(),
+                    kind: ThreadKind::Group,
+                    last_preview: "Group msg".into(),
+                    last_ts: 1_700_000_002_000,
+                    unread_count: 0,
+                    is_pinned: false,
+                    is_muted: false,
+                    last_read_in_ts: 0,
+                    peer_read_ts: 0,
+                    muted_until_ts: 0,
+                    is_archived: false,
+                    is_hidden: false,
+                    is_low_priority: false,
+                })
+                .unwrap();
+            store
+                .upsert_message(&MessageDto {
+                    msg_id: "m-grp-1".into(),
+                    thread_id: "g987654".into(),
+                    sender_id: "u2".into(),
+                    sender_name: "Bob".into(),
+                    text: "Báo cáo tiến độ hôm nay".into(),
+                    msg_type: "text".into(),
+                    ts: 1_700_000_002_000,
+                    ..MessageDto::default()
+                })
+                .unwrap();
+        }
+
+        // 1. Single-underscore `mcp_teza_get_messages` + integer thread_id matching `g987654`
+        //    + float `limit: 10.0` + `before_ts: 0` (must NOT filter out all messages!).
+        let (st1, resp1) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "mcp_teza_get_messages",
+                    "arguments": {
+                        "thread_id": 987654,
+                        "limit": 10.0,
+                        "before_ts": 0
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st1, 200);
+        assert!(resp1["result"]["isError"].is_null());
+        let text1 = resp1["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool content text");
+        let parsed1: Value = serde_json::from_str(text1).expect("parse tool json");
+        assert_eq!(parsed1["thread_id"], "g987654");
+        assert_eq!(parsed1["thread_title"], "Nhóm Dự Án");
+        assert_eq!(parsed1["count"], 1);
+        assert_eq!(parsed1["messages"][0]["text"], "Báo cáo tiến độ hôm nay");
+
+        // 2. `"current"` alias resolves to `active_thread_id` (`"t-1"`).
+        let (st2, resp2) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_messages",
+                    "arguments": {
+                        "thread_id": "current"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st2, 200);
+        assert!(resp2["result"]["isError"].is_null());
+        let text2 = resp2["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool content text");
+        let parsed2: Value = serde_json::from_str(text2).expect("parse tool json");
+        assert_eq!(parsed2["thread_id"], "t-1");
+        assert_eq!(parsed2["count"], 1);
+        assert_eq!(
+            parsed2["messages"][0]["text"],
+            "Tin nhắn cuộc trò chuyện đang mở"
+        );
 
         bridge.stop().await;
         let _ = std::fs::remove_dir_all(&root);

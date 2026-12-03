@@ -42,6 +42,7 @@ use crate::translate::TranslationResult;
 // Public API re-exports (100% backwards-compatible with monolithic `store.rs`).
 pub use ai::{AiSessionDto, AiStoredMessageDto};
 pub use fts::FtsWarmupStatus;
+pub use messages::is_synthetic_reminder_msg_id;
 pub use gdrive::{
     CloudMediaBreakdown, GDriveCloudItemDto, GDriveThreadUsageDto, HistoryCloudMediaRecord,
     HistoryDeletedMessageTombstone, HistoryDeletedThreadTombstone, HistoryDeltaBatch,
@@ -435,6 +436,10 @@ impl MessageStoreReader {
         })
     }
 
+    pub fn has_synthetic_reminder_messages(&self, thread_id: &str) -> Result<bool> {
+        self.with_conn(|conn| MessageStore::has_synthetic_reminder_messages_with_conn(conn, thread_id))
+    }
+
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageDto>> {
         self.with_conn(|conn| MessageStore::search_messages_with_conn(conn, &self.cipher, query, limit))
     }
@@ -511,12 +516,13 @@ impl MessageStore {
         }
 
         let conn = open_encrypted_split_rw(&split.meta_path, &split.history_path, &cipher)?;
-        let store = Self {
+        let mut store = Self {
             conn,
             cipher: Arc::new(cipher),
             split_paths: Some(split),
         };
         store.migrate(db_existed)?;
+        let _ = store.repair_stale_deleted_thread_previews();
         Ok(store)
     }
 

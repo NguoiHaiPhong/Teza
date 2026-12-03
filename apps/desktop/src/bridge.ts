@@ -71,6 +71,8 @@ import type {
   PendingReviewItemResultDto,
   PhotoAlbumBundle,
   PollDto,
+  RegionCaptureDto,
+  RegionOverlayLabelsDto,
   RelayConfigSummary,
   RelayConfigUpdate,
   RelayTestResult,
@@ -81,6 +83,7 @@ import type {
   ShareFileLimitsDto,
   SocialWsEventDto,
   StickerItem,
+  TextStyleSpanDto,
   ThreadDetailsDto,
   ThreadDto,
   ThreadMemberDto,
@@ -1334,7 +1337,9 @@ export const bridge = {
     text: string,
     mentions?: OutgoingMention[],
     urgency?: number,
+    textStyles?: TextStyleSpanDto[],
   ): Promise<MessageDto> {
+    const cleanTextStyles = textStyles && textStyles.length > 0 ? textStyles : null;
     if (!isTauri()) {
       const msg: MessageDto = {
         msg_id: `preview-${Date.now()}`,
@@ -1351,6 +1356,7 @@ export const bridge = {
         reactions: [],
         attachment_url: null,
         attachment_name: null,
+        text_styles: cleanTextStyles,
         urgency: urgency === 1 || urgency === 2 ? urgency : 0,
       };
       DEMO_MESSAGES[threadId] = [...(DEMO_MESSAGES[threadId] ?? []), msg];
@@ -1362,6 +1368,7 @@ export const bridge = {
       text,
       mentions: mentions && mentions.length > 0 ? mentions : null,
       urgency: urgency === 1 || urgency === 2 ? urgency : null,
+      textStyles: cleanTextStyles,
     });
   },
   async sendQuote(
@@ -1370,7 +1377,9 @@ export const bridge = {
     quoted: MessageDto,
     mentions?: OutgoingMention[],
     urgency?: number,
+    textStyles?: TextStyleSpanDto[],
   ): Promise<MessageDto> {
+    const cleanTextStyles = textStyles && textStyles.length > 0 ? textStyles : null;
     if (!isTauri()) {
       const msg: MessageDto = {
         msg_id: `preview-${Date.now()}`,
@@ -1391,6 +1400,7 @@ export const bridge = {
         reactions: [],
         attachment_url: null,
         attachment_name: null,
+        text_styles: cleanTextStyles,
         urgency: urgency === 1 || urgency === 2 ? urgency : 0,
       };
       DEMO_MESSAGES[threadId] = [...(DEMO_MESSAGES[threadId] ?? []), msg];
@@ -1439,6 +1449,7 @@ export const bridge = {
       quotedMsgType: quoted.msg_type?.trim() || null,
       quotedAttachJson,
       urgency: urgency === 1 || urgency === 2 ? urgency : null,
+      textStyles: cleanTextStyles,
     });
   },
   async forwardMessage(
@@ -2666,6 +2677,18 @@ export const bridge = {
       hideWindow: opts?.hideWindow ?? true,
       monitorIndex: opts?.monitorIndex ?? null,
       captureAll: opts?.captureAll ?? false,
+    });
+  },
+  async captureScreenRegion(opts?: {
+    hideWindow?: boolean;
+    labels?: RegionOverlayLabelsDto;
+  }): Promise<RegionCaptureDto> {
+    if (!isTauri()) {
+      throw new Error("Chức năng chụp ảnh màn hình chỉ khả dụng trên ứng dụng desktop");
+    }
+    return invoke<RegionCaptureDto>("capture_screen_region", {
+      hideWindow: opts?.hideWindow ?? true,
+      labels: opts?.labels ?? null,
     });
   },
   async callGetState(): Promise<CallStateDto> {
@@ -4775,14 +4798,29 @@ export const bridge = {
     preview: LinkPreviewDto,
     mentions?: OutgoingMention[],
     urgency?: number,
+    textStyles?: TextStyleSpanDto[],
   ): Promise<MessageDto> {
+    const cleanTextStyles = textStyles && textStyles.length > 0 ? textStyles : null;
     if (!isTauri()) {
+      const trimmedText = text.trim();
+      const displayText = trimmedText || preview.href;
+      const leadTrim = text.length - text.trimStart().length;
+      const demoStyles =
+        trimmedText && displayText === trimmedText && cleanTextStyles
+          ? cleanTextStyles
+              .map((sp) => {
+                const start = Math.max(0, Math.min(trimmedText.length, sp.start - leadTrim));
+                const end = Math.max(start, Math.min(trimmedText.length, sp.start - leadTrim + sp.len));
+                return end > start ? { start, len: end - start, st: sp.st } : null;
+              })
+              .filter((sp): sp is TextStyleSpanDto => sp !== null)
+          : [];
       const msg: MessageDto = {
         msg_id: `preview-link-${Date.now()}`,
         thread_id: threadId,
         sender_id: "me",
         sender_name: "Bạn",
-        text: text.trim() || preview.href,
+        text: displayText,
         msg_type: "chat.link",
         ts: Date.now(),
         is_outgoing: true,
@@ -4793,6 +4831,7 @@ export const bridge = {
         attachment_url: preview.href,
         attachment_name: preview.title || preview.href,
         thumb_url: preview.thumb || null,
+        text_styles: demoStyles.length > 0 ? demoStyles : null,
         urgency: urgency === 1 || urgency === 2 ? urgency : 0,
       };
       DEMO_MESSAGES[threadId] = [...(DEMO_MESSAGES[threadId] ?? []), msg];
@@ -4805,6 +4844,7 @@ export const bridge = {
       preview,
       mentions: mentions && mentions.length > 0 ? mentions : null,
       urgency: urgency === 1 || urgency === 2 ? urgency : null,
+      textStyles: cleanTextStyles,
     });
   },
   async sendTyping(threadId: string): Promise<void> {

@@ -221,7 +221,10 @@ impl MessageStore {
                 title_norm = '',
                 avatar = CASE WHEN ?11 = 1 THEN threads.avatar ELSE excluded.avatar END,
                 kind = excluded.kind,
-                last_preview = CASE WHEN ?10 = 1 THEN threads.last_preview ELSE excluded.last_preview END,
+                last_preview = CASE
+                    WHEN ?10 = 1 OR excluded.last_ts < threads.last_ts THEN threads.last_preview
+                    ELSE excluded.last_preview
+                END,
                 last_ts = MAX(excluded.last_ts, threads.last_ts),
                 unread_count = CASE
                     WHEN ?13 = 1 AND excluded.last_ts >= threads.last_ts THEN 0
@@ -703,6 +706,10 @@ impl MessageStore {
             clear_unread,
         )?;
         Ok(())
+    }
+
+    pub fn get_thread_by_id(&self, thread_id: &str) -> Result<Option<ThreadDto>> {
+        self.get_thread_row(thread_id)
     }
 
     pub(super) fn get_thread_row(&self, thread_id: &str) -> Result<Option<ThreadDto>> {

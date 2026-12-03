@@ -139,6 +139,7 @@ import {
   computeLayoutMode,
   computeThreadRenderLimitForTarget,
   countFolderUnread,
+  compareMessages,
   dayKey,
   dedupeOptimisticPollMessages,
   extractFirstUrl,
@@ -311,6 +312,10 @@ import {
   supportsFolderKeyUnreadFilter,
 } from "./utils/folderUnreadFilter";
 import {
+  buildScreenshotFileName,
+  dataUrlToPngFile,
+} from "./utils/screenshotEditor";
+import {
   extractVideoMetaFromFile,
   extractVideoMetaFromUrl,
   formatMediaDuration,
@@ -374,6 +379,7 @@ import type {
   ShareFileLimitsDto,
   GifItem,
   StickerItem,
+  TextStyleSpanDto,
   ThemeMode,
   ThreadDetailsDto,
   ThreadDto,
@@ -1008,6 +1014,7 @@ export default function App() {
   const aiMsgFetchSeqRef = useRef(0);
   const aiSessionsReqSeqRef = useRef(0);
   const attachmentUploadQueueRef = useRef<Map<string, Promise<void>>>(new Map());
+  const textSendQueueRef = useRef<Map<string, Promise<void>>>(new Map());
   const activeAttachmentUploadIdsRef = useRef<Set<string>>(new Set());
   const draftsPersistTimerRef = useRef<number | null>(null);
   const draftsSnapshotRef = useRef<Record<string, string>>(draftsByThread);
@@ -1144,8 +1151,12 @@ export default function App() {
       !isLocked &&
       shouldShowVideoOverlay(callState.active, videoOverlayMode === "minimized"),
   );
+  const [mainRtfModalOpen, setMainRtfModalOpen] = useState(false);
+  const [threadRtfModalOpen, setThreadRtfModalOpen] = useState(false);
+  const rtfComposerModalOpen = mainRtfModalOpen || threadRtfModalOpen;
   const hasBlockingOverlay = Boolean(
     effectiveLocked ||
+      rtfComposerModalOpen ||
       settingsOpen ||
       navDrawerOpen ||
       folderModalOpen ||
@@ -1242,11 +1253,28 @@ export default function App() {
     return () => document.removeEventListener("click", onDocClick);
   }, []);
 
-  const nextOptimisticTs = useCallback(() => {
-    const now = Date.now();
-    const ts = now > lastOptimisticTsRef.current ? now : lastOptimisticTsRef.current + 1;
-    lastOptimisticTsRef.current = ts;
-    return ts;
+  const nextOptimisticTs = useCallback((targetThreadId?: string) => {
+    const offset = Number.isFinite(serverClockOffsetMsRef.current)
+      ? serverClockOffsetMsRef.current
+      : 0;
+    const estimatedNow = Date.now() + offset;
+    let floor = estimatedNow;
+    const prevOpt = lastOptimisticTsRef.current;
+    if (prevOpt >= estimatedNow && prevOpt <= estimatedNow + 5_000) {
+      floor = Math.max(floor, prevOpt + 1);
+    }
+    if (
+      targetThreadId &&
+      targetThreadId === selectedIdRef.current &&
+      messagesRef.current.length > 0
+    ) {
+      const lastVisibleTs = messagesRef.current[messagesRef.current.length - 1]?.ts ?? 0;
+      if (lastVisibleTs >= floor && lastVisibleTs <= estimatedNow + 5_000) {
+        floor = lastVisibleTs + 1;
+      }
+    }
+    lastOptimisticTsRef.current = floor;
+    return floor;
   }, []);
 
   const commitOutbox = useCallback((next: OutboxByThread) => {
@@ -4388,6 +4416,16 @@ export default function App() {
             }
           }
         }),
+        listen<number>("core://server-clock-offset", (ev) => {
+          const nextOffset = ev.payload;
+          if (typeof nextOffset === "number" && Number.isFinite(nextOffset)) {
+            const prevOffset = serverClockOffsetMsRef.current;
+            serverClockOffsetMsRef.current = nextOffset;
+            if (prevOffset - nextOffset > 2_000) {
+              lastOptimisticTsRef.current = 0;
+            }
+          }
+        }),
         listen<MessageDto>("core://message-new", (ev) => {
           const msg = ev.payload;
           if (!msg.is_outgoing && msg.sender_id) {
@@ -4403,7 +4441,11 @@ export default function App() {
             });
           }
           if (msg.is_live === true && msg.ts > 1_000_000_000_000) {
-            serverClockOffsetMsRef.current = msg.ts - Date.now();
+            const sampleOffset = msg.ts - Date.now();
+            const curOffset = serverClockOffsetMsRef.current;
+            if (curOffset === 0 || Math.abs(sampleOffset - curOffset) <= 5_000) {
+              serverClockOffsetMsRef.current = sampleOffset;
+            }
           }
           let reconciledTempId: string | null = null;
           const alreadyInActiveMessages =
@@ -4503,8 +4545,10 @@ export default function App() {
                   upsertMsg(
                     reconciledTempId ? prev.filter((m) => m.msg_id !== reconciledTempId) : prev,
                     msg,
+                    serverClockOffsetMsRef.current,
                   ),
                   outboxByThreadRef.current,
+                  serverClockOffsetMsRef.current,
                 ),
               );
               if (msg.attachment_url) {
@@ -4880,12 +4924,13 @@ export default function App() {
             setMessages((prev) => {
               let next = prev;
               for (const m of ev.payload.messages) {
-                next = upsertMsg(next, m);
+                next = upsertMsg(next, m, serverClockOffsetMsRef.current);
               }
               return mergeOutboxIntoMessages(
                 ev.payload.thread_id,
                 next,
                 outboxByThreadRef.current,
+                serverClockOffsetMsRef.current,
               );
             });
             if (typeof ev.payload.has_more === "boolean") {
@@ -5939,7 +5984,9 @@ export default function App() {
         setMessages((prev) => {
           const seen = new Set(prev.map((m) => m.msg_id));
           const fresh = page.messages.filter((m) => !seen.has(m.msg_id));
-          return fresh.length > 0 ? dedupeOptimisticPollMessages([...fresh, ...prev]) : prev;
+          return fresh.length > 0
+            ? dedupeOptimisticPollMessages([...fresh, ...prev].sort(compareMessages))
+            : prev;
         });
         setHasMoreHistory(page.has_more);
       } else {
@@ -6602,6 +6649,7 @@ export default function App() {
 
   const webappSuspended = Boolean(
     effectiveLocked ||
+      rtfComposerModalOpen ||
       navDrawerOpen ||
       settingsOpen ||
       folderModalOpen ||
@@ -7198,8 +7246,10 @@ export default function App() {
       quoteTarget: MessageDto | null,
       mentions?: OutgoingMention[],
       urgency?: number,
+      textStyles?: TextStyleSpanDto[],
     ): Promise<boolean> => {
       const normalizedUrgency = urgency === 1 || urgency === 2 ? urgency : 0;
+      const cleanTextStyles = textStyles && textStyles.length > 0 ? textStyles : undefined;
       const tempId = `opt-${Date.now()}-${++outboxSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
       const quoteSnap = quoteTarget
         ? {
@@ -7215,7 +7265,7 @@ export default function App() {
         sender_name: "Bạn",
         text,
         msg_type: "chat.text",
-        ts: nextOptimisticTs(),
+        ts: nextOptimisticTs(targetThreadId),
         is_outgoing: true,
         is_recalled: false,
         is_pinned: false,
@@ -7223,6 +7273,7 @@ export default function App() {
         reactions: [],
         attachment_url: null,
         attachment_name: null,
+        text_styles: cleanTextStyles ?? null,
         send_status: "sending",
         urgency: normalizedUrgency,
       };
@@ -7232,83 +7283,99 @@ export default function App() {
           quoteTarget,
           mentions,
           urgency: normalizedUrgency,
+          textStyles: cleanTextStyles,
         }),
       );
       if (selectedIdRef.current === targetThreadId) {
-        setMessages((prev) => upsertMsg(prev, optimistic));
+        setMessages((prev) => upsertMsg(prev, optimistic, serverClockOffsetMsRef.current));
         setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 30);
       }
-      void (async () => {
-        try {
-          const msg = quoteTarget
-            ? await bridge.sendQuote(
-                targetThreadId,
-                text,
-                quoteTarget,
-                mentions,
-                normalizedUrgency || undefined,
-              )
-            : await bridge.sendText(
-                targetThreadId,
-                text,
-                mentions,
-                normalizedUrgency || undefined,
-              );
-          if (!authedRef.current) return;
-          commitOutbox(removeOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId).next);
-          if (selectedIdRef.current === targetThreadId) {
-            setMessages((prev) =>
-              mergeOutboxIntoMessages(
-                targetThreadId,
-                upsertMsg(
-                  prev.filter((m) => m.msg_id !== tempId),
-                  msg,
-                ),
-                outboxByThreadRef.current,
-              ),
-            );
-            if (extractFirstUrl(msg.text)) {
-              setDetailsRefreshTick((n) => n + 1);
-            }
-            setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
-          }
-          setThreads((prev) => bumpThreadList(prev, msg, false));
-        } catch (err) {
-          if (reconciledOutboxIdsRef.current.has(tempId)) {
+      // Serialize text/quote sends per thread (FIFO) so rapid consecutive messages over
+      // higher-latency relay tunnels never overtake each other and arrive out of order.
+      const prevSendChain = textSendQueueRef.current.get(targetThreadId) ?? Promise.resolve();
+      const sendTask = prevSendChain
+        .catch(() => undefined)
+        .then(async () => {
+          try {
+            const msg = quoteTarget
+              ? await bridge.sendQuote(
+                  targetThreadId,
+                  text,
+                  quoteTarget,
+                  mentions,
+                  normalizedUrgency || undefined,
+                  cleanTextStyles,
+                )
+              : await bridge.sendText(
+                  targetThreadId,
+                  text,
+                  mentions,
+                  normalizedUrgency || undefined,
+                  cleanTextStyles,
+                );
+            if (!authedRef.current) return;
+            commitOutbox(removeOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId).next);
             if (selectedIdRef.current === targetThreadId) {
-              setMessages((prev) => prev.filter((m) => m.msg_id !== tempId));
+              setMessages((prev) =>
+                mergeOutboxIntoMessages(
+                  targetThreadId,
+                  upsertMsg(
+                    prev.filter((m) => m.msg_id !== tempId),
+                    msg,
+                    serverClockOffsetMsRef.current,
+                  ),
+                  outboxByThreadRef.current,
+                  serverClockOffsetMsRef.current,
+                ),
+              );
+              if (extractFirstUrl(msg.text)) {
+                setDetailsRefreshTick((n) => n + 1);
+              }
+              setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 40);
             }
-            return;
-          }
-          const errMsg = String(err);
-          const { next, updated } = markOutboxFailed(
-            outboxByThreadRef.current,
-            targetThreadId,
-            tempId,
-            errMsg,
-          );
-          if (!updated) {
-            return;
-          }
-          commitOutbox(next);
-          const failedMsg = updated.msg;
-          if (selectedIdRef.current === targetThreadId) {
-            setMessages((prev) =>
-              prev.some((m) => m.msg_id === tempId)
-                ? prev.map((m) => (m.msg_id === tempId ? failedMsg : m))
-                : upsertMsg(prev, failedMsg),
+            setThreads((prev) => bumpThreadList(prev, msg, false));
+          } catch (err) {
+            if (reconciledOutboxIdsRef.current.has(tempId)) {
+              if (selectedIdRef.current === targetThreadId) {
+                setMessages((prev) => prev.filter((m) => m.msg_id !== tempId));
+              }
+              return;
+            }
+            const errMsg = String(err);
+            const { next, updated } = markOutboxFailed(
+              outboxByThreadRef.current,
+              targetThreadId,
+              tempId,
+              errMsg,
             );
-            showError(err);
-          } else {
-            const targetTitle = threadsRef.current.find((th) => th.id === targetThreadId)?.title;
-            showError(
-              targetTitle
-                ? tRef.current("sendFailedInThreadToast", { title: targetTitle, error: errMsg })
-                : err,
-            );
+            if (!updated) {
+              return;
+            }
+            commitOutbox(next);
+            const failedMsg = updated.msg;
+            if (selectedIdRef.current === targetThreadId) {
+              setMessages((prev) =>
+                prev.some((m) => m.msg_id === tempId)
+                  ? prev.map((m) => (m.msg_id === tempId ? failedMsg : m))
+                  : upsertMsg(prev, failedMsg, serverClockOffsetMsRef.current),
+              );
+              showError(err);
+            } else {
+              const targetTitle = threadsRef.current.find((th) => th.id === targetThreadId)?.title;
+              showError(
+                targetTitle
+                  ? tRef.current("sendFailedInThreadToast", { title: targetTitle, error: errMsg })
+                  : err,
+              );
+            }
           }
+        });
+      textSendQueueRef.current.set(targetThreadId, sendTask);
+      void sendTask.finally(() => {
+        if (textSendQueueRef.current.get(targetThreadId) === sendTask) {
+          textSendQueueRef.current.delete(targetThreadId);
         }
-      })();
+      });
       return true;
     },
     [commitOutbox, myProfile?.uid, nextOptimisticTs, showError],
@@ -7318,6 +7385,7 @@ export default function App() {
     text: string,
     mentions?: OutgoingMention[],
     urgency?: number,
+    textStyles?: TextStyleSpanDto[],
   ): Promise<boolean> => {
     if (!selectedId) return false;
     const q = replyTo;
@@ -7325,7 +7393,7 @@ export default function App() {
     setUnreadDividerCount(0);
     setUnreadWatermarkTs(0);
     completeMarkReadForThread(selectedId);
-    return await sendTextInternal(selectedId, text, q, mentions, urgency);
+    return await sendTextInternal(selectedId, text, q, mentions, urgency, textStyles);
   };
 
   const handleSendLink = useCallback(
@@ -7334,6 +7402,7 @@ export default function App() {
       preview: LinkPreviewDto,
       mentions?: OutgoingMention[],
       urgency?: number,
+      textStyles?: TextStyleSpanDto[],
     ): Promise<boolean> => {
       const targetThreadId = selectedIdRef.current;
       if (!targetThreadId) return false;
@@ -7348,6 +7417,7 @@ export default function App() {
           preview,
           mentions,
           urgency,
+          textStyles,
         );
         if (!authedRef.current) return false;
         if (selectedIdRef.current === targetThreadId) {
@@ -7368,11 +7438,13 @@ export default function App() {
   const handleSendThreadReply = useCallback(
     async (
       text: string,
-      quoteTarget: MessageDto,
+      quoteTarget: MessageDto | null,
       mentions?: OutgoingMention[],
+      urgency?: number,
+      textStyles?: TextStyleSpanDto[],
     ): Promise<boolean> => {
       if (!selectedId) return false;
-      return await sendTextInternal(selectedId, text, quoteTarget, mentions);
+      return await sendTextInternal(selectedId, text, quoteTarget, mentions, urgency, textStyles);
     },
     [selectedId, sendTextInternal],
   );
@@ -7405,7 +7477,7 @@ export default function App() {
       setMessages((prev) => prev.filter((m) => m.msg_id !== failedMsg.msg_id));
 
       const retryClientId = isDuplicateClientIdError(failedMsg.send_error)
-        ? generateStableClientId()
+        ? generateStableClientId(Date.now() + serverClockOffsetMsRef.current)
         : removed?.clientId;
 
       if (removed?.attachment) {
@@ -7450,6 +7522,7 @@ export default function App() {
         quoteTarget,
         removed?.mentions,
         removed?.urgency ?? failedMsg.urgency,
+        removed?.textStyles ?? failedMsg.text_styles ?? undefined,
       );
     },
     [commitOutbox, removeLocalThreadLink, sendTextInternal],
@@ -8750,7 +8823,8 @@ export default function App() {
       setUnreadWatermarkTs(0);
       completeMarkReadForThread(targetThreadId);
 
-      const clientId = opts?.clientId ?? generateStableClientId();
+      const clientId =
+        opts?.clientId ?? generateStableClientId(Date.now() + serverClockOffsetMsRef.current);
       const tempId = `opt-att-${Date.now()}-${++outboxSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
       const initialFileName = opts?.normalizedFileName || att.fileName;
       const isVideoAtt = !att.isImage && isVideoFileName(initialFileName);
@@ -8770,7 +8844,7 @@ export default function App() {
               ? `[Tập tin] ${initialFileName}\n${cleanCaption}`
               : `[Tập tin] ${initialFileName}`,
         msg_type: att.isImage ? "chat.photo" : isVideoAtt ? "chat.video" : "chat.file",
-        ts: nextOptimisticTs(),
+        ts: nextOptimisticTs(targetThreadId),
         is_outgoing: true,
         is_recalled: false,
         is_pinned: false,
@@ -9012,7 +9086,9 @@ export default function App() {
                   Boolean(findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)),
                 onBeforeRetry: (retryNumber, retryMax, err) => {
                   if (isDuplicateClientIdError(err)) {
-                    activeClientId = generateStableClientId();
+                    activeClientId = generateStableClientId(
+                      Date.now() + serverClockOffsetMsRef.current,
+                    );
                     const curEntry = findOutboxEntry(
                       outboxByThreadRef.current,
                       tempId,
@@ -9238,7 +9314,8 @@ export default function App() {
       setUnreadWatermarkTs(0);
       completeMarkReadForThread(targetThreadId);
 
-      const clientId = opts?.clientId ?? generateStableClientId();
+      const clientId =
+        opts?.clientId ?? generateStableClientId(Date.now() + serverClockOffsetMsRef.current);
       const tempId = `opt-gif-${Date.now()}-${++outboxSeqRef.current}-${Math.random().toString(36).slice(2, 6)}`;
       const optimistic: MessageDto = {
         msg_id: tempId,
@@ -9248,7 +9325,7 @@ export default function App() {
         sender_name: "Bạn",
         text: "[Ảnh GIF]",
         msg_type: "chat.gif",
-        ts: nextOptimisticTs(),
+        ts: nextOptimisticTs(targetThreadId),
         is_outgoing: true,
         is_recalled: false,
         is_pinned: false,
@@ -9311,7 +9388,9 @@ export default function App() {
                   Boolean(findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId)),
                 onBeforeRetry: (retryNumber, retryMax, err) => {
                   if (isDuplicateClientIdError(err)) {
-                    activeClientId = generateStableClientId();
+                    activeClientId = generateStableClientId(
+                      Date.now() + serverClockOffsetMsRef.current,
+                    );
                     const curEntry = findOutboxEntry(
                       outboxByThreadRef.current,
                       tempId,
@@ -9478,11 +9557,85 @@ export default function App() {
         return {
           sourceUrl: cap.data_url,
           initialMode: "crop",
+          editingAttachmentId: null,
           monitors: cap.monitors,
           activeMonitorIndex: opts?.captureAll ? null : cap.active_monitor_index,
           canRecapture: true,
         };
       });
+    } catch (err) {
+      showError(t("screenshotCaptureError", { err: String(err) }));
+    } finally {
+      capturingScreenRef.current = false;
+      setCapturingScreen(false);
+    }
+  };
+
+  const handleCaptureScreenRegion = async (opts?: { hideWindow?: boolean }) => {
+    if (!authedRef.current || !selectedIdRef.current || capturingScreenRef.current) {
+      return;
+    }
+    const hideWin = opts?.hideWindow ?? hideWindowOnCapture;
+    if (opts?.hideWindow !== undefined) {
+      setHideWindowOnCapture(hideWin);
+      try {
+        localStorage.setItem("teza.screenshotHideWindow", hideWin ? "1" : "0");
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+    capturingScreenRef.current = true;
+    setCapturingScreen(true);
+    try {
+      const res = await bridge.captureScreenRegion({
+        hideWindow: hideWin,
+        labels: {
+          hint: t("screenshotOverlayHint"),
+          attach: t("screenshotAttachBtn"),
+          edit: t("screenshotOverlayEditBtn"),
+          copy: t("screenshotCopyBtn"),
+          cancel: t("cancel"),
+          monitor_prefix: t("screenshotOverlayMonitorPrefix"),
+        },
+      });
+      if (res.cancelled || res.action === "cancel") {
+        return;
+      }
+      if (res.action === "copy") {
+        showSocialNotice(t("screenshotCopiedNotice"), "info");
+        return;
+      }
+      if (!res.data_url) {
+        return;
+      }
+      if (res.action === "edit") {
+        setScreenshotEditor((prev) => {
+          if (prev?.revokeUrl) {
+            URL.revokeObjectURL(prev.revokeUrl);
+          }
+          return {
+            sourceUrl: res.data_url!,
+            initialMode: "annotate",
+            editingAttachmentId: null,
+            monitors: res.monitors,
+            activeMonitorIndex: res.active_monitor_index,
+            canRecapture: true,
+          };
+        });
+        return;
+      }
+      const fileName = buildScreenshotFileName();
+      const file = dataUrlToPngFile(res.data_url, fileName);
+      const attachment: PendingAttachment = {
+        id: `raw-${Date.now()}-${++outboxSeqRef.current}`,
+        kind: "raw",
+        file,
+        fileName,
+        sizeBytes: file.size,
+        isImage: true,
+        previewUrl: res.data_url,
+      };
+      addPendingAttachments([attachment]);
     } catch (err) {
       showError(t("screenshotCaptureError", { err: String(err) }));
     } finally {
@@ -9906,7 +10059,7 @@ export default function App() {
   }, []);
 
   handleCaptureScreenRef.current = () => {
-    void handleCaptureScreen();
+    void handleCaptureScreenRegion();
   };
 
   useEffect(() => {
@@ -12825,6 +12978,7 @@ export default function App() {
               blockedStickerRules={blockedStickersCfg.rules}
               blockedStickerMode={blockedStickersCfg.mode}
               onBlockSticker={handleBlockSticker}
+              onRtfExpandedChange={setThreadRtfModalOpen}
               onUnblockSticker={handleUnblockSticker}
               onError={showError}
             />
@@ -13726,8 +13880,9 @@ export default function App() {
                 stickerSuggestEnabled={stickerSuggestEnabled}
                 hasBlockingOverlay={hasBlockingOverlay}
                 isLocked={effectiveLocked}
+                onRtfExpandedChange={setMainRtfModalOpen}
                 globalPasteFallback={!activeThreadRootId && !effectiveLocked && !hasBlockingOverlay}
-                onCaptureScreen={() => void handleCaptureScreen()}
+                onCaptureScreen={(opts) => void handleCaptureScreenRegion(opts)}
                 capturingScreen={capturingScreen}
                 onEditPendingImage={(attId) => void handleEditPendingImage(attId)}
                 onError={showError}
@@ -15678,17 +15833,22 @@ export default function App() {
                 captureAll: opts.captureAll,
               });
             }}
+            onRecaptureRegion={() => {
+              void handleCaptureScreenRegion({ hideWindow: hideWindowOnCapture });
+            }}
             onClose={closeScreenshotEditor}
             onAttach={(att, cap) => {
               const editId = screenshotEditor.editingAttachmentId;
+              const isEditingExisting =
+                screenshotEditor.initialMode === "annotate" && !screenshotEditor.canRecapture;
               const withId: PendingAttachment = {
                 ...att,
                 id:
-                  screenshotEditor.initialMode === "annotate" && editId
+                  isEditingExisting && editId
                     ? editId
                     : att.id ?? `raw-${Date.now()}-${++outboxSeqRef.current}`,
               };
-              if (screenshotEditor.initialMode === "annotate") {
+              if (isEditingExisting) {
                 const cur = pendingAttachmentsRef.current;
                 const matchIdx = editId ? cur.findIndex((item) => item.id === editId) : -1;
                 if (matchIdx >= 0) {
@@ -15718,7 +15878,9 @@ export default function App() {
               const sent = await handleSendAttachment(att, cap, {
                 rootMsgId: activeThreadRootIdRef.current ?? undefined,
               });
-              if (sent && screenshotEditor.initialMode === "annotate") {
+              const isEditingExisting =
+                screenshotEditor.initialMode === "annotate" && !screenshotEditor.canRecapture;
+              if (sent && isEditingExisting) {
                 const editId = screenshotEditor.editingAttachmentId;
                 if (editId) {
                   const idx = pendingAttachmentsRef.current.findIndex((item) => item.id === editId);

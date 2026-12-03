@@ -213,6 +213,17 @@ export function buildScreenshotFileName(date: Date = new Date()): string {
   return `screenshot_${stamp}.png`;
 }
 
+export function dataUrlToPngFile(dataUrl: string, fileName: string = buildScreenshotFileName()): File {
+  const commaIdx = dataUrl.indexOf(",");
+  const b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new File([bytes], fileName, { type: "image/png" });
+}
+
 function applyMosaicBlock(
   ctx: CanvasRenderingContext2D,
   canvasW: number,

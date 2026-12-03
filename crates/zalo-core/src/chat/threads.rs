@@ -2429,8 +2429,9 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
 
     let mut remote_read_known: HashSet<String> = HashSet::new();
     let mut last_messages: Vec<MessageDto> = Vec::new();
+    let mut last_msg_ids: HashMap<String, String> = HashMap::new();
     if let Some(ref last_msgs) = last_msgs_opt {
-        let (rk, collected) = apply_last_msgs_to_threads_collecting(
+        let (rk, collected, msg_ids) = apply_last_msgs_to_threads_with_ids(
             &mut threads,
             last_msgs,
             &session.profile.uid,
@@ -2439,6 +2440,7 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
         );
         remote_read_known = rk;
         last_messages = collected;
+        last_msg_ids = msg_ids;
     }
 
     if let Some(ref unread_ids) = unread_all_ids {
@@ -2607,6 +2609,7 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
         pinned_synced,
         remote_read_known,
         last_messages,
+        last_msg_ids,
         archived_synced,
         archived_ids: archived_sync.all_ids,
         archived_version: archived_sync.version,
@@ -2638,6 +2641,7 @@ pub struct SyncedThreads {
     pub pinned_synced: bool,
     pub remote_read_known: HashSet<String>,
     pub last_messages: Vec<MessageDto>,
+    pub last_msg_ids: HashMap<String, String>,
     pub archived_synced: bool,
     pub archived_ids: HashSet<String>,
     pub archived_version: i64,
@@ -3195,6 +3199,18 @@ pub fn apply_last_msgs_to_threads_collecting(
     send2me_id: &str,
     extra_names: &HashMap<String, String>,
 ) -> (HashSet<String>, Vec<MessageDto>) {
+    let (rk, collected, _) =
+        apply_last_msgs_to_threads_with_ids(threads, last_msgs, my_uid, send2me_id, extra_names);
+    (rk, collected)
+}
+
+pub fn apply_last_msgs_to_threads_with_ids(
+    threads: &mut Vec<ThreadDto>,
+    last_msgs: &Value,
+    my_uid: &str,
+    send2me_id: &str,
+    extra_names: &HashMap<String, String>,
+) -> (HashSet<String>, Vec<MessageDto>, HashMap<String, String>) {
     let mut friend_names: HashMap<String, String> = extra_names.clone();
     for t in threads.iter() {
         if t.kind == ThreadKind::Direct && !t.title.is_empty() && t.title != t.id {
@@ -3205,6 +3221,7 @@ pub fn apply_last_msgs_to_threads_collecting(
     struct PreviewInfo {
         preview: String,
         ts: i64,
+        msg_id: Option<String>,
         is_grp: bool,
         is_outgoing: bool,
         unread: u32,
@@ -3219,6 +3236,14 @@ pub fn apply_last_msgs_to_threads_collecting(
     let entries = collect_last_msg_entries(last_msgs);
     for (in_group, item) in &entries {
         let parsed = parse_chat_message(item, None, my_uid, send2me_id, *in_group);
+        let raw_msg_id = parsed
+            .as_ref()
+            .map(|m| m.msg_id.clone())
+            .filter(|s| !s.is_empty() && s != "0")
+            .or_else(|| {
+                pick_str(item, &["msgId", "realMsgId", "globalMsgId"])
+                    .filter(|s| !s.is_empty() && s != "0")
+            });
         let (tid, is_grp) = match extract_thread_id(item, *in_group, my_uid, send2me_id) {
             Some(v) => v,
             None => match &parsed {
@@ -3338,6 +3363,9 @@ pub fn apply_last_msgs_to_threads_collecting(
                     || (ts == existing.ts && existing.preview.is_empty() && !preview.is_empty())
                 {
                     existing.ts = ts;
+                    if raw_msg_id.is_some() {
+                        existing.msg_id = raw_msg_id;
+                    }
                     if !preview.is_empty() {
                         existing.preview = preview;
                     }
@@ -3364,6 +3392,7 @@ pub fn apply_last_msgs_to_threads_collecting(
                     PreviewInfo {
                         preview,
                         ts,
+                        msg_id: raw_msg_id,
                         is_grp,
                         is_outgoing,
                         unread,
@@ -3376,6 +3405,7 @@ pub fn apply_last_msgs_to_threads_collecting(
     }
 
     let mut remote_read_known: HashSet<String> = HashSet::new();
+    let mut last_msg_ids: HashMap<String, String> = HashMap::new();
     let mut seen_ids: HashSet<String> = HashSet::with_capacity(threads.len());
     for t in threads.iter_mut() {
         seen_ids.insert(t.id.clone());
@@ -3386,6 +3416,11 @@ pub fn apply_last_msgs_to_threads_collecting(
             }
             if info.ts > t.last_ts {
                 t.last_ts = info.ts;
+            }
+            if supersedes {
+                if let Some(ref mid) = info.msg_id {
+                    last_msg_ids.insert(t.id.clone(), mid.clone());
+                }
             }
             if info.is_outgoing && supersedes {
                 t.unread_count = 0;
@@ -3405,6 +3440,9 @@ pub fn apply_last_msgs_to_threads_collecting(
         }
         if info.read_state_known {
             remote_read_known.insert(tid.clone());
+        }
+        if let Some(mid) = info.msg_id {
+            last_msg_ids.insert(tid.clone(), mid);
         }
         let kind = if info.is_grp {
             ThreadKind::Group
@@ -3433,7 +3471,7 @@ pub fn apply_last_msgs_to_threads_collecting(
     }
 
     sort_threads_by_recent(threads);
-    (remote_read_known, collected_msgs)
+    (remote_read_known, collected_msgs, last_msg_ids)
 }
 
 fn fold_reaction_action_into_message(
@@ -6729,6 +6767,11 @@ pub fn validate_reminder_start_time(
 }
 
 const ONEONE_REMINDER_CREATE_ENDPOINT: &str = "api/board/oneone/create";
+const GROUP_REMINDER_CREATE_ENDPOINT: &str = "api/board/topic/createv2";
+const REMINDER_DEFAULT_COLOR: i64 = -16_245_706;
+const REMINDER_SRC_CHATBAR_ONEONE: i32 = 100;
+const REMINDER_SRC_CHATBAR_GROUP: i32 = 1;
+const REMINDER_PIN_ACT_CREATE: i32 = 0;
 
 fn group_board_service_hosts(session: &Session) -> Vec<String> {
     let mut hosts = Vec::new();
@@ -6740,27 +6783,171 @@ fn group_board_service_hosts(session: &Session) -> Vec<String> {
     hosts
 }
 
+fn build_reminder_repeat_rule(repeat: i32) -> &'static str {
+    match repeat {
+        1 => r#"["RRULE:FREQ=DAILY;INTERVAL=1;"]"#,
+        2 => r#"["RRULE:FREQ=WEEKLY;INTERVAL=1;"]"#,
+        3 => r#"["RRULE:FREQ=MONTHLY;INTERVAL=1;"]"#,
+        _ => "",
+    }
+}
+
+fn is_group_reminder_target(thread_id: &str, kind: ThreadKind) -> bool {
+    if kind == ThreadKind::Group {
+        return true;
+    }
+    let trimmed = thread_id.trim();
+    if trimmed.starts_with("group_") {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix(['g', 'G']) {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+fn resolve_oneone_reminder_to_uid(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+) -> Result<String> {
+    let is_cloud = kind == ThreadKind::Cloud
+        || (!session.profile.send2me_id.is_empty()
+            && thread_id.trim() == session.profile.send2me_id.trim());
+    let resolved = if is_cloud {
+        let s2m = session.profile.send2me_id.trim();
+        if !s2m.is_empty() {
+            s2m.to_string()
+        } else {
+            thread_id.trim().to_string()
+        }
+    } else {
+        clean_uid(thread_id)
+            .trim_start_matches(['u', 'U'])
+            .trim()
+            .to_string()
+    };
+    if resolved.is_empty() {
+        anyhow::bail!("Không xác định được người nhận nhắc hẹn");
+    }
+    Ok(resolved)
+}
+
 fn build_oneone_reminder_body(
     to_uid: &str,
+    creator_uid: &str,
     clean_title: &str,
     normalized_start: i64,
     repeat: i32,
     imei: &str,
 ) -> Value {
+    let clamped_repeat = repeat.clamp(0, 3);
     let object_data = json!({
         "toUid": to_uid,
+        "creatorUid": creator_uid,
         "type": 0,
-        "color": -16_777_216_i64,
+        "color": REMINDER_DEFAULT_COLOR,
         "emoji": "⏰",
         "startTime": normalized_start,
         "duration": -1,
         "params": { "title": clean_title },
         "needPin": false,
-        "reminderType": 0,
-        "repeat": repeat,
+        "repeat": clamped_repeat,
+        "repeatRule": build_reminder_repeat_rule(clamped_repeat),
+        "onlyMe": 0,
+        "src": REMINDER_SRC_CHATBAR_ONEONE,
     })
     .to_string();
     obj(&[("objectData", json!(object_data)), ("imei", json!(imei))])
+}
+
+fn build_group_reminder_body(
+    clean_gid: &str,
+    clean_title: &str,
+    normalized_start: i64,
+    repeat: i32,
+    imei: &str,
+) -> Value {
+    let clamped_repeat = repeat.clamp(0, 3);
+    let inner_params = json!({ "title": clean_title }).to_string();
+    obj(&[
+        ("grid", json!(clean_gid)),
+        ("type", json!(0)),
+        ("color", json!(REMINDER_DEFAULT_COLOR)),
+        ("emoji", json!("⏰")),
+        ("startTime", json!(normalized_start)),
+        ("duration", json!(-1)),
+        ("params", json!(inner_params)),
+        ("pinAct", json!(REMINDER_PIN_ACT_CREATE)),
+        ("repeat", json!(clamped_repeat)),
+        ("repeatRule", json!(build_reminder_repeat_rule(clamped_repeat))),
+        ("onlyMe", json!(0)),
+        ("src", json!(REMINDER_SRC_CHATBAR_GROUP)),
+        ("imei", json!(imei)),
+    ])
+}
+
+fn format_reminder_board_error(code: i64, raw_msg: Option<&str>) -> String {
+    match code {
+        166 => format!("Chỉ trưởng nhóm hoặc phó nhóm mới có quyền tạo nhắc hẹn (mã {code})"),
+        161 => format!("Nhóm không còn tồn tại (mã {code})"),
+        164 => format!("Bạn không còn là thành viên của nhóm này (mã {code})"),
+        258 => format!("Nội dung nhắc hẹn quá dài (mã {code})"),
+        -20017 => format!("Chỉ có thể tạo nhắc hẹn với người đã kết bạn (mã {code})"),
+        -20018 => format!("Không thể tạo nhắc hẹn do cuộc trò chuyện đang bị chặn (mã {code})"),
+        -20022 => format!("Không thể tạo nhắc hẹn cho cuộc trò chuyện này (mã {code})"),
+        -20013 => match raw_msg.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(msg) => format!("Dữ liệu nhắc hẹn không hợp lệ: {msg} (mã {code})"),
+            None => format!("Dữ liệu nhắc hẹn không hợp lệ hoặc thời gian quá sát hiện tại (mã {code})"),
+        },
+        _ => match raw_msg.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(msg) => format!("{msg} (mã {code})"),
+            None => format!("Mã lỗi {code}"),
+        },
+    }
+}
+
+async fn post_reminder_across_hosts(
+    session: &Session,
+    hosts: &[String],
+    path: &str,
+    body: &Value,
+) -> Result<Value> {
+    let params = session.encoded_params(body)?;
+    let clean_path = path.trim_start_matches('/');
+    let mut last_err: Option<anyhow::Error> = None;
+    for host in hosts {
+        let url = format!(
+            "{}/{}?{}",
+            host.trim_end_matches('/'),
+            clean_path,
+            session.common_params()
+        );
+        match session.post_form(&url, format!("params={params}")).await {
+            Ok(raw) => {
+                let dec = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                ensure_not_expired(&dec)?;
+                if dec.is_object() {
+                    let code = dec.get("error_code").and_then(value_as_i64).unwrap_or(0);
+                    if code == 0 {
+                        return Ok(dec);
+                    }
+                    let raw_msg = pick_str(&dec, &["error_message", "message"]);
+                    return Err(anyhow::anyhow!(
+                        "{}",
+                        format_reminder_board_error(code, raw_msg.as_deref())
+                    ));
+                }
+                last_err = Some(anyhow::anyhow!(
+                    "Phản hồi không hợp lệ từ máy chủ cho {clean_path}"
+                ));
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| anyhow::anyhow!("Không có máy chủ khả dụng cho {clean_path}")))
 }
 
 pub async fn create_reminder(
@@ -6778,42 +6965,52 @@ pub async fn create_reminder(
     if clean_title.is_empty() {
         anyhow::bail!("Nội dung nhắc hẹn không được để trống");
     }
-    let req_now_ms = chrono::Utc::now().timestamp_millis();
+    let clamped_repeat = repeat.clamp(0, 3);
+    let req_now_ms = crate::session::server_now_ms();
     let normalized_start = validate_reminder_start_time(start_time_ms, req_now_ms, 0)?;
-    let inner_params = json!({ "title": clean_title }).to_string();
-    let resp = if kind == ThreadKind::Group {
+    let hosts = group_board_service_hosts(session);
+    let resp = if is_group_reminder_target(thread_id, kind) {
         let clean_gid = clean_group_id(thread_id);
-        let body = obj(&[
-            ("grid", json!(clean_gid)),
-            ("type", json!(0)),
-            ("color", json!(-16_777_216_i64)),
-            ("emoji", json!("⏰")),
-            ("startTime", json!(normalized_start)),
-            ("duration", json!(-1)),
-            ("params", json!(inner_params)),
-            ("repeat", json!(repeat)),
-            ("src", json!(1)),
-            ("imei", json!(session.imei)),
-        ]);
-        let hosts = group_board_service_hosts(session);
-        post_form_across_hosts(session, &hosts, "api/board/topic/createv2", &body).await?
-    } else {
-        let to_uid = thread_id.trim();
-        let body = build_oneone_reminder_body(
-            to_uid,
+        if clean_gid.is_empty() {
+            anyhow::bail!("Không xác định được nhóm để tạo nhắc hẹn");
+        }
+        let body = build_group_reminder_body(
+            clean_gid,
             clean_title,
             normalized_start,
-            repeat,
+            clamped_repeat,
             &session.imei,
         );
-        let hosts = group_board_service_hosts(session);
-        post_form_across_hosts(session, &hosts, ONEONE_REMINDER_CREATE_ENDPOINT, &body).await?
+        post_reminder_across_hosts(session, &hosts, GROUP_REMINDER_CREATE_ENDPOINT, &body).await?
+    } else {
+        let to_uid = resolve_oneone_reminder_to_uid(session, thread_id, kind)?;
+        let creator_uid = clean_uid(&session.profile.uid)
+            .trim_start_matches(['u', 'U'])
+            .trim()
+            .to_string();
+        if creator_uid.is_empty() {
+            anyhow::bail!("Không xác định được tài khoản tạo nhắc hẹn (thiếu UID). Vui lòng tải lại phiên đăng nhập.");
+        }
+        let body = build_oneone_reminder_body(
+            &to_uid,
+            &creator_uid,
+            clean_title,
+            normalized_start,
+            clamped_repeat,
+            &session.imei,
+        );
+        post_reminder_across_hosts(session, &hosts, ONEONE_REMINDER_CREATE_ENDPOINT, &body).await?
     };
 
     let data = resp.get("data").unwrap_or(&resp);
     let reminder_id =
         pick_str(data, &["id", "reminderId", "topicId"]).unwrap_or_default();
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = data
+        .get("createTime")
+        .and_then(value_as_i64)
+        .map(normalize_ts_ms)
+        .filter(|&t| t > 0)
+        .unwrap_or_else(crate::session::server_now_ms);
     let msg_id = if !reminder_id.is_empty() {
         format!("rem-{reminder_id}")
     } else {
@@ -6822,7 +7019,7 @@ pub async fn create_reminder(
     let meta = json!({
         "title": clean_title,
         "startTime": normalized_start,
-        "repeat": repeat,
+        "repeat": clamped_repeat,
         "reminderId": reminder_id,
     })
     .to_string();
@@ -9186,6 +9383,7 @@ mod tests {
         assert_eq!(ONEONE_REMINDER_CREATE_ENDPOINT, "api/board/oneone/create");
         let body = build_oneone_reminder_body(
             "555666",
+            "900001",
             "Họp 1-1",
             1_800_000_000_000,
             0,
@@ -9194,9 +9392,35 @@ mod tests {
         assert_eq!(body["imei"], "imei-rem");
         let obj_data: Value = serde_json::from_str(body["objectData"].as_str().unwrap()).unwrap();
         assert_eq!(obj_data["toUid"], "555666");
+        assert_eq!(obj_data["creatorUid"], "900001");
+        assert_eq!(obj_data["type"], 0);
+        assert_eq!(obj_data["color"], REMINDER_DEFAULT_COLOR);
+        assert_eq!(obj_data["emoji"], "⏰");
+        assert_eq!(obj_data["duration"], -1);
         assert_eq!(obj_data["params"]["title"], "Họp 1-1");
+        assert_eq!(obj_data["needPin"], false);
         assert_eq!(obj_data["startTime"], 1_800_000_000_000_i64);
         assert_eq!(obj_data["repeat"], 0);
+        assert_eq!(obj_data["repeatRule"], "");
+        assert_eq!(obj_data["onlyMe"], 0);
+        assert_eq!(obj_data["src"], 100);
+        assert!(obj_data.get("reminderType").is_none());
+
+        let daily_body = build_oneone_reminder_body(
+            "555666",
+            "900001",
+            "Uống thuốc",
+            1_800_000_000_000,
+            1,
+            "imei-rem",
+        );
+        let daily_obj: Value =
+            serde_json::from_str(daily_body["objectData"].as_str().unwrap()).unwrap();
+        assert_eq!(daily_obj["repeat"], 1);
+        assert_eq!(
+            daily_obj["repeatRule"],
+            r#"["RRULE:FREQ=DAILY;INTERVAL=1;"]"#
+        );
 
         let mut session = Session::new().unwrap();
         session.domains.apply_service_map(&json!({
@@ -9208,6 +9432,74 @@ mod tests {
         assert!(hosts.iter().any(|h| h == crate::endpoints::BOARD));
         assert!(!hosts.iter().any(|h| h == crate::endpoints::REMINDER));
         assert!(!hosts.iter().any(|h| h == crate::endpoints::FRIEND_BOARD));
+    }
+
+    #[test]
+    fn group_reminder_uses_topic_createv2_with_pin_act_and_repeat_rule() {
+        assert_eq!(GROUP_REMINDER_CREATE_ENDPOINT, "api/board/topic/createv2");
+        let body = build_group_reminder_body(
+            "888111",
+            "Họp nhóm tuần",
+            1_800_000_000_000,
+            2,
+            "imei-grp",
+        );
+        assert_eq!(body["grid"], "888111");
+        assert_eq!(body["type"], 0);
+        assert_eq!(body["color"], REMINDER_DEFAULT_COLOR);
+        assert_eq!(body["emoji"], "⏰");
+        assert_eq!(body["startTime"], 1_800_000_000_000_i64);
+        assert_eq!(body["duration"], -1);
+        assert_eq!(body["pinAct"], 0);
+        assert!(body.get("needPin").is_none());
+        assert_eq!(body["repeat"], 2);
+        assert_eq!(
+            body["repeatRule"],
+            r#"["RRULE:FREQ=WEEKLY;INTERVAL=1;"]"#
+        );
+        assert_eq!(body["onlyMe"], 0);
+        assert_eq!(body["src"], 1);
+        assert_eq!(body["imei"], "imei-grp");
+        let parsed_params: Value = serde_json::from_str(body["params"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_params["title"], "Họp nhóm tuần");
+    }
+
+    #[test]
+    fn reminder_target_resolution_and_board_error_mapping() {
+        let mut session = Session::new().unwrap();
+        session.profile.uid = "900001".into();
+        session.profile.send2me_id = "777888999".into();
+
+        assert_eq!(
+            resolve_oneone_reminder_to_uid(&session, "555666_0", ThreadKind::Direct).unwrap(),
+            "555666"
+        );
+        assert_eq!(
+            resolve_oneone_reminder_to_uid(&session, "u555666", ThreadKind::Direct).unwrap(),
+            "555666"
+        );
+        assert_eq!(
+            resolve_oneone_reminder_to_uid(&session, "cloud", ThreadKind::Cloud).unwrap(),
+            "777888999"
+        );
+        assert_eq!(
+            resolve_oneone_reminder_to_uid(&session, "777888999", ThreadKind::Cloud).unwrap(),
+            "777888999"
+        );
+
+        assert!(is_group_reminder_target("888111", ThreadKind::Group));
+        assert!(is_group_reminder_target("g888111", ThreadKind::Direct));
+        assert!(is_group_reminder_target("group_888111", ThreadKind::Direct));
+        assert!(!is_group_reminder_target("555666", ThreadKind::Direct));
+
+        assert!(format_reminder_board_error(-20013, None).contains("-20013"));
+        assert!(format_reminder_board_error(-20017, None).contains("kết bạn"));
+        assert!(format_reminder_board_error(-20018, None).contains("bị chặn"));
+        assert!(format_reminder_board_error(-20022, None).contains("-20022"));
+        assert!(format_reminder_board_error(166, None).contains("trưởng nhóm"));
+        assert!(format_reminder_board_error(161, None).contains("không còn tồn tại"));
+        assert!(format_reminder_board_error(164, None).contains("thành viên"));
+        assert!(format_reminder_board_error(258, None).contains("quá dài"));
     }
 
     #[test]

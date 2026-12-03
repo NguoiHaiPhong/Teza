@@ -231,7 +231,7 @@ pub(crate) fn spawn_best_effort_threads_refresh(
             }
             sess.clone_shallow()
         };
-        if let Ok(remote) = threads::sync_threads_full(&sess_snapshot).await {
+        if let Ok(mut remote) = threads::sync_threads_full(&sess_snapshot).await {
             if !is_same_epoch() {
                 return;
             }
@@ -240,6 +240,8 @@ pub(crate) fn spawn_best_effort_threads_refresh(
                 if !is_same_epoch() {
                     return;
                 }
+                let _ = store
+                    .filter_tombstoned_synced_threads(&mut remote.threads, &remote.last_msg_ids);
                 for t in &remote.threads {
                     let remote_read_authoritative = remote.is_remote_read_authoritative(&t.id);
                     let _ = store.upsert_thread_synced_with_read_state(
@@ -248,9 +250,11 @@ pub(crate) fn spawn_best_effort_threads_refresh(
                         remote_read_authoritative,
                     );
                 }
-                store
+                let inserted = store
                     .insert_missing_messages_batch(&remote.last_messages)
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                let _ = store.repair_stale_deleted_thread_previews();
+                inserted
             };
             if !is_same_epoch() {
                 return;

@@ -1,7 +1,18 @@
-//! Native Windows screen capture (multi-monitor + virtual desktop) encoded to PNG data URL.
+//! Native Windows screen capture (multi-monitor + virtual desktop) and instant
+//! interactive region-snipping overlay encoded to PNG data URL or native clipboard.
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static REGION_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct RegionCaptureGuard;
+impl Drop for RegionCaptureGuard {
+    fn drop(&mut self) {
+        REGION_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct MonitorInfoDto {
@@ -23,6 +34,120 @@ pub struct ScreenCaptureDto {
     pub active_monitor_index: Option<usize>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegionOverlayLabels {
+    pub hint: String,
+    pub attach: String,
+    pub edit: String,
+    pub copy: String,
+    pub cancel: String,
+    pub monitor_prefix: String,
+}
+
+impl Default for RegionOverlayLabels {
+    fn default() -> Self {
+        Self {
+            hint: "Kéo để chọn vùng chụp  •  Nhấp đúp / Ctrl+A chụp cả màn hình  •  Esc hủy".into(),
+            attach: "Đính kèm".into(),
+            edit: "Chỉnh sửa".into(),
+            copy: "Sao chép".into(),
+            cancel: "Hủy".into(),
+            monitor_prefix: "Màn hình".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RegionCaptureDto {
+    pub cancelled: bool,
+    /// `"attach"` | `"edit"` | `"copy"` | `"cancel"`
+    pub action: String,
+    pub data_url: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub monitors: Vec<MonitorInfoDto>,
+    pub active_monitor_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PixelRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl PixelRect {
+    pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub const fn from_points(x1: i32, y1: i32, x2: i32, y2: i32) -> Self {
+        let (left, right) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
+        let (top, bottom) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub const fn width(self) -> i32 {
+        self.right.saturating_sub(self.left)
+    }
+
+    pub const fn height(self) -> i32 {
+        self.bottom.saturating_sub(self.top)
+    }
+
+    pub const fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+
+    pub fn normalized(self) -> Self {
+        Self::from_points(self.left, self.top, self.right, self.bottom)
+    }
+
+    pub fn clamped_to(self, bounds: Self) -> Self {
+        let n = self.normalized();
+        let left = n.left.clamp(bounds.left, bounds.right);
+        let right = n.right.clamp(bounds.left, bounds.right);
+        let top = n.top.clamp(bounds.top, bounds.bottom);
+        let bottom = n.bottom.clamp(bounds.top, bounds.bottom);
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeHandle {
+    NorthWest,
+    North,
+    NorthEast,
+    East,
+    SouthEast,
+    South,
+    SouthWest,
+    West,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionHit {
+    None,
+    Move,
+    Handle(ResizeHandle),
+}
+
 /// Convert a 32-bit BGRA pixel buffer (Windows DIB) into opaque RGBA (`alpha = 255`).
 pub fn bgra_to_rgba_opaque(bgra: &[u8]) -> Result<Vec<u8>, String> {
     if !bgra.len().is_multiple_of(4) {
@@ -37,6 +162,245 @@ pub fn bgra_to_rgba_opaque(bgra: &[u8]) -> Result<Vec<u8>, String> {
         rgba.push(255);
     }
     Ok(rgba)
+}
+
+/// Crop a sub-rectangle from a top-down 32-bit BGRA buffer directly into opaque RGBA.
+pub fn crop_bgra_to_rgba(
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    crop: PixelRect,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if src_w == 0 || src_h == 0 {
+        return Err("Ảnh nguồn không hợp lệ".into());
+    }
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Kích thước ảnh nguồn vượt giới hạn bộ nhớ".to_string())?;
+    if bgra.len() < expected {
+        return Err("Bộ đệm pixel nguồn nhỏ hơn kích thước ảnh".into());
+    }
+
+    let bounds = PixelRect::new(0, 0, src_w as i32, src_h as i32);
+    let rect = crop.clamped_to(bounds);
+    let cw = rect.width();
+    let ch = rect.height();
+    if cw <= 0 || ch <= 0 {
+        return Err("Vùng chọn ảnh quá nhỏ".into());
+    }
+    let crop_w = cw as u32;
+    let crop_h = ch as u32;
+    let out_len = (crop_w as usize)
+        .checked_mul(crop_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Kích thước vùng cắt vượt giới hạn bộ nhớ".to_string())?;
+    let mut rgba = Vec::with_capacity(out_len);
+    let stride = (src_w as usize) * 4;
+    let row_start_byte = (rect.left as usize) * 4;
+    let row_byte_len = (crop_w as usize) * 4;
+
+    for row in (rect.top as usize)..(rect.bottom as usize) {
+        let start = row * stride + row_start_byte;
+        let slice = &bgra[start..start + row_byte_len];
+        let (chunks, _) = slice.as_chunks::<4>();
+        for px in chunks {
+            rgba.push(px[2]);
+            rgba.push(px[1]);
+            rgba.push(px[0]);
+            rgba.push(255);
+        }
+    }
+    Ok((crop_w, crop_h, rgba))
+}
+
+/// Produce a ~50%-darkened BGRA buffer for the frozen overlay veil in one fast pass.
+pub fn dim_bgra_pixels(src_bgra: &[u8], dst_bgra: &mut [u8]) {
+    let len = src_bgra.len().min(dst_bgra.len()) & !3usize;
+    let (src_chunks, _) = src_bgra[..len].as_chunks::<4>();
+    let (dst_chunks, _) = dst_bgra[..len].as_chunks_mut::<4>();
+    for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        // ~46% brightness gives strong contrast for the crisp bright selection cutout.
+        d[0] = ((s[0] as u16 * 118) >> 8) as u8;
+        d[1] = ((s[1] as u16 * 118) >> 8) as u8;
+        d[2] = ((s[2] as u16 * 118) >> 8) as u8;
+        d[3] = 255;
+    }
+}
+
+/// Find the monitor containing virtual-screen coordinate `(screen_x, screen_y)`,
+/// falling back to the nearest monitor by clamped distance, then primary/index 0.
+pub fn find_monitor_at_point(
+    monitors: &[MonitorInfoDto],
+    screen_x: i32,
+    screen_y: i32,
+) -> Option<usize> {
+    if monitors.is_empty() {
+        return None;
+    }
+    if let Some(idx) = monitors.iter().position(|m| {
+        let right = m.left.saturating_add(m.width as i32);
+        let bottom = m.top.saturating_add(m.height as i32);
+        screen_x >= m.left && screen_x < right && screen_y >= m.top && screen_y < bottom
+    }) {
+        return Some(idx);
+    }
+    monitors
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, m)| {
+            let right = m.left.saturating_add((m.width as i32).saturating_sub(1));
+            let bottom = m.top.saturating_add((m.height as i32).saturating_sub(1));
+            let dx = (screen_x - screen_x.clamp(m.left, right)) as i64;
+            let dy = (screen_y - screen_y.clamp(m.top, bottom)) as i64;
+            dx * dx + dy * dy
+        })
+        .map(|(i, _)| i)
+        .or_else(|| monitors.iter().position(|m| m.is_primary))
+        .or(Some(0))
+}
+
+/// Compute the floating action toolbar rectangle, guaranteed to stay inside `monitor_bounds`.
+pub fn compute_toolbar_rect(
+    sel: PixelRect,
+    monitor_bounds: PixelRect,
+    toolbar_w: i32,
+    toolbar_h: i32,
+    gap: i32,
+) -> PixelRect {
+    let margin = 8;
+    let min_x = monitor_bounds.left + margin;
+    let max_x = (monitor_bounds.right - toolbar_w - margin).max(min_x);
+    let left = (sel.right - toolbar_w).clamp(min_x, max_x);
+
+    let below_top = sel.bottom + gap;
+    let above_top = sel.top - gap - toolbar_h;
+    let top = if below_top + toolbar_h <= monitor_bounds.bottom - margin {
+        below_top
+    } else if above_top >= monitor_bounds.top + margin {
+        above_top
+    } else {
+        let min_y = monitor_bounds.top + margin;
+        let max_y = (monitor_bounds.bottom - toolbar_h - margin).max(min_y);
+        (sel.bottom - toolbar_h - gap).clamp(min_y, max_y)
+    };
+
+    PixelRect::new(left, top, left + toolbar_w, top + toolbar_h)
+}
+
+/// Compute the live `W × H` pixel badge position, guaranteed to stay inside `monitor_bounds`.
+pub fn compute_size_badge_pos(
+    sel: PixelRect,
+    monitor_bounds: PixelRect,
+    badge_w: i32,
+    badge_h: i32,
+) -> (i32, i32) {
+    let margin = 8;
+    let min_x = monitor_bounds.left + margin;
+    let max_x = (monitor_bounds.right - badge_w - margin).max(min_x);
+    let x = sel.left.clamp(min_x, max_x);
+
+    let above_y = sel.top - badge_h - 6;
+    let y = if above_y >= monitor_bounds.top + margin {
+        above_y
+    } else {
+        let min_y = monitor_bounds.top + margin;
+        let max_y = (monitor_bounds.bottom - badge_h - margin).max(min_y);
+        (sel.top + 8).clamp(min_y, max_y)
+    };
+    (x, y)
+}
+
+/// Hit-test the 8 resize handles and interior move region of a finalized selection box.
+pub fn hit_test_selection_handle(sel: PixelRect, x: i32, y: i32, radius: i32) -> SelectionHit {
+    let r = radius.max(4);
+    let mx = (sel.left + sel.right) / 2;
+    let my = (sel.top + sel.bottom) / 2;
+    let handles = [
+        (sel.left, sel.top, ResizeHandle::NorthWest),
+        (sel.right, sel.top, ResizeHandle::NorthEast),
+        (sel.right, sel.bottom, ResizeHandle::SouthEast),
+        (sel.left, sel.bottom, ResizeHandle::SouthWest),
+        (mx, sel.top, ResizeHandle::North),
+        (sel.right, my, ResizeHandle::East),
+        (mx, sel.bottom, ResizeHandle::South),
+        (sel.left, my, ResizeHandle::West),
+    ];
+    for (hx, hy, handle) in handles {
+        if (x - hx).abs() <= r && (y - hy).abs() <= r {
+            return SelectionHit::Handle(handle);
+        }
+    }
+    if sel.contains(x, y) {
+        SelectionHit::Move
+    } else {
+        SelectionHit::None
+    }
+}
+
+/// Apply a handle drag delta to a starting selection rectangle, keeping it within `bounds`.
+pub fn apply_resize_handle(
+    start: PixelRect,
+    handle: ResizeHandle,
+    dx: i32,
+    dy: i32,
+    bounds: PixelRect,
+) -> PixelRect {
+    let mut left = start.left;
+    let mut top = start.top;
+    let mut right = start.right;
+    let mut bottom = start.bottom;
+    match handle {
+        ResizeHandle::NorthWest => {
+            left += dx;
+            top += dy;
+        }
+        ResizeHandle::North => {
+            top += dy;
+        }
+        ResizeHandle::NorthEast => {
+            right += dx;
+            top += dy;
+        }
+        ResizeHandle::East => {
+            right += dx;
+        }
+        ResizeHandle::SouthEast => {
+            right += dx;
+            bottom += dy;
+        }
+        ResizeHandle::South => {
+            bottom += dy;
+        }
+        ResizeHandle::SouthWest => {
+            left += dx;
+            bottom += dy;
+        }
+        ResizeHandle::West => {
+            left += dx;
+        }
+    }
+    let mut out = PixelRect::from_points(left, top, right, bottom).clamped_to(bounds);
+    if out.width() < 4 {
+        out.right = (out.left + 4).min(bounds.right);
+        out.left = (out.right - 4).max(bounds.left);
+    }
+    if out.height() < 4 {
+        out.bottom = (out.top + 4).min(bounds.bottom);
+        out.top = (out.bottom - 4).max(bounds.top);
+    }
+    out
+}
+
+/// Move a selection rectangle by `(dx, dy)` while keeping its exact size inside `bounds`.
+pub fn apply_move_rect(start: PixelRect, dx: i32, dy: i32, bounds: PixelRect) -> PixelRect {
+    let w = start.width().min(bounds.width()).max(1);
+    let h = start.height().min(bounds.height()).max(1);
+    let max_left = (bounds.right - w).max(bounds.left);
+    let max_top = (bounds.bottom - h).max(bounds.top);
+    let left = (start.left + dx).clamp(bounds.left, max_left);
+    let top = (start.top + dy).clamp(bounds.top, max_top);
+    PixelRect::new(left, top, left + w, top + h)
 }
 
 /// Encode an RGBA buffer as a lossless `data:image/png;base64,...` URI.
@@ -84,12 +448,48 @@ pub fn capture_screen(
     }
 }
 
+/// Freeze the entire virtual desktop across all monitors and launch the native
+/// interactive region-selection overlay.
+pub fn capture_screen_region(labels: RegionOverlayLabels) -> Result<RegionCaptureDto, String> {
+    if REGION_CAPTURE_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(RegionCaptureDto {
+            cancelled: true,
+            action: "cancel".into(),
+            data_url: None,
+            width: 0,
+            height: 0,
+            monitors: Vec::new(),
+            active_monitor_index: None,
+        });
+    }
+    let _guard = RegionCaptureGuard;
+
+    #[cfg(target_os = "windows")]
+    {
+        win32::capture_screen_region(labels)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = labels;
+        Err("Chụp vùng màn hình trực tiếp hiện chỉ hỗ trợ Windows".into())
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win32 {
-    use super::{bgra_to_rgba_opaque, encode_rgba_png_data_url, MonitorInfoDto, ScreenCaptureDto};
+    use super::{
+        apply_move_rect, apply_resize_handle, bgra_to_rgba_opaque, compute_size_badge_pos,
+        compute_toolbar_rect, crop_bgra_to_rgba, dim_bgra_pixels, encode_rgba_png_data_url,
+        find_monitor_at_point, hit_test_selection_handle, MonitorInfoDto, PixelRect,
+        RegionCaptureDto, RegionOverlayLabels, ResizeHandle, ScreenCaptureDto, SelectionHit,
+    };
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::ptr::{null, null_mut};
+    use std::sync::Once;
 
     const MONITORINFOF_PRIMARY: u32 = 1;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
@@ -102,6 +502,63 @@ mod win32 {
     const DIB_RGB_COLORS: u32 = 0;
     const BI_RGB: u32 = 0;
 
+    const CS_DBLCLKS: u32 = 0x0008;
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const HWND_TOPMOST: isize = -1;
+    const GWLP_USERDATA: i32 = -21;
+
+    const WM_PAINT: u32 = 0x000F;
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_CANCELMODE: u32 = 0x001F;
+    const WM_SETCURSOR: u32 = 0x0020;
+    const WM_GETMINMAXINFO: u32 = 0x0024;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_DPICHANGED: u32 = 0x02E0;
+
+    const VK_RETURN: usize = 0x0D;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_ESCAPE: usize = 0x1B;
+    const VK_SPACE: usize = 0x20;
+    const VK_A: usize = 0x41;
+    const VK_C: usize = 0x43;
+    const VK_E: usize = 0x45;
+
+    const IDC_ARROW: usize = 32512;
+    const IDC_CROSS: usize = 32515;
+    const IDC_SIZENWSE: usize = 32642;
+    const IDC_SIZENESW: usize = 32643;
+    const IDC_SIZEWE: usize = 32644;
+    const IDC_SIZENS: usize = 32645;
+    const IDC_SIZEALL: usize = 32646;
+    const IDC_HAND: usize = 32649;
+
+    const PS_SOLID: i32 = 0;
+    const PS_DOT: i32 = 2;
+    const TRANSPARENT: i32 = 1;
+    const NULL_BRUSH: i32 = 5;
+    const NULL_PEN: i32 = 8;
+    const CLEARTYPE_QUALITY: u32 = 5;
+    const FW_SEMIBOLD: i32 = 600;
+    const DT_CENTER: u32 = 0x0001;
+    const DT_VCENTER: u32 = 0x0004;
+    const DT_SINGLELINE: u32 = 0x0020;
+    const DT_NOPREFIX: u32 = 0x0800;
+
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+    const MDT_EFFECTIVE_DPI: u32 = 0;
+
+    const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+        (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+    }
+
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct Rect {
@@ -109,6 +566,104 @@ mod win32 {
         top: i32,
         right: i32,
         bottom: i32,
+    }
+
+    impl From<PixelRect> for Rect {
+        fn from(r: PixelRect) -> Self {
+            Self {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct MinMaxInfo {
+        pt_reserved: Point,
+        pt_max_size: Point,
+        pt_max_position: Point,
+        pt_min_track_size: Point,
+        pt_max_track_size: Point,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: *mut c_void,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: Point,
+        l_private: u32,
+    }
+
+    impl Default for Msg {
+        fn default() -> Self {
+            Self {
+                hwnd: null_mut(),
+                message: 0,
+                w_param: 0,
+                l_param: 0,
+                time: 0,
+                pt: Point::default(),
+                l_private: 0,
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct PaintStruct {
+        hdc: *mut c_void,
+        f_erase: i32,
+        rc_paint: Rect,
+        f_restore: i32,
+        f_inc_update: i32,
+        rgb_reserved: [u8; 32],
+    }
+
+    impl Default for PaintStruct {
+        fn default() -> Self {
+            Self {
+                hdc: null_mut(),
+                f_erase: 0,
+                rc_paint: Rect::default(),
+                f_restore: 0,
+                f_inc_update: 0,
+                rgb_reserved: [0; 32],
+            }
+        }
+    }
+
+    type WndProc = extern "system" fn(
+        hwnd: *mut c_void,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize;
+
+    #[repr(C)]
+    struct WndClassExW {
+        cb_size: u32,
+        style: u32,
+        lpfn_wnd_proc: Option<WndProc>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: *mut c_void,
+        h_icon: *mut c_void,
+        h_cursor: *mut c_void,
+        hbr_background: *mut c_void,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+        h_icon_sm: *mut c_void,
     }
 
     #[repr(C)]
@@ -144,6 +699,13 @@ mod win32 {
     type MonitorEnumProc =
         extern "system" fn(hmon: *mut c_void, hdc: *mut c_void, lprc: *mut Rect, dw_data: isize) -> i32;
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
@@ -156,7 +718,76 @@ mod win32 {
         ) -> i32;
         fn GetMonitorInfoW(hmonitor: *mut c_void, lpmi: *mut MonitorInfo) -> i32;
         fn MonitorFromWindow(hwnd: *mut c_void, dw_flags: u32) -> *mut c_void;
+        fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut c_void;
         fn GetSystemMetrics(n_index: i32) -> i32;
+        fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            hwnd_parent: *mut c_void,
+            h_menu: *mut c_void,
+            h_instance: *mut c_void,
+            lp_param: *mut c_void,
+        ) -> *mut c_void;
+        fn DestroyWindow(hwnd: *mut c_void) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            hwnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        fn SetFocus(hwnd: *mut c_void) -> *mut c_void;
+        fn UpdateWindow(hwnd: *mut c_void) -> i32;
+        fn InvalidateRect(hwnd: *mut c_void, lp_rect: *const Rect, b_erase: i32) -> i32;
+        fn GetMessageW(
+            lp_msg: *mut Msg,
+            hwnd: *mut c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+        ) -> i32;
+        fn TranslateMessage(lp_msg: *const Msg) -> i32;
+        fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+        fn PostQuitMessage(n_exit_code: i32);
+        fn DefWindowProcW(
+            hwnd: *mut c_void,
+            msg: u32,
+            w_param: usize,
+            l_param: isize,
+        ) -> isize;
+        fn BeginPaint(hwnd: *mut c_void, lp_paint: *mut PaintStruct) -> *mut c_void;
+        fn EndPaint(hwnd: *mut c_void, lp_paint: *const PaintStruct) -> i32;
+        fn FillRect(hdc: *mut c_void, lprc: *const Rect, hbr: *mut c_void) -> i32;
+        fn DrawTextW(
+            hdc: *mut c_void,
+            lpch_text: *const u16,
+            cch_text: i32,
+            lprc: *mut Rect,
+            format: u32,
+        ) -> i32;
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
+        fn SetCapture(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseCapture() -> i32;
+        fn LoadCursorW(h_instance: *mut c_void, lp_cursor_name: *const u16) -> *mut c_void;
+        fn SetCursor(h_cursor: *mut c_void) -> *mut c_void;
+        fn GetKeyState(n_virt_key: i32) -> i16;
+        #[cfg(target_pointer_width = "64")]
+        fn SetWindowLongPtrW(hwnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
+        #[cfg(target_pointer_width = "64")]
+        fn GetWindowLongPtrW(hwnd: *mut c_void, n_index: i32) -> isize;
+        #[cfg(target_pointer_width = "32")]
+        fn SetWindowLongW(hwnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
+        #[cfg(target_pointer_width = "32")]
+        fn GetWindowLongW(hwnd: *mut c_void, n_index: i32) -> isize;
     }
 
     #[link(name = "gdi32")]
@@ -164,6 +795,14 @@ mod win32 {
         fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
         fn DeleteDC(hdc: *mut c_void) -> i32;
         fn CreateCompatibleBitmap(hdc: *mut c_void, cx: i32, cy: i32) -> *mut c_void;
+        fn CreateDIBSection(
+            hdc: *mut c_void,
+            pbmi: *const BitmapInfo,
+            usage: u32,
+            ppv_bits: *mut *mut c_void,
+            h_section: *mut c_void,
+            offset: u32,
+        ) -> *mut c_void;
         fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
         fn DeleteObject(ho: *mut c_void) -> i32;
         fn BitBlt(
@@ -186,6 +825,148 @@ mod win32 {
             lpbmi: *mut BitmapInfo,
             usage: u32,
         ) -> i32;
+        fn GdiFlush() -> i32;
+        fn CreatePen(i_style: i32, c_width: i32, color: u32) -> *mut c_void;
+        fn CreateSolidBrush(color: u32) -> *mut c_void;
+        fn RoundRect(
+            hdc: *mut c_void,
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            width: i32,
+            height: i32,
+        ) -> i32;
+        fn MoveToEx(hdc: *mut c_void, x: i32, y: i32, lppt: *mut Point) -> i32;
+        fn LineTo(hdc: *mut c_void, x: i32, y: i32) -> i32;
+        fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
+        fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+        fn CreateFontW(
+            c_height: i32,
+            c_width: i32,
+            c_escapement: i32,
+            c_orientation: i32,
+            c_weight: i32,
+            b_italic: u32,
+            b_underline: u32,
+            b_strike_out: u32,
+            i_char_set: u32,
+            i_out_precision: u32,
+            i_clip_precision: u32,
+            i_quality: u32,
+            i_pitch_and_family: u32,
+            psz_face_name: *const u16,
+        ) -> *mut c_void;
+        fn GetStockObject(i: i32) -> *mut c_void;
+    }
+
+    unsafe fn set_window_userdata(hwnd: *mut c_void, val: isize) {
+        #[cfg(target_pointer_width = "64")]
+        {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, val);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            SetWindowLongW(hwnd, GWLP_USERDATA, val);
+        }
+    }
+
+    unsafe fn get_window_userdata(hwnd: *mut c_void) -> isize {
+        #[cfg(target_pointer_width = "64")]
+        {
+            GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            GetWindowLongW(hwnd, GWLP_USERDATA)
+        }
+    }
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    struct DpiAwarenessGuard {
+        prev: *mut c_void,
+        setter: Option<extern "system" fn(*mut c_void) -> *mut c_void>,
+    }
+
+    impl DpiAwarenessGuard {
+        fn enter_per_monitor_v2() -> Self {
+            unsafe {
+                let user32_name = to_wide_nul("user32.dll");
+                let user32 = GetModuleHandleW(user32_name.as_ptr());
+                if user32.is_null() {
+                    return Self {
+                        prev: null_mut(),
+                        setter: None,
+                    };
+                }
+                let proc = GetProcAddress(
+                    user32,
+                    c"SetThreadDpiAwarenessContext".as_ptr().cast::<u8>(),
+                );
+                if proc.is_null() {
+                    return Self {
+                        prev: null_mut(),
+                        setter: None,
+                    };
+                }
+                let setter: extern "system" fn(*mut c_void) -> *mut c_void =
+                    std::mem::transmute(proc);
+                let prev = setter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 as *mut c_void);
+                Self {
+                    prev,
+                    setter: Some(setter),
+                }
+            }
+        }
+    }
+
+    impl Drop for DpiAwarenessGuard {
+        fn drop(&mut self) {
+            if let Some(setter) = self.setter {
+                if !self.prev.is_null() {
+                    setter(self.prev);
+                }
+            }
+        }
+    }
+
+    fn get_monitor_dpi_scale(screen_x: i32, screen_y: i32) -> f32 {
+        use std::sync::OnceLock;
+        static GET_DPI_PROC: OnceLock<usize> = OnceLock::new();
+        let proc_addr = *GET_DPI_PROC.get_or_init(|| unsafe {
+            let shcore_name = to_wide_nul("shcore.dll");
+            let shcore = LoadLibraryW(shcore_name.as_ptr());
+            if shcore.is_null() {
+                return 0;
+            }
+            GetProcAddress(shcore, c"GetDpiForMonitor".as_ptr().cast::<u8>()) as usize
+        });
+        if proc_addr == 0 {
+            return 1.0;
+        }
+        unsafe {
+            let hmon = MonitorFromPoint(
+                Point {
+                    x: screen_x,
+                    y: screen_y,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            );
+            if hmon.is_null() {
+                return 1.0;
+            }
+            let get_dpi: extern "system" fn(*mut c_void, u32, *mut u32, *mut u32) -> i32 =
+                std::mem::transmute(proc_addr as *const c_void);
+            let mut dpi_x: u32 = 96;
+            let mut dpi_y: u32 = 96;
+            if get_dpi(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0 && dpi_x >= 96 {
+                return (dpi_x as f32 / 96.0).clamp(1.0, 2.5);
+            }
+            1.0
+        }
     }
 
     struct ScreenDcGuard(*mut c_void);
@@ -210,8 +991,8 @@ mod win32 {
         }
     }
 
-    struct BitmapGuard(*mut c_void);
-    impl Drop for BitmapGuard {
+    struct GdiObjGuard(*mut c_void);
+    impl Drop for GdiObjGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe {
@@ -283,7 +1064,10 @@ mod win32 {
         monitors
     }
 
-    fn find_owner_monitor_index(owner_hwnd: Option<usize>, monitors: &[MonitorInfoDto]) -> Option<usize> {
+    fn find_owner_monitor_index(
+        owner_hwnd: Option<usize>,
+        monitors: &[MonitorInfoDto],
+    ) -> Option<usize> {
         let hwnd = owner_hwnd? as *mut c_void;
         if hwnd.is_null() {
             return None;
@@ -319,6 +1103,7 @@ mod win32 {
         monitor_index: Option<usize>,
         capture_all: bool,
     ) -> Result<ScreenCaptureDto, String> {
+        let _dpi = DpiAwarenessGuard::enter_per_monitor_v2();
         let monitors = enumerate_monitors();
 
         let (x, y, width, height, active_monitor_index) = if capture_all || monitors.is_empty() {
@@ -359,7 +1144,7 @@ mod win32 {
         if bmp_raw.is_null() {
             return Err("Không tạo được bitmap chụp màn hình".into());
         }
-        let bmp = BitmapGuard(bmp_raw);
+        let bmp = GdiObjGuard(bmp_raw);
 
         let prev_obj = unsafe { SelectObject(mem_dc.0, bmp.0) };
         if prev_obj.is_null() {
@@ -437,6 +1222,1064 @@ mod win32 {
             active_monitor_index,
         })
     }
+
+    // =========================================================================
+    // Interactive multi-monitor native Win32 region selector
+    // =========================================================================
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OverlayAction {
+        Attach,
+        Edit,
+        Copy,
+        Cancel,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DragMode {
+        None,
+        Drawing { start_x: i32, start_y: i32 },
+        Moving { start_x: i32, start_y: i32, orig: PixelRect },
+        Resizing {
+            handle: ResizeHandle,
+            start_x: i32,
+            start_y: i32,
+            orig: PixelRect,
+        },
+    }
+
+    #[derive(Clone, Copy)]
+    struct ToolbarButton {
+        action: OverlayAction,
+        rect: PixelRect,
+    }
+
+    struct OverlayState {
+        vx: i32,
+        vy: i32,
+        vw: i32,
+        vh: i32,
+        orig_dc: *mut c_void,
+        dim_dc: *mut c_void,
+        back_dc: *mut c_void,
+        monitors: Vec<MonitorInfoDto>,
+        monitor_scales: Vec<f32>,
+        labels: RegionOverlayLabels,
+        cursor_x: i32,
+        cursor_y: i32,
+        selection: Option<PixelRect>,
+        drag: DragMode,
+        toolbar_buttons: [ToolbarButton; 4],
+        toolbar_rect: Option<PixelRect>,
+        hover_action: Option<OverlayAction>,
+        result: Option<(OverlayAction, Option<PixelRect>)>,
+    }
+
+    impl OverlayState {
+        fn bounds(&self) -> PixelRect {
+            PixelRect::new(0, 0, self.vw, self.vh)
+        }
+
+        fn monitor_client_rect_and_scale(&self, client_x: i32, client_y: i32) -> (PixelRect, f32, Option<usize>) {
+            let sx = self.vx.saturating_add(client_x);
+            let sy = self.vy.saturating_add(client_y);
+            if let Some(idx) = find_monitor_at_point(&self.monitors, sx, sy) {
+                let m = &self.monitors[idx];
+                let left = m.left.saturating_sub(self.vx);
+                let top = m.top.saturating_sub(self.vy);
+                let rect = PixelRect::new(
+                    left,
+                    top,
+                    left.saturating_add(m.width as i32),
+                    top.saturating_add(m.height as i32),
+                )
+                .clamped_to(self.bounds());
+                let scale = self.monitor_scales.get(idx).copied().unwrap_or(1.0);
+                return (rect, scale, Some(idx));
+            }
+            (self.bounds(), 1.0, None)
+        }
+
+        fn recompute_toolbar(&mut self) {
+            let Some(sel) = self.selection else {
+                self.toolbar_rect = None;
+                return;
+            };
+            if self.drag != DragMode::None {
+                self.toolbar_rect = None;
+                return;
+            }
+            let anchor_x = sel.right.saturating_sub(1).max(sel.left);
+            let anchor_y = sel.bottom.saturating_sub(1).max(sel.top);
+            let (mon_rect, scale, _) = self.monitor_client_rect_and_scale(anchor_x, anchor_y);
+            let s = |v: i32| ((v as f32) * scale).round() as i32;
+            let pad = s(6);
+            let btn_gap = s(6);
+            let btn_h = s(30);
+            let w_attach = s(88);
+            let w_edit = s(86);
+            let w_copy = s(82);
+            let w_cancel = s(56);
+            let total_w = pad * 2 + w_attach + w_edit + w_copy + w_cancel + btn_gap * 3;
+            let total_h = pad * 2 + btn_h;
+            let tb = compute_toolbar_rect(sel, mon_rect, total_w, total_h, s(10));
+            let mut x = tb.left + pad;
+            let y = tb.top + pad;
+            let b0 = PixelRect::new(x, y, x + w_attach, y + btn_h);
+            x += w_attach + btn_gap;
+            let b1 = PixelRect::new(x, y, x + w_edit, y + btn_h);
+            x += w_edit + btn_gap;
+            let b2 = PixelRect::new(x, y, x + w_copy, y + btn_h);
+            x += w_copy + btn_gap;
+            let b3 = PixelRect::new(x, y, x + w_cancel, y + btn_h);
+            self.toolbar_buttons = [
+                ToolbarButton {
+                    action: OverlayAction::Attach,
+                    rect: b0,
+                },
+                ToolbarButton {
+                    action: OverlayAction::Edit,
+                    rect: b1,
+                },
+                ToolbarButton {
+                    action: OverlayAction::Copy,
+                    rect: b2,
+                },
+                ToolbarButton {
+                    action: OverlayAction::Cancel,
+                    rect: b3,
+                },
+            ];
+            self.toolbar_rect = Some(tb);
+        }
+
+        fn hit_toolbar(&self, x: i32, y: i32) -> Option<OverlayAction> {
+            let tb = self.toolbar_rect?;
+            if !tb.contains(x, y) {
+                return None;
+            }
+            self.toolbar_buttons
+                .iter()
+                .find(|b| b.rect.contains(x, y))
+                .map(|b| b.action)
+        }
+
+        fn finish(&mut self, hwnd: *mut c_void, action: OverlayAction) {
+            self.result = Some((action, self.selection));
+            unsafe {
+                ReleaseCapture();
+                PostQuitMessage(0);
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+    }
+
+    fn extract_client_coords(l_param: isize, vw: i32, vh: i32) -> (i32, i32) {
+        let x = ((l_param & 0xFFFF) as i16 as i32).clamp(0, vw);
+        let y = (((l_param >> 16) & 0xFFFF) as i16 as i32).clamp(0, vh);
+        (x, y)
+    }
+
+    unsafe fn draw_filled_round_rect(
+        hdc: *mut c_void,
+        rect: PixelRect,
+        radius: i32,
+        fill_color: u32,
+        border_color: Option<u32>,
+    ) {
+        let brush = GdiObjGuard(CreateSolidBrush(fill_color));
+        let pen = match border_color {
+            Some(c) => GdiObjGuard(CreatePen(PS_SOLID, 1, c)),
+            None => GdiObjGuard(null_mut()),
+        };
+        let prev_brush = SelectObject(hdc, brush.0);
+        let prev_pen = if !pen.0.is_null() {
+            SelectObject(hdc, pen.0)
+        } else {
+            SelectObject(hdc, GetStockObject(NULL_PEN))
+        };
+        RoundRect(
+            hdc,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            radius,
+            radius,
+        );
+        SelectObject(hdc, prev_brush);
+        SelectObject(hdc, prev_pen);
+    }
+
+    unsafe fn draw_centered_text(
+        hdc: *mut c_void,
+        rect: PixelRect,
+        text: &str,
+        color: u32,
+        font_px: i32,
+    ) {
+        let face = to_wide_nul("Segoe UI");
+        let font = GdiObjGuard(CreateFontW(
+            -font_px.max(11),
+            0,
+            0,
+            0,
+            FW_SEMIBOLD,
+            0,
+            0,
+            0,
+            1, // DEFAULT_CHARSET
+            0,
+            0,
+            CLEARTYPE_QUALITY,
+            0,
+            face.as_ptr(),
+        ));
+        let prev_font = if !font.0.is_null() {
+            SelectObject(hdc, font.0)
+        } else {
+            null_mut()
+        };
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, color);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut r: Rect = rect.into();
+        DrawTextW(
+            hdc,
+            wide.as_ptr(),
+            wide.len() as i32,
+            &mut r,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        if !prev_font.is_null() {
+            SelectObject(hdc, prev_font);
+        }
+    }
+
+    unsafe fn paint_overlay(state: &OverlayState, paint_dc: *mut c_void) {
+        let dc = state.back_dc;
+        // 1. Copy pre-dimmed virtual desktop to backbuffer.
+        BitBlt(dc, 0, 0, state.vw, state.vh, state.dim_dc, 0, 0, SRCCOPY);
+
+        if let Some(sel) = state.selection {
+            let sw = sel.width();
+            let sh = sel.height();
+            if sw > 0 && sh > 0 {
+                // 2. Blit crisp full-brightness original pixels inside the selection.
+                BitBlt(
+                    dc,
+                    sel.left,
+                    sel.top,
+                    sw,
+                    sh,
+                    state.orig_dc,
+                    sel.left,
+                    sel.top,
+                    SRCCOPY,
+                );
+
+                // 3. Draw crisp 2px blue selection border.
+                let (_, scale, _) = state.monitor_client_rect_and_scale(sel.left, sel.top);
+                let border_w = ((2.0 * scale).round() as i32).max(2);
+                let pen = GdiObjGuard(CreatePen(PS_SOLID, border_w, rgb(0, 104, 255)));
+                let prev_pen = SelectObject(dc, pen.0);
+                let prev_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                let half = border_w / 2;
+                RoundRect(
+                    dc,
+                    sel.left.saturating_sub(half),
+                    sel.top.saturating_sub(half),
+                    sel.right.saturating_add(half),
+                    sel.bottom.saturating_add(half),
+                    0,
+                    0,
+                );
+                SelectObject(dc, prev_brush);
+                SelectObject(dc, prev_pen);
+
+                // 4. Draw 8 white-filled blue-bordered resize handles when finalized.
+                if state.drag == DragMode::None {
+                    let hr = ((4.0 * scale).round() as i32).max(4);
+                    let mx = (sel.left + sel.right) / 2;
+                    let my = (sel.top + sel.bottom) / 2;
+                    let pts = [
+                        (sel.left, sel.top),
+                        (mx, sel.top),
+                        (sel.right, sel.top),
+                        (sel.right, my),
+                        (sel.right, sel.bottom),
+                        (mx, sel.bottom),
+                        (sel.left, sel.bottom),
+                        (sel.left, my),
+                    ];
+                    let handle_fill = GdiObjGuard(CreateSolidBrush(rgb(255, 255, 255)));
+                    let handle_border = GdiObjGuard(CreateSolidBrush(rgb(0, 104, 255)));
+                    for (hx, hy) in pts {
+                        let outer = Rect {
+                            left: hx - hr,
+                            top: hy - hr,
+                            right: hx + hr + 1,
+                            bottom: hy + hr + 1,
+                        };
+                        let inner = Rect {
+                            left: hx - hr + 1,
+                            top: hy - hr + 1,
+                            right: hx + hr,
+                            bottom: hy + hr,
+                        };
+                        FillRect(dc, &outer, handle_border.0);
+                        FillRect(dc, &inner, handle_fill.0);
+                    }
+                }
+
+                // 5. Draw live pixel dimension badge clamped inside the monitor.
+                let (mon_rect, badge_scale, _) =
+                    state.monitor_client_rect_and_scale(sel.left, sel.top);
+                let s = |v: i32| ((v as f32) * badge_scale).round() as i32;
+                let badge_text = format!("{sw} × {sh}");
+                let badge_w = s(96).max(s(14) * badge_text.chars().count() as i32 / 2 + s(24));
+                let badge_h = s(24);
+                let (bx, by) = compute_size_badge_pos(sel, mon_rect, badge_w, badge_h);
+                let badge_rect = PixelRect::new(bx, by, bx + badge_w, by + badge_h);
+                draw_filled_round_rect(
+                    dc,
+                    badge_rect,
+                    s(8),
+                    rgb(22, 27, 38),
+                    Some(rgb(51, 65, 85)),
+                );
+                draw_centered_text(dc, badge_rect, &badge_text, rgb(241, 245, 249), s(13));
+            }
+
+            // 6. Draw floating action toolbar when selection is finalized.
+            if let Some(tb) = state.toolbar_rect {
+                let (_, tb_scale, _) = state.monitor_client_rect_and_scale(tb.left, tb.top);
+                let s = |v: i32| ((v as f32) * tb_scale).round() as i32;
+                draw_filled_round_rect(dc, tb, s(12), rgb(22, 27, 38), Some(rgb(51, 65, 85)));
+                for btn in &state.toolbar_buttons {
+                    let hovered = state.hover_action == Some(btn.action);
+                    let (bg, border, fg, label) = match btn.action {
+                        OverlayAction::Attach => (
+                            if hovered {
+                                rgb(29, 122, 255)
+                            } else {
+                                rgb(0, 104, 255)
+                            },
+                            None,
+                            rgb(255, 255, 255),
+                            state.labels.attach.as_str(),
+                        ),
+                        OverlayAction::Edit => (
+                            if hovered {
+                                rgb(51, 65, 85)
+                            } else {
+                                rgb(35, 43, 58)
+                            },
+                            Some(rgb(71, 85, 105)),
+                            rgb(241, 245, 249),
+                            state.labels.edit.as_str(),
+                        ),
+                        OverlayAction::Copy => (
+                            if hovered {
+                                rgb(51, 65, 85)
+                            } else {
+                                rgb(35, 43, 58)
+                            },
+                            Some(rgb(71, 85, 105)),
+                            rgb(241, 245, 249),
+                            state.labels.copy.as_str(),
+                        ),
+                        OverlayAction::Cancel => (
+                            if hovered {
+                                rgb(153, 27, 27)
+                            } else {
+                                rgb(35, 43, 58)
+                            },
+                            Some(if hovered {
+                                rgb(220, 38, 38)
+                            } else {
+                                rgb(71, 85, 105)
+                            }),
+                            rgb(248, 250, 252),
+                            state.labels.cancel.as_str(),
+                        ),
+                    };
+                    draw_filled_round_rect(dc, btn.rect, s(8), bg, border);
+                    draw_centered_text(dc, btn.rect, label, fg, s(13));
+                }
+            }
+        } else {
+            // Idle phase: draw crisp crosshair guides & monitor-local instruction pill.
+            let (mon_rect, scale, mon_idx) =
+                state.monitor_client_rect_and_scale(state.cursor_x, state.cursor_y);
+            let s = |v: i32| ((v as f32) * scale).round() as i32;
+
+            // Crosshair guide lines constrained to the active monitor.
+            let guide_pen = GdiObjGuard(CreatePen(PS_DOT, 1, rgb(96, 165, 250)));
+            let prev_pen = SelectObject(dc, guide_pen.0);
+            SetBkMode(dc, TRANSPARENT);
+            MoveToEx(dc, state.cursor_x, mon_rect.top, null_mut());
+            LineTo(dc, state.cursor_x, mon_rect.bottom);
+            MoveToEx(dc, mon_rect.left, state.cursor_y, null_mut());
+            LineTo(dc, mon_rect.right, state.cursor_y);
+            SelectObject(dc, prev_pen);
+
+            // Hint pill centered near top of the active monitor under the cursor.
+            let hint_text = if state.monitors.len() > 1 {
+                if let Some(idx) = mon_idx {
+                    let m = &state.monitors[idx];
+                    format!(
+                        "{} {} ({}×{})  •  {}",
+                        state.labels.monitor_prefix,
+                        idx + 1,
+                        m.width,
+                        m.height,
+                        state.labels.hint
+                    )
+                } else {
+                    state.labels.hint.clone()
+                }
+            } else {
+                state.labels.hint.clone()
+            };
+            let approx_w = (hint_text.chars().count() as i32 * s(8) + s(48))
+                .clamp(s(320), (mon_rect.width() - s(32)).max(s(220)));
+            let pill_h = s(36);
+            let pill_left = mon_rect.left + (mon_rect.width() - approx_w) / 2;
+            let pill_top = mon_rect.top + s(20);
+            let pill_rect = PixelRect::new(
+                pill_left,
+                pill_top,
+                pill_left + approx_w,
+                pill_top + pill_h,
+            );
+            draw_filled_round_rect(
+                dc,
+                pill_rect,
+                s(18),
+                rgb(15, 23, 42),
+                Some(rgb(59, 130, 246)),
+            );
+            draw_centered_text(dc, pill_rect, &hint_text, rgb(241, 245, 249), s(14));
+        }
+
+        // Blit composed backbuffer to window DC in one zero-flicker transfer.
+        BitBlt(paint_dc, 0, 0, state.vw, state.vh, dc, 0, 0, SRCCOPY);
+    }
+
+    unsafe fn update_cursor(state: &OverlayState) {
+        let cursor_id = if state.drag != DragMode::None {
+            match state.drag {
+                DragMode::Drawing { .. } => IDC_CROSS,
+                DragMode::Moving { .. } => IDC_SIZEALL,
+                DragMode::Resizing { handle, .. } => match handle {
+                    ResizeHandle::NorthWest | ResizeHandle::SouthEast => IDC_SIZENWSE,
+                    ResizeHandle::NorthEast | ResizeHandle::SouthWest => IDC_SIZENESW,
+                    ResizeHandle::North | ResizeHandle::South => IDC_SIZENS,
+                    ResizeHandle::East | ResizeHandle::West => IDC_SIZEWE,
+                },
+                DragMode::None => IDC_CROSS,
+            }
+        } else if state.hit_toolbar(state.cursor_x, state.cursor_y).is_some() {
+            IDC_HAND
+        } else if let Some(sel) = state.selection {
+            let (_, scale, _) = state.monitor_client_rect_and_scale(state.cursor_x, state.cursor_y);
+            let hit_r = ((8.0 * scale).round() as i32).max(8);
+            match hit_test_selection_handle(sel, state.cursor_x, state.cursor_y, hit_r) {
+                SelectionHit::Handle(h) => match h {
+                    ResizeHandle::NorthWest | ResizeHandle::SouthEast => IDC_SIZENWSE,
+                    ResizeHandle::NorthEast | ResizeHandle::SouthWest => IDC_SIZENESW,
+                    ResizeHandle::North | ResizeHandle::South => IDC_SIZENS,
+                    ResizeHandle::East | ResizeHandle::West => IDC_SIZEWE,
+                },
+                SelectionHit::Move => IDC_SIZEALL,
+                SelectionHit::None => IDC_CROSS,
+            }
+        } else {
+            IDC_CROSS
+        };
+        let cur = LoadCursorW(null_mut(), cursor_id as *const u16);
+        if !cur.is_null() {
+            SetCursor(cur);
+        }
+    }
+
+    extern "system" fn overlay_wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        unsafe {
+            let ptr = get_window_userdata(hwnd) as *mut OverlayState;
+            if msg == WM_ERASEBKGND {
+                return 1;
+            }
+            if msg == WM_DPICHANGED {
+                return 0;
+            }
+            if ptr.is_null() {
+                return DefWindowProcW(hwnd, msg, w_param, l_param);
+            }
+            let state = &mut *ptr;
+
+            match msg {
+                WM_GETMINMAXINFO => {
+                    let mmi = &mut *(l_param as *mut MinMaxInfo);
+                    mmi.pt_max_size = Point {
+                        x: state.vw,
+                        y: state.vh,
+                    };
+                    mmi.pt_max_track_size = Point {
+                        x: state.vw.max(16_384),
+                        y: state.vh.max(16_384),
+                    };
+                    0
+                }
+                WM_SETCURSOR => {
+                    update_cursor(state);
+                    1
+                }
+                WM_PAINT => {
+                    let mut ps = PaintStruct::default();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    if !hdc.is_null() {
+                        paint_overlay(state, hdc);
+                    }
+                    EndPaint(hwnd, &ps);
+                    0
+                }
+                WM_KEYDOWN => {
+                    let ctrl_down = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
+                    if w_param == VK_ESCAPE {
+                        state.finish(hwnd, OverlayAction::Cancel);
+                        return 0;
+                    }
+                    if w_param == VK_RETURN || w_param == VK_SPACE {
+                        if state.selection.is_some() && state.drag == DragMode::None {
+                            state.finish(hwnd, OverlayAction::Attach);
+                        }
+                        return 0;
+                    }
+                    if ctrl_down && w_param == VK_C {
+                        if state.selection.is_some() && state.drag == DragMode::None {
+                            state.finish(hwnd, OverlayAction::Copy);
+                        }
+                        return 0;
+                    }
+                    if ctrl_down && w_param == VK_E {
+                        if state.selection.is_some() && state.drag == DragMode::None {
+                            state.finish(hwnd, OverlayAction::Edit);
+                        }
+                        return 0;
+                    }
+                    if ctrl_down && w_param == VK_A {
+                        let (mon_rect, _, _) =
+                            state.monitor_client_rect_and_scale(state.cursor_x, state.cursor_y);
+                        state.drag = DragMode::None;
+                        state.selection = Some(mon_rect);
+                        state.finish(hwnd, OverlayAction::Edit);
+                        return 0;
+                    }
+                    0
+                }
+                WM_LBUTTONDOWN => {
+                    let (x, y) = extract_client_coords(l_param, state.vw, state.vh);
+                    state.cursor_x = x;
+                    state.cursor_y = y;
+
+                    if let Some(action) = state.hit_toolbar(x, y) {
+                        state.finish(hwnd, action);
+                        return 0;
+                    }
+
+                    if let Some(sel) = state.selection {
+                        let (_, scale, _) = state.monitor_client_rect_and_scale(x, y);
+                        let hit_r = ((8.0 * scale).round() as i32).max(8);
+                        match hit_test_selection_handle(sel, x, y, hit_r) {
+                            SelectionHit::Handle(handle) => {
+                                state.drag = DragMode::Resizing {
+                                    handle,
+                                    start_x: x,
+                                    start_y: y,
+                                    orig: sel,
+                                };
+                                state.toolbar_rect = None;
+                                SetCapture(hwnd);
+                                update_cursor(state);
+                                InvalidateRect(hwnd, null(), 0);
+                                return 0;
+                            }
+                            SelectionHit::Move => {
+                                state.drag = DragMode::Moving {
+                                    start_x: x,
+                                    start_y: y,
+                                    orig: sel,
+                                };
+                                state.toolbar_rect = None;
+                                SetCapture(hwnd);
+                                update_cursor(state);
+                                InvalidateRect(hwnd, null(), 0);
+                                return 0;
+                            }
+                            SelectionHit::None => {}
+                        }
+                    }
+
+                    // Start a fresh drag selection.
+                    state.drag = DragMode::Drawing {
+                        start_x: x,
+                        start_y: y,
+                    };
+                    state.selection = Some(PixelRect::new(x, y, x, y));
+                    state.toolbar_rect = None;
+                    state.hover_action = None;
+                    SetCapture(hwnd);
+                    update_cursor(state);
+                    InvalidateRect(hwnd, null(), 0);
+                    0
+                }
+                WM_MOUSEMOVE => {
+                    let (x, y) = extract_client_coords(l_param, state.vw, state.vh);
+                    state.cursor_x = x;
+                    state.cursor_y = y;
+                    let bounds = state.bounds();
+                    match state.drag {
+                        DragMode::Drawing { start_x, start_y } => {
+                            state.selection =
+                                Some(PixelRect::from_points(start_x, start_y, x, y).clamped_to(bounds));
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                        DragMode::Moving {
+                            start_x,
+                            start_y,
+                            orig,
+                        } => {
+                            state.selection =
+                                Some(apply_move_rect(orig, x - start_x, y - start_y, bounds));
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                        DragMode::Resizing {
+                            handle,
+                            start_x,
+                            start_y,
+                            orig,
+                        } => {
+                            state.selection = Some(apply_resize_handle(
+                                orig,
+                                handle,
+                                x - start_x,
+                                y - start_y,
+                                bounds,
+                            ));
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                        DragMode::None => {
+                            let next_hover = state.hit_toolbar(x, y);
+                            if next_hover != state.hover_action || state.selection.is_none() {
+                                state.hover_action = next_hover;
+                                InvalidateRect(hwnd, null(), 0);
+                            }
+                        }
+                    }
+                    update_cursor(state);
+                    0
+                }
+                WM_LBUTTONUP => {
+                    let (x, y) = extract_client_coords(l_param, state.vw, state.vh);
+                    state.cursor_x = x;
+                    state.cursor_y = y;
+                    if state.drag != DragMode::None {
+                        ReleaseCapture();
+                        let was_drawing = matches!(state.drag, DragMode::Drawing { .. });
+                        state.drag = DragMode::None;
+                        if was_drawing {
+                            if let Some(sel) = state.selection {
+                                if sel.width() >= 6 && sel.height() >= 6 {
+                                    state.finish(hwnd, OverlayAction::Edit);
+                                    return 0;
+                                }
+                                state.selection = None;
+                            }
+                        }
+                        state.recompute_toolbar();
+                        state.hover_action = state.hit_toolbar(x, y);
+                        update_cursor(state);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    0
+                }
+                WM_LBUTTONDBLCLK => {
+                    let (x, y) = extract_client_coords(l_param, state.vw, state.vh);
+                    state.cursor_x = x;
+                    state.cursor_y = y;
+                    if let Some(sel) = state.selection {
+                        if sel.contains(x, y) && state.hit_toolbar(x, y).is_none() {
+                            state.finish(hwnd, OverlayAction::Edit);
+                            return 0;
+                        }
+                    } else {
+                        // Double-click in Idle captures the entire active monitor directly into the editor.
+                        let (mon_rect, _, _) = state.monitor_client_rect_and_scale(x, y);
+                        state.drag = DragMode::None;
+                        state.selection = Some(mon_rect);
+                        state.finish(hwnd, OverlayAction::Edit);
+                        return 0;
+                    }
+                    0
+                }
+                WM_RBUTTONUP => {
+                    if state.selection.is_some() || state.drag != DragMode::None {
+                        ReleaseCapture();
+                        state.drag = DragMode::None;
+                        state.selection = None;
+                        state.toolbar_rect = None;
+                        state.hover_action = None;
+                        update_cursor(state);
+                        InvalidateRect(hwnd, null(), 0);
+                    } else {
+                        state.finish(hwnd, OverlayAction::Cancel);
+                    }
+                    0
+                }
+                WM_CANCELMODE => {
+                    if state.drag != DragMode::None {
+                        ReleaseCapture();
+                        state.drag = DragMode::None;
+                        state.recompute_toolbar();
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+            }
+        }
+    }
+
+    fn ensure_overlay_window_class(h_instance: *mut c_void) -> Result<Vec<u16>, String> {
+        static REGISTER_ONCE: Once = Once::new();
+        let class_name = to_wide_nul("TezaRegionCaptureOverlayClass");
+        REGISTER_ONCE.call_once(|| {
+            let wc = WndClassExW {
+                cb_size: size_of::<WndClassExW>() as u32,
+                style: CS_DBLCLKS,
+                lpfn_wnd_proc: Some(overlay_wnd_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance,
+                h_icon: null_mut(),
+                h_cursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW as *const u16) },
+                hbr_background: null_mut(),
+                lpsz_menu_name: null(),
+                lpsz_class_name: class_name.as_ptr(),
+                h_icon_sm: null_mut(),
+            };
+            unsafe {
+                RegisterClassExW(&wc);
+            }
+        });
+        Ok(class_name)
+    }
+
+    pub fn capture_screen_region(labels: RegionOverlayLabels) -> Result<RegionCaptureDto, String> {
+        let _dpi = DpiAwarenessGuard::enter_per_monitor_v2();
+        let monitors = enumerate_monitors();
+        let monitor_scales: Vec<f32> = monitors
+            .iter()
+            .map(|m| {
+                let cx = m.left.saturating_add((m.width as i32) / 2);
+                let cy = m.top.saturating_add((m.height as i32) / 2);
+                get_monitor_dpi_scale(cx, cy)
+            })
+            .collect();
+
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        if vw <= 0 || vh <= 0 || vw > 16_384 || vh > 16_384 {
+            return Err("Không xác định được kích thước màn hình để chụp vùng".into());
+        }
+
+        let screen_dc_raw = unsafe { GetDC(null_mut()) };
+        if screen_dc_raw.is_null() {
+            return Err("Không lấy được Device Context màn hình Windows".into());
+        }
+        let screen_dc = ScreenDcGuard(screen_dc_raw);
+
+        let orig_dc_raw = unsafe { CreateCompatibleDC(screen_dc.0) };
+        let dim_dc_raw = unsafe { CreateCompatibleDC(screen_dc.0) };
+        let back_dc_raw = unsafe { CreateCompatibleDC(screen_dc.0) };
+        if orig_dc_raw.is_null() || dim_dc_raw.is_null() || back_dc_raw.is_null() {
+            if !orig_dc_raw.is_null() {
+                unsafe { DeleteDC(orig_dc_raw) };
+            }
+            if !dim_dc_raw.is_null() {
+                unsafe { DeleteDC(dim_dc_raw) };
+            }
+            if !back_dc_raw.is_null() {
+                unsafe { DeleteDC(back_dc_raw) };
+            }
+            return Err("Không tạo được bộ nhớ DC cho lớp phủ chụp màn hình".into());
+        }
+        let orig_dc = MemDcGuard(orig_dc_raw);
+        let dim_dc = MemDcGuard(dim_dc_raw);
+        let back_dc = MemDcGuard(back_dc_raw);
+
+        let bmi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: size_of::<BitmapInfoHeader>() as u32,
+                bi_width: vw,
+                bi_height: -vh, // top-down DIB
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: BI_RGB,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        };
+
+        let mut orig_bits_ptr: *mut c_void = null_mut();
+        let orig_bmp_raw = unsafe {
+            CreateDIBSection(
+                screen_dc.0,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut orig_bits_ptr,
+                null_mut(),
+                0,
+            )
+        };
+        if orig_bmp_raw.is_null() || orig_bits_ptr.is_null() {
+            return Err("Không tạo được DIB ảnh gốc chụp màn hình".into());
+        }
+        let orig_bmp = GdiObjGuard(orig_bmp_raw);
+
+        let mut dim_bits_ptr: *mut c_void = null_mut();
+        let dim_bmp_raw = unsafe {
+            CreateDIBSection(
+                screen_dc.0,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut dim_bits_ptr,
+                null_mut(),
+                0,
+            )
+        };
+        if dim_bmp_raw.is_null() || dim_bits_ptr.is_null() {
+            return Err("Không tạo được DIB lớp phủ mờ".into());
+        }
+        let dim_bmp = GdiObjGuard(dim_bmp_raw);
+
+        let back_bmp_raw = unsafe { CreateCompatibleBitmap(screen_dc.0, vw, vh) };
+        if back_bmp_raw.is_null() {
+            return Err("Không tạo được backbuffer cho lớp phủ chụp màn hình".into());
+        }
+        let back_bmp = GdiObjGuard(back_bmp_raw);
+
+        let _sel_orig = SelectGuard {
+            dc: orig_dc.0,
+            prev: unsafe { SelectObject(orig_dc.0, orig_bmp.0) },
+        };
+        let _sel_dim = SelectGuard {
+            dc: dim_dc.0,
+            prev: unsafe { SelectObject(dim_dc.0, dim_bmp.0) },
+        };
+        let _sel_back = SelectGuard {
+            dc: back_dc.0,
+            prev: unsafe { SelectObject(back_dc.0, back_bmp.0) },
+        };
+
+        let blt_ok = unsafe {
+            BitBlt(
+                orig_dc.0,
+                0,
+                0,
+                vw,
+                vh,
+                screen_dc.0,
+                vx,
+                vy,
+                SRCCOPY | CAPTUREBLT,
+            )
+        };
+        if blt_ok == 0 {
+            return Err("Chụp màn hình thất bại (BitBlt bị từ chối hoặc màn hình đang khóa)".into());
+        }
+        unsafe {
+            GdiFlush();
+        }
+
+        let byte_len = (vw as usize)
+            .checked_mul(vh as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "Kích thước màn hình vượt giới hạn bộ nhớ".to_string())?;
+        let orig_slice = unsafe { std::slice::from_raw_parts(orig_bits_ptr as *const u8, byte_len) };
+        let dim_slice = unsafe { std::slice::from_raw_parts_mut(dim_bits_ptr as *mut u8, byte_len) };
+        dim_bgra_pixels(orig_slice, dim_slice);
+
+        // Initial cursor position in overlay client coords.
+        let mut cursor_pt = Point::default();
+        unsafe {
+            GetCursorPos(&mut cursor_pt);
+        }
+        let init_cx = cursor_pt.x.saturating_sub(vx).clamp(0, vw);
+        let init_cy = cursor_pt.y.saturating_sub(vy).clamp(0, vh);
+
+        let h_instance = unsafe { GetModuleHandleW(null()) };
+        let class_name = ensure_overlay_window_class(h_instance)?;
+        let win_title = to_wide_nul("Teza Screen Region Capture");
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                class_name.as_ptr(),
+                win_title.as_ptr(),
+                WS_POPUP,
+                vx,
+                vy,
+                vw,
+                vh,
+                null_mut(),
+                null_mut(),
+                h_instance,
+                null_mut(),
+            )
+        };
+        if hwnd.is_null() {
+            return Err("Không thể tạo cửa sổ chọn vùng chụp màn hình".into());
+        }
+
+        let mut state = Box::new(OverlayState {
+            vx,
+            vy,
+            vw,
+            vh,
+            orig_dc: orig_dc.0,
+            dim_dc: dim_dc.0,
+            back_dc: back_dc.0,
+            monitors: monitors.clone(),
+            monitor_scales,
+            labels,
+            cursor_x: init_cx,
+            cursor_y: init_cy,
+            selection: None,
+            drag: DragMode::None,
+            toolbar_buttons: [
+                ToolbarButton {
+                    action: OverlayAction::Attach,
+                    rect: PixelRect::default(),
+                },
+                ToolbarButton {
+                    action: OverlayAction::Edit,
+                    rect: PixelRect::default(),
+                },
+                ToolbarButton {
+                    action: OverlayAction::Copy,
+                    rect: PixelRect::default(),
+                },
+                ToolbarButton {
+                    action: OverlayAction::Cancel,
+                    rect: PixelRect::default(),
+                },
+            ],
+            toolbar_rect: None,
+            hover_action: None,
+            result: None,
+        });
+
+        unsafe {
+            set_window_userdata(hwnd, (&mut *state as *mut OverlayState) as isize);
+            // Explicitly span the entire virtual screen across all monitors (including negative X/Y).
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST as *mut c_void,
+                vx,
+                vy,
+                vw,
+                vh,
+                SWP_SHOWWINDOW,
+            );
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            UpdateWindow(hwnd);
+
+            let mut msg = Msg::default();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                if state.result.is_some() {
+                    break;
+                }
+            }
+
+            ReleaseCapture();
+            set_window_userdata(hwnd, 0);
+            DestroyWindow(hwnd);
+        }
+
+        let (action, selection_opt) = state.result.unwrap_or((OverlayAction::Cancel, None));
+        if action == OverlayAction::Cancel {
+            return Ok(RegionCaptureDto {
+                cancelled: true,
+                action: "cancel".into(),
+                data_url: None,
+                width: 0,
+                height: 0,
+                monitors,
+                active_monitor_index: None,
+            });
+        }
+        let Some(sel) = selection_opt else {
+            return Ok(RegionCaptureDto {
+                cancelled: true,
+                action: "cancel".into(),
+                data_url: None,
+                width: 0,
+                height: 0,
+                monitors,
+                active_monitor_index: None,
+            });
+        };
+
+        let center_sx = vx.saturating_add((sel.left + sel.right) / 2);
+        let center_sy = vy.saturating_add((sel.top + sel.bottom) / 2);
+        let active_monitor_index = find_monitor_at_point(&monitors, center_sx, center_sy);
+
+        let (crop_w, crop_h, rgba) = crop_bgra_to_rgba(orig_slice, vw as u32, vh as u32, sel)?;
+
+        if action == OverlayAction::Copy {
+            crate::clipboard::copy_rgba_image_native(crop_w, crop_h, &rgba)?;
+            return Ok(RegionCaptureDto {
+                cancelled: false,
+                action: "copy".into(),
+                data_url: None,
+                width: crop_w,
+                height: crop_h,
+                monitors,
+                active_monitor_index,
+            });
+        }
+
+        let data_url = encode_rgba_png_data_url(crop_w, crop_h, &rgba)?;
+        let action_str = match action {
+            OverlayAction::Edit => "edit",
+            _ => "attach",
+        };
+        Ok(RegionCaptureDto {
+            cancelled: false,
+            action: action_str.into(),
+            data_url: Some(data_url),
+            width: crop_w,
+            height: crop_h,
+            monitors,
+            active_monitor_index,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -465,5 +2308,91 @@ mod tests {
         let b64 = url.strip_prefix("data:image/png;base64,").unwrap();
         let decoded = B64.decode(b64).unwrap();
         assert!(decoded.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn crop_bgra_to_rgba_extracts_exact_subrect_and_dim_darkens() {
+        // 3x2 BGRA image where pixel (x, y) has B=x*10, G=y*50, R=200
+        let mut bgra = Vec::new();
+        for y in 0..2u8 {
+            for x in 0..3u8 {
+                bgra.extend_from_slice(&[x * 10, y * 50, 200, 0]);
+            }
+        }
+        let (cw, ch, rgba) =
+            crop_bgra_to_rgba(&bgra, 3, 2, PixelRect::new(1, 0, 3, 2)).unwrap();
+        assert_eq!((cw, ch), (2, 2));
+        assert_eq!(
+            rgba,
+            vec![
+                200, 0, 10, 255, 200, 0, 20, 255, // row 0: x=1, x=2
+                200, 50, 10, 255, 200, 50, 20, 255, // row 1: x=1, x=2
+            ]
+        );
+
+        let mut dimmed = vec![0u8; bgra.len()];
+        dim_bgra_pixels(&bgra, &mut dimmed);
+        assert!(dimmed[2] < bgra[2] && dimmed[2] > 0);
+        assert_eq!(dimmed[3], 255);
+    }
+
+    #[test]
+    fn multi_monitor_lookup_handles_negative_coordinates_and_clamps_toolbar() {
+        let monitors = vec![
+            MonitorInfoDto {
+                index: 0,
+                label: "Màn hình 1".into(),
+                left: 0,
+                top: 0,
+                width: 2560,
+                height: 1440,
+                is_primary: true,
+            },
+            MonitorInfoDto {
+                index: 1,
+                label: "Màn hình 2".into(),
+                left: -1920,
+                top: 200,
+                width: 1920,
+                height: 1080,
+                is_primary: false,
+            },
+        ];
+
+        assert_eq!(find_monitor_at_point(&monitors, 500, 500), Some(0));
+        assert_eq!(find_monitor_at_point(&monitors, -1000, 600), Some(1));
+        // Dead-zone above monitor 2 at (-1000, 50) snaps to nearest monitor (index 1).
+        assert_eq!(find_monitor_at_point(&monitors, -1000, 50), Some(1));
+
+        // Toolbar anchored near bottom edge of monitor 2 flips above selection.
+        let mon2_bounds = PixelRect::new(0, 200, 1920, 1280);
+        let sel_near_bottom = PixelRect::new(100, 1100, 600, 1270);
+        let tb = compute_toolbar_rect(sel_near_bottom, mon2_bounds, 340, 42, 10);
+        assert!(tb.top >= mon2_bounds.top + 8);
+        assert!(tb.bottom <= sel_near_bottom.top);
+        assert!(tb.left >= mon2_bounds.left + 8 && tb.right <= mon2_bounds.right - 8);
+    }
+
+    #[test]
+    fn selection_handle_hit_test_resize_and_move_preserve_bounds() {
+        let bounds = PixelRect::new(0, 0, 1920, 1080);
+        let sel = PixelRect::new(100, 200, 500, 600);
+        assert_eq!(
+            hit_test_selection_handle(sel, 102, 198, 8),
+            SelectionHit::Handle(ResizeHandle::NorthWest)
+        );
+        assert_eq!(
+            hit_test_selection_handle(sel, 300, 600, 8),
+            SelectionHit::Handle(ResizeHandle::South)
+        );
+        assert_eq!(hit_test_selection_handle(sel, 250, 350, 8), SelectionHit::Move);
+        assert_eq!(hit_test_selection_handle(sel, 20, 20, 8), SelectionHit::None);
+
+        let moved = apply_move_rect(sel, 2000, 2000, bounds);
+        assert_eq!((moved.width(), moved.height()), (400, 400));
+        assert_eq!((moved.right, moved.bottom), (1920, 1080));
+
+        let resized = apply_resize_handle(sel, ResizeHandle::SouthEast, -50, 100, bounds);
+        assert_eq!(resized, PixelRect::new(100, 200, 450, 700));
     }
 }

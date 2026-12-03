@@ -10326,3 +10326,1023 @@ fn multi_tap_peer_and_cross_device_reactions_preserve_prior_emojis_p1_4() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pre_migration_v5_and_v6_dbs_missing_text_styles_col_upgrade_cleanly() {
+    for schema_ver in ["5", "6"] {
+        let dir = std::env::temp_dir().join(format!(
+            "teza-store-rtf-upgrade-v{schema_ver}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join(format!("upgrade_v{schema_ver}.db"));
+
+        // 1. Seed a real encrypted DB missing `text_styles_json` (24-col pre-RTF schema)
+        //    with `migrated_v5_rich_msg_cols_v1 = '1'` and missing `migrated_v5_text_styles_col_v1`.
+        {
+            let store = MessageStore::open(&db_path).expect("open fresh store");
+            store
+                .conn
+                .execute_batch(&format!(
+                    "DROP TABLE hist.messages;
+                     CREATE TABLE hist.messages (
+                         msg_id TEXT NOT NULL,
+                         thread_id TEXT NOT NULL,
+                         sender_id TEXT NOT NULL,
+                         sender_name TEXT NOT NULL,
+                         text TEXT NOT NULL,
+                         text_norm TEXT NOT NULL DEFAULT '',
+                         msg_type TEXT NOT NULL DEFAULT 'chat.text',
+                         ts INTEGER NOT NULL,
+                         is_outgoing INTEGER NOT NULL DEFAULT 0,
+                         is_recalled INTEGER NOT NULL DEFAULT 0,
+                         is_pinned INTEGER NOT NULL DEFAULT 0,
+                         quote_json TEXT,
+                         reactions_json TEXT NOT NULL DEFAULT '[]',
+                         attachment_url TEXT,
+                         attachment_name TEXT,
+                         cli_msg_id TEXT NOT NULL DEFAULT '',
+                         reaction_actors_json TEXT NOT NULL DEFAULT '',
+                         updated_ts INTEGER NOT NULL DEFAULT 0,
+                         index_mask INTEGER NOT NULL DEFAULT 0,
+                         mentions_json TEXT NOT NULL DEFAULT '',
+                         group_layout_id TEXT NOT NULL DEFAULT '',
+                         urgency INTEGER NOT NULL DEFAULT 0,
+                         duration_ms INTEGER NOT NULL DEFAULT 0,
+                         thumb_url TEXT NOT NULL DEFAULT '',
+                         PRIMARY KEY (thread_id, msg_id)
+                     );
+                     INSERT OR REPLACE INTO main.store_meta (k, v) VALUES ('schema_version', '{schema_ver}');
+                     INSERT OR REPLACE INTO main.store_meta (k, v) VALUES ('migrated_v5_rich_msg_cols_v1', '1');
+                     DELETE FROM main.store_meta WHERE k = 'migrated_v5_text_styles_col_v1';"
+                ))
+                .expect("simulate pre-RTF schema");
+        }
+
+        // 2. Reopen -> fast path MUST NOT skip migration; `text_styles_json` must be added!
+        {
+            let mut reopened = MessageStore::open(&db_path).expect("reopen pre-RTF store");
+            let mut stmt = reopened
+                .conn
+                .prepare("PRAGMA hist.table_info(messages)")
+                .unwrap();
+            let cols: std::collections::HashSet<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .collect();
+            drop(stmt);
+            assert!(
+                cols.contains("text_styles_json"),
+                "missing migrated column `text_styles_json` for schema v{schema_ver}"
+            );
+
+            let msg = MessageDto {
+                msg_id: "rtf-up-1".into(),
+                thread_id: "t-rtf-up".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: "Chào bạn".into(),
+                msg_type: "chat.text".into(),
+                ts: 1_796_100_000_000,
+                text_styles: Some(vec![crate::chat::TextStyleSpanDto {
+                    start: 0,
+                    len: 4,
+                    st: "b,c_db342e".into(),
+                }]),
+                ..Default::default()
+            };
+            reopened.upsert_message(&msg).unwrap();
+            let got = reopened
+                .get_message("t-rtf-up", "rtf-up-1")
+                .unwrap()
+                .unwrap();
+            assert_eq!(got.text_styles, msg.text_styles);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn text_styles_preserved_across_upsert_load_search_and_cleared_on_recall() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-rtf-crud-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("rtf_crud.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t-rtf".into(),
+            title: "RTF Thread".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: String::new(),
+            last_ts: 1_796_200_000_000,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+        })
+        .unwrap();
+
+    let expected_styles = vec![
+        crate::chat::TextStyleSpanDto {
+            start: 0,
+            len: 7,
+            st: "b,c_db342e".into(),
+        },
+        crate::chat::TextStyleSpanDto {
+            start: 8,
+            len: 9,
+            st: "i,f_18,lst_1,ind_10".into(),
+        },
+    ];
+    let styled_msg = MessageDto {
+        msg_id: "m-rtf-1".into(),
+        cli_msg_id: Some("cli-rtf-1".into()),
+        thread_id: "t-rtf".into(),
+        sender_id: "u1".into(),
+        sender_name: "Minh".into(),
+        text: "Báo cáo quý tháng".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_796_200_000_000,
+        is_pinned: true,
+        urgency: 2,
+        text_styles: Some(expected_styles.clone()),
+        ..Default::default()
+    };
+    store.upsert_message(&styled_msg).unwrap();
+
+    // 1. `load_messages_before` preserves `text_styles`
+    let page = store
+        .load_messages_before("t-rtf", None, None, 20)
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].text_styles.as_deref(), Some(expected_styles.as_slice()));
+
+    // 2. `search_thread_messages` (keyword Case 2 AND filter-only Case 1) preserve `text_styles`
+    let by_kw = store
+        .search_thread_messages("t-rtf", "bao cao", None, None, None, None, 10)
+        .unwrap();
+    assert_eq!(by_kw.len(), 1);
+    assert_eq!(by_kw[0].text_styles.as_deref(), Some(expected_styles.as_slice()));
+
+    let by_filter = store
+        .search_thread_messages("t-rtf", "", None, None, None, Some(2), 10)
+        .unwrap();
+    assert_eq!(by_filter.len(), 1);
+    assert_eq!(
+        by_filter[0].text_styles.as_deref(),
+        Some(expected_styles.as_slice())
+    );
+
+    // 3. Global `search_messages` & `list_pinned_messages` preserve `text_styles`
+    let global_hits = store.search_messages("bao cao", 10).unwrap();
+    assert_eq!(global_hits.len(), 1);
+    assert_eq!(
+        global_hits[0].text_styles.as_deref(),
+        Some(expected_styles.as_slice())
+    );
+    let pinned = store.list_pinned_messages("t-rtf", 10).unwrap();
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(
+        pinned[0].text_styles.as_deref(),
+        Some(expected_styles.as_slice())
+    );
+
+    // 4. Sparser echo (`text_styles: None`) via `upsert_message` preserves existing `text_styles`
+    let sparse_echo = MessageDto {
+        text_styles: None,
+        ..styled_msg.clone()
+    };
+    store.upsert_message(&sparse_echo).unwrap();
+    let after_echo = store.get_message("t-rtf", "m-rtf-1").unwrap().unwrap();
+    assert_eq!(
+        after_echo.text_styles.as_deref(),
+        Some(expected_styles.as_slice())
+    );
+
+    // 5. Recall with `keep_recalled = false` clears `text_styles`
+    store.set_keep_recalled_messages(false).unwrap();
+    store.mark_recalled("t-rtf", "m-rtf-1").unwrap();
+    let after_recall = store.get_message("t-rtf", "m-rtf-1").unwrap().unwrap();
+    assert!(after_recall.is_recalled);
+    assert!(after_recall.text_styles.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gdrive_export_import_and_encrypted_delta_preserve_text_styles() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-rtf-gdrive-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let src_path = dir.join("src.db");
+    let dst_fresh_path = dir.join("dst_fresh.db");
+    let dst_merge_path = dir.join("dst_merge.db");
+
+    let mut src = MessageStore::open(&src_path).unwrap();
+    src.upsert_thread(&ThreadDto {
+        id: "t-gd-rtf".into(),
+        title: "RTF Sync".into(),
+        avatar: String::new(),
+        kind: ThreadKind::Direct,
+        last_preview: String::new(),
+        last_ts: 1_796_300_000_000,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false,
+        last_read_in_ts: 0,
+        peer_read_ts: 0,
+        muted_until_ts: 0,
+        is_archived: false,
+        is_hidden: false,
+        is_low_priority: false,
+    })
+    .unwrap();
+
+    let expected_styles = vec![
+        crate::chat::TextStyleSpanDto {
+            start: 0,
+            len: 5,
+            st: "b,u,c_db342e".into(),
+        },
+        crate::chat::TextStyleSpanDto {
+            start: 6,
+            len: 4,
+            st: "i,f_22,lst_2,ind_20".into(),
+        },
+    ];
+    src.upsert_message(&MessageDto {
+        msg_id: "m-gd-rtf-1".into(),
+        cli_msg_id: Some("cli-gd-rtf-1".into()),
+        thread_id: "t-gd-rtf".into(),
+        sender_id: "u1".into(),
+        sender_name: "Lan".into(),
+        text: "Hello Teza".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_796_300_000_000,
+        text_styles: Some(expected_styles.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    // Mutate via pin so `updated_ts > 0` for mutation-cursor export too
+    src.set_message_pinned("t-gd-rtf", "m-gd-rtf-1", true).unwrap();
+
+    // 1. Export (`ts`-cursor) -> encrypt/decrypt through GDrive E2EE wire codec -> import into fresh DB
+    let batch_ts = src
+        .export_history_delta_since_with_mutation_cursor("me", "dev-1", 0, i64::MAX, 100)
+        .unwrap();
+    assert_eq!(batch_ts.messages.len(), 1);
+    assert_eq!(
+        batch_ts.messages[0].text_styles.as_deref(),
+        Some(expected_styles.as_slice())
+    );
+
+    let key = crate::gdrive::CloudMasterKey::generate().unwrap();
+    let encrypted = crate::gdrive::encrypt_history_delta(&batch_ts, &key, "me").unwrap();
+    let decrypted = crate::gdrive::decrypt_history_delta(&encrypted, &key, "me").unwrap();
+    assert_eq!(
+        decrypted.messages[0].text_styles.as_deref(),
+        Some(expected_styles.as_slice())
+    );
+
+    let dst_fresh = MessageStore::open(&dst_fresh_path).unwrap();
+    dst_fresh.import_history_delta_idempotent(&decrypted).unwrap();
+    let got_fresh = dst_fresh
+        .get_message("t-gd-rtf", "m-gd-rtf-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got_fresh.text_styles.as_deref(),
+        Some(expected_styles.as_slice())
+    );
+
+    // 2. Mutation-cursor (`updated_ts`) export -> merge into sparse existing row missing `text_styles`
+    let batch_mut = src
+        .export_history_delta_since_with_mutation_cursor("me", "dev-1", i64::MAX, 1, 100)
+        .unwrap();
+    assert_eq!(batch_mut.messages.len(), 1);
+    assert_eq!(
+        batch_mut.messages[0].text_styles.as_deref(),
+        Some(expected_styles.as_slice())
+    );
+
+    let mut dst_merge = MessageStore::open(&dst_merge_path).unwrap();
+    dst_merge
+        .upsert_message(&MessageDto {
+            msg_id: "m-gd-rtf-1".into(),
+            thread_id: "t-gd-rtf".into(),
+            sender_id: "u1".into(),
+            sender_name: "Lan".into(),
+            text: "Hello Teza".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_796_300_000_000,
+            text_styles: None,
+            ..Default::default()
+        })
+        .unwrap();
+    dst_merge.import_history_delta_idempotent(&batch_mut).unwrap();
+    let got_merged = dst_merge
+        .get_message("t-gd-rtf", "m-gd-rtf-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got_merged.text_styles.as_deref(),
+        Some(expected_styles.as_slice())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delete_message_recomputes_sidebar_preview_and_blocks_resurrection() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-delete-preview-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("del_preview.db")).unwrap();
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "cloud-me".into(),
+            title: "Cloud của tôi".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Cloud,
+            last_preview: "Bạn: Tin mới nhất".into(),
+            last_ts: 1_796_400_003_000,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+        })
+        .unwrap();
+
+    let m1 = MessageDto {
+        msg_id: "m1".into(),
+        thread_id: "cloud-me".into(),
+        sender_id: "0".into(),
+        sender_name: "Bạn".into(),
+        text: "Tin đầu tiên".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_796_400_001_000,
+        is_outgoing: true,
+        ..Default::default()
+    };
+    let m2 = MessageDto {
+        msg_id: "m2".into(),
+        thread_id: "cloud-me".into(),
+        sender_id: "0".into(),
+        sender_name: "Bạn".into(),
+        text: "Tin thứ hai".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_796_400_002_000,
+        is_outgoing: true,
+        ..Default::default()
+    };
+    let m3 = MessageDto {
+        msg_id: "m3".into(),
+        thread_id: "cloud-me".into(),
+        sender_id: "0".into(),
+        sender_name: "Bạn".into(),
+        text: "Tin mới nhất".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_796_400_003_000,
+        is_outgoing: true,
+        ..Default::default()
+    };
+    store.upsert_messages_batch(&[m1, m2, m3.clone()]).unwrap();
+
+    // Deleting an older non-latest message keeps the newest preview intact.
+    assert!(store.delete_message("cloud-me", "m1").unwrap());
+    let t_after_m1 = store.get_thread_by_id("cloud-me").unwrap().unwrap();
+    assert_eq!(t_after_m1.last_preview, "Bạn: Tin mới nhất");
+    assert_eq!(t_after_m1.last_ts, 1_796_400_003_000);
+
+    // Deleting the newest message immediately updates sidebar preview + last_ts to m2.
+    assert!(store.delete_message("cloud-me", "m3").unwrap());
+    let t_after_m3 = store.get_thread_by_id("cloud-me").unwrap().unwrap();
+    assert_eq!(t_after_m3.last_preview, "Bạn: Tin thứ hai");
+    assert_eq!(t_after_m3.last_ts, 1_796_400_002_000);
+
+    // Re-upserting deleted m3 via remote history sync must NOT resurrect it.
+    store
+        .upsert_messages_batch(std::slice::from_ref(&m3))
+        .unwrap();
+    assert!(store.get_message("cloud-me", "m3").unwrap().is_none());
+
+    // Stale `get_last_msgs` snapshot referencing tombstoned m3 must NOT resurrect sidebar preview.
+    let mut synced_threads = vec![ThreadDto {
+        id: "cloud-me".into(),
+        title: "Cloud của tôi".into(),
+        avatar: String::new(),
+        kind: ThreadKind::Cloud,
+        last_preview: "Bạn: Tin mới nhất".into(),
+        last_ts: 1_796_400_003_000,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false,
+        last_read_in_ts: 0,
+        peer_read_ts: 0,
+        muted_until_ts: 0,
+        is_archived: false,
+        is_hidden: false,
+        is_low_priority: false,
+    }];
+    let mut last_msg_ids = std::collections::HashMap::new();
+    last_msg_ids.insert("cloud-me".to_string(), "m3".to_string());
+    let suppressed = store
+        .filter_tombstoned_synced_threads(&mut synced_threads, &last_msg_ids)
+        .unwrap();
+    assert_eq!(suppressed, vec!["cloud-me".to_string()]);
+    assert!(synced_threads[0].last_preview.is_empty());
+    assert_eq!(synced_threads[0].last_ts, 0);
+
+    let batch: Vec<(&ThreadDto, bool, bool)> = synced_threads
+        .iter()
+        .map(|t| (t, true, true))
+        .collect();
+    store.upsert_threads_synced_batch(&batch).unwrap();
+    let t_after_sync = store.get_thread_by_id("cloud-me").unwrap().unwrap();
+    assert_eq!(t_after_sync.last_preview, "Bạn: Tin thứ hai");
+    assert_eq!(t_after_sync.last_ts, 1_796_400_002_000);
+
+    // Deleting the last surviving message clears preview and resets last_ts to 0.
+    assert!(store.delete_message("cloud-me", "m2").unwrap());
+    let t_empty = store.get_thread_by_id("cloud-me").unwrap().unwrap();
+    assert_eq!(t_empty.last_preview, "");
+    assert_eq!(t_empty.last_ts, 0);
+    assert_eq!(t_empty.unread_count, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delete_message_by_any_id_only_me_recomputes_group_sidebar_preview() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-ws-del-preview-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("ws_del.db")).unwrap();
+
+    store
+        .upsert_thread(&ThreadDto {
+            id: "g999".into(),
+            title: "Nhóm Dự Án".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Group,
+            last_preview: "Bạn: Xóa tin này".into(),
+            last_ts: 1_796_410_002_000,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+        })
+        .unwrap();
+
+    store
+        .upsert_messages_batch(&[
+            MessageDto {
+                msg_id: "gm1".into(),
+                thread_id: "g999".into(),
+                sender_id: "u2".into(),
+                sender_name: "Lan".into(),
+                text: "Tin cũ trong nhóm".into(),
+                msg_type: "chat.text".into(),
+                ts: 1_796_410_001_000,
+                is_outgoing: false,
+                ..Default::default()
+            },
+            MessageDto {
+                msg_id: "gm2".into(),
+                cli_msg_id: Some("cli-gm2".into()),
+                thread_id: "g999".into(),
+                sender_id: "0".into(),
+                sender_name: "Bạn".into(),
+                text: "Xóa tin này".into(),
+                msg_type: "chat.text".into(),
+                ts: 1_796_410_002_000,
+                is_outgoing: true,
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+
+    let deleted = store
+        .delete_message_by_any_id("g999", None, Some("cli-gm2"), false)
+        .unwrap();
+    assert_eq!(deleted.as_deref(), Some("gm2"));
+
+    let t_after = store.get_thread_by_id("g999").unwrap().unwrap();
+    assert_eq!(t_after.last_preview, "Lan: Tin cũ trong nhóm");
+    assert_eq!(t_after.last_ts, 1_796_410_001_000);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repair_stale_deleted_thread_previews_heals_legacy_cloud_and_preserves_fresh_dm() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-repair-preview-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("repair.db");
+
+    {
+        let mut store = MessageStore::open(&db_path).unwrap();
+        // Simulate a legacy DB where `Cloud` had its latest message deleted before this fix:
+        // `m_old` remains in `messages`, `m_gone` is in `gdrive_deleted_messages`, and
+        // `threads.last_preview` / `last_ts` are still stuck on `m_gone`.
+        store
+            .upsert_thread(&ThreadDto {
+                id: "cloud-legacy".into(),
+                title: "Cloud của tôi".into(),
+                avatar: String::new(),
+                kind: ThreadKind::Cloud,
+                last_preview: "Bạn: Dòng đã xóa từ trước".into(),
+                last_ts: 1_796_420_002_000,
+                unread_count: 0,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+                is_hidden: false,
+                is_low_priority: false,
+            })
+            .unwrap();
+        store
+            .upsert_message(&MessageDto {
+                msg_id: "m_old".into(),
+                thread_id: "cloud-legacy".into(),
+                sender_id: "0".into(),
+                sender_name: "Bạn".into(),
+                text: "Tin cũ còn lại".into(),
+                msg_type: "chat.text".into(),
+                ts: 1_796_420_001_000,
+                is_outgoing: true,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params!["cloud-legacy", "m_gone", 1_796_420_005_000i64, 1_796_420_005_000i64],
+            )
+            .unwrap();
+
+        // Also create a brand-new 1-1 thread with NO locally cached messages and NO tombstones:
+        // its server `lastmsgs` preview must remain completely untouched.
+        store
+            .upsert_thread(&ThreadDto {
+                id: "dm-fresh".into(),
+                title: "Minh".into(),
+                avatar: String::new(),
+                kind: ThreadKind::Direct,
+                last_preview: "Xin chào từ máy khác".into(),
+                last_ts: 1_796_420_009_000,
+                unread_count: 1,
+                is_pinned: false,
+                is_muted: false,
+                last_read_in_ts: 0,
+                peer_read_ts: 0,
+                muted_until_ts: 0,
+                is_archived: false,
+                is_hidden: false,
+                is_low_priority: false,
+            })
+            .unwrap();
+    }
+
+    // Re-opening the store runs startup self-heal automatically.
+    let reopened = MessageStore::open(&db_path).unwrap();
+    let cloud = reopened.get_thread_by_id("cloud-legacy").unwrap().unwrap();
+    assert_eq!(cloud.last_preview, "Bạn: Tin cũ còn lại");
+    assert_eq!(cloud.last_ts, 1_796_420_001_000);
+
+    let dm = reopened.get_thread_by_id("dm-fresh").unwrap().unwrap();
+    assert_eq!(dm.last_preview, "Xin chào từ máy khác");
+    assert_eq!(dm.last_ts, 1_796_420_009_000);
+    assert_eq!(dm.unread_count, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reconcile_authoritative_preview_and_gdrive_tombstone_update_sidebar() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-reconcile-gd-preview-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("reconcile.db")).unwrap();
+
+    // 1. Authoritative reconciliation (e.g., deleted on Zalo mobile so no local tombstone exists)
+    store
+        .upsert_thread(&ThreadDto {
+            id: "cloud-remote".into(),
+            title: "Cloud của tôi".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Cloud,
+            last_preview: "Bạn: Đã xóa trên điện thoại".into(),
+            last_ts: 1_796_430_005_000,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+        })
+        .unwrap();
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "c1".into(),
+            thread_id: "cloud-remote".into(),
+            sender_id: "0".into(),
+            sender_name: "Bạn".into(),
+            text: "Ghi chú còn lại".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_796_430_001_000,
+            is_outgoing: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(store
+        .reconcile_authoritative_thread_preview("cloud-remote")
+        .unwrap());
+    let cloud = store.get_thread_by_id("cloud-remote").unwrap().unwrap();
+    assert_eq!(cloud.last_preview, "Bạn: Ghi chú còn lại");
+    assert_eq!(cloud.last_ts, 1_796_430_001_000);
+
+    // 2. Incoming GDrive deletion tombstone also recomputes sidebar preview
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t-gd-del".into(),
+            title: "Đồng bộ".into(),
+            avatar: String::new(),
+            kind: ThreadKind::Direct,
+            last_preview: "Bạn: Tin sẽ bị xóa từ máy kia".into(),
+            last_ts: 1_796_440_002_000,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+        })
+        .unwrap();
+    store
+        .upsert_messages_batch(&[
+            MessageDto {
+                msg_id: "gd1".into(),
+                thread_id: "t-gd-del".into(),
+                sender_id: "u1".into(),
+                sender_name: "An".into(),
+                text: "Tin trước đó".into(),
+                msg_type: "chat.text".into(),
+                ts: 1_796_440_001_000,
+                is_outgoing: false,
+                ..Default::default()
+            },
+            MessageDto {
+                msg_id: "gd2".into(),
+                thread_id: "t-gd-del".into(),
+                sender_id: "0".into(),
+                sender_name: "Bạn".into(),
+                text: "Tin sẽ bị xóa từ máy kia".into(),
+                msg_type: "chat.text".into(),
+                ts: 1_796_440_002_000,
+                is_outgoing: true,
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+
+    let delta = HistoryDeltaBatch {
+        version: 2,
+        uid: "me".into(),
+        device_id: "dev-2".into(),
+        exported_ts: 1_796_440_005_000,
+        threads: Vec::new(),
+        folders: Vec::new(),
+        thread_folders: Vec::new(),
+        messages: Vec::new(),
+        translations: Vec::new(),
+        cloud_media: Vec::new(),
+        deleted_messages: vec![HistoryDeletedMessageTombstone {
+            thread_id: "t-gd-del".into(),
+            msg_id: "gd2".into(),
+            deleted_ts: 1_796_440_005_000,
+        }],
+        deleted_threads: Vec::new(),
+        messages_truncated: false,
+        cloud_media_truncated: false,
+        mutations_truncated: false,
+        max_message_ts_cursor: None,
+        max_cloud_media_cursor_ts: None,
+        max_mutation_ts_cursor: None,
+    };
+    let report = store
+        .import_history_delta_idempotent_detailed(&delta)
+        .unwrap();
+    assert_eq!(report.deleted_messages, 1);
+
+    let after_gd = store.get_thread_by_id("t-gd-del").unwrap().unwrap();
+    assert_eq!(after_gd.last_preview, "Tin trước đó");
+    assert_eq!(after_gd.last_ts, 1_796_440_001_000);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn upsert_message_updates_skewed_outgoing_ts_from_server_while_preserving_recall_and_poll_ts() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-server-ts-fix-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = MessageStore::open(&dir.join("server_ts.db")).unwrap();
+
+    // 1. Outgoing message initially saved with a skewed relay PC clock (+2 minutes ahead of server).
+    let skewed_out = MessageDto {
+        msg_id: "7450000000101".into(),
+        cli_msg_id: Some("1796500120000".into()),
+        thread_id: "dm-relay".into(),
+        sender_id: "0".into(),
+        sender_name: "Bạn".into(),
+        text: "Tin mình gửi trước".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_796_500_120_000,
+        is_outgoing: true,
+        ..Default::default()
+    };
+    // Peer reply carries true Zalo server time (1_796_500_005_000 -> earlier than skewed_out!).
+    let peer_reply = MessageDto {
+        msg_id: "7450000000102".into(),
+        thread_id: "dm-relay".into(),
+        sender_id: "peer-1".into(),
+        sender_name: "Nam".into(),
+        text: "Mình trả lời sau nè".into(),
+        msg_type: "chat.text".into(),
+        ts: 1_796_500_005_000,
+        is_outgoing: false,
+        ..Default::default()
+    };
+    store.upsert_messages_batch(&[skewed_out.clone(), peer_reply]).unwrap();
+
+    // Before server echo correction, skewed_out appeared AFTER peer_reply (out of order!).
+    let before = store.load_messages("dm-relay", None, 10).unwrap();
+    assert_eq!(before[0].msg_id, "7450000000102");
+    assert_eq!(before[1].msg_id, "7450000000101");
+
+    // 2. Server WS echo / history arrives with authoritative Zalo server `ts = 1_796_500_001_000`.
+    let server_corrected = MessageDto {
+        ts: 1_796_500_001_000,
+        ..skewed_out
+    };
+    store.upsert_message(&server_corrected).unwrap();
+
+    // After upsert, messages are strictly in chronological order: outgoing first, peer reply second!
+    let after = store.load_messages("dm-relay", None, 10).unwrap();
+    assert_eq!(after[0].msg_id, "7450000000101");
+    assert_eq!(after[0].ts, 1_796_500_001_000);
+    assert_eq!(after[1].msg_id, "7450000000102");
+    assert_eq!(after[1].ts, 1_796_500_005_000);
+
+    // 3. Recall tombstone arriving with a later recall timestamp MUST preserve original message ts.
+    let recall_tombstone = MessageDto {
+        msg_id: "7450000000101".into(),
+        thread_id: "dm-relay".into(),
+        sender_id: "0".into(),
+        sender_name: "Bạn".into(),
+        text: "[Tin nhắn đã thu hồi]".into(),
+        msg_type: "chat.undo".into(),
+        ts: 1_796_500_999_000,
+        is_outgoing: true,
+        is_recalled: true,
+        ..Default::default()
+    };
+    store.upsert_message(&recall_tombstone).unwrap();
+    let recalled = store.get_message("dm-relay", "7450000000101").unwrap().unwrap();
+    assert!(recalled.is_recalled);
+    assert_eq!(recalled.ts, 1_796_500_001_000);
+
+    // 4. Poll row MUST preserve original creation ts on conflict update.
+    let poll_msg = MessageDto {
+        msg_id: "7450000000200".into(),
+        thread_id: "g-relay".into(),
+        sender_id: "0".into(),
+        sender_name: "Bạn".into(),
+        text: "Bình chọn: Ăn gì?".into(),
+        msg_type: "chat.poll".into(),
+        ts: 1_796_500_010_000,
+        is_outgoing: true,
+        ..Default::default()
+    };
+    store.upsert_message(&poll_msg).unwrap();
+    let poll_update = MessageDto {
+        ts: 1_796_500_555_000,
+        ..poll_msg
+    };
+    store.upsert_message(&poll_update).unwrap();
+    let stored_poll = store.get_message("g-relay", "7450000000200").unwrap().unwrap();
+    assert_eq!(stored_poll.ts, 1_796_500_010_000);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn upsert_or_merge_reminder_deduplicates_both_orders_and_ecards_without_id() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza_reminder_dedupe_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = dir.join("history.db");
+
+    {
+        let mut store = MessageStore::open(&db).unwrap();
+        let tid = "555666";
+        let base_ts = 1_796_600_000_000i64;
+        let due_ts = base_ts + 1_800_000;
+
+        // Case 1: Synthetic `rem-42` arrives first (HTTP 200), then real WS ecard with empty reminderId & startTime=0.
+        let syn_1 = MessageDto {
+            msg_id: "rem-42".into(),
+            thread_id: tid.into(),
+            sender_id: "900001".into(),
+            sender_name: "Bạn".into(),
+            text: "Nhắc hẹn: Họp dự án".into(),
+            msg_type: "chat.reminder".into(),
+            ts: base_ts,
+            is_outgoing: true,
+            attachment_name: Some(format!(
+                r#"teza-reminder:{{"title":"Họp dự án","startTime":{due_ts},"repeat":1,"reminderId":"42"}}"#
+            )),
+            ..Default::default()
+        };
+        let (saved_syn, updated_1, deleted_1) = store.upsert_or_merge_reminder_message(&syn_1).unwrap();
+        assert_eq!(saved_syn.msg_id, "rem-42");
+        assert!(!updated_1);
+        assert!(deleted_1.is_empty());
+
+        let real_ecard = MessageDto {
+            msg_id: "8012345678901".into(),
+            thread_id: tid.into(),
+            sender_id: "900001".into(),
+            sender_name: "Bạn".into(),
+            text: "⏰ Họp dự án".into(),
+            msg_type: "chat.reminder".into(),
+            ts: base_ts + 1_200,
+            is_outgoing: true,
+            attachment_name: Some(
+                r#"teza-reminder:{"title":"Họp dự án","startTime":0,"repeat":0,"reminderId":"","scheduleText":"Thứ Tư, 2 tháng 12 lúc 20:00"}"#
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let (merged_real, updated_2, deleted_2) =
+            store.upsert_or_merge_reminder_message(&real_ecard).unwrap();
+        assert_eq!(merged_real.msg_id, "8012345678901");
+        assert!(!updated_2);
+        assert_eq!(deleted_2, vec!["rem-42".to_string()]);
+        let meta = merged_real.attachment_name.as_deref().unwrap();
+        assert!(meta.contains(r#""reminderId":"42""#));
+        assert!(meta.contains(&format!(r#""startTime":{due_ts}"#)));
+        assert!(meta.contains(r#""repeat":1"#));
+        assert!(meta.contains("Thứ Tư, 2 tháng 12 lúc 20:00"));
+
+        let rows = store.load_messages(tid, None, 20).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].msg_id, "8012345678901");
+
+        // Case 2: Reverse race — real WS arrives BEFORE HTTP 200 synthetic `rem-99`.
+        let real_first = MessageDto {
+            msg_id: "8012345678999".into(),
+            thread_id: tid.into(),
+            sender_id: "900001".into(),
+            sender_name: "Bạn".into(),
+            text: "Nhắc hẹn: Nộp báo cáo".into(),
+            msg_type: "chat.reminder".into(),
+            ts: base_ts + 60_000,
+            is_outgoing: true,
+            attachment_name: Some(
+                r#"teza-reminder:{"title":"Nộp báo cáo","startTime":0,"repeat":0,"reminderId":"99"}"#
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let _ = store.upsert_or_merge_reminder_message(&real_first).unwrap();
+
+        let syn_late = MessageDto {
+            msg_id: "rem-99".into(),
+            thread_id: tid.into(),
+            sender_id: "900001".into(),
+            sender_name: "Bạn".into(),
+            text: "Nhắc hẹn: Nộp báo cáo".into(),
+            msg_type: "chat.reminder".into(),
+            ts: base_ts + 60_500,
+            is_outgoing: true,
+            attachment_name: Some(format!(
+                r#"teza-reminder:{{"title":"Nộp báo cáo","startTime":{due_ts},"repeat":2,"reminderId":"99"}}"#
+            )),
+            ..Default::default()
+        };
+        let (merged_late, updated_late, _) =
+            store.upsert_or_merge_reminder_message(&syn_late).unwrap();
+        assert_eq!(merged_late.msg_id, "8012345678999");
+        assert!(updated_late);
+        assert!(merged_late
+            .attachment_name
+            .as_deref()
+            .unwrap()
+            .contains(r#""repeat":2"#));
+
+        let rows_after = store.load_messages(tid, None, 20).unwrap();
+        assert_eq!(rows_after.len(), 2);
+        assert!(rows_after.iter().all(|m| !m.msg_id.starts_with("rem-")));
+
+        // Case 3: Pre-existing duplicate pair self-heals via `dedupe_duplicate_reminder_messages_in_thread`.
+        store
+            .upsert_message(&MessageDto {
+                msg_id: "rem-777".into(),
+                thread_id: tid.into(),
+                sender_id: "900001".into(),
+                sender_name: "Bạn".into(),
+                text: "Nhắc hẹn: Mua cà phê".into(),
+                msg_type: "chat.reminder".into(),
+                ts: base_ts + 300_000,
+                is_outgoing: true,
+                attachment_name: Some(format!(
+                    r#"teza-reminder:{{"title":"Mua cà phê","startTime":{due_ts},"repeat":0,"reminderId":"777"}}"#
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_message(&MessageDto {
+                msg_id: "8012345679777".into(),
+                thread_id: tid.into(),
+                sender_id: "900001".into(),
+                sender_name: "Bạn".into(),
+                text: "⏰ Mua cà phê".into(),
+                msg_type: "chat.reminder".into(),
+                ts: base_ts + 301_000,
+                is_outgoing: true,
+                attachment_name: Some(
+                    r#"teza-reminder:{"title":"Mua cà phê","startTime":0,"repeat":0,"reminderId":""}"#
+                        .into(),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(store.has_synthetic_reminder_messages(tid).unwrap());
+        let removed = store.dedupe_duplicate_reminder_messages_in_thread(tid).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!store.has_synthetic_reminder_messages(tid).unwrap());
+        let healed = store.get_message(tid, "8012345679777").unwrap().unwrap();
+        assert!(healed
+            .attachment_name
+            .as_deref()
+            .unwrap()
+            .contains(r#""reminderId":"777""#));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

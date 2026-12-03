@@ -944,6 +944,26 @@ pub fn build_antigravity_mcp_system_context_note(
     note
 }
 
+/// Build a concise system-context note when Antigravity runs with Teza MCP disconnected (`T0 Isolated`).
+pub fn build_antigravity_isolated_system_context_note(cfg: &AiConfig) -> String {
+    let sys_label = match cfg.system_access_level {
+        SystemAccessLevel::Safe => "S0 safe (sandboxed, native host actions auto-denied)",
+        SystemAccessLevel::Supervised => {
+            "S1 supervised (sandboxed; native tool requests ask user approval in Teza)"
+        }
+        SystemAccessLevel::Full => {
+            "S2 full (host tools available with user approval in Teza; allowed extra directories attached)"
+        }
+    };
+    format!(
+        "[Teza Runtime Context]\n\
+         - Backend: Antigravity CLI (ACP)\n\
+         - Teza access: T0 isolated (Teza chat MCP tools are currently DISABLED)\n\
+         - Windows access: {sys_label}\n\
+         - If the user asks to read Teza conversation history, list chats, search messages, or send messages, do NOT run shell or filesystem tools to search for local database files; instead clearly tell the user to open Cài đặt → Trợ lý AI → Quyền truy cập Teza and enable T1 (Chỉ đọc) or higher."
+    )
+}
+
 pub fn build_antigravity_acp_args(cfg: &AiConfig) -> Vec<String> {
     let mut args = vec![
         "acp".to_string(),
@@ -1114,19 +1134,26 @@ fn build_agy_method_not_found_response(req_id: &Value) -> String {
 // Bidirectional Permission Helpers
 // ---------------------------------------------------------------------------
 
+fn strip_teza_mcp_prefix(lower: &str) -> Option<&str> {
+    lower
+        .strip_prefix("mcp__teza__")
+        .or_else(|| lower.strip_prefix("mcp_teza_"))
+        .or_else(|| lower.strip_prefix("mcp:teza:"))
+        .or_else(|| lower.strip_prefix("mcp/teza/"))
+        .or_else(|| lower.strip_prefix("mcp.teza."))
+        .or_else(|| lower.strip_prefix("teza__"))
+        .or_else(|| lower.strip_prefix("teza/"))
+        .or_else(|| lower.strip_prefix("teza:"))
+        .or_else(|| lower.strip_prefix("teza."))
+}
+
 fn normalize_exposed_teza_tool_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let stripped = lower
-        .strip_prefix("mcp__teza__")
-        .or_else(|| lower.strip_prefix("teza__"))
-        .or_else(|| lower.strip_prefix("teza/"))
-        .or_else(|| lower.strip_prefix("teza:"))
-        .unwrap_or(&lower)
-        .trim();
+    let stripped = strip_teza_mcp_prefix(&lower).unwrap_or(&lower).trim();
     if stripped.is_empty() {
         None
     } else {
@@ -1144,23 +1171,44 @@ fn matches_exposed_teza_identifier(raw: &str, exposed_set: &HashSet<String>) -> 
         return false;
     }
     let lower = head.to_ascii_lowercase();
-    if let Some(rest) = lower
-        .strip_prefix("mcp__teza__")
-        .or_else(|| lower.strip_prefix("teza__"))
-        .or_else(|| lower.strip_prefix("teza/"))
-        .or_else(|| lower.strip_prefix("teza:"))
-    {
+    if let Some(rest) = strip_teza_mcp_prefix(&lower) {
         let bare = rest.trim();
         return !bare.is_empty() && !bare.chars().any(char::is_whitespace) && exposed_set.contains(bare);
     }
     !lower.chars().any(char::is_whitespace) && exposed_set.contains(&lower)
 }
 
+fn matches_exposed_teza_title(raw: &str, exposed_set: &HashSet<String>) -> bool {
+    if matches_exposed_teza_identifier(raw, exposed_set) {
+        return true;
+    }
+    let trimmed = raw.trim();
+    let head = trimmed.split('(').next().unwrap_or(trimmed).trim();
+    let lower = head.to_ascii_lowercase();
+    // Antigravity CLI formats MCP tool titles as `"Run mcp_teza_<tool>"` (or `"Call ..."`).
+    // Only accept a leading verb when immediately followed by an explicit Teza MCP prefix so
+    // generic titles like `"Run read_file"` or `"echo teza__send_message"` stay fail-closed.
+    if let Some(after_verb) = lower
+        .strip_prefix("run ")
+        .or_else(|| lower.strip_prefix("call "))
+    {
+        let target = after_verb.trim();
+        if let Some(rest) = strip_teza_mcp_prefix(target) {
+            let bare = rest.trim();
+            return !bare.is_empty()
+                && !bare.chars().any(char::is_whitespace)
+                && exposed_set.contains(bare);
+        }
+    }
+    false
+}
+
 /// Determine whether a `session/request_permission` `toolCall` object refers to a Teza MCP tool
 /// currently exposed to this session.
 ///
 /// Fail-closed: returns `false` whenever `exposed_teza_tools` is empty or the tool does not match
-/// the `"teza"` MCP server / `mcp__teza__` / `teza/` / `teza__` prefix or an exact exposed tool name.
+/// the `"teza"` MCP server / `mcp_teza_` / `mcp__teza__` / `teza/` / `teza__` prefix or an exact
+/// exposed tool name.
 pub fn is_teza_mcp_tool_call(tool_call: &Value, exposed_teza_tools: &[String]) -> bool {
     let exposed_set: HashSet<String> = exposed_teza_tools
         .iter()
@@ -1232,7 +1280,7 @@ pub fn is_teza_mcp_tool_call(tool_call: &Value, exposed_teza_tools: &[String]) -
         if is_native_destructive_kind {
             return false;
         }
-        return matches_exposed_teza_identifier(title, &exposed_set);
+        return matches_exposed_teza_title(title, &exposed_set);
     }
 
     explicit_server.as_deref() == Some("teza") && !is_native_destructive_kind
@@ -1498,12 +1546,33 @@ pub fn parse_agy_inbound_line(line: &str) -> Option<AgyInboundMessage> {
     if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
         let id = val.get("id").and_then(Value::as_u64);
         let code = err_val.get("code").and_then(Value::as_i64);
-        let message = err_val
+        let base_msg = err_val
             .get("message")
             .and_then(Value::as_str)
             .or_else(|| err_val.as_str())
             .unwrap_or("Antigravity ACP error")
-            .to_string();
+            .trim();
+        let detail = err_val
+            .get("data")
+            .and_then(|d| {
+                d.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        d.get("details")
+                            .or_else(|| d.get("detail"))
+                            .or_else(|| d.get("message"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+            });
+        let message = match detail {
+            Some(d) if !base_msg.contains(&d) => format!("{base_msg}: {d}"),
+            _ => base_msg.to_string(),
+        };
         return Some(AgyInboundMessage::JsonRpcError { id, code, message });
     }
 
@@ -2611,6 +2680,7 @@ struct AgyTurnAccumulator {
     rpc_error: Option<(Option<i64>, String)>,
     io_or_timeout_err: Option<anyhow::Error>,
     tool_names_by_id: HashMap<String, String>,
+    last_failed_tool: Option<(String, String)>,
 }
 
 impl AgyTurnAccumulator {
@@ -2623,6 +2693,7 @@ impl AgyTurnAccumulator {
             rpc_error: None,
             io_or_timeout_err: None,
             tool_names_by_id: HashMap::new(),
+            last_failed_tool: None,
         }
     }
 
@@ -2685,6 +2756,9 @@ impl AgyTurnAccumulator {
                 }
                 let safe_summary =
                     format_acp_tool_summary(&scrub_secret(&summary, mcp_bearer_trimmed));
+                if status == "failed" {
+                    self.last_failed_tool = Some((tool_name.clone(), safe_summary.clone()));
+                }
                 on_event(AiStreamEvent::ToolCall {
                     tool_call_id,
                     tool_name,
@@ -3445,6 +3519,7 @@ impl AntigravityAcpManager {
                 rpc_error,
                 io_or_timeout_err,
                 tool_names_by_id: _,
+                last_failed_tool,
             } = turn;
 
             if stop_reason.as_deref() == Some("cancelled") {
@@ -3529,6 +3604,19 @@ impl AntigravityAcpManager {
             }
 
             if accumulated.trim().is_empty() {
+                if let Some((failed_tool, failed_summary)) = last_failed_tool {
+                    let clean_tool = failed_tool.trim();
+                    let clean_reason = failed_summary.trim();
+                    if !clean_tool.is_empty() && !clean_reason.is_empty() {
+                        bail!(
+                            "Antigravity dừng lượt vì công cụ '{clean_tool}' thất bại: {}",
+                            truncate_chars(clean_reason, MAX_ERROR_EXCERPT_CHARS)
+                        );
+                    }
+                    if !clean_tool.is_empty() {
+                        bail!("Antigravity dừng lượt vì công cụ '{clean_tool}' không thực thi được.");
+                    }
+                }
                 bail!("Antigravity CLI trả về nội dung trống");
             }
 
@@ -4826,7 +4914,8 @@ mod tests {
             &exposed
         ));
 
-        // Legitimate Teza MCP calls still pass.
+        // Legitimate Teza MCP calls still pass — including Antigravity CLI v1.5+ single-underscore
+        // `mcp_teza_<tool>` wire names and `"Run mcp_teza_<tool>"` titles.
         assert!(is_teza_mcp_tool_call(
             &json!({"server": "teza", "toolName": "list_threads"}),
             &exposed
@@ -4835,6 +4924,94 @@ mod tests {
             &json!({"title": "list_threads", "kind": "other"}),
             &exposed
         ));
+        assert!(is_teza_mcp_tool_call(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_123",
+                "name": "mcp_teza_list_threads",
+                "title": "Run mcp_teza_list_threads",
+                "kind": "other"
+            }),
+            &exposed
+        ));
+        assert!(is_teza_mcp_tool_call(
+            &json!({"title": "Run mcp_teza_list_threads", "kind": "other"}),
+            &exposed
+        ));
+
+        // Security regressions: `"Run <bare>"` without explicit Teza prefix, foreign server, or
+        // destructive native tools still fail closed.
+        assert!(!is_teza_mcp_tool_call(
+            &json!({"title": "Run list_threads", "kind": "other"}),
+            &exposed
+        ));
+        assert!(!is_teza_mcp_tool_call(
+            &json!({"title": "echo mcp_teza_list_threads", "kind": "other"}),
+            &exposed
+        ));
+        assert!(!is_teza_mcp_tool_call(
+            &json!({"name": "read_file", "title": "Run mcp_teza_list_threads", "kind": "read"}),
+            &exposed
+        ));
+        assert!(!is_teza_mcp_tool_call(
+            &json!({"server": "other_mcp", "name": "mcp_teza_list_threads"}),
+            &exposed
+        ));
+        assert!(!is_teza_mcp_tool_call(
+            &json!({"title": "Run mcp_teza_list_threads", "kind": "execute"}),
+            &exposed
+        ));
+    }
+
+    #[test]
+    fn antigravity_v1_5_mcp_teza_single_underscore_auto_allows_in_safe_mode() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let exposed = vec![
+                "get_account_info".to_string(),
+                "list_threads".to_string(),
+                "get_messages".to_string(),
+                "search_messages".to_string(),
+            ];
+            let cancel = AiCancelToken::new();
+            let turn_cancel = AiCancelToken::new();
+            let shutdown = AiCancelToken::new();
+
+            for tool_name in [
+                "mcp_teza_get_account_info",
+                "mcp_teza_list_threads",
+                "mcp_teza_get_messages",
+                "mcp_teza_search_messages",
+            ] {
+                let tool_call = json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_live",
+                    "name": tool_name,
+                    "status": "pending",
+                    "kind": "other",
+                    "title": format!("Run {tool_name}"),
+                    "rawInput": { "thread_id": "123456" }
+                });
+                let (dec, cancelled) = resolve_permission_decision(
+                    "sess-live",
+                    &tool_call,
+                    &exposed,
+                    SystemAccessLevel::Safe,
+                    "",
+                    None,
+                    &cancel,
+                    &turn_cancel,
+                    &shutdown,
+                )
+                .await;
+                assert_eq!(
+                    dec,
+                    AcpPermissionDecision::AllowOnce,
+                    "{tool_name} must auto-allow at ACP layer in S0 so Teza MCP Bridge enforces T0-T3"
+                );
+                assert!(!cancelled);
+            }
+        });
     }
 
     #[test]

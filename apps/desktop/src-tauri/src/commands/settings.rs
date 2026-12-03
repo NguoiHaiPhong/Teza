@@ -720,6 +720,50 @@ pub(crate) async fn capture_screen(
 }
 
 #[tauri::command]
+pub(crate) async fn capture_screen_region(
+    app: AppHandle,
+    hide_window: Option<bool>,
+    labels: Option<screenshot::RegionOverlayLabels>,
+) -> Result<screenshot::RegionCaptureDto, String> {
+    let main_win = app.get_window("main");
+    let mut hid_window = false;
+    let should_hide = hide_window.unwrap_or(true);
+
+    if should_hide {
+        if let Some(ref win) = main_win {
+            if win.is_visible().unwrap_or(false) {
+                hide_all_webapp_children(&app);
+                if win.hide().is_ok() {
+                    hid_window = true;
+                    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                }
+            }
+        }
+    } else {
+        // Give the React dropdown menu one paint frame to close before freezing the screen.
+        tokio::time::sleep(std::time::Duration::from_millis(70)).await;
+    }
+
+    let overlay_labels = labels.unwrap_or_default();
+    let res = tokio::task::spawn_blocking(move || screenshot::capture_screen_region(overlay_labels))
+        .await
+        .map_err(|e| format!("Lỗi tác vụ chụp vùng màn hình: {e}"))
+        .and_then(|inner| inner);
+
+    if hid_window {
+        if let Some(ref win) = main_win {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+        }
+    } else if let Some(ref win) = main_win {
+        let _ = win.set_focus();
+    }
+
+    res
+}
+
+#[tauri::command]
 pub(crate) async fn local_api_get_config(
     state: State<'_, AppState>,
 ) -> Result<local_api::LocalApiConfig, String> {

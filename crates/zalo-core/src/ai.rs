@@ -40,10 +40,10 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::antigravity_acp::{
-    build_antigravity_mcp_system_context_note, parse_antigravity_summary_output,
-    run_antigravity_headless, sanitize_antigravity_effort, validate_antigravity_effort,
-    validate_antigravity_path, AcpPermissionCallback, AntigravityAcpManager,
-    ANTIGRAVITY_SUMMARY_JSON_SCHEMA,
+    build_antigravity_isolated_system_context_note, build_antigravity_mcp_system_context_note,
+    parse_antigravity_summary_output, run_antigravity_headless, sanitize_antigravity_effort,
+    validate_antigravity_effort, validate_antigravity_path, AcpPermissionCallback,
+    AntigravityAcpManager, ANTIGRAVITY_SUMMARY_JSON_SCHEMA,
 };
 pub use crate::antigravity_acp::DEFAULT_ANTIGRAVITY_PATH;
 use crate::chat::MessageDto;
@@ -7449,12 +7449,13 @@ where
             }
         }
     } else if cfg.backend == AiBackend::Antigravity {
-        if let Some(mcp) = mcp_bridge {
-            let ctx_note = build_antigravity_mcp_system_context_note(cfg, mcp);
-            if !ctx_note.is_empty() {
-                system_prompt.push_str("\n\n");
-                system_prompt.push_str(&ctx_note);
-            }
+        let ctx_note = match mcp_bridge {
+            Some(mcp) => build_antigravity_mcp_system_context_note(cfg, mcp),
+            None => build_antigravity_isolated_system_context_note(cfg),
+        };
+        if !ctx_note.is_empty() {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&ctx_note);
         }
     }
 

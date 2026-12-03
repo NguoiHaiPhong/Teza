@@ -1,5 +1,6 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, BarChart3, CalendarClock, Clock, Contact, CornerUpLeft, FileText, Image as ImageIcon, Languages, Link2, Loader2, Mic, Paperclip, Pencil, Plus, Scissors, Search, Send, Smile, Sparkles, Upload, Users, X, Zap } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Languages, Link2, List, ListOrdered, Loader2, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Underline, Undo2, Upload, Users, X, Zap } from "lucide-react";
 import { bridge, isTauri, MAX_ATTACHMENT_BYTES } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
 import type {
@@ -13,6 +14,7 @@ import type {
   PhotoAlbumBundle,
   ShareFileLimitsDto,
   StickerItem,
+  TextStyleSpanDto,
   ThreadMemberDto,
   UploadProgressEntry,
 } from "../types";
@@ -39,6 +41,33 @@ import {
   reconcileCompletedMentions,
   type CompletedMentionSpan,
 } from "../utils/mentions";
+import {
+  adjustStyleSpansForEdit,
+  prepareComposerRichTextSubmit,
+  RICH_TEXT_COLORS,
+  RICH_TEXT_FONT_SIZES,
+  setColorOnRange,
+  setFontSizeOnRange,
+  toggleInlineStyleOnRange,
+  type InlineStyleToken,
+  type ListStyleToken,
+} from "../utils/richText";
+import {
+  RichTextUndoStack,
+  adjustIndentForEditor,
+  clearSelectionOrAllFormatting,
+  getEditorActiveFormatState,
+  handleSmartListBackspace,
+  handleSmartListEnter,
+  toggleListStyleForEditor,
+  typingFormatFromActive,
+  type TypingFormat,
+} from "../utils/wysiwygModel";
+import {
+  RichTextWysiwygEditor,
+  type RichTextEditorHandle,
+  type RichTextSelectionRect,
+} from "./RichTextWysiwygEditor";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import {
   convertRetroShortcutsToEmoji,
@@ -75,6 +104,7 @@ const DraftTranslateUndoChip = lazy(() =>
 );
 
 const RECENT_EMOJIS_KEY = "teza.recentEmojis";
+const RTF_MARKDOWN_KEY = "teza.rtfMarkdownEnabled";
 const MAX_RECENT_EMOJIS = 24;
 const STICKER_QUICK_TAGS = ["Haha", "Hi", "Love", "OK", "Thanks", "Cute"];
 const GIF_QUICK_TAGS = ["Haha", "Love", "OK", "Hi", "Thanks", "Cute", "Cry"];
@@ -132,6 +162,24 @@ function saveRecentEmoji(emoji: string): string[] {
   return next;
 }
 
+function readRtfMarkdownEnabled(): boolean {
+  try {
+    const raw = window.localStorage.getItem(RTF_MARKDOWN_KEY);
+    if (raw === "0" || raw === "false") return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function saveRtfMarkdownEnabled(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(RTF_MARKDOWN_KEY, enabled ? "1" : "0");
+  } catch {
+    // Ignore storage quota errors in restricted webviews.
+  }
+}
+
 export interface DraftTranslateConfig {
   hasDeeplKey: boolean;
   aiEnabled: boolean;
@@ -157,12 +205,18 @@ interface Props {
   onSendGif?: (gif: GifItem) => Promise<unknown>;
   onSendVoice?: (res: VoiceRecordingResult) => Promise<void>;
   onCancelReply: () => void;
-  onSendText: (text: string, mentions?: OutgoingMention[], urgency?: number) => Promise<boolean | void>;
+  onSendText: (
+    text: string,
+    mentions?: OutgoingMention[],
+    urgency?: number,
+    textStyles?: TextStyleSpanDto[],
+  ) => Promise<boolean | void>;
   onSendLink?: (
     text: string,
     preview: LinkPreviewDto,
     mentions?: OutgoingMention[],
     urgency?: number,
+    textStyles?: TextStyleSpanDto[],
   ) => Promise<boolean | void>;
   onSendAttachment?: (
     att: PendingAttachment,
@@ -175,7 +229,7 @@ interface Props {
   onOpenContactCard?: () => void;
   onOpenPoll?: () => void;
   onOpenSchedule?: () => void;
-  onCaptureScreen?: () => void;
+  onCaptureScreen?: (opts?: { hideWindow?: boolean }) => void;
   capturingScreen?: boolean;
   onEditPendingImage?: (attachmentId?: string) => void;
   draftTranslateConfig?: DraftTranslateConfig;
@@ -188,6 +242,7 @@ interface Props {
   globalPasteFallback?: boolean;
   hasBlockingOverlay?: boolean;
   isLocked?: boolean;
+  onRtfExpandedChange?: (open: boolean) => void;
   onError: (err: unknown) => void;
 }
 
@@ -240,6 +295,7 @@ export function Composer({
   globalPasteFallback = false,
   hasBlockingOverlay = false,
   isLocked = false,
+  onRtfExpandedChange,
   onError,
 }: Props) {
   const [draft, setLocalDraft] = useState(controlledDraft ?? "");
@@ -252,7 +308,6 @@ export function Composer({
   const onDraftChangeRef = useRef(onDraftChange);
   onDraftChangeRef.current = onDraftChange;
   const draftTimerRef = useRef<number | null>(null);
-  const lastHeightRef = useRef<number>(0);
 
   const flushDraft = (val: string, targetKey: string | undefined) => {
     if (draftTimerRef.current !== null) {
@@ -269,17 +324,26 @@ export function Composer({
         flushDraft(draftRef.current, prevKey);
       }
       threadKeyRef.current = threadKey;
-      lastHeightRef.current = 0;
-      if (textareaRef.current) {
-        textareaRef.current.style.height = "";
-      }
       const nextDraft = controlledDraft ?? "";
       restoredDraftSeedRef.current = nextDraft || null;
       setLocalDraft(nextDraft);
       setCursorPos(0);
+      setSelectionRange({ start: 0, end: 0 });
+      setSelectionRect(null);
+      setTextStyles([]);
+      setPendingTypingFormat(null);
+      setEditorContextMenu(null);
+      undoStackRef.current.reset();
+      setUndoEpoch((n) => n + 1);
+      setRtfBarOpen(false);
+      setRtfColorOpen(false);
+      setRtfSizeOpen(false);
+      setRtfMiniColorOpen(false);
+      setRtfSelectionDismissed(false);
       setEmojiOpen(false);
       emojiPinnedRef.current = false;
       setActionsMenuOpen(false);
+      setScreenshotMenuOpen(false);
       setMentionDismissedAt(null);
       setCompletedMentions(
         extractCompletedMentionSpans(nextDraft, mentionMembersRef.current),
@@ -299,12 +363,17 @@ export function Composer({
       if (!controlledDraft) {
         restoredDraftSeedRef.current = null;
         setCursorPos(0);
+        setSelectionRange({ start: 0, end: 0 });
+        setTextStyles([]);
         setMentionDismissedAt(null);
         setCompletedMentions([]);
       } else {
         if (!prevVal) {
           restoredDraftSeedRef.current = controlledDraft;
         }
+        setTextStyles((prev) =>
+          prev.length > 0 ? adjustStyleSpansForEdit(prevVal, controlledDraft, prev) : prev,
+        );
         setCompletedMentions((prev) => {
           const reconciled = reconcileCompletedMentions(prev, prevVal, controlledDraft);
           if (reconciled.length > 0 || prevVal) return reconciled;
@@ -330,6 +399,7 @@ export function Composer({
     restoredDraftSeedRef.current = null;
     setLocalDraft(val);
     draftRef.current = val;
+    setTextStyles((prev) => (prev.length > 0 ? adjustStyleSpansForEdit(prevVal, val, prev) : prev));
     setCompletedMentions((prev) => reconcileCompletedMentions(prev, prevVal, val));
     if (draftTimerRef.current !== null) {
       window.clearTimeout(draftTimerRef.current);
@@ -354,6 +424,7 @@ export function Composer({
     onSendSticker ? "sticker" : "emoji",
   );
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
+  const [screenshotMenuOpen, setScreenshotMenuOpen] = useState(false);
   const emojiPinnedRef = useRef(false);
   const emojiHoverOpenTimerRef = useRef<number | null>(null);
   const emojiHoverCloseTimerRef = useRef<number | null>(null);
@@ -361,6 +432,8 @@ export function Composer({
   const buzzGuardUntilRef = useRef<number>(0);
   const actionsMenuRef = useRef<HTMLDivElement | null>(null);
   const actionsButtonRef = useRef<HTMLButtonElement | null>(null);
+  const screenshotMenuRef = useRef<HTMLDivElement | null>(null);
+  const screenshotButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const clearEmojiHoverTimers = () => {
     if (emojiHoverOpenTimerRef.current !== null) {
@@ -392,6 +465,7 @@ export function Composer({
       emojiHoverOpenTimerRef.current = null;
       if (Date.now() < emojiHoverSuppressedUntilRef.current) return;
       setActionsMenuOpen(false);
+      setScreenshotMenuOpen(false);
       if (onSendSticker) {
         setPickerMode((prev) => prev || "sticker");
       }
@@ -465,6 +539,41 @@ export function Composer({
   const [suggestDismissedFor, setSuggestDismissedFor] = useState<string | null>(null);
   const suggestStripRef = useRef<HTMLDivElement | null>(null);
   const [cursorPos, setCursorPos] = useState(0);
+  const [selectionRange, setSelectionRange] = useState<{ start: number; end: number }>({
+    start: 0,
+    end: 0,
+  });
+  const selectionRangeRef = useRef(selectionRange);
+  selectionRangeRef.current = selectionRange;
+  const [textStyles, setTextStyles] = useState<TextStyleSpanDto[]>([]);
+  const textStylesRef = useRef<TextStyleSpanDto[]>(textStyles);
+  textStylesRef.current = textStyles;
+  const [rtfBarOpen, setRtfBarOpen] = useState(false);
+  const [rtfColorOpen, setRtfColorOpen] = useState(false);
+  const [rtfSizeOpen, setRtfSizeOpen] = useState(false);
+  const [rtfMiniColorOpen, setRtfMiniColorOpen] = useState(false);
+  const [textareaFocused, setTextareaFocused] = useState(false);
+  const [rtfSelectionDismissed, setRtfSelectionDismissed] = useState(false);
+  const [isComposing, setIsComposing] = useState(false);
+  const [rtfMdEnabled, setRtfMdEnabled] = useState<boolean>(() => readRtfMarkdownEnabled());
+  const [pendingTypingFormat, setPendingTypingFormat] = useState<TypingFormat | null>(null);
+  const pendingTypingFormatRef = useRef<TypingFormat | null>(null);
+  pendingTypingFormatRef.current = pendingTypingFormat;
+  const [selectionRect, setSelectionRect] = useState<RichTextSelectionRect | null>(null);
+  const [editorContextMenu, setEditorContextMenu] = useState<{
+    x: number;
+    y: number;
+    sel: { start: number; end: number };
+  } | null>(null);
+  const editorContextMenuRef = useRef<HTMLDivElement | null>(null);
+  const undoStackRef = useRef<RichTextUndoStack>(new RichTextUndoStack(80));
+  const [undoEpoch, setUndoEpoch] = useState(0);
+  const rtfColorPopoverRef = useRef<HTMLDivElement | null>(null);
+  const rtfSizePopoverRef = useRef<HTMLDivElement | null>(null);
+  const rtfMiniBarRef = useRef<HTMLDivElement | null>(null);
+  const rtfModalTextareaRef = useRef<RichTextEditorHandle | null>(null);
+  const onRtfExpandedChangeRef = useRef(onRtfExpandedChange);
+  onRtfExpandedChangeRef.current = onRtfExpandedChange;
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
   const [completedMentions, setCompletedMentions] = useState<CompletedMentionSpan[]>(() =>
@@ -479,7 +588,7 @@ export function Composer({
   const emojiButtonRef = useRef<HTMLButtonElement | null>(null);
   const mentionItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const textareaRef = useRef<RichTextEditorHandle | null>(null);
   const prevReplyIdRef = useRef<string | null>(replyTo?.msg_id ?? null);
   const prevFocusSignalRef = useRef<number>(focusSignal);
 
@@ -646,6 +755,10 @@ export function Composer({
     setEmojiOpen(false);
     emojiPinnedRef.current = false;
     setActionsMenuOpen(false);
+    setRtfBarOpen(false);
+    setRtfColorOpen(false);
+    setRtfSizeOpen(false);
+    setRtfMiniColorOpen(false);
   }, [isLocked, resetDraftTranslateState]);
 
   useEffect(() => {
@@ -1027,6 +1140,7 @@ export function Composer({
     }
     setDtUndoOriginalDraft(prevDraft);
     setDtUndoOriginalMentions(completedMentionsRef.current);
+    setTextStyles([]);
     setDraft(nextText);
     setCompletedMentions(
       mergeDraftMentionSpans(
@@ -1104,9 +1218,9 @@ export function Composer({
     if (!shouldFocus) return;
     const rafId = window.requestAnimationFrame(() => {
       const el = textareaRef.current;
-      if (!el || el.disabled) return;
+      if (!el || isLocked) return;
       el.focus();
-      const len = el.value.length;
+      const len = draftRef.current.length;
       el.setSelectionRange(len, len);
       setCursorPos(len);
     });
@@ -1172,6 +1286,83 @@ export function Composer({
       window.removeEventListener("keydown", onWindowKeyDown, true);
     };
   }, [actionsMenuOpen, isLocked]);
+
+  useEffect(() => {
+    if (isLocked) {
+      setScreenshotMenuOpen(false);
+    }
+  }, [isLocked]);
+
+  useEffect(() => {
+    if (!screenshotMenuOpen || isLocked) return;
+    const onOutsidePointer = (event: MouseEvent | PointerEvent) => {
+      const target = event.target instanceof Node ? event.target : null;
+      if (!target) return;
+      if (screenshotMenuRef.current?.contains(target)) return;
+      if (screenshotButtonRef.current?.contains(target)) return;
+      setScreenshotMenuOpen(false);
+    };
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        !isImeComposingEvent(event)
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        setScreenshotMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onOutsidePointer, true);
+    window.addEventListener("mousedown", onOutsidePointer, true);
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onOutsidePointer, true);
+      window.removeEventListener("mousedown", onOutsidePointer, true);
+      window.removeEventListener("keydown", onWindowKeyDown, true);
+    };
+  }, [screenshotMenuOpen, isLocked]);
+
+  useEffect(() => {
+    if (!rtfColorOpen && !rtfSizeOpen && !rtfMiniColorOpen) return;
+    const onOutsidePointer = (event: MouseEvent | PointerEvent) => {
+      const target = event.target instanceof Node ? event.target : null;
+      if (!target) return;
+      if (rtfColorPopoverRef.current?.contains(target)) return;
+      if (rtfSizePopoverRef.current?.contains(target)) return;
+      if (rtfMiniBarRef.current?.contains(target)) return;
+      setRtfColorOpen(false);
+      setRtfSizeOpen(false);
+      setRtfMiniColorOpen(false);
+    };
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        !isImeComposingEvent(event)
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        setRtfColorOpen(false);
+        setRtfSizeOpen(false);
+        setRtfMiniColorOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onOutsidePointer, true);
+    window.addEventListener("mousedown", onOutsidePointer, true);
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onOutsidePointer, true);
+      window.removeEventListener("mousedown", onOutsidePointer, true);
+      window.removeEventListener("keydown", onWindowKeyDown, true);
+    };
+  }, [rtfColorOpen, rtfSizeOpen, rtfMiniColorOpen]);
+
+  useEffect(() => {
+    if (selectionRange.end <= selectionRange.start && rtfMiniColorOpen) {
+      setRtfMiniColorOpen(false);
+    }
+  }, [selectionRange.start, selectionRange.end, rtfMiniColorOpen]);
 
   useEffect(() => {
     if (!emojiOpen || pickerMode !== "sticker" || stickers !== null || !onSendSticker) return;
@@ -1366,20 +1557,60 @@ export function Composer({
     void onSendAttachment(att, "");
   };
 
+  const rtfModalVisible = Boolean(!voiceRecorderOpen && !isLocked && rtfBarOpen);
+  const getActiveTextareaEl = () =>
+    rtfModalVisible ? (rtfModalTextareaRef.current ?? textareaRef.current) : textareaRef.current;
+
+  useEffect(() => {
+    onRtfExpandedChangeRef.current?.(rtfModalVisible);
+    return () => {
+      if (rtfModalVisible) {
+        onRtfExpandedChangeRef.current?.(false);
+      }
+    };
+  }, [rtfModalVisible]);
+
+  const prevRtfModalVisibleRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = prevRtfModalVisibleRef.current;
+    prevRtfModalVisibleRef.current = rtfModalVisible;
+    if (rtfModalVisible && !wasOpen) {
+      const sel = selectionRangeRef.current;
+      const rafId = window.requestAnimationFrame(() => {
+        const el = rtfModalTextareaRef.current;
+        if (!el || isLocked) return;
+        el.focus();
+        const max = draftRef.current.length;
+        el.setSelectionRange(Math.min(sel.start, max), Math.min(sel.end, max));
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+    if (!rtfModalVisible && wasOpen && !isLocked && !voiceRecorderOpen) {
+      const sel = selectionRangeRef.current;
+      const rafId = window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el || isLocked) return;
+        el.focus();
+        const max = draftRef.current.length;
+        el.setSelectionRange(Math.min(sel.start, max), Math.min(sel.end, max));
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+  }, [rtfModalVisible, isLocked, voiceRecorderOpen]);
+
   const insertEmojiAtCaret = (emoji: string) => {
-    const input = textareaRef.current;
-    const rawStart =
-      input && typeof input.selectionStart === "number" ? input.selectionStart : Math.min(cursorPos, draft.length);
-    const rawEnd = input && typeof input.selectionEnd === "number" ? input.selectionEnd : rawStart;
-    const safeStart = Math.max(0, Math.min(rawStart, draft.length));
-    const safeEnd = Math.max(safeStart, Math.min(rawEnd, draft.length));
+    const input = getActiveTextareaEl();
+    const liveSel = input ? input.getSelectionRange() : { start: Math.min(cursorPos, draft.length), end: Math.min(cursorPos, draft.length) };
+    const safeStart = Math.max(0, Math.min(liveSel.start, draft.length));
+    const safeEnd = Math.max(safeStart, Math.min(liveSel.end, draft.length));
     const nextText = `${draft.slice(0, safeStart)}${emoji}${draft.slice(safeEnd)}`;
     const nextCursor = safeStart + emoji.length;
     setDraft(nextText);
     setCursorPos(nextCursor);
+    setSelectionRange({ start: nextCursor, end: nextCursor });
     setRecentEmojis(saveRecentEmoji(emoji));
     requestAnimationFrame(() => {
-      const el = textareaRef.current;
+      const el = getActiveTextareaEl();
       if (el) {
         el.focus();
         el.setSelectionRange(nextCursor, nextCursor);
@@ -1556,7 +1787,8 @@ export function Composer({
       const target = event.target instanceof Node ? event.target : null;
       if (!target) return;
       if (mentionListboxRef.current?.contains(target)) return;
-      if (textareaRef.current?.contains(target)) return;
+      if (textareaRef.current?.containsNode(target)) return;
+      if (rtfModalTextareaRef.current?.containsNode(target)) return;
       setMentionDismissedAt(startAt);
     };
     const onWindowKeyDown = (event: KeyboardEvent) => {
@@ -1591,10 +1823,583 @@ export function Composer({
     activeEl?.scrollIntoView({ block: "nearest" });
   }, [safeMentionIndex, mentionMatch, mentionMatches.length]);
 
-  const syncCursorFromEl = (el: HTMLTextAreaElement) => {
-    const pos = typeof el.selectionStart === "number" ? el.selectionStart : el.value.length;
-    setCursorPos(pos);
+  const syncCursorFromEl = (el: RichTextEditorHandle) => {
+    const { start, end } = el.getSelectionRange();
+    setCursorPos(start);
+    setSelectionRange((prev) => {
+      if (prev.start === start && prev.end === end) return prev;
+      setRtfSelectionDismissed(false);
+      return { start, end };
+    });
   };
+
+  const getLiveSelectionRange = (): { start: number; end: number } => {
+    const el = getActiveTextareaEl();
+    if (el) {
+      return el.getSelectionRange();
+    }
+    return {
+      start: Math.min(selectionRange.start, selectionRange.end),
+      end: Math.max(selectionRange.start, selectionRange.end),
+    };
+  };
+
+  const refocusTextareaPreservingSelection = (sel: { start: number; end: number }) => {
+    requestAnimationFrame(() => {
+      const el = getActiveTextareaEl();
+      if (el) {
+        el.focus();
+        const max = draftRef.current.length;
+        el.setSelectionRange(Math.min(sel.start, max), Math.min(sel.end, max));
+      }
+    });
+  };
+
+  const commitRichEdit = useCallback(
+    (
+      nextText: string,
+      nextStyles: TextStyleSpanDto[],
+      nextSel: { start: number; end: number },
+      opts?: { forceUndoBarrier?: boolean; recordUndo?: boolean; clearPendingTyping?: boolean },
+    ) => {
+      const prevText = draftRef.current;
+      const prevStyles = textStylesRef.current;
+      const prevSel = selectionRangeRef.current;
+
+      if (opts?.recordUndo !== false) {
+        undoStackRef.current.record(
+          {
+            text: prevText,
+            styles: prevStyles,
+            selStart: prevSel.start,
+            selEnd: prevSel.end,
+          },
+          Boolean(opts?.forceUndoBarrier),
+        );
+        setUndoEpoch((n) => n + 1);
+      }
+
+      restoredDraftSeedRef.current = null;
+      setLocalDraft(nextText);
+      draftRef.current = nextText;
+      setTextStyles(nextStyles);
+      textStylesRef.current = nextStyles;
+      setCompletedMentions((prev) => reconcileCompletedMentions(prev, prevText, nextText));
+      setCursorPos(nextSel.start);
+      setSelectionRange(nextSel);
+      if (nextSel.end <= nextSel.start) {
+        setSelectionRect(null);
+      }
+      if (opts?.clearPendingTyping) {
+        setPendingTypingFormat(null);
+      }
+
+      if (draftTimerRef.current !== null) {
+        window.clearTimeout(draftTimerRef.current);
+        draftTimerRef.current = null;
+      }
+      if (onDraftChangeRef.current) {
+        if (!nextText) {
+          onDraftChangeRef.current(nextText, threadKeyRef.current);
+        } else {
+          const scheduledKey = threadKeyRef.current;
+          draftTimerRef.current = window.setTimeout(() => {
+            draftTimerRef.current = null;
+            onDraftChangeRef.current?.(nextText, scheduledKey);
+          }, 700);
+        }
+      }
+      if (nextText.trim().length > 0 && onTypingActivity) {
+        const now = Date.now();
+        if (now - lastTypingSentRef.current >= 4000) {
+          lastTypingSentRef.current = now;
+          onTypingActivity();
+        }
+      }
+    },
+    [onTypingActivity],
+  );
+
+  const handleRichUndo = useCallback(() => {
+    if (isLocked) return;
+    const prevSel = getLiveSelectionRange();
+    const restored = undoStackRef.current.undo({
+      text: draftRef.current,
+      styles: textStylesRef.current,
+      selStart: prevSel.start,
+      selEnd: prevSel.end,
+    });
+    if (!restored) return;
+    setUndoEpoch((n) => n + 1);
+    commitRichEdit(
+      restored.text,
+      restored.styles,
+      { start: restored.selStart, end: restored.selEnd },
+      { recordUndo: false, clearPendingTyping: true },
+    );
+    refocusTextareaPreservingSelection({ start: restored.selStart, end: restored.selEnd });
+  }, [commitRichEdit, isLocked]);
+
+  const handleRichRedo = useCallback(() => {
+    if (isLocked) return;
+    const prevSel = getLiveSelectionRange();
+    const restored = undoStackRef.current.redo({
+      text: draftRef.current,
+      styles: textStylesRef.current,
+      selStart: prevSel.start,
+      selEnd: prevSel.end,
+    });
+    if (!restored) return;
+    setUndoEpoch((n) => n + 1);
+    commitRichEdit(
+      restored.text,
+      restored.styles,
+      { start: restored.selStart, end: restored.selEnd },
+      { recordUndo: false, clearPendingTyping: true },
+    );
+    refocusTextareaPreservingSelection({ start: restored.selStart, end: restored.selEnd });
+  }, [commitRichEdit, isLocked]);
+
+  const canRichUndo = useMemo(() => {
+    void undoEpoch;
+    return undoStackRef.current.canUndo();
+  }, [undoEpoch]);
+
+  const canRichRedo = useMemo(() => {
+    void undoEpoch;
+    return undoStackRef.current.canRedo();
+  }, [undoEpoch]);
+
+  const handleEditorSelectionChange = useCallback(
+    (sel: { start: number; end: number }, rect: RichTextSelectionRect | null) => {
+      setCursorPos(sel.start);
+      setSelectionRect(rect);
+      setSelectionRange((prev) => {
+        if (prev.start === sel.start && prev.end === sel.end) return prev;
+        setRtfSelectionDismissed(false);
+        setPendingTypingFormat(null);
+        return sel;
+      });
+    },
+    [],
+  );
+
+  const getCurrentBaseTypingFormat = (sel: { start: number; end: number }): TypingFormat => {
+    if (sel.start === sel.end && pendingTypingFormatRef.current) {
+      return { ...pendingTypingFormatRef.current };
+    }
+    const base = getEditorActiveFormatState(draftRef.current, textStylesRef.current, sel.start, sel.end);
+    return typingFormatFromActive(base);
+  };
+
+  const applyInlineToggle = (token: InlineStyleToken, overrideSel?: { start: number; end: number }) => {
+    if (isLocked) return;
+    const text = draftRef.current;
+    const sel = overrideSel ?? getLiveSelectionRange();
+    if (sel.end > sel.start && text.length > 0) {
+      const nextStyles = toggleInlineStyleOnRange(text, textStylesRef.current, sel.start, sel.end, token);
+      commitRichEdit(text, nextStyles, sel, { forceUndoBarrier: true, clearPendingTyping: true });
+      refocusTextareaPreservingSelection(sel);
+      return;
+    }
+    // Collapsed cursor (including empty composer): toggle live typing style just like Telegram / Word.
+    const nextFmt = getCurrentBaseTypingFormat(sel);
+    if (token === "b") nextFmt.bold = !nextFmt.bold;
+    if (token === "i") nextFmt.italic = !nextFmt.italic;
+    if (token === "u") nextFmt.underline = !nextFmt.underline;
+    if (token === "s") nextFmt.strike = !nextFmt.strike;
+    setPendingTypingFormat(nextFmt);
+    refocusTextareaPreservingSelection(sel);
+  };
+
+  const applyTextColor = (hex: string | null, overrideSel?: { start: number; end: number }) => {
+    if (isLocked) return;
+    const text = draftRef.current;
+    setRtfColorOpen(false);
+    setRtfMiniColorOpen(false);
+    const sel = overrideSel ?? getLiveSelectionRange();
+    if (sel.end > sel.start && text.length > 0) {
+      const nextStyles = setColorOnRange(text, textStylesRef.current, sel.start, sel.end, hex);
+      commitRichEdit(text, nextStyles, sel, { forceUndoBarrier: true, clearPendingTyping: true });
+      refocusTextareaPreservingSelection(sel);
+      return;
+    }
+    const nextFmt = getCurrentBaseTypingFormat(sel);
+    nextFmt.color = hex;
+    setPendingTypingFormat(nextFmt);
+    refocusTextareaPreservingSelection(sel);
+  };
+
+  const applyFontSize = (px: number | null, overrideSel?: { start: number; end: number }) => {
+    if (isLocked) return;
+    const text = draftRef.current;
+    setRtfSizeOpen(false);
+    const sel = overrideSel ?? getLiveSelectionRange();
+    if (sel.end > sel.start && text.length > 0) {
+      const nextStyles = setFontSizeOnRange(text, textStylesRef.current, sel.start, sel.end, px);
+      commitRichEdit(text, nextStyles, sel, { forceUndoBarrier: true, clearPendingTyping: true });
+      refocusTextareaPreservingSelection(sel);
+      return;
+    }
+    const nextFmt = getCurrentBaseTypingFormat(sel);
+    nextFmt.fontSize = px;
+    setPendingTypingFormat(nextFmt);
+    refocusTextareaPreservingSelection(sel);
+  };
+
+  const applyListToggle = (listToken: ListStyleToken, overrideSel?: { start: number; end: number }) => {
+    if (isLocked) return;
+    const text = draftRef.current;
+    const sel = overrideSel ?? getLiveSelectionRange();
+    const nextStyles = toggleListStyleForEditor(text, textStylesRef.current, sel.start, sel.end, listToken);
+    commitRichEdit(text, nextStyles, sel, { forceUndoBarrier: true });
+    refocusTextareaPreservingSelection(sel);
+  };
+
+  const applyIndentDelta = (delta: 1 | -1, overrideSel?: { start: number; end: number }) => {
+    if (isLocked) return;
+    const text = draftRef.current;
+    const sel = overrideSel ?? getLiveSelectionRange();
+    const nextStyles = adjustIndentForEditor(text, textStylesRef.current, sel.start, sel.end, delta);
+    commitRichEdit(text, nextStyles, sel, { forceUndoBarrier: true });
+    refocusTextareaPreservingSelection(sel);
+  };
+
+  const applyClearFormatting = (overrideSel?: { start: number; end: number }) => {
+    if (isLocked) return;
+    const text = draftRef.current;
+    setRtfColorOpen(false);
+    setRtfSizeOpen(false);
+    setRtfMiniColorOpen(false);
+    const sel = overrideSel ?? getLiveSelectionRange();
+    const nextStyles = clearSelectionOrAllFormatting(text, textStylesRef.current, sel.start, sel.end);
+    commitRichEdit(text, nextStyles, sel, { forceUndoBarrier: true });
+    setPendingTypingFormat({
+      bold: false,
+      italic: false,
+      underline: false,
+      strike: false,
+      color: null,
+      fontSize: null,
+    });
+    refocusTextareaPreservingSelection(sel);
+  };
+
+  const toggleRtfMarkdown = () => {
+    setRtfMdEnabled((prev) => {
+      const next = !prev;
+      saveRtfMarkdownEnabled(next);
+      return next;
+    });
+  };
+
+  const activeFormat = useMemo(() => {
+    const base = getEditorActiveFormatState(draft, textStyles, selectionRange.start, selectionRange.end);
+    if (selectionRange.start === selectionRange.end && pendingTypingFormat) {
+      return {
+        ...base,
+        bold: pendingTypingFormat.bold,
+        italic: pendingTypingFormat.italic,
+        underline: pendingTypingFormat.underline,
+        strike: pendingTypingFormat.strike,
+        color: pendingTypingFormat.color,
+        fontSize: pendingTypingFormat.fontSize,
+      };
+    }
+    return base;
+  }, [draft, textStyles, selectionRange.start, selectionRange.end, pendingTypingFormat]);
+
+  const activeFontSizeOption = useMemo(() => {
+    if (activeFormat.fontSize === null) {
+      return RICH_TEXT_FONT_SIZES.find((o) => o.px === null) ?? RICH_TEXT_FONT_SIZES[1];
+    }
+    return (
+      RICH_TEXT_FONT_SIZES.find((o) => o.wirePx === activeFormat.fontSize) ??
+      RICH_TEXT_FONT_SIZES.reduce((best, opt) =>
+        Math.abs(opt.wirePx - activeFormat.fontSize!) < Math.abs(best.wirePx - activeFormat.fontSize!)
+          ? opt
+          : best,
+      )
+    );
+  }, [activeFormat.fontSize]);
+
+  useEffect(() => {
+    if (!editorContextMenu) return;
+    const onOutsidePointer = (event: MouseEvent | PointerEvent) => {
+      const target = event.target instanceof Node ? event.target : null;
+      if (target && editorContextMenuRef.current?.contains(target)) return;
+      setEditorContextMenu(null);
+    };
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setEditorContextMenu(null);
+      }
+    };
+    window.addEventListener("pointerdown", onOutsidePointer, true);
+    window.addEventListener("mousedown", onOutsidePointer, true);
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onOutsidePointer, true);
+      window.removeEventListener("mousedown", onOutsidePointer, true);
+      window.removeEventListener("keydown", onWindowKeyDown, true);
+    };
+  }, [editorContextMenu]);
+
+  const handleRichKeyDown = (
+    e: React.KeyboardEvent<HTMLDivElement>,
+    mode: "inline" | "modal",
+  ) => {
+    const composingNow = isComposingRef.current || isImeComposingEvent(e);
+    if (composingNow) {
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !isLocked) {
+      const keyLower = e.key.toLowerCase();
+      if (!e.shiftKey && (keyLower === "z" || e.code === "KeyZ")) {
+        e.preventDefault();
+        handleRichUndo();
+        return;
+      }
+      if (
+        (!e.shiftKey && (keyLower === "y" || e.code === "KeyY")) ||
+        (e.shiftKey && (keyLower === "z" || e.code === "KeyZ"))
+      ) {
+        e.preventDefault();
+        handleRichRedo();
+        return;
+      }
+      if (!e.shiftKey && (keyLower === "b" || e.code === "KeyB")) {
+        e.preventDefault();
+        applyInlineToggle("b");
+        return;
+      }
+      if (!e.shiftKey && (keyLower === "i" || e.code === "KeyI")) {
+        e.preventDefault();
+        applyInlineToggle("i");
+        return;
+      }
+      if (!e.shiftKey && (keyLower === "u" || e.code === "KeyU")) {
+        e.preventDefault();
+        applyInlineToggle("u");
+        return;
+      }
+      if (e.shiftKey && (keyLower === "x" || e.code === "KeyX")) {
+        e.preventDefault();
+        applyInlineToggle("s");
+        return;
+      }
+      if (e.shiftKey && (e.key === "8" || e.key === "*" || e.code === "Digit8")) {
+        e.preventDefault();
+        applyListToggle("lst_1");
+        return;
+      }
+      if (e.shiftKey && (e.key === "7" || e.key === "&" || e.code === "Digit7")) {
+        e.preventDefault();
+        applyListToggle("lst_2");
+        return;
+      }
+      if (mode === "modal" && e.key === "Enter") {
+        e.preventDefault();
+        void handleSubmit();
+        return;
+      }
+    }
+
+    if (mentionMatches.length > 0 && mentionMatch) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setMentionIndex(
+          ((safeMentionIndex >= 0 ? safeMentionIndex : 0) + 1) % mentionMatches.length,
+        );
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setMentionIndex(
+          ((safeMentionIndex >= 0 ? safeMentionIndex : 0) - 1 + mentionMatches.length) %
+            mentionMatches.length,
+        );
+        return;
+      }
+      if (
+        e.key === "Tab" ||
+        (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey)
+      ) {
+        e.preventDefault();
+        insertMention(mentionMatches[safeMentionIndex] ?? mentionMatches[0]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setMentionDismissedAt(mentionMatch.start);
+        return;
+      }
+    }
+
+    if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (mode === "modal" || activeFormat.listType !== null || activeFormat.indentLevel > 0) {
+        e.preventDefault();
+        applyIndentDelta(e.shiftKey ? -1 : 1);
+        return;
+      }
+    }
+
+    if (e.key === "Backspace" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const sel = getLiveSelectionRange();
+      const bs = handleSmartListBackspace(draftRef.current, textStylesRef.current, sel.start, sel.end);
+      if (bs.handled) {
+        e.preventDefault();
+        commitRichEdit(bs.text, bs.styles, { start: bs.cursor, end: bs.cursor }, { forceUndoBarrier: true });
+        refocusTextareaPreservingSelection({ start: bs.cursor, end: bs.cursor });
+        return;
+      }
+    }
+
+    if (e.key === "Escape") {
+      if (editorContextMenu) {
+        e.preventDefault();
+        e.stopPropagation();
+        setEditorContextMenu(null);
+        return;
+      }
+      if (mode === "modal") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.nativeEvent.stopPropagation();
+        if (rtfColorOpen || rtfSizeOpen) {
+          setRtfColorOpen(false);
+          setRtfSizeOpen(false);
+        } else {
+          setRtfBarOpen(false);
+        }
+        return;
+      }
+      if (showFloatingSelectionBar) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.nativeEvent.stopPropagation();
+        if (rtfMiniColorOpen) {
+          setRtfMiniColorOpen(false);
+        } else {
+          setRtfSelectionDismissed(true);
+        }
+        return;
+      }
+      if (visibleSuggestedStickers.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSuggestDismissedFor(activeSuggestQuery);
+        return;
+      }
+      if (draftTranslateOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.nativeEvent.stopPropagation();
+        resetDraftTranslateState();
+        return;
+      }
+    }
+
+    if (e.key === "Enter") {
+      if (mode === "inline") {
+        const shouldSubmit = sendOnEnter
+          ? !e.shiftKey && !e.ctrlKey && !e.metaKey
+          : e.ctrlKey || e.metaKey;
+        if (shouldSubmit) {
+          e.preventDefault();
+          closeEmojiPicker();
+          void handleSubmit();
+          return;
+        }
+      }
+      // Explicit deterministic newline / smart-list continuation so WebView2 never inserts bogus nested divs.
+      e.preventDefault();
+      const sel = getLiveSelectionRange();
+      const curText = draftRef.current;
+      const curStyles = textStylesRef.current;
+      const listRes = handleSmartListEnter(curText, curStyles, sel.start, sel.end);
+      if (listRes.handled) {
+        commitRichEdit(
+          listRes.text,
+          listRes.styles,
+          { start: listRes.cursor, end: listRes.cursor },
+          { forceUndoBarrier: true },
+        );
+        refocusTextareaPreservingSelection({ start: listRes.cursor, end: listRes.cursor });
+        return;
+      }
+      const nextText = `${curText.slice(0, sel.start)}\n${curText.slice(sel.end)}`;
+      const nextStyles = adjustStyleSpansForEdit(curText, nextText, curStyles);
+      const nextCursor = sel.start + 1;
+      commitRichEdit(
+        nextText,
+        nextStyles,
+        { start: nextCursor, end: nextCursor },
+        { forceUndoBarrier: true },
+      );
+      refocusTextareaPreservingSelection({ start: nextCursor, end: nextCursor });
+    }
+  };
+
+  const showFloatingSelectionBar = Boolean(
+    textareaFocused &&
+      !rtfSelectionDismissed &&
+      !editorContextMenu &&
+      !isLocked &&
+      !voiceRecorderOpen &&
+      !rtfBarOpen &&
+      !mentionOpen &&
+      !emojiOpen &&
+      !isComposing &&
+      !isComposingRef.current &&
+      selectionRange.end > selectionRange.start &&
+      draft.slice(selectionRange.start, selectionRange.end).trim().length > 0,
+  );
+
+  useEffect(() => {
+    if (!showFloatingSelectionBar) return;
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        !isImeComposingEvent(event)
+      ) {
+        if (rtfMiniColorOpen) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setRtfMiniColorOpen(false);
+        setRtfSelectionDismissed(true);
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onWindowKeyDown, true);
+    };
+  }, [showFloatingSelectionBar, rtfMiniColorOpen]);
+
+  useEffect(() => {
+    if (!rtfModalVisible) return;
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        !isImeComposingEvent(event)
+      ) {
+        if (mentionOpen || rtfColorOpen || rtfSizeOpen) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setRtfBarOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onWindowKeyDown);
+    };
+  }, [rtfModalVisible, mentionOpen, rtfColorOpen, rtfSizeOpen]);
 
   const insertMention = (member: ThreadMemberDto) => {
     if (!mentionMatch) return;
@@ -1621,58 +2426,13 @@ export function Composer({
       },
     ]);
     requestAnimationFrame(() => {
-      const el = textareaRef.current;
+      const el = getActiveTextareaEl();
       if (el) {
         el.focus();
         el.setSelectionRange(nextCursor, nextCursor);
       }
     });
   };
-
-  const syncTextareaHeight = (forceMeasure = false) => {
-    const el = textareaRef.current;
-    if (!el) return;
-    const val = el.value;
-    if (!val) {
-      if (lastHeightRef.current !== 0 || el.style.height !== "") {
-        el.style.height = "";
-        lastHeightRef.current = 0;
-      }
-      return;
-    }
-    if (!forceMeasure && lastHeightRef.current === 0 && !val.includes("\n") && val.length < 28) {
-      if (el.style.height !== "") {
-        el.style.height = "";
-      }
-      return;
-    }
-    el.style.height = "auto";
-    const nextH = Math.min(el.scrollHeight, 140);
-    if (nextH !== lastHeightRef.current) {
-      el.style.height = `${nextH}px`;
-      lastHeightRef.current = nextH;
-    } else if (lastHeightRef.current > 0) {
-      el.style.height = `${lastHeightRef.current}px`;
-    }
-  };
-
-  useLayoutEffect(() => {
-    syncTextareaHeight();
-  }, [draft, placeholder, pendingAttachments.length]);
-
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    let lastWidth = el.clientWidth;
-    const ro = new ResizeObserver(() => {
-      const nextWidth = el.clientWidth;
-      if (nextWidth === lastWidth) return;
-      lastWidth = nextWidth;
-      syncTextareaHeight(true);
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
 
   const attachRawFiles = (files: File[]) => {
     if (!onAddPendingAttachments || !onSendAttachment || files.length === 0) return;
@@ -1910,6 +2670,7 @@ export function Composer({
   const handleSubmit = async () => {
     const submitThreadKey = threadKeyRef.current;
     if (hasPendingAttachments && onSendAttachment) {
+      setRtfBarOpen(false);
       await sendPendingAttachmentsWithCaption(draft, submitThreadKey);
       return;
     }
@@ -1920,17 +2681,35 @@ export function Composer({
     emojiHoverSuppressedUntilRef.current = Date.now() + 450;
     setSending(true);
     const rawText = draft;
+    const rawStyles = textStylesRef.current;
     const activeUrgency = urgency;
     const activePreview = !replyTo ? linkPreview : null;
-    const convertedText = emojiStyle === "retro" ? convertRetroShortcutsToEmoji(rawText) : rawText;
-    const { text: finalText, mentions: outgoingMentions } = buildOutgoingMentions(
-      convertedText,
-      mentionMembers,
+    const prepared = prepareComposerRichTextSubmit({
+      rawText,
+      rawStyles,
       completedMentions,
-      { allowAll: mentionMembers.some(isMentionAllMember) },
-    );
+      mentionMembers,
+      mentionOptions: { allowAll: mentionMembers.some(isMentionAllMember) },
+      convertRetro: emojiStyle === "retro",
+      convertMarkdown: rtfMdEnabled,
+    });
+    const finalText = prepared.text || rawText.trim();
+    const outgoingMentions = prepared.mentions;
+    const outgoingStyles = prepared.styles;
     setDraft("");
+    setTextStyles([]);
+    setPendingTypingFormat(null);
+    setSelectionRect(null);
+    setEditorContextMenu(null);
+    undoStackRef.current.reset();
+    setUndoEpoch((n) => n + 1);
     setCursorPos(0);
+    setSelectionRange({ start: 0, end: 0 });
+    setRtfBarOpen(false);
+    setRtfColorOpen(false);
+    setRtfSizeOpen(false);
+    setRtfMiniColorOpen(false);
+    setRtfSelectionDismissed(false);
     setMentionDismissedAt(null);
     setCompletedMentions([]);
     setDtUndoOriginalDraft(null);
@@ -1945,23 +2724,27 @@ export function Composer({
       const ok =
         activePreview && onSendLink
           ? await onSendLink(
-              finalText || convertedText,
+              finalText,
               activePreview,
               outgoingMentions.length > 0 ? outgoingMentions : undefined,
               activeUrgency || undefined,
+              outgoingStyles.length > 0 ? outgoingStyles : undefined,
             )
           : await onSendText(
-              finalText || convertedText,
+              finalText,
               outgoingMentions.length > 0 ? outgoingMentions : undefined,
               activeUrgency || undefined,
+              outgoingStyles.length > 0 ? outgoingStyles : undefined,
             );
       if (ok === false && threadKeyRef.current === submitThreadKey) {
         setDraft((cur) => (cur ? cur : rawText));
+        setTextStyles((cur) => (cur.length > 0 ? cur : rawStyles));
         setUrgency(activeUrgency);
       }
     } catch {
       if (threadKeyRef.current === submitThreadKey) {
         setDraft((cur) => (cur ? cur : rawText));
+        setTextStyles((cur) => (cur.length > 0 ? cur : rawStyles));
         setUrgency(activeUrgency);
       }
     } finally {
@@ -1969,12 +2752,71 @@ export function Composer({
     }
   };
 
+  type UtilityItemKey =
+    | "attach"
+    | "voice"
+    | "rtf"
+    | "reminder"
+    | "contactCard"
+    | "poll"
+    | "schedule";
   const utilityItems: Array<{
-    key: "reminder" | "contactCard" | "poll" | "schedule";
+    key: UtilityItemKey;
     label: string;
+    title?: string;
     onClick: () => void;
-    icon: "reminder" | "contactCard" | "poll" | "schedule";
+    icon: UtilityItemKey;
+    disabled?: boolean;
+    active?: boolean;
+    preserveSelection?: boolean;
   }> = [];
+  if (onSendAttachment && onAddPendingAttachments) {
+    utilityItems.push({
+      key: "attach",
+      label: t("composerAttachMenuLabel"),
+      title: t("composerAttachTitleDynamic", {
+        limit: formatFileSizeLimit(effectiveLimits.max_bytes),
+      }),
+      onClick: () => {
+        closeEmojiPicker();
+        void handleAttachClick();
+      },
+      icon: "attach",
+    });
+  }
+  if (onSendVoice && !isLocked) {
+    utilityItems.push({
+      key: "voice",
+      label: t("composerVoiceRecordTitle"),
+      onClick: () => {
+        closeEmojiPicker();
+        resetDraftTranslateState();
+        setVoiceRecorderOpen(true);
+      },
+      icon: "voice",
+      disabled: isLocked || sending || voiceRecorderOpen,
+    });
+  }
+  if (!isLocked) {
+    utilityItems.push({
+      key: "rtf",
+      label: t("rtfToolbarToggleTitle"),
+      onClick: () => {
+        closeEmojiPicker();
+        setRtfColorOpen(false);
+        setRtfSizeOpen(false);
+        setRtfMiniColorOpen(false);
+        if (!rtfBarOpen && textareaRef.current) {
+          syncCursorFromEl(textareaRef.current);
+        }
+        setRtfBarOpen((v) => !v);
+      },
+      icon: "rtf",
+      disabled: voiceRecorderOpen,
+      active: rtfBarOpen || textStyles.length > 0,
+      preserveSelection: true,
+    });
+  }
   if (onOpenReminder) {
     utilityItems.push({
       key: "reminder",
@@ -2007,11 +2849,114 @@ export function Composer({
       icon: "schedule",
     });
   }
+  const renderUtilityIcon = (icon: UtilityItemKey, size: "menu" | "toolbar") => {
+    const cls = size === "menu" ? "h-4 w-4 shrink-0" : "h-5 w-5";
+    const iconStyle = size === "menu" ? { color: "var(--accent)" } : undefined;
+    switch (icon) {
+      case "attach":
+        return <Paperclip className={cls} style={iconStyle} />;
+      case "voice":
+        return <Mic className={cls} style={iconStyle} />;
+      case "rtf":
+        return (
+          <span
+            className={
+              size === "menu"
+                ? "inline-flex h-4 w-4 shrink-0 items-center justify-center text-[11px] font-bold leading-none tracking-tight"
+                : "inline-flex h-5 w-5 items-center justify-center text-[13px] font-bold leading-none tracking-tight"
+            }
+            style={iconStyle}
+          >
+            Aa
+          </span>
+        );
+      case "reminder":
+        return <CalendarClock className={cls} style={iconStyle} />;
+      case "contactCard":
+        return <Contact className={cls} style={iconStyle} />;
+      case "poll":
+        return <BarChart3 className={cls} style={iconStyle} />;
+      case "schedule":
+        return <Clock className={cls} style={iconStyle} />;
+    }
+  };
+  const hasActiveRtfIndicator = Boolean(!isLocked && (rtfBarOpen || textStyles.length > 0));
   const utilitiesTooltip =
     utilityItems.length > 0
       ? utilityItems.map((item) => item.label).join(" · ")
       : t("composerUtilitiesMenuTitle");
   const showSendAction = Boolean(draft.trim()) || hasPendingAttachments || sending;
+
+  const renderMentionListbox = (positionClass: string) => (
+    <div
+      ref={mentionListboxRef}
+      data-teza-floating-popup="true"
+      id={mentionListboxId}
+      role="listbox"
+      aria-label={t("mentionMembersHeader")}
+      className={positionClass}
+      style={{ background: "var(--bg-panel-solid)", border: "1px solid var(--border-subtle)" }}
+    >
+      <div
+        className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider"
+        style={{ color: "var(--text-secondary)" }}
+      >
+        {t("mentionMembersHeader")}
+      </div>
+      {mentionMatches.map((m, idx) => {
+        const isAll = isMentionAllMember(m);
+        const showRole = Boolean(m.role && m.role !== "Thành viên");
+        return (
+          <button
+            key={m.id || `${m.name}-${idx}`}
+            id={`${mentionListboxId}-opt-${idx}`}
+            ref={(el) => {
+              mentionItemRefs.current[idx] = el;
+            }}
+            type="button"
+            role="option"
+            aria-selected={idx === safeMentionIndex}
+            onMouseEnter={() => setMentionIndex(idx)}
+            onMouseDown={(e) => {
+              if (e.button !== 0) return;
+              e.preventDefault();
+              if (isComposingRef.current) {
+                isComposingRef.current = false;
+                getActiveTextareaEl()?.blur();
+              }
+              insertMention(m);
+            }}
+            className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition"
+            style={{
+              background: idx === safeMentionIndex ? "var(--bg-hover)" : "transparent",
+            }}
+          >
+            {isAll ? (
+              <div
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full"
+                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+              >
+                <Users className="h-3.5 w-3.5" />
+              </div>
+            ) : (
+              <ThreadAvatar avatar={m.avatar} title={m.name} kind="direct" size="xs" />
+            )}
+            <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium">
+              {isAll ? `@${m.name}` : m.name}
+            </span>
+            {showRole && (
+              <span
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+              >
+                {m.role}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
 
   return (
     <footer
@@ -2442,6 +3387,611 @@ export function Composer({
         </Suspense>
       )}
 
+      {rtfModalVisible &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            data-testid="composer-rtf-modal-backdrop"
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            style={{ background: "rgba(0, 0, 0, 0.48)", backdropFilter: "blur(3px)" }}
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) {
+                setRtfColorOpen(false);
+                setRtfSizeOpen(false);
+                setRtfBarOpen(false);
+              }
+            }}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={t("rtfModalTitle")}
+              data-testid="composer-rtf-modal"
+              className="teza-anim-pop flex w-[min(760px,calc(100vw-32px))] max-h-[min(86vh,740px)] flex-col overflow-hidden rounded-2xl shadow-2xl"
+              style={{
+                background: "var(--bg-panel-solid)",
+                border: "1px solid var(--border-subtle)",
+                color: "var(--text-primary)",
+              }}
+            >
+              {/* Floating Editor Header */}
+              <div
+                className="flex items-center justify-between gap-3 px-4 py-3"
+                style={{
+                  background: "var(--bg-sidebar)",
+                  borderBottom: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span
+                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[13px] font-bold tracking-tight"
+                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                  >
+                    Aa
+                  </span>
+                  <div className="min-w-0">
+                    <div className="truncate text-[14px] font-semibold">{t("rtfModalTitle")}</div>
+                    {replyTo && (
+                      <div
+                        className="flex items-center gap-1 truncate text-[11.5px]"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <CornerUpLeft className="h-3 w-3 shrink-0" style={{ color: "var(--accent)" }} />
+                        <span className="truncate">
+                          {t("replyingTo")} {replyTo.sender_name}: {replyTo.text}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                  {hasPendingAttachments && (
+                    <span
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold"
+                      style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                    >
+                      <Paperclip className="h-3 w-3" />
+                      {pendingAttachments.length}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    data-testid="rtf-modal-urgency-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setUrgency((prev) => ((prev + 1) % 3) as 0 | 1 | 2)}
+                    title={`${t("urgencyPickerTitle")}: ${
+                      urgency === 2
+                        ? t("urgencyUrgent")
+                        : urgency === 1
+                          ? t("urgencyImportant")
+                          : t("urgencyNormal")
+                    }`}
+                    aria-label={t("urgencyPickerTitle")}
+                    className="hover-surface inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-semibold transition"
+                    style={{
+                      color:
+                        urgency === 2
+                          ? "#ef4444"
+                          : urgency === 1
+                            ? "#d97706"
+                            : "var(--text-secondary)",
+                      background:
+                        urgency === 2
+                          ? "rgba(239, 68, 68, 0.14)"
+                          : urgency === 1
+                            ? "rgba(245, 158, 11, 0.16)"
+                            : undefined,
+                    }}
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    {urgency > 0 && (
+                      <span>{urgency === 2 ? t("urgencyUrgent") : t("urgencyImportant")}</span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="rtf-modal-collapse-icon-btn"
+                    onClick={() => {
+                      setRtfColorOpen(false);
+                      setRtfSizeOpen(false);
+                      setRtfBarOpen(false);
+                    }}
+                    title={t("rtfModalCollapseTitle")}
+                    aria-label={t("rtfModalCollapseTitle")}
+                    className="hover-surface flex h-8 w-8 items-center justify-center rounded-lg transition"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <Minimize2 className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Full Formatting Toolbar */}
+              <div
+                role="toolbar"
+                aria-label={t("rtfToolbarAriaLabel")}
+                data-testid="composer-rtf-toolbar"
+                className="relative flex flex-wrap items-center gap-1 px-4 py-2"
+                style={{
+                  background: "var(--bg-surface)",
+                  borderBottom: "1px solid var(--border-subtle)",
+                }}
+              >
+                <button
+                  type="button"
+                  data-testid="rtf-btn-undo"
+                  disabled={!canRichUndo}
+                  title={t("rtfUndoTitle")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={handleRichUndo}
+                  className="hover-surface flex h-8 w-8 items-center justify-center rounded-lg transition disabled:cursor-not-allowed disabled:opacity-35"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <Undo2 className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="rtf-btn-redo"
+                  disabled={!canRichRedo}
+                  title={t("rtfRedoTitle")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={handleRichRedo}
+                  className="hover-surface flex h-8 w-8 items-center justify-center rounded-lg transition disabled:cursor-not-allowed disabled:opacity-35"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <Redo2 className="h-4 w-4" />
+                </button>
+
+                <span
+                  aria-hidden="true"
+                  className="mx-0.5 h-5 w-px"
+                  style={{ background: "var(--border-subtle)" }}
+                />
+
+                <button
+                  type="button"
+                  data-testid="rtf-btn-bold"
+                  aria-pressed={activeFormat.bold}
+                  title={t("rtfBoldTitle")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyInlineToggle("b")}
+                  className="hover-surface flex h-8 w-8 items-center justify-center rounded-lg transition"
+                  style={{
+                    color: activeFormat.bold ? "var(--accent)" : "var(--text-secondary)",
+                    background: activeFormat.bold ? "var(--accent-soft)" : undefined,
+                  }}
+                >
+                  <Bold className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="rtf-btn-italic"
+                  aria-pressed={activeFormat.italic}
+                  title={t("rtfItalicTitle")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyInlineToggle("i")}
+                  className="hover-surface flex h-8 w-8 items-center justify-center rounded-lg transition"
+                  style={{
+                    color: activeFormat.italic ? "var(--accent)" : "var(--text-secondary)",
+                    background: activeFormat.italic ? "var(--accent-soft)" : undefined,
+                  }}
+                >
+                  <Italic className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="rtf-btn-underline"
+                  aria-pressed={activeFormat.underline}
+                  title={t("rtfUnderlineTitle")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyInlineToggle("u")}
+                  className="hover-surface flex h-8 w-8 items-center justify-center rounded-lg transition"
+                  style={{
+                    color: activeFormat.underline ? "var(--accent)" : "var(--text-secondary)",
+                    background: activeFormat.underline ? "var(--accent-soft)" : undefined,
+                  }}
+                >
+                  <Underline className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="rtf-btn-strike"
+                  aria-pressed={activeFormat.strike}
+                  title={t("rtfStrikeTitle")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyInlineToggle("s")}
+                  className="hover-surface flex h-8 w-8 items-center justify-center rounded-lg transition"
+                  style={{
+                    color: activeFormat.strike ? "var(--accent)" : "var(--text-secondary)",
+                    background: activeFormat.strike ? "var(--accent-soft)" : undefined,
+                  }}
+                >
+                  <Strikethrough className="h-4 w-4" />
+                </button>
+
+                <span
+                  aria-hidden="true"
+                  className="mx-1 h-4 w-px"
+                  style={{ background: "var(--border-subtle)" }}
+                />
+
+                {/* Font size selector (opens downward inside modal) */}
+                <div ref={rtfSizePopoverRef} className="relative">
+                  <button
+                    type="button"
+                    data-testid="rtf-btn-fontsize"
+                    aria-haspopup="menu"
+                    aria-expanded={rtfSizeOpen}
+                    title={t("rtfFontSizeTitle")}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setRtfColorOpen(false);
+                      setRtfSizeOpen((v) => !v);
+                    }}
+                    className="hover-surface inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-[12.5px] font-medium transition"
+                    style={{
+                      color:
+                        activeFormat.fontSize !== null || rtfSizeOpen
+                          ? "var(--accent)"
+                          : "var(--text-secondary)",
+                      background:
+                        activeFormat.fontSize !== null || rtfSizeOpen
+                          ? "var(--accent-soft)"
+                          : undefined,
+                    }}
+                  >
+                    <span>{t(activeFontSizeOption.labelKey)}</span>
+                    <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+                  </button>
+                  {rtfSizeOpen && (
+                    <div
+                      role="menu"
+                      data-teza-floating-popup="true"
+                      className="teza-anim-pop absolute left-0 top-full z-30 mt-1.5 w-36 rounded-xl p-1 shadow-2xl"
+                      style={{
+                        background: "var(--bg-panel-solid)",
+                        border: "1px solid var(--border-subtle)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {RICH_TEXT_FONT_SIZES.map((opt) => {
+                        const isSelected =
+                          (opt.px === null && activeFormat.fontSize === null) ||
+                          (opt.px !== null && activeFormat.fontSize === opt.px);
+                        return (
+                          <button
+                            key={opt.labelKey}
+                            type="button"
+                            role="menuitem"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => applyFontSize(opt.px)}
+                            className="hover-menu flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left transition"
+                            style={{
+                              color: isSelected ? "var(--accent)" : "var(--text-primary)",
+                              background: isSelected ? "var(--accent-soft)" : undefined,
+                            }}
+                          >
+                            <span style={{ fontSize: `${Math.min(opt.wirePx, 17)}px` }}>
+                              {t(opt.labelKey)}
+                            </span>
+                            <span
+                              className="text-[10px] tabular-nums"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {opt.wirePx}px
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Text color picker (opens downward inside modal) */}
+                <div ref={rtfColorPopoverRef} className="relative">
+                  <button
+                    type="button"
+                    data-testid="rtf-btn-color"
+                    aria-haspopup="menu"
+                    aria-expanded={rtfColorOpen}
+                    title={t("rtfColorTitle")}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setRtfSizeOpen(false);
+                      setRtfColorOpen((v) => !v);
+                    }}
+                    className="hover-surface inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium transition"
+                    style={{
+                      color:
+                        activeFormat.color || rtfColorOpen
+                          ? "var(--accent)"
+                          : "var(--text-secondary)",
+                      background:
+                        activeFormat.color || rtfColorOpen ? "var(--accent-soft)" : undefined,
+                    }}
+                  >
+                    <Palette className="h-4 w-4" />
+                    <span
+                      className="h-3 w-3 rounded-full border"
+                      style={{
+                        background: activeFormat.color
+                          ? `#${activeFormat.color}`
+                          : "var(--text-primary)",
+                        borderColor: "var(--border-subtle)",
+                      }}
+                    />
+                  </button>
+                  {rtfColorOpen && (
+                    <div
+                      role="menu"
+                      data-teza-floating-popup="true"
+                      className="teza-anim-pop absolute left-0 top-full z-30 mt-1.5 flex items-center gap-1.5 rounded-xl px-2.5 py-2 shadow-2xl"
+                      style={{
+                        background: "var(--bg-panel-solid)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      {RICH_TEXT_COLORS.map((swatch) => {
+                        const selected = activeFormat.color === swatch.hex;
+                        return (
+                          <button
+                            key={swatch.id}
+                            type="button"
+                            role="menuitem"
+                            title={t(swatch.labelKey)}
+                            aria-label={t(swatch.labelKey)}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => applyTextColor(swatch.hex)}
+                            className="h-5 w-5 rounded-full transition hover:scale-110"
+                            style={{
+                              background: swatch.css,
+                              boxShadow: selected
+                                ? "0 0 0 2px var(--bg-panel-solid), 0 0 0 3.5px var(--accent)"
+                                : "inset 0 0 0 1px rgba(255,255,255,0.22)",
+                            }}
+                          />
+                        );
+                      })}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        title={t("rtfColorReset")}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => applyTextColor(null)}
+                        className="hover-menu ml-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {t("rtfColorReset")}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <span
+                  aria-hidden="true"
+                  className="mx-1 h-4 w-px"
+                  style={{ background: "var(--border-subtle)" }}
+                />
+
+                <button
+                  type="button"
+                  data-testid="rtf-btn-bullet-list"
+                  aria-pressed={activeFormat.listType === "lst_1"}
+                  title={t("rtfBulletListTitle")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyListToggle("lst_1")}
+                  className="hover-surface flex h-8 w-8 items-center justify-center rounded-lg transition"
+                  style={{
+                    color:
+                      activeFormat.listType === "lst_1"
+                        ? "var(--accent)"
+                        : "var(--text-secondary)",
+                    background:
+                      activeFormat.listType === "lst_1" ? "var(--accent-soft)" : undefined,
+                  }}
+                >
+                  <List className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="rtf-btn-ordered-list"
+                  aria-pressed={activeFormat.listType === "lst_2"}
+                  title={t("rtfOrderedListTitle")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyListToggle("lst_2")}
+                  className="hover-surface flex h-8 w-8 items-center justify-center rounded-lg transition"
+                  style={{
+                    color:
+                      activeFormat.listType === "lst_2"
+                        ? "var(--accent)"
+                        : "var(--text-secondary)",
+                    background:
+                      activeFormat.listType === "lst_2" ? "var(--accent-soft)" : undefined,
+                  }}
+                >
+                  <ListOrdered className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="rtf-btn-indent-dec"
+                  disabled={activeFormat.indentLevel <= 0}
+                  title={t("rtfIndentDecTitle")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyIndentDelta(-1)}
+                  className="hover-surface flex h-8 w-8 items-center justify-center rounded-lg transition disabled:opacity-35"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <IndentDecrease className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="rtf-btn-indent-inc"
+                  disabled={activeFormat.indentLevel >= 5}
+                  title={t("rtfIndentIncTitle")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyIndentDelta(1)}
+                  className="hover-surface flex h-8 w-8 items-center justify-center rounded-lg transition disabled:opacity-35"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <IndentIncrease className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="rtf-btn-clear"
+                  disabled={textStyles.length === 0}
+                  title={t("rtfClearFormatTitle")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyClearFormatting()}
+                  className="hover-surface flex h-8 w-8 items-center justify-center rounded-lg transition disabled:opacity-35"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <RemoveFormatting className="h-4 w-4" />
+                </button>
+
+                <div className="ml-auto flex items-center">
+                  <button
+                    type="button"
+                    data-testid="rtf-btn-md-toggle"
+                    aria-pressed={rtfMdEnabled}
+                    title={t("rtfMarkdownToggleTitle")}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={toggleRtfMarkdown}
+                    className="hover-surface rounded-md px-2.5 py-1 font-mono text-[11.5px] font-bold tracking-tight transition"
+                    style={{
+                      color: rtfMdEnabled ? "var(--accent)" : "var(--text-secondary)",
+                      background: rtfMdEnabled ? "var(--accent-soft)" : "var(--bg-panel-solid)",
+                      border: `1px solid ${rtfMdEnabled ? "var(--accent)" : "var(--border-subtle)"}`,
+                    }}
+                  >
+                    MD
+                  </button>
+                </div>
+              </div>
+
+              {/* Single Spacious Telegram/Zalo-style Direct WYSIWYG Canvas */}
+              <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden p-4">
+                <div className="relative flex min-h-[300px] flex-1 flex-col">
+                  {mentionOpen &&
+                    renderMentionListbox(
+                      "absolute bottom-2 left-2 z-30 max-h-56 w-72 max-w-[calc(100%-1rem)] overflow-y-auto rounded-2xl p-1.5 shadow-2xl",
+                    )}
+                  <RichTextWysiwygEditor
+                    ref={rtfModalTextareaRef}
+                    dataTestId="rtf-modal-textarea"
+                    value={draft}
+                    styles={textStyles}
+                    typingFormat={pendingTypingFormat}
+                    disabled={isLocked}
+                    autoList
+                    liveMarkdown={rtfMdEnabled}
+                    ariaExpanded={mentionOpen}
+                    ariaControls={mentionOpen ? mentionListboxId : undefined}
+                    ariaActiveDescendant={activeMentionOptionId}
+                    ariaLabel={t("rtfModalTitle")}
+                    placeholder={
+                      hasPendingAttachments
+                        ? t("composerCaptionPlaceholder")
+                        : t("rtfModalPlaceholder")
+                    }
+                    onRichChange={(nextText, nextStyles, nextSel, meta) => {
+                      commitRichEdit(nextText, nextStyles, nextSel, {
+                        forceUndoBarrier: meta?.forceUndoBarrier,
+                      });
+                    }}
+                    onSelectionChange={handleEditorSelectionChange}
+                    onPasteFiles={attachRawFiles}
+                    onContextFormatMenu={(pos, sel) => {
+                      setEditorContextMenu({ x: pos.x, y: pos.y, sel });
+                    }}
+                    onFocus={() => setTextareaFocused(true)}
+                    onCompositionStateChange={(comp) => {
+                      isComposingRef.current = comp;
+                      setIsComposing(comp);
+                    }}
+                    onKeyDown={(e) => handleRichKeyDown(e, "modal")}
+                    className="min-h-[300px] w-full flex-1 overflow-y-auto rounded-xl px-4 py-3 text-[15px] leading-6 transition"
+                    style={
+                      {
+                        background: "var(--bg-surface)",
+                        color: "var(--text-primary)",
+                        border: "1px solid var(--border-subtle)",
+                        "--teza-rt-pad-x": "16px",
+                        "--teza-rt-pad-y": "12px",
+                      } as React.CSSProperties
+                    }
+                  />
+                </div>
+              </div>
+
+              {/* Footer Bar */}
+              <div
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                style={{
+                  background: "var(--bg-sidebar)",
+                  borderTop: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div
+                  className="flex min-w-0 items-center gap-2 text-[12px]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <span className="truncate">{t("rtfModalShortcutHint")}</span>
+                  {draft.length > 0 && (
+                    <span
+                      className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] tabular-nums"
+                      style={{ background: "var(--bg-surface)" }}
+                    >
+                      {draft.length}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="rtf-modal-collapse-btn"
+                    onClick={() => {
+                      setRtfColorOpen(false);
+                      setRtfSizeOpen(false);
+                      setRtfBarOpen(false);
+                    }}
+                    className="hover-surface rounded-xl px-3.5 py-2 text-[13px] font-medium transition"
+                    style={{
+                      color: "var(--text-secondary)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    {t("rtfModalCollapseBtn")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="rtf-modal-send-btn"
+                    disabled={sending || (!draft.trim() && !hasPendingAttachments)}
+                    onClick={() => {
+                      void handleSubmit();
+                    }}
+                    className="tf-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-[13px] font-semibold disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Send className="h-4 w-4" />
+                    <span>{t("composerSendTitle")}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+
       {voiceRecorderOpen && onSendVoice && !isLocked ? (
         <div className="px-3 py-2.5 @[540px]:px-4 @[540px]:py-3">
           <Suspense fallback={null}>
@@ -2461,6 +4011,188 @@ export function Composer({
         </div>
       ) : (
       <div className="relative flex flex-col gap-1.5 px-3 py-2.5 @[540px]:flex-row @[540px]:items-end @[540px]:gap-2 @[540px]:px-4 @[540px]:py-3">
+        {showFloatingSelectionBar && (
+          <div
+            ref={rtfMiniBarRef}
+            role="toolbar"
+            aria-label={t("rtfSelectionBarAriaLabel")}
+            data-testid="composer-rtf-selection-pill"
+            data-teza-floating-popup="true"
+            onBlur={(e) => {
+              const nextTarget = e.relatedTarget as Node | null;
+              if (
+                (nextTarget && e.currentTarget.contains(nextTarget)) ||
+                textareaRef.current?.containsNode(nextTarget)
+              ) {
+                return;
+              }
+              setTextareaFocused(false);
+              setRtfMiniColorOpen(false);
+            }}
+            className={
+              selectionRect
+                ? "teza-anim-pop fixed z-40 flex items-center gap-0.5 rounded-full px-2 py-1 shadow-2xl"
+                : "teza-anim-pop absolute bottom-full left-1/2 z-30 mb-2 flex -translate-x-1/2 items-center gap-0.5 rounded-full px-2 py-1 shadow-2xl"
+            }
+            style={{
+              background: "var(--bg-panel-solid)",
+              border: "1px solid var(--border-subtle)",
+              ...(selectionRect && typeof window !== "undefined"
+                ? {
+                    left: `${Math.max(
+                      12,
+                      Math.min(
+                        window.innerWidth - 290,
+                        selectionRect.left + selectionRect.width / 2 - 135,
+                      ),
+                    )}px`,
+                    top: `${Math.max(12, selectionRect.top - 46)}px`,
+                  }
+                : {}),
+            }}
+          >
+            <button
+              type="button"
+              aria-pressed={activeFormat.bold}
+              title={t("rtfBoldTitle")}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => applyInlineToggle("b")}
+              className="hover-menu flex h-7 w-7 items-center justify-center rounded-full text-xs font-bold transition"
+              style={{
+                color: activeFormat.bold ? "var(--accent)" : "var(--text-primary)",
+                background: activeFormat.bold ? "var(--accent-soft)" : undefined,
+              }}
+            >
+              B
+            </button>
+            <button
+              type="button"
+              aria-pressed={activeFormat.italic}
+              title={t("rtfItalicTitle")}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => applyInlineToggle("i")}
+              className="hover-menu flex h-7 w-7 items-center justify-center rounded-full text-xs italic font-semibold transition"
+              style={{
+                color: activeFormat.italic ? "var(--accent)" : "var(--text-primary)",
+                background: activeFormat.italic ? "var(--accent-soft)" : undefined,
+              }}
+            >
+              I
+            </button>
+            <button
+              type="button"
+              aria-pressed={activeFormat.underline}
+              title={t("rtfUnderlineTitle")}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => applyInlineToggle("u")}
+              className="hover-menu flex h-7 w-7 items-center justify-center rounded-full text-xs font-semibold underline transition"
+              style={{
+                color: activeFormat.underline ? "var(--accent)" : "var(--text-primary)",
+                background: activeFormat.underline ? "var(--accent-soft)" : undefined,
+              }}
+            >
+              U
+            </button>
+            <button
+              type="button"
+              aria-pressed={activeFormat.strike}
+              title={t("rtfStrikeTitle")}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => applyInlineToggle("s")}
+              className="hover-menu flex h-7 w-7 items-center justify-center rounded-full text-xs font-semibold line-through transition"
+              style={{
+                color: activeFormat.strike ? "var(--accent)" : "var(--text-primary)",
+                background: activeFormat.strike ? "var(--accent-soft)" : undefined,
+              }}
+            >
+              S
+            </button>
+            <span
+              aria-hidden="true"
+              className="mx-0.5 h-4 w-px"
+              style={{ background: "var(--border-subtle)" }}
+            />
+            <div className="relative">
+              <button
+                type="button"
+                aria-expanded={rtfMiniColorOpen}
+                title={t("rtfColorTitle")}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setRtfMiniColorOpen((v) => !v)}
+                className="hover-menu inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11.5px] font-medium transition"
+                style={{
+                  color:
+                    activeFormat.color || rtfMiniColorOpen
+                      ? "var(--accent)"
+                      : "var(--text-primary)",
+                  background:
+                    activeFormat.color || rtfMiniColorOpen ? "var(--accent-soft)" : undefined,
+                }}
+              >
+                <span
+                  className="h-2.5 w-2.5 rounded-full"
+                  style={{
+                    background: activeFormat.color
+                      ? `#${activeFormat.color}`
+                      : "var(--accent)",
+                  }}
+                />
+                <span>{t("rtfColorShort")}</span>
+              </button>
+              {rtfMiniColorOpen && (
+                <div
+                  role="menu"
+                  className="teza-anim-pop absolute bottom-full left-1/2 z-40 mb-2 flex -translate-x-1/2 items-center gap-1.5 rounded-xl px-2 py-1.5 shadow-2xl"
+                  style={{
+                    background: "var(--bg-panel-solid)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  {RICH_TEXT_COLORS.map((swatch) => (
+                    <button
+                      key={swatch.id}
+                      type="button"
+                      role="menuitem"
+                      title={t(swatch.labelKey)}
+                      aria-label={t(swatch.labelKey)}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => applyTextColor(swatch.hex)}
+                      className="h-5 w-5 rounded-full transition hover:scale-110"
+                      style={{
+                        background: swatch.css,
+                        boxShadow:
+                          activeFormat.color === swatch.hex
+                            ? "0 0 0 2px var(--bg-panel-solid), 0 0 0 3.5px var(--accent)"
+                            : "inset 0 0 0 1px rgba(255,255,255,0.22)",
+                      }}
+                    />
+                  ))}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => applyTextColor(null)}
+                    className="hover-menu rounded-md px-1.5 py-0.5 text-[11px] font-medium"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {t("rtfColorReset")}
+                  </button>
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              title={t("rtfClearFormatTitle")}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => applyClearFormatting()}
+              className="hover-menu inline-flex h-7 items-center rounded-full px-2 text-[11.5px] font-medium transition"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              {t("rtfClearShort")}
+            </button>
+          </div>
+        )}
+
         {visibleSuggestedStickers.length > 0 && (
           <div
             data-teza-floating-popup="true"
@@ -2525,76 +4257,11 @@ export function Composer({
           </div>
         )}
 
-        {mentionOpen && (
-          <div
-            ref={mentionListboxRef}
-            data-teza-floating-popup="true"
-            id={mentionListboxId}
-            role="listbox"
-            aria-label={t("mentionMembersHeader")}
-            className="absolute bottom-full left-4 z-30 mb-2 max-h-60 w-72 max-w-[calc(100%-2rem)] overflow-y-auto rounded-2xl p-1.5 shadow-2xl"
-            style={{ background: "var(--bg-panel-solid)", border: "1px solid var(--border-subtle)" }}
-          >
-            <div
-              className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              {t("mentionMembersHeader")}
-            </div>
-            {mentionMatches.map((m, idx) => {
-              const isAll = isMentionAllMember(m);
-              const showRole = Boolean(m.role && m.role !== "Thành viên");
-              return (
-                <button
-                  key={m.id || `${m.name}-${idx}`}
-                  id={`${mentionListboxId}-opt-${idx}`}
-                  ref={(el) => {
-                    mentionItemRefs.current[idx] = el;
-                  }}
-                  type="button"
-                  role="option"
-                  aria-selected={idx === safeMentionIndex}
-                  onMouseEnter={() => setMentionIndex(idx)}
-                  onMouseDown={(e) => {
-                    if (e.button !== 0) return;
-                    e.preventDefault();
-                    if (isComposingRef.current) {
-                      isComposingRef.current = false;
-                      textareaRef.current?.blur();
-                    }
-                    insertMention(m);
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition"
-                  style={{
-                    background: idx === safeMentionIndex ? "var(--bg-hover)" : "transparent",
-                  }}
-                >
-                  {isAll ? (
-                    <div
-                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full"
-                      style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                    >
-                      <Users className="h-3.5 w-3.5" />
-                    </div>
-                  ) : (
-                    <ThreadAvatar avatar={m.avatar} title={m.name} kind="direct" size="xs" />
-                  )}
-                  <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium">
-                    {isAll ? `@${m.name}` : m.name}
-                  </span>
-                  {showRole && (
-                    <span
-                      className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
-                      style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                    >
-                      {m.role}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        )}
+        {!rtfModalVisible &&
+          mentionOpen &&
+          renderMentionListbox(
+            "absolute bottom-full left-4 z-30 mb-2 max-h-60 w-72 max-w-[calc(100%-2rem)] overflow-y-auto rounded-2xl p-1.5 shadow-2xl",
+          )}
 
         {emojiOpen && (
           <div
@@ -3149,7 +4816,7 @@ export function Composer({
             ref={actionsMenuRef}
             role="menu"
             data-teza-floating-popup="true"
-            className="teza-anim-pop absolute bottom-full left-3 z-30 mb-2 w-60 max-w-[calc(100vw-2rem)] rounded-2xl p-1.5 shadow-2xl @[540px]:left-4"
+            className="teza-anim-pop absolute bottom-full left-3 z-30 mb-2 w-64 max-w-[calc(100vw-2rem)] rounded-2xl p-1.5 shadow-2xl @[540px]:left-4"
             style={{
               background: "var(--bg-panel-solid)",
               border: "1px solid var(--border-subtle)",
@@ -3161,23 +4828,26 @@ export function Composer({
                 key={item.key}
                 type="button"
                 role="menuitem"
+                disabled={item.disabled}
+                title={item.title ?? item.label}
                 data-testid={`composer-utility-${item.key}`}
+                onMouseDown={item.preserveSelection ? (e) => e.preventDefault() : undefined}
                 onClick={() => {
                   setActionsMenuOpen(false);
                   item.onClick();
                 }}
-                className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition"
+                className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45"
+                style={item.active ? { background: "var(--accent-soft)", color: "var(--accent)" } : undefined}
               >
-                {item.icon === "reminder" ? (
-                  <CalendarClock className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                ) : item.icon === "contactCard" ? (
-                  <Contact className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                ) : item.icon === "poll" ? (
-                  <BarChart3 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                ) : (
-                  <Clock className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                {renderUtilityIcon(item.icon, "menu")}
+                <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                {item.active && (
+                  <span
+                    aria-hidden="true"
+                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                    style={{ background: "var(--accent)" }}
+                  />
                 )}
-                <span className="truncate">{item.label}</span>
               </button>
             ))}
           </div>
@@ -3211,63 +4881,88 @@ export function Composer({
         />
         {/* Toolbar Group: sits on Row 1 ABOVE the input when composer < 540px, sits left on Row 1 when >= 540px */}
         <div className="flex flex-wrap items-center gap-1 @[540px]:shrink-0">
-          {onSendAttachment && onAddPendingAttachments && (
-            <button
-              type="button"
-              onClick={() => {
-                setActionsMenuOpen(false);
-                closeEmojiPicker();
-                void handleAttachClick();
-              }}
-              title={t("composerAttachTitleDynamic", {
-                limit: formatFileSizeLimit(effectiveLimits.max_bytes),
-              })}
-              className="hover-surface rounded-lg p-2 transition"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              <Paperclip className="h-5 w-5" />
-            </button>
-          )}
-
           {onCaptureScreen && (
-            <button
-              type="button"
-              disabled={capturingScreen || sending}
-              onClick={() => {
-                setActionsMenuOpen(false);
-                closeEmojiPicker();
-                onCaptureScreen();
-              }}
-              title={t("composerScreenshotTitle")}
-              className="hover-surface rounded-lg p-2 transition disabled:opacity-50"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              {capturingScreen ? (
-                <Loader2 className="h-5 w-5 animate-spin" />
-              ) : (
-                <Scissors className="h-5 w-5" />
-              )}
-            </button>
-          )}
+            <div className="relative">
+              <button
+                ref={screenshotButtonRef}
+                type="button"
+                data-testid="composer-screenshot-btn"
+                aria-haspopup="menu"
+                aria-expanded={screenshotMenuOpen}
+                disabled={capturingScreen || sending || isLocked}
+                onClick={() => {
+                  setActionsMenuOpen(false);
+                  closeEmojiPicker();
+                  setScreenshotMenuOpen((v) => !v);
+                }}
+                title={t("composerScreenshotTitle")}
+                aria-label={t("composerScreenshotTitle")}
+                className="hover-surface inline-flex items-center gap-0.5 rounded-lg px-2 py-2 transition disabled:cursor-not-allowed disabled:opacity-50"
+                style={{
+                  color: screenshotMenuOpen ? "var(--accent)" : "var(--text-secondary)",
+                  background: screenshotMenuOpen ? "var(--accent-soft)" : undefined,
+                }}
+              >
+                {capturingScreen ? (
+                  <Loader2 className="h-5 w-5 animate-spin" />
+                ) : (
+                  <>
+                    <Scissors className="h-[19px] w-[19px]" />
+                    <ChevronDown
+                      className={`h-3 w-3 opacity-75 transition-transform duration-150 ${
+                        screenshotMenuOpen ? "rotate-180" : ""
+                      }`}
+                    />
+                  </>
+                )}
+              </button>
 
-          {onSendVoice && !isLocked && (
-            <button
-              type="button"
-              data-testid="composer-voice-btn"
-              disabled={isLocked || sending || voiceRecorderOpen}
-              onClick={() => {
-                setActionsMenuOpen(false);
-                closeEmojiPicker();
-                resetDraftTranslateState();
-                setVoiceRecorderOpen(true);
-              }}
-              title={t("composerVoiceRecordTitle")}
-              aria-label={t("composerVoiceRecordTitle")}
-              className="hover-surface rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              <Mic className="h-5 w-5" />
-            </button>
+              {screenshotMenuOpen && !capturingScreen && (
+                <div
+                  ref={screenshotMenuRef}
+                  role="menu"
+                  data-teza-floating-popup="true"
+                  data-testid="composer-screenshot-menu"
+                  className="teza-anim-pop absolute bottom-full left-0 z-30 mb-2 w-64 max-w-[calc(100vw-2rem)] rounded-2xl p-1.5 shadow-2xl"
+                  style={{
+                    background: "var(--bg-panel-solid)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="composer-screenshot-hide-window"
+                    onClick={() => {
+                      setScreenshotMenuOpen(false);
+                      onCaptureScreen({ hideWindow: true });
+                    }}
+                    className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition"
+                  >
+                    <EyeOff className="h-4 w-4 shrink-0" style={{ color: "var(--text-secondary)" }} />
+                    <span className="min-w-0 flex-1 truncate">
+                      {t("screenshotMenuHideWindow")}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="composer-screenshot-include-window"
+                    onClick={() => {
+                      setScreenshotMenuOpen(false);
+                      onCaptureScreen({ hideWindow: false });
+                    }}
+                    className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition"
+                  >
+                    <Monitor className="h-4 w-4 shrink-0" style={{ color: "var(--text-secondary)" }} />
+                    <span className="min-w-0 flex-1 truncate">
+                      {t("screenshotMenuIncludeWindow")}
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
           )}
 
           {draftTranslateConfig && (
@@ -3330,24 +5025,25 @@ export function Composer({
           {utilityItems.length === 1 && (
             <button
               type="button"
+              disabled={utilityItems[0].disabled}
+              data-testid={`composer-utility-${utilityItems[0].key}`}
+              onMouseDown={
+                utilityItems[0].preserveSelection ? (e) => e.preventDefault() : undefined
+              }
               onClick={() => {
                 setActionsMenuOpen(false);
                 closeEmojiPicker();
                 utilityItems[0].onClick();
               }}
-              title={utilityItems[0].label}
-              className="hover-surface rounded-lg p-2 transition"
-              style={{ color: "var(--text-secondary)" }}
+              title={utilityItems[0].title ?? utilityItems[0].label}
+              aria-label={utilityItems[0].label}
+              className="hover-surface relative rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
+              style={{
+                color: utilityItems[0].active ? "var(--accent)" : "var(--text-secondary)",
+                background: utilityItems[0].active ? "var(--accent-soft)" : undefined,
+              }}
             >
-              {utilityItems[0].icon === "reminder" ? (
-                <CalendarClock className="h-5 w-5" />
-              ) : utilityItems[0].icon === "contactCard" ? (
-                <Contact className="h-5 w-5" />
-              ) : utilityItems[0].icon === "poll" ? (
-                <BarChart3 className="h-5 w-5" />
-              ) : (
-                <Clock className="h-5 w-5" />
-              )}
+              {renderUtilityIcon(utilityItems[0].icon, "toolbar")}
             </button>
           )}
 
@@ -3358,14 +5054,20 @@ export function Composer({
               data-testid="composer-utilities-btn"
               aria-haspopup="menu"
               aria-expanded={actionsMenuOpen}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
                 closeEmojiPicker();
+                setScreenshotMenuOpen(false);
                 setActionsMenuOpen((v) => !v);
               }}
               title={utilitiesTooltip}
-              className="hover-surface rounded-lg p-2 transition"
+              aria-label={t("composerUtilitiesMenuTitle")}
+              className="hover-surface relative rounded-lg p-2 transition"
               style={{
-                color: actionsMenuOpen ? "var(--accent)" : "var(--text-secondary)",
+                color:
+                  actionsMenuOpen || hasActiveRtfIndicator
+                    ? "var(--accent)"
+                    : "var(--text-secondary)",
                 background: actionsMenuOpen ? "var(--accent-soft)" : undefined,
               }}
             >
@@ -3374,135 +5076,71 @@ export function Composer({
                   actionsMenuOpen ? "rotate-45" : ""
                 }`}
               />
+              {hasActiveRtfIndicator && !actionsMenuOpen && (
+                <span
+                  aria-hidden="true"
+                  className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full"
+                  style={{ background: "var(--accent)" }}
+                />
+              )}
             </button>
           )}
         </div>
 
-        {/* Input Row: Textarea + Right-side Hover Sticker/Emoji button + Fixed Buzz/Send Slot */}
+        {/* Input Row: Live Telegram-style WYSIWYG Editor + Hover Sticker/Emoji + Fixed Buzz/Send Slot */}
         <div className="flex min-w-0 flex-1 items-end gap-1.5">
-          <textarea
+          <RichTextWysiwygEditor
             ref={textareaRef}
-            rows={1}
+            dataTestId="composer-inline-editor"
             value={draft}
-            role="combobox"
-            aria-multiline="true"
-            aria-autocomplete="list"
-            aria-haspopup="listbox"
-            aria-expanded={mentionOpen}
-            aria-controls={mentionOpen ? mentionListboxId : undefined}
-            aria-activedescendant={activeMentionOptionId}
-            onChange={(e) => {
-              const val = e.target.value;
-              setDraft(val);
-              syncCursorFromEl(e.currentTarget);
-              if (val.trim().length > 0 && onTypingActivity) {
-                const now = Date.now();
-                if (now - lastTypingSentRef.current >= 4000) {
-                  lastTypingSentRef.current = now;
-                  onTypingActivity();
-                }
-              }
-            }}
-            onFocus={(e) => {
-              syncCursorFromEl(e.currentTarget);
-            }}
-            onClick={(e) => {
-              syncCursorFromEl(e.currentTarget);
-            }}
-            onKeyUp={(e) => {
-              syncCursorFromEl(e.currentTarget);
-            }}
-            onSelect={(e) => {
-              syncCursorFromEl(e.currentTarget);
-            }}
-            onPaste={(e) => {
-              const pastedFiles = extractAttachmentsFromClipboard(e.clipboardData);
-              if (pastedFiles.length > 0) {
-                e.preventDefault();
-                attachRawFiles(pastedFiles);
-              }
-            }}
-            onCompositionStart={() => {
-              isComposingRef.current = true;
-            }}
-            onCompositionUpdate={(e) => {
-              isComposingRef.current = true;
-              syncCursorFromEl(e.currentTarget);
-            }}
-            onCompositionEnd={(e) => {
-              isComposingRef.current = false;
-              const val = e.currentTarget.value;
-              if (val !== draftRef.current) {
-                setDraft(val);
-              }
-              syncCursorFromEl(e.currentTarget);
-            }}
-            onKeyDown={(e) => {
-              const isComposing =
-                isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
-              if (isComposing) {
-                return;
-              }
-              if (mentionMatches.length > 0 && mentionMatch) {
-                if (e.key === "ArrowDown") {
-                  e.preventDefault();
-                  setMentionIndex(
-                    ((safeMentionIndex >= 0 ? safeMentionIndex : 0) + 1) % mentionMatches.length,
-                  );
-                  return;
-                }
-                if (e.key === "ArrowUp") {
-                  e.preventDefault();
-                  setMentionIndex(
-                    ((safeMentionIndex >= 0 ? safeMentionIndex : 0) - 1 + mentionMatches.length) %
-                      mentionMatches.length,
-                  );
-                  return;
-                }
-                if (
-                  e.key === "Tab" ||
-                  (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey)
-                ) {
-                  e.preventDefault();
-                  insertMention(mentionMatches[safeMentionIndex] ?? mentionMatches[0]);
-                  return;
-                }
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setMentionDismissedAt(mentionMatch.start);
-                  return;
-                }
-              }
-              if (visibleSuggestedStickers.length > 0 && e.key === "Escape") {
-                e.preventDefault();
-                e.stopPropagation();
-                setSuggestDismissedFor(activeSuggestQuery);
-                return;
-              }
-              if (draftTranslateOpen && e.key === "Escape") {
-                e.preventDefault();
-                e.stopPropagation();
-                e.nativeEvent.stopPropagation();
-                resetDraftTranslateState();
-                return;
-              }
-              const shouldSubmit = sendOnEnter
-                ? e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey
-                : e.key === "Enter" && (e.ctrlKey || e.metaKey);
-              if (shouldSubmit) {
-                e.preventDefault();
-                closeEmojiPicker();
-                void handleSubmit();
-              }
-            }}
+            styles={textStyles}
+            typingFormat={pendingTypingFormat}
+            disabled={isLocked}
+            autoList
+            liveMarkdown={rtfMdEnabled}
+            ariaExpanded={mentionOpen}
+            ariaControls={mentionOpen ? mentionListboxId : undefined}
+            ariaActiveDescendant={activeMentionOptionId}
             placeholder={
               hasPendingAttachments
                 ? t("composerCaptionPlaceholder")
                 : placeholder || t("composerPlaceholder")
             }
-            className="min-h-[40px] max-h-[140px] min-w-0 flex-1 resize-none overflow-y-auto rounded-xl px-3.5 py-2 text-[15px] leading-6 outline-none"
-            style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}
+            onRichChange={(nextText, nextStyles, nextSel, meta) => {
+              commitRichEdit(nextText, nextStyles, nextSel, {
+                forceUndoBarrier: meta?.forceUndoBarrier,
+              });
+            }}
+            onSelectionChange={handleEditorSelectionChange}
+            onPasteFiles={attachRawFiles}
+            onContextFormatMenu={(pos, sel) => {
+              setEditorContextMenu({ x: pos.x, y: pos.y, sel });
+            }}
+            onFocus={() => setTextareaFocused(true)}
+            onBlur={(e) => {
+              if (
+                rtfMiniBarRef.current?.contains(e.relatedTarget as Node | null) ||
+                editorContextMenuRef.current?.contains(e.relatedTarget as Node | null)
+              ) {
+                return;
+              }
+              setTextareaFocused(false);
+              setRtfMiniColorOpen(false);
+            }}
+            onCompositionStateChange={(comp) => {
+              isComposingRef.current = comp;
+              setIsComposing(comp);
+            }}
+            onKeyDown={(e) => handleRichKeyDown(e, "inline")}
+            className="min-h-[40px] max-h-[140px] min-w-0 flex-1 overflow-y-auto rounded-xl px-3.5 py-2 text-[15px] leading-6"
+            style={
+              {
+                background: "var(--bg-surface)",
+                color: "var(--text-primary)",
+                "--teza-rt-pad-x": "14px",
+                "--teza-rt-pad-y": "8px",
+              } as React.CSSProperties
+            }
           />
 
           <div
@@ -3579,6 +5217,340 @@ export function Composer({
         </div>
       </div>
       )}
+
+      {editorContextMenu &&
+        !isLocked &&
+        typeof document !== "undefined" &&
+        createPortal(
+          (() => {
+            const ctxSel = editorContextMenu.sel;
+            const hasSel = ctxSel.end > ctxSel.start && draft.length > 0;
+            const menuW = 248;
+            const menuH = 380;
+            const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, editorContextMenu.x));
+            const top = Math.max(8, Math.min(window.innerHeight - menuH - 8, editorContextMenu.y));
+            const ctxFmt = getEditorActiveFormatState(draft, textStyles, ctxSel.start, ctxSel.end);
+            const effBold =
+              !hasSel && pendingTypingFormat ? pendingTypingFormat.bold : ctxFmt.bold;
+            const effItalic =
+              !hasSel && pendingTypingFormat ? pendingTypingFormat.italic : ctxFmt.italic;
+            const effUnderline =
+              !hasSel && pendingTypingFormat ? pendingTypingFormat.underline : ctxFmt.underline;
+            const effStrike =
+              !hasSel && pendingTypingFormat ? pendingTypingFormat.strike : ctxFmt.strike;
+            const effColor =
+              !hasSel && pendingTypingFormat ? pendingTypingFormat.color : ctxFmt.color;
+            return (
+              <div
+                ref={editorContextMenuRef}
+                role="menu"
+                data-testid="composer-rtf-context-menu"
+                data-teza-floating-popup="true"
+                onMouseDown={(e) => e.preventDefault()}
+                className="teza-anim-pop fixed z-[70] w-[248px] rounded-2xl p-1.5 shadow-2xl"
+                style={{
+                  left: `${left}px`,
+                  top: `${top}px`,
+                  background: "var(--bg-panel-solid)",
+                  border: "1px solid var(--border-subtle)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <div className="flex items-center gap-1 px-1 pb-1">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!hasSel}
+                    onClick={() => {
+                      const slice = draftRef.current.slice(ctxSel.start, ctxSel.end);
+                      if (slice) {
+                        void navigator.clipboard?.writeText(slice).catch(() => {});
+                        const nextText =
+                          draftRef.current.slice(0, ctxSel.start) +
+                          draftRef.current.slice(ctxSel.end);
+                        const nextStyles = adjustStyleSpansForEdit(
+                          draftRef.current,
+                          nextText,
+                          textStylesRef.current,
+                        );
+                        commitRichEdit(
+                          nextText,
+                          nextStyles,
+                          { start: ctxSel.start, end: ctxSel.start },
+                          { forceUndoBarrier: true },
+                        );
+                        refocusTextareaPreservingSelection({
+                          start: ctxSel.start,
+                          end: ctxSel.start,
+                        });
+                      }
+                      setEditorContextMenu(null);
+                    }}
+                    className="hover-menu flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Scissors className="h-3.5 w-3.5" />
+                    <span>{t("rtfContextCut")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!hasSel}
+                    onClick={() => {
+                      const slice = draftRef.current.slice(ctxSel.start, ctxSel.end);
+                      if (slice) {
+                        void navigator.clipboard?.writeText(slice).catch(() => {});
+                      }
+                      setEditorContextMenu(null);
+                      refocusTextareaPreservingSelection(ctxSel);
+                    }}
+                    className="hover-menu flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>{t("rtfContextCopy")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setEditorContextMenu(null);
+                      void navigator.clipboard
+                        ?.readText()
+                        .then((clip) => {
+                          if (!clip) return;
+                          const clean = clip.replace(/\r\n?/g, "\n");
+                          const curText = draftRef.current;
+                          const nextText =
+                            curText.slice(0, ctxSel.start) + clean + curText.slice(ctxSel.end);
+                          const nextStyles = adjustStyleSpansForEdit(
+                            curText,
+                            nextText,
+                            textStylesRef.current,
+                          );
+                          const pos = ctxSel.start + clean.length;
+                          commitRichEdit(
+                            nextText,
+                            nextStyles,
+                            { start: pos, end: pos },
+                            { forceUndoBarrier: true },
+                          );
+                          refocusTextareaPreservingSelection({ start: pos, end: pos });
+                        })
+                        .catch(() => {});
+                    }}
+                    className="hover-menu flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[12px] font-medium transition"
+                  >
+                    <span>{t("rtfContextPaste")}</span>
+                  </button>
+                </div>
+
+                {draft.length > 0 && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      const all = { start: 0, end: draftRef.current.length };
+                      setEditorContextMenu(null);
+                      refocusTextareaPreservingSelection(all);
+                    }}
+                    className="hover-menu flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-[12.5px] font-medium transition"
+                  >
+                    <span>{t("rtfContextSelectAll")}</span>
+                    <span className="text-[11px] opacity-60">Ctrl+A</span>
+                  </button>
+                )}
+
+                <div className="my-1.5 h-px" style={{ background: "var(--border-subtle)" }} />
+
+                <div
+                  className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {t("rtfContextFormatHeading")}
+                </div>
+
+                <div className="grid grid-cols-4 gap-1 px-1 pb-1.5">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    title={t("rtfBoldTitle")}
+                    onClick={() => {
+                      setEditorContextMenu(null);
+                      applyInlineToggle("b", ctxSel);
+                    }}
+                    className="hover-menu flex h-8 items-center justify-center rounded-lg text-[13px] font-bold transition"
+                    style={{
+                      color: effBold ? "var(--accent)" : "var(--text-primary)",
+                      background: effBold ? "var(--accent-soft)" : "var(--bg-surface)",
+                    }}
+                  >
+                    B
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    title={t("rtfItalicTitle")}
+                    onClick={() => {
+                      setEditorContextMenu(null);
+                      applyInlineToggle("i", ctxSel);
+                    }}
+                    className="hover-menu flex h-8 items-center justify-center rounded-lg text-[13px] italic font-semibold transition"
+                    style={{
+                      color: effItalic ? "var(--accent)" : "var(--text-primary)",
+                      background: effItalic ? "var(--accent-soft)" : "var(--bg-surface)",
+                    }}
+                  >
+                    I
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    title={t("rtfUnderlineTitle")}
+                    onClick={() => {
+                      setEditorContextMenu(null);
+                      applyInlineToggle("u", ctxSel);
+                    }}
+                    className="hover-menu flex h-8 items-center justify-center rounded-lg text-[13px] font-semibold underline transition"
+                    style={{
+                      color: effUnderline ? "var(--accent)" : "var(--text-primary)",
+                      background: effUnderline ? "var(--accent-soft)" : "var(--bg-surface)",
+                    }}
+                  >
+                    U
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    title={t("rtfStrikeTitle")}
+                    onClick={() => {
+                      setEditorContextMenu(null);
+                      applyInlineToggle("s", ctxSel);
+                    }}
+                    className="hover-menu flex h-8 items-center justify-center rounded-lg text-[13px] font-semibold line-through transition"
+                    style={{
+                      color: effStrike ? "var(--accent)" : "var(--text-primary)",
+                      background: effStrike ? "var(--accent-soft)" : "var(--bg-surface)",
+                    }}
+                  >
+                    S
+                  </button>
+                </div>
+
+                {/* Color dots row */}
+                <div className="flex items-center justify-between gap-1 px-2 py-1">
+                  {RICH_TEXT_COLORS.map((swatch) => {
+                    const selected = effColor === swatch.hex;
+                    return (
+                      <button
+                        key={swatch.id}
+                        type="button"
+                        role="menuitem"
+                        title={t(swatch.labelKey)}
+                        onClick={() => {
+                          setEditorContextMenu(null);
+                          applyTextColor(selected ? null : swatch.hex, ctxSel);
+                        }}
+                        className="h-5 w-5 rounded-full transition hover:scale-110"
+                        style={{
+                          background: swatch.css,
+                          boxShadow: selected
+                            ? "0 0 0 2px var(--bg-panel-solid), 0 0 0 3.5px var(--accent)"
+                            : undefined,
+                        }}
+                      />
+                    );
+                  })}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    title={t("rtfColorReset")}
+                    onClick={() => {
+                      setEditorContextMenu(null);
+                      applyTextColor(null, ctxSel);
+                    }}
+                    className="hover-menu flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-bold"
+                    style={{
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    ×
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setEditorContextMenu(null);
+                    applyListToggle("lst_1", ctxSel);
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] font-medium transition"
+                  style={
+                    ctxFmt.listType === "lst_1"
+                      ? { background: "var(--accent-soft)", color: "var(--accent)" }
+                      : undefined
+                  }
+                >
+                  <List className="h-4 w-4 shrink-0" />
+                  <span className="flex-1">{t("rtfBulletListTitle")}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setEditorContextMenu(null);
+                    applyListToggle("lst_2", ctxSel);
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] font-medium transition"
+                  style={
+                    ctxFmt.listType === "lst_2"
+                      ? { background: "var(--accent-soft)", color: "var(--accent)" }
+                      : undefined
+                  }
+                >
+                  <ListOrdered className="h-4 w-4 shrink-0" />
+                  <span className="flex-1">{t("rtfOrderedListTitle")}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setEditorContextMenu(null);
+                    applyClearFormatting(ctxSel);
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] font-medium transition"
+                >
+                  <RemoveFormatting className="h-4 w-4 shrink-0" />
+                  <span className="flex-1">{t("rtfClearFormatTitle")}</span>
+                </button>
+
+                {!rtfModalVisible && (
+                  <>
+                    <div className="my-1 h-px" style={{ background: "var(--border-subtle)" }} />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setEditorContextMenu(null);
+                        setActionsMenuOpen(false);
+                        closeEmojiPicker();
+                        setRtfBarOpen(true);
+                      }}
+                      className="hover-menu flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] font-medium transition"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-[11px] font-bold">
+                        Aa
+                      </span>
+                      <span className="flex-1">{t("rtfContextOpenModal")}</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            );
+          })(),
+          document.body,
+        )}
     </footer>
   );
 }

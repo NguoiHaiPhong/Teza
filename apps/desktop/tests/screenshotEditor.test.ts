@@ -4,6 +4,7 @@ import {
   buildScreenshotFileName,
   clampCropRect,
   computeArrowHead,
+  dataUrlToPngFile,
   mapAnnotationsAfterCrop,
   normalizeRect,
   resizeCropRect,
@@ -100,4 +101,15 @@ test("computeArrowHead and mapAnnotationsAfterCrop transform shapes cleanly", ()
 test("buildScreenshotFileName formats padded local timestamp", () => {
   const d = new Date(2026, 10, 21, 9, 5, 7);
   assert.equal(buildScreenshotFileName(d), "screenshot_20261121_090507.png");
+});
+
+test("dataUrlToPngFile decodes base64 PNG data URL into a typed File", async () => {
+  const pngHeaderBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const b64 = Buffer.from(pngHeaderBytes).toString("base64");
+  const file = dataUrlToPngFile(`data:image/png;base64,${b64}`, "crop_test.png");
+  assert.equal(file.name, "crop_test.png");
+  assert.equal(file.type, "image/png");
+  assert.equal(file.size, pngHeaderBytes.length);
+  const out = new Uint8Array(await file.arrayBuffer());
+  assert.deepEqual(Array.from(out), Array.from(pngHeaderBytes));
 });

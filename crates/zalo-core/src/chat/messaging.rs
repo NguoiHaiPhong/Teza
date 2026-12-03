@@ -14,11 +14,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::sync::oneshot;
 
 use crate::chat::parser::{
-    clean_group_id, normalize_media_url, pick_str, sticker_image_url, PhotoUploadDoneEvent,
-    VoiceUploadDoneEvent,
+    clean_group_id, normalize_media_url, normalize_ts_ms, pick_str, sticker_image_url,
+    PhotoUploadDoneEvent, VoiceUploadDoneEvent,
 };
-use crate::chat::{LinkPreviewDto, MessageDto, MessageMention, PhotoAlbumBundle, QuoteRef, ThreadKind};
-use crate::session::{Session, SessionError, ShareFileLimits};
+use crate::chat::{
+    sanitize_text_styles, LinkPreviewDto, MessageDto, MessageMention, PhotoAlbumBundle, QuoteRef,
+    TextStyleSpanDto, ThreadKind,
+};
+use crate::session::{
+    is_server_clock_calibrated, server_now_ms, Session, SessionError, ShareFileLimits,
+};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StickerItem {
@@ -566,7 +571,7 @@ pub async fn send_sticker(
         sender_name: "Bạn".into(),
         text: "[Nhãn dán]".into(),
         msg_type: "chat.sticker".into(),
-        ts: client_id as i64,
+        ts: resolve_sent_message_ts(dec.get("data"), client_id),
         is_outgoing: true,
         is_recalled: false,
         is_pinned: false,
@@ -787,7 +792,7 @@ pub async fn send_contact_card(
         sender_name: "Bạn".into(),
         text,
         msg_type: "chat.card".into(),
-        ts: client_id as i64,
+        ts: resolve_sent_message_ts(dec.get("data"), client_id),
         is_outgoing: true,
         is_recalled: false,
         is_pinned: false,
@@ -1214,6 +1219,7 @@ pub async fn send_gif_from_url_with_options(
                     Ok(dec)
                 }) {
                     Ok(dec) => {
+                        let sent_ts = resolve_sent_message_ts(dec.get("data"), client_id);
                         let msg_id = dec
                             .get("data")
                             .and_then(|d| pick_str(d, &["msgId", "globalMsgId"]))
@@ -1248,7 +1254,7 @@ pub async fn send_gif_from_url_with_options(
                             sender_name: "Bạn".into(),
                             text,
                             msg_type: "chat.gif".into(),
-                            ts: client_id as i64,
+                            ts: sent_ts,
                             is_outgoing: true,
                             is_recalled: false,
                             is_pinned: false,
@@ -1753,13 +1759,42 @@ fn obj(pairs: &[(&str, Value)]) -> Value {
 
 pub fn next_client_id() -> u64 {
     static LAST_ID: AtomicU64 = AtomicU64::new(0);
-    let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let now = server_now_ms().max(0) as u64;
     let prev = LAST_ID
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
             Some(now.max(last.saturating_add(1)))
         })
         .unwrap_or_else(|x| x);
     now.max(prev.saturating_add(1))
+}
+
+/// Resolve the best chronological timestamp for a freshly sent outgoing message:
+/// 1. Explicit server timestamp (`ts` / `sendTime` / `timestamp`) from Zalo's response payload;
+/// 2. Server-calibrated current clock (`server_now_ms()`) once calibrated from HTTP `Date` / WS
+///    (prevents out-of-order messages on relay workstations with skewed clocks or slow uploads);
+/// 3. Fallback to `fallback_client_id`.
+pub(crate) fn resolve_sent_message_ts(resp_data: Option<&Value>, fallback_client_id: u64) -> i64 {
+    if let Some(node) = resp_data {
+        for key in ["ts", "sendTime", "timestamp"] {
+            if let Some(raw) = node
+                .get(key)
+                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse::<i64>().ok()))
+            {
+                let norm = normalize_ts_ms(raw);
+                if norm >= 1_577_836_800_000 {
+                    return norm;
+                }
+            }
+        }
+    }
+    let calibrated_now = server_now_ms();
+    if is_server_clock_calibrated() && calibrated_now >= 1_577_836_800_000 {
+        calibrated_now
+    } else if fallback_client_id >= 1_577_836_800_000 {
+        fallback_client_id as i64
+    } else {
+        calibrated_now.max(fallback_client_id as i64)
+    }
 }
 
 fn resolve_chat_host(session: &Session) -> &str {
@@ -1942,12 +1977,108 @@ fn build_group_mention_body(
     ])
 }
 
+#[derive(serde::Serialize)]
+struct WireTextProperties<'a> {
+    styles: &'a [TextStyleSpanDto],
+    ver: u8,
+}
+
+/// Serialize sanitized rich-text style spans into Zalo PC 26.11.12's `textProperties` JSON string
+/// (`{"styles":[...],"ver":0}`). Returns `None` when no valid spans remain.
+pub fn serialize_text_properties(styles: &[TextStyleSpanDto], text: &str) -> Option<String> {
+    let sanitized = sanitize_text_styles(styles, text.encode_utf16().count());
+    if sanitized.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&WireTextProperties {
+        styles: &sanitized,
+        ver: 0,
+    })
+    .ok()
+}
+
 fn attach_urgency_metadata(body: &mut Value, urgency: u8) {
     if matches!(urgency, 1 | 2) {
         if let Some(m) = body.as_object_mut() {
             m.insert("metaData".to_string(), json!({ "urgency": urgency }));
         }
     }
+}
+
+fn attach_text_properties(body: &mut Value, text_properties: Option<&str>) {
+    if let Some(tp) = text_properties.filter(|s| !s.is_empty()) {
+        if let Some(m) = body.as_object_mut() {
+            m.insert("textProperties".to_string(), json!(tp));
+        }
+    }
+}
+
+fn build_group_mention_body_with_options(
+    grid: &str,
+    text: &str,
+    mention_info: &str,
+    client_id: u64,
+    imei: &str,
+    urgency: u8,
+    text_properties: Option<&str>,
+) -> Value {
+    let mut body = build_group_mention_body(grid, text, mention_info, client_id, imei);
+    attach_urgency_metadata(&mut body, urgency);
+    attach_text_properties(&mut body, text_properties);
+    body
+}
+
+fn build_group_sendmsg_body(
+    grid: &str,
+    text: &str,
+    mention_info: Option<&str>,
+    client_id: u64,
+    imei: &str,
+    urgency: u8,
+    text_properties: Option<&str>,
+) -> Value {
+    let mut body = obj(&[
+        ("grid", json!(grid)),
+        ("message", json!(text)),
+        ("clientId", json!(client_id)),
+        ("visibility", json!(0)),
+        ("ttl", json!(0)),
+        ("imei", json!(imei)),
+    ]);
+    if let Some(mi) = mention_info.filter(|s| !s.is_empty()) {
+        if let Some(m) = body.as_object_mut() {
+            m.insert("mentionInfo".to_string(), json!(mi));
+        }
+    }
+    attach_urgency_metadata(&mut body, urgency);
+    attach_text_properties(&mut body, text_properties);
+    body
+}
+
+fn build_dm_text_body(
+    thread_id: &str,
+    text: &str,
+    mention_info: Option<&str>,
+    client_id: u64,
+    imei: &str,
+    urgency: u8,
+    text_properties: Option<&str>,
+) -> Value {
+    let mut body = obj(&[
+        ("toid", json!(thread_id)),
+        ("message", json!(text)),
+        ("clientId", json!(client_id)),
+        ("imei", json!(imei)),
+        ("ttl", json!(0)),
+    ]);
+    if let Some(mi) = mention_info.filter(|s| !s.is_empty()) {
+        if let Some(m) = body.as_object_mut() {
+            m.insert("mentionInfo".to_string(), json!(mi));
+        }
+    }
+    attach_urgency_metadata(&mut body, urgency);
+    attach_text_properties(&mut body, text_properties);
+    body
 }
 
 fn outgoing_to_message_mentions(mentions: &[OutgoingMention]) -> Vec<MessageMention> {
@@ -1980,6 +2111,18 @@ pub async fn send_text_with_options(
     mentions: &[OutgoingMention],
     urgency: u8,
 ) -> Result<MessageDto> {
+    send_text_with_styles(session, thread_id, kind, text, mentions, urgency, None).await
+}
+
+pub async fn send_text_with_styles(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    text: &str,
+    mentions: &[OutgoingMention],
+    urgency: u8,
+    text_styles: Option<&[TextStyleSpanDto]>,
+) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
@@ -1992,6 +2135,12 @@ pub async fn send_text_with_options(
         None
     };
     let clean_urgency = if matches!(urgency, 1 | 2) { urgency } else { 0 };
+    let clean_styles = text_styles
+        .map(|s| sanitize_text_styles(s, text.encode_utf16().count()))
+        .filter(|v| !v.is_empty());
+    let text_properties_json = clean_styles
+        .as_deref()
+        .and_then(|s| serialize_text_properties(s, text));
 
     let send_once = |url: String, body: Value| async move {
         let params = session.encoded_params(&body)?;
@@ -2005,9 +2154,15 @@ pub async fn send_text_with_options(
         let grid = clean_group_id(thread_id);
         let group_host = session.domains.group.trim_end_matches('/');
         if let Some(ref mention_info) = mention_info_json {
-            let mut mention_body =
-                build_group_mention_body(grid, text, mention_info, client_id, &session.imei);
-            attach_urgency_metadata(&mut mention_body, clean_urgency);
+            let mention_body = build_group_mention_body_with_options(
+                grid,
+                text,
+                mention_info,
+                client_id,
+                &session.imei,
+                clean_urgency,
+                text_properties_json.as_deref(),
+            );
             let mention_url = format!("{group_host}/api/group/mention?{}", session.common_params());
             match send_once(mention_url, mention_body).await {
                 Ok(ok) => (ok, client_id),
@@ -2016,49 +2171,44 @@ pub async fn send_text_with_options(
                         return Err(first_err);
                     }
                     // Reuse `client_id` so Zalo server-side deduplication prevents duplicate pings.
-                    let mut fallback_body = obj(&[
-                        ("grid", json!(grid)),
-                        ("message", json!(text)),
-                        ("mentionInfo", json!(mention_info)),
-                        ("clientId", json!(client_id)),
-                        ("visibility", json!(0)),
-                        ("ttl", json!(0)),
-                        ("imei", json!(session.imei)),
-                    ]);
-                    attach_urgency_metadata(&mut fallback_body, clean_urgency);
+                    let fallback_body = build_group_sendmsg_body(
+                        grid,
+                        text,
+                        Some(mention_info.as_str()),
+                        client_id,
+                        &session.imei,
+                        clean_urgency,
+                        text_properties_json.as_deref(),
+                    );
                     let fallback_url =
                         format!("{group_host}/api/group/sendmsg?{}", session.common_params());
                     (send_once(fallback_url, fallback_body).await?, client_id)
                 }
             }
         } else {
-            let mut body = obj(&[
-                ("grid", json!(grid)),
-                ("message", json!(text)),
-                ("clientId", json!(client_id)),
-                ("visibility", json!(0)),
-                ("ttl", json!(0)),
-                ("imei", json!(session.imei)),
-            ]);
-            attach_urgency_metadata(&mut body, clean_urgency);
+            let body = build_group_sendmsg_body(
+                grid,
+                text,
+                None,
+                client_id,
+                &session.imei,
+                clean_urgency,
+                text_properties_json.as_deref(),
+            );
             let url = format!("{group_host}/api/group/sendmsg?{}", session.common_params());
             (send_once(url, body).await?, client_id)
         }
     } else {
         let host = resolve_chat_host(session);
-        let mut body = obj(&[
-            ("toid", json!(thread_id)),
-            ("message", json!(text)),
-            ("clientId", json!(client_id)),
-            ("imei", json!(session.imei)),
-            ("ttl", json!(0)),
-        ]);
-        if let Some(ref mention_info) = mention_info_json {
-            if let Some(m) = body.as_object_mut() {
-                m.insert("mentionInfo".to_string(), json!(mention_info));
-            }
-        }
-        attach_urgency_metadata(&mut body, clean_urgency);
+        let body = build_dm_text_body(
+            thread_id,
+            text,
+            mention_info_json.as_deref(),
+            client_id,
+            &session.imei,
+            clean_urgency,
+            text_properties_json.as_deref(),
+        );
         let url = format!("{host}/api/message/sms?{}", session.common_params());
         (send_once(url, body).await?, client_id)
     };
@@ -2076,7 +2226,7 @@ pub async fn send_text_with_options(
         sender_name: "Bạn".into(),
         text: text.to_string(),
         msg_type: "chat.text".into(),
-        ts: used_client_id as i64,
+        ts: resolve_sent_message_ts(dec.get("data"), used_client_id),
         is_outgoing: true,
         is_recalled: false,
         is_pinned: false,
@@ -2086,6 +2236,7 @@ pub async fn send_text_with_options(
         attachment_name: None,
         mentions: outgoing_to_message_mentions(&clean_mentions),
         urgency: clean_urgency,
+        text_styles: clean_styles,
         ..Default::default()
     })
 }
@@ -2282,6 +2433,38 @@ pub async fn send_quote_with_meta(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_quote_request_body_with_options(
+    my_uid: &str,
+    imei: &str,
+    thread_id: &str,
+    kind: ThreadKind,
+    text: &str,
+    quoted: &MessageDto,
+    mention_info_json: Option<&str>,
+    quoted_msg_type: Option<&str>,
+    quoted_attach_json: Option<&str>,
+    client_id: u64,
+    urgency: u8,
+    text_properties: Option<&str>,
+) -> (&'static str, Value) {
+    let (ep, mut body) = build_quote_request_body(
+        my_uid,
+        imei,
+        thread_id,
+        kind,
+        text,
+        quoted,
+        mention_info_json,
+        quoted_msg_type,
+        quoted_attach_json,
+        client_id,
+    );
+    attach_urgency_metadata(&mut body, urgency);
+    attach_text_properties(&mut body, text_properties);
+    (ep, body)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn send_quote_with_options(
     session: &Session,
     thread_id: &str,
@@ -2292,6 +2475,34 @@ pub async fn send_quote_with_options(
     quoted_msg_type: Option<&str>,
     quoted_attach_json: Option<&str>,
     urgency: u8,
+) -> Result<MessageDto> {
+    send_quote_with_styles(
+        session,
+        thread_id,
+        kind,
+        text,
+        quoted,
+        mentions,
+        quoted_msg_type,
+        quoted_attach_json,
+        urgency,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_quote_with_styles(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    text: &str,
+    quoted: &MessageDto,
+    mentions: &[OutgoingMention],
+    quoted_msg_type: Option<&str>,
+    quoted_attach_json: Option<&str>,
+    urgency: u8,
+    text_styles: Option<&[TextStyleSpanDto]>,
 ) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
@@ -2305,8 +2516,14 @@ pub async fn send_quote_with_options(
         None
     };
     let clean_urgency = if matches!(urgency, 1 | 2) { urgency } else { 0 };
+    let clean_styles = text_styles
+        .map(|s| sanitize_text_styles(s, text.encode_utf16().count()))
+        .filter(|v| !v.is_empty());
+    let text_properties_json = clean_styles
+        .as_deref()
+        .and_then(|s| serialize_text_properties(s, text));
 
-    let (ep, mut body) = build_quote_request_body(
+    let (ep, body) = build_quote_request_body_with_options(
         &session.profile.uid,
         &session.imei,
         thread_id,
@@ -2317,8 +2534,9 @@ pub async fn send_quote_with_options(
         quoted_msg_type,
         quoted_attach_json,
         client_id,
+        clean_urgency,
+        text_properties_json.as_deref(),
     );
-    attach_urgency_metadata(&mut body, clean_urgency);
     let url = if is_group {
         format!(
             "{}{ep}?{}",
@@ -2348,7 +2566,7 @@ pub async fn send_quote_with_options(
         sender_name: "Bạn".into(),
         text: text.to_string(),
         msg_type: "chat.text".into(),
-        ts: client_id as i64,
+        ts: resolve_sent_message_ts(dec.get("data"), client_id),
         is_outgoing: true,
         is_recalled: false,
         is_pinned: false,
@@ -2362,6 +2580,7 @@ pub async fn send_quote_with_options(
         attachment_name: None,
         mentions: outgoing_to_message_mentions(&clean_mentions),
         urgency: clean_urgency,
+        text_styles: clean_styles,
         ..Default::default()
     })
 }
@@ -4456,7 +4675,7 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         } else {
             "chat.photo".into()
         },
-        ts: ctx.client_id as i64,
+        ts: resolve_sent_message_ts(Some(send_data), ctx.client_id),
         is_outgoing: true,
         is_recalled: false,
         is_pinned: false,
@@ -4671,7 +4890,7 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
         sender_name: "Bạn".into(),
         text,
         msg_type: "chat.file".into(),
-        ts: ctx.client_id as i64,
+        ts: resolve_sent_message_ts(send_dec.get("data"), ctx.client_id),
         is_outgoing: true,
         is_recalled: false,
         is_pinned: false,
@@ -5458,7 +5677,7 @@ pub async fn send_voice_bytes_with_duration(
         sender_name: "Bạn".into(),
         text: "[Tin nhắn thoại]".into(),
         msg_type: "chat.voice".into(),
-        ts: client_id as i64,
+        ts: resolve_sent_message_ts(dec.get("data"), client_id),
         is_outgoing: true,
         is_recalled: false,
         is_pinned: false,
@@ -5873,7 +6092,7 @@ where
             meta.caption.trim().to_string()
         },
         msg_type: "chat.video.msg".into(),
-        ts: client_id as i64,
+        ts: resolve_sent_message_ts(dec.get("data"), client_id),
         is_outgoing: true,
         is_recalled: false,
         is_pinned: false,
@@ -6029,6 +6248,70 @@ pub async fn send_link_message(
     mentions: &[OutgoingMention],
     urgency: u8,
 ) -> Result<MessageDto> {
+    send_link_message_with_styles(session, thread_id, kind, text, preview, mentions, urgency, None)
+        .await
+}
+
+/// Build the encrypted request body for `POST /api/message/link` or `/api/group/sendlink`,
+/// attaching `metaData.urgency` and `textProperties` (matching Zalo PC 26.11.12 `sendLinkMessage`).
+#[allow(clippy::too_many_arguments)]
+fn build_link_message_body(
+    thread_id: &str,
+    is_group: bool,
+    msg_text: &str,
+    title: &str,
+    preview: &LinkPreviewDto,
+    client_id: u64,
+    mention_info: &str,
+    imei: &str,
+    urgency: u8,
+    text_properties: Option<&str>,
+) -> Value {
+    let mut body_map = Map::new();
+    body_map.insert("msg".into(), json!(msg_text));
+    body_map.insert("href".into(), json!(preview.href));
+    body_map.insert("src".into(), json!(preview.src));
+    body_map.insert("title".into(), json!(title));
+    body_map.insert("desc".into(), json!(preview.desc));
+    body_map.insert("language".into(), json!("vi"));
+    body_map.insert("thumb".into(), json!(preview.thumb));
+    body_map.insert("type".into(), json!(preview.link_type));
+    body_map.insert(
+        "media".into(),
+        json!(if preview.media_json.trim().is_empty() {
+            "{}"
+        } else {
+            preview.media_json.as_str()
+        }),
+    );
+    body_map.insert("clientId".into(), json!(client_id));
+    body_map.insert("mentionInfo".into(), json!(mention_info));
+    body_map.insert("imei".into(), json!(imei));
+    body_map.insert("ttl".into(), json!(0));
+    if is_group {
+        body_map.insert("grid".into(), json!(clean_group_id(thread_id)));
+        body_map.insert("visibility".into(), json!(0));
+    } else {
+        body_map.insert("toId".into(), json!(thread_id.trim()));
+    }
+    let mut body = Value::Object(body_map);
+    attach_urgency_metadata(&mut body, urgency);
+    attach_text_properties(&mut body, text_properties);
+    body
+}
+
+/// Send a rich link message with optional Zalo PC 26.11.12 `textProperties` (`styles`).
+#[allow(clippy::too_many_arguments)]
+pub async fn send_link_message_with_styles(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    text: &str,
+    preview: &LinkPreviewDto,
+    mentions: &[OutgoingMention],
+    urgency: u8,
+    text_styles: Option<&[TextStyleSpanDto]>,
+) -> Result<MessageDto> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
@@ -6051,45 +6334,38 @@ pub async fn send_link_message(
     } else {
         preview.title.trim().to_string()
     };
-    let mut body_map = Map::new();
-    body_map.insert("msg".into(), json!(msg_text));
-    body_map.insert("href".into(), json!(preview.href));
-    body_map.insert("src".into(), json!(preview.src));
-    body_map.insert("title".into(), json!(title));
-    body_map.insert("desc".into(), json!(preview.desc));
-    body_map.insert("language".into(), json!("vi"));
-    body_map.insert("thumb".into(), json!(preview.thumb));
-    body_map.insert("type".into(), json!(preview.link_type));
-    body_map.insert(
-        "media".into(),
-        json!(if preview.media_json.trim().is_empty() {
-            "{}"
-        } else {
-            preview.media_json.as_str()
-        }),
-    );
-    body_map.insert("clientId".into(), json!(client_id));
-    body_map.insert("mentionInfo".into(), json!(mention_info));
-    body_map.insert("imei".into(), json!(session.imei));
-    body_map.insert("ttl".into(), json!(0));
+    let clean_styles: Option<Vec<TextStyleSpanDto>> = text_styles
+        .map(|s| sanitize_text_styles(s, msg_text.encode_utf16().count()))
+        .filter(|v| !v.is_empty());
+    let text_properties = clean_styles
+        .as_deref()
+        .and_then(|s| serialize_text_properties(s, &msg_text));
+
     let url = if is_group {
-        body_map.insert("grid".into(), json!(clean_group_id(thread_id)));
-        body_map.insert("visibility".into(), json!(0));
         format!(
             "{}/api/group/sendlink?{}",
             session.domains.group.trim_end_matches('/'),
             session.common_params()
         )
     } else {
-        body_map.insert("toId".into(), json!(thread_id.trim()));
         format!(
             "{}/api/message/link?{}",
             resolve_chat_host(session),
             session.common_params()
         )
     };
-    let mut body = Value::Object(body_map);
-    attach_urgency_metadata(&mut body, clean_urgency);
+    let body = build_link_message_body(
+        thread_id,
+        is_group,
+        &msg_text,
+        &title,
+        preview,
+        client_id,
+        &mention_info,
+        &session.imei,
+        clean_urgency,
+        text_properties.as_deref(),
+    );
     let params = session.encoded_params(&body)?;
     let raw = session.post_form(&url, format!("params={params}")).await?;
     let dec = session.maybe_decrypt(raw, session.session_key_bytes());
@@ -6100,16 +6376,18 @@ pub async fn send_link_message(
         .and_then(|d| pick_str(d, &["msgId", "globalMsgId"]))
         .unwrap_or_else(|| client_id.to_string());
 
-    let display_text = if preview.desc.trim().is_empty() {
+    let (display_text, preserved_styles) = if preview.desc.trim().is_empty() {
         if msg_text.contains(&preview.href) {
-            msg_text
+            (msg_text, clean_styles)
         } else {
-            format!("{msg_text}\n{}", preview.href)
+            (format!("{msg_text}\n{}", preview.href), clean_styles)
         }
     } else if msg_text == preview.href {
-        format!("{title}\n{}\n{}", preview.desc.trim(), preview.href)
+        // `display_text` prepends `title` + `desc` ahead of `href`, so offsets relative to `msg_text`
+        // no longer align with offset 0 of `display_text`.
+        (format!("{title}\n{}\n{}", preview.desc.trim(), preview.href), None)
     } else {
-        format!("{msg_text}\n{title}\n{}", preview.href)
+        (format!("{msg_text}\n{title}\n{}", preview.href), clean_styles)
     };
 
     Ok(MessageDto {
@@ -6120,7 +6398,7 @@ pub async fn send_link_message(
         sender_name: "Bạn".into(),
         text: display_text,
         msg_type: "chat.link".into(),
-        ts: client_id as i64,
+        ts: resolve_sent_message_ts(dec.get("data"), client_id),
         is_outgoing: true,
         is_recalled: false,
         is_pinned: false,
@@ -6135,6 +6413,7 @@ pub async fn send_link_message(
         } else {
             Some(preview.thumb.clone())
         },
+        text_styles: preserved_styles,
         ..Default::default()
     })
 }
@@ -6510,7 +6789,7 @@ pub async fn forward_message_native(
                             sender_name: "Bạn".into(),
                             text: msg.text.clone(),
                             msg_type: msg.msg_type.clone(),
-                            ts: client_id as i64,
+                            ts: resolve_sent_message_ts(dec.get("data"), client_id),
                             is_outgoing: true,
                             is_recalled: false,
                             is_pinned: false,
@@ -6638,6 +6917,7 @@ pub async fn mforward_message_native(
                     std::collections::HashMap<String, String>,
                     std::collections::HashMap<String, String>,
                 )> = None;
+                let mut response_data: Option<Value> = None;
                 let mut expired_err: Option<anyhow::Error> = None;
                 if let Ok(params) = session.encoded_params(&Value::Object(body)) {
                     let form_body = format!("params={params}");
@@ -6655,6 +6935,7 @@ pub async fn mforward_message_native(
                                         let maps = parse_mforward_success_ids(&dec);
                                         if !maps.0.is_empty() || !maps.1.is_empty() {
                                             success_maps = Some(maps);
+                                            response_data = dec.get("data").cloned();
                                         }
                                         break;
                                     }
@@ -6705,7 +6986,7 @@ pub async fn mforward_message_native(
                                 sender_name: "Bạn".into(),
                                 text: msg.text.clone(),
                                 msg_type: msg.msg_type.clone(),
-                                ts: cid as i64,
+                                ts: resolve_sent_message_ts(response_data.as_ref(), cid),
                                 is_outgoing: true,
                                 is_recalled: false,
                                 is_pinned: false,
@@ -8904,5 +9185,203 @@ mod tests {
             encode_link_uri("https://example.com/path?a=1&b=2#top"),
             "https://example.com/path?a=1&b=2#top"
         );
+    }
+
+    #[test]
+    fn serialize_text_properties_and_builders_include_wire_json_string() {
+        let text = "Hello World";
+        let styles = vec![
+            TextStyleSpanDto {
+                start: 0,
+                len: 5,
+                st: "b,i,c_DB342E,bad_token".into(),
+            },
+            TextStyleSpanDto {
+                start: 6,
+                len: 99, // clamped to 5
+                st: "u,f_18".into(),
+            },
+        ];
+
+        let serialized = serialize_text_properties(&styles, text).expect("non-empty textProperties");
+        assert_eq!(
+            serialized,
+            r#"{"styles":[{"start":0,"len":5,"st":"b,i,c_db342e"},{"start":6,"len":5,"st":"u,f_18"}],"ver":0}"#
+        );
+
+        // Empty or invalid-only styles produce None and omit `textProperties` from payloads
+        assert!(serialize_text_properties(&[], text).is_none());
+        assert!(serialize_text_properties(
+            &[TextStyleSpanDto {
+                start: 0,
+                len: 5,
+                st: "<script>".into(),
+            }],
+            text
+        )
+        .is_none());
+
+        // 1. DM text (`/api/message/sms`)
+        let dm_body = build_dm_text_body(
+            "u-200",
+            text,
+            None,
+            1_796_000_000_001,
+            "imei-1",
+            1,
+            Some(&serialized),
+        );
+        assert_eq!(dm_body["toid"], "u-200");
+        assert_eq!(dm_body["textProperties"].as_str(), Some(serialized.as_str()));
+        assert_eq!(dm_body["metaData"]["urgency"], 1);
+
+        let dm_plain = build_dm_text_body("u-200", text, None, 1_796_000_000_002, "imei-1", 0, None);
+        assert!(dm_plain.get("textProperties").is_none());
+
+        // 2. Group text (`/api/group/sendmsg`)
+        let grp_body = build_group_sendmsg_body(
+            "9001",
+            text,
+            None,
+            1_796_000_000_003,
+            "imei-1",
+            0,
+            Some(&serialized),
+        );
+        assert_eq!(grp_body["grid"], "9001");
+        assert_eq!(grp_body["textProperties"].as_str(), Some(serialized.as_str()));
+
+        // 3. Group mention (`/api/group/mention`)
+        let mention_json = r#"[{"pos":0,"len":5,"uid":"u-200","type":0}]"#;
+        let mention_body = build_group_mention_body_with_options(
+            "9001",
+            text,
+            mention_json,
+            1_796_000_000_004,
+            "imei-1",
+            2,
+            Some(&serialized),
+        );
+        assert_eq!(mention_body["grid"], "9001");
+        assert_eq!(mention_body["mentionInfo"], mention_json);
+        assert_eq!(
+            mention_body["textProperties"].as_str(),
+            Some(serialized.as_str())
+        );
+        assert_eq!(mention_body["metaData"]["urgency"], 2);
+
+        // 4. DM quote (`/api/message/quote`) & Group quote (`/api/group/quote`)
+        let quoted = MessageDto {
+            msg_id: "555001".into(),
+            cli_msg_id: Some("1795999999000".into()),
+            thread_id: "u-200".into(),
+            sender_id: "u-200".into(),
+            sender_name: "An".into(),
+            text: "Gốc".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_795_999_999_000,
+            ..Default::default()
+        };
+        let (dm_q_ep, dm_q_body) = build_quote_request_body_with_options(
+            "u-100",
+            "imei-1",
+            "u-200",
+            ThreadKind::Direct,
+            text,
+            &quoted,
+            None,
+            None,
+            None,
+            1_796_000_000_005,
+            0,
+            Some(&serialized),
+        );
+        assert_eq!(dm_q_ep, "/api/message/quote");
+        assert_eq!(
+            dm_q_body["textProperties"].as_str(),
+            Some(serialized.as_str())
+        );
+
+        let (grp_q_ep, grp_q_body) = build_quote_request_body_with_options(
+            "u-100",
+            "imei-1",
+            "g9001",
+            ThreadKind::Group,
+            text,
+            &quoted,
+            Some(mention_json),
+            None,
+            None,
+            1_796_000_000_006,
+            1,
+            Some(&serialized),
+        );
+        assert_eq!(grp_q_ep, "/api/group/quote");
+        assert_eq!(
+            grp_q_body["textProperties"].as_str(),
+            Some(serialized.as_str())
+        );
+        assert_eq!(grp_q_body["mentionInfo"], mention_json);
+        assert_eq!(grp_q_body["metaData"]["urgency"], 1);
+
+        // 5. DM link (`/api/message/link`) & Group link (`/api/group/sendlink`)
+        let link_preview = LinkPreviewDto {
+            href: "https://example.com".into(),
+            src: "example.com".into(),
+            title: "Example".into(),
+            desc: "Desc".into(),
+            thumb: "https://example.com/thumb.jpg".into(),
+            link_type: 0,
+            media_json: "{}".into(),
+        };
+        let dm_link_body = build_link_message_body(
+            "u-200",
+            false,
+            text,
+            "Example",
+            &link_preview,
+            1_796_000_000_007,
+            "",
+            "imei-1",
+            1,
+            Some(&serialized),
+        );
+        assert_eq!(dm_link_body["toId"], "u-200");
+        assert_eq!(
+            dm_link_body["textProperties"].as_str(),
+            Some(serialized.as_str())
+        );
+        assert_eq!(dm_link_body["metaData"]["urgency"], 1);
+
+        let grp_link_body = build_link_message_body(
+            "g9001",
+            true,
+            text,
+            "Example",
+            &link_preview,
+            1_796_000_000_008,
+            mention_json,
+            "imei-1",
+            0,
+            Some(&serialized),
+        );
+        assert_eq!(grp_link_body["grid"], "9001");
+        assert_eq!(
+            grp_link_body["textProperties"].as_str(),
+            Some(serialized.as_str())
+        );
+        let grp_link_plain = build_link_message_body(
+            "g9001",
+            true,
+            text,
+            "Example",
+            &link_preview,
+            1_796_000_000_009,
+            "",
+            "imei-1",
+            0,
+            None,
+        );
+        assert!(grp_link_plain.get("textProperties").is_none());
     }
 }
