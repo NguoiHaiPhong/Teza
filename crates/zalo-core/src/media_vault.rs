@@ -2765,6 +2765,34 @@ impl MediaVault {
             return Ok(None);
         }
 
+        // Self-heal poisoned 0-byte or non-image cached media records (e.g. transient empty
+        // 200 OK responses from Zalo edge CDN nodes during photo replication).
+        let is_non_empty_media =
+            kind.eq_ignore_ascii_case("image")
+                || kind.eq_ignore_ascii_case("video")
+                || kind.eq_ignore_ascii_case("audio")
+                || kind.eq_ignore_ascii_case("thumb");
+        let poisoned_zero_byte = is_non_empty_media && obj.size_bytes == 0;
+        let poisoned_non_image = !poisoned_zero_byte
+            && (kind.eq_ignore_ascii_case("image") || kind.eq_ignore_ascii_case("thumb"))
+            && (obj.size_bytes < 64
+                || is_generic_mime(&obj.mime)
+                || !obj.mime.trim().to_ascii_lowercase().starts_with("image/"))
+            && !self
+                .sniff_cached_mime(&obj)
+                .await
+                .is_some_and(|m| m.starts_with("image/"));
+        if poisoned_zero_byte || poisoned_non_image {
+            let orphans = {
+                let guard = store.lock().await;
+                guard.invalidate_poisoned_media_url(url_hash).unwrap_or_default()
+            };
+            if !orphans.is_empty() {
+                self.unlink_rel_paths(&orphans).await;
+            }
+            return Ok(None);
+        }
+
         // Self-heal legacy blobs cached with generic MIME (e.g. `application/octet-stream`)
         // so `teza-media://` and Save-As always receive accurate Content-Type & extensions.
         if is_generic_mime(&obj.mime) && obj.size_bytes > 0 {
@@ -2895,55 +2923,117 @@ impl MediaVault {
         }
 
         let (part_path, meta_path) = self.partial_paths(&url_hash);
-        let meta = match download_resumable_with_fetcher(
-            &url_hash,
-            &part_path,
-            &meta_path,
-            &session.relay,
-            ResumableDownloadOptions::default(),
-            |range, if_range| async move {
-                session
-                    .send_media_get_with_range(url, range, if_range.as_deref())
-                    .await
-            },
-            &mut on_progress,
-        )
-        .await
-        {
-            Ok(meta) => meta,
-            Err(err) => {
-                if err
-                    .downcast_ref::<MediaDownloadError>()
-                    .is_some_and(MediaDownloadError::is_cdn_expired)
-                {
-                    cleanup_partial_files(&part_path, &meta_path).await;
-                    let guard = store.lock().await;
-                    let updated = guard
-                        .mark_media_cdn_status(&url_hash, MEDIA_CDN_STATUS_EXPIRED)
-                        .unwrap_or(0);
-                    if updated == 0 {
-                        let (tid, mid) = match msg_ref {
-                            Some((t, m)) => (t.to_string(), m.to_string()),
-                            None => ("__url__".to_string(), url_hash.clone()),
-                        };
-                        let variant = Self::default_variant_for_kind(kind).to_string();
-                        let _ = guard.link_message_media(&MessageMediaRecord {
-                            thread_id: tid,
-                            msg_id: mid,
-                            variant,
-                            url_hash: url_hash.clone(),
-                            sha256: None,
-                            original_name: None,
-                            saved_user_path: None,
-                            cdn_status: MEDIA_CDN_STATUS_EXPIRED,
-                            updated_ts: 0,
-                        });
+        let requires_non_empty = kind.eq_ignore_ascii_case("image")
+            || kind.eq_ignore_ascii_case("video")
+            || kind.eq_ignore_ascii_case("audio")
+            || kind.eq_ignore_ascii_case("thumb");
+        let requires_raster_image =
+            kind.eq_ignore_ascii_case("image") || kind.eq_ignore_ascii_case("thumb");
+
+        let mut transient_attempt = 0u8;
+        let mut meta = loop {
+            let downloaded = match download_resumable_with_fetcher(
+                &url_hash,
+                &part_path,
+                &meta_path,
+                &session.relay,
+                ResumableDownloadOptions::default(),
+                |range, if_range| async move {
+                    session
+                        .send_media_get_with_range(url, range, if_range.as_deref())
+                        .await
+                },
+                &mut on_progress,
+            )
+            .await
+            {
+                Ok(meta) => meta,
+                Err(err) => {
+                    if err
+                        .downcast_ref::<MediaDownloadError>()
+                        .is_some_and(MediaDownloadError::is_cdn_expired)
+                    {
+                        cleanup_partial_files(&part_path, &meta_path).await;
+                        let guard = store.lock().await;
+                        let updated = guard
+                            .mark_media_cdn_status(&url_hash, MEDIA_CDN_STATUS_EXPIRED)
+                            .unwrap_or(0);
+                        if updated == 0 {
+                            let (tid, mid) = match msg_ref {
+                                Some((t, m)) => (t.to_string(), m.to_string()),
+                                None => ("__url__".to_string(), url_hash.clone()),
+                            };
+                            let variant = Self::default_variant_for_kind(kind).to_string();
+                            let _ = guard.link_message_media(&MessageMediaRecord {
+                                thread_id: tid,
+                                msg_id: mid,
+                                variant,
+                                url_hash: url_hash.clone(),
+                                sha256: None,
+                                original_name: None,
+                                saved_user_path: None,
+                                cdn_status: MEDIA_CDN_STATUS_EXPIRED,
+                                updated_ts: 0,
+                            });
+                        }
                     }
+                    drop(leader_guard);
+                    return Err(err);
+                }
+            };
+
+            if requires_non_empty && downloaded.size_bytes == 0 {
+                cleanup_partial_files(&part_path, &meta_path).await;
+                if transient_attempt == 0 {
+                    transient_attempt = 1;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    continue;
                 }
                 drop(leader_guard);
-                return Err(err);
+                return Err(anyhow!(SessionError::Network(
+                    "Máy chủ media trả về dữ liệu rỗng (0 bytes)".to_string()
+                )));
             }
+
+            if requires_raster_image {
+                let mut head = Vec::new();
+                if let Ok(mut f) = tokio::fs::File::open(&part_path).await {
+                    let mut buf = [0u8; 32];
+                    if let Ok(n) = tokio::io::AsyncReadExt::read(&mut f, &mut buf).await {
+                        head.extend_from_slice(&buf[..n]);
+                    }
+                }
+                let sniffed = sniff_mime_from_bytes(&head);
+                let is_valid_img = sniffed.is_some_and(|m| m.starts_with("image/"))
+                    || (head.len() >= 12
+                        && &head[4..8] == b"ftyp"
+                        && matches!(&head[8..12], b"avif" | b"avis" | b"heic" | b"heif" | b"mif1"));
+                if !is_valid_img {
+                    cleanup_partial_files(&part_path, &meta_path).await;
+                    if transient_attempt == 0 {
+                        transient_attempt = 1;
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    drop(leader_guard);
+                    return Err(anyhow!(SessionError::Network(
+                        "Dữ liệu ảnh tải về không hợp lệ hoặc bị lỗi".to_string()
+                    )));
+                }
+            }
+
+            break downloaded;
         };
+        if requires_raster_image && is_generic_mime(&meta.mime) {
+            if let Ok(mut f) = tokio::fs::File::open(&part_path).await {
+                let mut buf = [0u8; 32];
+                if let Ok(n) = tokio::io::AsyncReadExt::read(&mut f, &mut buf).await {
+                    if let Some(sniffed) = sniff_mime_from_bytes(&buf[..n]) {
+                        meta.mime = sniffed.to_string();
+                    }
+                }
+            }
+        }
 
         let sha256_bytes = match decode_sha256_hex(&meta.sha256_hex) {
             Ok(b) => b,
@@ -4735,6 +4825,40 @@ mod tests {
         assert!(!meta_path.exists());
 
         server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn try_hit_cache_self_heals_poisoned_zero_byte_image_blob() {
+        let dir = test_temp_dir("poison-zero-byte");
+        let paths = StoragePaths::from_dir(&dir).unwrap();
+        let store = Arc::new(AsyncMutex::new(
+            MessageStore::open(&paths.history_db(Some("u_poison"))).unwrap(),
+        ));
+        let vault = MediaVault::open(&paths, Some("u_poison"), MediaVaultConfig::default()).unwrap();
+
+        let url = "https://photo-stal-10.zdn.vn/poisoned-image.jpg";
+        // Simulate legacy poisoned 0-byte ingestion (e.g. transient CDN empty response cached)
+        let poisoned = vault
+            .ingest_bytes(&store, &[], "image", "image/jpeg", Some(url), Some(("t1", "m1")), Some("image.jpg"))
+            .await
+            .unwrap();
+        assert_eq!(poisoned.size_bytes, 0);
+
+        // `try_hit_cache` MUST reject the 0-byte image blob and invalidate the poisoned URL map!
+        let url_hash = MediaVault::sha256_url(url);
+        let hit = vault
+            .try_hit_cache(&store, &url_hash, "image", Some(("t1", "m1")))
+            .await
+            .unwrap();
+        assert!(hit.is_none(), "0-byte cached image must not be returned as cache hit");
+
+        let guard = store.lock().await;
+        assert!(
+            guard.lookup_media_by_url_hash(&url_hash).unwrap().is_none(),
+            "poisoned URL mapping must be evicted from SQLite"
+        );
+        drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

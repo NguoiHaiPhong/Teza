@@ -91,6 +91,8 @@ impl AccountRuntime {
     }
 }
 
+pub type PendingOwnReactionEntry = (String, String, String, bool, std::time::Instant);
+
 pub struct AppState {
     pub paths: StoragePaths,
     pub account: AccountRuntime,
@@ -114,6 +116,7 @@ pub struct AppState {
     pub staged_raw_uploads: Arc<std::sync::Mutex<HashMap<String, StagedRawUpload>>>,
     pub upload_cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub recent_reaction_cli_ids: Arc<std::sync::Mutex<VecDeque<String>>>,
+    pub pending_own_reactions: Arc<std::sync::Mutex<Vec<PendingOwnReactionEntry>>>,
     pub ai_config: Arc<Mutex<AiConfig>>,
     pub zeroclaw_acp: ZeroClawAcpManager,
     pub zeroclaw_install_lock: Arc<Mutex<()>>,
@@ -213,6 +216,84 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         should_skip_ws_reaction_event_in_buf(&mut buf, event_cli_id, target_msg_id)
+    }
+
+    pub fn record_pending_own_reaction(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        emoji: &str,
+        removed: bool,
+    ) {
+        let mut list = self
+            .pending_own_reactions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        list.retain(|(_, _, _, _, ts)| now.duration_since(*ts).as_secs() < 15);
+        if list.len() >= 128 {
+            list.remove(0);
+        }
+        list.push((
+            thread_id.trim().to_string(),
+            msg_id.trim().to_string(),
+            emoji.trim().to_string(),
+            removed,
+            now,
+        ));
+    }
+
+    pub fn forget_pending_own_reaction(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        emoji: &str,
+        removed: bool,
+    ) {
+        let mut list = self
+            .pending_own_reactions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = list.iter().rposition(|(t, m, e, r, _)| {
+            t == thread_id.trim()
+                && m == msg_id.trim()
+                && e == emoji.trim()
+                && *r == removed
+        }) {
+            list.remove(pos);
+        }
+    }
+
+    /// Consume a matching pending own-reaction slot (within 15s TTL) so a WS echo of our
+    /// own tap is NEVER double-counted (`1 -> 2`) even when Zalo echoes a server `msgId` or
+    /// omits/rewrites `cliMsgId`.
+    pub fn consume_pending_own_reaction(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        emoji: Option<&str>,
+        removed: bool,
+    ) -> bool {
+        let mut list = self
+            .pending_own_reactions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        list.retain(|(_, _, _, _, ts)| now.duration_since(*ts).as_secs() < 15);
+        let clean_t = thread_id.trim();
+        let clean_m = msg_id.trim();
+        let clean_e = emoji.map(str::trim).unwrap_or("");
+        if let Some(pos) = list.iter().position(|(t, m, e, r, _)| {
+            *r == removed
+                && m == clean_m
+                && (t == clean_t || t.trim_start_matches('g') == clean_t.trim_start_matches('g'))
+                && (removed || clean_e.is_empty() || e == clean_e)
+        }) {
+            list.remove(pos);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -951,6 +1032,8 @@ pub(crate) struct WsThreadSyncOutcome {
     pub threads_touched: bool,
     pub resync_archived: bool,
     pub resync_labels: bool,
+    pub hidden_pin_changed: bool,
+    pub newly_hidden_thread_ids: Vec<String>,
 }
 
 fn parse_sync_i64(v: &serde_json::Value) -> Option<i64> {
@@ -981,10 +1064,28 @@ fn clean_sync_conv_id(raw: &str) -> String {
 
 fn extract_sync_ids_from_value(val: &serde_json::Value) -> Vec<String> {
     let mut out = Vec::new();
-    let Some(arr) = val.as_array() else {
+    let unwrapped_owned;
+    let effective = match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    unwrapped_owned = parsed;
+                    &unwrapped_owned
+                } else {
+                    val
+                }
+            } else {
+                val
+            }
+        }
+        _ => val,
+    };
+    let Some(arr) = effective.as_array() else {
         return out;
     };
     let id_keys = [
+        "thread_id",
         "id",
         "convId",
         "conversId",
@@ -993,22 +1094,43 @@ fn extract_sync_ids_from_value(val: &serde_json::Value) -> Vec<String> {
         "grid",
         "userId",
         "groupId",
+        "group_id",
     ];
     for entry in arr {
-        let candidate = match entry {
-            serde_json::Value::String(s) => Some(s.clone()),
-            serde_json::Value::Number(n) => Some(n.to_string()),
-            serde_json::Value::Object(_) => pick_str(entry, &id_keys),
-            _ => None,
+        let (candidate, is_group) = match entry {
+            serde_json::Value::String(s) => (
+                Some(s.clone()),
+                s.starts_with("group_") || s.starts_with('g') || s.starts_with('G'),
+            ),
+            serde_json::Value::Number(n) => (Some(n.to_string()), false),
+            serde_json::Value::Object(_) => {
+                let grp = entry
+                    .get("is_group")
+                    .or_else(|| entry.get("isGroup"))
+                    .and_then(|v| {
+                        v.as_bool()
+                            .or_else(|| parse_sync_i64(v).map(|n| n != 0))
+                    })
+                    .unwrap_or(false)
+                    || entry.get("type").and_then(parse_sync_i64) == Some(1)
+                    || entry.get("grid").is_some()
+                    || entry.get("groupId").is_some()
+                    || entry.get("group_id").is_some();
+                (pick_str(entry, &id_keys), grp)
+            }
+            _ => (None, false),
         };
         if let Some(raw) = candidate {
             let cleaned = clean_sync_conv_id(&raw);
-            if !cleaned.is_empty()
-                && cleaned != "0"
-                && cleaned != "-1"
-                && !out.iter().any(|x| x == &cleaned)
-            {
-                out.push(cleaned);
+            if !cleaned.is_empty() && cleaned != "0" && cleaned != "-1" {
+                let normalized = if is_group && !cleaned.starts_with('g') {
+                    format!("g{cleaned}")
+                } else {
+                    cleaned
+                };
+                if !out.iter().any(|x| x == &normalized) {
+                    out.push(normalized);
+                }
             }
         }
     }
@@ -1023,7 +1145,11 @@ fn resolve_stored_thread_id(store: &MessageStore, tid: &str) -> String {
     if store.get_thread_kind(clean).ok().flatten().is_some() {
         return clean.to_string();
     }
-    if !clean.starts_with('g') {
+    if let Some(bare) = clean.strip_prefix('g') {
+        if !bare.is_empty() && store.get_thread_kind(bare).ok().flatten().is_some() {
+            return bare.to_string();
+        }
+    } else {
         let prefixed = format!("g{clean}");
         if store.get_thread_kind(&prefixed).ok().flatten().is_some() {
             return prefixed;
@@ -1153,22 +1279,44 @@ pub(crate) fn apply_ws_thread_sync_action(
             }
         }
         "hidden_chat" => {
-            for key in ["add_items", "addItems"] {
-                if let Some(val) = payload.get(key) {
-                    for tid in extract_sync_ids_from_value(val) {
-                        let resolved = resolve_stored_thread_id(store, &tid);
-                        if !resolved.is_empty() {
-                            let _ = store.set_thread_hidden(&resolved, true);
+            let sub = payload
+                .get("act")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if sub == "reset" {
+                let _ = store.reset_hidden_pin_and_unhide_all();
+                out.hidden_pin_changed = true;
+            } else if sub == "change_pin" {
+                let new_pin = pick_str(payload, &["pin", "pinCode", "pin_code"]);
+                if store
+                    .sync_remote_hidden_pin_md5_with_clear(new_pin.as_deref(), false)
+                    .unwrap_or(false)
+                {
+                    out.hidden_pin_changed = true;
+                }
+            } else {
+                for key in ["add_items", "addItems", "add_threads", "addThreads"] {
+                    if let Some(val) = payload.get(key) {
+                        for tid in extract_sync_ids_from_value(val) {
+                            let resolved = resolve_stored_thread_id(store, &tid);
+                            if !resolved.is_empty() {
+                                let _ = store.set_thread_hidden(&resolved, true);
+                                if !out.newly_hidden_thread_ids.contains(&resolved) {
+                                    out.newly_hidden_thread_ids.push(resolved);
+                                }
+                            }
                         }
                     }
                 }
-            }
-            for key in ["del_items", "delItems"] {
-                if let Some(val) = payload.get(key) {
-                    for tid in extract_sync_ids_from_value(val) {
-                        let resolved = resolve_stored_thread_id(store, &tid);
-                        if !resolved.is_empty() {
-                            let _ = store.set_thread_hidden(&resolved, false);
+                for key in ["del_items", "delItems", "del_threads", "delThreads"] {
+                    if let Some(val) = payload.get(key) {
+                        for tid in extract_sync_ids_from_value(val) {
+                            let resolved = resolve_stored_thread_id(store, &tid);
+                            if !resolved.is_empty() {
+                                let _ = store.set_thread_hidden(&resolved, false);
+                            }
                         }
                     }
                 }
@@ -1312,11 +1460,32 @@ pub(crate) async fn restart_ws_worker(
                     break;
                 }
                 WsSignal::Event(ev) => {
+                    if crate::diag::enabled()
+                        && matches!(ev.cmd, 601 | 611 | 612 | 613)
+                    {
+                        crate::diag::log_line(
+                            "ws-raw",
+                            &format!(
+                                "cmd={} sub={} shape={}",
+                                ev.cmd,
+                                ev.sub_cmd,
+                                crate::diag::redact_json_structure(&ev.payload)
+                            ),
+                        );
+                    }
                     if !should_dispatch_ws_event(&ev) {
                         continue;
                     }
                     let mut actions = parse_ws_event(&ev, &my_uid, &send2me_id);
                     if actions.is_empty() {
+                        if crate::diag::enabled()
+                            && matches!(ev.cmd, 601 | 611 | 612 | 613)
+                        {
+                            crate::diag::log_line(
+                                "ws-parsed-empty",
+                                &format!("cmd={} sub={} actions=0", ev.cmd, ev.sub_cmd),
+                            );
+                        }
                         continue;
                     }
 
@@ -1393,7 +1562,14 @@ pub(crate) async fn restart_ws_worker(
                     let mut poll_updated_events: Vec<(String, Option<i64>)> = Vec::new();
                     let mut poll_detail_refresh_jobs: Vec<(String, i64)> = Vec::new();
                     let mut self_removed_thread_ids: Vec<String> = Vec::new();
+                    let mut newly_hidden_thread_ids: Vec<String> = Vec::new();
+                    let mut hidden_pin_changed = false;
+                    let mut hidden_pin_current: Option<bool> = None;
                     let mut alias_cache_updates: Vec<(String, String)> = Vec::new();
+                    let mut reaction_updated_msgs: HashMap<(String, String), MessageDto> =
+                        HashMap::new();
+                    let mut react_ack_one_one: Vec<String> = Vec::new();
+                    let mut react_ack_groups: HashMap<String, Vec<String>> = HashMap::new();
                     let mut threads_touched = false;
                     let mut resync_archived = false;
                     let mut resync_labels = false;
@@ -1951,6 +2127,16 @@ pub(crate) async fn restart_ws_worker(
                                     thread_ids,
                                     payload,
                                 } => {
+                                    if crate::diag::enabled() {
+                                        crate::diag::log_line(
+                                            "ws-thread-sync",
+                                            &format!(
+                                                "kind={kind} ids_len={} shape={}",
+                                                thread_ids.len(),
+                                                crate::diag::redact_json_structure(&payload)
+                                            ),
+                                        );
+                                    }
                                     let res = apply_ws_thread_sync_action(
                                         &store,
                                         &kind,
@@ -1967,6 +2153,13 @@ pub(crate) async fn restart_ws_worker(
                                     if res.resync_labels {
                                         resync_labels = true;
                                     }
+                                    if res.hidden_pin_changed {
+                                        hidden_pin_changed = true;
+                                        hidden_pin_current = store.has_hidden_pin().ok();
+                                    }
+                                    if !res.newly_hidden_thread_ids.is_empty() {
+                                        newly_hidden_thread_ids.extend(res.newly_hidden_thread_ids);
+                                    }
                                     if !res.social_events.is_empty() {
                                         social_events.extend(res.social_events);
                                     }
@@ -1976,8 +2169,10 @@ pub(crate) async fn restart_ws_worker(
                                 }
                                 WsParsedAction::Reaction {
                                     thread_id,
+                                    is_group,
                                     msg_id,
                                     cli_msg_id,
+                                    reaction_msg_id,
                                     event_cli_msg_id,
                                     actor_id,
                                     emoji,
@@ -1985,16 +2180,76 @@ pub(crate) async fn restart_ws_worker(
                                     removed,
                                     count,
                                 } => {
-                                    // Deduplicate our own locally-applied reaction echo (pre-registered before HTTP
-                                    // send) and exact `(event_cli_msg_id, msg_id)` WS redeliveries, while preserving
-                                    // multi-entry album reactions and peer/cross-device multi-tap increments!
-                                    let already_seen = event_cli_msg_id
+                                    // Layer 1: In-memory own-send `clientId` and replay dedup.
+                                    let app_state = app.try_state::<AppState>();
+                                    let skip_mem = event_cli_msg_id
                                         .as_deref()
-                                        .zip(app.try_state::<AppState>())
+                                        .zip(app_state.as_ref())
                                         .is_some_and(|(ecid, st)| {
                                             st.should_skip_ws_reaction_event(ecid, &msg_id)
                                         });
+                                    // Layer 2: Short-TTL pending own-reaction slot (`me == true`)
+                                    // prevents `1 -> 2` double-count even when Zalo echoes a server
+                                    // `msgId` or rewrites `cliMsgId`.
+                                    let skip_own_pending = !skip_mem
+                                        && me
+                                        && app_state.as_ref().is_some_and(|st| {
+                                            st.consume_pending_own_reaction(
+                                                &thread_id,
+                                                &msg_id,
+                                                emoji.as_deref(),
+                                                removed,
+                                            )
+                                        });
+                                    // Layer 3: Persistent SQLite `seen_reaction_events` table so
+                                    // restarts/reconnects NEVER replay & inflate reactions again.
+                                    let mut seen_keys = Vec::new();
+                                    if let Some(ref rmid) = reaction_msg_id {
+                                        seen_keys.push(format!("rmid:{rmid}::{msg_id}"));
+                                    }
+                                    if let Some(ref ecid) = event_cli_msg_id {
+                                        seen_keys.push(format!("ecli:{ecid}::{msg_id}"));
+                                    }
+                                    let is_brand_new = if !seen_keys.is_empty() {
+                                        store
+                                            .mark_reaction_event_seen(&seen_keys)
+                                            .unwrap_or(true)
+                                    } else {
+                                        true
+                                    };
+                                    // Enqueue server reaction ACK (`react_delivered`) only for
+                                    // newly-seen events so we never fire redundant HTTP ACK bursts
+                                    // for historical entries already recorded in SQLite.
+                                    if is_brand_new {
+                                        if let Some(ref rmid) = reaction_msg_id {
+                                            if is_group {
+                                                let entry = react_ack_groups
+                                                    .entry(thread_id.clone())
+                                                    .or_default();
+                                                if !entry.iter().any(|x| x == rmid) {
+                                                    entry.push(rmid.clone());
+                                                }
+                                            } else if !react_ack_one_one.iter().any(|x| x == rmid) {
+                                                react_ack_one_one.push(rmid.clone());
+                                            }
+                                        }
+                                    }
+                                    let already_seen =
+                                        skip_mem || skip_own_pending || !is_brand_new;
+                                    if crate::diag::enabled() {
+                                        crate::diag::log_line(
+                                            "ws-react",
+                                            &format!(
+                                                "msg_id={msg_id} rmid={reaction_msg_id:?} event_cli={event_cli_msg_id:?} emoji={emoji:?} me={me} removed={removed} count={count:?} skip_mem={skip_mem} skip_own={skip_own_pending} new={is_brand_new}"
+                                            ),
+                                        );
+                                    }
                                     if !already_seen {
+                                        let is_backlog_pull = matches!(
+                                            ev.cmd,
+                                            zalo_core::chat::parser::CMD_REACTION_PULL_1_1
+                                                | zalo_core::chat::parser::CMD_REACTION_PULL_GROUP
+                                        );
                                         if let Ok(Some(updated)) =
                                             store.apply_reaction_event_with_count(
                                                 &thread_id,
@@ -2005,11 +2260,25 @@ pub(crate) async fn restart_ws_worker(
                                                 me,
                                                 removed,
                                                 count,
-                                                !removed,
+                                                !removed && !is_backlog_pull,
                                             )
                                         {
+                                            if crate::diag::enabled() {
+                                                let summary: Vec<String> = updated
+                                                    .reactions
+                                                    .iter()
+                                                    .map(|r| format!("{}:{}:me={}", r.emoji, r.count, r.me))
+                                                    .collect();
+                                                crate::diag::log_line(
+                                                    "ws-react-applied",
+                                                    &format!("msg_id={} after=[{}]", updated.msg_id, summary.join(",")),
+                                                );
+                                            }
                                             gdrive_mutation_touched = true;
-                                            let _ = app.emit("core://message-updated", &updated);
+                                            reaction_updated_msgs.insert(
+                                                (updated.thread_id.clone(), updated.msg_id.clone()),
+                                                updated,
+                                            );
                                         }
                                     }
                                 }
@@ -2051,6 +2320,72 @@ pub(crate) async fn restart_ws_worker(
                                 | WsParsedAction::VoiceUploadDone(_) => {}
                             }
                         }
+                    }
+                    if !reaction_updated_msgs.is_empty() {
+                        for updated in reaction_updated_msgs.into_values() {
+                            let _ = app.emit("core://message-updated", &updated);
+                        }
+                    }
+                    if !react_ack_one_one.is_empty() || !react_ack_groups.is_empty() {
+                        let sess_ack = sess_clone.clone_shallow();
+                        tokio::spawn(async move {
+                            if !react_ack_one_one.is_empty() {
+                                let res = zalo_core::chat::messaging::send_react_delivered(
+                                    &sess_ack,
+                                    &react_ack_one_one,
+                                )
+                                .await;
+                                if crate::diag::enabled() {
+                                    crate::diag::log_line(
+                                        "react-ack",
+                                        &format!(
+                                            "kind=1_1 count={} ok={} err={:?}",
+                                            react_ack_one_one.len(),
+                                            res.is_ok(),
+                                            res.as_ref().err().map(|e| e.to_string())
+                                        ),
+                                    );
+                                }
+                            }
+                            for (gid, ids) in react_ack_groups {
+                                if !ids.is_empty() {
+                                    let res =
+                                        zalo_core::chat::messaging::send_react_group_delivered(
+                                            &sess_ack,
+                                            &gid,
+                                            &ids,
+                                        )
+                                        .await;
+                                    if crate::diag::enabled() {
+                                        crate::diag::log_line(
+                                            "react-ack",
+                                            &format!(
+                                                "kind=group gid_len={} count={} ok={} err={:?}",
+                                                gid.len(),
+                                                ids.len(),
+                                                res.is_ok(),
+                                                res.as_ref().err().map(|e| e.to_string())
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    if hidden_pin_changed {
+                        let _ = app.emit(
+                            "core://hidden-pin-changed",
+                            hidden_pin_current.unwrap_or(false),
+                        );
+                    }
+                    if !newly_hidden_thread_ids.is_empty() {
+                        let mut active = active_thread_arc.lock().await;
+                        if active.as_deref().is_some_and(|cur| {
+                            newly_hidden_thread_ids.iter().any(|tid| tid == cur)
+                        }) {
+                            *active = None;
+                        }
+                        let _ = app.emit("core://threads-hidden", &newly_hidden_thread_ids);
                     }
                     if !alias_cache_updates.is_empty() {
                         let mut cache = ws_name_cache.lock().await;

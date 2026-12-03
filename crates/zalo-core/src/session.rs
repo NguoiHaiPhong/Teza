@@ -2349,7 +2349,19 @@ impl Session {
     }
 
     pub async fn download_media_data_url(&self, url: &str, max_bytes: usize) -> Result<String> {
-        let (bytes, mime) = self.download_media_bytes(url, max_bytes).await?;
+        let mut attempt = 0u8;
+        let (bytes, mime) = loop {
+            let (b, m) = self.download_media_bytes(url, max_bytes).await?;
+            if b.is_empty() && attempt == 0 {
+                attempt = 1;
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                continue;
+            }
+            break (b, m);
+        };
+        if bytes.is_empty() {
+            anyhow::bail!("Máy chủ ảnh trả về dữ liệu rỗng (0 bytes)");
+        }
         let ct = mime
             .split(';')
             .next()
@@ -2359,7 +2371,16 @@ impl Session {
         if ct.contains("svg") {
             anyhow::bail!("Không hỗ trợ hiển thị tệp SVG qua data URL");
         }
-        let final_mime = infer_media_data_url_mime(url, &mime);
+        let sniffed = crate::media_vault::sniff_mime_from_bytes(&bytes);
+        let is_heif_avif = bytes.len() >= 12
+            && &bytes[4..8] == b"ftyp"
+            && matches!(&bytes[8..12], b"avif" | b"avis" | b"heic" | b"heif" | b"mif1");
+        if !sniffed.is_some_and(|m| m.starts_with("image/")) && !is_heif_avif {
+            anyhow::bail!("Dữ liệu ảnh tải về không phải định dạng ảnh hợp lệ");
+        }
+        let final_mime = sniffed
+            .map(str::to_string)
+            .unwrap_or_else(|| infer_media_data_url_mime(url, &mime));
         Ok(format!("data:{final_mime};base64,{}", B64.encode(&bytes)))
     }
 

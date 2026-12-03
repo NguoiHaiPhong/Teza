@@ -535,7 +535,33 @@ pub(crate) async fn threads_sync(
         }
         if remote.hidden_synced {
             let _ = store.reconcile_hidden_threads(&remote.hidden_ids);
-            let _ = store.sync_remote_hidden_pin_md5(remote.hidden_pin_md5.as_deref());
+            if store
+                .sync_remote_hidden_pin_md5_with_clear(
+                    remote.hidden_pin_md5.as_deref(),
+                    remote.hidden_pin_cleared,
+                )
+                .unwrap_or(false)
+            {
+                let has_pin = store.has_hidden_pin().unwrap_or(false);
+                let _ = app.emit("core://hidden-pin-changed", has_pin);
+            }
+        }
+        if crate::diag::enabled() {
+            crate::diag::log_line(
+                "threads-sync",
+                &format!(
+                    "total={} hidden_synced={} hidden_ids={} has_pin={} archived_synced={} archived={} pinned_synced={} muted_synced={} last_msgs={}",
+                    remote.threads.len(),
+                    remote.hidden_synced,
+                    remote.hidden_ids.len(),
+                    remote.hidden_pin_md5.is_some(),
+                    remote.archived_synced,
+                    remote.archived_ids.len(),
+                    remote.pinned_synced,
+                    remote.muted_synced,
+                    remote.last_messages.len(),
+                ),
+            );
         }
         if remote.muted_synced {
             let _ = store.reconcile_muted_threads(&remote.muted_map);
@@ -4079,6 +4105,16 @@ pub(crate) async fn message_react(
         let client_id = messaging::next_reaction_client_id();
         let client_id_str = client_id.to_string();
         state.record_own_reaction_cli_id(&client_id_str);
+        state.record_pending_own_reaction(&msg.thread_id, &msg.msg_id, &canonical_emoji, remove);
+        if crate::diag::enabled() {
+            crate::diag::log_line(
+                "react-send",
+                &format!(
+                    "cmd=message_react msg_id={} cli_msg_id={:?} client_id={} emoji={} remove={}",
+                    msg.msg_id, msg.cli_msg_id, client_id, canonical_emoji, remove
+                ),
+            );
+        }
         match messaging::send_reaction_using_client_id(
             &sess_snapshot,
             &msg.thread_id,
@@ -4093,6 +4129,7 @@ pub(crate) async fn message_react(
             Ok(_) => {}
             Err(e) => {
                 state.forget_own_reaction_cli_id(&client_id_str);
+                state.forget_pending_own_reaction(&msg.thread_id, &msg.msg_id, &canonical_emoji, remove);
                 if let Some(code) = expired_code(&e) {
                     let reason = format!("Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR.");
                     clear_expired_session(&app, &state.session, Some(&state.ws_task), &state.paths, reason.clone(), true).await;
@@ -4765,6 +4802,16 @@ pub(crate) async fn message_tap_reaction(
         let client_id = messaging::next_reaction_client_id();
         let client_id_str = client_id.to_string();
         state.record_own_reaction_cli_id(&client_id_str);
+        state.record_pending_own_reaction(&msg.thread_id, &msg.msg_id, &canonical_emoji, false);
+        if crate::diag::enabled() {
+            crate::diag::log_line(
+                "react-send",
+                &format!(
+                    "cmd=message_tap_reaction msg_id={} cli_msg_id={:?} client_id={} emoji={} remove=false",
+                    msg.msg_id, msg.cli_msg_id, client_id, canonical_emoji
+                ),
+            );
+        }
         match messaging::send_reaction_using_client_id(
             &sess_snapshot,
             &msg.thread_id,
@@ -4779,6 +4826,7 @@ pub(crate) async fn message_tap_reaction(
             Ok(_) => {}
             Err(e) => {
                 state.forget_own_reaction_cli_id(&client_id_str);
+                state.forget_pending_own_reaction(&msg.thread_id, &msg.msg_id, &canonical_emoji, false);
                 if let Some(code) = expired_code(&e) {
                     let reason = format!(
                         "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."

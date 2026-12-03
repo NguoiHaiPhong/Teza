@@ -1492,6 +1492,22 @@ export const bridge = {
     }
     return invoke<string[]>("hidden_pin_reset");
   },
+  async onHiddenPinChanged(cb: (hasPin: boolean) => void): Promise<() => void> {
+    if (!isTauri()) {
+      return () => {};
+    }
+    return listen<boolean>("core://hidden-pin-changed", (event) => {
+      cb(Boolean(event.payload));
+    });
+  },
+  async onThreadsHidden(cb: (threadIds: string[]) => void): Promise<() => void> {
+    if (!isTauri()) {
+      return () => {};
+    }
+    return listen<string[]>("core://threads-hidden", (event) => {
+      cb(Array.isArray(event.payload) ? event.payload : []);
+    });
+  },
   async deleteThreadHistory(threadId: string): Promise<void> {
     if (!isTauri()) {
       const idx = DEMO_THREADS.findIndex((t) => t.id === threadId);

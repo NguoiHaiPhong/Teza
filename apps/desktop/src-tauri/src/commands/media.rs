@@ -828,10 +828,38 @@ pub(crate) async fn fetch_image_data_url(
         let sess = state.session.lock().await;
         sess.clone_shallow()
     };
-    let data_url = sess_snapshot
+    let data_url = match sess_snapshot
         .download_media_data_url(&url, 25 * 1024 * 1024)
         .await
-        .map_err(|e| e.to_string())?;
+    {
+        Ok(d) => {
+            if crate::diag::enabled() {
+                let header = d.split(',').next().unwrap_or("");
+                crate::diag::log_line(
+                    "media-fallback-ok",
+                    &format!(
+                        "url={} mime_hdr={} total_len={}",
+                        crate::diag::sanitize_url_for_diag(&url),
+                        header,
+                        d.len()
+                    ),
+                );
+            }
+            d
+        }
+        Err(e) => {
+            if crate::diag::enabled() {
+                crate::diag::log_line(
+                    "media-fallback-err",
+                    &format!(
+                        "url={} err={e}",
+                        crate::diag::sanitize_url_for_diag(&url)
+                    ),
+                );
+            }
+            return Err(e.to_string());
+        }
+    };
     if data_url
         .get(..19)
         .is_some_and(|p| p.eq_ignore_ascii_case("data:image/svg+xml"))
@@ -4077,9 +4105,32 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
         )
         .await
         {
-            Ok(obj) => obj,
+            Ok(obj) => {
+                if crate::diag::enabled() && kind == "image" {
+                    let sniff = vault.sniff_cached_mime(&obj).await;
+                    crate::diag::log_line(
+                        "media-proto-ok",
+                        &format!(
+                            "url={} kind={kind} mid={mid:?} size={} mime={} sniff={sniff:?}",
+                            crate::diag::sanitize_url_for_diag(&remote_url),
+                            obj.size_bytes,
+                            obj.mime
+                        ),
+                    );
+                }
+                obj
+            }
             Err(err) => {
                 let status = map_media_protocol_error(&err);
+                if crate::diag::enabled() {
+                    crate::diag::log_line(
+                        "media-proto-err",
+                        &format!(
+                            "url={} kind={kind} mid={mid:?} status={status} err={err:#}",
+                            crate::diag::sanitize_url_for_diag(&remote_url)
+                        ),
+                    );
+                }
                 let label = match status {
                     415 => "Unsupported Media Type",
                     403 => "Forbidden",
@@ -4116,33 +4167,20 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
             return;
         }
 
-        let (orig_name, img_ctx_owned) = {
+        let (orig_name, img_ctx_owned) = if let Some((t, m)) = msg_ref {
             let store = store_arc.lock().await;
-            let from_msg = msg_ref.and_then(|(t, m)| {
-                store
-                    .get_message_media_record(t, m, "primary")
-                    .ok()
-                    .flatten()
-                    .and_then(|rec| rec.original_name)
-                    .filter(|s| !s.trim().is_empty())
-            });
-            let orig = from_msg.or_else(|| {
-                let url_hash = MediaVault::sha256_url(&remote_url);
-                store
-                    .get_message_media_record("__url__", &url_hash, "primary")
-                    .ok()
-                    .flatten()
-                    .and_then(|rec| rec.original_name)
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        store
-                            .find_media_original_name_by_hash(&url_hash)
-                            .ok()
-                            .flatten()
-                    })
-            });
-            let img_ctx = msg_ref.and_then(|(t, m)| store.get_image_download_context(t, m).ok());
-            (orig, img_ctx)
+            let from_msg = store
+                .get_message_media_record(t, m, "primary")
+                .ok()
+                .flatten()
+                .and_then(|rec| rec.original_name)
+                .filter(|s| !s.trim().is_empty());
+            let img_ctx = store.get_image_download_context(t, m).ok();
+            (from_msg, img_ctx)
+        } else {
+            // Avatars and unattached thumbnails never need message-level DB lookups —
+            // skipping `store_arc.lock()` here eliminates 200+ concurrent mutex locks at boot!
+            (None, None)
         };
         let head_probe = if obj.size_bytes > 0
             && file_dialog::extension_from_mime(&effective_mime).is_none()
@@ -4181,6 +4219,20 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
 
         let total = obj.size_bytes;
         if total == 0 {
+            if matches!(kind.as_str(), "image" | "video" | "audio" | "thumb") {
+                let mut err_resp = build_media_error_response(
+                    502,
+                    "Empty Media Object",
+                    cors_origin.as_deref(),
+                    None,
+                );
+                err_resp.headers_mut().insert(
+                    tauri::http::header::CACHE_CONTROL,
+                    tauri::http::HeaderValue::from_static("no-store"),
+                );
+                responder.respond(err_resp);
+                return;
+            }
             if let Some(ref rh) = range_hdr {
                 if matches!(
                     parse_http_byte_range(rh, 0),

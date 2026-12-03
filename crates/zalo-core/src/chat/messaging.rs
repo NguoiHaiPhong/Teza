@@ -2862,6 +2862,109 @@ pub async fn send_reaction_using_client_id(
     Err(last_err)
 }
 
+/// Acknowledge delivered 1-1 reactions (`POST {reaction}/api/message/react_delivered`, cmd `12423`)
+/// matching Zalo PC `26.11.12` `sendReactDelivered({ msg_ids, imei })` so Zalo stops replaying
+/// stale `cmd=611` reaction queues on every reconnect/restart.
+pub async fn send_react_delivered(session: &Session, msg_ids: &[String]) -> Result<()> {
+    if !session.is_authenticated() {
+        return Ok(());
+    }
+    let clean_ids: Vec<String> = msg_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "0")
+        .collect();
+    if clean_ids.is_empty() {
+        return Ok(());
+    }
+    let hosts = reaction_candidate_hosts(session);
+    for chunk in clean_ids.chunks(50) {
+        let body = obj(&[("msg_ids", json!(chunk)), ("imei", json!(session.imei))]);
+        let params = session.encoded_params(&body)?;
+        let mut chunk_ok = false;
+        let mut last_err = String::new();
+        for host in &hosts {
+            let url = format!("{host}/api/message/react_delivered?{}", session.common_params());
+            match session.post_form(&url, format!("params={params}")).await {
+                Ok(raw) => {
+                    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                    if dec.is_object() {
+                        match check_error_code(&dec) {
+                            Ok(()) => {
+                                chunk_ok = true;
+                                break;
+                            }
+                            Err(e) => last_err = e.to_string(),
+                        }
+                    }
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        if !chunk_ok {
+            anyhow::bail!("send_react_delivered failed: {last_err}");
+        }
+    }
+    Ok(())
+}
+
+/// Acknowledge delivered group reactions (`POST {reaction}/api/group/react_delivered`, cmd `12424`)
+/// matching Zalo PC `26.11.12` `sendReactGroupDelivered({ grid, msg_ids, imei })`.
+pub async fn send_react_group_delivered(
+    session: &Session,
+    group_id: &str,
+    msg_ids: &[String],
+) -> Result<()> {
+    if !session.is_authenticated() {
+        return Ok(());
+    }
+    let grid = clean_group_id(group_id);
+    if grid.is_empty() || grid == "0" {
+        return Ok(());
+    }
+    let clean_ids: Vec<String> = msg_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "0")
+        .collect();
+    if clean_ids.is_empty() {
+        return Ok(());
+    }
+    let hosts = reaction_candidate_hosts(session);
+    for chunk in clean_ids.chunks(50) {
+        let body = obj(&[
+            ("grid", json!(grid)),
+            ("msg_ids", json!(chunk)),
+            ("imei", json!(session.imei)),
+        ]);
+        let params = session.encoded_params(&body)?;
+        let mut chunk_ok = false;
+        let mut last_err = String::new();
+        for host in &hosts {
+            let url = format!("{host}/api/group/react_delivered?{}", session.common_params());
+            match session.post_form(&url, format!("params={params}")).await {
+                Ok(raw) => {
+                    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                    if dec.is_object() {
+                        match check_error_code(&dec) {
+                            Ok(()) => {
+                                chunk_ok = true;
+                                break;
+                            }
+                            Err(e) => last_err = e.to_string(),
+                        }
+                    }
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        if !chunk_ok {
+            anyhow::bail!("send_react_group_delivered failed: {last_err}");
+        }
+    }
+    Ok(())
+}
+
 pub async fn recall_message(
     session: &Session,
     thread_id: &str,

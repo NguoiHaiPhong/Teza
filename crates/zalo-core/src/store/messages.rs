@@ -3729,6 +3729,170 @@ impl MessageStore {
     }
 
 
+    /// Persistent SQLite deduplication for incoming WS reaction events (`cmd=611`/`cmd=612`).
+    /// Returns `Ok(true)` if ALL supplied `keys` are brand new (inserting them atomically),
+    /// or `Ok(false)` if ANY key was already processed in this or a prior app session.
+    pub fn mark_reaction_event_seen(&self, keys: &[String]) -> Result<bool> {
+        let clean_keys: Vec<&str> = keys
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean_keys.is_empty() {
+            return Ok(true);
+        }
+        let mut already_seen = false;
+        for k in &clean_keys {
+            let exists: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.seen_reaction_events WHERE event_key = ?1)",
+                params![k],
+                |r| r.get(0),
+            )?;
+            if exists {
+                already_seen = true;
+                break;
+            }
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis().max(1);
+        for k in &clean_keys {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO main.seen_reaction_events (event_key, created_ts) VALUES (?1, ?2)",
+                params![k, now_ms],
+            )?;
+        }
+        // Keep table bounded to 25k most recent entries (~2 MB max).
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM main.seen_reaction_events", [], |r| r.get(0))
+            .unwrap_or(0);
+        if count > 30_000 {
+            let _ = self.conn.execute(
+                "DELETE FROM main.seen_reaction_events
+                 WHERE event_key IN (
+                     SELECT event_key FROM main.seen_reaction_events
+                     ORDER BY created_ts ASC
+                     LIMIT ?1
+                 )",
+                params![count - 20_000],
+            );
+        }
+        Ok(!already_seen)
+    }
+
+    /// One-time self-heal for messages whose reaction counts were previously inflated by
+    /// unacknowledged `cmd=611` reaction replays across app restarts (`1 -> 2 -> 23 -> 99`).
+    /// Preserves every distinct actor and emoji while resetting replay-inflated per-actor
+    /// counts back to `1` and recalculating totals cleanly.
+    pub(super) fn heal_replayed_reaction_counts_in_db(&self) -> Result<usize> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, msg_id, reactions_json, COALESCE(reaction_actors_json, '')
+             FROM hist.messages
+             WHERE reactions_json IS NOT NULL
+               AND reactions_json != ''
+               AND reactions_json != '[]'",
+        )?;
+        let rows: Vec<(String, String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .filter_map(std::result::Result::ok)
+            .collect();
+        drop(stmt);
+
+        if rows.is_empty() {
+            return Ok(0);
+        }
+
+        let mut updates: Vec<(String, String, String, String)> = Vec::new();
+        for (tid, mid, enc_reacts, enc_actors) in rows {
+            let aad = msg_aad(&tid, &mid);
+            let Ok(plain_reacts) = self.cipher.decrypt_or_legacy(&aad, &enc_reacts) else {
+                continue;
+            };
+            let Ok(mut reacts) = serde_json::from_str::<Vec<ReactionSummary>>(&plain_reacts) else {
+                continue;
+            };
+            if reacts.is_empty() {
+                continue;
+            }
+            let mut actors: ReactionActorsMap = if !enc_actors.trim().is_empty() {
+                self.cipher
+                    .decrypt_or_legacy(&aad, &enc_actors)
+                    .map(|p| parse_reaction_actors_json(&p))
+                    .unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
+
+            let mut needs_fix = false;
+            if !actors.is_empty() {
+                for emoji_map in actors.values_mut() {
+                    for cnt in emoji_map.values_mut() {
+                        if *cnt > 1 {
+                            *cnt = 1;
+                            needs_fix = true;
+                        }
+                    }
+                }
+                if needs_fix {
+                    let mut totals: BTreeMap<String, (u32, bool)> = BTreeMap::new();
+                    for (actor_key, emoji_map) in &actors {
+                        let is_me = actor_key == "__me__";
+                        for (em, &cnt) in emoji_map {
+                            let entry = totals.entry(em.clone()).or_insert((0, false));
+                            entry.0 = entry.0.saturating_add(cnt);
+                            if is_me {
+                                entry.1 = true;
+                            }
+                        }
+                    }
+                    reacts = totals
+                        .into_iter()
+                        .filter(|(_, (cnt, _))| *cnt > 0)
+                        .map(|(emoji, (count, me))| ReactionSummary { emoji, count, me })
+                        .collect();
+                }
+            } else if reacts.iter().any(|r| r.count > 2) {
+                for r in &mut reacts {
+                    if r.count > 2 {
+                        r.count = 1;
+                        needs_fix = true;
+                    }
+                }
+            }
+
+            if needs_fix {
+                let next_reacts_json =
+                    serde_json::to_string(&reacts).unwrap_or_else(|_| "[]".to_string());
+                let next_enc_reacts = self.cipher.encrypt_str(&aad, &next_reacts_json)?;
+                let next_enc_actors = if actors.is_empty() {
+                    String::new()
+                } else {
+                    let next_actors_json =
+                        serde_json::to_string(&actors).unwrap_or_else(|_| "{}".to_string());
+                    self.cipher.encrypt_str(&aad, &next_actors_json)?
+                };
+                updates.push((tid, mid, next_enc_reacts, next_enc_actors));
+            }
+        }
+
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let count = updates.len();
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut upd = tx.prepare(
+                "UPDATE hist.messages
+                 SET reactions_json = ?3, reaction_actors_json = ?4
+                 WHERE thread_id = ?1 AND msg_id = ?2",
+            )?;
+            for (tid, mid, r_enc, a_enc) in updates {
+                upd.execute(params![tid, mid, r_enc, a_enc])?;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
     pub fn get_latest_incoming_message(&self, thread_id: &str) -> Result<Option<(String, String, i64)>> {
         let row: Option<(String, String, i64)> = self
             .conn
@@ -4442,6 +4606,86 @@ mod tests {
         assert!(store.get_message("t-del", "srv-2").unwrap().is_none());
         assert!(store.get_message("t-del", "srv-4").unwrap().is_some());
         assert_eq!(store.get_thread_cleared_before_ts("t-del"), 1_796_000_020_000);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seen_reaction_events_dedup_and_heal_replayed_counts() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-react-heal-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("history.db");
+        let store = MessageStore::open(&db_path).unwrap();
+
+        // 1. Persistent `seen_reaction_events` deduplicates replay keys across calls & reopen.
+        let keys = vec!["rx:g1:msg100:uid200:heart:9001".to_string()];
+        assert!(store.mark_reaction_event_seen(&keys).unwrap());
+        assert!(!store.mark_reaction_event_seen(&keys).unwrap());
+        drop(store);
+
+        let mut store = MessageStore::open(&db_path).unwrap();
+        assert!(
+            !store.mark_reaction_event_seen(&keys).unwrap(),
+            "replay key must remain deduplicated after restart"
+        );
+
+        // 2. Seed a message whose `reaction_actors` were inflated by historical cmd=611 replays.
+        let msg = make_msg("t-rx", "m-rx-1", Some("c-rx-1"), "Hello", 1_796_000_050_000);
+        store.upsert_messages_batch(&[msg]).unwrap();
+        for _ in 0..36 {
+            store
+                .apply_reaction_event_with_count(
+                    "t-rx",
+                    "m-rx-1",
+                    Some("c-rx-1"),
+                    Some("u1"),
+                    Some("❤️"),
+                    false,
+                    false,
+                    None,
+                    true,
+                )
+                .unwrap();
+        }
+        for _ in 0..72 {
+            store
+                .apply_reaction_event_with_count(
+                    "t-rx",
+                    "m-rx-1",
+                    Some("c-rx-1"),
+                    Some("__me__"),
+                    Some("❤️"),
+                    true,
+                    false,
+                    None,
+                    true,
+                )
+                .unwrap();
+        }
+        let before = store.get_message("t-rx", "m-rx-1").unwrap().unwrap();
+        assert_eq!(before.reactions[0].count, 108);
+
+        // Clear migration sentinel so we explicitly exercise `heal_replayed_reaction_counts_in_db`
+        // AND confirm reopening an existing v5 DB triggers the repair outside the fast path.
+        store
+            .set_meta_string("repaired_replayed_reactions_v2", "")
+            .unwrap();
+        drop(store);
+
+        let store = MessageStore::open(&db_path).unwrap();
+        let after = store.get_message("t-rx", "m-rx-1").unwrap().unwrap();
+        assert_eq!(after.reaction_actors.len(), 2);
+        assert!(after.reaction_actors.iter().all(|a| a.count == 1));
+        assert_eq!(after.reactions.len(), 1);
+        assert_eq!(after.reactions[0].count, 2);
+        assert!(after.reactions[0].me);
+
+        // Idempotent second run must do nothing.
+        assert_eq!(store.heal_replayed_reaction_counts_in_db().unwrap(), 0);
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

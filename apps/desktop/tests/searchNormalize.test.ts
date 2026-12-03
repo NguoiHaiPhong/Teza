@@ -8,6 +8,7 @@ import {
   looksLikeInternationalPhoneQuery,
   matchesSearchQuery,
   normalizeForSearch,
+  scoreSearchMatch,
 } from "../src/utils/searchNormalize.ts";
 
 test("normalizeForSearch strips Vietnamese/Latin diacritics without decomposing Hangul or Kana", () => {
@@ -263,4 +264,28 @@ test("looksLikeInternationalPhoneQuery accepts VN, Korea, and E.164 numbers and 
   assert.equal(looksLikeInternationalPhoneQuery("김민수"), false);
   assert.equal(looksLikeInternationalPhoneQuery("010-abcd-5678"), false);
   assert.equal(looksLikeInternationalPhoneQuery("123+4567890"), false);
+});
+
+test("matchesSearchQuery and scoreSearchMatch support %% substring, space-stripped, initials, and ranking", () => {
+  // Mid-word %% substring match
+  assert.equal(matchesSearchQuery("Nguyễn Minh Anh", "inh"), true);
+  assert.equal(matchesSearchQuery("Nguyễn Văn Hùng", "ung"), true);
+  // Space-stripped compact match
+  assert.equal(matchesSearchQuery("Nguyễn Minh Anh", "minhanh"), true);
+  assert.equal(matchesSearchQuery("Nguyễn Thị Thu Hà", "thuha"), true);
+  // Initials match
+  assert.equal(matchesSearchQuery("Nguyễn Văn An", "nva"), true);
+  assert.equal(matchesSearchQuery("Trần Quốc Bảo", "tqb"), true);
+
+  // Ranking: exact > prefix > word-boundary > mid-word substring > compact/initials
+  const exact = scoreSearchMatch("Minh Anh", "minh anh");
+  const prefix = scoreSearchMatch("Minh Anh Nguyễn", "minh anh");
+  const midWord = scoreSearchMatch("Hoàng Minh Anh", "inh");
+  const compact = scoreSearchMatch("Nguyễn Minh Anh", "minhanh");
+  const initials = scoreSearchMatch("Nguyễn Minh Anh", "nma");
+  assert.ok(exact > prefix, `expected exact (${exact}) > prefix (${prefix})`);
+  assert.ok(prefix > midWord, `expected prefix (${prefix}) > midWord (${midWord})`);
+  assert.ok(compact > 0, `expected compact (${compact}) > 0`);
+  assert.ok(initials > 0, `expected initials (${initials}) > 0`);
+  assert.equal(scoreSearchMatch("Nguyễn Văn An", "xyz"), 0);
 });

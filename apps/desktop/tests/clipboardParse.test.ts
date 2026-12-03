@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import {
   extFromMime,
   extractAttachmentFromClipboard,
+  extractCleanSelectionText,
   type ClipboardDataLike,
   type ClipboardFileEntryLike,
+  type DomNodeLike,
 } from "../src/utils/clipboardParse.ts";
 
 function mockClipboard(opts: {
@@ -90,4 +92,68 @@ test("extractAttachmentFromClipboard attaches pure screenshots, named photos, fi
   });
 
   assert.equal(extractAttachmentFromClipboard(null), null);
+});
+
+function makeTextNode(value: string): DomNodeLike {
+  return { nodeType: 3, nodeValue: value, childNodes: [] };
+}
+
+function makeEl(
+  tagName: string,
+  children: DomNodeLike[],
+  opts?: { noCopy?: boolean; selectNone?: boolean },
+): DomNodeLike {
+  const el: DomNodeLike = {
+    nodeType: 1,
+    tagName,
+    childNodes: children,
+    matches: (sel: string) => {
+      if (opts?.noCopy && sel.includes('[data-no-copy="true"]')) return true;
+      if (opts?.selectNone && sel.includes(".select-none")) return true;
+      return tagName === "SVG" && sel.includes("svg");
+    },
+  };
+  for (let i = 0; i < children.length; i += 1) {
+    children[i].parentElement = el;
+    children[i].previousSibling = i > 0 ? children[i - 1] : null;
+    children[i].nextSibling = i + 1 < children.length ? children[i + 1] : null;
+  }
+  return el;
+}
+
+test("extractCleanSelectionText strips timestamps, sender headers, reactions, and date dividers across multi-line messages", () => {
+  const bubble1 = makeEl("DIV", [
+    makeEl("BUTTON", [makeTextNode("Nguyễn Văn A")], { noCopy: true }),
+    makeEl("DIV", [makeTextNode("Sáng nay họp lúc mấy giờ?")]),
+    makeEl("DIV", [makeEl("SPAN", [makeTextNode("08:30")], { selectNone: true })], { noCopy: true }),
+  ]);
+  const divider = makeEl("DIV", [makeEl("BUTTON", [makeTextNode("Hôm nay")])], { noCopy: true });
+  const bubble2 = makeEl("DIV", [
+    makeEl("DIV", [makeTextNode("9h nha anh\nNhớ mang tài liệu")]),
+    makeEl(
+      "DIV",
+      [
+        makeEl("BUTTON", [makeTextNode("❤️ 3")]),
+        makeEl("SPAN", [makeTextNode("08:31")], { selectNone: true }),
+      ],
+      { noCopy: true },
+    ),
+  ]);
+  const frag: DomNodeLike = {
+    nodeType: 11,
+    childNodes: [bubble1, divider, bubble2],
+  };
+
+  const text = extractCleanSelectionText({
+    isCollapsed: false,
+    rangeCount: 1,
+    getRangeAt: () => ({
+      commonAncestorContainer: frag,
+      startContainer: bubble1,
+      endContainer: bubble2,
+      cloneContents: () => frag,
+    }),
+  });
+
+  assert.equal(text, "Sáng nay họp lúc mấy giờ?\n9h nha anh\nNhớ mang tài liệu");
 });

@@ -1720,6 +1720,7 @@ pub struct HiddenChatsSync {
     pub all_ids: HashSet<String>,
     pub direct_ids: Vec<String>,
     pub pin_md5: Option<String>,
+    pub pin_cleared: bool,
 }
 
 fn parse_archived_chats_full(resp: &Value) -> Result<ArchivedChatsSync> {
@@ -1839,6 +1840,16 @@ fn parse_hidden_chats_full(resp: &Value) -> Result<HiddenChatsSync> {
     let inner_owned = data.get("data").and_then(unwrap_json_field);
     let effective = inner_owned.as_ref().unwrap_or(data);
 
+    let raw_pin = effective
+        .get("pin")
+        .or_else(|| effective.get("pinCode"))
+        .or_else(|| effective.get("pin_code"))
+        .or_else(|| data.get("pin"))
+        .or_else(|| data.get("pinCode"))
+        .or_else(|| data.get("pin_code"));
+    let pin_cleared = raw_pin
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().is_empty());
     let pin_md5 = pick_str(effective, &["pin", "pinCode", "pin_code"])
         .or_else(|| pick_str(data, &["pin", "pinCode", "pin_code"]))
         .map(|s| s.trim().to_ascii_lowercase())
@@ -1847,6 +1858,7 @@ fn parse_hidden_chats_full(resp: &Value) -> Result<HiddenChatsSync> {
     let mut all_ids = HashSet::new();
     let mut direct_ids = Vec::new();
     let mut seen_direct = HashSet::new();
+    let mut found_container = raw_pin.is_some();
     let mut push_entry = |entry: &Value| {
         let (raw_id, is_group) = match entry {
             Value::String(s) => (Some(s.trim().to_string()), false),
@@ -1894,6 +1906,7 @@ fn parse_hidden_chats_full(resp: &Value) -> Result<HiddenChatsSync> {
             let unwrapped = unwrap_json_field(raw);
             let val = unwrapped.as_ref().unwrap_or(raw);
             if let Some(arr) = val.as_array() {
+                found_container = true;
                 for entry in arr {
                     push_entry(entry);
                 }
@@ -1901,14 +1914,19 @@ fn parse_hidden_chats_full(resp: &Value) -> Result<HiddenChatsSync> {
         }
     }
     if let Some(arr) = effective.as_array() {
+        found_container = true;
         for entry in arr {
             push_entry(entry);
         }
+    }
+    if !found_container {
+        anyhow::bail!("hiddenconvers/get-all response missing expected threads/pin container");
     }
     Ok(HiddenChatsSync {
         all_ids,
         direct_ids,
         pin_md5,
+        pin_cleared,
     })
 }
 
@@ -1931,8 +1949,15 @@ async fn fetch_hidden_chats_full(session: &Session) -> Result<HiddenChatsSync> {
         );
         match session.get_json(&url).await {
             Ok(raw) => {
-                let resp =
-                    unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                let decrypted =
+                    match session.maybe_decrypt_strict(raw, Some(session.session_key_bytes())) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            last_err = Some(e);
+                            continue;
+                        }
+                    };
+                let resp = unwrap_data_str(decrypted);
                 ensure_not_expired(&resp)?;
                 match parse_hidden_chats_full(&resp) {
                     Ok(sync) => return Ok(sync),
@@ -2779,6 +2804,7 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
         hidden_synced,
         hidden_ids: hidden_sync.all_ids,
         hidden_pin_md5: hidden_sync.pin_md5,
+        hidden_pin_cleared: hidden_sync.pin_cleared,
         muted_synced,
         muted_map,
     })
@@ -2811,6 +2837,7 @@ pub struct SyncedThreads {
     pub hidden_synced: bool,
     pub hidden_ids: HashSet<String>,
     pub hidden_pin_md5: Option<String>,
+    pub hidden_pin_cleared: bool,
     pub muted_synced: bool,
     pub muted_map: HashMap<String, i64>,
 }

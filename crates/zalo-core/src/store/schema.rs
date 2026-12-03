@@ -1529,11 +1529,24 @@ impl MessageStore {
                 "miniapp_local_kv",
                 "miniapp_group_bindings",
                 "miniapp_group_drivers",
+                "seen_reaction_events",
             ] {
                 if !tables.contains(required) {
                     return Ok(false);
                 }
             }
+        }
+        // Ensure one-time replayed-reaction repair sentinel has run on existing v5 DBs too.
+        let repaired_reactions_v2: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT v FROM main.store_meta WHERE k = 'repaired_replayed_reactions_v2' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if repaired_reactions_v2.as_deref() != Some("1") {
+            return Ok(false);
         }
         self.backfill_missing_schedule_anchor_days()?;
         Ok(true)
@@ -1689,6 +1702,34 @@ impl MessageStore {
                    AND EXISTS (SELECT 1 FROM hist.messages m WHERE m.thread_id = threads.id)
                    AND COALESCE((SELECT MAX(m.ts) FROM hist.messages m WHERE m.thread_id = threads.id), 0) >= threads.last_ts;
                  INSERT OR REPLACE INTO main.store_meta (k, v) VALUES ('repaired_inflated_unread_v1', '1');",
+            )?;
+        }
+
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS main.seen_reaction_events (
+                 event_key TEXT PRIMARY KEY,
+                 created_ts INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS main.idx_seen_reaction_events_ts
+                 ON seen_reaction_events(created_ts);",
+        )?;
+
+        // Idempotent self-healing sentinel 4: heal reaction counts previously inflated by
+        // unacknowledged `cmd=611` replays across app restarts before persistent dedup existed.
+        let repaired_replayed_reactions: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT v FROM main.store_meta WHERE k = 'repaired_replayed_reactions_v2' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if repaired_replayed_reactions.as_deref() != Some("1")
+            && self.heal_replayed_reaction_counts_in_db().is_ok()
+        {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES ('repaired_replayed_reactions_v2', '1')",
+                [],
             )?;
         }
 

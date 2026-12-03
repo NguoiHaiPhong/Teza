@@ -1391,23 +1391,40 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Sync the server-provided MD5 hash of the hidden-chat PIN when local PIN isn't set yet
-    /// (or was previously synced as MD5 and changed remotely).
-    pub fn sync_remote_hidden_pin_md5(&self, remote_pin_md5: Option<&str>) -> Result<()> {
+    /// Sync the server-provided MD5 hash of the hidden-chat PIN.
+    /// - When `remote_pin_md5` is a 32-char hex MD5, updates local PIN whenever it differs
+    ///   (matching Zalo PC `HiddenChatManager._setPIN` so PIN changes on phone/Zalo PC sync cleanly).
+    /// - When `remote_pin_cleared` is `true` (server explicitly returned `pin: ""`), clears the
+    ///   local PIN record (matching Zalo PC `HiddenChatManager._clearPinFromServer`).
+    pub fn sync_remote_hidden_pin_md5_with_clear(
+        &self,
+        remote_pin_md5: Option<&str>,
+        remote_pin_cleared: bool,
+    ) -> Result<bool> {
+        if remote_pin_cleared {
+            let had = self.has_hidden_pin()?;
+            if had {
+                self.conn.execute(
+                    "DELETE FROM store_meta WHERE k = ?1",
+                    params![HIDDEN_CHAT_PIN_META_KEY],
+                )?;
+            }
+            return Ok(had);
+        }
         let clean = remote_pin_md5
             .map(str::trim)
             .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .map(|s| s.to_ascii_lowercase());
         let Some(md5_hex) = clean else {
-            return Ok(());
+            return Ok(false);
         };
+        let encoded = format!("md5:{md5_hex}");
         let existing = self.load_hidden_pin_record()?;
         let should_write = match existing.as_deref() {
             None => true,
-            Some(rec) => rec.starts_with("md5:") && rec != format!("md5:{md5_hex}"),
+            Some(rec) => rec != encoded,
         };
         if should_write {
-            let encoded = format!("md5:{md5_hex}");
             let enc_val = self.cipher.encrypt_str(HIDDEN_CHAT_PIN_AAD, &encoded)?;
             self.conn.execute(
                 "INSERT INTO store_meta (k, v) VALUES (?1, ?2)
@@ -1415,6 +1432,11 @@ impl MessageStore {
                 params![HIDDEN_CHAT_PIN_META_KEY, enc_val],
             )?;
         }
+        Ok(should_write)
+    }
+
+    pub fn sync_remote_hidden_pin_md5(&self, remote_pin_md5: Option<&str>) -> Result<()> {
+        let _ = self.sync_remote_hidden_pin_md5_with_clear(remote_pin_md5, false)?;
         Ok(())
     }
 

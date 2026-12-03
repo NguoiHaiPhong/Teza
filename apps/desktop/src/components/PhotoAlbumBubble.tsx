@@ -358,7 +358,7 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
         }}
       >
         {!isOutgoing && threadKind === "group" && !groupedWithPrev && (
-          <div className="mb-1 px-1">
+          <div data-no-copy="true" className="mb-1 select-none px-1">
             <button
               type="button"
               disabled={!onOpenProfile || !first.sender_id}
@@ -461,7 +461,10 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
           })}
         </div>
 
-        <div className="mt-1 flex items-center justify-between gap-2 px-1">
+        <div
+          data-no-copy="true"
+          className="mt-1 flex select-none items-center justify-between gap-2 px-1"
+        >
           <div className="flex flex-wrap items-center gap-1">
             {aggregatedReactions.map((r) => (
               <button

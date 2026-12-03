@@ -32,6 +32,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Copy,
   Download,
   ExternalLink,
   Eye,
@@ -156,8 +157,8 @@ import {
   shouldAutoMarkReadOnFocus,
   upsertMsg,
 } from "./utils/threadState";
-import { isImeComposingEvent, matchesSearchQuery } from "./utils/searchNormalize";
-import { copyTextReliable } from "./utils/clipboard";
+import { isImeComposingEvent, matchesSearchQuery, scoreSearchMatch } from "./utils/searchNormalize";
+import { copyTextReliable, extractCleanSelectionText } from "./utils/clipboard";
 import {
   canDemoteMember,
   canKickMember,
@@ -632,6 +633,7 @@ export default function App() {
   );
   const [hasHiddenPin, setHasHiddenPin] = useState(false);
   const [hiddenPinSearchMatched, setHiddenPinSearchMatched] = useState(false);
+  const [hiddenListUnlocked, setHiddenListUnlocked] = useState(false);
   const [hiddenPinModal, setHiddenPinModal] = useState<{
     mode: HiddenChatPinModalMode;
     targetThread?: ThreadDto | null;
@@ -2726,6 +2728,7 @@ export default function App() {
     setDraftsByThread({});
     setHasHiddenPin(false);
     setHiddenPinSearchMatched(false);
+    setHiddenListUnlocked(false);
     setHiddenPinModal(null);
     setMessages([]);
     setSelectedId(null);
@@ -4012,10 +4015,24 @@ export default function App() {
       showSocialNotice(tRef.current("syncThreadsStartedToast"), "info");
     }
     try {
+      const prevThreads = threadsRef.current;
       const list = await bridge.syncThreads("all");
       threadsListGenRef.current += 1;
       setThreads(list);
+      void bridge
+        .hasHiddenPin()
+        .then(setHasHiddenPin)
+        .catch(() => undefined);
       const curTid = selectedIdRef.current;
+      if (curTid) {
+        const wasVisible = prevThreads.some((t) => t.id === curTid && !t.is_hidden);
+        const nowHidden = list.some((t) => t.id === curTid && Boolean(t.is_hidden));
+        if (wasVisible && nowHidden) {
+          setSelectedId(null);
+          setActiveThreadRootId(null);
+          setMobilePane("list");
+        }
+      }
       if (curTid && pendingMarkReadRef.current === curTid) {
         const synced = list.find((t) => t.id === curTid);
         if (synced && synced.unread_count === 0) {
@@ -4048,10 +4065,24 @@ export default function App() {
     if (silentSyncInFlightRef.current) return;
     silentSyncInFlightRef.current = true;
     try {
+      const prevThreads = threadsRef.current;
       const list = await bridge.syncThreads("all");
       threadsListGenRef.current += 1;
       setThreads(list);
+      void bridge
+        .hasHiddenPin()
+        .then(setHasHiddenPin)
+        .catch(() => undefined);
       const curTid = selectedIdRef.current;
+      if (curTid) {
+        const wasVisible = prevThreads.some((t) => t.id === curTid && !t.is_hidden);
+        const nowHidden = list.some((t) => t.id === curTid && Boolean(t.is_hidden));
+        if (wasVisible && nowHidden) {
+          setSelectedId(null);
+          setActiveThreadRootId(null);
+          setMobilePane("list");
+        }
+      }
       if (curTid && pendingMarkReadRef.current === curTid) {
         const synced = list.find((item) => item.id === curTid);
         if (synced && synced.unread_count === 0) {
@@ -5396,6 +5427,7 @@ export default function App() {
   useEffect(() => {
     if (!effectiveLocked) return;
     setHiddenPinSearchMatched(false);
+    setHiddenListUnlocked(false);
     const curId = selectedIdRef.current;
     if (curId) {
       const cur = threadsRef.current.find((t) => t.id === curId);
@@ -5404,6 +5436,55 @@ export default function App() {
       }
     }
   }, [effectiveLocked]);
+
+  useEffect(() => {
+    if (!authed) return;
+    let cancelled = false;
+    let unlistenPin: (() => void) | null = null;
+    let unlistenHidden: (() => void) | null = null;
+    void bridge
+      .onHiddenPinChanged((nextHasPin) => {
+        if (cancelled) return;
+        setHasHiddenPin(nextHasPin);
+        if (!nextHasPin) {
+          setHiddenPinSearchMatched(false);
+          setHiddenListUnlocked(false);
+        }
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenPin = fn;
+        }
+      });
+    void bridge
+      .onThreadsHidden((hiddenIds) => {
+        if (cancelled || hiddenIds.length === 0) return;
+        const hiddenSet = new Set(hiddenIds);
+        setThreads((prev) =>
+          prev.map((t) => (hiddenSet.has(t.id) ? { ...t, is_hidden: true } : t)),
+        );
+        const curTid = selectedIdRef.current;
+        if (curTid && hiddenSet.has(curTid)) {
+          setSelectedId(null);
+          setActiveThreadRootId(null);
+          setMobilePane("list");
+        }
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenHidden = fn;
+        }
+      });
+    return () => {
+      cancelled = true;
+      unlistenPin?.();
+      unlistenHidden?.();
+    };
+  }, [authed]);
 
   useEffect(() => {
     if (!authed) return;
@@ -6341,31 +6422,59 @@ export default function App() {
     return map;
   }, [customFolders]);
 
+  const isHiddenListVisible =
+    hiddenListUnlocked || (hiddenPinSearchMatched && isValidHiddenPin(filterText.trim()));
+
   const visibleThreads = useMemo(() => {
     const q = filterText.trim();
     if (hiddenPinSearchMatched && isValidHiddenPin(q)) {
       return hiddenThreads;
     }
-    const byFolder =
-      q && (folder === "priority" || folder === "all")
-        ? nonHiddenThreads
-        : folderBaseThreads;
-    const base = q
-      ? byFolder.filter((t) =>
-          matchesSearchQuery(`${t.title}\n${t.last_preview}\n${t.id}`, q),
-        )
-      : [...byFolder];
-    const sorted = base.sort(compareThreads);
-    if (!q && folderUnreadOnly && canFilterCurrentFolderUnread) {
+    if (hiddenListUnlocked) {
+      if (!q) return hiddenThreads;
+      const scoredHidden: Array<{ t: ThreadDto; score: number }> = [];
+      for (const t of hiddenThreads) {
+        const sc = Math.max(
+          scoreSearchMatch(`${t.title}\n${t.id}`, q),
+          scoreSearchMatch(t.last_preview || "", q) * 0.5,
+        );
+        if (sc > 0) scoredHidden.push({ t, score: sc });
+      }
+      scoredHidden.sort((a, b) => b.score - a.score || compareThreads(a.t, b.t));
+      return scoredHidden.map((item) => item.t);
+    }
+    if (q) {
+      // Cross-folder %% substring search across ALL threads (including locked hidden threads
+      // matched strictly on title/id so hidden message previews never leak before PIN unlock).
+      const scored: Array<{ t: ThreadDto; score: number }> = [];
+      for (const t of threads) {
+        const titleScore = scoreSearchMatch(`${t.title}\n${t.id}`, q);
+        const previewScore =
+          !t.is_hidden && titleScore === 0 ? scoreSearchMatch(t.last_preview || "", q) * 0.5 : 0;
+        const best = Math.max(titleScore, previewScore);
+        if (best > 0) {
+          scored.push({ t, score: best });
+        }
+      }
+      scored.sort(
+        (a, b) =>
+          b.score - a.score ||
+          (a.t.is_hidden ? 1 : 0) - (b.t.is_hidden ? 1 : 0) ||
+          compareThreads(a.t, b.t),
+      );
+      return scored.map((item) => item.t);
+    }
+    const sorted = [...folderBaseThreads].sort(compareThreads);
+    if (folderUnreadOnly && canFilterCurrentFolderUnread) {
       return applyFolderUnreadFilter(sorted, true, unreadFilterPreservedId);
     }
     return sorted;
   }, [
-    nonHiddenThreads,
+    threads,
     folderBaseThreads,
     hiddenThreads,
     hiddenPinSearchMatched,
-    folder,
+    hiddenListUnlocked,
     filterText,
     folderUnreadOnly,
     canFilterCurrentFolderUnread,
@@ -7767,12 +7876,14 @@ export default function App() {
         setActiveThreadRootId(null);
         setMobilePane("list");
       }
-      showSocialNotice(
-        tRef.current(hidden ? "threadHiddenToast" : "threadUnhiddenToast", {
-          name: target.title,
-        }),
-        "info",
-      );
+      const notice = hidden
+        ? lang === "en"
+          ? `Hidden "${target.title}". Reopen via search (name or 4-digit PIN) or the Hidden Chats lock button.`
+          : lang === "ko"
+            ? `"${target.title}" 대화를 숨겼습니다. 검색창(이름 또는 4자리 PIN)이나 잠금 버튼으로 다시 열 수 있습니다.`
+            : `Đã ẩn "${target.title}". Mở lại bằng cách gõ tên/mã PIN 4 số vào ô tìm kiếm hoặc nhấn nút khóa Trò chuyện ẩn.`
+        : tRef.current("threadUnhiddenToast", { name: target.title });
+      showSocialNotice(notice, "info");
     } catch (err) {
       showError(err);
     }
@@ -7788,6 +7899,29 @@ export default function App() {
       return;
     }
     void handleToggleHidden(target, true);
+  };
+
+  const handleRequestOpenHiddenThread = (target: ThreadDto) => {
+    if (isHiddenListVisible || !hasHiddenPin) {
+      selectAndRevealThread(target.id);
+      if (layout.mode === "single") setMobilePane("chat");
+      return;
+    }
+    setHiddenPinModal({ mode: "unlock", targetThread: target });
+  };
+
+  const handleLockHiddenChatsAgain = () => {
+    setHiddenListUnlocked(false);
+    setHiddenPinSearchMatched(false);
+    if (isValidHiddenPin(filterText.trim())) {
+      setFilterText("");
+    }
+    const curTid = selectedIdRef.current;
+    if (curTid && threadsRef.current.some((t) => t.id === curTid && t.is_hidden)) {
+      setSelectedId(null);
+      setActiveThreadRootId(null);
+      setMobilePane("list");
+    }
   };
 
   const handleSubmitSetupHiddenPin = async (pin: string) => {
@@ -7810,11 +7944,27 @@ export default function App() {
     return ok;
   };
 
+  const handleSubmitUnlockHiddenPin = async (pin: string) => {
+    const ok = await bridge.verifyHiddenPin(pin);
+    if (!ok) return false;
+    const pendingThread = hiddenPinModal?.targetThread;
+    if (pendingThread) {
+      setFilterText("");
+      selectAndRevealThread(pendingThread.id);
+      if (layout.mode === "single") setMobilePane("chat");
+    } else {
+      setHiddenListUnlocked(true);
+      setFilterText("");
+    }
+    return true;
+  };
+
   const handleResetHiddenPin = async () => {
     try {
       const unhiddenIds = await bridge.resetHiddenPin();
       setHasHiddenPin(false);
       setHiddenPinSearchMatched(false);
+      setHiddenListUnlocked(false);
       if (unhiddenIds.length > 0) {
         const unhiddenSet = new Set(unhiddenIds);
         setThreads((prev) =>
@@ -11392,9 +11542,10 @@ export default function App() {
 
       const dateDividerEl = showDate ? (
         <div
+          data-no-copy="true"
           data-date-anchor={dayKeyStr}
           data-date-ts={String(firstMsg.ts)}
-          className="my-2.5 flex justify-center"
+          className="my-2.5 flex select-none justify-center"
         >
           <button
             type="button"
@@ -11409,7 +11560,7 @@ export default function App() {
       ) : null;
 
       const unreadDividerEl = showUnread ? (
-        <div id="unread-divider" className="my-2 flex items-center gap-3">
+        <div id="unread-divider" data-no-copy="true" className="my-2 flex select-none items-center gap-3">
           <div className="h-px flex-1" style={{ background: "var(--accent)", opacity: 0.35 }} />
           <span
             className="rounded-full px-3 py-0.5 text-xs font-semibold"
@@ -11614,6 +11765,7 @@ export default function App() {
             open={findUserOpen}
             isLocked={effectiveLocked}
             initialPhone={findUserInitialPhone}
+            threads={threads}
             onClose={() => {
               setFindUserOpen(false);
               setFindUserInitialPhone("");
@@ -11623,6 +11775,11 @@ export default function App() {
               setProfileUid(profile.uid);
             }}
             onStartChat={handleStartChatFromProfile}
+            onSelectThread={(thread) => {
+              selectAndRevealThread(thread.id);
+              if (layout.mode === "single") setMobilePane("chat");
+            }}
+            onRequestUnlockHiddenThread={handleRequestOpenHiddenThread}
             onRelationshipChanged={handleRelationshipChanged}
           />
         </Suspense>
@@ -11800,6 +11957,13 @@ export default function App() {
             }}
             hasHiddenPin={hasHiddenPin}
             hiddenThreadsCount={hiddenThreads.length}
+            onOpenHiddenChats={() => {
+              if (hasHiddenPin) {
+                setHiddenPinModal({ mode: "unlock", targetThread: null });
+              } else {
+                setHiddenListUnlocked(true);
+              }
+            }}
             onOpenSetupHiddenPin={() => setHiddenPinModal({ mode: "setup", targetThread: null })}
             onOpenChangeHiddenPin={() => setHiddenPinModal({ mode: "change" })}
             onResetHiddenPin={handleResetHiddenPin}
@@ -11959,6 +12123,7 @@ export default function App() {
         onClose={() => setHiddenPinModal(null)}
         onSubmitSetup={handleSubmitSetupHiddenPin}
         onSubmitChange={handleSubmitChangeHiddenPin}
+        onSubmitUnlock={handleSubmitUnlockHiddenPin}
       />
     </>
   );
@@ -12776,8 +12941,13 @@ export default function App() {
                     } else if (e.key === "Enter" && filterText.trim()) {
                       if (visibleThreads.length > 0) {
                         e.preventDefault();
-                        selectAndRevealThread(visibleThreads[0].id);
-                        if (layout.mode === "single") setMobilePane("chat");
+                        const firstThread = visibleThreads[0];
+                        if (firstThread.is_hidden && !isHiddenListVisible) {
+                          handleRequestOpenHiddenThread(firstThread);
+                        } else {
+                          selectAndRevealThread(firstThread.id);
+                          if (layout.mode === "single") setMobilePane("chat");
+                        }
                       } else if (looksLikePhoneQuery(filterText)) {
                         e.preventDefault();
                         setFindUserInitialPhone(filterText.trim());
@@ -12801,6 +12971,52 @@ export default function App() {
                   </button>
                 )}
               </div>
+              {hiddenThreads.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="hidden-chats-open-btn"
+                  onClick={() => {
+                    if (isHiddenListVisible) {
+                      handleLockHiddenChatsAgain();
+                    } else if (hasHiddenPin) {
+                      setHiddenPinModal({ mode: "unlock", targetThread: null });
+                    } else {
+                      setHiddenListUnlocked(true);
+                    }
+                  }}
+                  title={
+                    isHiddenListVisible
+                      ? t("hideHiddenChatsAgain")
+                      : lang === "en"
+                        ? `Hidden conversations (${hiddenThreads.length})`
+                        : lang === "ko"
+                          ? `숨긴 대화 (${hiddenThreads.length})`
+                          : `Trò chuyện ẩn (${hiddenThreads.length})`
+                  }
+                  aria-label={
+                    isHiddenListVisible
+                      ? t("hideHiddenChatsAgain")
+                      : lang === "en"
+                        ? `Hidden conversations (${hiddenThreads.length})`
+                        : lang === "ko"
+                          ? `숨긴 대화 (${hiddenThreads.length})`
+                          : `Trò chuyện ẩn (${hiddenThreads.length})`
+                  }
+                  className="hover-menu relative shrink-0 rounded-lg p-2 transition"
+                  style={{
+                    background: isHiddenListVisible ? "var(--accent-soft)" : "var(--bg-surface)",
+                    color: isHiddenListVisible ? "var(--accent)" : "var(--text-secondary)",
+                  }}
+                >
+                  <Lock className="h-4 w-4" />
+                  {!isHiddenListVisible && hiddenThreads.some((ht) => ht.unread_count > 0) && (
+                    <span
+                      className="absolute right-1 top-1 h-2 w-2 rounded-full"
+                      style={{ background: "var(--accent)" }}
+                    />
+                  )}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -12861,7 +13077,7 @@ export default function App() {
               </button>
             )}
             {!filterText.trim() &&
-              !hiddenPinSearchMatched &&
+              !isHiddenListVisible &&
               canFilterCurrentFolderUnread &&
               !folderUnreadOnly &&
               activeFolderUnreadCount > 0 && (
@@ -12901,7 +13117,7 @@ export default function App() {
             }
           }}
         >
-          {hiddenPinSearchMatched && isValidHiddenPin(filterText.trim()) && (
+          {isHiddenListVisible && (
             <div
               data-testid="hidden-chats-banner"
               className="mb-2 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
@@ -12913,7 +13129,7 @@ export default function App() {
               {layout.mode === "compact" ? (
                 <button
                   type="button"
-                  onClick={() => setFilterText("")}
+                  onClick={handleLockHiddenChatsAgain}
                   title={t("hideHiddenChatsAgain")}
                   className="flex w-full items-center justify-center py-0.5"
                   style={{ color: "var(--accent)" }}
@@ -12930,7 +13146,7 @@ export default function App() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setFilterText("")}
+                    onClick={handleLockHiddenChatsAgain}
                     className="shrink-0 rounded-lg px-2 py-1 font-medium transition hover:opacity-85"
                     style={{ background: "var(--bg-panel-solid)", color: "var(--text-primary)" }}
                   >
@@ -12941,7 +13157,7 @@ export default function App() {
             </div>
           )}
 
-          {folder === "archived" && !hiddenPinSearchMatched && (
+          {folder === "archived" && !isHiddenListVisible && (
             <div
               className="mb-2 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
               style={{
@@ -13308,7 +13524,7 @@ export default function App() {
               <div className="px-4 py-12 text-center text-[13px]" style={{ color: "var(--text-secondary)" }}>
                 {layout.mode === "compact"
                   ? t("emptyCompact")
-                  : hiddenPinSearchMatched
+                  : isHiddenListVisible
                     ? t("emptyHiddenThreads")
                     : filterText.trim()
                       ? t("emptySearch")
@@ -13321,23 +13537,38 @@ export default function App() {
             )
           ) : (
             visibleThreads.slice(0, threadRenderLimit).map((thread) => {
-              const active = !aiChatOpen && thread.id === selectedId;
-              const unread = thread.unread_count > 0;
+              const isLockedHiddenRow = Boolean(thread.is_hidden && !isHiddenListVisible);
+              const active = !aiChatOpen && !isLockedHiddenRow && thread.id === selectedId;
+              const unread = !isLockedHiddenRow && thread.unread_count > 0;
               const threadMuted = isThreadCurrentlyMuted(thread, muteTickNow);
-              const draftText = draftsByThread[thread.id]?.trim() || "";
+              const draftText = isLockedHiddenRow ? "" : draftsByThread[thread.id]?.trim() || "";
               const outboxSummary = summarizeThreadOutbox(outboxByThread, thread.id);
-              const hasFailedOutbox = outboxSummary.failedCount > 0;
-              const hasSendingOutbox = outboxSummary.sendingCount > 0;
+              const hasFailedOutbox = !isLockedHiddenRow && outboxSummary.failedCount > 0;
+              const hasSendingOutbox = !isLockedHiddenRow && outboxSummary.sendingCount > 0;
               const failedPreviewText =
                 outboxSummary.latestFailed?.text ||
                 outboxSummary.latestFailed?.attachment_name ||
                 "";
+              const lockedHiddenPreview =
+                lang === "en"
+                  ? "Hidden chat — enter PIN to unlock"
+                  : lang === "ko"
+                    ? "숨긴 대화 — PIN 입력 후 열기"
+                    : "Trò chuyện ẩn — Nhập mã PIN để mở";
               const fallbackPreview =
                 thread.kind === "group"
                   ? t("fallbackGroupPreview")
                   : thread.kind === "cloud"
                     ? t("fallbackCloudPreview")
                     : t("fallbackDirectPreview");
+              const openRowThread = () => {
+                if (isLockedHiddenRow) {
+                  handleRequestOpenHiddenThread(thread);
+                  return;
+                }
+                selectAndRevealThread(thread.id);
+                if (layout.mode === "single") setMobilePane("chat");
+              };
               if (layout.mode === "compact") {
                 return (
                   <button
@@ -13345,19 +13576,19 @@ export default function App() {
                     data-thread-row={thread.id}
                     type="button"
                     title={`${thread.title}${
-                      hasFailedOutbox
-                        ? ` — ${t("sendFailedPrefix")} ${failedPreviewText}`
-                        : thread.last_preview
-                          ? ` — ${thread.last_preview}`
-                          : ""
+                      isLockedHiddenRow
+                        ? ` — ${lockedHiddenPreview}`
+                        : hasFailedOutbox
+                          ? ` — ${t("sendFailedPrefix")} ${failedPreviewText}`
+                          : thread.last_preview
+                            ? ` — ${thread.last_preview}`
+                            : ""
                     }`}
-                    onClick={() => {
-                      selectAndRevealThread(thread.id);
-                      if (layout.mode === "single") setMobilePane("chat");
-                    }}
+                    onClick={openRowThread}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
+                      if (isLockedHiddenRow) return;
                       setFolderMenu(null);
                       setThreadMenu({ thread, x: e.clientX, y: e.clientY });
                     }}
@@ -13390,7 +13621,7 @@ export default function App() {
                           {thread.unread_count > 99 ? "99+" : thread.unread_count}
                         </span>
                       )}
-                      {thread.is_pinned && (
+                      {thread.is_pinned && !isLockedHiddenRow && (
                         <span
                           className="absolute -bottom-0.5 -right-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full shadow"
                           style={{
@@ -13409,13 +13640,11 @@ export default function App() {
                 <div
                   key={thread.id}
                   data-thread-row={thread.id}
-                  onClick={() => {
-                    selectAndRevealThread(thread.id);
-                    if (layout.mode === "single") setMobilePane("chat");
-                  }}
+                  onClick={openRowThread}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
+                    if (isLockedHiddenRow) return;
                     setFolderMenu(null);
                     setThreadMenu({ thread, x: e.clientX, y: e.clientY });
                   }}
@@ -13428,7 +13657,7 @@ export default function App() {
                     color: active ? "var(--text-on-active)" : "var(--text-primary)",
                   }}
                 >
-                  {thread.kind === "direct" ? (
+                  {thread.kind === "direct" && !isLockedHiddenRow ? (
                     <button
                       type="button"
                       onClick={(e) => {
@@ -13447,8 +13676,7 @@ export default function App() {
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      selectAndRevealThread(thread.id);
-                      if (layout.mode === "single") setMobilePane("chat");
+                      openRowThread();
                     }}
                     className="min-w-0 flex-1 text-left focus:outline-none"
                   >
@@ -13474,7 +13702,11 @@ export default function App() {
                               color: active ? "var(--text-on-active)" : "var(--accent)",
                             }}
                           >
-                            <EyeOff className="h-2.5 w-2.5" />
+                            {isLockedHiddenRow ? (
+                              <Lock className="h-2.5 w-2.5" />
+                            ) : (
+                              <EyeOff className="h-2.5 w-2.5" />
+                            )}
                             {t("hiddenBadge")}
                           </span>
                         )}
@@ -13552,15 +13784,25 @@ export default function App() {
                               </span>
                             )
                           )}
-                        {thread.last_ts > 0 && <span>{formatThreadTime(thread.last_ts, lang)}</span>}
+                        {!isLockedHiddenRow && thread.last_ts > 0 && (
+                          <span>{formatThreadTime(thread.last_ts, lang)}</span>
+                        )}
                       </div>
                     </div>
                     <div className="mt-0.5 flex items-center justify-between gap-2">
                       {(() => {
-                        const typingLabel = formatTypingForThread(thread);
+                        const typingLabel = isLockedHiddenRow ? "" : formatTypingForThread(thread);
                         return (
                           <span
-                            className={`truncate text-[13.5px] ${typingLabel ? "font-medium italic" : unread ? "font-medium" : ""}`}
+                            className={`truncate text-[13.5px] ${
+                              isLockedHiddenRow
+                                ? "italic"
+                                : typingLabel
+                                  ? "font-medium italic"
+                                  : unread
+                                    ? "font-medium"
+                                    : ""
+                            }`}
                             style={{
                               color: typingLabel
                                 ? active
@@ -13573,7 +13815,9 @@ export default function App() {
                                     : "var(--text-secondary)",
                             }}
                           >
-                            {typingLabel ? (
+                            {isLockedHiddenRow ? (
+                              lockedHiddenPreview
+                            ) : typingLabel ? (
                               typingLabel
                             ) : hasFailedOutbox ? (
                               <>
@@ -14674,6 +14918,22 @@ export default function App() {
                     }
                   });
                 }}
+                onCopy={(e) => {
+                  const target = e.target as HTMLElement | null;
+                  if (
+                    target &&
+                    (target.tagName === "INPUT" ||
+                      target.tagName === "TEXTAREA" ||
+                      target.isContentEditable)
+                  ) {
+                    return;
+                  }
+                  const cleanText = extractCleanSelectionText(window.getSelection());
+                  if (cleanText !== null) {
+                    e.preventDefault();
+                    e.clipboardData.setData("text/plain", cleanText);
+                  }
+                }}
                 className="relative flex-1 overflow-y-auto px-5 py-2.5"
               >
               {loadingMessages && messages.length === 0 && (
@@ -14801,24 +15061,58 @@ export default function App() {
                 </div>
                 <div className="flex items-center gap-2">
                   {(() => {
-                    const forwardableList = messages.filter(
-                      (x) =>
-                        selectedMsgIds.has(x.msg_id) &&
-                        !x.is_recalled &&
-                        !x.send_status,
+                    const copyableList = messages.filter(
+                      (x) => selectedMsgIds.has(x.msg_id) && !x.is_recalled,
                     );
+                    const forwardableList = copyableList.filter((x) => !x.send_status);
                     return (
-                      <button
-                        type="button"
-                        disabled={forwardableList.length === 0}
-                        onClick={() => {
-                          if (forwardableList.length > 0) setForwardMessages(forwardableList);
-                        }}
-                        className="tf-btn flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13.5px] font-semibold disabled:cursor-not-allowed disabled:opacity-45"
-                      >
-                        <Forward className="h-4 w-4" />
-                        <span>{t("forwardSelected")}</span>
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          data-testid="select-mode-copy-btn"
+                          disabled={copyableList.length === 0}
+                          onClick={() => {
+                            const lines = copyableList
+                              .map((x) => getDisplayBodyText(x).trim())
+                              .filter((line) => line.length > 0);
+                            if (lines.length === 0) return;
+                            void copyTextReliable(lines.join("\n"))
+                              .then(() => {
+                                showSocialNotice(
+                                  lang === "en"
+                                    ? `Copied ${lines.length} message${lines.length > 1 ? "s" : ""}`
+                                    : lang === "ko"
+                                      ? `메시지 ${lines.length}개를 복사했습니다`
+                                      : `Đã sao chép ${lines.length} tin nhắn`,
+                                  "success",
+                                );
+                                setSelectMode(false);
+                                setSelectedMsgIds(new Set());
+                              })
+                              .catch(showError);
+                          }}
+                          className="hover-surface flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13.5px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45"
+                          style={{
+                            background: "var(--bg-surface)",
+                            color: "var(--text-primary)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <Copy className="h-4 w-4" />
+                          <span>{lang === "en" ? "Copy" : lang === "ko" ? "복사" : "Sao chép"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={forwardableList.length === 0}
+                          onClick={() => {
+                            if (forwardableList.length > 0) setForwardMessages(forwardableList);
+                          }}
+                          className="tf-btn flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13.5px] font-semibold disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <Forward className="h-4 w-4" />
+                          <span>{t("forwardSelected")}</span>
+                        </button>
+                      </>
                     );
                   })()}
                   <button
@@ -15430,13 +15724,18 @@ export default function App() {
                     );
                     const mq = drawerMemberQuery.trim();
                     const shownMembers = mq
-                      ? activeThreadDetails.members.filter((mem) =>
-                          matchesSearchQuery(`${mem.name}\n${mem.id}`, mq),
-                        )
+                      ? activeThreadDetails.members
+                          .map((mem) => ({
+                            mem,
+                            score: scoreSearchMatch(`${mem.name}\n${mem.id}`, mq),
+                          }))
+                          .filter((x) => x.score > 0)
+                          .sort((a, b) => b.score - a.score)
+                          .map((x) => x.mem)
                       : activeThreadDetails.members;
                     return (
                       <div>
-                        {activeThreadDetails.members.length > 8 && (
+                        {activeThreadDetails.members.length > 4 && (
                           <div
                             className="mb-2 flex items-center gap-1.5 rounded-lg px-2 py-1"
                             style={{ background: "var(--bg-surface)" }}
@@ -16363,10 +16662,11 @@ export default function App() {
           <QuickSearchModal
             open={quickSearchOpen}
             isLocked={effectiveLocked}
-            threads={nonHiddenThreads}
+            threads={threads}
             onClose={() => setQuickSearchOpen(false)}
             onSelectMessage={(hit) => void handleSelectSearchResult(hit)}
             onSelectThread={(threadId) => openThreadById(threadId)}
+            onRequestUnlockHiddenThread={handleRequestOpenHiddenThread}
             onFindPhone={(phone) => {
               setFindUserInitialPhone(phone);
               setFindUserOpen(true);

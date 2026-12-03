@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use super::{DbCipher, MessageStore};
 use crate::chat::{
-    contains_cjk_or_hangul, extract_korean_choseong, is_korean_choseong_query, strip_vi_accents,
+    extract_korean_choseong, is_korean_choseong_query, strip_vi_accents,
     MessageDto,
 };
 
@@ -198,7 +198,6 @@ impl MessageStore {
             return Ok(Vec::new());
         }
 
-        let is_cjk_or_hangul = contains_cjk_or_hangul(&clean);
         let has_choseong_token = raw_tokens.iter().any(|t| is_korean_choseong_query(t));
 
         let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -233,9 +232,10 @@ impl MessageStore {
             }
         }
 
-        // 2. Substring + Korean Choseong scan across persistent `hist.messages_fts` when query
-        //    contains Hangul/CJK, contains Korean Choseong tokens, or FTS5 returned < limit.
-        if is_cjk_or_hangul || has_choseong_token || ranked.len() < safe_limit {
+        // 2. Always merge `INSTR` (`%token%`) substring + Korean Choseong hits from
+        //    `hist.messages_fts` so mid-word matches (e.g. `%nam%` matching `HoàngNam` or
+        //    `vietnam`) are NEVER dropped when FTS5 prefix hits reach `safe_limit`.
+        if !raw_tokens.is_empty() {
             if !has_choseong_token {
                 let mut clauses = Vec::with_capacity(raw_tokens.len());
                 for idx in 1..=raw_tokens.len() {
@@ -471,9 +471,7 @@ impl MessageStore {
             return Ok(results);
         }
 
-        // Case 2: Keyword search scoped to `thread_id` via persistent encrypted FTS5 (+ CJK/Choseong fallback).
-        let is_cjk_or_hangul = contains_cjk_or_hangul(&clean);
-        let has_choseong_token = raw_tokens.iter().any(|t| is_korean_choseong_query(t));
+        // Case 2: Keyword search scoped to `thread_id` via persistent encrypted FTS5 (+ substring/Choseong fallback).
         let candidate_cap = if sender_filter.is_some() || min_urg.is_some() {
             (safe_limit * 6).min(2000)
         } else {
@@ -519,9 +517,7 @@ impl MessageStore {
             }
         }
 
-        if (is_cjk_or_hangul || has_choseong_token || ranked.len() < safe_limit)
-            && !raw_tokens.is_empty()
-        {
+        if !raw_tokens.is_empty() {
             let (choseong_tokens, plain_tokens): (Vec<&String>, Vec<&String>) = raw_tokens
                 .iter()
                 .partition(|t| is_korean_choseong_query(t));

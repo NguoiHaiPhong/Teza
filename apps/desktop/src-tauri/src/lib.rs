@@ -4,6 +4,7 @@ mod call;
 mod clipboard;
 mod commands;
 mod delta;
+pub(crate) mod diag;
 mod file_dialog;
 mod local_api;
 mod mcp_bridge;
@@ -188,6 +189,7 @@ pub fn run() {
         staged_raw_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
         upload_cancel_flags: Arc::new(Mutex::new(HashMap::new())),
         recent_reaction_cli_ids: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+        pending_own_reactions: Arc::new(std::sync::Mutex::new(Vec::new())),
         ai_config: ai_cfg_arc,
         zeroclaw_acp: ZeroClawAcpManager::new(),
         zeroclaw_install_lock: Arc::new(Mutex::new(())),

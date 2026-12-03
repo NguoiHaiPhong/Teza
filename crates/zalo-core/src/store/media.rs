@@ -775,6 +775,52 @@ impl MessageStore {
         Ok(orphaned_paths)
     }
 
+    /// Removes poisoned cache links for `url_hash` (e.g. a 0-byte or non-image CDN edge response
+    /// accidentally stored as `local_state = 1`) and cleans up any unreferenced 0-byte object rows.
+    pub fn invalidate_poisoned_media_url(&self, url_hash: &str) -> Result<Vec<String>> {
+        let clean = url_hash.trim();
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let shas: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT sha256 FROM message_media WHERE url_hash = ?1 AND sha256 IS NOT NULL",
+            )?;
+            let mapped = stmt.query_map(params![clean], |r| r.get::<_, String>(0))?;
+            mapped.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        tx.execute(
+            "DELETE FROM message_media WHERE url_hash = ?1",
+            params![clean],
+        )?;
+        let mut orphaned = Vec::new();
+        for sha in shas {
+            let still_ref: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM message_media WHERE sha256 = ?1)
+                 OR EXISTS(SELECT 1 FROM media_objects WHERE thumb_sha256 = ?1)",
+                params![&sha],
+                |r| r.get(0),
+            )?;
+            if !still_ref {
+                if let Some(rel) = tx
+                    .query_row(
+                        "SELECT local_rel_path FROM media_objects WHERE sha256 = ?1 LIMIT 1",
+                        params![&sha],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                {
+                    orphaned.push(rel);
+                }
+                tx.execute("DELETE FROM media_objects WHERE sha256 = ?1", params![&sha])?;
+            }
+        }
+        tx.commit()?;
+        Ok(orphaned)
+    }
+
     #[cfg(test)]
     pub(crate) fn update_media_object_mime(&self, sha256: &str, mime: &str) -> Result<usize> {
         let affected = self.conn.execute(

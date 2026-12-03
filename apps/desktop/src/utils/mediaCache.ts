@@ -15,6 +15,7 @@ export interface BuildTezaMediaUrlOptions {
   threadId?: string;
   msgId?: string;
   platform?: string;
+  retryKey?: number;
 }
 
 export interface ResolvedMediaOptions {
@@ -184,6 +185,9 @@ export function buildTezaMediaUrl(
   const mid = opts?.msgId?.trim();
   if (mid) {
     params.push(`mid=${encodeURIComponent(mid)}`);
+  }
+  if (opts?.retryKey && opts.retryKey > 0) {
+    params.push(`r=${encodeURIComponent(String(opts.retryKey))}`);
   }
   const base = isWindowsPlatform(opts?.platform)
     ? "http://teza-media.localhost/resolve"
@@ -384,6 +388,13 @@ export function isRelayMediaRouting(): boolean {
   return relayMediaEnabled;
 }
 
+export function invalidateCachedMediaUrl(url?: string | null): void {
+  const clean = normalizeMediaRequestUrl(url);
+  if (!clean) return;
+  resolvedCache.delete(clean);
+  inFlight.delete(clean);
+}
+
 export async function fetchCachedMediaDataUrl(url: string): Promise<string> {
   const clean = normalizeMediaRequestUrl(url);
   if (!clean || isDataMediaUrl(clean) || isBlobUrl(clean)) {
@@ -401,6 +412,10 @@ export async function fetchCachedMediaDataUrl(url: string): Promise<string> {
   const pending = bridge
     .fetchImageDataUrl(clean)
     .then((dataUrl) => {
+      const commaIdx = typeof dataUrl === "string" ? dataUrl.indexOf(",") : -1;
+      if (commaIdx < 0 || dataUrl.length <= commaIdx + 8) {
+        throw new Error("Dữ liệu ảnh trống hoặc không hợp lệ");
+      }
       if (resolvedCache.size >= MAX_CACHE_ITEMS) {
         const oldest = resolvedCache.keys().next().value;
         if (oldest) resolvedCache.delete(oldest);
@@ -452,7 +467,7 @@ export function useResolvedMediaUrl(
   const useProtocol = isRemoteHttp && Boolean(protocolToken) && !fallbackTried;
   const protocolUrl =
     useProtocol && protocolToken
-      ? buildTezaMediaUrl(clean, kind, protocolToken, { threadId, msgId })
+      ? buildTezaMediaUrl(clean, kind, protocolToken, { threadId, msgId, retryKey })
       : "";
   const shouldFetchViaRust =
     isRemoteHttp &&

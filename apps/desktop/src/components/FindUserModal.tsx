@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Ban, Check, Loader2, MessageSquare, Phone, Search, User, UserPlus, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Ban, Check, Loader2, Lock, MessageSquare, Phone, Search, User, UserPlus, X } from "lucide-react";
 import { bridge } from "../bridge";
 import { useI18n, type UiLanguage } from "../i18n";
-import type { UserProfileDto } from "../types";
-import { isImeComposingEvent } from "../utils/searchNormalize";
+import type { ThreadDto, UserProfileDto } from "../types";
+import { isImeComposingEvent, scoreSearchMatch } from "../utils/searchNormalize";
+import { looksLikePhoneQuery } from "../utils/threadState";
 import { ThreadAvatar } from "./ThreadAvatar";
 
 const COUNTRY_CODE_OPTIONS = [
@@ -22,9 +23,12 @@ export interface FindUserModalProps {
   open: boolean;
   isLocked?: boolean;
   initialPhone?: string;
+  threads?: ThreadDto[];
   onClose: () => void;
   onOpenProfile: (profile: UserProfileDto) => void;
   onStartChat: (profile: UserProfileDto) => void;
+  onSelectThread?: (thread: ThreadDto) => void;
+  onRequestUnlockHiddenThread?: (thread: ThreadDto) => void;
   onRelationshipChanged?: () => void;
 }
 
@@ -32,9 +36,12 @@ export function FindUserModal({
   open,
   isLocked = false,
   initialPhone = "",
+  threads = [],
   onClose,
   onOpenProfile,
   onStartChat,
+  onSelectThread,
+  onRequestUnlockHiddenThread,
   onRelationshipChanged,
 }: FindUserModalProps) {
   const { lang, t } = useI18n();
@@ -155,6 +162,29 @@ export function FindUserModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, isLocked, handleClose]);
 
+  const trimmedInput = phone.trim();
+  const inputLooksLikePhone = looksLikePhoneQuery(trimmedInput);
+  const matchedLocalThreads = useMemo(() => {
+    if (!trimmedInput || (!onSelectThread && !onRequestUnlockHiddenThread) || threads.length === 0) {
+      return [];
+    }
+    const scored: Array<{ th: ThreadDto; score: number }> = [];
+    for (const th of threads) {
+      if (th.is_hidden && !onRequestUnlockHiddenThread) continue;
+      const sc = scoreSearchMatch(`${th.title}\n${th.id}`, trimmedInput);
+      if (sc > 0) {
+        scored.push({ th, score: sc + (th.kind === "direct" ? 5 : 0) });
+      }
+    }
+    scored.sort(
+      (a, b) =>
+        b.score - a.score ||
+        (a.th.is_hidden ? 1 : 0) - (b.th.is_hidden ? 1 : 0) ||
+        b.th.last_ts - a.th.last_ts,
+    );
+    return scored.slice(0, 12).map((item) => item.th);
+  }, [trimmedInput, threads, onSelectThread, onRequestUnlockHiddenThread]);
+
   if (!open) return null;
 
   const handleQuickAddFriend = async () => {
@@ -228,6 +258,17 @@ export function FindUserModal({
         <form
           onSubmit={(e) => {
             e.preventDefault();
+            if (!inputLooksLikePhone && matchedLocalThreads.length > 0) {
+              const first = matchedLocalThreads[0];
+              if (first.is_hidden) {
+                handleClose();
+                onRequestUnlockHiddenThread?.(first);
+              } else {
+                handleClose();
+                onSelectThread?.(first);
+              }
+              return;
+            }
             void runSearch(phone, countryCode);
           }}
           className="space-y-3 p-4"
@@ -261,14 +302,25 @@ export function FindUserModal({
               <input
                 ref={inputRef}
                 value={phone}
-                onChange={(e) => setPhone(e.target.value)}
+                onChange={(e) => {
+                  setPhone(e.target.value);
+                  if (error) setError(null);
+                }}
                 onKeyDown={(e) => {
                   if (isImeComposingEvent(e)) {
                     if (e.key === "Enter") e.preventDefault();
                     return;
                   }
                 }}
-                placeholder={t("findUserPhonePlaceholder")}
+                placeholder={
+                  threads.length > 0
+                    ? lang === "en"
+                      ? "Phone number or name..."
+                      : lang === "ko"
+                        ? "전화번호 또는 이름..."
+                        : "Số điện thoại hoặc tên người dùng..."
+                    : t("findUserPhonePlaceholder")
+                }
                 className="w-full min-w-0 bg-transparent text-[14.5px] outline-none"
               />
             </div>
@@ -280,6 +332,70 @@ export function FindUserModal({
               {searching ? <Loader2 className="h-4 w-4 animate-spin" /> : t("findShortBtn")}
             </button>
           </div>
+
+          {matchedLocalThreads.length > 0 && !result && (
+            <div
+              className="max-h-56 overflow-y-auto rounded-xl p-1.5"
+              style={{ background: "var(--bg-surface)", border: "1px solid var(--border-subtle)" }}
+            >
+              <div
+                className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {lang === "en"
+                  ? `Matching contacts & chats (${matchedLocalThreads.length})`
+                  : lang === "ko"
+                    ? `일치하는 연락처 및 대화 (${matchedLocalThreads.length})`
+                    : `Danh bạ & hội thoại khớp (${matchedLocalThreads.length})`}
+              </div>
+              {matchedLocalThreads.map((th) => (
+                <button
+                  key={th.id}
+                  type="button"
+                  onClick={() => {
+                    if (th.is_hidden) {
+                      handleClose();
+                      onRequestUnlockHiddenThread?.(th);
+                    } else {
+                      handleClose();
+                      onSelectThread?.(th);
+                    }
+                  }}
+                  className="hover-menu flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition"
+                >
+                  <ThreadAvatar avatar={th.avatar} title={th.title} kind={th.kind} size="sm" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[13.5px] font-medium">{th.title}</span>
+                      {th.is_hidden && (
+                        <span
+                          className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        >
+                          <Lock className="h-2.5 w-2.5" />
+                        </span>
+                      )}
+                    </div>
+                    <div className="truncate text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+                      {th.is_hidden
+                        ? lang === "en"
+                          ? "Hidden chat — enter PIN to open"
+                          : lang === "ko"
+                            ? "숨긴 대화 — PIN 입력"
+                            : "Trò chuyện ẩn — Nhập PIN để mở"
+                        : th.kind === "group"
+                          ? lang === "en"
+                            ? "Group"
+                            : lang === "ko"
+                              ? "그룹"
+                              : "Nhóm"
+                          : th.last_preview || th.id}
+                    </div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
 
           {error && (
             <div

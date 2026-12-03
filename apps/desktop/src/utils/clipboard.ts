@@ -140,3 +140,5 @@ export async function copyImageReliable(url: string): Promise<void> {
   const blob = await canvasToPngBlob(canvas);
   await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
 }
+
+export { extractCleanSelectionText } from "./clipboardParse";

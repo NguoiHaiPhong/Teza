@@ -1478,9 +1478,42 @@ pub(crate) async fn miniapp_open_session(
                 Some(Arc::new(files)),
                 url,
             )
-        } else if let Some((manifest, _, _)) = find_builtin_seed(&clean_app_id)
-            .filter(|(_, builtin_sha, _)| verify_sha256_hex(builtin_sha, &binding.sha256))
+        } else if let Some((manifest, builtin_sha, _)) = find_builtin_seed(&clean_app_id)
+            .filter(|(_, builtin_sha, _)| {
+                verify_sha256_hex(builtin_sha, &binding.sha256)
+                    || binding.package_path.trim().is_empty()
+            })
         {
+            // When Teza upgrades a built-in group Mini App (e.g. `vn.teza.overtime-register`
+            // v1.0.0 -> v2.0.0), existing groups whose approved binding was installed from the
+            // embedded built-in (`package_path == ""`) transparently upgrade to the new built-in
+            // seed instead of failing with "Không tìm thấy gói tệp". External uploaded/Store/Hub
+            // packages always carry a non-empty `package_path` or non-builtin `app_id` and keep
+            // strict SHA-256 pinning.
+            if !verify_sha256_hex(&builtin_sha, &binding.sha256)
+                || binding.version != manifest.version
+            {
+                if let Ok(manifest_json) = serde_json::to_string(&manifest) {
+                    let old_version = binding.version.clone();
+                    let now_ms = chrono_now_ms();
+                    let upgraded = MiniAppGroupBindingRecord {
+                        version: manifest.version.clone(),
+                        sha256: builtin_sha.clone(),
+                        manifest_json,
+                        updated_at: now_ms,
+                        ..binding.clone()
+                    };
+                    let store = state.store.lock().await;
+                    let _ = store.upsert_miniapp_group_binding(&upgraded);
+                    if old_version != upgraded.version {
+                        let _ = store.delete_miniapp_group_binding(
+                            &upgraded.group_id,
+                            &upgraded.app_id,
+                            &old_version,
+                        );
+                    }
+                }
+            }
             let url = format!(
                 "{origin}/builtin/{}/{}?sid={session_id}",
                 manifest.id, manifest.entry
@@ -2650,12 +2683,45 @@ pub(crate) async fn miniapp_group_list(
         }
     }
 
-    let records = {
+    let mut records = {
         let store = state.store.lock().await;
         store
             .list_miniapp_group_bindings(&gid, None)
             .map_err(|e| e.to_string())?
     };
+
+    // Transparently upgrade approved embedded built-in bindings (`package_path == ""`) when
+    // Teza ships a newer built-in version (e.g. `vn.teza.overtime-register` v1.0.0 -> v2.0.0).
+    let mut upgraded_records: Vec<(String, MiniAppGroupBindingRecord)> = Vec::new();
+    for rec in &mut records {
+        if rec.package_path.trim().is_empty() && rec.status == MINIAPP_BINDING_APPROVED {
+            if let Some((manifest, builtin_sha, _)) = find_builtin_seed(&rec.app_id) {
+                if !verify_sha256_hex(&builtin_sha, &rec.sha256) || rec.version != manifest.version
+                {
+                    if let Ok(manifest_json) = serde_json::to_string(&manifest) {
+                        let old_version = rec.version.clone();
+                        rec.version = manifest.version.clone();
+                        rec.sha256 = builtin_sha;
+                        rec.manifest_json = manifest_json;
+                        rec.updated_at = chrono_now_ms();
+                        upgraded_records.push((old_version, rec.clone()));
+                    }
+                }
+            }
+        }
+    }
+    if !upgraded_records.is_empty() {
+        let store = state.store.lock().await;
+        for (old_version, up) in upgraded_records {
+            let _ = store.upsert_miniapp_group_binding(&up);
+            if old_version != up.version {
+                let _ = store.delete_miniapp_group_binding(&up.group_id, &up.app_id, &old_version);
+            }
+        }
+    }
+    // Deduplicate by (app_id, version) in case both an older and newer embedded version existed.
+    let mut seen_keys = std::collections::HashSet::new();
+    records.retain(|rec| seen_keys.insert((rec.app_id.clone(), rec.version.clone())));
 
     let bindings = records
         .into_iter()

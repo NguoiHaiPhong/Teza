@@ -120,8 +120,10 @@ pub enum WsParsedAction {
     },
     Reaction {
         thread_id: String,
+        is_group: bool,
         msg_id: String,
         cli_msg_id: Option<String>,
+        reaction_msg_id: Option<String>,
         event_cli_msg_id: Option<String>,
         actor_id: Option<String>,
         emoji: Option<String>,
@@ -4660,6 +4662,9 @@ pub(crate) fn parse_reaction_item(
         return;
     }
 
+    let reaction_msg_id = pick_str(item, &["msgId", "actionId"])
+        .filter(|s| !s.is_empty() && s != "0");
+
     let event_cli_msg_id = pick_str(item, &["cliMsgId", "clientId"])
         .or_else(|| {
             content_obj
@@ -4667,7 +4672,7 @@ pub(crate) fn parse_reaction_item(
                 .and_then(|c| pick_str(c, &["cliMsgId", "clientId"]))
         })
         .or_else(|| pick_str(src, &["cliMsgId", "clientId"]))
-        .or_else(|| pick_str(item, &["msgId"]).map(|m| format!("mid:{m}")))
+        .or_else(|| reaction_msg_id.as_ref().map(|m| format!("mid:{m}")))
         .filter(|s| !s.is_empty() && s != "0" && s != "mid:0");
 
     let r_count = src
@@ -4707,8 +4712,10 @@ pub(crate) fn parse_reaction_item(
                 .or(r_count);
             out.push(WsParsedAction::Reaction {
                 thread_id: tid.clone(),
+                is_group,
                 msg_id: primary_id,
                 cli_msg_id: c_id,
+                reaction_msg_id: reaction_msg_id.clone(),
                 event_cli_msg_id: event_cli_msg_id.clone(),
                 actor_id: actor_id.clone(),
                 emoji: emoji.clone(),
@@ -4740,8 +4747,10 @@ pub(crate) fn parse_reaction_item(
     if let Some(primary_id) = g_id.or_else(|| c_id.clone()) {
         out.push(WsParsedAction::Reaction {
             thread_id: tid,
+            is_group,
             msg_id: primary_id,
             cli_msg_id: c_id,
+            reaction_msg_id,
             event_cli_msg_id,
             actor_id,
             emoji,
@@ -5723,7 +5732,7 @@ fn parse_thread_sync_control_event(
         }
         "pinned_convers" => {
             let mut thread_ids = Vec::new();
-            let id_keys = ["id", "convId", "conversId", "threadId", "uid", "grid"];
+            let id_keys = ["thread_id", "id", "convId", "conversId", "threadId", "uid", "grid"];
             for key in ["pinIds", "pin_ids", "conversations", "convs", "items"] {
                 if let Some(raw) = data_node.get(key) {
                     collect_conv_ids_from_array(raw, &id_keys, &mut thread_ids);
@@ -5742,7 +5751,18 @@ fn parse_thread_sync_control_event(
             let mut thread_ids = Vec::new();
             if let Some(raw_id) = pick_str(
                 data_node,
-                &["toId", "toid", "idTo", "groupId", "grid", "threadId", "conversId", "id"],
+                &[
+                    "toId",
+                    "toid",
+                    "idTo",
+                    "groupId",
+                    "group_id",
+                    "grid",
+                    "thread_id",
+                    "threadId",
+                    "conversId",
+                    "id",
+                ],
             ) {
                 let mute_type = data_node.get("muteType").and_then(parse_json_i64);
                 let cleaned = if mute_type.is_some_and(|t| t != 1)
@@ -5771,7 +5791,7 @@ fn parse_thread_sync_control_event(
         }
         "archived_chat" => {
             let mut thread_ids = Vec::new();
-            let id_keys = ["id", "convId", "conversId", "threadId", "uid", "grid"];
+            let id_keys = ["thread_id", "id", "convId", "conversId", "threadId", "uid", "grid"];
             for key in ["items", "conversations", "convs", "threads"] {
                 if let Some(raw) = data_node.get(key) {
                     collect_conv_ids_from_array(raw, &id_keys, &mut thread_ids);
@@ -5785,8 +5805,28 @@ fn parse_thread_sync_control_event(
         }
         "hidden_chat" => {
             let mut thread_ids = Vec::new();
-            let id_keys = ["id", "convId", "conversId", "threadId", "uid", "grid", "userId", "groupId"];
-            for key in ["add_items", "addItems", "del_items", "delItems", "items", "threads"] {
+            let id_keys = [
+                "thread_id",
+                "id",
+                "convId",
+                "conversId",
+                "threadId",
+                "uid",
+                "grid",
+                "userId",
+                "groupId",
+                "group_id",
+            ];
+            for key in [
+                "add_items",
+                "addItems",
+                "del_items",
+                "delItems",
+                "add_threads",
+                "del_threads",
+                "items",
+                "threads",
+            ] {
                 if let Some(raw) = data_node.get(key) {
                     collect_conv_ids_from_array(raw, &id_keys, &mut thread_ids);
                 }
@@ -9759,5 +9799,85 @@ mod tests {
             "content": "sendBubbleMessage"
         });
         assert!(parse_chat_message(&bubble_sentinel, None, "111", "", false).is_none());
+    }
+
+    #[test]
+    fn parses_ws_hidden_chat_sync_with_snake_case_thread_id_and_reaction_ack_fields() {
+        // Real live-captured Zalo WebSocket cmd=601 payload shape:
+        // `{"act":"add_remove","add_items":[{"is_group":0,"thread_id":"123456789012345678"}]}`
+        let ev = WsEvent {
+            cmd: 601,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "controls": [{
+                        "content": {
+                            "act_type": "hidden_chat",
+                            "act": "add_remove",
+                            "data": {
+                                "act": "add_remove",
+                                "add_items": [
+                                    { "is_group": 0, "thread_id": "123456789012345678" },
+                                    { "is_group": 1, "thread_id": "998877665544" }
+                                ],
+                                "del_items": [
+                                    { "is_group": 0, "thread_id": "555666777" }
+                                ]
+                            }
+                        }
+                    }]
+                }
+            }),
+        };
+        let actions = parse_ws_event(&ev, "111", "");
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            WsParsedAction::ThreadSync { kind, thread_ids, .. } => {
+                assert_eq!(kind, "hidden_chat");
+                assert!(thread_ids.iter().any(|id| id == "123456789012345678"));
+                assert!(thread_ids.iter().any(|id| id == "998877665544" || id == "g998877665544"));
+                assert!(thread_ids.iter().any(|id| id == "555666777"));
+            }
+            other => panic!("expected ThreadSync(hidden_chat), got {other:?}"),
+        }
+
+        // Group reaction cmd=611 must carry `is_group = true` and `reaction_msg_id` for ACK.
+        let rx_ev = WsEvent {
+            cmd: CMD_REACTION_PULL_GROUP,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "reactGroups": [{
+                        "msgId": "900001",
+                        "uidFrom": "222",
+                        "idTo": "777888",
+                        "content": {
+                            "rIcon": "/-heart",
+                            "rType": 5,
+                            "rMsg": [{ "gMsgID": "800001", "cMsgID": "800002" }]
+                        }
+                    }]
+                }
+            }),
+        };
+        let rx_actions = parse_ws_event(&rx_ev, "111", "");
+        assert_eq!(rx_actions.len(), 1);
+        match &rx_actions[0] {
+            WsParsedAction::Reaction {
+                thread_id,
+                msg_id,
+                reaction_msg_id,
+                is_group,
+                ..
+            } => {
+                assert_eq!(thread_id, "777888");
+                assert_eq!(msg_id, "800001");
+                assert_eq!(reaction_msg_id.as_deref(), Some("900001"));
+                assert!(*is_group);
+            }
+            other => panic!("expected Reaction, got {other:?}"),
+        }
     }
 }

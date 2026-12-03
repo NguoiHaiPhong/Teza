@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, Search, UserPlus, X } from "lucide-react";
+import { Loader2, Lock, Search, UserPlus, X } from "lucide-react";
 import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
 import type { MessageDto, ThreadDto } from "../types";
-import { isImeComposingEvent, matchesSearchQuery } from "../utils/searchNormalize";
+import { isImeComposingEvent, scoreSearchMatch } from "../utils/searchNormalize";
 import { looksLikePhoneQuery } from "../utils/threadState";
 import { ThreadAvatar } from "./ThreadAvatar";
 
@@ -14,6 +14,7 @@ interface Props {
   onClose: () => void;
   onSelectMessage: (msg: MessageDto) => void;
   onSelectThread?: (threadId: string) => void;
+  onRequestUnlockHiddenThread?: (thread: ThreadDto) => void;
   onFindPhone?: (phone: string) => void;
 }
 
@@ -35,9 +36,10 @@ export function QuickSearchModal({
   onClose,
   onSelectMessage,
   onSelectThread,
+  onRequestUnlockHiddenThread,
   onFindPhone,
 }: Props) {
-  const { locale, t } = useI18n();
+  const { lang, locale, t } = useI18n();
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<MessageDto[]>([]);
   const [resultsQuery, setResultsQuery] = useState("");
@@ -73,15 +75,27 @@ export function QuickSearchModal({
   const showPhoneLookup = Boolean(onFindPhone && looksLikePhoneQuery(trimmedQuery));
 
   const matchedThreads = useMemo(() => {
-    if (!trimmedQuery || !onSelectThread) return [];
-    return threads
-      .filter(
-        (th) =>
-          !th.is_hidden &&
-          matchesSearchQuery(`${th.title}\n${th.last_preview}\n${th.id}`, trimmedQuery),
-      )
-      .slice(0, 6);
-  }, [threads, trimmedQuery, onSelectThread]);
+    if (!trimmedQuery || (!onSelectThread && !onRequestUnlockHiddenThread)) return [];
+    const scored: Array<{ th: ThreadDto; score: number }> = [];
+    for (const th of threads) {
+      if (th.is_hidden && !onRequestUnlockHiddenThread) continue;
+      // For hidden threads, only match against title/id (never leak hidden message preview).
+      const titleScore = scoreSearchMatch(`${th.title}\n${th.id}`, trimmedQuery);
+      const previewScore =
+        !th.is_hidden && titleScore === 0 ? scoreSearchMatch(th.last_preview || "", trimmedQuery) * 0.5 : 0;
+      const best = Math.max(titleScore, previewScore);
+      if (best > 0) {
+        scored.push({ th, score: best });
+      }
+    }
+    scored.sort(
+      (a, b) =>
+        b.score - a.score ||
+        (a.th.is_hidden ? 1 : 0) - (b.th.is_hidden ? 1 : 0) ||
+        b.th.last_ts - a.th.last_ts,
+    );
+    return scored.slice(0, 30).map((item) => item.th);
+  }, [threads, trimmedQuery, onSelectThread, onRequestUnlockHiddenThread]);
 
   const phoneOffset = showPhoneLookup ? 1 : 0;
   const msgOffset = phoneOffset + matchedThreads.length;
@@ -111,13 +125,20 @@ export function QuickSearchModal({
   );
 
   const handleSelectMatchedThread = useCallback(
-    (threadId: string) => {
+    (thread: ThreadDto) => {
+      if (thread.is_hidden) {
+        if (!onRequestUnlockHiddenThread) return;
+        resetState();
+        onClose();
+        onRequestUnlockHiddenThread(thread);
+        return;
+      }
       if (!onSelectThread) return;
       resetState();
-      onSelectThread(threadId);
+      onSelectThread(thread.id);
       onClose();
     },
-    [onClose, onSelectThread, resetState],
+    [onClose, onRequestUnlockHiddenThread, onSelectThread, resetState],
   );
 
   const handleSelectPhoneLookup = useCallback(() => {
@@ -232,7 +253,7 @@ export function QuickSearchModal({
                   handleSelectPhoneLookup();
                 } else if (safeActiveIndex < msgOffset) {
                   const chosenThread = matchedThreads[safeActiveIndex - phoneOffset];
-                  if (chosenThread) handleSelectMatchedThread(chosenThread.id);
+                  if (chosenThread) handleSelectMatchedThread(chosenThread);
                 } else if (resultsAreFresh) {
                   const chosenMsg = freshResults[safeActiveIndex - msgOffset];
                   if (chosenMsg) handleSelectHit(chosenMsg);
@@ -291,7 +312,7 @@ export function QuickSearchModal({
                     }}
                     type="button"
                     onMouseEnter={() => setActiveIndex(combinedIdx)}
-                    onClick={() => handleSelectMatchedThread(th.id)}
+                    onClick={() => handleSelectMatchedThread(th)}
                     className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition"
                     style={{
                       background: selected ? "var(--bg-hover)" : "transparent",
@@ -301,7 +322,18 @@ export function QuickSearchModal({
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <span className="truncate text-[14px] font-semibold">{th.title}</span>
-                        {th.is_archived && (
+                        {th.is_hidden && (
+                          <span
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                          >
+                            <Lock className="h-2.5 w-2.5" />
+                            <span>
+                              {lang === "en" ? "Hidden" : lang === "ko" ? "숨김" : "Đã ẩn"}
+                            </span>
+                          </span>
+                        )}
+                        {th.is_archived && !th.is_hidden && (
                           <span
                             className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
                             style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
@@ -310,13 +342,26 @@ export function QuickSearchModal({
                           </span>
                         )}
                       </div>
-                      {th.last_preview && (
+                      {th.is_hidden ? (
                         <div
-                          className="truncate text-[12px]"
+                          className="truncate text-[12px] italic"
                           style={{ color: "var(--text-secondary)" }}
                         >
-                          {th.last_preview}
+                          {lang === "en"
+                            ? "Hidden chat — enter PIN to unlock"
+                            : lang === "ko"
+                              ? "숨긴 대화 — PIN 입력 후 열기"
+                              : "Trò chuyện ẩn — Nhập mã PIN để mở"}
                         </div>
+                      ) : (
+                        th.last_preview && (
+                          <div
+                            className="truncate text-[12px]"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {th.last_preview}
+                          </div>
+                        )
                       )}
                     </div>
                   </button>

@@ -81,6 +81,7 @@ import { EmojiGlyph, RetroEmoticon } from "./RetroEmoticon";
 import {
   classifyNonMediaAttachment,
   extractLinkHost,
+  invalidateCachedMediaUrl,
   isBlobUrl,
   isDataImageUrl,
   isDataUrl,
@@ -2054,6 +2055,7 @@ export const MessageBubble = memo(function MessageBubble({
 
   const timestampEl = (
     <span
+      data-no-copy="true"
       className={`inline-flex select-none items-center gap-1 text-[11px] leading-none tabular-nums ${
         isPlainSticker ? "rounded-full px-2 py-0.5" : ""
       }`}
@@ -2755,7 +2757,8 @@ export const MessageBubble = memo(function MessageBubble({
       >
         {urgencyLevel > 0 && (
           <div
-            className="mb-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-bold uppercase tracking-wide"
+            data-no-copy="true"
+            className="mb-1 inline-flex select-none items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-bold uppercase tracking-wide"
             style={{
               background:
                 urgencyLevel === 2 ? "rgba(239, 68, 68, 0.18)" : "rgba(245, 158, 11, 0.2)",
@@ -2769,7 +2772,8 @@ export const MessageBubble = memo(function MessageBubble({
 
         {isE2eeUnsupported && (
           <div
-            className="mb-1 flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-[12.5px] italic"
+            data-no-copy="true"
+            className="mb-1 flex select-none items-center gap-2 rounded-xl px-2.5 py-1.5 text-[12.5px] italic"
             style={{
               background: "var(--card-bg)",
               color: "var(--text-secondary)",
@@ -2781,7 +2785,8 @@ export const MessageBubble = memo(function MessageBubble({
         )}
         {showArchivedRecalledBody && (
           <div
-            className="mb-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+            data-no-copy="true"
+            className="mb-1 inline-flex select-none items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
             style={{
               background: msg.is_outgoing
                 ? "var(--recalled-self-bg)"
@@ -2798,9 +2803,10 @@ export const MessageBubble = memo(function MessageBubble({
         {!msg.is_outgoing && threadKind === "group" && !groupedWithPrev && (
           <button
             type="button"
+            data-no-copy="true"
             disabled={!onOpenProfile || !msg.sender_id}
             onClick={() => msg.sender_id && onOpenProfile?.(msg.sender_id)}
-            className="mb-0.5 block text-left text-[12.5px] font-semibold leading-tight hover:underline"
+            className="mb-0.5 block select-none text-left text-[12.5px] font-semibold leading-tight hover:underline"
             style={{ color: "var(--accent)" }}
             title={t("viewProfileTitle")}
           >
@@ -2811,8 +2817,9 @@ export const MessageBubble = memo(function MessageBubble({
         {!hideQuote && msg.quote && !isRecalledTombstoneOnly && (
           <button
             type="button"
+            data-no-copy="true"
             onClick={() => msg.quote?.msg_id && onJumpToMsg(msg.quote.msg_id)}
-            className="mb-1 block w-full rounded-lg border-l-2 px-2.5 py-1 text-left text-[12.5px] transition hover:opacity-85"
+            className="mb-1 block w-full select-none rounded-lg border-l-2 px-2.5 py-1 text-left text-[12.5px] transition hover:opacity-85"
             style={{
               borderColor: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
               background: "var(--quote-bg)",
@@ -2921,6 +2928,7 @@ export const MessageBubble = memo(function MessageBubble({
           >
             <RelayImage
               key={mediaRetryKey}
+              retryKey={mediaRetryKey}
               src={normalizedAttachmentUrl}
               threadId={msg.thread_id}
               msgId={msg.msg_id}
@@ -3007,6 +3015,8 @@ export const MessageBubble = memo(function MessageBubble({
             <button
               type="button"
               onClick={() => {
+                invalidateCachedMediaUrl(normalizedAttachmentUrl);
+                if (normalizedThumbUrl) invalidateCachedMediaUrl(normalizedThumbUrl);
                 setMediaRetryKey((k) => k + 1);
                 setMediaError(false);
               }}
@@ -4204,7 +4214,8 @@ export const MessageBubble = memo(function MessageBubble({
                         onDoubleClick={(e) => e.stopPropagation()}
                       >
                         <div
-                          className="flex items-center justify-between gap-2 px-2.5 py-1 text-[11px]"
+                          data-no-copy="true"
+                          className="flex select-none items-center justify-between gap-2 px-2.5 py-1 text-[11px]"
                           style={{
                             borderBottom: "1px solid var(--border-subtle)",
                             color: "var(--text-secondary)",
@@ -4365,13 +4376,17 @@ export const MessageBubble = memo(function MessageBubble({
 
         {useInlineMeta ? (
           <span
+            data-no-copy="true"
             className="absolute right-2.5 select-none"
             style={{ bottom: "var(--bubble-py)" }}
           >
             {timestampEl}
           </span>
         ) : (
-          <div className="mt-0.5 flex items-center justify-end gap-2">
+          <div
+            data-no-copy="true"
+            className="mt-0.5 flex select-none items-center justify-end gap-2"
+          >
             {reactionSummary.totalCount > 0 && (
               <div
                 data-no-dblclick-reply="true"
@@ -4818,7 +4833,10 @@ export const MessageBubble = memo(function MessageBubble({
         )}
 
         {msg.send_status === "failed" && (
-          <div className="mt-1.5 flex items-center justify-end gap-2 text-xs">
+          <div
+            data-no-copy="true"
+            className="mt-1.5 flex select-none items-center justify-end gap-2 text-xs"
+          >
             <span style={{ color: "var(--danger-text)" }}>
               {msg.send_error || t("sendErrorFallback")}
             </span>

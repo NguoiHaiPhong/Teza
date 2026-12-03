@@ -99,9 +99,25 @@ export function isKoreanChoseongQuery(input: string): boolean {
   return hasChoseong;
 }
 
+function compactForSubstringSearch(normText: string): string {
+  return normText.replace(/[\s\-_.,/\\|()[\]{}:;'"+!?@#$%^&*~`]+/g, "");
+}
+
+function extractInitials(normText: string): string {
+  const words = normText.split(/[\s\-_.,/\\|()[\]{}]+/).filter(Boolean);
+  let out = "";
+  for (const w of words) {
+    const first = w[0];
+    if (first) out += first;
+  }
+  return out;
+}
+
 /**
- * Multi-token Unicode search matcher supporting:
- * - Accent-insensitive Vietnamese/Latin matching (`"Nguyễn Văn Minh"` matches `"nguyen minh"`)
+ * Multi-token Unicode `%%` (contains / substring) search matcher supporting:
+ * - Accent-insensitive Vietnamese/Latin multi-token substring matching (`"Nguyễn Văn Minh"` matches `"van minh"`, `"minh"`, `"yen"`)
+ * - Compact space/punctuation-stripped substring matching (`"Nguyễn Văn Minh"` matches `"vanminh"`, `"nguyenvan"`, `"0987 654"` matches `"0987654"`)
+ * - Initials matching (`"Nguyễn Văn An"` matches `"nva"`)
  * - NFC-safe Korean Hangul substring matching (`"김민수 부장님"` matches `"부장"`, NFD matches NFC)
  * - Korean Choseong initial-consonant search (`"김민수"` matches `"ㄱㅁㅅ"`, `"회의실"` matches `"ㅎㅇ"`)
  */
@@ -113,11 +129,30 @@ export function matchesSearchQuery(haystack: string, rawQuery: string): boolean 
   if (tokens.length === 0) return true;
 
   const normHaystack = normalizeForSearch(haystack);
+  let compactHaystack: string | null = null;
+  let initialsHaystack: string | null = null;
   let choseongHaystack: string | null = null;
 
   for (const token of tokens) {
     if (normHaystack.includes(token)) {
       continue;
+    }
+    const compactToken = compactForSubstringSearch(token);
+    if (compactToken.length >= 2) {
+      if (compactHaystack === null) {
+        compactHaystack = compactForSubstringSearch(normHaystack);
+      }
+      if (compactHaystack.includes(compactToken)) {
+        continue;
+      }
+      if (compactToken.length >= 2 && compactToken.length <= 8 && /^[a-z0-9]+$/.test(compactToken)) {
+        if (initialsHaystack === null) {
+          initialsHaystack = extractInitials(normHaystack);
+        }
+        if (initialsHaystack.includes(compactToken)) {
+          continue;
+        }
+      }
     }
     if (isKoreanChoseongQuery(token)) {
       if (choseongHaystack === null) {
@@ -133,9 +168,42 @@ export function matchesSearchQuery(haystack: string, rawQuery: string): boolean 
 }
 
 /**
- * Filters thread/recipient picker items using diacritic-insensitive Vietnamese/Latin
- * and Korean Hangul/Choseong search against `title` and `id`, applying any optional
- * result cap *after* filtering so deep matches are never hidden.
+ * Ranks how strongly `title` matches `rawQuery` (higher is better; `0` = no match on title):
+ * - 100: exact match
+ * - 80: starts with full query
+ * - 65: word-boundary prefix match (`"An"` in `"Nguyễn An"`)
+ * - 50: direct substring (`%%`) match
+ * - 35: compact space-stripped substring (`"minhanh"` in `"Minh Anh"`)
+ * - 20: initials (`"nva"` in `"Nguyễn Văn An"`) or Choseong match
+ */
+export function scoreSearchMatch(title: string, rawQuery: string): number {
+  const normQuery = normalizeForSearch(rawQuery).trim();
+  if (!normQuery) return 0;
+  const normTitle = normalizeForSearch(title);
+  if (!normTitle) return 0;
+  if (normTitle === normQuery) return 100;
+  if (normTitle.startsWith(normQuery)) return 80;
+  if (
+    normTitle.includes(` ${normQuery}`) ||
+    normTitle.includes(`-${normQuery}`) ||
+    normTitle.includes(`_${normQuery}`) ||
+    normTitle.includes(`.${normQuery}`)
+  ) {
+    return 65;
+  }
+  if (normTitle.includes(normQuery)) return 50;
+  const compactQuery = compactForSubstringSearch(normQuery);
+  if (compactQuery.length >= 2 && compactForSubstringSearch(normTitle).includes(compactQuery)) {
+    return 35;
+  }
+  if (matchesSearchQuery(title, rawQuery)) return 20;
+  return 0;
+}
+
+/**
+ * Filters thread/recipient picker items using diacritic-insensitive Vietnamese/Latin `%%`
+ * and Korean Hangul/Choseong search against `title` and `id`, ranked by title match strength
+ * and applying any optional result cap *after* filtering & ranking so deep matches are never hidden.
  */
 export function filterThreadsBySearchQuery<T extends { id: string; title: string }>(
   threads: readonly T[],
@@ -143,10 +211,22 @@ export function filterThreadsBySearchQuery<T extends { id: string; title: string
   limit?: number,
 ): T[] {
   const q = rawQuery.trim();
-  const matched = q
-    ? threads.filter((t) => matchesSearchQuery(`${t.title ?? ""}\n${t.id ?? ""}`, q))
-    : threads;
-  return limit !== undefined ? matched.slice(0, limit) : [...matched];
+  if (!q) {
+    return limit !== undefined ? threads.slice(0, limit) : [...threads];
+  }
+  const scored: Array<{ item: T; score: number; idx: number }> = [];
+  for (let i = 0; i < threads.length; i += 1) {
+    const t = threads[i];
+    if (!matchesSearchQuery(`${t.title ?? ""}\n${t.id ?? ""}`, q)) continue;
+    scored.push({
+      item: t,
+      score: scoreSearchMatch(t.title ?? "", q),
+      idx: i,
+    });
+  }
+  scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx));
+  const ordered = scored.map((entry) => entry.item);
+  return limit !== undefined ? ordered.slice(0, limit) : ordered;
 }
 
 /**

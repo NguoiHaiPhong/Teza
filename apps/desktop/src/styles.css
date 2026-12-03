@@ -326,10 +326,15 @@ body,
 }
 
 .selectable-text,
-.selectable-text *,
 input,
 textarea {
   user-select: text;
+}
+
+.select-none,
+[data-no-copy="true"],
+[data-no-copy="true"] * {
+  user-select: none !important;
 }
 
 .wrap-anywhere {

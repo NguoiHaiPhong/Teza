@@ -168,6 +168,7 @@ interface Props {
   onLockNow: () => void;
   hasHiddenPin?: boolean;
   hiddenThreadsCount?: number;
+  onOpenHiddenChats?: () => void;
   onOpenSetupHiddenPin?: () => void;
   onOpenChangeHiddenPin?: () => void;
   onResetHiddenPin?: () => Promise<void> | void;
@@ -341,6 +342,7 @@ export function SettingsModal({
   onLockNow,
   hasHiddenPin = false,
   hiddenThreadsCount = 0,
+  onOpenHiddenChats,
   onOpenSetupHiddenPin,
   onOpenChangeHiddenPin,
   onResetHiddenPin,
@@ -4030,10 +4032,31 @@ export function SettingsModal({
                         </button>
                       ) : (
                         <>
+                          {onOpenHiddenChats && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onOpenHiddenChats();
+                              }}
+                              className="tf-btn rounded-lg px-3 py-1.5 text-xs font-semibold"
+                            >
+                              {lang === "en"
+                                ? "Open hidden chats"
+                                : lang === "ko"
+                                  ? "숨긴 대화 열기"
+                                  : "Mở danh sách trò chuyện ẩn"}
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onOpenChangeHiddenPin?.()}
-                            className="tf-btn rounded-lg px-3 py-1.5 text-xs font-semibold"
+                            className="hover-menu rounded-lg px-3 py-1.5 text-xs font-semibold"
+                            style={{
+                              background: "var(--bg-sidebar)",
+                              color: "var(--text-primary)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
                           >
                             {t("hiddenChatPinChangeBtn")}
                           </button>

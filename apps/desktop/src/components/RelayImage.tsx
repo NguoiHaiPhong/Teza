@@ -7,6 +7,7 @@ import {
   type VideoHTMLAttributes,
 } from "react";
 import {
+  invalidateCachedMediaUrl,
   isRemoteMediaUrl,
   normalizeMediaRequestUrl,
   useResolvedMediaUrl,
@@ -22,9 +23,11 @@ function useRelayElement(
   threadId?: string,
   msgId?: string,
   onFallbackFail?: () => void,
+  externalRetryKey = 0,
 ) {
   const normalizedSrc = normalizeMediaRequestUrl(src);
   const [autoRetry, setAutoRetry] = useState(0);
+  const [retryWaiting, setRetryWaiting] = useState(false);
   const retryTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -33,18 +36,20 @@ function useRelayElement(
       retryTimerRef.current = null;
     }
     setAutoRetry(0);
+    setRetryWaiting(false);
     return () => {
       if (retryTimerRef.current !== null) {
         window.clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
       }
     };
-  }, [normalizedSrc]);
+  }, [normalizedSrc, externalRetryKey]);
 
-  const { src: resolvedSrc, failed, requestFallback } = useResolvedMediaUrl(
+  const effectiveRetryKey = externalRetryKey * 10 + autoRetry;
+  const { src: resolvedSrc, loading, failed, requestFallback } = useResolvedMediaUrl(
     normalizedSrc,
     forceRelay,
-    { kind, threadId, msgId, retryKey: autoRetry },
+    { kind, threadId, msgId, retryKey: effectiveRetryKey },
   );
   const onFallbackFailRef = useRef(onFallbackFail);
   onFallbackFailRef.current = onFallbackFail;
@@ -60,9 +65,12 @@ function useRelayElement(
     if (retryTimerRef.current !== null) {
       return true;
     }
+    invalidateCachedMediaUrl(normalizedSrc);
+    setRetryWaiting(true);
     const delayMs = IMAGE_LOAD_AUTO_RETRY_DELAYS_MS[autoRetry] ?? 1500;
     retryTimerRef.current = window.setTimeout(() => {
       retryTimerRef.current = null;
+      setRetryWaiting(false);
       setAutoRetry((prev) => prev + 1);
     }, delayMs);
     return true;
@@ -76,7 +84,9 @@ function useRelayElement(
   }, [failed, kind, normalizedSrc, autoRetry]);
 
   const triggerErrorFallback = () => {
+    invalidateCachedMediaUrl(normalizedSrc);
     if (isRemoteMediaUrl(normalizedSrc) && requestFallback()) {
+      setRetryWaiting(false);
       return true;
     }
     if (scheduleImageAutoRetry()) {
@@ -86,7 +96,7 @@ function useRelayElement(
     return false;
   };
 
-  return { resolvedSrc, triggerErrorFallback, autoRetry };
+  return { resolvedSrc, loading, retryWaiting, triggerErrorFallback, autoRetry };
 }
 
 interface Props extends Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> {
@@ -94,6 +104,7 @@ interface Props extends Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> {
   forceRelay?: boolean;
   threadId?: string;
   msgId?: string;
+  retryKey?: number;
   onFallbackFail?: () => void;
 }
 
@@ -102,24 +113,41 @@ export function RelayImage({
   forceRelay = false,
   threadId,
   msgId,
+  retryKey = 0,
   onFallbackFail,
   onError,
+  className,
   ...rest
 }: Props) {
-  const { resolvedSrc, triggerErrorFallback, autoRetry } = useRelayElement(
+  const { resolvedSrc, loading, retryWaiting, triggerErrorFallback, autoRetry } = useRelayElement(
     src,
     "image",
     forceRelay,
     threadId,
     msgId,
     onFallbackFail,
+    retryKey,
   );
-  if (!resolvedSrc) return null;
+  // While awaiting fallback fetch or auto-retry backoff, NEVER leave a broken native <img>
+  // icon + alt filename visible inside the chat bubble; render a subtle loading skeleton instead.
+  if (retryWaiting || loading || !resolvedSrc) {
+    if (retryWaiting || loading) {
+      return (
+        <span
+          aria-hidden="true"
+          data-no-copy="true"
+          className={`inline-block min-h-[72px] min-w-[96px] animate-pulse rounded-xl bg-black/10 ${className ?? ""}`}
+        />
+      );
+    }
+    return null;
+  }
 
   return (
     <img
-      key={autoRetry}
+      key={`${autoRetry}:${resolvedSrc.slice(0, 48)}`}
       {...rest}
+      className={className}
       src={resolvedSrc}
       onError={(e) => {
         if (!triggerErrorFallback()) onError?.(e);
