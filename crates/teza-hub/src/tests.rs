@@ -25,7 +25,7 @@ use crate::config::{parse_config_from_args_and_env, AuthMode, CliAction, HubConf
 use crate::db::{HubDb, SubmitGroupBindingInput, BINDING_STATUS_APPROVED};
 use crate::package::{
     build_stored_zip, crc32_ieee, inspect_teza_app_archive, sha256_hex, validate_app_id,
-    validate_version, verify_minisign_signature,
+    validate_network_allowlist_entry, validate_version, verify_minisign_signature,
 };
 use crate::server::{
     is_valid_hub_host, start_hub_server, validate_origin_policy, HubServerHandle, OriginDecision,
@@ -216,6 +216,29 @@ async fn create_user_via_api(
         .to_string()
 }
 
+async fn set_group_members_via_api(
+    addr: SocketAddr,
+    admin_token: &str,
+    gid: &str,
+    member_uids: &[&str],
+) {
+    let auth = format!("Bearer {admin_token}");
+    let resp = send_http(
+        addr,
+        "PUT",
+        &format!("/v1/groups/{gid}/members"),
+        &[("Authorization", &auth)],
+        json!({ "member_uids": member_uids }).to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        resp.status,
+        200,
+        "set members for {gid} failed: {:?}",
+        resp.json()
+    );
+}
+
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -375,6 +398,74 @@ fn package_archive_validation_and_security_guards() {
     ]);
     assert!(zip_bomb.len() < 4096, "deflated bomb should be tiny on wire");
     assert!(inspect_teza_app_archive(&zip_bomb, 16 * 1024).is_err());
+
+    // 9. P1-2: Case-insensitive path collision rejected (Windows/macOS safety)
+    let case_collide = build_stored_zip(&[
+        ("manifest.json", &manifest_bytes),
+        ("index.html", html_bytes),
+        ("Index.html", b"<html>shadow</html>"),
+    ]);
+    assert!(inspect_teza_app_archive(&case_collide, 1024 * 1024).is_err());
+
+    // 10. P1-2: Non-HTML manifest.entry rejected
+    let bad_entry_manifest = json!({
+        "schemaVersion": 1,
+        "id": "vn.teza.bad-entry",
+        "name": "Bad Entry",
+        "version": "1.0.0",
+        "scope": "personal",
+        "entry": "app.js"
+    })
+    .to_string()
+    .into_bytes();
+    let bad_entry_zip = build_stored_zip(&[
+        ("manifest.json", &bad_entry_manifest),
+        ("app.js", b"console.log(1);"),
+    ]);
+    assert!(inspect_teza_app_archive(&bad_entry_zip, 1024 * 1024).is_err());
+
+    // 11. P1-2: Unknown manifest permission rejected
+    let bad_perm_manifest = json!({
+        "schemaVersion": 1,
+        "id": "vn.teza.bad-perm",
+        "name": "Bad Perm",
+        "version": "1.0.0",
+        "scope": "personal",
+        "entry": "index.html",
+        "permissions": ["system:exec"]
+    })
+    .to_string()
+    .into_bytes();
+    let bad_perm_zip = build_stored_zip(&[
+        ("manifest.json", &bad_perm_manifest),
+        ("index.html", html_bytes),
+    ]);
+    assert!(inspect_teza_app_archive(&bad_perm_zip, 1024 * 1024).is_err());
+
+    // 12. P1-2: networkAllowlist HTTPS-only & SSRF/traversal validation parity
+    assert!(validate_network_allowlist_entry("https://api.example.com/v1/").is_ok());
+    assert!(validate_network_allowlist_entry("https://hooks.company.com:8443/teza").is_ok());
+    for bad_url in [
+        "http://api.example.com/v1/",
+        "https://localhost/api",
+        "https://teza-app.localhost/",
+        "https://127.0.0.1/api",
+        "https://127.1/api",
+        "https://127.0.1/api",
+        "https://0x7f000001/api",
+        "https://169.254.169.254/latest/meta-data",
+        "https://[::1]/api",
+        "https://api.example.com/v1/../admin",
+        "https://api.example.com/%2e%2e/admin",
+        "https://user:pass@api.example.com/v1/",
+        "https://internal.local/api",
+        "https://service.internal/api",
+    ] {
+        assert!(
+            validate_network_allowlist_entry(bad_url).is_err(),
+            "expected networkAllowlist rejection for {bad_url}"
+        );
+    }
 }
 
 fn build_deflated_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -523,7 +614,7 @@ fn db_wal_mode_and_approved_sha256_immutability_trigger() {
     });
     assert!(conflict.is_err());
 
-    // Even direct SQL UPDATE on approved row is blocked by SQLite trigger!
+    // Even direct SQL UPDATE on approved row (mutating sha256 OR downgrading status) is blocked by SQLite trigger!
     let raw_conn = rusqlite::Connection::open(&db_path).expect("open raw conn");
     let sql_err = raw_conn
         .execute(
@@ -534,6 +625,18 @@ fn db_wal_mode_and_approved_sha256_immutability_trigger() {
     assert!(
         sql_err.to_string().contains("approved binding sha256 is immutable"),
         "unexpected SQLite error: {sql_err}"
+    );
+    let downgrade_err = raw_conn
+        .execute(
+            "UPDATE group_bindings SET status = 'rejected' WHERE group_id = 'g_lock'",
+            [],
+        )
+        .unwrap_err();
+    assert!(
+        downgrade_err
+            .to_string()
+            .contains("approved binding sha256 is immutable"),
+        "expected SQLite trigger to block approved status downgrade, got: {downgrade_err}"
     );
 }
 
@@ -676,7 +779,7 @@ async fn e2e_group_approval_workflow_sha256_lock_and_audit_log() {
     let other_auth = format!("Bearer {other_token}");
     let admin_auth = format!("Bearer {admin_token}");
 
-    // Assign u_gadmin as admin of g_overtime
+    // Assign u_gadmin as admin of g_overtime and enroll u_member & u_other as group members
     let set_admins = send_http(
         addr,
         "PUT",
@@ -688,6 +791,7 @@ async fn e2e_group_approval_workflow_sha256_lock_and_audit_log() {
     )
     .await;
     assert_eq!(set_admins.status, 200);
+    set_group_members_via_api(addr, &admin_token, "g_overtime", &["u_member", "u_other"]).await;
 
     // 1. Member submits package -> status == "pending"
     let pkg_v1 = make_test_package("vn.teza.overtime-register", "1.0.0", "group", "ot-v1");
@@ -793,6 +897,26 @@ async fn e2e_group_approval_workflow_sha256_lock_and_audit_log() {
     assert_eq!(tamper_resp.status, 409);
     assert_eq!(tamper_resp.json()["error"], "sha256_immutable");
 
+    // 7b. P1-1: Cannot downgrade an already-approved binding to rejected via review(approve: false) -> 409
+    let downgrade_resp = send_http(
+        addr,
+        "POST",
+        "/v1/groups/g_overtime/apps/review",
+        &[("Authorization", &admin_auth)],
+        json!({
+            "app_id": "vn.teza.overtime-register",
+            "version": "1.0.0",
+            "expected_sha256": pkg_v1_sha,
+            "approve": false,
+            "reject_reason": "attempt bypass"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(downgrade_resp.status, 409);
+    assert_eq!(downgrade_resp.json()["error"], "sha256_immutable");
+
     // 8. Admin direct submit of a new app -> immediately approved!
     let pkg_v2 = make_test_package("vn.teza.lunch-order", "1.0.0", "group", "lunch");
     let admin_sub = send_http(
@@ -877,6 +1001,7 @@ async fn e2e_group_db_crud_e2ee_passthrough_and_ws_realtime_broadcast() {
 
     let alice_token = create_user_via_api(addr, &sys_token, "u_alice", "Alice", false).await;
     let bob_token = create_user_via_api(addr, &sys_token, "u_bob", "Bob", false).await;
+    set_group_members_via_api(addr, &sys_token, "g_team", &["u_alice", "u_bob"]).await;
     let alice_auth = format!("Bearer {alice_token}");
 
     // 1. Bob connects to WebSocket subscribed to g_team
@@ -1082,6 +1207,7 @@ async fn e2e_e2ee_required_enforces_ciphertext_envelopes() {
     .await;
     let addr = hub.local_addr();
     let user_token = create_user_via_api(addr, &sys_token, "u_sec", "Sec User", false).await;
+    set_group_members_via_api(addr, &sys_token, "g_sec", &["u_sec"]).await;
     let auth = format!("Bearer {user_token}");
 
     // Plaintext rejected
@@ -1164,6 +1290,33 @@ async fn e2e_challenge_response_one_time_group_verification() {
         .to_string();
     assert!(code.starts_with("TEZA-HUB-VERIFY-"));
 
+    // 1b. P0-2: DB stores SHA-256 hash + requester_uid, NEVER plaintext challenge_code
+    let grp_row = hub.db().get_group("g_chal").unwrap().unwrap();
+    assert_eq!(grp_row.challenge_code_hash.as_deref(), Some(hash_token(&code).as_str()));
+    assert_ne!(grp_row.challenge_code_hash.as_deref(), Some(code.as_str()));
+    assert_eq!(grp_row.challenge_requester_uid.as_deref(), Some("u_owner"));
+
+    // 1c. P0-2: Unverified race/overwrite blocked (409) & attacker cannot steal posted challenge (403)
+    let overwrite_race = send_http(
+        addr,
+        "POST",
+        "/v1/groups/g_chal/challenge",
+        &[("Authorization", &attacker_auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(overwrite_race.status, 409);
+
+    let steal_unverified = send_http(
+        addr,
+        "POST",
+        "/v1/groups/g_chal/verify",
+        &[("Authorization", &attacker_auth)],
+        json!({ "challenge_code": code }).to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(steal_unverified.status, 403);
+
     // 2. Wrong challenge code rejected (403)
     let bad_verify = send_http(
         addr,
@@ -1217,6 +1370,107 @@ async fn e2e_challenge_response_one_time_group_verification() {
     )
     .await;
     assert_eq!(hijack.status, 403);
+
+    // 5b. P0-2: Even when verified owner initiates a re-challenge and posts code, attacker CANNOT hijack via /verify!
+    let re_ch = send_http(
+        addr,
+        "POST",
+        "/v1/groups/g_chal/challenge",
+        &[("Authorization", &owner_auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(re_ch.status, 200);
+    let re_code = re_ch.json()["challenge_code"].as_str().unwrap().to_string();
+
+    let hijack_verified = send_http(
+        addr,
+        "POST",
+        "/v1/groups/g_chal/verify",
+        &[("Authorization", &attacker_auth)],
+        json!({ "challenge_code": re_code }).to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(hijack_verified.status, 403);
+    // Group owner & admin list remain completely intact
+    let after_hijack = hub.db().get_group("g_chal").unwrap().unwrap();
+    assert_eq!(after_hijack.verified_owner_uid, "u_owner");
+    assert_eq!(after_hijack.admin_uids, vec!["u_deputy".to_string()]);
+
+    // 5c. P0-2: 5 failed guesses invalidate the active challenge (6th try with real code -> 409)
+    for _ in 0..5 {
+        let wrong = send_http(
+            addr,
+            "POST",
+            "/v1/groups/g_chal/verify",
+            &[("Authorization", &owner_auth)],
+            json!({ "challenge_code": "TEZA-HUB-VERIFY-BADGUESS" })
+                .to_string()
+                .as_bytes(),
+        )
+        .await;
+        assert_eq!(wrong.status, 403);
+    }
+    let after_lockout = send_http(
+        addr,
+        "POST",
+        "/v1/groups/g_chal/verify",
+        &[("Authorization", &owner_auth)],
+        json!({ "challenge_code": re_code }).to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(after_lockout.status, 409);
+
+    // 5d. P1-1: Deputy admin CANNOT hijack verified_owner_uid via PUT /admins (403) OR re-challenge!
+    let deputy_takeover = send_http(
+        addr,
+        "PUT",
+        "/v1/groups/g_chal/admins",
+        &[("Authorization", &deputy_auth)],
+        json!({ "owner_uid": "u_deputy", "admin_uids": [] })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(deputy_takeover.status, 403);
+
+    let dep_ch = send_http(
+        addr,
+        "POST",
+        "/v1/groups/g_chal/challenge",
+        &[("Authorization", &deputy_auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(dep_ch.status, 200);
+    let dep_code = dep_ch.json()["challenge_code"].as_str().unwrap().to_string();
+    let dep_verify_owner = send_http(
+        addr,
+        "POST",
+        "/v1/groups/g_chal/verify",
+        &[("Authorization", &deputy_auth)],
+        json!({ "challenge_code": dep_code, "owner_uid": "u_deputy" })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(dep_verify_owner.status, 403);
+    // Deputy omitting owner_uid preserves original verified_owner_uid
+    let dep_verify_preserve = send_http(
+        addr,
+        "POST",
+        "/v1/groups/g_chal/verify",
+        &[("Authorization", &deputy_auth)],
+        json!({ "challenge_code": dep_code, "admin_uids": ["u_deputy"] })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(dep_verify_preserve.status, 200);
+    assert_eq!(
+        dep_verify_preserve.json()["group"]["verified_owner_uid"],
+        "u_owner"
+    );
 
     // 6. Verified deputy admin can submit & auto-approve immediately
     let pkg = make_test_package("vn.teza.verified-app", "1.0.0", "group", "ok");
@@ -1444,6 +1698,7 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
 
     // 3. Raw binary upload (`application/octet-stream`) + Admin reject + member resubmit
     let member_token = create_user_via_api(addr, &sys_token, "u_dev", "Dev", false).await;
+    set_group_members_via_api(addr, &sys_token, "g_bin", &["u_dev"]).await;
     let member_auth = format!("Bearer {member_token}");
     let pkg_sha = sha256_hex(&pkg);
 
@@ -1462,7 +1717,7 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     assert_eq!(bin_sub.status, 200);
     assert_eq!(bin_sub.json()["binding"]["status"], "pending");
 
-    // System admin rejects with reason
+    // System admin rejects with reason; approved_by MUST remain null on rejected bindings (P1-1)
     let rej = send_http(
         addr,
         "POST",
@@ -1481,6 +1736,7 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     .await;
     assert_eq!(rej.status, 200);
     assert_eq!(rej.json()["binding"]["status"], "rejected");
+    assert!(rej.json()["binding"]["approved_by"].is_null());
     assert_eq!(rej.json()["binding"]["reject_reason"], "Please include app icon");
 
     // Member can resubmit fixed build for rejected version (not yet approved!)
@@ -1502,5 +1758,344 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     assert_eq!(resub.json()["binding"]["status"], "pending");
     assert_eq!(resub.json()["binding"]["sha256"], fixed_sha);
 
+    hub.wait_for_shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_group_membership_tenant_isolation_http_and_ws() {
+    let tmp = TempDirGuard::new("e2e_isolation");
+    let (hub, sys_token) = spawn_test_hub(&tmp, |_| {}).await;
+    let addr = hub.local_addr();
+    let sys_auth = format!("Bearer {sys_token}");
+
+    let admin_token = create_user_via_api(addr, &sys_token, "u_admin", "Group Admin", false).await;
+    let alice_token = create_user_via_api(addr, &sys_token, "u_alice", "Alice", false).await;
+    let bob_token = create_user_via_api(addr, &sys_token, "u_bob", "Bob", false).await;
+    let outsider_token =
+        create_user_via_api(addr, &sys_token, "u_outsider", "Outsider", false).await;
+
+    let admin_auth = format!("Bearer {admin_token}");
+    let alice_auth = format!("Bearer {alice_token}");
+    let outsider_auth = format!("Bearer {outsider_token}");
+
+    // Configure g_priv: owner u_admin, members u_alice & u_bob (u_outsider NOT a member!)
+    let set_admins = send_http(
+        addr,
+        "PUT",
+        "/v1/groups/g_priv/admins",
+        &[("Authorization", &sys_auth)],
+        json!({ "owner_uid": "u_admin", "admin_uids": [] })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(set_admins.status, 200);
+    set_group_members_via_api(addr, &admin_token, "g_priv", &["u_alice", "u_bob"]).await;
+
+    // Non-admin / outsider cannot modify group members (403)
+    let self_add = send_http(
+        addr,
+        "PUT",
+        "/v1/groups/g_priv/members",
+        &[("Authorization", &outsider_auth)],
+        json!({ "add": ["u_outsider"] }).to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(self_add.status, 403);
+
+    // Admin installs an approved private group app and Alice writes a private GroupDB record
+    let pkg = make_test_package("vn.teza.private-app", "1.0.0", "group", "secret-app");
+    let sub_ok = send_http(
+        addr,
+        "POST",
+        "/v1/groups/g_priv/apps/submit",
+        &[("Authorization", &admin_auth)],
+        json!({ "package_base64": B64.encode(&pkg) })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(sub_ok.status, 200);
+    assert_eq!(sub_ok.json()["binding"]["status"], "approved");
+
+    let put_ok = send_http(
+        addr,
+        "PUT",
+        "/v1/groups/g_priv/db/vn.teza.private-app/secrets/s1",
+        &[("Authorization", &alice_auth)],
+        json!({ "salary": 99999 }).to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(put_ok.status, 200);
+
+    // 1. Cross-group HTTP isolation: outsider gets 403 on EVERY group endpoint
+    assert_eq!(
+        send_http(
+            addr,
+            "GET",
+            "/v1/groups/g_priv/apps",
+            &[("Authorization", &outsider_auth)],
+            &[]
+        )
+        .await
+        .status,
+        403
+    );
+    // Submit rejects non-member with 403 BEFORE archive/JSON parsing (even invalid body -> 403, not 400!)
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/v1/groups/g_priv/apps/submit",
+            &[("Authorization", &outsider_auth)],
+            b"not-even-valid-json-or-zip"
+        )
+        .await
+        .status,
+        403
+    );
+    // Even approved private group packages cannot be downloaded by non-members
+    assert_eq!(
+        send_http(
+            addr,
+            "GET",
+            "/v1/groups/g_priv/apps/vn.teza.private-app/1.0.0.teza-app",
+            &[("Authorization", &outsider_auth)],
+            &[]
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        send_http(
+            addr,
+            "GET",
+            "/v1/groups/g_priv/db/vn.teza.private-app/secrets",
+            &[("Authorization", &outsider_auth)],
+            &[]
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        send_http(
+            addr,
+            "GET",
+            "/v1/groups/g_priv/db/vn.teza.private-app/secrets/s1",
+            &[("Authorization", &outsider_auth)],
+            &[]
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        send_http(
+            addr,
+            "PUT",
+            "/v1/groups/g_priv/db/vn.teza.private-app/secrets/s1",
+            &[("Authorization", &outsider_auth)],
+            json!({ "hacked": true }).to_string().as_bytes()
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        send_http(
+            addr,
+            "DELETE",
+            "/v1/groups/g_priv/db/vn.teza.private-app/secrets/s1",
+            &[("Authorization", &outsider_auth)],
+            &[]
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        send_http(
+            addr,
+            "GET",
+            "/v1/groups/g_priv/members",
+            &[("Authorization", &outsider_auth)],
+            &[]
+        )
+        .await
+        .status,
+        403
+    );
+
+    // 2. WebSocket isolation: outsider denied on both initial ?groups= AND dynamic subscribe, with ZERO event leakage
+    let ws_url_out = format!("ws://127.0.0.1:{}/v1/ws?groups=g_priv", addr.port());
+    let mut out_req = ws_url_out.into_client_request().unwrap();
+    out_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {outsider_token}").parse().unwrap(),
+    );
+    let (mut outsider_ws, _) = tokio_tungstenite::connect_async(out_req)
+        .await
+        .expect("connect outsider WS");
+
+    let out_welcome: Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(3), outsider_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out_welcome["event"], "connected");
+    assert_eq!(out_welcome["groups"], json!([]));
+    assert_eq!(out_welcome["denied_groups"], json!(["g_priv"]));
+
+    // Dynamic subscribe attempt also denied
+    outsider_ws
+        .send(Message::Text(
+            json!({ "op": "subscribe", "group_id": "g_priv" }).to_string(),
+        ))
+        .await
+        .unwrap();
+    let sub_reply: Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(3), outsider_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sub_reply["error"], "forbidden");
+    assert_eq!(sub_reply["groups"], json!([]));
+    assert_eq!(sub_reply["denied_groups"], json!(["g_priv"]));
+
+    // 3. Live WS revocation: Bob subscribes while member, receives event 1, gets removed, receives ZERO further events!
+    let ws_url_bob = format!("ws://127.0.0.1:{}/v1/ws?groups=g_priv", addr.port());
+    let mut bob_req = ws_url_bob.into_client_request().unwrap();
+    bob_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {bob_token}").parse().unwrap(),
+    );
+    let (mut bob_ws, _) = tokio_tungstenite::connect_async(bob_req)
+        .await
+        .expect("connect bob WS");
+    let bob_welcome: Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(3), bob_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bob_welcome["groups"], json!(["g_priv"]));
+
+    // Alice writes record 2 -> Bob receives it; Outsider receives NOTHING
+    let put2 = send_http(
+        addr,
+        "PUT",
+        "/v1/groups/g_priv/db/vn.teza.private-app/secrets/s2",
+        &[("Authorization", &alice_auth)],
+        json!({ "note": "visible-to-bob" }).to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(put2.status, 200);
+
+    let bob_ev1: Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(3), bob_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bob_ev1["event"], "groupDb:changed");
+    assert_eq!(bob_ev1["record_id"], "s2");
+
+    // Verify Outsider received ZERO events by sending ping and confirming next frame is strictly pong
+    outsider_ws
+        .send(Message::Text(json!({ "op": "ping" }).to_string()))
+        .await
+        .unwrap();
+    let out_next: Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(3), outsider_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out_next["event"], "pong");
+
+    // Now revoke Bob's membership via PUT /members { remove: ["u_bob"] }
+    let revoke_bob = send_http(
+        addr,
+        "PUT",
+        "/v1/groups/g_priv/members",
+        &[("Authorization", &admin_auth)],
+        json!({ "remove": ["u_bob"] }).to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(revoke_bob.status, 200);
+
+    // Alice writes sensitive record 3 -> Bob receives ONLY revocation notice (NEVER the payload!)
+    let put3 = send_http(
+        addr,
+        "PUT",
+        "/v1/groups/g_priv/db/vn.teza.private-app/secrets/s3",
+        &[("Authorization", &alice_auth)],
+        json!({ "top_secret": "DO_NOT_LEAK_TO_REVOKED_BOB" })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(put3.status, 200);
+
+    let bob_next_txt = tokio::time::timeout(Duration::from_secs(3), bob_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert!(!bob_next_txt.contains("DO_NOT_LEAK_TO_REVOKED_BOB"));
+    let bob_next: Value = serde_json::from_str(&bob_next_txt).unwrap();
+    assert_eq!(bob_next["event"], "unsubscribed");
+    assert_eq!(bob_next["reason"], "membership_revoked");
+    assert_eq!(bob_next["group_id"], "g_priv");
+
+    // Audit log recorded cross-group denials
+    let audit = send_http(
+        addr,
+        "GET",
+        "/v1/groups/g_priv/audit",
+        &[("Authorization", &admin_auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(audit.status, 200);
+    let audit_json = audit.json();
+    let actions: Vec<&str> = audit_json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"group.access.denied"));
+    assert!(actions.contains(&"ws.subscribe.denied"));
+    assert!(actions.contains(&"group.members.update"));
+
+    let _ = outsider_ws.close(None).await;
+    let _ = bob_ws.close(None).await;
     hub.wait_for_shutdown().await;
 }

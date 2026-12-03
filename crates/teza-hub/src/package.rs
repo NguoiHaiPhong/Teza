@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::io::Read;
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,6 +20,21 @@ pub const MAX_IDENTIFIER_LEN: usize = 128;
 const FORBIDDEN_ASSET_EXTENSIONS: &[&str] = &[
     "exe", "dll", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "msi", "msp", "scr", "com", "pif",
     "hta", "jar", "sh", "bash", "zsh", "so", "dylib", "appimage", "lnk", "reg",
+];
+
+const ALLOWED_MANIFEST_PERMISSIONS: &[&str] = &[
+    "theme:read",
+    "storage:local",
+    "composer:insert",
+    "ui:toast",
+    "ui:export_csv",
+    "thread:context",
+    "group:info",
+    "group:db",
+    "messages:selection",
+    "messages:read_recent",
+    "chat:post_summary",
+    "net:fetch",
 ];
 
 const ZIP_LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
@@ -362,8 +378,8 @@ pub fn inspect_teza_app_archive(
             .context("ZIP entry name is not valid UTF-8")?;
         let is_dir = raw_name.ends_with('/');
         let clean_name = validate_archive_entry_path(raw_name)?;
-        if !seen_paths.insert(clean_name.clone()) {
-            bail!("duplicate ZIP entry path '{clean_name}'");
+        if !seen_paths.insert(clean_name.to_ascii_lowercase()) {
+            bail!("duplicate or case-colliding ZIP entry path '{clean_name}'");
         }
 
         cursor = name_end + extra_len + comment_len;
@@ -494,6 +510,10 @@ pub fn validate_manifest(manifest: &MiniAppManifest, archive_files: &HashSet<Str
     }
     let clean_entry = validate_archive_entry_path(&manifest.entry)
         .context("invalid manifest.entry path")?;
+    let entry_lower = clean_entry.to_ascii_lowercase();
+    if !(entry_lower.ends_with(".html") || entry_lower.ends_with(".htm")) {
+        bail!("manifest.entry '{clean_entry}' must end with .html or .htm");
+    }
     if !archive_files.contains(&clean_entry) {
         bail!("manifest.entry '{clean_entry}' does not exist in archive");
     }
@@ -509,12 +529,144 @@ pub fn validate_manifest(manifest: &MiniAppManifest, archive_files: &HashSet<Str
     if manifest.permissions.len() > 32 {
         bail!("manifest.permissions exceeds limit of 32 entries");
     }
+    let mut seen_perms = HashSet::with_capacity(manifest.permissions.len());
     for perm in &manifest.permissions {
-        if perm.is_empty() || perm.len() > 64 || perm.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-            bail!("invalid manifest permission '{perm}'");
+        if !ALLOWED_MANIFEST_PERMISSIONS.contains(&perm.as_str()) {
+            bail!("unknown or forbidden manifest permission '{perm}'");
         }
+        seen_perms.insert(perm.as_str());
+    }
+    if manifest.network_allowlist.len() > 32 {
+        bail!("manifest.networkAllowlist exceeds limit of 32 entries");
+    }
+    for entry in &manifest.network_allowlist {
+        validate_network_allowlist_entry(entry)?;
     }
     Ok(())
+}
+
+/// Validate a `manifest.networkAllowlist` entry matching Teza Desktop SSRF / origin hardening:
+/// HTTPS-only, no credentials/query/fragment/path-traversal, and no loopback/private/local/IP hosts.
+pub fn validate_network_allowlist_entry(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        bail!("invalid networkAllowlist entry '{raw}'");
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| anyhow!("networkAllowlist entry '{raw}' must use https://"))?;
+    if rest.contains('?') || rest.contains('#') || rest.contains('\\') {
+        bail!("networkAllowlist entry '{raw}' must not contain query, fragment, or backslashes");
+    }
+
+    let (authority, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        bail!("networkAllowlist entry '{raw}' contains empty host or forbidden userinfo");
+    }
+
+    // Reject raw or percent-encoded dot-segments, encoded slashes, and NUL bytes in path prefix.
+    if !path_part.is_empty() {
+        let lower_path = path_part.to_ascii_lowercase();
+        if lower_path.contains("%2e")
+            || lower_path.contains("%2f")
+            || lower_path.contains("%5c")
+            || lower_path.contains("%00")
+        {
+            bail!("networkAllowlist entry '{raw}' contains forbidden percent-encoded path chars");
+        }
+        for seg in path_part.split('/') {
+            if seg == "." || seg == ".." {
+                bail!("networkAllowlist entry '{raw}' contains forbidden path traversal segment");
+            }
+        }
+    }
+
+    // Parse host[:port] and reject IPv6 brackets, IP literals, inet_aton shorthands, and internal domains.
+    if authority.starts_with('[') || authority.contains(']') {
+        bail!("networkAllowlist entry '{raw}' must not use raw IPv6 literal");
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port_s)) => {
+            let port: u16 = port_s
+                .parse()
+                .map_err(|_| anyhow!("invalid port in networkAllowlist entry '{raw}'"))?;
+            if port == 0 {
+                bail!("port 0 is forbidden in networkAllowlist entry '{raw}'");
+            }
+            h
+        }
+        None => authority,
+    };
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() || host_lower.len() > 253 {
+        bail!("invalid host in networkAllowlist entry '{raw}'");
+    }
+    if host_lower.parse::<IpAddr>().is_ok() || looks_like_numeric_ipv4(&host_lower) {
+        bail!("networkAllowlist entry '{raw}' must use a public DNS hostname, not an IP literal");
+    }
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+        || host_lower.ends_with(".arpa")
+        || host_lower.ends_with(".lan")
+        || host_lower.ends_with(".home")
+    {
+        bail!("networkAllowlist entry '{raw}' targets forbidden local/internal domain");
+    }
+
+    let labels: Vec<&str> = host_lower.split('.').collect();
+    if labels.len() < 2 {
+        bail!("networkAllowlist entry '{raw}' must be a fully-qualified domain name");
+    }
+    for label in &labels {
+        let bytes = label.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 63
+            || !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            bail!("invalid DNS label '{label}' in networkAllowlist entry '{raw}'");
+        }
+    }
+    if labels
+        .last()
+        .map(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or(true)
+    {
+        bail!("networkAllowlist entry '{raw}' must not have an all-numeric TLD");
+    }
+
+    Ok(())
+}
+
+/// Detect 1/2/3/4-part `inet_aton` numeric IPv4 shorthands (decimal, octal `0...`, hex `0x...`).
+fn looks_like_numeric_ipv4(host: &str) -> bool {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return false;
+    }
+    parts.iter().all(|part| {
+        if part.is_empty() {
+            return false;
+        }
+        if let Some(hex_part) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            !hex_part.is_empty() && u64::from_str_radix(hex_part, 16).is_ok()
+        } else if part.len() > 1 && part.starts_with('0') {
+            u64::from_str_radix(part, 8).is_ok()
+        } else {
+            part.parse::<u64>().is_ok()
+        }
+    })
 }
 
 /// Verify an optional or required Minisign signature against raw package bytes.

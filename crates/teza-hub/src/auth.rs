@@ -153,6 +153,22 @@ pub fn is_group_admin(user: &HubUser, group: Option<&HubGroup>, auth_mode: AuthM
     }
 }
 
+/// Check whether `user` is an authorized member of `group_id`.
+/// System admins, verified group owner, and group admins are implicitly members;
+/// regular users MUST be explicitly listed in `group_members`.
+pub fn is_group_member(
+    db: &HubDb,
+    user: &HubUser,
+    group: Option<&HubGroup>,
+    group_id: &str,
+    auth_mode: AuthMode,
+) -> std::result::Result<bool, AuthError> {
+    if is_group_admin(user, group, auth_mode) {
+        return Ok(true);
+    }
+    Ok(db.is_explicit_group_member(group_id, &user.uid)?)
+}
+
 /// Check whether `user` is permitted to initiate a group verification challenge.
 /// Already-verified groups can only be re-challenged by existing group admins or a system admin.
 pub fn can_initiate_group_challenge(
@@ -174,7 +190,8 @@ pub struct IssuedChallenge {
     pub expires_at: i64,
 }
 
-/// Create a 1-time group ownership verification challenge and record an Audit Log entry.
+/// Create a 1-time group ownership verification challenge (storing only SHA-256 hash + requester UID)
+/// and record an Audit Log entry.
 pub fn issue_group_challenge(
     db: &HubDb,
     actor: &HubUser,
@@ -200,13 +217,30 @@ pub fn issue_group_challenge(
     }
 
     let code = generate_challenge_code().map_err(AuthError::Internal)?;
-    let expires_at = now_ms() + ttl_secs * 1_000;
-    let _ = db.set_group_challenge(group_id, &code, expires_at)?;
+    let code_hash = hash_token(&code);
+    let now = now_ms();
+    let expires_at = now + ttl_secs * 1_000;
+    if let Err(err) = db.set_group_challenge(
+        group_id,
+        &code_hash,
+        &actor.uid,
+        expires_at,
+        now,
+        actor.is_system_admin,
+    ) {
+        let _ = db.record_audit_log(
+            &actor.uid,
+            Some(group_id),
+            "group.challenge.denied",
+            &json!({ "error": err.to_string() }),
+        );
+        return Err(err.into());
+    }
     let _ = db.record_audit_log(
         &actor.uid,
         Some(group_id),
         "group.challenge.create",
-        &json!({ "expires_at": expires_at }),
+        &json!({ "requester_uid": actor.uid, "expires_at": expires_at }),
     );
     Ok(IssuedChallenge {
         group_id: group_id.to_string(),
@@ -236,7 +270,7 @@ pub fn complete_group_challenge_verification(
         ));
     }
 
-    let owner_uid = match requested_owner_uid.map(str::trim).filter(|s| !s.is_empty()) {
+    let clean_requested_owner = match requested_owner_uid.map(str::trim).filter(|s| !s.is_empty()) {
         Some(uid) => {
             validate_safe_identifier(uid, "owner_uid")
                 .map_err(|e| AuthError::BadRequest(e.to_string()))?;
@@ -252,9 +286,9 @@ pub fn complete_group_challenge_verification(
                         .to_string(),
                 ));
             }
-            uid.to_string()
+            Some(uid.to_string())
         }
-        None => actor.uid.clone(),
+        None => None,
     };
 
     if requested_admin_uids.len() > 64 {
@@ -273,7 +307,9 @@ pub fn complete_group_challenge_verification(
     let result = db.verify_and_consume_group_challenge(
         group_id,
         code_trimmed,
-        &owner_uid,
+        &actor.uid,
+        actor.is_system_admin,
+        clean_requested_owner.as_deref(),
         &clean_admins,
         now_ms(),
     );

@@ -23,11 +23,11 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::auth::{
     authenticate_bearer, bootstrap_admin_if_configured, complete_group_challenge_verification,
-    is_group_admin, issue_group_challenge, provision_user, AuthError,
+    is_group_admin, is_group_member, issue_group_challenge, provision_user, AuthError,
 };
 use crate::config::HubConfig;
 use crate::db::{
-    now_ms, DbError, GroupBinding, GroupDbRecord, HubDb, HubUser, NewStorePackage,
+    now_ms, DbError, GroupBinding, GroupDbRecord, HubDb, HubGroup, HubUser, NewStorePackage,
     SubmitGroupBindingInput, UpsertGroupDbInput, BINDING_STATUS_APPROVED, BINDING_STATUS_PENDING,
 };
 use crate::package::{
@@ -1239,6 +1239,20 @@ fn dispatch_http_request(req: &HttpRequest, state: &HubState) -> HttpResponse {
             };
             handle_group_set_admins(req, gid, &user, state)
         }
+        ("PUT", ["v1", "groups", gid, "members"]) => {
+            let user = match authenticate_bearer(&state.db, auth_header) {
+                Ok(u) => u,
+                Err(err) => return HttpResponse::from_auth_error(err),
+            };
+            handle_group_set_members(req, gid, &user, state)
+        }
+        ("GET", ["v1", "groups", gid, "members"]) => {
+            let user = match authenticate_bearer(&state.db, auth_header) {
+                Ok(u) => u,
+                Err(err) => return HttpResponse::from_auth_error(err),
+            };
+            handle_group_list_members(gid, &user, state)
+        }
         ("GET", ["v1", "groups", gid, "audit"]) => {
             let user = match authenticate_bearer(&state.db, auth_header) {
                 Ok(u) => u,
@@ -1270,11 +1284,11 @@ fn dispatch_http_request(req: &HttpRequest, state: &HubState) -> HttpResponse {
 
         // Group Approval API
         ("GET", ["v1", "groups", gid, "apps"]) => {
-            let _user = match authenticate_bearer(&state.db, auth_header) {
+            let user = match authenticate_bearer(&state.db, auth_header) {
                 Ok(u) => u,
                 Err(err) => return HttpResponse::from_auth_error(err),
             };
-            handle_group_list_apps(gid, &query, state)
+            handle_group_list_apps(gid, &query, &user, state)
         }
         ("POST", ["v1", "groups", gid, "apps", "submit"]) => {
             let user = match authenticate_bearer(&state.db, auth_header) {
@@ -1310,18 +1324,18 @@ fn dispatch_http_request(req: &HttpRequest, state: &HubState) -> HttpResponse {
 
         // GroupDB Realtime API
         ("GET", ["v1", "groups", gid, "db", app_id, collection]) => {
-            let _user = match authenticate_bearer(&state.db, auth_header) {
+            let user = match authenticate_bearer(&state.db, auth_header) {
                 Ok(u) => u,
                 Err(err) => return HttpResponse::from_auth_error(err),
             };
-            handle_group_db_list(gid, app_id, collection, &query, state)
+            handle_group_db_list(gid, app_id, collection, &query, &user, state)
         }
         ("GET", ["v1", "groups", gid, "db", app_id, collection, record_id]) => {
-            let _user = match authenticate_bearer(&state.db, auth_header) {
+            let user = match authenticate_bearer(&state.db, auth_header) {
                 Ok(u) => u,
                 Err(err) => return HttpResponse::from_auth_error(err),
             };
-            handle_group_db_get(gid, app_id, collection, record_id, &query, state)
+            handle_group_db_get(gid, app_id, collection, record_id, &query, &user, state)
         }
         ("PUT", ["v1", "groups", gid, "db", app_id, collection, record_id]) => {
             let user = match authenticate_bearer(&state.db, auth_header) {
@@ -1869,6 +1883,28 @@ fn handle_group_set_admins(
             if let Err(err) = validate_safe_identifier(uid, "owner_uid") {
                 return HttpResponse::error(400, "invalid_owner_uid", &err.to_string());
             }
+            if let Some(ref grp) = existing {
+                if !grp.verified_owner_uid.is_empty()
+                    && grp.verified_owner_uid != uid
+                    && !actor.is_system_admin
+                    && actor.uid != grp.verified_owner_uid
+                {
+                    let _ = state.db.record_audit_log(
+                        &actor.uid,
+                        Some(gid),
+                        "group.admins.owner_change_denied",
+                        &json!({
+                            "current_owner_uid": grp.verified_owner_uid,
+                            "requested_owner_uid": uid,
+                        }),
+                    );
+                    return HttpResponse::error(
+                        403,
+                        "forbidden",
+                        "Only the current group owner or system admin may transfer group ownership",
+                    );
+                }
+            }
             uid.to_string()
         }
         None => existing
@@ -1893,6 +1929,162 @@ fn handle_group_set_admins(
         }
         Err(err) => HttpResponse::from_db_error(err),
     }
+}
+
+/// Enforce strict group membership for any tenant-scoped group endpoint.
+/// Logs an audit entry and returns `403 Forbidden` if `user` is not a member or admin of `gid`.
+fn require_group_membership(
+    state: &HubState,
+    user: &HubUser,
+    gid: &str,
+    action: &str,
+) -> std::result::Result<Option<HubGroup>, HttpResponse> {
+    if let Err(err) = validate_safe_identifier(gid, "group_id") {
+        return Err(HttpResponse::error(400, "invalid_group_id", &err.to_string()));
+    }
+    let group = state.db.get_group(gid).map_err(HttpResponse::from_db_error)?;
+    let allowed = is_group_member(&state.db, user, group.as_ref(), gid, state.config.auth_mode)
+        .map_err(HttpResponse::from_auth_error)?;
+    if !allowed {
+        let _ = state.db.record_audit_log(
+            &user.uid,
+            Some(gid),
+            "group.access.denied",
+            &json!({ "action": action, "reason": "not_group_member" }),
+        );
+        return Err(HttpResponse::error(
+            403,
+            "forbidden",
+            "Group membership is required to access this group",
+        ));
+    }
+    Ok(group)
+}
+
+#[derive(Debug, Deserialize)]
+struct SetGroupMembersRequest {
+    #[serde(default, alias = "memberUids")]
+    member_uids: Option<Vec<String>>,
+    #[serde(default)]
+    add: Vec<String>,
+    #[serde(default)]
+    remove: Vec<String>,
+}
+
+fn handle_group_set_members(
+    req: &HttpRequest,
+    gid: &str,
+    actor: &HubUser,
+    state: &HubState,
+) -> HttpResponse {
+    if let Err(err) = validate_safe_identifier(gid, "group_id") {
+        return HttpResponse::error(400, "invalid_group_id", &err.to_string());
+    }
+    let existing = match state.db.get_group(gid) {
+        Ok(g) => g,
+        Err(err) => return HttpResponse::from_db_error(err),
+    };
+    if !is_group_admin(actor, existing.as_ref(), state.config.auth_mode) {
+        let _ = state.db.record_audit_log(
+            &actor.uid,
+            Some(gid),
+            "group.members.update_denied",
+            &json!({ "reason": "not_group_admin" }),
+        );
+        return HttpResponse::error(
+            403,
+            "forbidden",
+            "Group admin or system admin privileges required to manage group members",
+        );
+    }
+
+    let payload: SetGroupMembersRequest = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(err) => {
+            return HttpResponse::error(400, "invalid_json", &format!("Invalid JSON: {err}"));
+        }
+    };
+
+    let updated = if let Some(member_uids) = payload.member_uids {
+        if member_uids.len() > 2_000 {
+            return HttpResponse::error(400, "too_many_members", "member_uids max 2000 entries");
+        }
+        let mut clean = Vec::with_capacity(member_uids.len());
+        for uid in &member_uids {
+            let trimmed = uid.trim();
+            if let Err(err) = validate_safe_identifier(trimmed, "member_uid") {
+                return HttpResponse::error(400, "invalid_member_uid", &err.to_string());
+            }
+            clean.push(trimmed.to_string());
+        }
+        match state.db.set_group_members(gid, &clean, &actor.uid) {
+            Ok(list) => list,
+            Err(err) => return HttpResponse::from_db_error(err),
+        }
+    } else {
+        if payload.add.len() + payload.remove.len() > 500 {
+            return HttpResponse::error(400, "too_many_members", "add/remove batch max 500 entries");
+        }
+        let mut clean_add = Vec::with_capacity(payload.add.len());
+        for uid in &payload.add {
+            let trimmed = uid.trim();
+            if let Err(err) = validate_safe_identifier(trimmed, "member_uid") {
+                return HttpResponse::error(400, "invalid_member_uid", &err.to_string());
+            }
+            clean_add.push(trimmed.to_string());
+        }
+        let mut clean_rem = Vec::with_capacity(payload.remove.len());
+        for uid in &payload.remove {
+            let trimmed = uid.trim();
+            if let Err(err) = validate_safe_identifier(trimmed, "member_uid") {
+                return HttpResponse::error(400, "invalid_member_uid", &err.to_string());
+            }
+            clean_rem.push(trimmed.to_string());
+        }
+        match state
+            .db
+            .update_group_members(gid, &clean_add, &clean_rem, &actor.uid)
+        {
+            Ok(list) => list,
+            Err(err) => return HttpResponse::from_db_error(err),
+        }
+    };
+
+    let _ = state.db.record_audit_log(
+        &actor.uid,
+        Some(gid),
+        "group.members.update",
+        &json!({ "member_count": updated.len(), "members": updated }),
+    );
+    HttpResponse::json(
+        200,
+        &json!({
+            "ok": true,
+            "group_id": gid,
+            "members": updated,
+        }),
+    )
+}
+
+fn handle_group_list_members(gid: &str, user: &HubUser, state: &HubState) -> HttpResponse {
+    let group = match require_group_membership(state, user, gid, "group.members.list") {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let members = match state.db.list_group_members(gid) {
+        Ok(list) => list,
+        Err(err) => return HttpResponse::from_db_error(err),
+    };
+    HttpResponse::json(
+        200,
+        &json!({
+            "ok": true,
+            "group_id": gid,
+            "verified_owner_uid": group.as_ref().map(|g| g.verified_owner_uid.as_str()).unwrap_or(""),
+            "admin_uids": group.as_ref().map(|g| g.admin_uids.clone()).unwrap_or_default(),
+            "members": members,
+        }),
+    )
 }
 
 // ============================================================================
@@ -1924,11 +2116,13 @@ fn binding_to_json(binding: &GroupBinding) -> Value {
 fn handle_group_list_apps(
     gid: &str,
     query: &HashMap<String, String>,
+    user: &HubUser,
     state: &HubState,
 ) -> HttpResponse {
-    if let Err(err) = validate_safe_identifier(gid, "group_id") {
-        return HttpResponse::error(400, "invalid_group_id", &err.to_string());
-    }
+    let group = match require_group_membership(state, user, gid, "group.apps.list") {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let status_filter = query
         .get("status")
         .map(String::as_str)
@@ -1943,10 +2137,6 @@ fn handle_group_list_apps(
             );
         }
     }
-    let group = match state.db.get_group(gid) {
-        Ok(g) => g,
-        Err(err) => return HttpResponse::from_db_error(err),
-    };
     let bindings = match state.db.list_group_bindings(gid, status_filter) {
         Ok(list) => list,
         Err(err) => return HttpResponse::from_db_error(err),
@@ -1969,9 +2159,11 @@ fn handle_group_submit_app(
     user: &HubUser,
     state: &HubState,
 ) -> HttpResponse {
-    if let Err(err) = validate_safe_identifier(gid, "group_id") {
-        return HttpResponse::error(400, "invalid_group_id", &err.to_string());
-    }
+    // Enforce membership BEFORE parsing archive bytes to prevent unprivileged CPU/storage abuse.
+    let group = match require_group_membership(state, user, gid, "group.apps.submit") {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let upload = match parse_package_upload(req, state.config.max_package_bytes) {
         Ok(u) => u,
         Err(resp) => return resp,
@@ -2012,10 +2204,6 @@ fn handle_group_submit_app(
         }
     }
 
-    let group = match state.db.get_group(gid) {
-        Ok(g) => g,
-        Err(err) => return HttpResponse::from_db_error(err),
-    };
     let caller_is_admin = is_group_admin(user, group.as_ref(), state.config.auth_mode);
 
     // Check approved SHA-256 immutability BEFORE overwriting disk file!
@@ -2337,9 +2525,10 @@ fn handle_group_download_app(
     user: &HubUser,
     state: &HubState,
 ) -> HttpResponse {
-    if let Err(err) = validate_safe_identifier(gid, "group_id") {
-        return HttpResponse::error(400, "invalid_group_id", &err.to_string());
-    }
+    let group = match require_group_membership(state, user, gid, "group.apps.download") {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     if let Err(err) = validate_app_id(app_id) {
         return HttpResponse::error(400, "invalid_app_id", &err.to_string());
     }
@@ -2354,10 +2543,6 @@ fn handle_group_download_app(
     };
 
     if binding.status != BINDING_STATUS_APPROVED {
-        let group = match state.db.get_group(gid) {
-            Ok(g) => g,
-            Err(err) => return HttpResponse::from_db_error(err),
-        };
         let allowed = is_group_admin(user, group.as_ref(), state.config.auth_mode)
             || binding.submitted_by == user.uid;
         if !allowed {
@@ -2484,10 +2669,11 @@ fn handle_group_db_list(
     app_id: &str,
     collection: &str,
     query: &HashMap<String, String>,
+    user: &HubUser,
     state: &HubState,
 ) -> HttpResponse {
-    if let Err(err) = validate_safe_identifier(gid, "group_id") {
-        return HttpResponse::error(400, "invalid_group_id", &err.to_string());
+    if let Err(resp) = require_group_membership(state, user, gid, "group.db.list") {
+        return resp;
     }
     if let Err(err) = validate_app_id(app_id) {
         return HttpResponse::error(400, "invalid_app_id", &err.to_string());
@@ -2532,10 +2718,11 @@ fn handle_group_db_get(
     collection: &str,
     record_id: &str,
     query: &HashMap<String, String>,
+    user: &HubUser,
     state: &HubState,
 ) -> HttpResponse {
-    if let Err(err) = validate_safe_identifier(gid, "group_id") {
-        return HttpResponse::error(400, "invalid_group_id", &err.to_string());
+    if let Err(resp) = require_group_membership(state, user, gid, "group.db.get") {
+        return resp;
     }
     if let Err(err) = validate_app_id(app_id) {
         return HttpResponse::error(400, "invalid_app_id", &err.to_string());
@@ -2575,8 +2762,8 @@ fn handle_group_db_put(
     user: &HubUser,
     state: &HubState,
 ) -> HttpResponse {
-    if let Err(err) = validate_safe_identifier(gid, "group_id") {
-        return HttpResponse::error(400, "invalid_group_id", &err.to_string());
+    if let Err(resp) = require_group_membership(state, user, gid, "group.db.put") {
+        return resp;
     }
     if let Err(err) = validate_app_id(app_id) {
         return HttpResponse::error(400, "invalid_app_id", &err.to_string());
@@ -2627,8 +2814,8 @@ fn handle_group_db_delete(
     user: &HubUser,
     state: &HubState,
 ) -> HttpResponse {
-    if let Err(err) = validate_safe_identifier(gid, "group_id") {
-        return HttpResponse::error(400, "invalid_group_id", &err.to_string());
+    if let Err(resp) = require_group_membership(state, user, gid, "group.db.delete") {
+        return resp;
     }
     if let Err(err) = validate_app_id(app_id) {
         return HttpResponse::error(400, "invalid_app_id", &err.to_string());
@@ -2739,6 +2926,13 @@ struct WsClientCommand {
     group_id: Option<String>,
 }
 
+fn is_user_authorized_for_group_ws(state: &HubState, user: &HubUser, gid: &str) -> bool {
+    let Ok(group) = state.db.get_group(gid) else {
+        return false;
+    };
+    is_group_member(&state.db, user, group.as_ref(), gid, state.config.auth_mode).unwrap_or(false)
+}
+
 async fn handle_websocket_connection(
     stream: TcpStream,
     raw_prefix: Vec<u8>,
@@ -2748,20 +2942,43 @@ async fn handle_websocket_connection(
 ) {
     let query = parse_query_params(query_raw);
     let mut subscribed: HashSet<String> = HashSet::new();
+    let mut denied_initial: Vec<String> = Vec::new();
+
+    let mut initial_candidates: Vec<String> = Vec::new();
     if let Some(gid) = query.get("group_id") {
         let trimmed = gid.trim();
-        if validate_safe_identifier(trimmed, "group_id").is_ok() {
-            subscribed.insert(trimmed.to_string());
+        if !trimmed.is_empty() {
+            initial_candidates.push(trimmed.to_string());
         }
     }
     if let Some(groups_csv) = query.get("groups") {
         for raw in groups_csv.split(',') {
             let trimmed = raw.trim();
-            if subscribed.len() >= WS_MAX_SUBSCRIBED_GROUPS {
-                break;
+            if !trimmed.is_empty() {
+                initial_candidates.push(trimmed.to_string());
             }
-            if !trimmed.is_empty() && validate_safe_identifier(trimmed, "group_id").is_ok() {
-                subscribed.insert(trimmed.to_string());
+        }
+    }
+
+    for candidate in initial_candidates {
+        if subscribed.len() >= WS_MAX_SUBSCRIBED_GROUPS {
+            break;
+        }
+        if validate_safe_identifier(&candidate, "group_id").is_err() {
+            denied_initial.push(candidate);
+            continue;
+        }
+        if is_user_authorized_for_group_ws(&state, &user, &candidate) {
+            subscribed.insert(candidate);
+        } else {
+            let _ = state.db.record_audit_log(
+                &user.uid,
+                Some(&candidate),
+                "ws.subscribe.denied",
+                &json!({ "phase": "connect" }),
+            );
+            if !denied_initial.contains(&candidate) {
+                denied_initial.push(candidate);
             }
         }
     }
@@ -2791,10 +3008,12 @@ async fn handle_websocket_connection(
 
     let mut initial_groups: Vec<String> = subscribed.iter().cloned().collect();
     initial_groups.sort();
+    denied_initial.sort();
     let welcome = json!({
         "event": "connected",
         "uid": user.uid,
         "groups": initial_groups,
+        "denied_groups": denied_initial,
         "ts": now_ms(),
     });
     if ws.send(Message::Text(welcome.to_string())).await.is_err() {
@@ -2817,10 +3036,24 @@ async fn handle_websocket_connection(
             recv_ev = events_rx.recv() => {
                 match recv_ev {
                     Ok(ev) => {
-                        if subscribed.contains(&ev.group_id)
-                            && ws.send(Message::Text(ev.payload_json)).await.is_err()
-                        {
-                            break;
+                        if subscribed.contains(&ev.group_id) {
+                            // Re-verify live membership before forwarding so revoked members stop receiving events immediately.
+                            if !is_user_authorized_for_group_ws(&state, &user, &ev.group_id) {
+                                subscribed.remove(&ev.group_id);
+                                let revoke_notice = json!({
+                                    "event": "unsubscribed",
+                                    "reason": "membership_revoked",
+                                    "group_id": ev.group_id,
+                                    "ts": now_ms(),
+                                });
+                                if ws.send(Message::Text(revoke_notice.to_string())).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if ws.send(Message::Text(ev.payload_json)).await.is_err() {
+                                break;
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -2841,7 +3074,7 @@ async fn handle_websocket_connection(
                     Some(Ok(Message::Text(txt))) => {
                         match serde_json::from_str::<WsClientCommand>(&txt) {
                             Ok(cmd) => {
-                                let reply = handle_ws_command(cmd, &mut subscribed);
+                                let reply = handle_ws_command(cmd, &user, &state, &mut subscribed);
                                 if ws.send(Message::Text(reply.to_string())).await.is_err() {
                                     break;
                                 }
@@ -2872,7 +3105,12 @@ async fn handle_websocket_connection(
     }
 }
 
-fn handle_ws_command(cmd: WsClientCommand, subscribed: &mut HashSet<String>) -> Value {
+fn handle_ws_command(
+    cmd: WsClientCommand,
+    user: &HubUser,
+    state: &HubState,
+    subscribed: &mut HashSet<String>,
+) -> Value {
     let mut targets: Vec<String> = cmd.groups;
     if let Some(single) = cmd.group_id {
         targets.push(single);
@@ -2880,18 +3118,46 @@ fn handle_ws_command(cmd: WsClientCommand, subscribed: &mut HashSet<String>) -> 
 
     match cmd.op.as_str() {
         "subscribe" => {
+            let mut denied: Vec<String> = Vec::new();
             for raw in targets {
                 if subscribed.len() >= WS_MAX_SUBSCRIBED_GROUPS {
                     break;
                 }
                 let trimmed = raw.trim();
-                if !trimmed.is_empty() && validate_safe_identifier(trimmed, "group_id").is_ok() {
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if validate_safe_identifier(trimmed, "group_id").is_err() {
+                    denied.push(trimmed.to_string());
+                    continue;
+                }
+                if is_user_authorized_for_group_ws(state, user, trimmed) {
                     subscribed.insert(trimmed.to_string());
+                } else {
+                    let _ = state.db.record_audit_log(
+                        &user.uid,
+                        Some(trimmed),
+                        "ws.subscribe.denied",
+                        &json!({ "phase": "command" }),
+                    );
+                    if !denied.contains(&trimmed.to_string()) {
+                        denied.push(trimmed.to_string());
+                    }
                 }
             }
             let mut list: Vec<String> = subscribed.iter().cloned().collect();
             list.sort();
-            json!({ "event": "subscribed", "groups": list })
+            denied.sort();
+            if denied.is_empty() {
+                json!({ "event": "subscribed", "groups": list, "denied_groups": [] })
+            } else {
+                json!({
+                    "event": "subscribed",
+                    "error": "forbidden",
+                    "groups": list,
+                    "denied_groups": denied,
+                })
+            }
         }
         "unsubscribe" => {
             for raw in targets {

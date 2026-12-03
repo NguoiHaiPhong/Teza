@@ -8,14 +8,13 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 
-use crate::package::{constant_time_sha256_eq, normalize_sha256_hex};
+use crate::package::{constant_time_sha256_eq, normalize_sha256_hex, sha256_hex};
 
 pub const BINDING_STATUS_PENDING: &str = "pending";
 pub const BINDING_STATUS_APPROVED: &str = "approved";
 pub const BINDING_STATUS_REJECTED: &str = "rejected";
+pub const MAX_CHALLENGE_FAILED_ATTEMPTS: i64 = 5;
 
 #[derive(Debug)]
 pub enum DbError {
@@ -86,7 +85,11 @@ pub struct HubGroup {
     pub verified_owner_uid: String,
     pub admin_uids: Vec<String>,
     #[serde(skip_serializing)]
-    pub challenge_code: Option<String>,
+    pub challenge_code_hash: Option<String>,
+    #[serde(skip_serializing)]
+    pub challenge_requester_uid: Option<String>,
+    #[serde(skip_serializing)]
+    pub challenge_failed_attempts: i64,
     pub challenge_expires_at: Option<i64>,
     pub verified_at: Option<i64>,
 }
@@ -213,10 +216,22 @@ CREATE TABLE IF NOT EXISTS hub_groups (
     group_id TEXT PRIMARY KEY,
     verified_owner_uid TEXT NOT NULL DEFAULT '',
     admin_uids_json TEXT NOT NULL DEFAULT '[]',
-    challenge_code TEXT,
+    challenge_code_hash TEXT,
+    challenge_requester_uid TEXT,
+    challenge_failed_attempts INTEGER NOT NULL DEFAULT 0,
     challenge_expires_at INTEGER,
     verified_at INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS group_members (
+    group_id TEXT NOT NULL,
+    uid TEXT NOT NULL,
+    added_by TEXT NOT NULL,
+    added_at INTEGER NOT NULL,
+    PRIMARY KEY (group_id, uid)
+);
+CREATE INDEX IF NOT EXISTS idx_group_members_uid
+    ON group_members (uid);
 
 CREATE TABLE IF NOT EXISTS store_packages (
     app_id TEXT NOT NULL,
@@ -253,7 +268,7 @@ CREATE INDEX IF NOT EXISTS idx_group_bindings_group_status
 
 CREATE TRIGGER IF NOT EXISTS trg_group_bindings_approved_sha_immutable
 BEFORE UPDATE ON group_bindings
-WHEN OLD.status = 'approved' AND NEW.sha256 != OLD.sha256
+WHEN OLD.status = 'approved' AND (NEW.sha256 != OLD.sha256 OR NEW.status != 'approved')
 BEGIN
     SELECT RAISE(ABORT, 'approved binding sha256 is immutable');
 END;
@@ -398,7 +413,8 @@ impl HubDb {
         let grp = conn
             .query_row(
                 "SELECT group_id, verified_owner_uid, admin_uids_json,
-                        challenge_code, challenge_expires_at, verified_at
+                        challenge_code_hash, challenge_requester_uid,
+                        challenge_failed_attempts, challenge_expires_at, verified_at
                  FROM hub_groups WHERE group_id = ?1",
                 params![group_id],
                 map_group_row,
@@ -407,37 +423,90 @@ impl HubDb {
         Ok(grp)
     }
 
+    /// Atomically issue a one-time hashed challenge bound to `requester_uid`.
+    /// Rejects overwriting an active unexpired challenge initiated by a different non-admin user.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_group_challenge(
         &self,
         group_id: &str,
-        challenge_code: &str,
+        challenge_code_hash: &str,
+        requester_uid: &str,
         expires_at_ms: i64,
+        now_ts_ms: i64,
+        actor_is_system_admin: bool,
     ) -> DbResult<HubGroup> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO hub_groups (group_id, verified_owner_uid, admin_uids_json, challenge_code, challenge_expires_at, verified_at)
-             VALUES (?1, '', '[]', ?2, ?3, NULL)
+        let norm_hash = normalize_sha256_hex(challenge_code_hash)
+            .map_err(|e| DbError::InvalidInput(e.to_string()))?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing = tx
+            .query_row(
+                "SELECT group_id, verified_owner_uid, admin_uids_json,
+                        challenge_code_hash, challenge_requester_uid,
+                        challenge_failed_attempts, challenge_expires_at, verified_at
+                 FROM hub_groups WHERE group_id = ?1",
+                params![group_id],
+                map_group_row,
+            )
+            .optional()?;
+
+        if let Some(ref grp) = existing {
+            if grp.is_verified() && !actor_is_system_admin && !grp.is_admin_uid(requester_uid) {
+                return Err(DbError::Forbidden(
+                    "group is already verified; only verified group admins or system admin may re-challenge"
+                        .to_string(),
+                ));
+            }
+            let has_active_challenge = grp.challenge_code_hash.is_some()
+                && grp.challenge_expires_at.unwrap_or(0) > now_ts_ms;
+            if has_active_challenge {
+                let same_requester = grp.challenge_requester_uid.as_deref() == Some(requester_uid);
+                let is_existing_admin = actor_is_system_admin
+                    || (grp.is_verified() && grp.is_admin_uid(requester_uid));
+                if !same_requester && !is_existing_admin {
+                    return Err(DbError::Conflict(
+                        "another user already has an active unexpired verification challenge for this group"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO hub_groups
+                (group_id, verified_owner_uid, admin_uids_json, challenge_code_hash,
+                 challenge_requester_uid, challenge_failed_attempts, challenge_expires_at, verified_at)
+             VALUES (?1, '', '[]', ?2, ?3, 0, ?4, NULL)
              ON CONFLICT(group_id) DO UPDATE SET
-                 challenge_code = excluded.challenge_code,
+                 challenge_code_hash = excluded.challenge_code_hash,
+                 challenge_requester_uid = excluded.challenge_requester_uid,
+                 challenge_failed_attempts = 0,
                  challenge_expires_at = excluded.challenge_expires_at",
-            params![group_id, challenge_code, expires_at_ms],
+            params![group_id, norm_hash, requester_uid, expires_at_ms],
         )?;
-        let grp = conn.query_row(
+        let grp = tx.query_row(
             "SELECT group_id, verified_owner_uid, admin_uids_json,
-                    challenge_code, challenge_expires_at, verified_at
+                    challenge_code_hash, challenge_requester_uid,
+                    challenge_failed_attempts, challenge_expires_at, verified_at
              FROM hub_groups WHERE group_id = ?1",
             params![group_id],
             map_group_row,
         )?;
+        tx.commit()?;
         Ok(grp)
     }
 
-    /// Atomically verify and consume a one-time group challenge code.
+    /// Atomically verify and consume a one-time hashed group challenge code.
+    /// Enforces requester binding, verified-group admin & owner transfer protection, TTL, and attempt lockout.
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_and_consume_group_challenge(
         &self,
         group_id: &str,
         submitted_code: &str,
-        owner_uid: &str,
+        actor_uid: &str,
+        actor_is_system_admin: bool,
+        requested_owner_uid: Option<&str>,
         admin_uids: &[String],
         now_ts_ms: i64,
     ) -> DbResult<HubGroup> {
@@ -446,7 +515,8 @@ impl HubDb {
         let existing = tx
             .query_row(
                 "SELECT group_id, verified_owner_uid, admin_uids_json,
-                        challenge_code, challenge_expires_at, verified_at
+                        challenge_code_hash, challenge_requester_uid,
+                        challenge_failed_attempts, challenge_expires_at, verified_at
                  FROM hub_groups WHERE group_id = ?1",
                 params![group_id],
                 map_group_row,
@@ -459,16 +529,37 @@ impl HubDb {
             )));
         };
 
-        let Some(expected_code) = group.challenge_code.as_deref() else {
+        // Already-verified groups can NEVER be verified/taken over by a non-admin.
+        if group.is_verified() && !actor_is_system_admin && !group.is_admin_uid(actor_uid) {
+            return Err(DbError::Forbidden(
+                "group is already verified; only verified group admins or system admin may verify"
+                    .to_string(),
+            ));
+        }
+
+        let Some(expected_hash) = group.challenge_code_hash.as_deref() else {
             return Err(DbError::Conflict(
                 "no active one-time challenge code for this group".to_string(),
             ));
         };
+
+        // Only the challenge initiator (or system admin) may complete verification.
+        if !actor_is_system_admin && group.challenge_requester_uid.as_deref() != Some(actor_uid) {
+            return Err(DbError::Forbidden(
+                "only the user who initiated this challenge (or system admin) may verify it"
+                    .to_string(),
+            ));
+        }
+
         let expires_at = group.challenge_expires_at.unwrap_or(0);
         if now_ts_ms > expires_at {
             // Expire & clear stale challenge so it cannot be replayed.
             tx.execute(
-                "UPDATE hub_groups SET challenge_code = NULL, challenge_expires_at = NULL
+                "UPDATE hub_groups
+                 SET challenge_code_hash = NULL,
+                     challenge_requester_uid = NULL,
+                     challenge_failed_attempts = 0,
+                     challenge_expires_at = NULL
                  WHERE group_id = ?1",
                 params![group_id],
             )?;
@@ -478,10 +569,48 @@ impl HubDb {
             ));
         }
 
-        // Hash both codes before constant-time equality so length is never leaked.
-        let expected_digest = Sha256::digest(expected_code.as_bytes());
-        let submitted_digest = Sha256::digest(submitted_code.trim().as_bytes());
-        if !bool::from(expected_digest.ct_eq(&submitted_digest)) {
+        // Resolve target owner_uid safely (preventing deputy takeover on already-verified groups).
+        let final_owner_uid = if group.is_verified() {
+            match requested_owner_uid {
+                Some(req_owner) if req_owner != group.verified_owner_uid => {
+                    if !actor_is_system_admin && actor_uid != group.verified_owner_uid {
+                        return Err(DbError::Forbidden(
+                            "only current group owner or system admin may transfer group ownership"
+                                .to_string(),
+                        ));
+                    }
+                    req_owner.to_string()
+                }
+                _ => group.verified_owner_uid.clone(),
+            }
+        } else {
+            requested_owner_uid.unwrap_or(actor_uid).to_string()
+        };
+
+        // Constant-time comparison of SHA-256 hashes (plaintext challenge is never persisted).
+        let submitted_hash = sha256_hex(submitted_code.trim().as_bytes());
+        if !constant_time_sha256_eq(expected_hash, &submitted_hash) {
+            let next_attempts = group.challenge_failed_attempts.saturating_add(1);
+            if next_attempts >= MAX_CHALLENGE_FAILED_ATTEMPTS {
+                tx.execute(
+                    "UPDATE hub_groups
+                     SET challenge_code_hash = NULL,
+                         challenge_requester_uid = NULL,
+                         challenge_failed_attempts = 0,
+                         challenge_expires_at = NULL
+                     WHERE group_id = ?1",
+                    params![group_id],
+                )?;
+                tx.commit()?;
+                return Err(DbError::Forbidden(
+                    "challenge invalidated after maximum failed attempts".to_string(),
+                ));
+            }
+            tx.execute(
+                "UPDATE hub_groups SET challenge_failed_attempts = ?2 WHERE group_id = ?1",
+                params![group_id, next_attempts],
+            )?;
+            tx.commit()?;
             return Err(DbError::Forbidden(
                 "challenge code mismatch".to_string(),
             ));
@@ -489,7 +618,7 @@ impl HubDb {
 
         let mut dedup_admins: Vec<String> = Vec::new();
         for uid in admin_uids {
-            if !uid.is_empty() && uid != owner_uid && !dedup_admins.contains(uid) {
+            if !uid.is_empty() && uid != &final_owner_uid && !dedup_admins.contains(uid) {
                 dedup_admins.push(uid.clone());
             }
         }
@@ -500,15 +629,18 @@ impl HubDb {
             "UPDATE hub_groups
              SET verified_owner_uid = ?2,
                  admin_uids_json = ?3,
-                 challenge_code = NULL,
+                 challenge_code_hash = NULL,
+                 challenge_requester_uid = NULL,
+                 challenge_failed_attempts = 0,
                  challenge_expires_at = NULL,
                  verified_at = ?4
              WHERE group_id = ?1",
-            params![group_id, owner_uid, admins_json, now_ts_ms],
+            params![group_id, final_owner_uid, admins_json, now_ts_ms],
         )?;
         let updated = tx.query_row(
             "SELECT group_id, verified_owner_uid, admin_uids_json,
-                    challenge_code, challenge_expires_at, verified_at
+                    challenge_code_hash, challenge_requester_uid,
+                    challenge_failed_attempts, challenge_expires_at, verified_at
              FROM hub_groups WHERE group_id = ?1",
             params![group_id],
             map_group_row,
@@ -534,8 +666,10 @@ impl HubDb {
             .map_err(|e| DbError::Internal(anyhow::Error::new(e)))?;
         let conn = self.lock_conn()?;
         conn.execute(
-            "INSERT INTO hub_groups (group_id, verified_owner_uid, admin_uids_json, challenge_code, challenge_expires_at, verified_at)
-             VALUES (?1, ?2, ?3, NULL, NULL, ?4)
+            "INSERT INTO hub_groups
+                (group_id, verified_owner_uid, admin_uids_json, challenge_code_hash,
+                 challenge_requester_uid, challenge_failed_attempts, challenge_expires_at, verified_at)
+             VALUES (?1, ?2, ?3, NULL, NULL, 0, NULL, ?4)
              ON CONFLICT(group_id) DO UPDATE SET
                  verified_owner_uid = CASE
                      WHEN excluded.verified_owner_uid != '' THEN excluded.verified_owner_uid
@@ -547,12 +681,104 @@ impl HubDb {
         )?;
         let grp = conn.query_row(
             "SELECT group_id, verified_owner_uid, admin_uids_json,
-                    challenge_code, challenge_expires_at, verified_at
+                    challenge_code_hash, challenge_requester_uid,
+                    challenge_failed_attempts, challenge_expires_at, verified_at
              FROM hub_groups WHERE group_id = ?1",
             params![group_id],
             map_group_row,
         )?;
         Ok(grp)
+    }
+
+    // ------------------------------------------------------------------------
+    // Group Memberships (tenant isolation)
+    // ------------------------------------------------------------------------
+
+    pub fn is_explicit_group_member(&self, group_id: &str, uid: &str) -> DbResult<bool> {
+        let conn = self.lock_conn()?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM group_members WHERE group_id = ?1 AND uid = ?2",
+                params![group_id, uid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn list_group_members(&self, group_id: &str) -> DbResult<Vec<String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT uid FROM group_members WHERE group_id = ?1 ORDER BY uid ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![group_id], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Atomically replace the explicit member list for `group_id`.
+    pub fn set_group_members(
+        &self,
+        group_id: &str,
+        member_uids: &[String],
+        actor_uid: &str,
+    ) -> DbResult<Vec<String>> {
+        let ts = now_ms();
+        let mut dedup: Vec<String> = Vec::with_capacity(member_uids.len());
+        for uid in member_uids {
+            if !uid.is_empty() && !dedup.contains(uid) {
+                dedup.push(uid.clone());
+            }
+        }
+        dedup.sort();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM group_members WHERE group_id = ?1", params![group_id])?;
+        for uid in &dedup {
+            tx.execute(
+                "INSERT INTO group_members (group_id, uid, added_by, added_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![group_id, uid, actor_uid, ts],
+            )?;
+        }
+        tx.commit()?;
+        Ok(dedup)
+    }
+
+    /// Incrementally add and/or remove explicit members for `group_id`.
+    pub fn update_group_members(
+        &self,
+        group_id: &str,
+        add_uids: &[String],
+        remove_uids: &[String],
+        actor_uid: &str,
+    ) -> DbResult<Vec<String>> {
+        let ts = now_ms();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for uid in add_uids {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_members (group_id, uid, added_by, added_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![group_id, uid, actor_uid, ts],
+            )?;
+        }
+        for uid in remove_uids {
+            tx.execute(
+                "DELETE FROM group_members WHERE group_id = ?1 AND uid = ?2",
+                params![group_id, uid],
+            )?;
+        }
+        let current = {
+            let mut stmt = tx.prepare(
+                "SELECT uid FROM group_members WHERE group_id = ?1 ORDER BY uid ASC",
+            )?;
+            let mapped = stmt.query_map(params![group_id], |row| row.get::<_, String>(0))?;
+            mapped.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+        Ok(current)
     }
 
     // ------------------------------------------------------------------------
@@ -787,11 +1013,24 @@ impl HubDb {
             )));
         }
 
+        if binding.status == BINDING_STATUS_APPROVED {
+            if !approve {
+                return Err(DbError::Sha256Immutable(format!(
+                    "approved binding {}@{} cannot be downgraded via review; use DELETE to remove it",
+                    app_id, version
+                )));
+            }
+            // Idempotent re-approval of identical SHA-256 without mutating locked row.
+            tx.commit()?;
+            return Ok(binding);
+        }
+
         let next_status = if approve {
             BINDING_STATUS_APPROVED
         } else {
             BINDING_STATUS_REJECTED
         };
+        let approved_by_val: Option<&str> = if approve { Some(reviewer_uid) } else { None };
         let reason_clean: Option<String> = if approve {
             None
         } else {
@@ -814,7 +1053,7 @@ impl HubDb {
                 version,
                 binding.sha256,
                 next_status,
-                reviewer_uid,
+                approved_by_val,
                 reason_clean,
                 ts
             ],
@@ -1139,9 +1378,11 @@ fn map_group_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HubGroup> {
         group_id: row.get(0)?,
         verified_owner_uid: row.get(1)?,
         admin_uids,
-        challenge_code: row.get(3)?,
-        challenge_expires_at: row.get(4)?,
-        verified_at: row.get(5)?,
+        challenge_code_hash: row.get(3)?,
+        challenge_requester_uid: row.get(4)?,
+        challenge_failed_attempts: row.get(5)?,
+        challenge_expires_at: row.get(6)?,
+        verified_at: row.get(7)?,
     })
 }
 
