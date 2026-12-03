@@ -1,8 +1,23 @@
+import type { ReactionSummary } from "../types.ts";
 import { EMOJI_CATEGORIES, searchEmojis } from "./emojiCatalog.ts";
-import { normalizeReactionEmoji } from "./threadState.ts";
+import { normalizeReactionEmoji, normalizeReactions } from "./threadState.ts";
 
-/** Instant 1-click hover actions placed beside every message bubble. */
+/** Legacy primary 2-button constant kept exported for backwards compatibility. */
 export const PRIMARY_HOVER_REACTIONS = ["❤️", "👍"] as const;
+
+/** Maximum number of direct 1-click reactions shown in the message hover bar. */
+export const MAX_DIRECT_HOVER_REACTIONS = 7;
+
+/** Default 7 classic Zalo quick reactions used to backfill the MRU hover bar. */
+export const DEFAULT_DIRECT_HOVER_REACTIONS = [
+  "❤️",
+  "👍",
+  "😆",
+  "😮",
+  "😢",
+  "😠",
+  "🙏",
+] as const;
 
 /** Classic 6 Zalo quick reactions pinned across the top of the reaction popover. */
 export const PINNED_POPOVER_REACTIONS = ["❤️", "👍", "😆", "😮", "😢", "😠"] as const;
@@ -154,12 +169,45 @@ function getDefaultStorage(): ReactionStorageLike | null {
   return null;
 }
 
+type RecentReactionsListener = (next: string[]) => void;
+
+const recentReactionsListeners = new Set<RecentReactionsListener>();
+let memoryRecentReactions: string[] = [];
+
+/**
+ * Subscribe to live updates whenever `recordRecentReaction` records a new MRU
+ * reaction against the default storage, keeping every mounted bubble hover bar
+ * synchronized instantaneously without reloading.
+ */
+export function subscribeRecentReactions(listener: RecentReactionsListener): () => void {
+  recentReactionsListeners.add(listener);
+  return () => {
+    recentReactionsListeners.delete(listener);
+  };
+}
+
+function notifyRecentReactions(next: readonly string[]): void {
+  if (recentReactionsListeners.size === 0) return;
+  for (const listener of recentReactionsListeners) {
+    try {
+      listener([...next]);
+    } catch {
+      // Isolate listener errors so every mounted bubble stays synchronized
+    }
+  }
+}
+
 export function loadRecentReactions(
-  storage: ReactionStorageLike | null = getDefaultStorage(),
+  storage?: ReactionStorageLike | null,
 ): string[] {
-  if (!storage) return [];
+  const defaultStorage = getDefaultStorage();
+  const usingDefaultStorage = storage === undefined;
+  const targetStorage = usingDefaultStorage ? defaultStorage : storage;
+  if (!targetStorage) {
+    return usingDefaultStorage ? [...memoryRecentReactions] : [];
+  }
   try {
-    const raw = storage.getItem(RECENT_REACTIONS_STORAGE_KEY);
+    const raw = targetStorage.getItem(RECENT_REACTIONS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -181,20 +229,120 @@ export function loadRecentReactions(
 
 export function recordRecentReaction(
   emoji: string,
-  storage: ReactionStorageLike | null = getDefaultStorage(),
+  storage?: ReactionStorageLike | null,
 ): string[] {
+  const defaultStorage = getDefaultStorage();
+  const usingDefaultStorage =
+    storage === undefined || (defaultStorage !== null && storage === defaultStorage);
+  const targetStorage = storage === undefined ? defaultStorage : storage;
   const canonical = normalizeReactionEmoji(emoji);
   if (!canonical) return loadRecentReactions(storage);
   const existing = loadRecentReactions(storage).filter((item) => item !== canonical);
   const next = [canonical, ...existing].slice(0, MAX_RECENT_REACTIONS);
-  if (storage) {
+  if (targetStorage) {
     try {
-      storage.setItem(RECENT_REACTIONS_STORAGE_KEY, JSON.stringify(next));
+      targetStorage.setItem(RECENT_REACTIONS_STORAGE_KEY, JSON.stringify(next));
     } catch {
       // Ignore quota / privacy mode errors
     }
+  } else if (usingDefaultStorage) {
+    memoryRecentReactions = [...next];
+  }
+  if (usingDefaultStorage) {
+    notifyRecentReactions(next);
   }
   return next;
+}
+
+/**
+ * Build the direct 1-click hover reaction list (up to `maxCount`, default 7):
+ * puts deduplicated & normalized MRU reactions first, then backfills remaining slots
+ * from `DEFAULT_DIRECT_HOVER_REACTIONS` without duplicates.
+ */
+export function getDirectHoverReactions(
+  recentReactions: readonly string[],
+  maxCount = MAX_DIRECT_HOVER_REACTIONS,
+): string[] {
+  const limit = Math.max(0, Math.floor(maxCount));
+  if (limit === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+
+  for (const raw of recentReactions) {
+    if (typeof raw !== "string") continue;
+    const canonical = normalizeReactionEmoji(raw);
+    if (!canonical || seen.has(canonical)) continue;
+    seen.add(canonical);
+    out.push(canonical);
+    if (out.length >= limit) return out;
+  }
+
+  for (const fallback of DEFAULT_DIRECT_HOVER_REACTIONS) {
+    const canonical = normalizeReactionEmoji(fallback);
+    if (!canonical || seen.has(canonical)) continue;
+    seen.add(canonical);
+    out.push(canonical);
+    if (out.length >= limit) break;
+  }
+
+  return out;
+}
+
+export interface BubbleReactionSummary {
+  sorted: ReactionSummary[];
+  topEmojis: string[];
+  totalCount: number;
+  distinctCount: number;
+  hasMine: boolean;
+  myEmojis: string[];
+  breakdownLabel: string;
+}
+
+/**
+ * Summarize normalized bubble reactions for the Zalo PC compact summary pill:
+ * sorts by count descending (tie-breaking with user's own reactions first, then
+ * original canonical order), caps top stacked icons at `maxIcons` (default 3),
+ * and produces a crisp breakdown label (e.g. `"❤️ 5 · 👍 4 · 😆 3"`).
+ */
+export function summarizeBubbleReactions(
+  reactions: readonly ReactionSummary[] | null | undefined,
+  maxIcons = 3,
+): BubbleReactionSummary {
+  const normalized = normalizeReactions(reactions);
+  const limit = Math.max(0, Math.floor(maxIcons));
+  if (normalized.length === 0) {
+    return {
+      sorted: [],
+      topEmojis: [],
+      totalCount: 0,
+      distinctCount: 0,
+      hasMine: false,
+      myEmojis: [],
+      breakdownLabel: "",
+    };
+  }
+
+  const sorted = normalized
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      if (b.item.count !== a.item.count) return b.item.count - a.item.count;
+      if (a.item.me !== b.item.me) return a.item.me ? -1 : 1;
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.item);
+
+  const totalCount = sorted.reduce((sum, item) => sum + item.count, 0);
+  const myEmojis = sorted.filter((item) => item.me).map((item) => item.emoji);
+
+  return {
+    sorted,
+    topEmojis: sorted.slice(0, limit).map((item) => item.emoji),
+    totalCount,
+    distinctCount: sorted.length,
+    hasMine: myEmojis.length > 0,
+    myEmojis,
+    breakdownLabel: sorted.map((item) => `${item.emoji} ${item.count}`).join(" · "),
+  };
 }
 
 /**
@@ -296,6 +444,8 @@ export interface PopoverLayout {
 
 export const REACTION_POPOVER_WIDTH = 312;
 export const REACTION_POPOVER_HEIGHT = 340;
+export const REACTION_DETAIL_POPOVER_WIDTH = 304;
+export const REACTION_DETAIL_POPOVER_HEIGHT = 320;
 
 /** Telegram-inspired hover dwell timings for the message quick-reaction pill. */
 export const HOVER_REACTION_SHOW_DELAY_MS = 250;
@@ -373,6 +523,62 @@ export function computeReactionPopoverPosition(
   const maxHeight = Math.max(180, Math.min(panelHeight, spaceBelow));
   const top = Math.max(margin, Math.min(anchor.bottom + gap, viewport.height - maxHeight - margin));
   return { left, top, width, maxHeight, placement: "below" };
+}
+
+export interface HoverReactionBarPlacement {
+  mode: "beside" | "above-corner" | "below-corner";
+  side: "left" | "right";
+  offsetPx: number;
+}
+
+/**
+ * Position the floating 7-emoji hover bar beside the bubble when horizontal space
+ * permits, and float it over the bubble's outer corner when the bubble is wide in a
+ * narrow pane so it never squeezes the bubble or clips outside the chat row.
+ */
+export function computeHoverReactionBarPlacement(params: {
+  isOutgoing: boolean;
+  rowWidth: number;
+  bubbleLeftInRow: number;
+  bubbleRightInRow: number;
+  bubbleTopInViewport: number;
+  pillWidth: number;
+  gap?: number;
+  minTopClearancePx?: number;
+}): HoverReactionBarPlacement {
+  const gap = params.gap ?? 8;
+  const minTopClearancePx = params.minTopClearancePx ?? 96;
+  const pillWidth = Math.max(0, params.pillWidth);
+
+  if (params.isOutgoing) {
+    const spaceLeft = params.bubbleLeftInRow - gap;
+    if (spaceLeft >= pillWidth) {
+      return {
+        mode: "beside",
+        side: "right",
+        offsetPx: Math.max(0, Math.round(params.rowWidth - params.bubbleLeftInRow + gap)),
+      };
+    }
+    return {
+      mode: params.bubbleTopInViewport >= minTopClearancePx ? "above-corner" : "below-corner",
+      side: "left",
+      offsetPx: 0,
+    };
+  }
+
+  const spaceRight = params.rowWidth - params.bubbleRightInRow - gap;
+  if (spaceRight >= pillWidth) {
+    return {
+      mode: "beside",
+      side: "left",
+      offsetPx: Math.max(0, Math.round(params.bubbleRightInRow + gap)),
+    };
+  }
+  return {
+    mode: params.bubbleTopInViewport >= minTopClearancePx ? "above-corner" : "below-corner",
+    side: "right",
+    offsetPx: 0,
+  };
 }
 
 export interface BubbleDoubleClickReplyParams {

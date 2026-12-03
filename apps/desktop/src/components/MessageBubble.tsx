@@ -48,7 +48,6 @@ import {
   Search,
   Trash2,
   User,
-  Users,
   Video,
   X,
   Zap,
@@ -112,6 +111,7 @@ import { tokenizeMentions, type MentionCandidate } from "../utils/mentions";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import {
   getDisplayBodyText,
+  normalizeReactionEmoji,
   normalizeReactions,
   splitTextLinks,
 } from "../utils/threadState";
@@ -119,18 +119,25 @@ import {
   EXTENDED_REACTION_EMOJIS,
   HOVER_REACTION_HIDE_DELAY_MS,
   HOVER_REACTION_SHOW_DELAY_MS,
+  MAX_DIRECT_HOVER_REACTIONS,
   PINNED_POPOVER_REACTIONS,
-  PRIMARY_HOVER_REACTIONS,
+  REACTION_DETAIL_POPOVER_HEIGHT,
+  REACTION_DETAIL_POPOVER_WIDTH,
   REACTION_POPOVER_HOVER_CLOSE_DELAY_MS,
   REACTION_POPOVER_HOVER_OPEN_DELAY_MS,
   ZALO_NATIVE_REACTION_EMOJIS,
+  computeHoverReactionBarPlacement,
   computeReactionPopoverPosition,
   exceededHoverDwellThreshold,
   filterReactionEmojis,
+  getDirectHoverReactions,
   loadRecentReactions,
   recordRecentReaction,
   shouldToggleCloseReactionPopoverOnClick,
   shouldTriggerBubbleDoubleClickReply,
+  subscribeRecentReactions,
+  summarizeBubbleReactions,
+  type HoverReactionBarPlacement,
   type PointLike,
   type PopoverLayout,
 } from "../utils/reactionPicker";
@@ -1298,11 +1305,22 @@ export const MessageBubble = memo(function MessageBubble({
   const [pickerPos, setPickerPos] = useState<PopoverLayout | null>(null);
   const [hoverActionsVisible, setHoverActionsVisible] = useState(false);
   const [reactionSearch, setReactionSearch] = useState("");
-  const [recentReactions, setRecentReactions] = useState<string[]>([]);
-  const [reactionWhoOpen, setReactionWhoOpen] = useState(false);
+  const [recentReactions, setRecentReactions] = useState<string[]>(() => loadRecentReactions());
+  const [reactionDetailPos, setReactionDetailPos] = useState<{
+    layout: PopoverLayout;
+    anchorTop: number;
+    viewportHeight: number;
+  } | null>(null);
   const [reactionWhoTab, setReactionWhoTab] = useState<string>("__all__");
+  const [hoverPillPlacement, setHoverPillPlacement] = useState<HoverReactionBarPlacement | null>(
+    null,
+  );
   const [expandedPollVoters, setExpandedPollVoters] = useState<Record<number, boolean>>({});
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const bubbleRef = useRef<HTMLDivElement | null>(null);
+  const hoverPillRef = useRef<HTMLDivElement | null>(null);
   const moreReactBtnRef = useRef<HTMLButtonElement | null>(null);
+  const reactionSummaryBtnRef = useRef<HTMLButtonElement | null>(null);
   const hoverShowTimerRef = useRef<number | null>(null);
   const hoverHideTimerRef = useRef<number | null>(null);
   const hoverOriginRef = useRef<PointLike | null>(null);
@@ -1330,8 +1348,16 @@ export const MessageBubble = memo(function MessageBubble({
   const hydratedPollIdsRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
+    setRecentReactions(loadRecentReactions());
+    return subscribeRecentReactions((next) => {
+      setRecentReactions(next);
+    });
+  }, []);
+
+  useEffect(() => {
     setPhoneCopied(false);
     setCopiedCodeIdx(null);
+    setReactionDetailPos(null);
     return () => {
       if (phoneCopiedTimerRef.current !== null) {
         window.clearTimeout(phoneCopiedTimerRef.current);
@@ -1622,7 +1648,7 @@ export const MessageBubble = memo(function MessageBubble({
           : "teza-image");
 
   useEffect(() => {
-    if (!menuPos && !pickerPos) return;
+    if (!menuPos && !pickerPos && !reactionDetailPos) return;
     const close = () => {
       if (popoverOpenTimerRef.current !== null) {
         window.clearTimeout(popoverOpenTimerRef.current);
@@ -1635,6 +1661,7 @@ export const MessageBubble = memo(function MessageBubble({
       popoverHoverOpenedAtRef.current = null;
       setMenuPos(null);
       setPickerPos(null);
+      setReactionDetailPos(null);
       setReactionSearch("");
       if (!rowHoveredRef.current && hoverVisibleRef.current) {
         setHoverActionsVisible(false);
@@ -1676,7 +1703,7 @@ export const MessageBubble = memo(function MessageBubble({
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("teza:close-msg-popups", onOtherPopup);
     };
-  }, [menuPos, pickerPos, msg.msg_id]);
+  }, [menuPos, pickerPos, reactionDetailPos, msg.msg_id]);
 
   const clearPopoverTimers = () => {
     if (popoverOpenTimerRef.current !== null) {
@@ -1709,6 +1736,7 @@ export const MessageBubble = memo(function MessageBubble({
     window.dispatchEvent(new CustomEvent("teza:close-msg-popups", { detail: msg.msg_id }));
     const rect = anchorEl.getBoundingClientRect();
     setMenuPos(null);
+    setReactionDetailPos(null);
     setRecentReactions(loadRecentReactions());
     setReactionSearch("");
     popoverHoverOpenedAtRef.current = viaHover ? Date.now() : null;
@@ -1718,6 +1746,23 @@ export const MessageBubble = memo(function MessageBubble({
         height: window.innerHeight,
       }),
     );
+  };
+
+  const openReactionDetail = (anchorEl: HTMLElement | null) => {
+    if (!anchorEl) return;
+    window.dispatchEvent(new CustomEvent("teza:close-msg-popups", { detail: msg.msg_id }));
+    setMenuPos(null);
+    closeReactionPopover();
+    setReactionWhoTab("__all__");
+    const rect = anchorEl.getBoundingClientRect();
+    const viewportHeight = window.innerHeight;
+    const layout = computeReactionPopoverPosition(
+      rect,
+      { width: window.innerWidth, height: viewportHeight },
+      REACTION_DETAIL_POPOVER_WIDTH,
+      REACTION_DETAIL_POPOVER_HEIGHT,
+    );
+    setReactionDetailPos({ layout, anchorTop: rect.top, viewportHeight });
   };
 
   const schedulePopoverOpen = (anchorEl: HTMLElement | null) => {
@@ -1760,6 +1805,25 @@ export const MessageBubble = memo(function MessageBubble({
     closeReactionPopover();
   };
 
+  const measureHoverPillPlacement = () => {
+    const rowEl = rowRef.current;
+    const bubbleEl = bubbleRef.current;
+    if (!rowEl || !bubbleEl) return;
+    const rowRect = rowEl.getBoundingClientRect();
+    const bubbleRect = bubbleEl.getBoundingClientRect();
+    const pillWidth = hoverPillRef.current?.offsetWidth || 228;
+    setHoverPillPlacement(
+      computeHoverReactionBarPlacement({
+        isOutgoing: msg.is_outgoing,
+        rowWidth: rowRect.width,
+        bubbleLeftInRow: bubbleRect.left - rowRect.left,
+        bubbleRightInRow: bubbleRect.right - rowRect.left,
+        bubbleTopInViewport: bubbleRect.top,
+        pillWidth,
+      }),
+    );
+  };
+
   const clearHoverTimers = () => {
     if (hoverShowTimerRef.current !== null) {
       window.clearTimeout(hoverShowTimerRef.current);
@@ -1784,6 +1848,7 @@ export const MessageBubble = memo(function MessageBubble({
     }
     hoverShowTimerRef.current = window.setTimeout(() => {
       hoverShowTimerRef.current = null;
+      measureHoverPillPlacement();
       setHoverActionsVisible(true);
     }, HOVER_REACTION_SHOW_DELAY_MS);
   };
@@ -1817,12 +1882,18 @@ export const MessageBubble = memo(function MessageBubble({
       hoverOriginRef.current = null;
       popoverHoverOpenedAtRef.current = null;
       setPickerPos(null);
+      setReactionDetailPos(null);
       setHoverActionsVisible(false);
     }
     return () => {
       clearHoverTimers();
     };
   }, [selectMode, msg.is_recalled, msg.send_status]);
+
+  const directHoverReactions = useMemo(
+    () => getDirectHoverReactions(recentReactions, MAX_DIRECT_HOVER_REACTIONS),
+    [recentReactions],
+  );
 
   const reactionSearchResults = useMemo(
     () => (pickerPos && reactionSearch.trim() ? filterReactionEmojis(reactionSearch) : []),
@@ -1906,7 +1977,61 @@ export const MessageBubble = memo(function MessageBubble({
         Boolean(translation.error) ||
         Boolean(translation.note)),
   );
-  const visibleReactions = normalizeReactions(msg.reactions);
+  const visibleReactions = useMemo(() => normalizeReactions(msg.reactions), [msg.reactions]);
+  const reactionSummary = useMemo(
+    () => summarizeBubbleReactions(visibleReactions, 3),
+    [visibleReactions],
+  );
+  const normalizedReactionActors = useMemo(() => {
+    const raw = msg.reaction_actors;
+    if (!raw || raw.length === 0) return [];
+    const merged = new Map<
+      string,
+      { actor_id: string; emoji: string; count: number; me: boolean; order: number }
+    >();
+    let order = 0;
+    for (const actor of raw) {
+      if (!actor || actor.count <= 0) continue;
+      const emoji = normalizeReactionEmoji(actor.emoji);
+      if (!emoji) continue;
+      const key = `${actor.actor_id}\u0000${emoji}`;
+      const isMe = Boolean(actor.me) || Boolean(currentUserId && actor.actor_id === currentUserId);
+      const existing = merged.get(key);
+      if (existing) {
+        existing.count += actor.count;
+        existing.me = existing.me || isMe;
+      } else {
+        merged.set(key, {
+          actor_id: actor.actor_id,
+          emoji,
+          count: actor.count,
+          me: isMe,
+          order: order++,
+        });
+      }
+    }
+    return [...merged.values()].sort((a, b) => {
+      if (a.me !== b.me) return a.me ? -1 : 1;
+      if (b.count !== a.count) return b.count - a.count;
+      return a.order - b.order;
+    });
+  }, [msg.reaction_actors, currentUserId]);
+
+  useEffect(() => {
+    if (!reactionDetailPos) return;
+    if (reactionSummary.totalCount === 0) {
+      setReactionDetailPos(null);
+      setReactionWhoTab("__all__");
+      return;
+    }
+    if (
+      reactionWhoTab !== "__all__" &&
+      !reactionSummary.sorted.some((item) => item.emoji === reactionWhoTab)
+    ) {
+      setReactionWhoTab("__all__");
+    }
+  }, [reactionDetailPos, reactionSummary, reactionWhoTab]);
+
   const canInteractReactions = !selectMode && !msg.is_recalled && !msg.send_status;
   const useInlineMeta = Boolean(
     renderedDisplayText &&
@@ -2081,8 +2206,32 @@ export const MessageBubble = memo(function MessageBubble({
 
   const isHoverPillVisible = Boolean(pickerPos) || hoverActionsVisible;
 
+  useEffect(() => {
+    if (!isHoverPillVisible) return;
+    measureHoverPillPlacement();
+  }, [isHoverPillVisible, reactionSummary.totalCount, msg.is_outgoing]);
+
+  const hoverPillPosStyle: CSSProperties = (() => {
+    if (!hoverPillPlacement) {
+      return msg.is_outgoing ? { left: 0, top: "50%" } : { right: 0, top: "50%" };
+    }
+    const horizontal: CSSProperties =
+      hoverPillPlacement.side === "left"
+        ? { left: `${hoverPillPlacement.offsetPx}px` }
+        : { right: `${hoverPillPlacement.offsetPx}px` };
+    if (hoverPillPlacement.mode === "beside") {
+      return { ...horizontal, top: "50%" };
+    }
+    if (hoverPillPlacement.mode === "above-corner") {
+      return { ...horizontal, bottom: "calc(100% - 4px)" };
+    }
+    return { ...horizontal, top: "calc(100% - 4px)" };
+  })();
+  const isHoverPillCenteredY = !hoverPillPlacement || hoverPillPlacement.mode === "beside";
+
   return (
     <div
+      ref={rowRef}
       id={`msg-${msg.msg_id}`}
       onClick={selectMode && !msg.send_status ? () => onToggleSelect?.(msg.msg_id) : undefined}
       onDoubleClick={handleRowDoubleClick}
@@ -2122,8 +2271,8 @@ export const MessageBubble = memo(function MessageBubble({
       }
       onWheel={canInteractReactions ? () => scheduleHoverHide(true) : undefined}
       className={`group relative flex ${msg.is_outgoing ? "justify-end" : "justify-start"} ${
-        selectMode ? "cursor-pointer rounded-xl px-1.5 py-0.5 transition" : ""
-      }`}
+        isHoverPillVisible ? "z-30" : ""
+      } ${selectMode ? "cursor-pointer rounded-xl px-1.5 py-0.5 transition" : ""}`}
       style={{
         marginTop: groupedWithPrev ? "var(--msg-gap-grouped)" : "var(--msg-gap-group)",
         ...(selectMode && selected ? { background: "var(--accent-soft)" } : undefined),
@@ -2166,9 +2315,11 @@ export const MessageBubble = memo(function MessageBubble({
         </div>
       )}
 
-      {/* Quick hover reaction pill (appears after 250ms pointer dwell; pointer-events-none while hidden) */}
+      {/* Quick hover reaction pill (up to 7 MRU reactions + More picker; never squeezes or clips beside wide bubbles) */}
       {!selectMode && !msg.is_recalled && !msg.send_status && (
         <div
+          ref={hoverPillRef}
+          data-testid="msg-hover-reactions"
           data-no-dblclick-reply="true"
           data-hover-visible={isHoverPillVisible ? "true" : "false"}
           onClick={(e) => e.stopPropagation()}
@@ -2179,33 +2330,41 @@ export const MessageBubble = memo(function MessageBubble({
               hoverHideTimerRef.current = null;
             }
           }}
-          onFocus={() => setHoverActionsVisible(true)}
+          onFocus={() => {
+            measureHoverPillPlacement();
+            setHoverActionsVisible(true);
+          }}
           onBlur={(e) => {
             if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
               scheduleHoverHide(false);
             }
           }}
-          className={`flex items-center gap-0.5 self-center rounded-full px-1 py-0.5 shadow-sm transition-all duration-150 ${
+          className={`teza-reaction-hover-bar absolute z-20 flex flex-nowrap items-center gap-0.5 whitespace-nowrap rounded-full px-1.5 py-0.5 shadow-md transition-[opacity,scale] duration-150 ${
+            isHoverPillCenteredY ? "-translate-y-1/2" : ""
+          } ${
             isHoverPillVisible
               ? "pointer-events-auto scale-100 opacity-100"
               : "pointer-events-none scale-95 opacity-0 focus-within:pointer-events-auto focus-within:scale-100 focus-within:opacity-100"
-          } ${msg.is_outgoing ? "order-1 mr-2" : "order-3 ml-2"}`}
+          }`}
           style={{
+            ...hoverPillPosStyle,
             background: "var(--bg-surface)",
             border: "1px solid var(--border-subtle)",
           }}
         >
-          {PRIMARY_HOVER_REACTIONS.map((emoji) => {
+          {directHoverReactions.map((emoji) => {
             const active = visibleReactions.some((r) => r.emoji === emoji && r.me);
             return (
               <button
                 key={emoji}
                 type="button"
+                data-testid="msg-hover-reaction-btn"
+                data-emoji={emoji}
                 aria-pressed={active}
                 aria-label={active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })}
                 title={active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })}
                 onClick={() => handlePickReaction(emoji)}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-full transition-transform duration-150 hover:scale-125 active:scale-95"
+                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-transform duration-150 hover:scale-125 active:scale-95"
                 style={
                   active
                     ? {
@@ -2219,6 +2378,11 @@ export const MessageBubble = memo(function MessageBubble({
               </button>
             );
           })}
+          <span
+            aria-hidden="true"
+            className="mx-0.5 h-3.5 w-px shrink-0 opacity-60"
+            style={{ background: "var(--border-subtle)" }}
+          />
           <button
             ref={moreReactBtnRef}
             type="button"
@@ -2247,7 +2411,7 @@ export const MessageBubble = memo(function MessageBubble({
               }
               openReactionPopover(e.currentTarget, false);
             }}
-            className="hover-surface inline-flex h-6 w-6 items-center justify-center rounded-full transition"
+            className="hover-surface inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition"
             style={{
               color: pickerPos ? "var(--accent)" : "var(--text-secondary)",
               background: pickerPos ? "var(--accent-soft)" : undefined,
@@ -2537,6 +2701,7 @@ export const MessageBubble = memo(function MessageBubble({
         )}
 
       <div
+        ref={bubbleRef}
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -2544,6 +2709,7 @@ export const MessageBubble = memo(function MessageBubble({
           clearPopoverTimers();
           popoverHoverOpenedAtRef.current = null;
           setPickerPos(null);
+          setReactionDetailPos(null);
           setReactionSearch("");
           const menuW = hasBlockStickerActions ? 256 : 210;
           const maxMenuH = Math.max(120, window.innerHeight - 16);
@@ -4206,155 +4372,410 @@ export const MessageBubble = memo(function MessageBubble({
           </span>
         ) : (
           <div className="mt-0.5 flex items-center justify-end gap-2">
-            {visibleReactions.length > 0 && (
-              <div className="relative mr-auto flex flex-wrap items-center gap-1">
-                {visibleReactions.map((r) => (
-                  <div
-                    key={r.emoji}
-                    className="inline-flex items-center overflow-hidden rounded-full text-[13px]"
-                    style={{
-                      background: r.me ? "var(--accent-soft)" : "var(--chip-bg)",
-                      border: r.me ? "1px solid var(--accent)" : "1px solid var(--chip-border)",
-                      color: r.me ? "var(--accent)" : undefined,
-                      fontWeight: r.me ? 600 : undefined,
-                    }}
-                  >
+            {reactionSummary.totalCount > 0 && (
+              <div
+                data-no-dblclick-reply="true"
+                className="relative mr-auto flex items-center gap-1"
+              >
+                <button
+                  ref={reactionSummaryBtnRef}
+                  type="button"
+                  data-testid="msg-reaction-summary-pill"
+                  aria-haspopup="dialog"
+                  aria-expanded={Boolean(reactionDetailPos)}
+                  aria-label={`${t("reactionWhoTitle", { count: reactionSummary.totalCount })}: ${reactionSummary.breakdownLabel}`}
+                  title={reactionSummary.breakdownLabel}
+                  onClick={(e) => {
+                    if (selectMode) return;
+                    e.stopPropagation();
+                    if (reactionDetailPos) {
+                      setReactionDetailPos(null);
+                    } else {
+                      openReactionDetail(e.currentTarget);
+                    }
+                  }}
+                  className="teza-reaction-summary-pill inline-flex items-center gap-1.5 rounded-full px-1.5 py-0.5 text-[12px] shadow-xs transition duration-150 hover:brightness-105 active:scale-95"
+                  style={
+                    reactionSummary.hasMine
+                      ? {
+                          background: "var(--accent-soft)",
+                          border: "1px solid var(--accent)",
+                          color: "var(--accent)",
+                        }
+                      : {
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--chip-border)",
+                          color: "var(--text-primary)",
+                        }
+                  }
+                >
+                  <span className="flex items-center -space-x-1">
+                    {reactionSummary.topEmojis.map((emoji, idx) => (
+                      <span
+                        key={emoji}
+                        className="teza-reaction-stack-icon inline-flex h-[18px] w-[18px] items-center justify-center rounded-full"
+                        style={{
+                          zIndex: reactionSummary.topEmojis.length - idx,
+                          background: "var(--bg-elevated)",
+                          boxShadow: "0 0 0 1.5px var(--bg-surface)",
+                        }}
+                      >
+                        <EmojiGlyph emoji={emoji} size={13} animated={false} />
+                      </span>
+                    ))}
+                  </span>
+                  <span className="pr-1 font-semibold leading-none tabular-nums">
+                    {reactionSummary.totalCount}
+                  </span>
+                </button>
+                {reactionSummary.hasMine &&
+                  reactionSummary.myEmojis.length > 0 &&
+                  onTapReaction &&
+                  canInteractReactions && (
                     <button
                       type="button"
-                      disabled={!canInteractReactions}
-                      aria-pressed={r.me}
-                      title={
-                        r.me
-                          ? t("reactToggleRemoveTitle")
-                          : t("reactWithTitle", { emoji: r.emoji })
-                      }
+                      data-testid="msg-reaction-quick-tap-btn"
+                      title={t("reactionTapPlusOneTitle", {
+                        emoji: reactionSummary.myEmojis[0],
+                      })}
+                      aria-label={t("reactionTapPlusOneTitle", {
+                        emoji: reactionSummary.myEmojis[0],
+                      })}
                       onClick={(e) => {
                         e.stopPropagation();
-                        if (!canInteractReactions) return;
-                        onReact(msg, r.emoji);
+                        const primaryEmoji = reactionSummary.myEmojis[0];
+                        recordRecentReaction(primaryEmoji);
+                        onTapReaction(msg, primaryEmoji);
                       }}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 transition hover:opacity-85 disabled:cursor-default disabled:hover:opacity-100"
+                      className={`inline-flex h-[22px] items-center gap-0.5 rounded-full px-1.5 text-[10.5px] font-bold leading-none tabular-nums transition duration-150 hover:brightness-110 active:scale-95 ${
+                        isHoverPillVisible || Boolean(reactionDetailPos)
+                          ? "opacity-100"
+                          : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                      }`}
+                      style={{
+                        background: "var(--accent-soft)",
+                        border: "1px solid var(--accent)",
+                        color: "var(--accent)",
+                      }}
                     >
-                      <EmojiGlyph emoji={r.emoji} size={16} animated={false} />
-                      <span>{r.count}</span>
+                      <Plus className="h-2.5 w-2.5" />
+                      <span>1</span>
                     </button>
-                    {r.me && onTapReaction && canInteractReactions && (
-                      <button
-                        type="button"
-                        title={t("reactionTapHint")}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onTapReaction(msg, r.emoji);
-                        }}
-                        className="border-l px-1.5 py-0.5 text-[11px] font-bold transition hover:bg-black/10"
-                        style={{ borderColor: "var(--accent)" }}
-                      >
-                        +
-                      </button>
-                    )}
-                  </div>
-                ))}
-                {msg.reaction_actors && msg.reaction_actors.length > 0 && (
-                  <button
-                    type="button"
-                    title={t("reactionWhoTitle", {
-                      count: visibleReactions.reduce((sum, item) => sum + item.count, 0),
-                    })}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setReactionWhoTab("__all__");
-                      setReactionWhoOpen((prev) => !prev);
-                    }}
-                    className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[11px] opacity-75 transition hover:opacity-100"
-                    style={{
-                      background: "var(--chip-bg)",
-                      border: "1px solid var(--chip-border)",
-                      color: "var(--text-secondary)",
-                    }}
-                  >
-                    <Users className="h-3 w-3" />
-                  </button>
-                )}
-                {reactionWhoOpen && msg.reaction_actors && msg.reaction_actors.length > 0 && (
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    className="absolute bottom-full left-0 z-30 mb-1.5 w-60 rounded-xl p-2.5 text-left shadow-xl"
-                    style={{
-                      background: "var(--bg-sidebar)",
-                      border: "1px solid var(--border-subtle)",
-                      color: "var(--text-primary)",
-                    }}
-                  >
-                    <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-semibold">
-                      <span>
-                        {t("reactionWhoTitle", {
-                          count: visibleReactions.reduce((sum, item) => sum + item.count, 0),
-                        })}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setReactionWhoOpen(false)}
-                        className="rounded p-0.5 opacity-70 hover:opacity-100"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                    <div className="mb-2 flex flex-wrap gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setReactionWhoTab("__all__")}
-                        className="rounded-full px-2 py-0.5 text-[11px] font-medium"
-                        style={{
-                          background:
-                            reactionWhoTab === "__all__" ? "var(--accent-soft)" : "var(--chip-bg)",
-                          color: reactionWhoTab === "__all__" ? "var(--accent)" : undefined,
-                        }}
-                      >
-                        {t("reactionAllTab")}
-                      </button>
-                      {visibleReactions.map((vr) => (
-                        <button
-                          key={vr.emoji}
-                          type="button"
-                          onClick={() => setReactionWhoTab(vr.emoji)}
-                          className="inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px]"
+                  )}
+                {reactionDetailPos &&
+                  typeof document !== "undefined" &&
+                  createPortal(
+                    (() => {
+                      const { layout, anchorTop, viewportHeight } = reactionDetailPos;
+                      const bottomPx =
+                        layout.placement === "above"
+                          ? Math.max(12, Math.round(viewportHeight - anchorTop + 8))
+                          : undefined;
+                      const effectiveMaxHeight =
+                        layout.placement === "above" && bottomPx !== undefined
+                          ? Math.min(layout.maxHeight, Math.max(120, viewportHeight - bottomPx - 12))
+                          : layout.maxHeight;
+                      const filteredActors = normalizedReactionActors.filter(
+                        (a) => reactionWhoTab === "__all__" || a.emoji === reactionWhoTab,
+                      );
+                      const fallbackSummaryRows = reactionSummary.sorted.filter(
+                        (vr) => reactionWhoTab === "__all__" || vr.emoji === reactionWhoTab,
+                      );
+                      return (
+                        <div
+                          data-teza-floating-popup="true"
+                          data-testid="reaction-detail-popover"
+                          role="dialog"
+                          aria-label={t("reactionWhoTitle", { count: reactionSummary.totalCount })}
+                          onClick={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          className="teza-anim-pop teza-reaction-detail-popover fixed z-[80] flex flex-col overflow-hidden rounded-2xl shadow-2xl"
                           style={{
-                            background:
-                              reactionWhoTab === vr.emoji ? "var(--accent-soft)" : "var(--chip-bg)",
-                            color: reactionWhoTab === vr.emoji ? "var(--accent)" : undefined,
+                            left: `${layout.left}px`,
+                            top: layout.placement === "below" ? `${layout.top}px` : "auto",
+                            bottom: bottomPx !== undefined ? `${bottomPx}px` : undefined,
+                            width: `${layout.width}px`,
+                            maxHeight: `${effectiveMaxHeight}px`,
+                            background: "var(--bg-panel-solid)",
+                            border: "1px solid var(--border-subtle)",
+                            color: "var(--text-primary)",
                           }}
                         >
-                          <EmojiGlyph emoji={vr.emoji} size={13} animated={false} />
-                          <span>{vr.count}</span>
-                        </button>
-                      ))}
-                    </div>
-                    <div className="max-h-40 space-y-1 overflow-y-auto text-[12px]">
-                      {msg.reaction_actors
-                        .filter(
-                          (a) => reactionWhoTab === "__all__" || a.emoji === reactionWhoTab,
-                        )
-                        .map((a, idx) => {
-                          const actorLabel = a.me
-                            ? t("youLabel")
-                            : mentionMembers.find((m) => m.id === a.actor_id)?.name || a.actor_id;
-                          return (
-                            <div
-                              key={`${a.actor_id}-${a.emoji}-${idx}`}
-                              className="flex items-center justify-between gap-2 rounded-lg px-1.5 py-1"
-                              style={{ background: "var(--card-bg)" }}
+                          <div
+                            className="flex items-center justify-between gap-2 border-b px-3 py-2"
+                            style={{ borderColor: "var(--border-subtle)" }}
+                          >
+                            <span className="text-[12.5px] font-semibold">
+                              {t("reactionWhoTitle", { count: reactionSummary.totalCount })}
+                            </span>
+                            <button
+                              type="button"
+                              data-testid="reaction-detail-close-btn"
+                              aria-label={t("close")}
+                              onClick={() => setReactionDetailPos(null)}
+                              className="hover-surface inline-flex h-6 w-6 items-center justify-center rounded-full opacity-75 transition hover:opacity-100"
+                              style={{ color: "var(--text-secondary)" }}
                             >
-                              <span className="truncate font-medium">{actorLabel}</span>
-                              <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] tabular-nums">
-                                <EmojiGlyph emoji={a.emoji} size={14} animated={false} />
-                                {a.count > 1 && <span>×{a.count}</span>}
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                          <div
+                            role="tablist"
+                            className="scrollbar-none flex items-center gap-1 overflow-x-auto border-b px-2.5 py-1.5"
+                            style={{ borderColor: "var(--border-subtle)" }}
+                          >
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={reactionWhoTab === "__all__"}
+                              onClick={() => setReactionWhoTab("__all__")}
+                              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-[11.5px] font-medium tabular-nums transition"
+                              style={
+                                reactionWhoTab === "__all__"
+                                  ? {
+                                      background: "var(--accent-soft)",
+                                      color: "var(--accent)",
+                                      boxShadow: "inset 0 0 0 1px var(--accent)",
+                                    }
+                                  : {
+                                      background: "var(--chip-bg)",
+                                      color: "var(--text-secondary)",
+                                    }
+                              }
+                            >
+                              <span>{t("reactionAllTab")}</span>
+                              <span className="font-semibold">
+                                ({reactionSummary.totalCount})
                               </span>
-                            </div>
-                          );
-                        })}
-                    </div>
-                  </div>
-                )}
+                            </button>
+                            {reactionSummary.sorted.map((vr) => {
+                              const activeTab = reactionWhoTab === vr.emoji;
+                              return (
+                                <button
+                                  key={vr.emoji}
+                                  type="button"
+                                  role="tab"
+                                  aria-selected={activeTab}
+                                  onClick={() => setReactionWhoTab(vr.emoji)}
+                                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-1 text-[11.5px] tabular-nums transition"
+                                  style={
+                                    activeTab
+                                      ? {
+                                          background: "var(--accent-soft)",
+                                          color: "var(--accent)",
+                                          boxShadow: "inset 0 0 0 1px var(--accent)",
+                                        }
+                                      : {
+                                          background: "var(--chip-bg)",
+                                          color: "var(--text-primary)",
+                                        }
+                                  }
+                                >
+                                  <EmojiGlyph emoji={vr.emoji} size={14} animated={false} />
+                                  <span className="font-semibold">{vr.count}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="min-h-0 flex-1 space-y-1 overflow-y-auto px-2 py-2 text-[12.5px]">
+                            {filteredActors.length > 0
+                              ? filteredActors.map((a) => {
+                                  const matchedContact = contactCardCandidates?.find(
+                                    (c) => c.userId === a.actor_id,
+                                  );
+                                  const actorLabel = a.me
+                                    ? t("youLabel")
+                                    : mentionMembers.find((m) => m.id === a.actor_id)?.name ||
+                                      matchedContact?.displayName ||
+                                      (a.actor_id === msg.sender_id && msg.sender_name
+                                        ? msg.sender_name
+                                        : a.actor_id);
+                                  const actorAvatar =
+                                    matchedContact?.avatar ||
+                                    (a.actor_id === msg.sender_id && senderAvatar
+                                      ? senderAvatar
+                                      : "");
+                                  return (
+                                    <div
+                                      key={`${a.actor_id}-${a.emoji}`}
+                                      className="flex items-center justify-between gap-2 rounded-xl px-2 py-1.5 transition"
+                                      style={{
+                                        background: a.me
+                                          ? "var(--accent-soft)"
+                                          : "var(--card-bg)",
+                                      }}
+                                    >
+                                      <div className="flex min-w-0 flex-1 items-center gap-2">
+                                        <ThreadAvatar
+                                          avatar={actorAvatar}
+                                          title={actorLabel}
+                                          kind="direct"
+                                          size="xs"
+                                        />
+                                        <span className="truncate font-medium">{actorLabel}</span>
+                                      </div>
+                                      <div className="flex shrink-0 items-center gap-1.5">
+                                        <span className="inline-flex items-center gap-1 text-[12px] tabular-nums">
+                                          <EmojiGlyph
+                                            emoji={a.emoji}
+                                            size={16}
+                                            animated={false}
+                                          />
+                                          {a.count > 1 && (
+                                            <span
+                                              className="font-semibold"
+                                              style={{ color: "var(--text-secondary)" }}
+                                            >
+                                              ×{a.count}
+                                            </span>
+                                          )}
+                                        </span>
+                                        {a.me && canInteractReactions && onTapReaction && (
+                                          <button
+                                            type="button"
+                                            data-testid="reaction-detail-tap-btn"
+                                            title={t("reactionTapPlusOneTitle", {
+                                              emoji: a.emoji,
+                                            })}
+                                            aria-label={t("reactionTapPlusOneTitle", {
+                                              emoji: a.emoji,
+                                            })}
+                                            onClick={() => {
+                                              recordRecentReaction(a.emoji);
+                                              onTapReaction(msg, a.emoji);
+                                            }}
+                                            className="inline-flex h-6 items-center justify-center rounded-full px-1.5 text-[11px] font-bold tabular-nums transition hover:brightness-110 active:scale-95"
+                                            style={{
+                                              background: "var(--bg-surface)",
+                                              color: "var(--accent)",
+                                              border: "1px solid var(--accent)",
+                                            }}
+                                          >
+                                            +1
+                                          </button>
+                                        )}
+                                        {a.me && canInteractReactions && (
+                                          <button
+                                            type="button"
+                                            data-testid="reaction-detail-remove-btn"
+                                            title={t("reactionRemoveMineLabel")}
+                                            aria-label={t("reactionRemoveMineLabel")}
+                                            onClick={() => onReact(msg, a.emoji)}
+                                            className="hover-surface inline-flex h-6 w-6 items-center justify-center rounded-full transition active:scale-95"
+                                            style={{
+                                              background: "var(--bg-surface)",
+                                              color: "var(--text-secondary)",
+                                              border: "1px solid var(--border-subtle)",
+                                            }}
+                                          >
+                                            <X className="h-3 w-3" />
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })
+                              : fallbackSummaryRows.map((vr) => (
+                                  <div
+                                    key={`fallback-${vr.emoji}`}
+                                    className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-2"
+                                    style={{
+                                      background: vr.me
+                                        ? "var(--accent-soft)"
+                                        : "var(--card-bg)",
+                                    }}
+                                  >
+                                    <div className="flex min-w-0 items-center gap-2">
+                                      <span
+                                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full"
+                                        style={{
+                                          background: "var(--bg-elevated)",
+                                          border: "1px solid var(--border-subtle)",
+                                        }}
+                                      >
+                                        <EmojiGlyph emoji={vr.emoji} size={17} animated={false} />
+                                      </span>
+                                      <div className="min-w-0">
+                                        <div className="truncate font-medium tabular-nums">
+                                          {t("reactionSummaryCountLabel", { count: vr.count })}
+                                        </div>
+                                        {vr.me && (
+                                          <div
+                                            className="text-[11px] font-medium"
+                                            style={{ color: "var(--accent)" }}
+                                          >
+                                            {t("youLabel")}
+                                          </div>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <div className="flex shrink-0 items-center gap-1.5">
+                                      {vr.me && canInteractReactions && onTapReaction && (
+                                        <button
+                                          type="button"
+                                          data-testid="reaction-detail-tap-btn"
+                                          title={t("reactionTapPlusOneTitle", {
+                                            emoji: vr.emoji,
+                                          })}
+                                          aria-label={t("reactionTapPlusOneTitle", {
+                                            emoji: vr.emoji,
+                                          })}
+                                          onClick={() => {
+                                            recordRecentReaction(vr.emoji);
+                                            onTapReaction(msg, vr.emoji);
+                                          }}
+                                          className="inline-flex h-6 items-center justify-center rounded-full px-1.5 text-[11px] font-bold tabular-nums transition hover:brightness-110 active:scale-95"
+                                          style={{
+                                            background: "var(--bg-surface)",
+                                            color: "var(--accent)",
+                                            border: "1px solid var(--accent)",
+                                          }}
+                                        >
+                                          +1
+                                        </button>
+                                      )}
+                                      {vr.me && canInteractReactions && (
+                                        <button
+                                          type="button"
+                                          data-testid="reaction-detail-remove-btn"
+                                          title={t("reactionRemoveMineLabel")}
+                                          aria-label={t("reactionRemoveMineLabel")}
+                                          onClick={() => onReact(msg, vr.emoji)}
+                                          className="hover-surface inline-flex h-6 w-6 items-center justify-center rounded-full transition active:scale-95"
+                                          style={{
+                                            background: "var(--bg-surface)",
+                                            color: "var(--text-secondary)",
+                                            border: "1px solid var(--border-subtle)",
+                                          }}
+                                        >
+                                          <X className="h-3 w-3" />
+                                        </button>
+                                      )}
+                                      {!vr.me && canInteractReactions && (
+                                        <button
+                                          type="button"
+                                          title={t("reactWithTitle", { emoji: vr.emoji })}
+                                          aria-label={t("reactWithTitle", { emoji: vr.emoji })}
+                                          onClick={() => handlePickReaction(vr.emoji)}
+                                          className="hover-surface inline-flex h-6 w-6 items-center justify-center rounded-full transition active:scale-95"
+                                          style={{
+                                            background: "var(--bg-surface)",
+                                            color: "var(--text-secondary)",
+                                            border: "1px solid var(--border-subtle)",
+                                          }}
+                                        >
+                                          <Plus className="h-3 w-3" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                ))}
+                          </div>
+                        </div>
+                      );
+                    })(),
+                    document.body,
+                  )}
               </div>
             )}
             {replaceWithTranslation && translation?.loading && (

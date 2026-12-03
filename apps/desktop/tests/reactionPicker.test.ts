@@ -1,25 +1,33 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  DEFAULT_DIRECT_HOVER_REACTIONS,
   EXTENDED_REACTION_EMOJIS,
   HOVER_REACTION_HIDE_DELAY_MS,
   HOVER_REACTION_MOVE_RESET_PX,
   HOVER_REACTION_SHOW_DELAY_MS,
+  MAX_DIRECT_HOVER_REACTIONS,
   MAX_RECENT_REACTIONS,
   PINNED_POPOVER_REACTIONS,
   PRIMARY_HOVER_REACTIONS,
+  REACTION_DETAIL_POPOVER_HEIGHT,
+  REACTION_DETAIL_POPOVER_WIDTH,
   REACTION_POPOVER_CLICK_GUARD_MS,
   REACTION_POPOVER_HOVER_CLOSE_DELAY_MS,
   REACTION_POPOVER_HOVER_OPEN_DELAY_MS,
   RECENT_REACTIONS_STORAGE_KEY,
   ZALO_NATIVE_REACTION_EMOJIS,
+  computeHoverReactionBarPlacement,
   computeReactionPopoverPosition,
   exceededHoverDwellThreshold,
   filterReactionEmojis,
+  getDirectHoverReactions,
   loadRecentReactions,
   recordRecentReaction,
   shouldToggleCloseReactionPopoverOnClick,
   shouldTriggerBubbleDoubleClickReply,
+  subscribeRecentReactions,
+  summarizeBubbleReactions,
   type ReactionStorageLike,
 } from "../src/utils/reactionPicker.ts";
 
@@ -223,4 +231,213 @@ test("hover-opened reaction popover timings and click guard prevent accidental i
   assert.equal(shouldToggleCloseReactionPopoverOnClick(true, 1000, 1349), false);
   // Once past the guard window, clicking toggles it closed cleanly.
   assert.equal(shouldToggleCloseReactionPopoverOnClick(true, 1000, 1350), true);
+});
+
+test("getDirectHoverReactions returns 7 classic Zalo defaults, prioritizes normalized MRU reactions, deduplicates, and caps at MAX_DIRECT_HOVER_REACTIONS", () => {
+  assert.equal(MAX_DIRECT_HOVER_REACTIONS, 7);
+  assert.deepEqual([...DEFAULT_DIRECT_HOVER_REACTIONS], [
+    "❤️",
+    "👍",
+    "😆",
+    "😮",
+    "😢",
+    "😠",
+    "🙏",
+  ]);
+
+  // Empty recent list backfills all 7 defaults in order.
+  assert.deepEqual(getDirectHoverReactions([]), [...DEFAULT_DIRECT_HOVER_REACTIONS]);
+
+  // MRU extended Unicode reactions lead, followed by remaining non-duplicate defaults.
+  assert.deepEqual(getDirectHoverReactions(["🔥", "🎉"]), [
+    "🔥",
+    "🎉",
+    "❤️",
+    "👍",
+    "😆",
+    "😮",
+    "😢",
+  ]);
+
+  // Zalo shortcodes normalize and deduplicate against Unicode emojis and defaults.
+  assert.deepEqual(
+    getDirectHoverReactions(["/-heart", "❤️", "🔥", "/-strong", "  ", "/-none", "🙏"]),
+    ["❤️", "🔥", "👍", "🙏", "😆", "😮", "😢"],
+  );
+
+  // More than 7 MRU reactions are capped strictly at 7.
+  const tenRecent = ["🔥", "🎉", "💯", "🚀", "🫶", "✨", "☕", "📌", "🏆", "🎯"];
+  assert.deepEqual(getDirectHoverReactions(tenRecent), [
+    "🔥",
+    "🎉",
+    "💯",
+    "🚀",
+    "🫶",
+    "✨",
+    "☕",
+  ]);
+  assert.equal(getDirectHoverReactions(tenRecent).length, MAX_DIRECT_HOVER_REACTIONS);
+
+  // Explicit maxCount overrides cap cleanly.
+  assert.deepEqual(getDirectHoverReactions(["🔥"], 3), ["🔥", "❤️", "👍"]);
+  assert.deepEqual(getDirectHoverReactions(["🔥"], 0), []);
+});
+
+test("subscribeRecentReactions live-syncs all mounted bubbles on default storage updates and isolates custom storage", () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const mockLocalStorage = makeMemoryStorage();
+  (globalThis as { window?: unknown }).window = { localStorage: mockLocalStorage };
+
+  const bubbleAUpdates: string[][] = [];
+  const bubbleBUpdates: string[][] = [];
+  const unsubA = subscribeRecentReactions((next) => bubbleAUpdates.push(next));
+  const unsubThrowing = subscribeRecentReactions(() => {
+    throw new Error("simulated listener error");
+  });
+  const unsubB = subscribeRecentReactions((next) => bubbleBUpdates.push(next));
+
+  try {
+    // Picking 🔥 on Message A immediately syncs Message B's 7-emoji hover bar.
+    const next1 = recordRecentReaction("🔥");
+    assert.deepEqual(next1, ["🔥"]);
+    assert.deepEqual(bubbleAUpdates, [["🔥"]]);
+    assert.deepEqual(bubbleBUpdates, [["🔥"]]);
+    assert.equal(getDirectHoverReactions(bubbleBUpdates[0])[0], "🔥");
+
+    const next2 = recordRecentReaction("/-heart");
+    assert.deepEqual(next2, ["❤️", "🔥"]);
+    assert.deepEqual(bubbleBUpdates[1], ["❤️", "🔥"]);
+    assert.deepEqual(loadRecentReactions(), ["❤️", "🔥"]);
+
+    // Invalid/empty emoji does not emit spurious notifications.
+    recordRecentReaction("/-none");
+    assert.equal(bubbleBUpdates.length, 2);
+
+    // Explicit custom storage does not broadcast to global UI listeners.
+    const isolatedStorage = makeMemoryStorage();
+    assert.deepEqual(recordRecentReaction("🚀", isolatedStorage), ["🚀"]);
+    assert.equal(bubbleBUpdates.length, 2);
+
+    // Unsubscribing stops future updates cleanly.
+    unsubB();
+    recordRecentReaction("🎉");
+    assert.equal(bubbleAUpdates.length, 3);
+    assert.equal(bubbleBUpdates.length, 2);
+  } finally {
+    unsubA();
+    unsubThrowing();
+    unsubB();
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+});
+
+test("summarizeBubbleReactions sorts by count desc with me tie-break, caps top 3 icons, totals counts, and builds breakdownLabel", () => {
+  assert.deepEqual(summarizeBubbleReactions([]), {
+    sorted: [],
+    topEmojis: [],
+    totalCount: 0,
+    distinctCount: 0,
+    hasMine: false,
+    myEmojis: [],
+    breakdownLabel: "",
+  });
+
+  const summary = summarizeBubbleReactions([
+    { emoji: "😆", count: 3, me: false },
+    { emoji: "👍", count: 4, me: false },
+    { emoji: "/-heart", count: 2, me: false },
+    { emoji: "❤️", count: 3, me: true },
+    { emoji: "🔥", count: 4, me: true },
+    { emoji: "😢", count: 1, me: false },
+  ]);
+
+  // ❤️ merged to 5 (me), 🔥 tied at 4 with 👍 so 🔥 (me) precedes 👍, then 😆 (3), 😢 (1).
+  assert.deepEqual(
+    summary.sorted.map((r) => [r.emoji, r.count, r.me]),
+    [
+      ["❤️", 5, true],
+      ["🔥", 4, true],
+      ["👍", 4, false],
+      ["😆", 3, false],
+      ["😢", 1, false],
+    ],
+  );
+  assert.deepEqual(summary.topEmojis, ["❤️", "🔥", "👍"]);
+  assert.equal(summary.totalCount, 17);
+  assert.equal(summary.distinctCount, 5);
+  assert.equal(summary.hasMine, true);
+  assert.deepEqual(summary.myEmojis, ["❤️", "🔥"]);
+  assert.equal(summary.breakdownLabel, "❤️ 5 · 🔥 4 · 👍 4 · 😆 3 · 😢 1");
+
+  // Simple 3-reaction breakdown matches Zalo PC hover tooltip format exactly.
+  const simple = summarizeBubbleReactions([
+    { emoji: "❤️", count: 5, me: false },
+    { emoji: "👍", count: 4, me: false },
+    { emoji: "😆", count: 3, me: false },
+  ]);
+  assert.equal(simple.hasMine, false);
+  assert.deepEqual(simple.myEmojis, []);
+  assert.equal(simple.totalCount, 12);
+  assert.equal(simple.breakdownLabel, "❤️ 5 · 👍 4 · 😆 3");
+});
+
+test("computeHoverReactionBarPlacement places 7-emoji bar beside short bubbles and over outer corner on wide bubbles without clipping", () => {
+  assert.equal(REACTION_DETAIL_POPOVER_WIDTH, 304);
+  assert.equal(REACTION_DETAIL_POPOVER_HEIGHT, 320);
+
+  // Incoming short bubble has plenty of right space -> beside on the right.
+  assert.deepEqual(
+    computeHoverReactionBarPlacement({
+      isOutgoing: false,
+      rowWidth: 800,
+      bubbleLeftInRow: 36,
+      bubbleRightInRow: 220,
+      bubbleTopInViewport: 300,
+      pillWidth: 224,
+    }),
+    { mode: "beside", side: "left", offsetPx: 228 },
+  );
+
+  // Incoming wide bubble leaves < pillWidth -> floats cleanly at right top corner without clipping.
+  assert.deepEqual(
+    computeHoverReactionBarPlacement({
+      isOutgoing: false,
+      rowWidth: 640,
+      bubbleLeftInRow: 36,
+      bubbleRightInRow: 500,
+      bubbleTopInViewport: 300,
+      pillWidth: 224,
+    }),
+    { mode: "above-corner", side: "right", offsetPx: 0 },
+  );
+
+  // Outgoing short bubble -> beside on the left.
+  assert.deepEqual(
+    computeHoverReactionBarPlacement({
+      isOutgoing: true,
+      rowWidth: 800,
+      bubbleLeftInRow: 600,
+      bubbleRightInRow: 800,
+      bubbleTopInViewport: 300,
+      pillWidth: 224,
+    }),
+    { mode: "beside", side: "right", offsetPx: 208 },
+  );
+
+  // Outgoing wide bubble near top of viewport -> flips to below-corner so it never clips under header.
+  assert.deepEqual(
+    computeHoverReactionBarPlacement({
+      isOutgoing: true,
+      rowWidth: 600,
+      bubbleLeftInRow: 168,
+      bubbleRightInRow: 600,
+      bubbleTopInViewport: 60,
+      pillWidth: 224,
+    }),
+    { mode: "below-corner", side: "left", offsetPx: 0 },
+  );
 });
