@@ -1047,42 +1047,80 @@ fn parse_hub_binding(val: &Value) -> Result<HubGroupBinding> {
         .ok_or_else(|| anyhow!("Hub binding thiếu manifest"))?;
     let manifest_json = serde_json::to_string(manifest_val)?;
     let manifest = MiniAppManifest::parse_and_validate(&manifest_json)?;
+
+    let app_id = val
+        .get("app_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Hub binding thiếu app_id"))?;
+    if app_id != manifest.id {
+        bail!(
+            "Hub binding có app_id '{}' không khớp manifest.id '{}'",
+            app_id,
+            manifest.id
+        );
+    }
+
+    let version = val
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Hub binding thiếu version"))?;
+    if version != manifest.version {
+        bail!(
+            "Hub binding có version '{}' không khớp manifest.version '{}'",
+            version,
+            manifest.version
+        );
+    }
+
+    let sha256 = val
+        .get("sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| anyhow!("Hub binding thiếu sha256"))?;
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Hub binding có sha256 không hợp lệ (phải là 64 ký tự hex)");
+    }
+
+    let status = val
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .ok_or_else(|| anyhow!("Hub binding thiếu status"))?;
+    if !matches!(status, "pending" | "approved" | "rejected") {
+        bail!("Hub binding có trạng thái status không hợp lệ: '{status}'");
+    }
+
+    let approved_by = val
+        .get("approved_by")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if status == "approved" && approved_by.is_empty() {
+        bail!("Hub binding ở trạng thái 'approved' bắt buộc phải có approved_by");
+    }
+
     Ok(HubGroupBinding {
         group_id: val
             .get("group_id")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        app_id: val
-            .get("app_id")
-            .and_then(Value::as_str)
-            .unwrap_or(&manifest.id)
-            .to_string(),
-        version: val
-            .get("version")
-            .and_then(Value::as_str)
-            .unwrap_or(&manifest.version)
-            .to_string(),
-        sha256: val
-            .get("sha256")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase(),
-        status: val
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("pending")
-            .to_string(),
+        app_id: app_id.to_string(),
+        version: version.to_string(),
+        sha256,
+        status: status.to_string(),
         submitted_by: val
             .get("submitted_by")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        approved_by: val
-            .get("approved_by")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+        approved_by,
         reject_reason: val
             .get("reject_reason")
             .and_then(Value::as_str)
@@ -1637,7 +1675,25 @@ mod tests {
         assert_eq!(status.auth_mode.as_deref(), Some("challenge"));
         assert_eq!(status.e2ee_required, Some(false));
 
-        // 2. Challenge-Response ownership verification
+        // 2. Challenge-Response ownership verification (owner & deputy flows using owner_uid = None)
+        let deputy_res: Value = raw_http
+            .post(format!("{hub_url}/v1/admin/users"))
+            .header("Authorization", format!("Bearer {bootstrap_token}"))
+            .json(&json!({ "uid": "u_deputy", "display_name": "Deputy Admin", "is_system_admin": false }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let deputy_token = deputy_res["token"].as_str().unwrap().to_string();
+        let deputy_client = HubClient::new(
+            &hub_url,
+            Some(HubBearerToken::new(deputy_token)),
+            RelayConfig::default(),
+        )
+        .unwrap();
+
         let ch = owner_client.start_challenge("g_hub_e2e").await.unwrap();
         assert!(
             ch.challenge_code.starts_with("TEZA-HUB-VERIFY-"),
@@ -1648,14 +1704,29 @@ mod tests {
             .verify_challenge(
                 "g_hub_e2e",
                 &ch.challenge_code,
-                Some("u_owner"),
-                &[],
+                None,
+                &["u_deputy".to_string()],
                 Some("msg_pin_1"),
             )
             .await
             .unwrap();
         assert!(ver.verified);
         assert_eq!(ver.verified_owner_uid, "u_owner");
+
+        // Deputy admin re-challenge & verify with `owner_uid = None` MUST succeed and preserve `verified_owner_uid = "u_owner"`.
+        let ch_dep = deputy_client.start_challenge("g_hub_e2e").await.unwrap();
+        let ver_dep = deputy_client
+            .verify_challenge(
+                "g_hub_e2e",
+                &ch_dep.challenge_code,
+                None,
+                &["u_deputy".to_string()],
+                Some("msg_pin_2"),
+            )
+            .await
+            .unwrap();
+        assert!(ver_dep.verified);
+        assert_eq!(ver_dep.verified_owner_uid, "u_owner");
 
         // Add u_member to g_hub_e2e membership
         let mem_put = raw_http
@@ -1843,5 +1914,75 @@ mod tests {
         ws_mgr.stop_all();
         hub.wait_for_shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_hub_binding_rejects_mismatched_ids_versions_invalid_sha_and_unknown_status() {
+        let valid_manifest = json!({
+            "schemaVersion": 1,
+            "id": "vn.teza.hub-binding-test",
+            "name": "Binding Test",
+            "version": "1.2.3",
+            "scope": "group",
+            "placements": ["side-panel"],
+            "entry": "index.html",
+            "permissions": ["theme:read", "group:db"],
+            "networkAllowlist": []
+        });
+        let valid_sha = "a".repeat(64);
+
+        let valid_json = json!({
+            "group_id": "g_1",
+            "app_id": "vn.teza.hub-binding-test",
+            "version": "1.2.3",
+            "sha256": valid_sha,
+            "status": "approved",
+            "submitted_by": "u_member",
+            "approved_by": "u_owner",
+            "manifest": valid_manifest,
+        });
+        let parsed = parse_hub_binding(&valid_json).unwrap();
+        assert_eq!(parsed.app_id, "vn.teza.hub-binding-test");
+        assert_eq!(parsed.version, "1.2.3");
+        assert_eq!(parsed.status, "approved");
+
+        // Mismatched app_id vs manifest.id -> Err
+        let mut bad_app = valid_json.clone();
+        bad_app["app_id"] = json!("vn.teza.other-app");
+        assert!(parse_hub_binding(&bad_app).is_err());
+
+        // Mismatched version vs manifest.version -> Err
+        let mut bad_ver = valid_json.clone();
+        bad_ver["version"] = json!("9.9.9");
+        assert!(parse_hub_binding(&bad_ver).is_err());
+
+        // Missing or invalid SHA-256 -> Err
+        let mut empty_sha = valid_json.clone();
+        empty_sha["sha256"] = json!("");
+        assert!(parse_hub_binding(&empty_sha).is_err());
+
+        let mut short_sha = valid_json.clone();
+        short_sha["sha256"] = json!("deadbeef");
+        assert!(parse_hub_binding(&short_sha).is_err());
+
+        let mut non_hex_sha = valid_json.clone();
+        non_hex_sha["sha256"] = json!("z".repeat(64));
+        assert!(parse_hub_binding(&non_hex_sha).is_err());
+
+        // Unknown / tampered status -> Err
+        let mut bad_status = valid_json.clone();
+        bad_status["status"] = json!("force_approved");
+        assert!(parse_hub_binding(&bad_status).is_err());
+
+        // Approved status with empty approved_by -> Err
+        let mut no_approver = valid_json.clone();
+        no_approver["approved_by"] = json!("");
+        assert!(parse_hub_binding(&no_approver).is_err());
+
+        // Pending status with empty approved_by -> Ok
+        let mut pending = valid_json.clone();
+        pending["status"] = json!("pending");
+        pending["approved_by"] = json!("");
+        assert_eq!(parse_hub_binding(&pending).unwrap().status, "pending");
     }
 }

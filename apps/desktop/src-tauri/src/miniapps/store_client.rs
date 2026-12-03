@@ -963,11 +963,20 @@ pub async fn download_and_verify_store_package(
         }
     }
 
+    // P0-1: NEVER forward a source's Hub Bearer token to a cross-origin download URL.
+    let scoped_bearer = match (
+        parse_http_url(&source.url).ok(),
+        parse_http_url(&item.download_url).ok(),
+    ) {
+        (Some(src_p), Some(dl_p)) if origin_key(&src_p) == origin_key(&dl_p) => bearer_token,
+        _ => None,
+    };
+
     let archive_bytes = fetch_store_bytes_hardened(
         &item.download_url,
         source.official,
         relay,
-        bearer_token,
+        scoped_bearer,
         MAX_PACKAGE_ARCHIVE_BYTES as usize,
         STORE_DOWNLOAD_TIMEOUT_SECS,
         opts,
@@ -1449,5 +1458,144 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn store_download_strips_bearer_token_on_cross_origin_url_and_keeps_same_origin() {
+        use std::sync::{Arc, Mutex};
+
+        let (manifest, zip_bytes, sha) = build_sample_app_zip(
+            "vn.teza.token-scope",
+            "1.0.0",
+            &["theme:read"],
+            &[],
+        );
+        let (pk_b64, sig_text) = create_test_minisign_pair_and_sign(&zip_bytes);
+
+        let origin_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = origin_a.local_addr().unwrap();
+        let origin_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = origin_b.local_addr().unwrap();
+        assert_ne!(addr_a.port(), addr_b.port());
+
+        let seen_auth_a: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_auth_b: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let spawn_pkg_server = |listener: TcpListener,
+                                pkg: Vec<u8>,
+                                seen: Arc<Mutex<Vec<Option<String>>>>| {
+            tokio::spawn(async move {
+                for _ in 0..4 {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let auth = req
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("authorization") {
+                                Some(v.trim().to_string())
+                            } else {
+                                None
+                            }
+                        });
+                    seen.lock().unwrap().push(auth);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        pkg.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(&pkg).await;
+                    let _ = s.shutdown().await;
+                }
+            })
+        };
+
+        let task_a = spawn_pkg_server(origin_a, zip_bytes.clone(), Arc::clone(&seen_auth_a));
+        let task_b = spawn_pkg_server(origin_b, zip_bytes.clone(), Arc::clone(&seen_auth_b));
+
+        let source = MiniAppStoreSourceDto {
+            id: "corp-hub".into(),
+            name: "Corp Hub".into(),
+            url: format!("http://127.0.0.1:{}/v1/store/registry.json", addr_a.port()),
+            public_key: pk_b64,
+            official: false,
+            enabled: true,
+        };
+        let opts = StoreFetchOptions {
+            allow_loopback_for_tests: true,
+        };
+        let secret_token = "hub_secret_bearer_token_do_not_leak";
+
+        let make_item = |download_url: String| MiniAppStoreCatalogItemDto {
+            source_id: source.id.clone(),
+            source_name: source.name.clone(),
+            official: false,
+            app_id: manifest.id.clone(),
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            author: manifest.author.clone(),
+            description: manifest.description.clone(),
+            category: "utility".into(),
+            scope: manifest.scope.as_str().into(),
+            placements: vec!["side-panel".into()],
+            permissions: vec!["theme:read".into()],
+            network_allowlist: Vec::new(),
+            sha256: sha.clone(),
+            download_url,
+            minisign_sig: sig_text.clone(),
+            signed: true,
+            published_at: 0,
+            installed_version: None,
+            update_available: false,
+            requires_permission_reapproval: false,
+            added_permissions: Vec::new(),
+            added_network_allowlist: Vec::new(),
+            is_builtin: false,
+            manifest: manifest.clone(),
+        };
+
+        // Cross-origin download (port B != source port A): MUST NOT send Authorization header!
+        let cross_origin_item = make_item(format!(
+            "http://127.0.0.1:{}/packages/vn.teza.token-scope/1.0.0.teza-app",
+            addr_b.port()
+        ));
+        let (packed_b, _) = download_and_verify_store_package(
+            &source,
+            &cross_origin_item,
+            &RelayConfig::default(),
+            Some(secret_token),
+            opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(packed_b.manifest.id, "vn.teza.token-scope");
+        assert_eq!(seen_auth_b.lock().unwrap().as_slice(), &[None]);
+
+        // Same-origin download (port A == source port A): forwards Authorization header safely.
+        let same_origin_item = make_item(format!(
+            "http://127.0.0.1:{}/v1/store/packages/vn.teza.token-scope/1.0.0.teza-app",
+            addr_a.port()
+        ));
+        let (packed_a, _) = download_and_verify_store_package(
+            &source,
+            &same_origin_item,
+            &RelayConfig::default(),
+            Some(secret_token),
+            opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(packed_a.manifest.id, "vn.teza.token-scope");
+        assert_eq!(
+            seen_auth_a.lock().unwrap().as_slice(),
+            &[Some(format!("Bearer {secret_token}"))]
+        );
+
+        task_a.abort();
+        task_b.abort();
     }
 }

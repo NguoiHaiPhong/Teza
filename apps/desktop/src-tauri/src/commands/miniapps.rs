@@ -932,10 +932,40 @@ fn build_install_list(store: &MessageStore) -> Result<Vec<MiniAppInstallDto>, St
     let mut out = Vec::new();
     for seed in cached_builtin_seeds() {
         let override_row = by_id.remove(&seed.app_id);
-        let (enabled, installed_at, updated_at) = match override_row {
-            Some(row) => (row.enabled, row.installed_at, row.updated_at),
-            None => (true, 0, 0),
-        };
+        if let Some(row) = override_row {
+            // Surface legitimate official non-builtin upgrades with their real version/sha256/manifest/source.
+            let upgraded_manifest = (row.source != "builtin")
+                .then(|| MiniAppManifest::parse_and_validate(&row.manifest_json).ok())
+                .flatten();
+            if let Some(manifest) = upgraded_manifest {
+                out.push(MiniAppInstallDto {
+                    app_id: row.app_id,
+                    version: row.version,
+                    sha256: row.sha256,
+                    scope: row.scope,
+                    source: row.source,
+                    manifest,
+                    enabled: row.enabled,
+                    installed_at: row.installed_at,
+                    updated_at: row.updated_at,
+                    is_builtin: false,
+                });
+                continue;
+            }
+            out.push(MiniAppInstallDto {
+                app_id: seed.app_id.clone(),
+                version: seed.version.clone(),
+                sha256: seed.sha256.clone(),
+                scope: seed.scope.clone(),
+                source: "builtin".to_string(),
+                manifest: seed.manifest.clone(),
+                enabled: row.enabled,
+                installed_at: row.installed_at,
+                updated_at: row.updated_at,
+                is_builtin: true,
+            });
+            continue;
+        }
         out.push(MiniAppInstallDto {
             app_id: seed.app_id.clone(),
             version: seed.version.clone(),
@@ -943,9 +973,9 @@ fn build_install_list(store: &MessageStore) -> Result<Vec<MiniAppInstallDto>, St
             scope: seed.scope.clone(),
             source: "builtin".to_string(),
             manifest: seed.manifest.clone(),
-            enabled,
-            installed_at,
-            updated_at,
+            enabled: true,
+            installed_at: 0,
+            updated_at: 0,
             is_builtin: true,
         });
     }
@@ -1070,59 +1100,60 @@ pub(crate) async fn miniapp_install_local(
     }))
 }
 
-#[tauri::command]
-pub(crate) async fn miniapp_uninstall(
-    state: State<'_, AppState>,
-    app_id: String,
-) -> Result<bool, String> {
-    let clean_id = app_id.trim().to_string();
-    validate_app_id(&clean_id).map_err(|e| e.to_string())?;
-    if get_builtin_miniapp(&clean_id).is_some() {
-        return Ok(false);
+fn ensure_builtin_override_allowed(
+    app_id: &str,
+    allow_builtin_override: bool,
+) -> Result<(), String> {
+    if get_builtin_miniapp(app_id).is_some() && !allow_builtin_override {
+        return Err(format!(
+            "Không thể ghi đè Mini App dựng sẵn '{app_id}'. Vui lòng đổi mã id trong manifest.json hoặc cài bản nâng cấp từ nguồn Teza Official Store."
+        ));
     }
-
-    state.miniapps.close_sessions_for_app(&clean_id);
-    let deleted = {
-        let store = state.store.lock().await;
-        store
-            .delete_miniapp_install(&clean_id, true)
-            .map_err(|e| e.to_string())?
-    };
-
-    let install_dir = state.miniapps.installed_app_dir(&clean_id)?;
-    let pkg_path = state.miniapps.personal_package_path(&clean_id)?;
-    let _ = tokio::task::spawn_blocking(move || {
-        if install_dir.exists() {
-            let _ = fs::remove_dir_all(&install_dir);
-        }
-        if pkg_path.exists() {
-            let _ = fs::remove_file(&pkg_path);
-        }
-    })
-    .await;
-
-    Ok(deleted)
+    Ok(())
 }
 
-#[tauri::command]
-pub(crate) async fn miniapp_set_enabled(
-    state: State<'_, AppState>,
-    app_id: String,
+fn uninstall_miniapp_record_in_store(
+    store: &MessageStore,
+    clean_id: &str,
+) -> Result<bool, String> {
+    let is_builtin = get_builtin_miniapp(clean_id).is_some();
+    if is_builtin {
+        let existing = store
+            .get_miniapp_install(clean_id)
+            .map_err(|e| e.to_string())?;
+        // Built-in seeds cannot be uninstalled, but a non-builtin upgrade override row CAN be uninstalled
+        // to roll back cleanly to the bundled built-in seed (preserving local KV data).
+        if !existing.is_some_and(|r| r.source != "builtin") {
+            return Ok(false);
+        }
+        return store
+            .delete_miniapp_install(clean_id, false)
+            .map_err(|e| e.to_string());
+    }
+    store
+        .delete_miniapp_install(clean_id, true)
+        .map_err(|e| e.to_string())
+}
+
+fn set_miniapp_enabled_in_store(
+    store: &MessageStore,
+    clean_id: &str,
     enabled: bool,
 ) -> Result<Option<MiniAppInstallDto>, String> {
-    let clean_id = app_id.trim().to_string();
-    validate_app_id(&clean_id).map_err(|e| e.to_string())?;
+    // Preserve any persisted non-builtin override row (e.g. signed official Store upgrade of a builtin ID).
+    let has_non_builtin_override = store
+        .get_miniapp_install(clean_id)
+        .map_err(|e| e.to_string())?
+        .is_some_and(|r| r.source != "builtin");
 
-    if !enabled {
-        state.miniapps.close_sessions_for_app(&clean_id);
-    }
-
-    let store = state.store.lock().await;
-    if let Some((manifest, sha256, manifest_json)) = find_builtin_seed(&clean_id) {
+    let builtin_seed = (!has_non_builtin_override)
+        .then(|| find_builtin_seed(clean_id))
+        .flatten();
+    if let Some((manifest, sha256, manifest_json)) = builtin_seed {
         let now = chrono_now_ms();
         let saved = store
             .upsert_miniapp_install(&MiniAppInstallRecord {
-                app_id: clean_id.clone(),
+                app_id: clean_id.to_string(),
                 version: manifest.version.clone(),
                 sha256,
                 scope: manifest.scope.as_str().to_string(),
@@ -1148,13 +1179,13 @@ pub(crate) async fn miniapp_set_enabled(
     }
 
     let existed = store
-        .set_miniapp_enabled(&clean_id, enabled)
+        .set_miniapp_enabled(clean_id, enabled)
         .map_err(|e| e.to_string())?;
     if !existed {
         return Ok(None);
     }
     let Some(row) = store
-        .get_miniapp_install(&clean_id)
+        .get_miniapp_install(clean_id)
         .map_err(|e| e.to_string())?
     else {
         return Ok(None);
@@ -1173,6 +1204,55 @@ pub(crate) async fn miniapp_set_enabled(
         updated_at: row.updated_at,
         is_builtin: false,
     }))
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_uninstall(
+    state: State<'_, AppState>,
+    app_id: String,
+) -> Result<bool, String> {
+    let clean_id = app_id.trim().to_string();
+    validate_app_id(&clean_id).map_err(|e| e.to_string())?;
+
+    let deleted = {
+        let store = state.store.lock().await;
+        uninstall_miniapp_record_in_store(&store, &clean_id)?
+    };
+    if !deleted {
+        return Ok(false);
+    }
+
+    state.miniapps.close_sessions_for_app(&clean_id);
+    let install_dir = state.miniapps.installed_app_dir(&clean_id)?;
+    let pkg_path = state.miniapps.personal_package_path(&clean_id)?;
+    let _ = tokio::task::spawn_blocking(move || {
+        if install_dir.exists() {
+            let _ = fs::remove_dir_all(&install_dir);
+        }
+        if pkg_path.exists() {
+            let _ = fs::remove_file(&pkg_path);
+        }
+    })
+    .await;
+
+    Ok(true)
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_set_enabled(
+    state: State<'_, AppState>,
+    app_id: String,
+    enabled: bool,
+) -> Result<Option<MiniAppInstallDto>, String> {
+    let clean_id = app_id.trim().to_string();
+    validate_app_id(&clean_id).map_err(|e| e.to_string())?;
+
+    if !enabled {
+        state.miniapps.close_sessions_for_app(&clean_id);
+    }
+
+    let store = state.store.lock().await;
+    set_miniapp_enabled_in_store(&store, &clean_id, enabled)
 }
 
 #[tauri::command]
@@ -4486,6 +4566,17 @@ pub(crate) async fn miniapp_store_install(
         .cloned()
         .ok_or_else(|| format!("Không tìm thấy nguồn Store đang bật '{clean_source_id}'."))?;
 
+    let clean_gid = target_group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    // P1-1: Non-official Store sources may NEVER override bundled built-in Mini App IDs on personal installs.
+    if clean_gid.is_none() {
+        ensure_builtin_override_allowed(&clean_app_id, source.official)?;
+    }
+
     let installed_manifests = {
         let store = state.store.lock().await;
         collect_installed_manifests(&store)
@@ -4513,12 +4604,21 @@ pub(crate) async fn miniapp_store_install(
             )
         })?;
 
-    let bearer_token = crate::miniapps::manifest::parse_http_url(&source.url)
-        .ok()
-        .and_then(|p| {
-            let key = format!("{}://{}:{}", p.scheme, p.host, p.effective_port());
+    // P0-1: Only pass a Hub Bearer token when the package download URL shares the exact origin of `source.url`.
+    let bearer_token = match (
+        crate::miniapps::manifest::parse_http_url(&source.url).ok(),
+        crate::miniapps::manifest::parse_http_url(&item.download_url).ok(),
+    ) {
+        (Some(src_p), Some(dl_p))
+            if src_p.scheme == dl_p.scheme
+                && src_p.host == dl_p.host
+                && src_p.effective_port() == dl_p.effective_port() =>
+        {
+            let key = format!("{}://{}:{}", src_p.scheme, src_p.host, src_p.effective_port());
             tokens_by_origin.get(&key).cloned()
-        });
+        }
+        _ => None,
+    };
 
     let (packed, archive_bytes) = download_and_verify_store_package(
         &source,
@@ -4530,12 +4630,11 @@ pub(crate) async fn miniapp_store_install(
     .await
     .map_err(|e| e.to_string())?;
 
+    if clean_gid.is_none() {
+        ensure_builtin_override_allowed(&packed.manifest.id, source.official)?;
+    }
+
     // Permission escalation check against existing personal install or existing approved group binding.
-    let clean_gid = target_group_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
     let existing_manifest: Option<MiniAppManifest> = if let Some(ref gid) = clean_gid {
         let store = state.store.lock().await;
         store
@@ -4689,13 +4788,10 @@ pub(crate) async fn miniapp_hub_verify_challenge(
     let relay = state.relay_cfg.lock().await.clone();
     let client = HubClient::from_data_dir(&state.paths.root, &hub_url, relay.clone())
         .map_err(|e| e.to_string())?;
-    let owner_uid = if !admins.creator_id.trim().is_empty() {
-        admins.creator_id.as_str()
-    } else {
-        my_uid.as_str()
-    };
+    // P1-2: Pass `owner_uid = None` so `teza-hub` binds `actor.uid` on initial owner verification
+    // and preserves `verified_owner_uid` on deputy admin re-verification (never 403 on UID mismatch).
     let result = client
-        .verify_challenge(&gid, &challenge_code, Some(owner_uid), &admins.admin_ids, None)
+        .verify_challenge(&gid, &challenge_code, None, &admins.admin_ids, None)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -4718,6 +4814,9 @@ pub(crate) async fn miniapp_create_from_files(
         tokio::task::spawn_blocking(move || validate_and_pack_template_files(&files))
             .await
             .map_err(|e| e.to_string())??;
+
+    // P1-1: Template builder MUST NOT forge or overwrite bundled built-in Mini App IDs.
+    ensure_builtin_override_allowed(&packed.manifest.id, false)?;
 
     install_or_submit_verified_package(
         &app,
@@ -5264,5 +5363,88 @@ mod tests {
             ensure_store_permission_escalation_approved(Some(&base), &escalated, Some(true))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn builtin_override_guard_and_lifecycle_prevent_hijack_and_preserve_official_upgrades() {
+        // P1-1: Built-in IDs are blocked for template/local/non-official Store, allowed ONLY for official Store.
+        assert!(ensure_builtin_override_allowed(BUILTIN_ID_THREAD_NOTES, false).is_err());
+        assert!(ensure_builtin_override_allowed(BUILTIN_ID_THREAD_NOTES, true).is_ok());
+        assert!(ensure_builtin_override_allowed("vn.teza.custom-app", false).is_ok());
+
+        let root = temp_dir("builtin-override-lifecycle");
+        let store = MessageStore::open(&root.join("history.db")).unwrap();
+
+        // Without any non-builtin override, uninstalling a built-in returns Ok(false).
+        assert!(!uninstall_miniapp_record_in_store(&store, BUILTIN_ID_THREAD_NOTES).unwrap());
+
+        // Simulate a legitimate signed official Store upgrade (v2.0.0) of a built-in ID.
+        let upgraded_manifest_json = format!(
+            r#"{{
+                "schemaVersion": 1,
+                "id": "{BUILTIN_ID_THREAD_NOTES}",
+                "name": "Ghi chú hội thoại Pro",
+                "version": "2.0.0",
+                "author": "Teza Official",
+                "description": "Upgraded official package",
+                "scope": "personal",
+                "placements": ["side-panel"],
+                "entry": "index.html",
+                "permissions": ["theme:read", "storage:local"],
+                "networkAllowlist": []
+            }}"#
+        );
+        let upgraded_sha = "b".repeat(64);
+        store
+            .upsert_miniapp_install(&MiniAppInstallRecord {
+                app_id: BUILTIN_ID_THREAD_NOTES.to_string(),
+                version: "2.0.0".to_string(),
+                sha256: upgraded_sha.clone(),
+                scope: "personal".to_string(),
+                source: "store".to_string(),
+                manifest_json: upgraded_manifest_json,
+                enabled: true,
+                installed_at: 5_000,
+                updated_at: 5_000,
+            })
+            .unwrap();
+
+        // 1. `build_install_list` MUST surface the real upgraded row (version 2.0.0, source "store", sha256, is_builtin = false).
+        let listed = build_install_list(&store).unwrap();
+        let entry = listed
+            .iter()
+            .find(|m| m.app_id == BUILTIN_ID_THREAD_NOTES)
+            .expect("thread-notes missing");
+        assert_eq!(entry.version, "2.0.0");
+        assert_eq!(entry.sha256, upgraded_sha);
+        assert_eq!(entry.source, "store");
+        assert!(!entry.is_builtin);
+        assert!(entry.enabled);
+
+        // 2. Toggling enabled via `set_miniapp_enabled_in_store` MUST preserve the upgrade instead of clobbering to built-in seed.
+        let disabled = set_miniapp_enabled_in_store(&store, BUILTIN_ID_THREAD_NOTES, false)
+            .unwrap()
+            .expect("expected dto");
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.version, "2.0.0");
+        assert_eq!(disabled.sha256, upgraded_sha);
+        assert_eq!(disabled.source, "store");
+        assert!(!disabled.is_builtin);
+
+        // 3. Uninstalling the override row MUST succeed and roll `build_install_list` cleanly back to the built-in seed.
+        assert!(uninstall_miniapp_record_in_store(&store, BUILTIN_ID_THREAD_NOTES).unwrap());
+        let after_rollback = build_install_list(&store).unwrap();
+        let rolled = after_rollback
+            .iter()
+            .find(|m| m.app_id == BUILTIN_ID_THREAD_NOTES)
+            .expect("thread-notes seed missing after rollback");
+        assert_eq!(rolled.source, "builtin");
+        assert!(rolled.is_builtin);
+        assert_ne!(rolled.sha256, upgraded_sha);
+
+        // Second uninstall on built-in seed returns Ok(false)
+        assert!(!uninstall_miniapp_record_in_store(&store, BUILTIN_ID_THREAD_NOTES).unwrap());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
