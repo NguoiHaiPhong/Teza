@@ -85,6 +85,7 @@ pub static BUILTIN_MINIAPPS: &[BuiltinMiniApp] = &[
         files: &[
             ("icon.svg", OVERTIME_ICON),
             ("index.html", OVERTIME_HTML),
+            ("style.css", OVERTIME_CSS),
             ("app.js", OVERTIME_JS),
         ],
     },
@@ -1282,16 +1283,16 @@ const BILL_SPLIT_JS: &str = r#"(function () {
 "#;
 
 // ============================================================================
-// 4. vn.teza.overtime-register — Đăng ký tăng ca (Group Mini App)
+// 4. vn.teza.overtime-register — Manpower Control Daily & Tăng ca (Group Mini App)
 // ============================================================================
 
 const OVERTIME_MANIFEST: &str = r#"{
   "schemaVersion": 1,
   "id": "vn.teza.overtime-register",
-  "name": "Đăng ký tăng ca",
-  "version": "1.0.0",
+  "name": "Đăng ký tăng ca (Manpower Daily)",
+  "version": "2.0.0",
   "author": "Teza Official",
-  "description": "Nhân viên đăng ký tăng ca theo ngày/ca và lý do; Trưởng/Phó nhóm duyệt, chốt sổ, xuất Excel CSV và gửi bảng tổng hợp vào nhóm.",
+  "description": "Cả nhóm cùng điền bảng kiểm soát nhân lực & tăng ca hằng ngày (Direct / Day / Night) và xuất đúng mẫu Excel Manpower control daily (.xlsx).",
   "scope": "group",
   "placements": ["side-panel", "full"],
   "entry": "index.html",
@@ -1309,137 +1310,543 @@ const OVERTIME_MANIFEST: &str = r#"{
 }"#;
 
 const OVERTIME_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="16" fill="#7C3AED"/>
-  <circle cx="32" cy="34" r="17" fill="#FFFFFF" fill-opacity="0.18" stroke="#FFFFFF" stroke-width="2.5"/>
-  <path d="M32 24v10l7 4" stroke="#FDE047" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M24 13h16" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+  <rect width="64" height="64" rx="16" fill="#1D6F42"/>
+  <rect x="13" y="15" width="38" height="34" rx="5" fill="#FFFFFF" fill-opacity="0.16" stroke="#FFFFFF" stroke-width="2.4"/>
+  <path d="M13 24h38M25 24v25M39 24v25M13 33h38M13 41h38" stroke="#FFFFFF" stroke-width="2" stroke-opacity="0.88"/>
+  <circle cx="46" cy="46" r="10" fill="#FDE047"/>
+  <path d="M46 41v5l3.5 2" stroke="#14532D" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>"##;
+
+const OVERTIME_CSS: &str = r#"/* Manpower Control Daily — Excel-faithful offline sheet styling */
+.mp-app {
+  max-width: 1080px;
+}
+
+.mp-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mp-date-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mp-date-input {
+  width: auto;
+  min-width: 142px;
+  padding: 5px 8px;
+}
+
+.mp-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mp-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--tz-radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.mp-meta-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 78px;
+}
+
+.mp-meta-input {
+  width: 84px;
+  padding: 5px 8px;
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.mp-sheet-surface {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--tz-radius);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mp-sheet-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.mp-top-table {
+  border-collapse: collapse;
+  font-family: Tahoma, "Segoe UI", system-ui, sans-serif;
+  font-size: 12.5px;
+  min-width: 310px;
+}
+
+.mp-top-table th,
+.mp-top-table td {
+  border: 1px solid var(--text-muted);
+  padding: 4px 10px;
+  text-align: center;
+  vertical-align: middle;
+  min-width: 74px;
+}
+
+.mp-top-table .mp-top-empty {
+  border: none;
+  background: transparent;
+}
+
+.mp-top-table .mp-top-label-left {
+  text-align: left;
+  font-weight: 600;
+}
+
+.mp-top-table .mp-top-dept {
+  font-weight: 700;
+}
+
+.mp-excel-table {
+  width: 100%;
+  min-width: 620px;
+  border-collapse: collapse;
+  font-family: Tahoma, "Segoe UI", system-ui, sans-serif;
+  font-size: 12.5px;
+  border: 2px solid var(--text-muted);
+}
+
+.mp-excel-table th,
+.mp-excel-table td {
+  border: 1px solid var(--border-subtle);
+  padding: 4px 6px;
+  vertical-align: middle;
+}
+
+.mp-excel-table thead th {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text-primary);
+  font-weight: 700;
+  text-align: center;
+}
+
+[data-theme="light"] .mp-excel-table thead th {
+  background: #f2f2f2;
+  border-color: #a6a6a6;
+}
+
+[data-theme="light"] .mp-excel-table {
+  border-color: #a6a6a6;
+}
+
+[data-theme="light"] .mp-excel-table td {
+  border-color: #a6a6a6;
+}
+
+.mp-col-sec {
+  width: 82px;
+  text-align: center;
+  font-weight: 600;
+}
+
+.mp-col-pos {
+  width: 118px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.mp-col-num {
+  width: 74px;
+  text-align: center;
+}
+
+.mp-col-remark {
+  min-width: 220px;
+  text-align: left;
+}
+
+.mp-sec-first {
+  border-top: 1px solid var(--text-muted);
+  border-bottom: none !important;
+}
+
+.mp-sec-mid {
+  border-top: none !important;
+  border-bottom: none !important;
+}
+
+.mp-sec-sub {
+  border-top: none !important;
+}
+
+.mp-row-subtotal td.mp-sub-cell {
+  background: rgba(96, 165, 250, 0.18);
+  font-weight: 700;
+}
+
+[data-theme="light"] .mp-row-subtotal td.mp-sub-cell {
+  background: #dce6f1;
+}
+
+.mp-row-gray td.mp-gray-cell {
+  background: rgba(148, 163, 184, 0.15);
+  font-weight: 600;
+}
+
+[data-theme="light"] .mp-row-gray td.mp-gray-cell {
+  background: #f2f2f2;
+}
+
+.mp-row-sum td {
+  border-bottom: 2px solid var(--text-muted);
+  font-weight: 700;
+}
+
+.mp-row-sum td.mp-gray-cell {
+  background: rgba(148, 163, 184, 0.2);
+}
+
+[data-theme="light"] .mp-row-sum td.mp-gray-cell {
+  background: #f2f2f2;
+}
+
+.mp-row-ratio td {
+  border: none !important;
+  padding-top: 6px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.mp-cell-input {
+  width: 100%;
+  min-width: 56px;
+  padding: 4px 5px;
+  text-align: center;
+  font-family: Tahoma, "Segoe UI", system-ui, sans-serif;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  outline: none;
+}
+
+.mp-cell-input:hover {
+  border-color: var(--border-subtle);
+}
+
+.mp-cell-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.mp-shift-input {
+  width: 52px;
+  padding: 2px 4px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.mp-remark-input {
+  width: 100%;
+  min-height: 26px;
+  padding: 4px 6px;
+  font-family: Tahoma, "Segoe UI", system-ui, sans-serif;
+  font-size: 12px;
+  line-height: 1.35;
+  resize: vertical;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  outline: none;
+  display: block;
+}
+
+.mp-remark-input:hover {
+  border-color: var(--border-subtle);
+}
+
+.mp-remark-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.mp-bal-neg {
+  color: #dc2626;
+  font-weight: 700;
+}
+
+[data-color-mode="dark"] .mp-bal-neg {
+  color: #f87171;
+}
+
+.mp-bal-ok {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.mp-editor-hint {
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.25;
+}
+
+.mp-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 2px 2px;
+  font-family: Tahoma, "Segoe UI", system-ui, sans-serif;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.mp-preview-strip {
+  padding: 8px 10px;
+  border-radius: var(--tz-radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.mp-activity-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--tz-radius-sm);
+  background: var(--bg-elevated);
+}
+
+.mp-activity-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.mp-activity-remark {
+  margin-top: 3px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  color: var(--text-secondary);
+}
+
+.mp-save-status {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+"#;
 
 const OVERTIME_HTML: &str = r#"<!doctype html>
 <html lang="vi">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Đăng ký tăng ca</title>
+  <title>Manpower Control Daily</title>
   <link rel="stylesheet" href="teza-app://_sdk/teza-ui.css" />
+  <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <main class="tz-app">
-    <div class="tz-header">
+  <main class="tz-app mp-app">
+    <header class="tz-header">
       <div>
-        <h1 class="tz-title">Đăng ký tăng ca</h1>
+        <h1 class="tz-title">Manpower Control Daily</h1>
         <p id="groupHeaderMeta" class="tz-subtitle">Đang tải thông tin nhóm...</p>
       </div>
-      <span id="roleBadge" class="tz-badge">Thành viên</span>
-    </div>
-
-    <div id="cutoffBanner" class="tz-card" hidden>
-      <div class="tz-row-between">
-        <span id="cutoffBannerText" class="tz-badge tz-badge-danger">Đã khóa chốt đăng ký</span>
-      </div>
-    </div>
-
-    <section class="tz-card tz-stack">
-      <span class="tz-label">Phiếu đăng ký tăng ca</span>
-      <div class="tz-grid-2">
-        <div class="tz-field">
-          <label class="tz-label" for="otDate">Ngày tăng ca</label>
-          <input id="otDate" class="tz-input" type="date" />
-        </div>
-        <div class="tz-field">
-          <label class="tz-label" for="otShift">Ca / Khung giờ</label>
-          <select id="otShift" class="tz-select">
-            <option value="17:30 - 19:30" data-hours="2">17:30 - 19:30 (2h)</option>
-            <option value="17:30 - 20:30" data-hours="3">17:30 - 20:30 (3h)</option>
-            <option value="Thứ 7 / CN (nửa ngày)" data-hours="4">Thứ 7 / CN nửa ngày (4h)</option>
-            <option value="Thứ 7 / CN (cả ngày)" data-hours="8">Thứ 7 / CN cả ngày (8h)</option>
-            <option value="Ca tùy chỉnh" data-hours="1.5">Ca tùy chỉnh</option>
-          </select>
-        </div>
-      </div>
-      <div class="tz-grid-2">
-        <div class="tz-field">
-          <label class="tz-label" for="otHours">Số giờ</label>
-          <input id="otHours" class="tz-input tz-num" type="number" min="0.5" max="16" step="0.5" value="2" />
-        </div>
-        <div class="tz-field">
-          <label class="tz-label" for="otReason">Nội dung công việc / Lý do</label>
-          <input id="otReason" class="tz-input" type="text" maxlength="200" placeholder="Ví dụ: Hoàn thiện báo cáo chốt tháng..." />
-        </div>
-      </div>
-      <button id="submitOtBtn" class="tz-btn tz-btn-primary" type="button">Gửi đăng ký tăng ca</button>
-    </section>
-
-    <section id="adminCutoffCard" class="tz-card tz-stack" hidden>
-      <div class="tz-row-between">
-        <span class="tz-label">Quản trị chốt sổ (Trưởng / Phó nhóm)</span>
-        <span id="lockStateBadge" class="tz-badge tz-badge-success">Đang mở đăng ký</span>
-      </div>
       <div class="tz-row">
-        <input id="cutoffNoteInput" class="tz-input tz-grow" type="text" maxlength="120" placeholder="Ví dụ: Chốt đăng ký lúc 16:30 hằng ngày" />
-        <button id="toggleLockBtn" class="tz-btn tz-btn-danger" type="button">Khóa chốt sổ</button>
+        <span id="saveStatus" class="mp-save-status">Đã đồng bộ</span>
+        <span class="tz-badge tz-badge-success">Cả nhóm cùng điền</span>
+      </div>
+    </header>
+
+    <section class="tz-card mp-toolbar">
+      <div class="mp-date-group">
+        <label class="tz-label" for="sheetDate">Ngày:</label>
+        <input id="sheetDate" class="tz-input mp-date-input" type="date" />
+        <button id="todayBtn" class="tz-btn tz-btn-sm" type="button">Hôm nay</button>
+        <span id="dateDisplayBadge" class="tz-badge tz-badge-info">--</span>
+      </div>
+      <div class="mp-actions">
+        <button id="exportXlsxBtn" class="tz-btn tz-btn-primary" type="button">Xuất Excel (.xlsx)</button>
+        <button id="exportCsvBtn" class="tz-btn" type="button">Xuất CSV</button>
+        <button id="postSummaryBtn" class="tz-btn" type="button">Gửi tóm tắt vào nhóm</button>
       </div>
     </section>
 
-    <section class="tz-grid-2">
-      <div class="tz-stat">
-        <div class="tz-stat-label">Tổng đơn</div>
-        <div id="statTotal" class="tz-stat-value">0</div>
-      </div>
-      <div class="tz-stat">
-        <div class="tz-stat-label">Chờ duyệt</div>
-        <div id="statPending" class="tz-stat-value">0</div>
-      </div>
-      <div class="tz-stat">
-        <div class="tz-stat-label">Đã duyệt</div>
-        <div id="statApproved" class="tz-stat-value">0</div>
-      </div>
-      <div class="tz-stat">
-        <div class="tz-stat-label">Tổng giờ đã duyệt</div>
-        <div id="statHours" class="tz-stat-value">0h</div>
-      </div>
-    </section>
+    <nav class="tz-tabs" role="tablist" aria-label="Chế độ nhập liệu">
+      <button id="tabSheetBtn" class="tz-tab is-active" type="button" role="tab" aria-selected="true">Bảng tổng hợp (Form Excel)</button>
+      <button id="tabQuickBtn" class="tz-tab" type="button" role="tab" aria-selected="false">Điền nhanh</button>
+    </nav>
 
-    <section class="tz-card tz-stack">
-      <div class="tz-row-between">
-        <span class="tz-label">Danh sách tăng ca nhóm</span>
-        <div class="tz-row">
-          <select id="filterMode" class="tz-select" style="width:auto">
-            <option value="month" selected>Theo tháng</option>
-            <option value="day">Theo ngày</option>
-            <option value="all">Tất cả</option>
-          </select>
-          <input id="filterMonth" class="tz-input" type="month" style="width:auto" />
-          <input id="filterDay" class="tz-input" type="date" style="width:auto" hidden />
-          <select id="filterStatus" class="tz-select" style="width:auto">
-            <option value="all">Mọi trạng thái</option>
-            <option value="pending">Chờ duyệt</option>
-            <option value="approved">Đã duyệt</option>
-            <option value="rejected">Từ chối</option>
-          </select>
+    <section id="panelSheet" class="mp-sheet-surface">
+      <div class="mp-meta-strip">
+        <div class="mp-meta-field">
+          <label class="tz-label" for="metaDept">Bộ phận</label>
+          <input id="metaDept" class="tz-input mp-meta-input" type="text" maxlength="24" value="WH" />
         </div>
+        <div class="mp-meta-field">
+          <label class="tz-label" for="metaDayShift">Ca Ngày</label>
+          <input id="metaDayShift" class="tz-input mp-meta-input" type="text" maxlength="12" value="B" />
+        </div>
+        <div class="mp-meta-field">
+          <label class="tz-label" for="metaNightShift">Ca Đêm</label>
+          <input id="metaNightShift" class="tz-input mp-meta-input" type="text" maxlength="12" value="A" />
+        </div>
+        <div class="mp-meta-field">
+          <label class="tz-label" for="metaVpNightOt">VP Night OT</label>
+          <input id="metaVpNightOt" class="tz-input mp-meta-input tz-num" type="number" min="0" step="1" value="0" />
+        </div>
+        <div class="tz-grow"></div>
+        <button id="refreshBtn" class="tz-btn tz-btn-sm" type="button">Làm mới dữ liệu</button>
       </div>
 
-      <div class="tz-table-wrap">
-        <table class="tz-table">
-          <thead>
+      <div class="mp-sheet-wrap">
+        <table class="mp-top-table" aria-label="Bảng tóm tắt đầu trang">
+          <tbody>
             <tr>
-              <th>Ngày</th>
-              <th>Nhân viên</th>
-              <th>Ca / Giờ</th>
-              <th>Lý do</th>
-              <th>Trạng thái</th>
-              <th>Thao tác</th>
+              <td class="mp-top-empty"></td>
+              <td class="mp-top-empty"></td>
+              <td id="topDateCell" colspan="2">--</td>
             </tr>
-          </thead>
-          <tbody id="otTableBody"></tbody>
+            <tr>
+              <td class="mp-top-empty"></td>
+              <td class="mp-top-empty"></td>
+              <td class="mp-top-label-left">Day</td>
+              <td class="mp-top-label-left">Night</td>
+            </tr>
+            <tr>
+              <td id="topDeptCell" class="mp-top-dept" rowspan="2">WH</td>
+              <td>Sản xuất</td>
+              <td id="topProdDayCell" class="tz-num">0</td>
+              <td id="topProdNightCell" class="tz-num">0</td>
+            </tr>
+            <tr>
+              <td>VP</td>
+              <td id="topVpDayCell" class="tz-num">0</td>
+              <td id="topVpNightCell" class="tz-num">0</td>
+            </tr>
+          </tbody>
         </table>
       </div>
-      <div id="otEmpty" class="tz-empty" hidden>Chưa có lượt đăng ký tăng ca nào trong khoảng lọc này.</div>
 
-      <div class="tz-row">
-        <button id="exportCsvBtn" class="tz-btn" type="button">Xuất Excel (CSV)</button>
-        <button id="postSummaryBtn" class="tz-btn tz-btn-primary tz-grow" type="button">Gửi tổng hợp vào nhóm</button>
+      <div class="mp-sheet-wrap">
+        <table class="mp-excel-table" aria-label="Manpower Control Daily">
+          <thead>
+            <tr>
+              <th id="hdrDeptCell" rowspan="2" colspan="2">WH</th>
+              <th id="hdrWeekdayCell" colspan="4">--</th>
+            </tr>
+            <tr>
+              <th class="mp-col-num">N Working</th>
+              <th class="mp-col-num">OT</th>
+              <th class="mp-col-num">Bal</th>
+              <th class="mp-col-remark">Remark</th>
+            </tr>
+          </thead>
+          <tbody id="excelTableBody"></tbody>
+        </table>
+      </div>
+
+      <div class="mp-legend">
+        <div>Annual leave : Permission leave</div>
+        <div>Bal : Lack of manpower compared to TO</div>
+        <div>Results : Actual number of employees absent</div>
+        <div>Unexpected : Not Permission leave</div>
+      </div>
+    </section>
+
+    <section id="panelQuick" class="tz-stack" hidden>
+      <div class="tz-card tz-stack">
+        <div class="tz-row-between">
+          <span class="tz-title">Điền nhanh nhân lực / OT</span>
+          <span id="quickDateTag" class="tz-badge">--</span>
+        </div>
+
+        <div class="tz-grid-2">
+          <div class="tz-field">
+            <label class="tz-label" for="quickDate">Ngày</label>
+            <input id="quickDate" class="tz-input" type="date" />
+          </div>
+          <div class="tz-field">
+            <label class="tz-label" for="quickSection">Khối / Ca</label>
+            <select id="quickSection" class="tz-select">
+              <option value="Direct">Direct (VP / Quản lý trực tiếp)</option>
+              <option value="Day">Day (Ca Ngày)</option>
+              <option value="Night">Night (Ca Đêm)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="tz-grid-2">
+          <div class="tz-field">
+            <label class="tz-label" for="quickPosition">Vị trí</label>
+            <select id="quickPosition" class="tz-select"></select>
+          </div>
+          <div class="tz-field">
+            <label class="tz-label" for="quickMode">Chế độ cập nhật</label>
+            <select id="quickMode" class="tz-select">
+              <option value="add">Cộng dồn vào dòng (+ thêm người &amp; nối ghi chú)</option>
+              <option value="overwrite">Ghi đè giá trị ô (đặt lại số tổng dòng)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="quickCurrentPreview" class="mp-preview-strip">
+          <span>Hiện tại: N Working = 0 • OT = 0 • Bal = 0</span>
+        </div>
+
+        <div class="tz-grid-2">
+          <div class="tz-field">
+            <label class="tz-label" for="quickNWorking">N Working</label>
+            <input id="quickNWorking" class="tz-input tz-num" type="number" min="0" step="1" value="1" />
+          </div>
+          <div class="tz-field">
+            <label class="tz-label" for="quickOt">OT</label>
+            <input id="quickOt" class="tz-input tz-num" type="number" min="0" step="1" value="1" />
+          </div>
+        </div>
+
+        <div class="tz-field">
+          <label class="tz-label" for="quickRemark">Remark (Ghi chú công việc, hỗ trợ nhiều dòng)</label>
+          <textarea id="quickRemark" class="tz-textarea" maxlength="1000" placeholder="Ví dụ:&#10;1. Receive MAT LG&#10;1. Prepare return MAT"></textarea>
+        </div>
+
+        <div class="tz-row">
+          <button id="quickSaveBtn" class="tz-btn tz-btn-primary tz-grow" type="button">Lưu vào bảng nhóm</button>
+          <button id="quickResetBtn" class="tz-btn" type="button">Xóa ô nhập</button>
+        </div>
+      </div>
+
+      <div class="tz-card tz-stack">
+        <div class="tz-row-between">
+          <span class="tz-label">Các dòng đã có dữ liệu trong ngày</span>
+          <span id="activityCountBadge" class="tz-badge">0 dòng</span>
+        </div>
+        <div id="activityList" class="tz-stack"></div>
+        <div id="activityEmpty" class="tz-empty">Chưa có ai nhập dữ liệu cho ngày này. Hãy điền ở trên hoặc nhập trực tiếp trên Bảng tổng hợp.</div>
       </div>
     </section>
   </main>
@@ -1451,6 +1858,33 @@ const OVERTIME_HTML: &str = r#"<!doctype html>
 const OVERTIME_JS: &str = r#"(function () {
   'use strict';
 
+  var COLLECTION = 'manpower_daily';
+  var MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  var WEEKDAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+  var ROW_DEFS = [
+    { key: 'direct_fse', section: 'Direct', position: 'FSE', excelRow: 9, isFirst: true },
+    { key: 'direct_tl', section: 'Direct', position: 'Team Leader', excelRow: 10 },
+    { key: 'direct_pl', section: 'Direct', position: 'Part Leader', excelRow: 11 },
+    { key: 'direct_staff', section: 'Direct', position: 'Staff', excelRow: 12 },
+
+    { key: 'day_sl', section: 'Day', position: 'Section Leader', excelRow: 14, isFirst: true },
+    { key: 'day_shl', section: 'Day', position: 'Shift Leader', excelRow: 15, shiftField: 'dayShiftCode' },
+    { key: 'day_driver', section: 'Day', position: 'Driver', excelRow: 16 },
+    { key: 'day_line_op', section: 'Day', position: 'Line OP', excelRow: 17 },
+    { key: 'day_support_op', section: 'Day', position: 'Support OP', excelRow: 18 },
+    { key: 'day_os', section: 'Day', position: 'OS', excelRow: 19 },
+
+    { key: 'night_sl', section: 'Night', position: 'Section Leader', excelRow: 21, isFirst: true },
+    { key: 'night_shl', section: 'Night', position: 'Shift Leader', excelRow: 22, shiftField: 'nightShiftCode' },
+    { key: 'night_driver', section: 'Night', position: 'Driver', excelRow: 23 },
+    { key: 'night_line_op', section: 'Night', position: 'Line OP', excelRow: 24 },
+    { key: 'night_support_op', section: 'Night', position: 'Support OP', excelRow: 25 },
+    { key: 'night_os', section: 'Night', position: 'OS', excelRow: 26 }
+  ];
+
+  var SECTIONS = ['Direct', 'Day', 'Night'];
+
   function todayIso() {
     var d = new Date();
     var m = String(d.getMonth() + 1).padStart(2, '0');
@@ -1458,389 +1892,1085 @@ const OVERTIME_JS: &str = r#"(function () {
     return d.getFullYear() + '-' + m + '-' + day;
   }
 
+  function parseIsoDateParts(iso) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || '').trim());
+    if (!m) return null;
+    var y = Number(m[1]);
+    var mo = Number(m[2]);
+    var da = Number(m[3]);
+    var dt = new Date(Date.UTC(y, mo - 1, da));
+    if (
+      dt.getUTCFullYear() !== y ||
+      dt.getUTCMonth() !== mo - 1 ||
+      dt.getUTCDate() !== da
+    ) {
+      return null;
+    }
+    return { year: y, month: mo, day: da, weekdayIdx: dt.getUTCDay() };
+  }
+
+  function formatExcelDate(iso) {
+    var p = parseIsoDateParts(iso);
+    if (!p) return iso || '--';
+    return p.day + '-' + MONTHS_SHORT[p.month - 1];
+  }
+
+  function formatExcelWeekday(iso) {
+    var p = parseIsoDateParts(iso);
+    if (!p) return '--';
+    return WEEKDAYS_SHORT[p.weekdayIdx];
+  }
+
+  function formatTimeShort(ts) {
+    if (!ts || !Number.isFinite(Number(ts))) return '';
+    var d = new Date(Number(ts));
+    if (Number.isNaN(d.getTime())) return '';
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  }
+
+  function toNonNegInt(val) {
+    var n = Number(val);
+    if (!Number.isFinite(n) || n < 0) return 0;
+    return Math.round(n);
+  }
+
+  function emptyRowState() {
+    return {
+      nWorking: 0,
+      ot: 0,
+      remark: '',
+      updatedBy: '',
+      updatedAt: 0,
+      contributors: []
+    };
+  }
+
+  function createEmptyRowsMap() {
+    var map = {};
+    for (var i = 0; i < ROW_DEFS.length; i += 1) {
+      map[ROW_DEFS[i].key] = emptyRowState();
+    }
+    return map;
+  }
+
+  function defaultMeta() {
+    return {
+      dept: 'WH',
+      dayShiftCode: 'B',
+      nightShiftCode: 'A',
+      vpNightOt: 0
+    };
+  }
+
+  function extractRecord(rec) {
+    if (!rec || typeof rec !== 'object') return null;
+    var id = typeof rec.recordId === 'string'
+      ? rec.recordId
+      : (typeof rec._id === 'string' ? rec._id : '');
+    var payload = (rec.payload && typeof rec.payload === 'object') ? rec.payload : rec;
+    return {
+      recordId: id,
+      payload: payload,
+      updatedByName: rec.updatedByName || payload.updatedBy || '',
+      updatedAtMs: Number(rec.updatedAtMs || payload.updatedAt || rec._updatedAt || 0) || 0
+    };
+  }
+
+  function metaRecordId(dateIso) {
+    return 'meta_' + dateIso;
+  }
+
+  function rowRecordId(dateIso, rowKey) {
+    return 'row_' + dateIso + '_' + rowKey;
+  }
+
   var state = {
+    activeTab: 'sheet',
+    date: todayIso(),
     groupInfo: {
       groupId: '',
       name: 'Nhóm hiện tại',
       myUid: 'me',
-      myName: 'Nhân viên',
+      myName: 'Thành viên',
       myRole: 'member'
     },
-    entries: [],
-    cutoff: { locked: false, note: '' }
+    meta: defaultMeta(),
+    rows: createEmptyRowsMap(),
+    saveTimers: {},
+    pendingWrites: 0
   };
 
   var el = {
     groupHeaderMeta: document.getElementById('groupHeaderMeta'),
-    roleBadge: document.getElementById('roleBadge'),
-    cutoffBanner: document.getElementById('cutoffBanner'),
-    cutoffBannerText: document.getElementById('cutoffBannerText'),
-    otDate: document.getElementById('otDate'),
-    otShift: document.getElementById('otShift'),
-    otHours: document.getElementById('otHours'),
-    otReason: document.getElementById('otReason'),
-    submitOtBtn: document.getElementById('submitOtBtn'),
-    adminCutoffCard: document.getElementById('adminCutoffCard'),
-    lockStateBadge: document.getElementById('lockStateBadge'),
-    cutoffNoteInput: document.getElementById('cutoffNoteInput'),
-    toggleLockBtn: document.getElementById('toggleLockBtn'),
-    statTotal: document.getElementById('statTotal'),
-    statPending: document.getElementById('statPending'),
-    statApproved: document.getElementById('statApproved'),
-    statHours: document.getElementById('statHours'),
-    filterMode: document.getElementById('filterMode'),
-    filterMonth: document.getElementById('filterMonth'),
-    filterDay: document.getElementById('filterDay'),
-    filterStatus: document.getElementById('filterStatus'),
-    otTableBody: document.getElementById('otTableBody'),
-    otEmpty: document.getElementById('otEmpty'),
+    saveStatus: document.getElementById('saveStatus'),
+    sheetDate: document.getElementById('sheetDate'),
+    todayBtn: document.getElementById('todayBtn'),
+    dateDisplayBadge: document.getElementById('dateDisplayBadge'),
+    exportXlsxBtn: document.getElementById('exportXlsxBtn'),
     exportCsvBtn: document.getElementById('exportCsvBtn'),
-    postSummaryBtn: document.getElementById('postSummaryBtn')
+    postSummaryBtn: document.getElementById('postSummaryBtn'),
+    tabSheetBtn: document.getElementById('tabSheetBtn'),
+    tabQuickBtn: document.getElementById('tabQuickBtn'),
+    panelSheet: document.getElementById('panelSheet'),
+    panelQuick: document.getElementById('panelQuick'),
+    metaDept: document.getElementById('metaDept'),
+    metaDayShift: document.getElementById('metaDayShift'),
+    metaNightShift: document.getElementById('metaNightShift'),
+    metaVpNightOt: document.getElementById('metaVpNightOt'),
+    refreshBtn: document.getElementById('refreshBtn'),
+    topDateCell: document.getElementById('topDateCell'),
+    topDeptCell: document.getElementById('topDeptCell'),
+    topProdDayCell: document.getElementById('topProdDayCell'),
+    topProdNightCell: document.getElementById('topProdNightCell'),
+    topVpDayCell: document.getElementById('topVpDayCell'),
+    topVpNightCell: document.getElementById('topVpNightCell'),
+    hdrDeptCell: document.getElementById('hdrDeptCell'),
+    hdrWeekdayCell: document.getElementById('hdrWeekdayCell'),
+    excelTableBody: document.getElementById('excelTableBody'),
+    quickDate: document.getElementById('quickDate'),
+    quickDateTag: document.getElementById('quickDateTag'),
+    quickSection: document.getElementById('quickSection'),
+    quickPosition: document.getElementById('quickPosition'),
+    quickMode: document.getElementById('quickMode'),
+    quickCurrentPreview: document.getElementById('quickCurrentPreview'),
+    quickNWorking: document.getElementById('quickNWorking'),
+    quickOt: document.getElementById('quickOt'),
+    quickRemark: document.getElementById('quickRemark'),
+    quickSaveBtn: document.getElementById('quickSaveBtn'),
+    quickResetBtn: document.getElementById('quickResetBtn'),
+    activityCountBadge: document.getElementById('activityCountBadge'),
+    activityList: document.getElementById('activityList'),
+    activityEmpty: document.getElementById('activityEmpty')
   };
 
-  function isAdmin() {
-    return state.groupInfo.myRole === 'owner' || state.groupInfo.myRole === 'admin';
+  // Persistent DOM element references for the 16 editable rows + computed summary cells
+  var rowUi = {};
+  var summaryUi = {
+    sub: {},
+    total: {},
+    sum: {},
+    ratioCell: null,
+    dayShiftInput: null,
+    nightShiftInput: null
+  };
+
+  function setSaveStatus(text) {
+    el.saveStatus.textContent = text;
   }
 
-  function statusLabel(status) {
-    if (status === 'approved') return 'Đã duyệt';
-    if (status === 'rejected') return 'Từ chối';
-    return 'Chờ duyệt';
+  function autoResizeTextarea(ta) {
+    if (!ta) return;
+    var lines = String(ta.value || '').split('\n').length;
+    ta.rows = Math.max(1, Math.min(8, lines));
   }
 
-  function statusBadgeClass(status) {
-    if (status === 'approved') return 'tz-badge tz-badge-success';
-    if (status === 'rejected') return 'tz-badge tz-badge-danger';
-    return 'tz-badge tz-badge-warn';
+  function applyBalStyle(cell, bal) {
+    cell.textContent = String(bal);
+    cell.className = 'mp-col-num tz-num ' + (bal < 0 ? 'mp-bal-neg' : 'mp-bal-ok');
   }
 
-  function filteredEntries() {
-    var mode = el.filterMode.value;
-    var monthVal = el.filterMonth.value;
-    var dayVal = el.filterDay.value;
-    var stVal = el.filterStatus.value;
-
-    return state.entries
-      .filter(function (rec) {
-        var p = rec.payload || {};
-        var d = String(p.date || '');
-        if (mode === 'month' && monthVal && d.slice(0, 7) !== monthVal) return false;
-        if (mode === 'day' && dayVal && d !== dayVal) return false;
-        var st = p.status || 'pending';
-        if (stVal !== 'all' && st !== stVal) return false;
-        return true;
-      })
-      .sort(function (a, b) {
-        var da = String((a.payload && a.payload.date) || '');
-        var db = String((b.payload && b.payload.date) || '');
-        if (da !== db) return db.localeCompare(da);
-        return (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
-      });
+  function computeAllTotals() {
+    var perSection = {
+      Direct: { nw: 0, ot: 0, bal: 0 },
+      Day: { nw: 0, ot: 0, bal: 0 },
+      Night: { nw: 0, ot: 0, bal: 0 }
+    };
+    for (var i = 0; i < ROW_DEFS.length; i += 1) {
+      var def = ROW_DEFS[i];
+      var r = state.rows[def.key] || emptyRowState();
+      var nw = toNonNegInt(r.nWorking);
+      var ot = toNonNegInt(r.ot);
+      var bal = ot - nw;
+      perSection[def.section].nw += nw;
+      perSection[def.section].ot += ot;
+      perSection[def.section].bal += bal;
+    }
+    var totalNw = perSection.Direct.nw + perSection.Day.nw + perSection.Night.nw;
+    var totalOt = perSection.Direct.ot + perSection.Day.ot + perSection.Night.ot;
+    var totalBal = perSection.Direct.bal + perSection.Day.bal + perSection.Night.bal;
+    var ratio = totalNw > 0 ? Math.round((totalOt / totalNw) * 100) : 0;
+    return {
+      Direct: perSection.Direct,
+      Day: perSection.Day,
+      Night: perSection.Night,
+      totalNw: totalNw,
+      totalOt: totalOt,
+      totalBal: totalBal,
+      ratioPct: ratio
+    };
   }
 
-  function renderRoleAndCutoff() {
+  function buildExcelTableSkeleton() {
+    el.excelTableBody.textContent = '';
+
+    for (var sIdx = 0; sIdx < SECTIONS.length; sIdx += 1) {
+      var secName = SECTIONS[sIdx];
+      var secRows = ROW_DEFS.filter(function (d) { return d.section === secName; });
+
+      for (var rIdx = 0; rIdx < secRows.length; rIdx += 1) {
+        (function (def) {
+          var tr = document.createElement('tr');
+
+          var tdSec = document.createElement('td');
+          tdSec.className = 'mp-col-sec ' + (def.isFirst ? 'mp-sec-first' : 'mp-sec-mid');
+          if (def.isFirst) {
+            tdSec.textContent = def.section;
+          } else if (def.shiftField) {
+            var shiftInp = document.createElement('input');
+            shiftInp.type = 'text';
+            shiftInp.maxLength = 12;
+            shiftInp.className = 'mp-cell-input mp-shift-input';
+            shiftInp.setAttribute('aria-label', def.section + ' shift code');
+            shiftInp.addEventListener('input', function () {
+              state.meta[def.shiftField] = shiftInp.value;
+              if (def.shiftField === 'dayShiftCode') {
+                el.metaDayShift.value = shiftInp.value;
+              } else {
+                el.metaNightShift.value = shiftInp.value;
+              }
+              scheduleSaveMeta();
+            });
+            shiftInp.addEventListener('blur', function () {
+              saveMetaNow();
+            });
+            tdSec.appendChild(shiftInp);
+            if (def.shiftField === 'dayShiftCode') {
+              summaryUi.dayShiftInput = shiftInp;
+            } else {
+              summaryUi.nightShiftInput = shiftInp;
+            }
+          }
+
+          var tdPos = document.createElement('td');
+          tdPos.className = 'mp-col-pos';
+          tdPos.textContent = def.position;
+
+          var tdNw = document.createElement('td');
+          tdNw.className = 'mp-col-num';
+          var nwInp = document.createElement('input');
+          nwInp.type = 'number';
+          nwInp.min = '0';
+          nwInp.step = '1';
+          nwInp.value = '0';
+          nwInp.className = 'mp-cell-input';
+          nwInp.setAttribute('aria-label', def.section + ' ' + def.position + ' N Working');
+          tdNw.appendChild(nwInp);
+
+          var tdOt = document.createElement('td');
+          tdOt.className = 'mp-col-num';
+          var otInp = document.createElement('input');
+          otInp.type = 'number';
+          otInp.min = '0';
+          otInp.step = '1';
+          otInp.value = '0';
+          otInp.className = 'mp-cell-input';
+          otInp.setAttribute('aria-label', def.section + ' ' + def.position + ' OT');
+          tdOt.appendChild(otInp);
+
+          var tdBal = document.createElement('td');
+          tdBal.className = 'mp-col-num tz-num mp-bal-ok';
+          tdBal.textContent = '0';
+
+          var tdRem = document.createElement('td');
+          tdRem.className = 'mp-col-remark';
+          var remTa = document.createElement('textarea');
+          remTa.rows = 1;
+          remTa.maxLength = 1000;
+          remTa.className = 'mp-remark-input';
+          remTa.placeholder = 'Ghi chú...';
+          remTa.setAttribute('aria-label', def.section + ' ' + def.position + ' Remark');
+          var editorHint = document.createElement('div');
+          editorHint.className = 'mp-editor-hint';
+          editorHint.hidden = true;
+          tdRem.appendChild(remTa);
+          tdRem.appendChild(editorHint);
+
+          function onLocalRowEdit() {
+            var cur = state.rows[def.key] || emptyRowState();
+            cur.nWorking = toNonNegInt(nwInp.value);
+            cur.ot = toNonNegInt(otInp.value);
+            cur.remark = remTa.value;
+            cur.updatedBy = state.groupInfo.myName || state.groupInfo.myUid;
+            cur.updatedAt = Date.now();
+            state.rows[def.key] = cur;
+            autoResizeTextarea(remTa);
+            applyBalStyle(tdBal, cur.ot - cur.nWorking);
+            updateComputedCells();
+            updateQuickPreview();
+            scheduleSaveRow(def.key);
+          }
+
+          nwInp.addEventListener('input', onLocalRowEdit);
+          otInp.addEventListener('input', onLocalRowEdit);
+          remTa.addEventListener('input', onLocalRowEdit);
+          nwInp.addEventListener('blur', function () {
+            nwInp.value = String(toNonNegInt(nwInp.value));
+            saveRowNow(def.key);
+          });
+          otInp.addEventListener('blur', function () {
+            otInp.value = String(toNonNegInt(otInp.value));
+            saveRowNow(def.key);
+          });
+          remTa.addEventListener('blur', function () {
+            saveRowNow(def.key);
+          });
+
+          tr.appendChild(tdSec);
+          tr.appendChild(tdPos);
+          tr.appendChild(tdNw);
+          tr.appendChild(tdOt);
+          tr.appendChild(tdBal);
+          tr.appendChild(tdRem);
+          el.excelTableBody.appendChild(tr);
+
+          rowUi[def.key] = {
+            nwInp: nwInp,
+            otInp: otInp,
+            balTd: tdBal,
+            remTa: remTa,
+            editorHint: editorHint
+          };
+        })(secRows[rIdx]);
+      }
+
+      // SUB Total row (soft blue #DCE6F1)
+      var trSub = document.createElement('tr');
+      trSub.className = 'mp-row-subtotal';
+      var tdSubSec = document.createElement('td');
+      tdSubSec.className = 'mp-col-sec mp-sec-sub';
+      var tdSubLbl = document.createElement('td');
+      tdSubLbl.className = 'mp-col-pos mp-sub-cell';
+      tdSubLbl.textContent = 'SUB Total';
+      var tdSubNw = document.createElement('td');
+      tdSubNw.className = 'mp-col-num tz-num mp-sub-cell';
+      var tdSubOt = document.createElement('td');
+      tdSubOt.className = 'mp-col-num tz-num mp-sub-cell';
+      var tdSubBal = document.createElement('td');
+      tdSubBal.className = 'mp-col-num tz-num mp-sub-cell';
+      var tdSubRem = document.createElement('td');
+      tdSubRem.className = 'mp-col-remark';
+
+      trSub.appendChild(tdSubSec);
+      trSub.appendChild(tdSubLbl);
+      trSub.appendChild(tdSubNw);
+      trSub.appendChild(tdSubOt);
+      trSub.appendChild(tdSubBal);
+      trSub.appendChild(tdSubRem);
+      el.excelTableBody.appendChild(trSub);
+
+      summaryUi.sub[secName] = { nw: tdSubNw, ot: tdSubOt, bal: tdSubBal };
+    }
+
+    // TOTAL block: Direct (R28), Day (R29 gray), Night (R30), SUM (R31 gray + medium bottom)
+    var totalDefs = [
+      { key: 'Direct', label: 'Direct', isFirst: true, isGray: false },
+      { key: 'Day', label: 'Day', isFirst: false, isGray: true },
+      { key: 'Night', label: 'Night', isFirst: false, isGray: false }
+    ];
+    for (var tIdx = 0; tIdx < totalDefs.length; tIdx += 1) {
+      var td = totalDefs[tIdx];
+      var trT = document.createElement('tr');
+      if (td.isGray) trT.className = 'mp-row-gray';
+      var cellCls = td.isGray ? ' mp-gray-cell' : '';
+
+      var cSec = document.createElement('td');
+      cSec.className = 'mp-col-sec ' + (td.isFirst ? 'mp-sec-first' : 'mp-sec-mid');
+      if (td.isFirst) cSec.textContent = 'TOTAL';
+
+      var cLbl = document.createElement('td');
+      cLbl.className = 'mp-col-pos' + cellCls;
+      cLbl.textContent = td.label;
+
+      var cNw = document.createElement('td');
+      cNw.className = 'mp-col-num tz-num' + cellCls;
+      var cOt = document.createElement('td');
+      cOt.className = 'mp-col-num tz-num' + cellCls;
+      var cBal = document.createElement('td');
+      cBal.className = 'mp-col-num tz-num' + cellCls;
+      var cRem = document.createElement('td');
+      cRem.className = 'mp-col-remark';
+
+      trT.appendChild(cSec);
+      trT.appendChild(cLbl);
+      trT.appendChild(cNw);
+      trT.appendChild(cOt);
+      trT.appendChild(cBal);
+      trT.appendChild(cRem);
+      el.excelTableBody.appendChild(trT);
+
+      summaryUi.total[td.key] = { nw: cNw, ot: cOt, bal: cBal, isGray: td.isGray };
+    }
+
+    // Row 31: SUM
+    var trSum = document.createElement('tr');
+    trSum.className = 'mp-row-sum';
+    var sumSec = document.createElement('td');
+    sumSec.className = 'mp-col-sec mp-sec-sub';
+    var sumLbl = document.createElement('td');
+    sumLbl.className = 'mp-col-pos mp-gray-cell';
+    sumLbl.textContent = 'SUM';
+    var sumNw = document.createElement('td');
+    sumNw.className = 'mp-col-num tz-num mp-gray-cell';
+    var sumOt = document.createElement('td');
+    sumOt.className = 'mp-col-num tz-num mp-gray-cell';
+    var sumBal = document.createElement('td');
+    sumBal.className = 'mp-col-num tz-num mp-gray-cell';
+    var sumRem = document.createElement('td');
+    sumRem.className = 'mp-col-remark';
+    trSum.appendChild(sumSec);
+    trSum.appendChild(sumLbl);
+    trSum.appendChild(sumNw);
+    trSum.appendChild(sumOt);
+    trSum.appendChild(sumBal);
+    trSum.appendChild(sumRem);
+    el.excelTableBody.appendChild(trSum);
+    summaryUi.sum = { nw: sumNw, ot: sumOt, bal: sumBal };
+
+    // Row 32: OT %
+    var trRatio = document.createElement('tr');
+    trRatio.className = 'mp-row-ratio';
+    for (var col = 0; col < 6; col += 1) {
+      var rCell = document.createElement('td');
+      if (col === 3) {
+        rCell.textContent = '0%';
+        summaryUi.ratioCell = rCell;
+      }
+      trRatio.appendChild(rCell);
+    }
+    el.excelTableBody.appendChild(trRatio);
+  }
+
+  function applySubtotalBalCell(cell, bal, extraClass) {
+    cell.textContent = String(bal);
+    cell.className = 'mp-col-num tz-num ' + extraClass + ' ' + (bal < 0 ? 'mp-bal-neg' : 'mp-bal-ok');
+  }
+
+  function updateComputedCells() {
+    var dept = (state.meta.dept || '').trim() || 'WH';
+    var dateText = formatExcelDate(state.date);
+    var weekdayText = formatExcelWeekday(state.date);
+    var totals = computeAllTotals();
+
+    el.dateDisplayBadge.textContent = dateText + ' • ' + weekdayText;
+    el.quickDateTag.textContent = dateText + ' (' + weekdayText + ')';
+    el.topDateCell.textContent = dateText;
+    el.topDeptCell.textContent = dept;
+    el.hdrDeptCell.textContent = dept;
+    el.hdrWeekdayCell.textContent = weekdayText;
+
+    // Top summary mirrors exact Excel formulas: D4=+E20, E4=+E27, D5=+E13, E5=vpNightOt
+    el.topProdDayCell.textContent = totals.Day.ot === 0 ? '-' : String(totals.Day.ot);
+    el.topProdNightCell.textContent = totals.Night.ot === 0 ? '-' : String(totals.Night.ot);
+    el.topVpDayCell.textContent = totals.Direct.ot === 0 ? '-' : String(totals.Direct.ot);
+    var vpNight = toNonNegInt(state.meta.vpNightOt);
+    el.topVpNightCell.textContent = vpNight === 0 ? '-' : String(vpNight);
+
+    for (var i = 0; i < SECTIONS.length; i += 1) {
+      var sec = SECTIONS[i];
+      var sub = summaryUi.sub[sec];
+      if (sub) {
+        sub.nw.textContent = String(totals[sec].nw);
+        sub.ot.textContent = String(totals[sec].ot);
+        applySubtotalBalCell(sub.bal, totals[sec].bal, 'mp-sub-cell');
+      }
+      var tot = summaryUi.total[sec];
+      if (tot) {
+        tot.nw.textContent = String(totals[sec].nw);
+        tot.ot.textContent = String(totals[sec].ot);
+        applySubtotalBalCell(tot.bal, totals[sec].bal, tot.isGray ? 'mp-gray-cell' : '');
+      }
+    }
+
+    if (summaryUi.sum.nw) {
+      summaryUi.sum.nw.textContent = String(totals.totalNw);
+      summaryUi.sum.ot.textContent = String(totals.totalOt);
+      applySubtotalBalCell(summaryUi.sum.bal, totals.totalBal, 'mp-gray-cell');
+    }
+    if (summaryUi.ratioCell) {
+      summaryUi.ratioCell.textContent = totals.ratioPct + '%';
+    }
+  }
+
+  function syncInputsFromState() {
+    var active = document.activeElement;
+    if (active !== el.metaDept) el.metaDept.value = state.meta.dept;
+    if (active !== el.metaDayShift) el.metaDayShift.value = state.meta.dayShiftCode;
+    if (active !== el.metaNightShift) el.metaNightShift.value = state.meta.nightShiftCode;
+    if (active !== el.metaVpNightOt) el.metaVpNightOt.value = String(toNonNegInt(state.meta.vpNightOt));
+    if (summaryUi.dayShiftInput && active !== summaryUi.dayShiftInput) {
+      summaryUi.dayShiftInput.value = state.meta.dayShiftCode;
+    }
+    if (summaryUi.nightShiftInput && active !== summaryUi.nightShiftInput) {
+      summaryUi.nightShiftInput.value = state.meta.nightShiftCode;
+    }
+
+    for (var i = 0; i < ROW_DEFS.length; i += 1) {
+      var def = ROW_DEFS[i];
+      var ui = rowUi[def.key];
+      var r = state.rows[def.key] || emptyRowState();
+      if (!ui) continue;
+      if (active !== ui.nwInp) ui.nwInp.value = String(toNonNegInt(r.nWorking));
+      if (active !== ui.otInp) ui.otInp.value = String(toNonNegInt(r.ot));
+      if (active !== ui.remTa) {
+        ui.remTa.value = r.remark || '';
+        autoResizeTextarea(ui.remTa);
+      }
+      applyBalStyle(ui.balTd, toNonNegInt(r.ot) - toNonNegInt(r.nWorking));
+
+      if (r.updatedBy) {
+        var tStr = formatTimeShort(r.updatedAt);
+        ui.editorHint.textContent = 'Cập nhật: ' + r.updatedBy + (tStr ? ' • ' + tStr : '');
+        ui.editorHint.hidden = false;
+      } else {
+        ui.editorHint.textContent = '';
+        ui.editorHint.hidden = true;
+      }
+    }
+
+    updateComputedCells();
+    updateQuickPreview();
+    renderActivityList();
+  }
+
+  function renderHeader() {
     var g = state.groupInfo;
     el.groupHeaderMeta.textContent = (g.name || 'Nhóm') + ' • ' + (g.myName || g.myUid);
-    if (g.myRole === 'owner') {
-      el.roleBadge.textContent = 'Trưởng nhóm';
-      el.roleBadge.className = 'tz-badge tz-badge-info';
-    } else if (g.myRole === 'admin') {
-      el.roleBadge.textContent = 'Phó nhóm';
-      el.roleBadge.className = 'tz-badge tz-badge-info';
-    } else {
-      el.roleBadge.textContent = 'Thành viên';
-      el.roleBadge.className = 'tz-badge';
-    }
-
-    var locked = Boolean(state.cutoff && state.cutoff.locked);
-    var note = (state.cutoff && state.cutoff.note) ? state.cutoff.note : '';
-
-    el.cutoffBanner.hidden = !locked && !note;
-    if (locked) {
-      el.cutoffBannerText.className = 'tz-badge tz-badge-danger';
-      el.cutoffBannerText.textContent = 'Đã khóa chốt sổ' + (note ? ' — ' + note : '');
-    } else if (note) {
-      el.cutoffBannerText.className = 'tz-badge tz-badge-info';
-      el.cutoffBannerText.textContent = 'Lưu ý chốt ca: ' + note;
-    }
-
-    el.submitOtBtn.disabled = locked && !isAdmin();
-    el.adminCutoffCard.hidden = !isAdmin();
-    el.cutoffNoteInput.value = note;
-    el.lockStateBadge.textContent = locked ? 'Đã khóa sổ' : 'Đang mở đăng ký';
-    el.lockStateBadge.className = locked ? 'tz-badge tz-badge-danger' : 'tz-badge tz-badge-success';
-    el.toggleLockBtn.textContent = locked ? 'Mở lại đăng ký' : 'Khóa chốt sổ';
   }
 
-  function renderTable() {
-    var rows = filteredEntries();
-    el.otTableBody.textContent = '';
+  function populateQuickPositions() {
+    var sec = el.quickSection.value;
+    var prev = el.quickPosition.value;
+    el.quickPosition.textContent = '';
+    var defs = ROW_DEFS.filter(function (d) { return d.section === sec; });
+    for (var i = 0; i < defs.length; i += 1) {
+      var opt = document.createElement('option');
+      opt.value = defs[i].key;
+      opt.textContent = defs[i].position;
+      el.quickPosition.appendChild(opt);
+    }
+    if (defs.some(function (d) { return d.key === prev; })) {
+      el.quickPosition.value = prev;
+    }
+    updateQuickPreview();
+  }
 
-    var pendingCount = 0;
-    var approvedCount = 0;
-    var approvedHours = 0;
-    rows.forEach(function (rec) {
-      var p = rec.payload || {};
-      var st = p.status || 'pending';
-      if (st === 'pending') pendingCount += 1;
-      if (st === 'approved') {
-        approvedCount += 1;
-        approvedHours += Number(p.hours) || 0;
+  function updateQuickPreview() {
+    var key = el.quickPosition.value;
+    var r = state.rows[key] || emptyRowState();
+    var nw = toNonNegInt(r.nWorking);
+    var ot = toNonNegInt(r.ot);
+    var bal = ot - nw;
+
+    el.quickCurrentPreview.textContent = '';
+    var leftSpan = document.createElement('span');
+    leftSpan.textContent = 'Hiện tại: N Working = ' + nw + ' • OT = ' + ot + ' • Bal = ';
+    var balSpan = document.createElement('span');
+    balSpan.textContent = String(bal);
+    balSpan.className = bal < 0 ? 'mp-bal-neg' : 'mp-bal-ok';
+    leftSpan.appendChild(balSpan);
+    el.quickCurrentPreview.appendChild(leftSpan);
+
+    if (r.updatedBy) {
+      var rightSpan = document.createElement('span');
+      rightSpan.className = 'tz-muted';
+      var t = formatTimeShort(r.updatedAt);
+      rightSpan.textContent = 'Sửa gần nhất: ' + r.updatedBy + (t ? ' (' + t + ')' : '');
+      el.quickCurrentPreview.appendChild(rightSpan);
+    }
+  }
+
+  function renderActivityList() {
+    el.activityList.textContent = '';
+    var activeRows = [];
+    for (var i = 0; i < ROW_DEFS.length; i += 1) {
+      var def = ROW_DEFS[i];
+      var r = state.rows[def.key] || emptyRowState();
+      if (toNonNegInt(r.nWorking) > 0 || toNonNegInt(r.ot) > 0 || (r.remark && r.remark.trim())) {
+        activeRows.push({ def: def, row: r });
       }
+    }
+    activeRows.sort(function (a, b) {
+      return (b.row.updatedAt || 0) - (a.row.updatedAt || 0);
     });
 
-    el.statTotal.textContent = String(rows.length);
-    el.statPending.textContent = String(pendingCount);
-    el.statApproved.textContent = String(approvedCount);
-    el.statHours.textContent = (Math.round(approvedHours * 10) / 10) + 'h';
+    el.activityCountBadge.textContent = activeRows.length + ' dòng';
+    el.activityEmpty.hidden = activeRows.length > 0;
 
-    el.otEmpty.hidden = rows.length > 0;
+    for (var j = 0; j < activeRows.length; j += 1) {
+      (function (item) {
+        var box = document.createElement('div');
+        box.className = 'mp-activity-item';
 
-    rows.forEach(function (rec) {
-      var p = rec.payload || {};
-      var tr = document.createElement('tr');
+        var left = document.createElement('div');
+        left.className = 'tz-grow';
 
-      var tdDate = document.createElement('td');
-      tdDate.className = 'tz-mono';
-      tdDate.textContent = p.date || '';
+        var title = document.createElement('div');
+        title.style.fontWeight = '700';
+        title.textContent = item.def.section + ' — ' + item.def.position;
 
-      var tdName = document.createElement('td');
-      tdName.textContent = p.employeeName || rec.updatedByName || p.uid || '';
+        var meta = document.createElement('div');
+        meta.className = 'mp-activity-meta';
+        var bal = toNonNegInt(item.row.ot) - toNonNegInt(item.row.nWorking);
+        var who = item.row.updatedBy ? (' • ' + item.row.updatedBy) : '';
+        var when = item.row.updatedAt ? (' lúc ' + formatTimeShort(item.row.updatedAt)) : '';
+        meta.textContent =
+          'N Working: ' + toNonNegInt(item.row.nWorking) +
+          ' | OT: ' + toNonNegInt(item.row.ot) +
+          ' | Bal: ' + bal + who + when;
 
-      var tdShift = document.createElement('td');
-      tdShift.textContent = (p.shift || '') + ' (' + (Number(p.hours) || 0) + 'h)';
+        left.appendChild(title);
+        left.appendChild(meta);
 
-      var tdReason = document.createElement('td');
-      tdReason.textContent = p.reason || '';
-
-      var tdStatus = document.createElement('td');
-      var badge = document.createElement('span');
-      badge.className = statusBadgeClass(p.status);
-      badge.textContent = statusLabel(p.status);
-      tdStatus.appendChild(badge);
-
-      var tdAct = document.createElement('td');
-      var actWrap = document.createElement('div');
-      actWrap.className = 'tz-row';
-
-      if (isAdmin()) {
-        if (p.status !== 'approved') {
-          var appBtn = document.createElement('button');
-          appBtn.type = 'button';
-          appBtn.className = 'tz-btn tz-btn-sm tz-btn-primary';
-          appBtn.textContent = 'Duyệt';
-          appBtn.addEventListener('click', function () {
-            reviewEntry(rec, 'approved');
-          });
-          actWrap.appendChild(appBtn);
+        if (item.row.remark && item.row.remark.trim()) {
+          var rem = document.createElement('div');
+          rem.className = 'mp-activity-remark';
+          rem.textContent = item.row.remark;
+          left.appendChild(rem);
         }
-        if (p.status !== 'rejected') {
-          var rejBtn = document.createElement('button');
-          rejBtn.type = 'button';
-          rejBtn.className = 'tz-btn tz-btn-sm tz-btn-danger';
-          rejBtn.textContent = 'Từ chối';
-          rejBtn.addEventListener('click', function () {
-            reviewEntry(rec, 'rejected');
-          });
-          actWrap.appendChild(rejBtn);
-        }
-      } else if (p.uid === state.groupInfo.myUid && (p.status || 'pending') === 'pending') {
-        var cancelBtn = document.createElement('button');
-        cancelBtn.type = 'button';
-        cancelBtn.className = 'tz-btn tz-btn-sm tz-btn-danger';
-        cancelBtn.textContent = 'Hủy';
-        cancelBtn.addEventListener('click', async function () {
-          await Teza.groupDb.delete('entries', rec.recordId);
-          await Teza.ui.toast('Đã hủy đơn tăng ca', 'info');
-          await refreshData();
+
+        var fillBtn = document.createElement('button');
+        fillBtn.type = 'button';
+        fillBtn.className = 'tz-btn tz-btn-sm';
+        fillBtn.textContent = 'Chọn dòng';
+        fillBtn.addEventListener('click', function () {
+          el.quickSection.value = item.def.section;
+          populateQuickPositions();
+          el.quickPosition.value = item.def.key;
+          if (el.quickMode.value === 'overwrite') {
+            el.quickNWorking.value = String(toNonNegInt(item.row.nWorking));
+            el.quickOt.value = String(toNonNegInt(item.row.ot));
+            el.quickRemark.value = item.row.remark || '';
+          }
+          updateQuickPreview();
         });
-        actWrap.appendChild(cancelBtn);
-      }
 
-      tdAct.appendChild(actWrap);
-      tr.appendChild(tdDate);
-      tr.appendChild(tdName);
-      tr.appendChild(tdShift);
-      tr.appendChild(tdReason);
-      tr.appendChild(tdStatus);
-      tr.appendChild(tdAct);
-      el.otTableBody.appendChild(tr);
-    });
+        box.appendChild(left);
+        box.appendChild(fillBtn);
+        el.activityList.appendChild(box);
+      })(activeRows[j]);
+    }
   }
 
-  async function reviewEntry(rec, nextStatus) {
-    var payload = Object.assign({}, rec.payload || {}, {
-      status: nextStatus,
-      reviewedBy: state.groupInfo.myName || state.groupInfo.myUid,
-      reviewedByUid: state.groupInfo.myUid,
-      reviewedAt: Date.now()
-    });
-    await Teza.groupDb.put('entries', rec.recordId, payload);
-    await Teza.ui.toast(
-      nextStatus === 'approved' ? 'Đã duyệt đơn tăng ca' : 'Đã từ chối đơn tăng ca',
-      nextStatus === 'approved' ? 'success' : 'warn'
-    );
-    await refreshData();
+  function scheduleSaveMeta() {
+    if (state.saveTimers._meta) clearTimeout(state.saveTimers._meta);
+    setSaveStatus('Đang lưu...');
+    state.saveTimers._meta = setTimeout(function () {
+      saveMetaNow();
+    }, 450);
   }
 
-  async function refreshData() {
-    try {
-      var list = await Teza.groupDb.list('entries');
-      state.entries = Array.isArray(list) ? list : [];
-    } catch (_) {
-      state.entries = [];
+  async function saveMetaNow() {
+    if (state.saveTimers._meta) {
+      clearTimeout(state.saveTimers._meta);
+      delete state.saveTimers._meta;
     }
-    try {
-      var cutoffRec = await Teza.groupDb.get('settings', 'cutoff');
-      state.cutoff = (cutoffRec && cutoffRec.payload)
-        ? cutoffRec.payload
-        : { locked: false, note: '' };
-    } catch (_) {
-      state.cutoff = { locked: false, note: '' };
-    }
-    renderRoleAndCutoff();
-    renderTable();
-  }
-
-  el.otShift.addEventListener('change', function () {
-    var opt = el.otShift.options[el.otShift.selectedIndex];
-    var hrs = opt && opt.getAttribute('data-hours');
-    if (hrs) {
-      el.otHours.value = hrs;
-    }
-  });
-
-  el.submitOtBtn.addEventListener('click', async function () {
-    if (state.cutoff && state.cutoff.locked && !isAdmin()) {
-      await Teza.ui.toast('Nhóm đã khóa chốt sổ tăng ca', 'warn');
-      return;
-    }
-    var date = el.otDate.value;
-    var hours = Number(el.otHours.value);
-    var reason = el.otReason.value.trim();
-    if (!date) {
-      await Teza.ui.toast('Vui lòng chọn ngày tăng ca', 'warn');
-      return;
-    }
-    if (!Number.isFinite(hours) || hours < 0.5 || hours > 16) {
-      await Teza.ui.toast('Số giờ tăng ca phải từ 0.5 đến 16 giờ', 'warn');
-      return;
-    }
-    if (!reason) {
-      await Teza.ui.toast('Vui lòng nhập nội dung công việc / lý do', 'warn');
-      return;
-    }
-    var recordId = date + '_' + state.groupInfo.myUid;
     var payload = {
-      date: date,
-      uid: state.groupInfo.myUid,
-      employeeName: state.groupInfo.myName || state.groupInfo.myUid,
-      shift: el.otShift.value,
-      hours: hours,
-      reason: reason,
-      status: 'pending',
-      reviewedBy: '',
-      submittedAt: Date.now()
-    };
-    await Teza.groupDb.put('entries', recordId, payload);
-    el.otReason.value = '';
-    await Teza.ui.toast('Đã gửi đăng ký tăng ca ngày ' + date, 'success');
-    await refreshData();
-  });
-
-  el.toggleLockBtn.addEventListener('click', async function () {
-    if (!isAdmin()) return;
-    var nextLocked = !(state.cutoff && state.cutoff.locked);
-    await Teza.groupDb.put('settings', 'cutoff', {
-      locked: nextLocked,
-      note: el.cutoffNoteInput.value.trim(),
+      kind: 'meta',
+      date: state.date,
+      dept: (state.meta.dept || '').trim() || 'WH',
+      dayShiftCode: (state.meta.dayShiftCode || '').trim(),
+      nightShiftCode: (state.meta.nightShiftCode || '').trim(),
+      vpNightOt: toNonNegInt(state.meta.vpNightOt),
       updatedBy: state.groupInfo.myName || state.groupInfo.myUid,
       updatedAt: Date.now()
-    });
-    await Teza.ui.toast(nextLocked ? 'Đã khóa chốt sổ đăng ký' : 'Đã mở lại đăng ký tăng ca', 'info');
-    await refreshData();
+    };
+    state.pendingWrites += 1;
+    setSaveStatus('Đang lưu...');
+    try {
+      await Teza.groupDb.put(COLLECTION, metaRecordId(state.date), payload);
+      setSaveStatus('Đã lưu lúc ' + formatTimeShort(Date.now()));
+    } catch (err) {
+      setSaveStatus('Lỗi lưu dữ liệu');
+      await Teza.ui.toast('Không lưu được thông tin chung: ' + (err && err.message ? err.message : String(err)), 'error');
+    } finally {
+      state.pendingWrites = Math.max(0, state.pendingWrites - 1);
+    }
+  }
+
+  function scheduleSaveRow(rowKey) {
+    if (state.saveTimers[rowKey]) clearTimeout(state.saveTimers[rowKey]);
+    setSaveStatus('Đang lưu...');
+    state.saveTimers[rowKey] = setTimeout(function () {
+      saveRowNow(rowKey);
+    }, 500);
+  }
+
+  async function saveRowNow(rowKey) {
+    if (state.saveTimers[rowKey]) {
+      clearTimeout(state.saveTimers[rowKey]);
+      delete state.saveTimers[rowKey];
+    }
+    var r = state.rows[rowKey] || emptyRowState();
+    var payload = {
+      kind: 'row',
+      date: state.date,
+      rowKey: rowKey,
+      nWorking: toNonNegInt(r.nWorking),
+      ot: toNonNegInt(r.ot),
+      remark: String(r.remark || '').slice(0, 1500),
+      updatedBy: state.groupInfo.myName || state.groupInfo.myUid,
+      updatedAt: Date.now(),
+      contributors: Array.isArray(r.contributors) ? r.contributors.slice(-30) : []
+    };
+    state.pendingWrites += 1;
+    setSaveStatus('Đang lưu...');
+    try {
+      await Teza.groupDb.put(COLLECTION, rowRecordId(state.date, rowKey), payload);
+      setSaveStatus('Đã lưu lúc ' + formatTimeShort(Date.now()));
+      renderActivityList();
+    } catch (err) {
+      setSaveStatus('Lỗi lưu dữ liệu');
+      await Teza.ui.toast('Không lưu được dòng ' + rowKey + ': ' + (err && err.message ? err.message : String(err)), 'error');
+    } finally {
+      state.pendingWrites = Math.max(0, state.pendingWrites - 1);
+    }
+  }
+
+  async function loadDateData(dateIso) {
+    state.date = dateIso;
+    el.sheetDate.value = dateIso;
+    el.quickDate.value = dateIso;
+
+    var nextMeta = defaultMeta();
+    var nextRows = createEmptyRowsMap();
+
+    try {
+      var records = await Teza.groupDb.list(COLLECTION);
+      if (Array.isArray(records)) {
+        var metaId = metaRecordId(dateIso);
+        var rowPrefix = 'row_' + dateIso + '_';
+        for (var i = 0; i < records.length; i += 1) {
+          var rec = extractRecord(records[i]);
+          if (!rec) continue;
+          var p = rec.payload || {};
+          if (rec.recordId === metaId || (p.kind === 'meta' && p.date === dateIso)) {
+            nextMeta = {
+              dept: typeof p.dept === 'string' && p.dept.trim() ? p.dept.trim() : 'WH',
+              dayShiftCode: typeof p.dayShiftCode === 'string' ? p.dayShiftCode : 'B',
+              nightShiftCode: typeof p.nightShiftCode === 'string' ? p.nightShiftCode : 'A',
+              vpNightOt: toNonNegInt(p.vpNightOt)
+            };
+          } else if (rec.recordId.indexOf(rowPrefix) === 0 || (p.kind === 'row' && p.date === dateIso)) {
+            var rKey = typeof p.rowKey === 'string' && p.rowKey
+              ? p.rowKey
+              : rec.recordId.slice(rowPrefix.length);
+            if (Object.prototype.hasOwnProperty.call(nextRows, rKey)) {
+              nextRows[rKey] = {
+                nWorking: toNonNegInt(p.nWorking),
+                ot: toNonNegInt(p.ot),
+                remark: typeof p.remark === 'string' ? p.remark : '',
+                updatedBy: p.updatedBy || rec.updatedByName || '',
+                updatedAt: Number(p.updatedAt || rec.updatedAtMs || 0) || 0,
+                contributors: Array.isArray(p.contributors) ? p.contributors : []
+              };
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    state.meta = nextMeta;
+    state.rows = nextRows;
+    syncInputsFromState();
+  }
+
+  function setActiveTab(tab) {
+    state.activeTab = tab;
+    var isSheet = tab === 'sheet';
+    el.tabSheetBtn.className = 'tz-tab' + (isSheet ? ' is-active' : '');
+    el.tabSheetBtn.setAttribute('aria-selected', isSheet ? 'true' : 'false');
+    el.tabQuickBtn.className = 'tz-tab' + (!isSheet ? ' is-active' : '');
+    el.tabQuickBtn.setAttribute('aria-selected', !isSheet ? 'true' : 'false');
+    el.panelSheet.hidden = !isSheet;
+    el.panelQuick.hidden = isSheet;
+    if (!isSheet) {
+      updateQuickPreview();
+      renderActivityList();
+    }
+  }
+
+  function buildExportPayload() {
+    var rowsPayload = {};
+    for (var i = 0; i < ROW_DEFS.length; i += 1) {
+      var key = ROW_DEFS[i].key;
+      var r = state.rows[key] || emptyRowState();
+      rowsPayload[key] = {
+        nWorking: toNonNegInt(r.nWorking),
+        ot: toNonNegInt(r.ot),
+        remark: String(r.remark || '')
+      };
+    }
+    return {
+      template: 'manpower_daily',
+      date: state.date,
+      dept: (state.meta.dept || '').trim() || 'WH',
+      dayShiftCode: (state.meta.dayShiftCode || '').trim(),
+      nightShiftCode: (state.meta.nightShiftCode || '').trim(),
+      vpNightOt: toNonNegInt(state.meta.vpNightOt),
+      rows: rowsPayload
+    };
+  }
+
+  // Event wiring
+  el.tabSheetBtn.addEventListener('click', function () { setActiveTab('sheet'); });
+  el.tabQuickBtn.addEventListener('click', function () { setActiveTab('quick'); });
+
+  el.sheetDate.addEventListener('change', function () {
+    if (el.sheetDate.value) {
+      loadDateData(el.sheetDate.value);
+    }
+  });
+  el.quickDate.addEventListener('change', function () {
+    if (el.quickDate.value) {
+      loadDateData(el.quickDate.value);
+    }
+  });
+  el.todayBtn.addEventListener('click', function () {
+    loadDateData(todayIso());
+  });
+  el.refreshBtn.addEventListener('click', async function () {
+    await loadDateData(state.date);
+    await Teza.ui.toast('Đã làm mới bảng ngày ' + formatExcelDate(state.date), 'info');
   });
 
-  el.filterMode.addEventListener('change', function () {
-    var mode = el.filterMode.value;
-    el.filterMonth.hidden = mode !== 'month';
-    el.filterDay.hidden = mode !== 'day';
-    renderTable();
+  el.metaDept.addEventListener('input', function () {
+    state.meta.dept = el.metaDept.value;
+    updateComputedCells();
+    scheduleSaveMeta();
   });
-  el.filterMonth.addEventListener('change', renderTable);
-  el.filterDay.addEventListener('change', renderTable);
-  el.filterStatus.addEventListener('change', renderTable);
+  el.metaDept.addEventListener('blur', function () { saveMetaNow(); });
+
+  el.metaDayShift.addEventListener('input', function () {
+    state.meta.dayShiftCode = el.metaDayShift.value;
+    if (summaryUi.dayShiftInput) summaryUi.dayShiftInput.value = state.meta.dayShiftCode;
+    scheduleSaveMeta();
+  });
+  el.metaDayShift.addEventListener('blur', function () { saveMetaNow(); });
+
+  el.metaNightShift.addEventListener('input', function () {
+    state.meta.nightShiftCode = el.metaNightShift.value;
+    if (summaryUi.nightShiftInput) summaryUi.nightShiftInput.value = state.meta.nightShiftCode;
+    scheduleSaveMeta();
+  });
+  el.metaNightShift.addEventListener('blur', function () { saveMetaNow(); });
+
+  el.metaVpNightOt.addEventListener('input', function () {
+    state.meta.vpNightOt = toNonNegInt(el.metaVpNightOt.value);
+    updateComputedCells();
+    scheduleSaveMeta();
+  });
+  el.metaVpNightOt.addEventListener('blur', function () {
+    el.metaVpNightOt.value = String(toNonNegInt(el.metaVpNightOt.value));
+    saveMetaNow();
+  });
+
+  el.quickSection.addEventListener('change', populateQuickPositions);
+  el.quickPosition.addEventListener('change', function () {
+    updateQuickPreview();
+    if (el.quickMode.value === 'overwrite') {
+      var r = state.rows[el.quickPosition.value] || emptyRowState();
+      el.quickNWorking.value = String(toNonNegInt(r.nWorking));
+      el.quickOt.value = String(toNonNegInt(r.ot));
+      el.quickRemark.value = r.remark || '';
+    }
+  });
+  el.quickMode.addEventListener('change', function () {
+    if (el.quickMode.value === 'overwrite') {
+      var r = state.rows[el.quickPosition.value] || emptyRowState();
+      el.quickNWorking.value = String(toNonNegInt(r.nWorking));
+      el.quickOt.value = String(toNonNegInt(r.ot));
+      el.quickRemark.value = r.remark || '';
+    } else {
+      el.quickNWorking.value = '1';
+      el.quickOt.value = '1';
+      el.quickRemark.value = '';
+    }
+  });
+
+  el.quickResetBtn.addEventListener('click', function () {
+    el.quickNWorking.value = el.quickMode.value === 'add' ? '1' : '0';
+    el.quickOt.value = el.quickMode.value === 'add' ? '1' : '0';
+    el.quickRemark.value = '';
+  });
+
+  el.quickSaveBtn.addEventListener('click', async function () {
+    var dateIso = el.quickDate.value || state.date;
+    if (dateIso !== state.date) {
+      await loadDateData(dateIso);
+    }
+    var rowKey = el.quickPosition.value;
+    var mode = el.quickMode.value;
+    var inputNw = toNonNegInt(el.quickNWorking.value);
+    var inputOt = toNonNegInt(el.quickOt.value);
+    var inputRemark = String(el.quickRemark.value || '').trim();
+    var recId = rowRecordId(state.date, rowKey);
+
+    // Pull freshest stored record first so collaborative "add" mode never clobbers teammates
+    var current = state.rows[rowKey] || emptyRowState();
+    try {
+      var latestRaw = await Teza.groupDb.get(COLLECTION, recId);
+      var latest = extractRecord(latestRaw);
+      if (latest && latest.payload) {
+        current = {
+          nWorking: toNonNegInt(latest.payload.nWorking),
+          ot: toNonNegInt(latest.payload.ot),
+          remark: typeof latest.payload.remark === 'string' ? latest.payload.remark : '',
+          updatedBy: latest.payload.updatedBy || latest.updatedByName || '',
+          updatedAt: Number(latest.payload.updatedAt || latest.updatedAtMs || 0) || 0,
+          contributors: Array.isArray(latest.payload.contributors) ? latest.payload.contributors : []
+        };
+      }
+    } catch (_) {}
+
+    var nextNw = mode === 'add' ? (current.nWorking + inputNw) : inputNw;
+    var nextOt = mode === 'add' ? (current.ot + inputOt) : inputOt;
+    var nextRemark = mode === 'add'
+      ? (current.remark && inputRemark
+          ? (current.remark + '\n' + inputRemark)
+          : (current.remark || inputRemark))
+      : inputRemark;
+
+    var myName = state.groupInfo.myName || state.groupInfo.myUid;
+    var contributors = Array.isArray(current.contributors) ? current.contributors.slice(-29) : [];
+    contributors.push({
+      uid: state.groupInfo.myUid,
+      name: myName,
+      mode: mode,
+      nWorking: inputNw,
+      ot: inputOt,
+      remark: inputRemark,
+      at: Date.now()
+    });
+
+    state.rows[rowKey] = {
+      nWorking: nextNw,
+      ot: nextOt,
+      remark: nextRemark,
+      updatedBy: myName,
+      updatedAt: Date.now(),
+      contributors: contributors
+    };
+
+    await saveRowNow(rowKey);
+    syncInputsFromState();
+
+    var def = ROW_DEFS.find(function (d) { return d.key === rowKey; });
+    var rowLabel = def ? (def.section + ' - ' + def.position) : rowKey;
+    if (mode === 'add') {
+      el.quickRemark.value = '';
+    }
+    await Teza.ui.toast(
+      (mode === 'add' ? 'Đã cộng dồn vào ' : 'Đã cập nhật ') + rowLabel,
+      'success'
+    );
+  });
+
+  el.exportXlsxBtn.addEventListener('click', async function () {
+    el.exportXlsxBtn.disabled = true;
+    try {
+      var filename = 'Manpower_control_daily_' + state.date + '.xlsx';
+      var res = await Teza.ui.exportXlsx(filename, buildExportPayload());
+      if (res && res.cancelled) {
+        await Teza.ui.toast('Đã hủy lưu tệp Excel (.xlsx)', 'info');
+      } else if (res && res.demoMode) {
+        await Teza.ui.toast('Chế độ xem thử trình duyệt: mở trên Teza Desktop để lưu tệp .xlsx', 'info');
+      } else {
+        await Teza.ui.toast(
+          'Đã xuất Excel: ' + ((res && res.fileName) ? res.fileName : filename),
+          'success'
+        );
+      }
+    } catch (err) {
+      await Teza.ui.toast(
+        'Lỗi xuất Excel (.xlsx): ' + (err && err.message ? err.message : String(err)),
+        'error'
+      );
+    } finally {
+      el.exportXlsxBtn.disabled = false;
+    }
+  });
 
   el.exportCsvBtn.addEventListener('click', async function () {
-    var rows = filteredEntries();
-    if (rows.length === 0) {
-      await Teza.ui.toast('Không có dữ liệu để xuất CSV', 'warn');
-      return;
+    var dept = (state.meta.dept || '').trim() || 'WH';
+    var totals = computeAllTotals();
+    var headers = ['Dept', 'Section', 'Shift', 'Position', 'N Working', 'OT', 'Bal', 'Remark'];
+    var csvRows = [];
+
+    for (var sIdx = 0; sIdx < SECTIONS.length; sIdx += 1) {
+      var sec = SECTIONS[sIdx];
+      var secDefs = ROW_DEFS.filter(function (d) { return d.section === sec; });
+      for (var i = 0; i < secDefs.length; i += 1) {
+        var def = secDefs[i];
+        var r = state.rows[def.key] || emptyRowState();
+        var nw = toNonNegInt(r.nWorking);
+        var ot = toNonNegInt(r.ot);
+        var shiftCode = def.shiftField ? (state.meta[def.shiftField] || '') : '';
+        csvRows.push([dept, def.section, shiftCode, def.position, nw, ot, ot - nw, r.remark || '']);
+      }
+      csvRows.push([dept, sec, '', 'SUB Total', totals[sec].nw, totals[sec].ot, totals[sec].bal, '']);
     }
-    var headers = ['STT', 'Ngày', 'Mã NV', 'Họ tên', 'Ca', 'Số giờ', 'Lý do', 'Trạng thái', 'Người duyệt'];
-    var csvRows = rows.map(function (rec, idx) {
-      var p = rec.payload || {};
-      return [
-        idx + 1,
-        p.date || '',
-        p.uid || '',
-        p.employeeName || '',
-        p.shift || '',
-        Number(p.hours) || 0,
-        p.reason || '',
-        statusLabel(p.status),
-        p.reviewedBy || ''
-      ];
-    });
-    var period = el.filterMode.value === 'day'
-      ? (el.filterDay.value || todayIso())
-      : (el.filterMonth.value || todayIso().slice(0, 7));
-    await Teza.ui.exportCsv('tang-ca-' + period + '.csv', headers, csvRows);
-    await Teza.ui.toast('Đã xuất tệp CSV Excel (UTF-8 BOM)', 'success');
+    csvRows.push([dept, 'TOTAL', '', 'SUM', totals.totalNw, totals.totalOt, totals.totalBal, 'OT Ratio: ' + totals.ratioPct + '%']);
+
+    var filename = 'Manpower_control_daily_' + state.date + '.csv';
+    try {
+      var res = await Teza.ui.exportCsv(filename, headers, csvRows);
+      if (res && res.cancelled) {
+        await Teza.ui.toast('Đã hủy lưu tệp CSV', 'info');
+      } else {
+        await Teza.ui.toast('Đã xuất tệp CSV (UTF-8 BOM)', 'success');
+      }
+    } catch (err) {
+      await Teza.ui.toast('Lỗi xuất CSV: ' + (err && err.message ? err.message : String(err)), 'error');
+    }
   });
 
   el.postSummaryBtn.addEventListener('click', async function () {
-    var rows = filteredEntries();
-    if (rows.length === 0) {
-      await Teza.ui.toast('Chưa có dữ liệu để tổng hợp', 'warn');
-      return;
+    var dept = (state.meta.dept || '').trim() || 'WH';
+    var totals = computeAllTotals();
+    var vpNight = toNonNegInt(state.meta.vpNightOt);
+    var lines = [
+      'MANPOWER CONTROL DAILY — ' + dept + ' (' + formatExcelDate(state.date) + ' / ' + formatExcelWeekday(state.date) + ')',
+      'Sản xuất OT: Day=' + totals.Day.ot + ' | Night=' + totals.Night.ot,
+      'VP OT: Day=' + totals.Direct.ot + ' | Night=' + vpNight,
+      '---',
+      'Direct: N Working=' + totals.Direct.nw + ', OT=' + totals.Direct.ot + ', Bal=' + totals.Direct.bal,
+      'Day (' + (state.meta.dayShiftCode || '-') + '): N Working=' + totals.Day.nw + ', OT=' + totals.Day.ot + ', Bal=' + totals.Day.bal,
+      'Night (' + (state.meta.nightShiftCode || '-') + '): N Working=' + totals.Night.nw + ', OT=' + totals.Night.ot + ', Bal=' + totals.Night.bal,
+      'SUM: N Working=' + totals.totalNw + ', OT=' + totals.totalOt + ', Bal=' + totals.totalBal + ' (' + totals.ratioPct + '% OT)'
+    ];
+    var remarkLines = [];
+    for (var i = 0; i < ROW_DEFS.length; i += 1) {
+      var def = ROW_DEFS[i];
+      var r = state.rows[def.key] || emptyRowState();
+      var rem = String(r.remark || '').trim();
+      if (rem) {
+        remarkLines.push('- [' + def.section + ' / ' + def.position + '] ' + rem.replace(/\n+/g, '; '));
+      }
     }
-    var periodLabel = el.filterMode.value === 'day'
-      ? ('ngày ' + (el.filterDay.value || todayIso()))
-      : el.filterMode.value === 'month'
-        ? ('tháng ' + (el.filterMonth.value || todayIso().slice(0, 7)))
-        : 'toàn bộ';
-    var lines = ['TỔNG HỢP TĂNG CA (' + periodLabel + ') - ' + (state.groupInfo.name || 'Nhóm')];
-    var totalApprovedHours = 0;
-    rows.forEach(function (rec, idx) {
-      var p = rec.payload || {};
-      if (p.status === 'approved') totalApprovedHours += Number(p.hours) || 0;
-      lines.push(
-        (idx + 1) + '. ' + (p.date || '') + ' | ' + (p.employeeName || p.uid) +
-        ' - ' + (Number(p.hours) || 0) + 'h (' + (p.shift || '') + ') [' + statusLabel(p.status) + '] ' +
-        (p.reason || '')
-      );
-    });
-    lines.push('Tổng cộng: ' + rows.length + ' đơn • ' + (Math.round(totalApprovedHours * 10) / 10) + ' giờ đã duyệt.');
+    if (remarkLines.length > 0) {
+      lines.push('--- Ghi chú ---');
+      lines = lines.concat(remarkLines);
+    }
     await Teza.chat.postSummary(lines.join('\n'));
   });
 
   Teza.groupDb.onChange(function () {
-    refreshData();
+    if (state.pendingWrites === 0) {
+      loadDateData(state.date);
+    }
   });
 
   async function init() {
-    var today = todayIso();
-    el.otDate.value = today;
-    el.filterDay.value = today;
-    el.filterMonth.value = today.slice(0, 7);
+    buildExcelTableSkeleton();
+    populateQuickPositions();
     try {
       var info = await Teza.group.getInfo();
       if (info && typeof info === 'object') {
         state.groupInfo = Object.assign(state.groupInfo, info);
       }
     } catch (_) {}
-    await refreshData();
+    renderHeader();
+    await loadDateData(state.date);
   }
 
   init();
@@ -1884,7 +3014,8 @@ mod tests {
             assert!(!bytes.is_empty());
         }
 
-        // Overtime app specifically declares group:info, group:db, chat:post_summary, ui:export_csv
+        // Overtime / Manpower Daily app declares group:info, group:db, chat:post_summary, ui:export_csv
+        // (ui:export_csv grants both CSV and native .xlsx export while staying 100% compatible with Teza Hub v1)
         let ot = get_builtin_miniapp(BUILTIN_ID_OVERTIME_REGISTER)
             .unwrap()
             .manifest()
@@ -1893,5 +3024,14 @@ mod tests {
         assert!(ot.has_permission(MiniAppPermission::GroupDb));
         assert!(ot.has_permission(MiniAppPermission::ChatPostSummary));
         assert!(ot.has_permission(MiniAppPermission::UiExportCsv));
+
+        // Verify zero innerHTML usage and presence of native xlsx export in redesigned overtime app
+        let ot_js = std::str::from_utf8(
+            get_builtin_asset(BUILTIN_ID_OVERTIME_REGISTER, "app.js").unwrap(),
+        )
+        .unwrap();
+        assert!(!ot_js.contains("innerHTML"));
+        assert!(ot_js.contains("Teza.ui.exportXlsx("));
+        assert!(ot_js.contains("manpower_daily"));
     }
 }

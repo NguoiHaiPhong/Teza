@@ -269,6 +269,17 @@ export function sanitizeCsvFilename(rawFilename: string | null | undefined): str
   return /\.csv$/i.test(base) ? base : `${base}.csv`;
 }
 
+export function sanitizeXlsxFilename(rawFilename: string | null | undefined): string {
+  const base = (rawFilename || "")
+    .trim()
+    .replace(/.*[\\/]/, "")
+    .replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, "_")
+    .replace(/^\.+/, "")
+    .trim();
+  if (!base) return "teza-export.xlsx";
+  return /\.xlsx$/i.test(base) ? base : `${base}.xlsx`;
+}
+
 // ==================== Permission Display Categorization ====================
 
 export type MiniAppPermissionCategory = "basic" | "sensitive" | "network";
@@ -279,6 +290,7 @@ export const BASIC_MINIAPP_PERMISSIONS: ReadonlySet<string> = new Set([
   "composer:insert",
   "ui:toast",
   "ui:export_csv",
+  "ui:export_xlsx",
 ]);
 
 export const NETWORK_MINIAPP_PERMISSIONS: ReadonlySet<string> = new Set(["net:fetch"]);

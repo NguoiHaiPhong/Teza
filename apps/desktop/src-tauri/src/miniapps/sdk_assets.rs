@@ -344,6 +344,22 @@ pub const TEZA_SDK_JS: &str = r#"(function () {
           },
           120000
         );
+      },
+      exportXlsx: function (filename, payload) {
+        var safeName = typeof filename === 'string' && filename.trim()
+          ? filename.trim()
+          : 'export.xlsx';
+        if (!/\.xlsx$/i.test(safeName)) {
+          safeName += '.xlsx';
+        }
+        return rpcCall(
+          'ui.exportXlsx',
+          {
+            filename: safeName,
+            payload: payload && typeof payload === 'object' ? payload : {}
+          },
+          120000
+        );
       }
     })
   });
@@ -829,7 +845,7 @@ pub const SDK_SPEC_MARKDOWN: &str = r#"# Teza Mini Apps SDK v1 Specification
 - `scope`: `"personal"` | `"group"` | `"both"`.
 - `placements`: non-empty subset of `["side-panel", "full"]`.
 - `permissions`:
-  - **Basic (auto-granted):** `theme:read`, `storage:local`, `composer:insert`, `ui:toast`, `ui:export_csv`.
+  - **Basic (auto-granted):** `theme:read`, `storage:local`, `composer:insert`, `ui:toast`, `ui:export_csv`, `ui:export_xlsx`.
   - **Sensitive (explicit user/admin consent):** `thread:context`, `group:info`, `group:db`, `messages:selection`, `messages:read_recent`, `chat:post_summary`, `net:fetch`.
 - `networkAllowlist`: HTTPS/HTTP origin patterns (e.g. `"https://api.example.com"`). Requires `"net:fetch"`. Internal Tauri/localhost/loopback/private IPs are blocked.
 
@@ -864,6 +880,7 @@ pub const SDK_SPEC_MARKDOWN: &str = r#"# Teza Mini Apps SDK v1 Specification
 - `Teza.net.fetch(url, { method?, headers?, body?, timeoutMs? }) -> Promise<{ status, headers, body }>` (strictly gated by `networkAllowlist`)
 - `Teza.ui.toast(message, tone?: "info"|"success"|"warn"|"error") -> Promise<void>`
 - `Teza.ui.exportCsv(filename, headers, rows) -> Promise<void>` (UTF-8 BOM Excel-safe CSV)
+- `Teza.ui.exportXlsx(filename, payload) -> Promise<{ saved: boolean, cancelled?: boolean, path?: string, fileName?: string }>` (Native `.xlsx` OpenXML workbook saved via OS Save File dialog; supports `{ template: "manpower_daily", date, dept, dayShiftCode, nightShiftCode, vpNightOt, rows }` and `{ template: "table", sheetName?, headers, rows }`)
 
 ## 5. Offline UI Kit Classes (`teza-app://_sdk/teza-ui.css`)
 Layout: `.tz-app`, `.tz-header`, `.tz-title`, `.tz-subtitle`, `.tz-card`, `.tz-row`, `.tz-row-between`, `.tz-stack`, `.tz-grid-2`, `.tz-grow`, `.tz-divider`, `.tz-empty`.
@@ -990,7 +1007,7 @@ Follow this exact workflow whenever creating or modifying a Teza Mini App:
    - Include `<link rel="stylesheet" href="teza-app://_sdk/teza-ui.css">` — NEVER use external CDN `<script>` or `<link>` URLs.
    - Put JavaScript in separate `app.js` files (`<script src="app.js" defer></script>`).
    - NEVER access `window.__TAURI__`, `window.parent`, `window.top`, `localStorage`, `document.cookie`, `eval()`, or raw `fetch()`.
-   - Use `Teza.local` for personal persistence, `Teza.groupDb` for group data, `Teza.composer.insertText` for chat templates, `Teza.chat.postSummary` for confirmed summaries, `Teza.ui.exportCsv` for Excel UTF-8 BOM exports, and `Teza.net.fetch` ONLY for declared `networkAllowlist` domains.
+   - Use `Teza.local` for personal persistence, `Teza.groupDb` for group data, `Teza.composer.insertText` for chat templates, `Teza.chat.postSummary` for confirmed summaries, `Teza.ui.exportCsv` / `Teza.ui.exportXlsx` for Excel exports, and `Teza.net.fetch` ONLY for declared `networkAllowlist` domains.
    - Escape all untrusted text via `textContent` (never inject raw message text into `innerHTML`).
 4. **Validate until 0 errors**:
    - Run `miniapp_validate_draft` and fix every reported error (and address warnings).
@@ -1046,6 +1063,7 @@ mod tests {
             "net.fetch",
             "ui.toast",
             "ui.exportCsv",
+            "ui.exportXlsx",
         ] {
             assert!(TEZA_SDK_JS.contains(method), "missing RPC method {method}");
         }

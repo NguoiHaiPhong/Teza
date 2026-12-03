@@ -63,12 +63,14 @@ use crate::miniapps::store_client::{
     load_store_sources, save_store_sources, MiniAppStoreCatalogDto, MiniAppStoreSourceDto,
     MiniAppStoreSourceInput, StoreFetchOptions,
 };
+use crate::miniapps::xlsx_export::{build_xlsx_from_rpc_params, sanitize_xlsx_filename};
 use crate::runtime::{chrono_now_ms, clear_expired_session, expired_code, main_window_hwnd, AppState};
 
 const MAX_ACTIVE_SESSIONS: usize = 32;
 const MAX_COMPOSER_INSERT_BYTES: usize = 64 * 1024;
 const MAX_POST_SUMMARY_BYTES: usize = 16 * 1024;
 const MAX_CSV_EXPORT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_XLSX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_NET_FETCH_REDIRECTS: usize = 5;
 const ZALO_NATIVE_SCAN_LIMIT: usize = 1000;
 
@@ -2416,6 +2418,83 @@ pub(crate) async fn miniapp_rpc(
             })))
         }
 
+        "ui.exportXlsx" | "ui:exportXlsx" | "ui:export_xlsx" => {
+            let export_perm = resolve_export_xlsx_permission(&session.manifest);
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                export_perm,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+
+            let raw_name = params_val
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("teza-export.xlsx");
+            let safe_name = sanitize_xlsx_filename(raw_name);
+
+            let xlsx_bytes = match build_xlsx_from_rpc_params(&params_val) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    return Ok(MiniAppRpcResponseDto::err(
+                        "EXPORT_XLSX_ERROR",
+                        err.to_string(),
+                    ));
+                }
+            };
+            if xlsx_bytes.len() > MAX_XLSX_EXPORT_BYTES {
+                return Ok(MiniAppRpcResponseDto::err(
+                    "XLSX_TOO_LARGE",
+                    "Tệp Excel (.xlsx) xuất ra vượt quá giới hạn 10 MiB.",
+                ));
+            }
+
+            let hwnd = main_window_hwnd(&app);
+            let name_for_dialog = safe_name.clone();
+            let save_res = tokio::task::spawn_blocking(move || {
+                file_dialog::pick_save_file(hwnd, &name_for_dialog, Some("xlsx"))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            let save_target = match save_res {
+                Ok(opt) => opt,
+                Err(err_msg) => {
+                    return Ok(MiniAppRpcResponseDto::err("EXPORT_XLSX_ERROR", err_msg));
+                }
+            };
+
+            let Some(dest_path) = save_target else {
+                return Ok(MiniAppRpcResponseDto::ok(json!({
+                    "saved": false,
+                    "cancelled": true,
+                })));
+            };
+
+            let dest_clone = dest_path.clone();
+            tokio::task::spawn_blocking(move || write_bytes_atomic(&dest_clone, &xlsx_bytes))
+                .await
+                .map_err(|e| e.to_string())??;
+
+            {
+                let mut saved = state.recent_saved_files.lock().await;
+                record_recent_saved_file(&mut saved, &dest_path);
+            }
+            let file_name = dest_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&safe_name)
+                .to_string();
+            Ok(MiniAppRpcResponseDto::ok(json!({
+                "saved": true,
+                "path": dest_path.to_string_lossy(),
+                "fileName": file_name,
+            })))
+        }
+
         _ => Ok(MiniAppRpcResponseDto::err(
             "UNSUPPORTED_METHOD",
             format!("Phương thức RPC không được hỗ trợ: {method_norm}"),
@@ -3194,6 +3273,16 @@ pub(crate) async fn miniapp_group_remove(
 // ============================================================================
 // Permission Gate, GroupDB Router, Zalo Approval Pin, Net Fetch Proxy & CSV
 // ============================================================================
+
+fn resolve_export_xlsx_permission(manifest: &MiniAppManifest) -> MiniAppPermission {
+    if manifest.has_permission(MiniAppPermission::UiExportXlsx) {
+        MiniAppPermission::UiExportXlsx
+    } else if manifest.has_permission(MiniAppPermission::UiExportCsv) {
+        MiniAppPermission::UiExportCsv
+    } else {
+        MiniAppPermission::UiExportXlsx
+    }
+}
 
 async fn check_rpc_permission(
     session: &MiniAppActiveSession,
@@ -4931,6 +5020,80 @@ mod tests {
         assert!(csv.contains("'-SUM(A1:A2)"));
         assert!(csv.contains("'+1+1"));
         assert_eq!(sanitize_csv_filename("../../evil<report>"), "evil_report_.csv");
+    }
+
+    #[tokio::test]
+    async fn xlsx_export_permission_gate_allows_export_xlsx_or_export_csv_and_blocks_undeclared() {
+        let root = temp_dir("xlsx-perm");
+        let store = Arc::new(tokio::sync::Mutex::new(
+            MessageStore::open(&root.join("history.db")).unwrap(),
+        ));
+        let make_session = |perms: Vec<MiniAppPermission>| MiniAppActiveSession {
+            session_id: "ma_xlsx_perm".into(),
+            app_id: "vn.teza.xlsx-test".into(),
+            thread_id: Some("g_1".into()),
+            group_id: Some("g_1".into()),
+            channel_token: "tok_xlsx".into(),
+            is_draft_preview: false,
+            is_sandbox_preview: false,
+            draft_id: None,
+            manifest: MiniAppManifest {
+                schema_version: 1,
+                id: "vn.teza.xlsx-test".into(),
+                name: "XLSX Test".into(),
+                version: "1.0.0".into(),
+                author: "Teza".into(),
+                description: String::new(),
+                scope: crate::miniapps::manifest::MiniAppScope::Group,
+                placements: vec![crate::miniapps::manifest::MiniAppPlacement::SidePanel],
+                entry: "index.html".into(),
+                icon: None,
+                permissions: perms,
+                network_allowlist: Vec::new(),
+            },
+            route_kind: MiniAppSessionRouteKind::Builtin,
+            package_files: None,
+            created_at_ms: 1000,
+            sandbox_local_kv: HashMap::new(),
+            sandbox_group_db: HashMap::new(),
+        };
+
+        let s_xlsx = make_session(vec![MiniAppPermission::UiExportXlsx]);
+        assert!(check_rpc_permission(
+            &s_xlsx,
+            resolve_export_xlsx_permission(&s_xlsx.manifest),
+            &store,
+            Some("g_1"),
+        )
+        .await
+        .is_ok());
+
+        let s_csv = make_session(vec![MiniAppPermission::UiExportCsv]);
+        assert!(check_rpc_permission(
+            &s_csv,
+            resolve_export_xlsx_permission(&s_csv.manifest),
+            &store,
+            Some("g_1"),
+        )
+        .await
+        .is_ok());
+
+        let s_none = make_session(vec![MiniAppPermission::ThemeRead]);
+        let err = check_rpc_permission(
+            &s_none,
+            resolve_export_xlsx_permission(&s_none.manifest),
+            &store,
+            Some("g_1"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error.as_ref().unwrap().code, "PERMISSION_NOT_DECLARED");
+        assert_eq!(
+            err.error.as_ref().unwrap().permission.as_deref(),
+            Some("ui:export_xlsx")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

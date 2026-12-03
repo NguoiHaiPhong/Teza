@@ -87,6 +87,8 @@ pub enum MiniAppPermission {
     UiToast,
     #[serde(rename = "ui:export_csv")]
     UiExportCsv,
+    #[serde(rename = "ui:export_xlsx")]
+    UiExportXlsx,
     #[serde(rename = "thread:context")]
     ThreadContext,
     #[serde(rename = "group:info")]
@@ -130,6 +132,7 @@ impl MiniAppPermission {
             Self::ComposerInsert => "composer:insert",
             Self::UiToast => "ui:toast",
             Self::UiExportCsv => "ui:export_csv",
+            Self::UiExportXlsx => "ui:export_xlsx",
             Self::ThreadContext => "thread:context",
             Self::GroupInfo => "group:info",
             Self::GroupDb => "group:db",
@@ -147,6 +150,7 @@ impl MiniAppPermission {
             "composer:insert" => Some(Self::ComposerInsert),
             "ui:toast" => Some(Self::UiToast),
             "ui:export_csv" => Some(Self::UiExportCsv),
+            "ui:export_xlsx" => Some(Self::UiExportXlsx),
             "thread:context" => Some(Self::ThreadContext),
             "group:info" => Some(Self::GroupInfo),
             "group:db" => Some(Self::GroupDb),
@@ -165,6 +169,7 @@ impl MiniAppPermission {
             Self::ComposerInsert,
             Self::UiToast,
             Self::UiExportCsv,
+            Self::UiExportXlsx,
             Self::ThreadContext,
             Self::GroupInfo,
             Self::GroupDb,
@@ -1044,6 +1049,12 @@ mod tests {
         assert!(!MiniAppPermission::ComposerInsert.is_sensitive());
         assert!(!MiniAppPermission::UiToast.is_sensitive());
         assert!(!MiniAppPermission::UiExportCsv.is_sensitive());
+        assert!(!MiniAppPermission::UiExportXlsx.is_sensitive());
+        assert!(MiniAppPermission::UiExportXlsx.is_basic());
+        assert_eq!(
+            MiniAppPermission::from_permission_str("ui:export_xlsx"),
+            Some(MiniAppPermission::UiExportXlsx)
+        );
 
         assert!(MiniAppPermission::ThreadContext.is_sensitive());
         assert!(MiniAppPermission::GroupInfo.is_sensitive());

@@ -857,6 +857,18 @@ fn check_manifest_permission_usage(
             ));
         }
     }
+    if line.contains("Teza.ui.exportXlsx(")
+        && !manifest.has_permission(MiniAppPermission::UiExportXlsx)
+        && !manifest.has_permission(MiniAppPermission::UiExportCsv)
+    {
+        warnings.push(issue(
+            ValidationSeverity::Warning,
+            "UNDECLARED_PERMISSION_USAGE",
+            path,
+            Some(line_no),
+            "Mã nguồn gọi 'Teza.ui.exportXlsx(' nhưng manifest.json chưa khai báo quyền 'ui:export_xlsx' (hoặc 'ui:export_csv').",
+        ));
+    }
 }
 
 /// Validates a draft project identifier (`^[a-z0-9][a-z0-9._-]{1,63}$`, no `..`, no reserved names).

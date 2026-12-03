@@ -908,21 +908,22 @@ pub fn build_teza_app_zip_bytes(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec
     build_teza_app_zip_bytes_with_options(files, ManifestValidationOptions::default())
 }
 
-pub fn build_teza_app_zip_bytes_with_options(
-    files: &BTreeMap<String, Vec<u8>>,
-    options: ManifestValidationOptions,
-) -> Result<Vec<u8>> {
-    validate_package_file_map(files, options)?;
-
+/// Deterministically writes a standard ZIP archive (method 0 STORED, UTF-8 names, fixed DOS timestamp)
+/// from an ordered sequence of `(relative_posix_path, raw_bytes)` entries.
+pub fn build_stored_zip_bytes<'a, I>(entries: I) -> Result<Vec<u8>>
+where
+    I: IntoIterator<Item = (&'a str, &'a [u8])>,
+{
     let mut out = Vec::new();
     let mut central_dir = Vec::new();
+    let mut entry_count_usize: usize = 0;
 
     // Fixed DOS date/time: 1980-01-01 00:00:00 for 100% deterministic SHA-256.
     const DOS_TIME: u16 = 0;
     const DOS_DATE: u16 = 0x0021;
     const UTF8_FLAG: u16 = 0x0800;
 
-    for (path, content) in files {
+    for (path, content) in entries {
         let name_bytes = path.as_bytes();
         let name_len = u16::try_from(name_bytes.len())
             .map_err(|_| anyhow!("Tên tệp quá dài cho ZIP header: '{path}'"))?;
@@ -967,13 +968,14 @@ pub fn build_teza_app_zip_bytes_with_options(
         central_dir.extend_from_slice(&((0o100_644u32) << 16).to_le_bytes());
         central_dir.extend_from_slice(&lfh_offset.to_le_bytes());
         central_dir.extend_from_slice(name_bytes);
+        entry_count_usize += 1;
     }
 
     let cd_offset = u32::try_from(out.len())
         .map_err(|_| anyhow!("Vị trí Central Directory vượt quá ZIP32"))?;
     let cd_size = u32::try_from(central_dir.len())
         .map_err(|_| anyhow!("Kích thước Central Directory vượt quá ZIP32"))?;
-    let entry_count = u16::try_from(files.len())
+    let entry_count = u16::try_from(entry_count_usize)
         .map_err(|_| anyhow!("Số lượng tệp vượt quá ZIP32"))?;
 
     out.extend_from_slice(&central_dir);
@@ -989,6 +991,14 @@ pub fn build_teza_app_zip_bytes_with_options(
     out.extend_from_slice(&0u16.to_le_bytes()); // comment len
 
     Ok(out)
+}
+
+pub fn build_teza_app_zip_bytes_with_options(
+    files: &BTreeMap<String, Vec<u8>>,
+    options: ManifestValidationOptions,
+) -> Result<Vec<u8>> {
+    validate_package_file_map(files, options)?;
+    build_stored_zip_bytes(files.iter().map(|(k, v)| (k.as_str(), v.as_slice())))
 }
 
 /// Recursively reads a local Mini App directory (rejecting all symlinks & enforcing caps),

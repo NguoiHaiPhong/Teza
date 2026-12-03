@@ -459,10 +459,11 @@ const DEMO_BUILTIN_MINIAPP_MANIFESTS: MiniAppManifestDto[] = [
   {
     schemaVersion: 1,
     id: "vn.teza.overtime-register",
-    name: "Đăng ký tăng ca",
-    version: "1.0.0",
+    name: "Đăng ký tăng ca (Manpower Daily)",
+    version: "2.0.0",
     author: "Teza Official",
-    description: "Nhân viên đăng ký tăng ca theo ngày/ca, trưởng nhóm duyệt, xuất Excel UTF-8 BOM và gửi tổng hợp vào nhóm.",
+    description:
+      "Cả nhóm cùng điền bảng kiểm soát nhân lực & tăng ca hằng ngày (Direct / Day / Night) và xuất đúng mẫu Excel Manpower control daily (.xlsx).",
     scope: "group",
     placements: ["side-panel", "full"],
     entry: "index.html",
@@ -516,7 +517,7 @@ const DEMO_MINIAPP_GROUP_BINDINGS = new Map<string, MiniAppGroupBindingDto[]>([
       {
         group_id: "grp-rust-vn",
         app_id: "vn.teza.overtime-register",
-        version: "1.0.0",
+        version: DEMO_BUILTIN_MINIAPP_MANIFESTS[3].version,
         sha256: DEMO_MINIAPP_INSTALLS[3].sha256,
         status: "approved",
         submitted_by: "me",
@@ -5678,6 +5679,18 @@ export const bridge = {
               filename: typeof p.filename === "string" ? p.filename : "export.csv",
               headers: Array.isArray(p.headers) ? p.headers : [],
               rows: Array.isArray(p.rows) ? p.rows : [],
+            },
+          };
+        case "ui.exportXlsx":
+        case "ui:exportXlsx":
+        case "ui:export_xlsx":
+          return {
+            ok: true,
+            result: {
+              saved: false,
+              cancelled: false,
+              demoMode: true,
+              fileName: typeof p.filename === "string" ? p.filename : "teza-export.xlsx",
             },
           };
         default:

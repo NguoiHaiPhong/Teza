@@ -40,6 +40,7 @@ import {
   normalizeStoreSourceUrl,
   partitionGroupBindings,
   sanitizeCsvFilename,
+  sanitizeXlsxFilename,
   validateMiniAppRpcRequest,
 } from "../src/utils/miniAppBridge.ts";
 import type { MiniAppGroupBindingDto, MiniAppManifestDto } from "../src/types.ts";
@@ -208,6 +209,13 @@ test("CSV UTF-8 BOM generator escapes Vietnamese text, quotes, newlines, and spr
   assert.equal(sanitizeCsvFilename("tang-ca-thang-12"), "tang-ca-thang-12.csv");
   assert.equal(sanitizeCsvFilename("../../evil\\report?.csv"), "report_.csv");
   assert.equal(sanitizeCsvFilename("   "), "teza-export.csv");
+
+  assert.equal(
+    sanitizeXlsxFilename("Manpower_control_daily_2026-12-03"),
+    "Manpower_control_daily_2026-12-03.xlsx",
+  );
+  assert.equal(sanitizeXlsxFilename("../../evil\\manpower?.xlsx"), "manpower_.xlsx");
+  assert.equal(sanitizeXlsxFilename("   "), "teza-export.xlsx");
 });
 
 test("permission categorization cleanly splits basic, sensitive, and network permissions", () => {
@@ -216,6 +224,8 @@ test("permission categorization cleanly splits basic, sensitive, and network per
   assert.equal(categorizeMiniAppPermission("composer:insert"), "basic");
   assert.equal(categorizeMiniAppPermission("ui:toast"), "basic");
   assert.equal(categorizeMiniAppPermission("ui:export_csv"), "basic");
+  assert.equal(categorizeMiniAppPermission("ui:export_xlsx"), "basic");
+  assert.equal(isSensitiveMiniAppPermission("ui:export_xlsx"), false);
   assert.equal(categorizeMiniAppPermission("group:db"), "sensitive");
   assert.equal(categorizeMiniAppPermission("messages:read_recent"), "sensitive");
   assert.equal(categorizeMiniAppPermission("chat:post_summary"), "sensitive");
@@ -231,10 +241,11 @@ test("permission categorization cleanly splits basic, sensitive, and network per
     "group:db",
     "net:fetch",
     "ui:export_csv",
+    "ui:export_xlsx",
     "group:db",
   ]);
   assert.deepEqual(grouped, {
-    basic: ["theme:read", "ui:export_csv"],
+    basic: ["theme:read", "ui:export_csv", "ui:export_xlsx"],
     sensitive: ["group:info", "group:db"],
     network: ["net:fetch"],
   });
@@ -582,11 +593,18 @@ test("detectPermissionEscalation flags newly added sensitive permissions and net
 
   // Adding only basic permissions + same allowlist (case/slash normalized) -> safe silent upgrade
   const basicUpgrade = detectPermissionEscalation(base, {
-    permissions: ["theme:read", "storage:local", "group:info", "ui:toast", "ui:export_csv"],
+    permissions: [
+      "theme:read",
+      "storage:local",
+      "group:info",
+      "ui:toast",
+      "ui:export_csv",
+      "ui:export_xlsx",
+    ],
     networkAllowlist: ["HTTPS://API.COMPANY.COM"],
   });
   assert.equal(basicUpgrade.requiresReapproval, false);
-  assert.deepEqual(basicUpgrade.addedPermissions, ["ui:toast", "ui:export_csv"]);
+  assert.deepEqual(basicUpgrade.addedPermissions, ["ui:toast", "ui:export_csv", "ui:export_xlsx"]);
   assert.deepEqual(basicUpgrade.addedSensitivePermissions, []);
   assert.deepEqual(basicUpgrade.addedNetworkAllowlist, []);
 

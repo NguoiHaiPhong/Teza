@@ -15,6 +15,7 @@ pub mod package;
 pub mod protocol;
 pub mod sdk_assets;
 pub mod store_client;
+pub mod xlsx_export;
 
 #[allow(unused_imports)]
 pub use builtins::{
@@ -54,8 +55,8 @@ pub use net_proxy::{
 };
 #[allow(unused_imports)]
 pub use package::{
-    build_teza_app_zip_bytes, build_teza_app_zip_bytes_with_options, crc32_ieee,
-    inflate_raw_bounded, load_local_miniapp_package, load_miniapp_from_dir,
+    build_stored_zip_bytes, build_teza_app_zip_bytes, build_teza_app_zip_bytes_with_options,
+    crc32_ieee, inflate_raw_bounded, load_local_miniapp_package, load_miniapp_from_dir,
     load_miniapp_from_dir_with_options, pack_draft_to_teza_app, parse_teza_app_zip_bytes,
     parse_teza_app_zip_bytes_with_options, sha256_bytes, sha256_file, sha256_hex,
     unpack_teza_app_bytes_to_dir, unpack_teza_app_to_dir, validate_package_file_map,
@@ -73,6 +74,13 @@ pub use protocol::{
 #[allow(unused_imports)]
 pub use sdk_assets::{
     get_sdk_asset, SDK_SPEC_MARKDOWN, SKILL_MD_CONTENT, TEZA_SDK_JS, TEZA_UI_CSS,
+};
+#[allow(unused_imports)]
+pub use xlsx_export::{
+    build_manpower_daily_xlsx, build_simple_table_xlsx, build_xlsx_from_rpc_params,
+    iso_date_to_excel_serial_and_weekday, parse_manpower_daily_input, sanitize_excel_string,
+    sanitize_xlsx_filename, ManpowerDailyRowInput, ManpowerDailySheetInput, ManpowerRowSpec,
+    MANPOWER_ROW_SPECS,
 };
 
 #[cfg(test)]
