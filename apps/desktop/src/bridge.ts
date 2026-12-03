@@ -33,10 +33,12 @@ import type {
   ApiClientDto,
   AppUpdateInfo,
   AttachmentMeta,
+  BlockedUserDto,
   CallAudioTestResultDto,
   CallDevicesDto,
   CallStateDto,
   ChatFolderDto,
+  ContactFriendDto,
   CreateApiClientInput,
   CreateGroupResultDto,
   CreateScheduledMessageInput,
@@ -45,6 +47,7 @@ import type {
   DraftTranslationResult,
   FolderFilter,
   FriendActionResultDto,
+  FriendOnlineStatusDto,
   FriendRequestItemDto,
   FriendRequestsListDto,
   GDriveCloudItemDto,
@@ -57,6 +60,8 @@ import type {
   GifItem,
   GroupActionResultDto,
   GroupDeputyResultDto,
+  GroupInvitationItemDto,
+  GroupInvitesListDto,
   GroupLinkDetailDto,
   GroupSettingsDto,
   KickGroupMembersResultDto,
@@ -103,6 +108,7 @@ import type {
   PendingReviewItemResultDto,
   PhotoAlbumBundle,
   PollDto,
+  PresenceUpdatedEvent,
   RegionCaptureDto,
   RegionOverlayLabelsDto,
   RelayConfigSummary,
@@ -1193,6 +1199,93 @@ const DEMO_GROUP_LINKS: Record<string, GroupLinkDetailDto> = {
   },
 };
 const DEMO_SOCIAL_LISTENERS = new Set<(ev: SocialWsEventDto) => void>();
+const DEMO_PRESENCE_LISTENERS = new Set<(ev: PresenceUpdatedEvent) => void>();
+
+const DEMO_CONTACT_FRIENDS: ContactFriendDto[] = [
+  {
+    uid: "dm-minh",
+    display_name: "Trần Minh",
+    zalo_name: "Trần Minh",
+    alias: "Anh Minh PM",
+    avatar: "",
+    phone: "0912345678",
+    is_close_friend: true,
+    is_blocked: false,
+    is_online: true,
+    last_online_ts: Date.now(),
+    last_action_ts: Date.now() - 120_000,
+  },
+  {
+    uid: "u2",
+    display_name: "Nguyễn An",
+    zalo_name: "Nguyễn An",
+    alias: "",
+    avatar: "",
+    phone: "0987654321",
+    is_close_friend: false,
+    is_blocked: false,
+    is_online: false,
+    last_online_ts: Date.now() - 15 * 60_000,
+    last_action_ts: Date.now() - 600_000,
+  },
+  {
+    uid: "u-dao-nu",
+    display_name: "Đào Nụ",
+    zalo_name: "Đào Nụ",
+    alias: "",
+    avatar: "",
+    phone: "",
+    is_close_friend: true,
+    is_blocked: false,
+    is_online: false,
+    last_online_ts: Date.now() - 2 * 3_600_000,
+    last_action_ts: Date.now() - 7_200_000,
+  },
+  {
+    uid: "u-kim",
+    display_name: "김민수",
+    zalo_name: "김민수",
+    alias: "김민수 부장님",
+    avatar: "",
+    phone: "+821012345678",
+    is_close_friend: false,
+    is_blocked: false,
+    is_online: true,
+    last_online_ts: Date.now(),
+    last_action_ts: Date.now() - 300_000,
+  },
+];
+
+let DEMO_GROUP_INVITES: GroupInvitationItemDto[] = [
+  {
+    group_id: "grp-inv-design",
+    name: "Thiết kế Sản phẩm Teza",
+    avatar: "",
+    creator_id: "u2",
+    total_members: 18,
+    inviter_id: "dm-minh",
+    inviter_name: "Trần Minh",
+    inviter_avatar: "",
+    expired_ts: Date.now() + 7 * 86_400_000,
+    invite_type: 0,
+    is_pending_review: false,
+  },
+  {
+    group_id: "grp-inv-ops",
+    name: "Ban Điều Hành Dự Án",
+    avatar: "",
+    creator_id: "u-kim",
+    total_members: 42,
+    inviter_id: "u2",
+    inviter_name: "Nguyễn An",
+    inviter_avatar: "",
+    expired_ts: Date.now() + 3 * 86_400_000,
+    invite_type: 1,
+    is_pending_review: true,
+  },
+];
+
+const DEMO_BLOCKED_PROFILES: Record<string, BlockedUserDto> = {};
 
 function emitDemoSocialEvent(ev: SocialWsEventDto): void {
   const snapshot: SocialWsEventDto = { ...ev };
@@ -4187,6 +4280,156 @@ export const bridge = {
       handler(event.payload);
     });
   },
+  async contactsListFriends(): Promise<ContactFriendDto[]> {
+    if (!isTauri()) {
+      return DEMO_CONTACT_FRIENDS.map((f) => ({
+        ...f,
+        is_blocked: DEMO_BLOCKED.has(f.uid) || f.is_blocked,
+      }));
+    }
+    return invoke<ContactFriendDto[]>("contacts_list_friends");
+  },
+  async contactsGetOnlineStatuses(): Promise<FriendOnlineStatusDto[]> {
+    if (!isTauri()) {
+      return DEMO_CONTACT_FRIENDS.map((f) => ({
+        uid: f.uid,
+        is_online: f.is_online,
+        last_online_ts: f.last_online_ts,
+        status: f.is_online ? "online" : "offline",
+      }));
+    }
+    return invoke<FriendOnlineStatusDto[]>("contacts_get_online_statuses");
+  },
+  async groupInvitesList(
+    page?: number,
+    lastGroupId?: string | null,
+  ): Promise<GroupInvitesListDto> {
+    if (!isTauri()) {
+      const list = DEMO_GROUP_INVITES.map((inv) => ({ ...inv }));
+      const pageIdx = page ?? 0;
+      const items = pageIdx > 0 ? [] : list;
+      return {
+        invitations: items,
+        has_more: false,
+        total: list.length,
+        last_group_id: items.length > 0 ? items[items.length - 1].group_id : null,
+      };
+    }
+    return invoke<GroupInvitesListDto>("group_invites_list", {
+      page: page ?? 0,
+      lastGroupId: lastGroupId ?? null,
+    });
+  },
+  async groupInviteAccept(groupId: string): Promise<GroupActionResultDto> {
+    if (!isTauri()) {
+      const idx = DEMO_GROUP_INVITES.findIndex((inv) => inv.group_id === groupId);
+      const invite = idx >= 0 ? DEMO_GROUP_INVITES.splice(idx, 1)[0] : null;
+      if (invite && !DEMO_THREADS.some((t) => t.id === invite.group_id)) {
+        DEMO_THREADS.unshift({
+          id: invite.group_id,
+          title: invite.name,
+          original_name: invite.name,
+          alias: "",
+          avatar: invite.avatar,
+          kind: "group",
+          last_preview: "Bạn đã tham gia nhóm",
+          last_ts: Date.now(),
+          unread_count: 0,
+          is_pinned: false,
+          is_muted: false,
+          last_read_in_ts: 0,
+          peer_read_ts: 0,
+          muted_until_ts: 0,
+          is_archived: false,
+        });
+      }
+      emitDemoSocialEvent({
+        kind: "group_invite_updated",
+        thread_id: groupId,
+        user_id: null,
+        self_removed: false,
+      });
+      return {
+        ok: true,
+        group_id: groupId,
+        message: "",
+      };
+    }
+    return invoke<GroupActionResultDto>("group_invite_accept", { groupId });
+  },
+  async groupInviteReject(
+    groupIds: string[],
+    block?: boolean,
+  ): Promise<GroupActionResultDto> {
+    if (!isTauri()) {
+      const rejectSet = new Set(groupIds.map((id) => id.trim()).filter(Boolean));
+      DEMO_GROUP_INVITES = DEMO_GROUP_INVITES.filter((inv) => !rejectSet.has(inv.group_id));
+      emitDemoSocialEvent({
+        kind: "group_invite_updated",
+        thread_id: groupIds[0] ?? null,
+        user_id: null,
+        self_removed: false,
+      });
+      return {
+        ok: true,
+        group_id: groupIds[0] ?? "",
+        message: "",
+      };
+    }
+    return invoke<GroupActionResultDto>("group_invite_reject", {
+      groupIds,
+      block: Boolean(block),
+    });
+  },
+  async friendListBlocked(): Promise<BlockedUserDto[]> {
+    if (!isTauri()) {
+      const result: BlockedUserDto[] = [];
+      for (const uid of DEMO_BLOCKED) {
+        const saved = DEMO_BLOCKED_PROFILES[uid];
+        const friend = DEMO_CONTACT_FRIENDS.find((f) => f.uid === uid);
+        const thread = DEMO_THREADS.find((t) => t.id === uid);
+        result.push({
+          uid,
+          display_name:
+            saved?.display_name ||
+            friend?.display_name ||
+            thread?.title ||
+            `Người dùng ${uid}`,
+          avatar: saved?.avatar || friend?.avatar || thread?.avatar || "",
+        });
+      }
+      return result;
+    }
+    return invoke<BlockedUserDto[]>("friend_list_blocked");
+  },
+  async groupsFindByMemberUids(memberUids: string[]): Promise<Record<string, string[]>> {
+    if (!isTauri()) {
+      const wanted = new Set(memberUids.map((uid) => uid.trim()).filter(Boolean));
+      const out: Record<string, string[]> = {};
+      if (wanted.size === 0) return out;
+      for (const [groupId, meta] of Object.entries(DEMO_GROUP_MEMBERS)) {
+        for (const m of meta.members) {
+          if (wanted.has(m.id)) {
+            if (!out[m.id]) out[m.id] = [];
+            if (!out[m.id].includes(groupId)) out[m.id].push(groupId);
+          }
+        }
+      }
+      return out;
+    }
+    return invoke<Record<string, string[]>>("groups_find_by_member_uids", { memberUids });
+  },
+  async onPresenceUpdated(cb: (ev: PresenceUpdatedEvent) => void): Promise<() => void> {
+    if (!isTauri()) {
+      DEMO_PRESENCE_LISTENERS.add(cb);
+      return () => {
+        DEMO_PRESENCE_LISTENERS.delete(cb);
+      };
+    }
+    return listen<PresenceUpdatedEvent>("core://presence-updated", (event) => {
+      cb(event.payload);
+    });
+  },
 
   // ==================== Item #1: Optional AI Assistant ====================
   async aiGetConfig(): Promise<AiConfigDto> {
@@ -5188,9 +5431,18 @@ export const bridge = {
   },
   async setContactAlias(userId: string, alias: string): Promise<void> {
     if (!isTauri()) {
+      const cleanAlias = alias.trim();
       const t = DEMO_THREADS.find((item) => item.id === userId);
-      if (t && alias.trim()) {
-        t.title = alias.trim();
+      if (t) {
+        if (!t.original_name?.trim() && t.title.trim()) {
+          t.original_name = t.title.trim();
+        }
+        t.alias = cleanAlias;
+        t.title = cleanAlias || t.original_name || t.title;
+      }
+      const friend = DEMO_CONTACT_FRIENDS.find((item) => item.uid === userId);
+      if (friend) {
+        friend.alias = cleanAlias;
       }
       return;
     }

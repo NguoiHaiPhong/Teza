@@ -334,6 +334,13 @@ impl MessageStoreReader {
         })
     }
 
+    pub fn find_groups_by_member_uids(
+        &self,
+        member_uids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>> {
+        self.with_conn(|conn| MessageStore::find_groups_by_member_uids_with_conn(conn, member_uids))
+    }
+
     pub fn resolve_known_profiles(
         &self,
     ) -> Result<std::collections::HashMap<String, (String, String)>> {

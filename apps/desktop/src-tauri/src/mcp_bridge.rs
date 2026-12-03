@@ -7480,6 +7480,8 @@ mod tests {
                 .upsert_thread(&ThreadDto {
                     id: "t-1".into(),
                     title: "Nguyễn Văn An".into(),
+                    original_name: String::new(),
+                    alias: String::new(),
                     avatar: String::new(),
                     kind: ThreadKind::Direct,
                     last_preview: "Báo cáo doanh số quý 4".into(),
@@ -7928,6 +7930,8 @@ mod tests {
                     .upsert_thread(&ThreadDto {
                         id: tid.into(),
                         title: format!("Chat {tid}"),
+                        original_name: String::new(),
+                        alias: String::new(),
                         avatar: String::new(),
                         kind: ThreadKind::Direct,
                         last_preview: String::new(),
@@ -7939,8 +7943,8 @@ mod tests {
                         peer_read_ts: 0,
                         muted_until_ts: 0,
                         is_archived: false,
-                    is_hidden: false,
-                    is_low_priority: false,
+                        is_hidden: false,
+                        is_low_priority: false,
                     })
                     .expect("upsert thread");
             }
@@ -8910,6 +8914,8 @@ mod tests {
                 .upsert_thread(&ThreadDto {
                     id: "t-1".into(),
                     title: "Active Chat".into(),
+                    original_name: String::new(),
+                    alias: String::new(),
                     avatar: String::new(),
                     kind: ThreadKind::Direct,
                     last_preview: "Active msg".into(),
@@ -8942,6 +8948,8 @@ mod tests {
                 .upsert_thread(&ThreadDto {
                     id: "g987654".into(),
                     title: "Nhóm Dự Án".into(),
+                    original_name: String::new(),
+                    alias: String::new(),
                     avatar: String::new(),
                     kind: ThreadKind::Group,
                     last_preview: "Group msg".into(),

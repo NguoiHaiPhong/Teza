@@ -124,6 +124,23 @@ pub(super) fn is_placeholder_thread_title(title: &str, thread_id: &str) -> bool 
     trimmed.is_empty() || trimmed == thread_id.trim() || is_raw_numeric_uid_like(trimmed)
 }
 
+fn decrypt_thread_opt_field(cipher: &DbCipher, aad: &[u8], stored: &str) -> Result<String> {
+    if stored.is_empty() {
+        Ok(String::new())
+    } else {
+        cipher.decrypt_or_legacy(aad, stored)
+    }
+}
+
+fn normalize_member_uid(raw: &str) -> String {
+    raw.trim()
+        .split('_')
+        .next()
+        .unwrap_or(raw.trim())
+        .trim()
+        .to_string()
+}
+
 
 impl MessageStore {
     pub fn upsert_thread(&self, t: &ThreadDto) -> Result<()> {
@@ -197,12 +214,39 @@ impl MessageStore {
             ThreadKind::Cloud => "cloud",
         };
         let aad = thread_aad(&t.id);
-        let enc_title = cipher.encrypt_str(&aad, &t.title)?;
+        let clean_alias = t.alias.trim();
+        let clean_orig_raw = t.original_name.trim();
+        let clean_title_raw = t.title.trim();
+        let effective_orig = if !clean_orig_raw.is_empty()
+            && !is_placeholder_thread_title(clean_orig_raw, &t.id)
+        {
+            clean_orig_raw
+        } else if clean_alias.is_empty() && !is_placeholder_thread_title(clean_title_raw, &t.id) {
+            clean_title_raw
+        } else {
+            ""
+        };
+        let effective_title = if !clean_alias.is_empty() {
+            clean_alias
+        } else if !clean_title_raw.is_empty() {
+            clean_title_raw
+        } else if !effective_orig.is_empty() {
+            effective_orig
+        } else {
+            t.id.as_str()
+        };
+        let enc_title = cipher.encrypt_str(&aad, effective_title)?;
+        let enc_original_name = cipher.encrypt_str(&aad, effective_orig)?;
+        let enc_alias = cipher.encrypt_str(&aad, clean_alias)?;
         let enc_avatar = cipher.encrypt_str(&aad, &t.avatar)?;
         let enc_preview = cipher.encrypt_str(&aad, &t.last_preview)?;
         let preview_empty = t.last_preview.is_empty() as i64;
         let avatar_empty = t.avatar.is_empty() as i64;
-        let title_fallback = (t.title == t.id) as i64;
+        let title_fallback = (effective_title == t.id || effective_title.is_empty()) as i64;
+        let orig_fallback =
+            (effective_orig.is_empty() || is_placeholder_thread_title(effective_orig, &t.id))
+                as i64;
+        let alias_empty = clean_alias.is_empty() as i64;
         let clear_unread = (t.unread_count == 0
             && (t.last_preview.starts_with("Bạn:") || remote_read_authoritative))
             as i64;
@@ -214,11 +258,25 @@ impl MessageStore {
         };
         let mut stmt = conn.prepare_cached(
             r#"
-            INSERT INTO threads (id, title, title_norm, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority)
-            VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?15, ?16, ?17, ?18, ?20, ?21)
+            INSERT INTO threads (id, title, title_norm, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority)
+            VALUES (?1, ?2, '', ?22, ?23, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?15, ?16, ?17, ?18, ?20, ?21)
             ON CONFLICT(id) DO UPDATE SET
-                title = CASE WHEN ?12 = 1 THEN threads.title ELSE excluded.title END,
+                title = CASE
+                    WHEN ?25 = 0 THEN excluded.title
+                    WHEN ?12 = 1 THEN threads.title
+                    WHEN ?14 = 0 AND threads.alias != '' THEN threads.title
+                    ELSE excluded.title
+                END,
                 title_norm = '',
+                original_name = CASE
+                    WHEN ?24 = 1 THEN threads.original_name
+                    ELSE excluded.original_name
+                END,
+                alias = CASE
+                    WHEN ?25 = 0 THEN excluded.alias
+                    WHEN ?14 = 1 THEN excluded.alias
+                    ELSE threads.alias
+                END,
                 avatar = CASE WHEN ?11 = 1 THEN threads.avatar ELSE excluded.avatar END,
                 kind = excluded.kind,
                 last_preview = CASE
@@ -269,6 +327,10 @@ impl MessageStore {
             explicit_read_in_ts,
             t.is_hidden as i64,
             t.is_low_priority as i64,
+            enc_original_name,
+            enc_alias,
+            orig_fallback,
+            alias_empty,
         ])?;
         Ok(())
     }
@@ -303,56 +365,60 @@ impl MessageStore {
         offset: usize,
     ) -> Result<(Vec<ThreadDto>, bool)> {
         let base_sql = match folder {
-            FolderFilter::All => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::Priority => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority = 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::LowPriority => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority != 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::Unread => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE unread_count > 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::Direct => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'direct' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::Group => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'group' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
-            FolderFilter::Cloud => "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'cloud' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::All => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Priority => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority = 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::LowPriority => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE is_archived = 0 AND is_hidden = 0 AND is_low_priority != 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Unread => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE unread_count > 0 ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Direct => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'direct' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Group => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'group' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
+            FolderFilter::Cloud => "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority FROM threads WHERE kind = 'cloud' ORDER BY is_pinned DESC, last_ts DESC, id ASC",
         };
         if let Some(0) = limit {
             return Ok((Vec::new(), false));
         }
 
-        type RawThreadTuple = (
-            String,
-            String,
-            String,
-            String,
-            String,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-        );
-        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawThreadTuple> {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, i64>(9)?,
-                row.get::<_, i64>(10)?,
-                row.get::<_, i64>(11)?,
-                row.get::<_, i64>(12)?,
-                row.get::<_, i64>(13)?,
-                row.get::<_, i64>(14)?,
-            ))
+        struct RawThreadRow {
+            id: String,
+            enc_title: String,
+            enc_original_name: String,
+            enc_alias: String,
+            enc_avatar: String,
+            kind_str: String,
+            enc_preview: String,
+            last_ts: i64,
+            unread: i64,
+            pinned: i64,
+            muted: i64,
+            last_read_in_ts: i64,
+            peer_read_ts: i64,
+            raw_muted_until_ts: i64,
+            archived: i64,
+            hidden: i64,
+            low_priority: i64,
+        }
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawThreadRow> {
+            Ok(RawThreadRow {
+                id: row.get::<_, String>(0)?,
+                enc_title: row.get::<_, String>(1)?,
+                enc_original_name: row.get::<_, String>(2)?,
+                enc_alias: row.get::<_, String>(3)?,
+                enc_avatar: row.get::<_, String>(4)?,
+                kind_str: row.get::<_, String>(5)?,
+                enc_preview: row.get::<_, String>(6)?,
+                last_ts: row.get::<_, i64>(7)?,
+                unread: row.get::<_, i64>(8)?,
+                pinned: row.get::<_, i64>(9)?,
+                muted: row.get::<_, i64>(10)?,
+                last_read_in_ts: row.get::<_, i64>(11)?,
+                peer_read_ts: row.get::<_, i64>(12)?,
+                raw_muted_until_ts: row.get::<_, i64>(13)?,
+                archived: row.get::<_, i64>(14)?,
+                hidden: row.get::<_, i64>(15)?,
+                low_priority: row.get::<_, i64>(16)?,
+            })
         };
 
-        let mut raw_rows: Vec<RawThreadTuple> = match limit {
+        let mut raw_rows: Vec<RawThreadRow> = match limit {
             Some(lim) => {
                 let sql = format!("{base_sql} LIMIT ?1 OFFSET ?2");
                 let fetch_limit = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
@@ -378,9 +444,11 @@ impl MessageStore {
 
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut out = Vec::with_capacity(raw_rows.len());
-        for (
+        for RawThreadRow {
             id,
             enc_title,
+            enc_original_name,
+            enc_alias,
             enc_avatar,
             kind_str,
             enc_preview,
@@ -394,10 +462,12 @@ impl MessageStore {
             archived,
             hidden,
             low_priority,
-        ) in raw_rows
+        } in raw_rows
         {
             let aad = thread_aad(&id);
             let title = cipher.decrypt_str(&aad, &enc_title)?;
+            let original_name = decrypt_thread_opt_field(cipher, &aad, &enc_original_name)?;
+            let alias = decrypt_thread_opt_field(cipher, &aad, &enc_alias)?;
             let avatar = cipher.decrypt_str(&aad, &enc_avatar)?;
             let last_preview = cipher.decrypt_str(&aad, &enc_preview)?;
             let kind = match kind_str.as_str() {
@@ -412,6 +482,8 @@ impl MessageStore {
             out.push(ThreadDto {
                 id,
                 title,
+                original_name,
+                alias,
                 avatar,
                 kind,
                 last_preview,
@@ -611,6 +683,15 @@ impl MessageStore {
         }
 
         fts_delete_thread_in_tx(&tx, tid)?;
+        let clean_gid = crate::chat::parser::clean_group_id(tid).trim();
+        if !clean_gid.is_empty() && clean_gid != tid {
+            tx.execute(
+                "DELETE FROM group_member_index WHERE group_id = ?1 OR group_id = ?2",
+                params![tid, clean_gid],
+            )?;
+        } else {
+            tx.execute("DELETE FROM group_member_index WHERE group_id = ?1", params![tid])?;
+        }
         let del_msgs = tx.execute("DELETE FROM messages WHERE thread_id = ?1", params![tid])?;
         let del_threads = tx.execute("DELETE FROM threads WHERE id = ?1", params![tid])?;
         if del_msgs > 0 || del_threads > 0 {
@@ -716,6 +797,8 @@ impl MessageStore {
         struct RawThreadRow {
             id: String,
             enc_title: String,
+            enc_original_name: String,
+            enc_alias: String,
             enc_avatar: String,
             kind_str: String,
             enc_preview: String,
@@ -733,26 +816,28 @@ impl MessageStore {
         let row: Option<RawThreadRow> = self
             .conn
             .query_row(
-                "SELECT id, title, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority
+                "SELECT id, title, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority
                  FROM threads WHERE id = ?1 LIMIT 1",
                 params![thread_id],
                 |row| {
                     Ok(RawThreadRow {
                         id: row.get(0)?,
                         enc_title: row.get(1)?,
-                        enc_avatar: row.get(2)?,
-                        kind_str: row.get(3)?,
-                        enc_preview: row.get(4)?,
-                        last_ts: row.get(5)?,
-                        unread: row.get(6)?,
-                        pinned: row.get(7)?,
-                        muted: row.get(8)?,
-                        last_read_in_ts: row.get(9)?,
-                        peer_read_ts: row.get(10)?,
-                        raw_muted_until_ts: row.get(11)?,
-                        archived: row.get(12)?,
-                        hidden: row.get(13)?,
-                        low_priority: row.get(14)?,
+                        enc_original_name: row.get(2)?,
+                        enc_alias: row.get(3)?,
+                        enc_avatar: row.get(4)?,
+                        kind_str: row.get(5)?,
+                        enc_preview: row.get(6)?,
+                        last_ts: row.get(7)?,
+                        unread: row.get(8)?,
+                        pinned: row.get(9)?,
+                        muted: row.get(10)?,
+                        last_read_in_ts: row.get(11)?,
+                        peer_read_ts: row.get(12)?,
+                        raw_muted_until_ts: row.get(13)?,
+                        archived: row.get(14)?,
+                        hidden: row.get(15)?,
+                        low_priority: row.get(16)?,
                     })
                 },
             )
@@ -760,6 +845,8 @@ impl MessageStore {
         let Some(RawThreadRow {
             id,
             enc_title,
+            enc_original_name,
+            enc_alias,
             enc_avatar,
             kind_str,
             enc_preview,
@@ -779,6 +866,8 @@ impl MessageStore {
         };
         let aad = thread_aad(&id);
         let title = self.cipher.decrypt_str(&aad, &enc_title)?;
+        let original_name = decrypt_thread_opt_field(&self.cipher, &aad, &enc_original_name)?;
+        let alias = decrypt_thread_opt_field(&self.cipher, &aad, &enc_alias)?;
         let avatar = self.cipher.decrypt_str(&aad, &enc_avatar)?;
         let last_preview = self.cipher.decrypt_str(&aad, &enc_preview)?;
         let kind = match kind_str.as_str() {
@@ -793,6 +882,8 @@ impl MessageStore {
         Ok(Some(ThreadDto {
             id,
             title,
+            original_name,
+            alias,
             avatar,
             kind,
             last_preview,
@@ -868,6 +959,8 @@ impl MessageStore {
             self.upsert_thread(&ThreadDto {
                 id: thread_id.to_string(),
                 title: clean_fallback_title.unwrap_or(thread_id).to_string(),
+                original_name: clean_fallback_title.unwrap_or("").to_string(),
+                alias: String::new(),
                 avatar: clean_fallback_avatar.unwrap_or("").to_string(),
                 kind: fallback_kind.unwrap_or(ThreadKind::Direct),
                 last_preview: preview.to_string(),
@@ -886,32 +979,39 @@ impl MessageStore {
         }
 
         if clean_fallback_title.is_some() || clean_fallback_avatar.is_some() {
-            let existing: Option<(String, String)> = self
+            let existing: Option<(String, String, String)> = self
                 .conn
                 .query_row(
-                    "SELECT title, avatar FROM threads WHERE id = ?1 LIMIT 1",
+                    "SELECT title, original_name, avatar FROM threads WHERE id = ?1 LIMIT 1",
                     params![thread_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            if let Some((enc_title, enc_avatar)) = existing {
+            if let Some((enc_title, enc_orig, enc_avatar)) = existing {
                 let curr_title = self.cipher.decrypt_str(&aad, &enc_title)?;
+                let curr_orig = decrypt_thread_opt_field(&self.cipher, &aad, &enc_orig)?;
                 let curr_avatar = self.cipher.decrypt_str(&aad, &enc_avatar)?;
                 let upgrade_title = clean_fallback_title
                     .filter(|_| is_placeholder_thread_title(&curr_title, thread_id));
+                let upgrade_orig = clean_fallback_title
+                    .filter(|_| is_placeholder_thread_title(&curr_orig, thread_id));
                 let upgrade_avatar = clean_fallback_avatar.filter(|_| curr_avatar.trim().is_empty());
-                if upgrade_title.is_some() || upgrade_avatar.is_some() {
+                if upgrade_title.is_some() || upgrade_orig.is_some() || upgrade_avatar.is_some() {
                     let next_enc_title = match upgrade_title {
                         Some(t) => self.cipher.encrypt_str(&aad, t)?,
                         None => enc_title,
+                    };
+                    let next_enc_orig = match upgrade_orig {
+                        Some(o) => self.cipher.encrypt_str(&aad, o)?,
+                        None => enc_orig,
                     };
                     let next_enc_avatar = match upgrade_avatar {
                         Some(a) => self.cipher.encrypt_str(&aad, a)?,
                         None => enc_avatar,
                     };
                     self.conn.execute(
-                        "UPDATE threads SET title = ?2, avatar = ?3, title_norm = '' WHERE id = ?1",
-                        params![thread_id, next_enc_title, next_enc_avatar],
+                        "UPDATE threads SET title = ?2, original_name = ?3, avatar = ?4, title_norm = '' WHERE id = ?1",
+                        params![thread_id, next_enc_title, next_enc_orig, next_enc_avatar],
                     )?;
                 }
             }
@@ -977,16 +1077,18 @@ impl MessageStore {
         if tid.is_empty() {
             return Ok(false);
         }
-        let existing: Option<(String, String)> = conn
-            .prepare_cached("SELECT title, avatar FROM threads WHERE id = ?1 LIMIT 1")?
-            .query_row(params![tid], |r| Ok((r.get(0)?, r.get(1)?)))
+        let existing: Option<(String, String, String, String)> = conn
+            .prepare_cached("SELECT title, original_name, alias, avatar FROM threads WHERE id = ?1 LIMIT 1")?
+            .query_row(params![tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .optional()?;
-        let Some((enc_title, enc_avatar)) = existing else {
+        let Some((enc_title, enc_orig, enc_alias, enc_avatar)) = existing else {
             return Ok(false);
         };
 
         let aad = thread_aad(tid);
         let curr_title = cipher.decrypt_str(&aad, &enc_title)?;
+        let curr_orig = decrypt_thread_opt_field(cipher, &aad, &enc_orig)?;
+        let curr_alias = decrypt_thread_opt_field(cipher, &aad, &enc_alias)?;
         let curr_avatar = cipher.decrypt_str(&aad, &enc_avatar)?;
 
         let clean_title = title.trim();
@@ -994,8 +1096,19 @@ impl MessageStore {
         let incoming_title_is_real =
             !clean_title.is_empty() && !is_raw_numeric_uid_like(clean_title);
         let curr_title_is_placeholder = is_placeholder_thread_title(&curr_title, tid);
+        let curr_orig_is_placeholder = is_placeholder_thread_title(&curr_orig, tid);
 
-        let next_title = if incoming_title_is_real
+        let next_orig = if incoming_title_is_real
+            || (!clean_title.is_empty() && curr_orig_is_placeholder)
+        {
+            clean_title
+        } else {
+            curr_orig.as_str()
+        };
+        let has_alias = !curr_alias.trim().is_empty();
+        let next_title = if has_alias {
+            curr_title.as_str()
+        } else if incoming_title_is_real
             || (!clean_title.is_empty() && curr_title_is_placeholder)
         {
             clean_title
@@ -1008,7 +1121,7 @@ impl MessageStore {
             curr_avatar.as_str()
         };
 
-        if next_title == curr_title && next_avatar == curr_avatar {
+        if next_title == curr_title && next_orig == curr_orig && next_avatar == curr_avatar {
             return Ok(false);
         }
 
@@ -1017,14 +1130,21 @@ impl MessageStore {
         } else {
             enc_title
         };
+        let next_enc_orig = if next_orig != curr_orig {
+            cipher.encrypt_str(&aad, next_orig)?
+        } else {
+            enc_orig
+        };
         let next_enc_avatar = if next_avatar != curr_avatar {
             cipher.encrypt_str(&aad, next_avatar)?
         } else {
             enc_avatar
         };
         let affected = conn
-            .prepare_cached("UPDATE threads SET title = ?2, avatar = ?3, title_norm = '' WHERE id = ?1")?
-            .execute(params![tid, next_enc_title, next_enc_avatar])?;
+            .prepare_cached(
+                "UPDATE threads SET title = ?2, original_name = ?3, avatar = ?4, title_norm = '' WHERE id = ?1",
+            )?
+            .execute(params![tid, next_enc_title, next_enc_orig, next_enc_avatar])?;
         Ok(affected > 0)
     }
 
@@ -1084,9 +1204,16 @@ impl MessageStore {
         } else {
             clean_title.to_string()
         };
+        let original_name = if is_placeholder_thread_title(&effective_title, tid) {
+            String::new()
+        } else {
+            effective_title.clone()
+        };
         let dto = ThreadDto {
             id: tid.to_string(),
             title: effective_title,
+            original_name,
+            alias: String::new(),
             avatar: avatar.trim().to_string(),
             kind: ThreadKind::Direct,
             last_preview: String::new(),
@@ -1291,6 +1418,189 @@ impl MessageStore {
             params![tid, enc_title],
         )?;
         Ok(())
+    }
+
+    /// Update a thread's user-assigned alias and immediately compute the effective display `title`
+    /// (`alias` if non-empty, otherwise restoring `original_name` without needing a network call).
+    /// Preserves `original_name` from the prior real `title` on pre-B7 rows that lacked it.
+    pub fn set_thread_alias(&self, thread_id: &str, alias: &str) -> Result<Option<ThreadDto>> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(None);
+        }
+        let existing: Option<(String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT title, original_name, alias FROM threads WHERE id = ?1 LIMIT 1",
+                params![tid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((enc_title, enc_orig, enc_alias)) = existing else {
+            return Ok(None);
+        };
+        let aad = thread_aad(tid);
+        let curr_title = self.cipher.decrypt_str(&aad, &enc_title)?;
+        let curr_orig = decrypt_thread_opt_field(&self.cipher, &aad, &enc_orig)?;
+        let curr_alias = decrypt_thread_opt_field(&self.cipher, &aad, &enc_alias)?;
+
+        let preserved_orig = if !curr_orig.trim().is_empty()
+            && !is_placeholder_thread_title(&curr_orig, tid)
+        {
+            curr_orig
+        } else if curr_alias.trim().is_empty() && !is_placeholder_thread_title(&curr_title, tid) {
+            curr_title
+        } else {
+            String::new()
+        };
+
+        let clean_alias = alias.trim();
+        let next_title = if !clean_alias.is_empty() {
+            clean_alias
+        } else if !preserved_orig.trim().is_empty() {
+            preserved_orig.as_str()
+        } else {
+            tid
+        };
+
+        let enc_next_title = self.cipher.encrypt_str(&aad, next_title)?;
+        let enc_next_orig = self.cipher.encrypt_str(&aad, &preserved_orig)?;
+        let enc_next_alias = self.cipher.encrypt_str(&aad, clean_alias)?;
+        self.conn.execute(
+            "UPDATE threads
+             SET title = ?2, original_name = ?3, alias = ?4, title_norm = ''
+             WHERE id = ?1",
+            params![tid, enc_next_title, enc_next_orig, enc_next_alias],
+        )?;
+        self.get_thread_row(tid)
+    }
+
+    /// Atomically replace the indexed member UIDs for a group thread in `main.group_member_index`.
+    /// Normalizes `group_id` via `clean_group_id` (matching `threads.id` format without `g` prefix)
+    /// and strips `_<ver>` suffixes from member UIDs.
+    pub fn replace_group_member_index(
+        &self,
+        group_id: &str,
+        member_uids: &[String],
+    ) -> Result<()> {
+        let gid = crate::chat::parser::clean_group_id(group_id).trim();
+        if gid.is_empty() || gid == "0" {
+            return Ok(());
+        }
+        let mut clean_members: Vec<String> = Vec::with_capacity(member_uids.len());
+        for raw in member_uids {
+            let uid = normalize_member_uid(raw);
+            if !uid.is_empty() && uid != "0" && !clean_members.iter().any(|x| x == &uid) {
+                clean_members.push(uid);
+            }
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM main.group_member_index WHERE group_id = ?1",
+            params![gid],
+        )?;
+        if !clean_members.is_empty() {
+            let mut ins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO main.group_member_index (group_id, member_uid, updated_ts)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for uid in &clean_members {
+                ins.execute(params![gid, uid, now_ms])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Batch variant of [`Self::replace_group_member_index`] inside a single SQLite transaction.
+    pub fn replace_group_member_index_batch(
+        &self,
+        groups: &std::collections::HashMap<String, Vec<String>>,
+    ) -> Result<()> {
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut del =
+                tx.prepare_cached("DELETE FROM main.group_member_index WHERE group_id = ?1")?;
+            let mut ins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO main.group_member_index (group_id, member_uid, updated_ts)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for (raw_gid, member_uids) in groups {
+                let gid = crate::chat::parser::clean_group_id(raw_gid).trim();
+                if gid.is_empty() || gid == "0" {
+                    continue;
+                }
+                del.execute(params![gid])?;
+                let mut seen: std::collections::HashSet<String> =
+                    std::collections::HashSet::with_capacity(member_uids.len());
+                for raw in member_uids {
+                    let uid = normalize_member_uid(raw);
+                    if !uid.is_empty() && uid != "0" && seen.insert(uid.clone()) {
+                        ins.execute(params![gid, uid, now_ms])?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Query `main.group_member_index` to find all group IDs containing each requested member UID.
+    /// Returns a map `member_uid -> Vec<group_id>` ordered by pinned & most recent group activity.
+    pub(super) fn find_groups_by_member_uids_with_conn(
+        conn: &Connection,
+        member_uids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>> {
+        let mut clean_uids: Vec<String> = Vec::with_capacity(member_uids.len());
+        for raw in member_uids {
+            let uid = normalize_member_uid(raw);
+            if !uid.is_empty() && uid != "0" && !clean_uids.iter().any(|x| x == &uid) {
+                clean_uids.push(uid);
+            }
+        }
+        let mut out: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        if clean_uids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in clean_uids.chunks(500) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT gmi.member_uid, gmi.group_id
+                 FROM main.group_member_index gmi
+                 LEFT JOIN main.threads t ON t.id = gmi.group_id
+                 WHERE gmi.member_uid IN ({placeholders})
+                 ORDER BY COALESCE(t.is_pinned, 0) DESC, COALESCE(t.last_ts, 0) DESC, gmi.group_id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params_iter = rusqlite::params_from_iter(chunk.iter().map(String::as_str));
+            let mut rows = stmt.query(params_iter)?;
+            while let Some(r) = rows.next()? {
+                let uid: String = r.get(0)?;
+                let gid: String = r.get(1)?;
+                let list = out.entry(uid).or_default();
+                if !list.iter().any(|existing| existing == &gid) {
+                    list.push(gid);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Find all indexed group thread IDs for each requested member UID (`member_uid -> Vec<group_id>`).
+    pub fn find_groups_by_member_uids(
+        &self,
+        member_uids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>> {
+        Self::find_groups_by_member_uids_with_conn(&self.conn, member_uids)
     }
 
     /// Authoritatively reconcile remote muted conversation state from `/api/social/profile/getmute`.

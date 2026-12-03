@@ -25,6 +25,7 @@ import {
   Bell,
   BellOff,
   Blocks,
+  BookUser,
   Bookmark,
   Briefcase,
   Check,
@@ -158,6 +159,11 @@ import {
   upsertMsg,
 } from "./utils/threadState";
 import { isImeComposingEvent, matchesSearchQuery, scoreSearchMatch } from "./utils/searchNormalize";
+import {
+  buildThreadSearchHaystack,
+  formatDisplayNameWithOriginal,
+  formatOnlinePresence,
+} from "./utils/contactsHelpers";
 import { copyTextReliable, extractCleanSelectionText } from "./utils/clipboard";
 import {
   canDemoteMember,
@@ -363,6 +369,7 @@ import type {
   ConnectionStatus,
   DownloadProgressDto,
   FolderFilter,
+  FriendOnlineStatusDto,
   LinkPreviewDto,
   MediaStoreItemDto,
   MessageDto,
@@ -476,6 +483,7 @@ const ForwardModal = lazy(() =>
   import("./components/ForwardModal").then((m) => ({ default: m.ForwardModal })),
 );
 const FriendRequestsModal = lazy(() => import("./components/FriendRequestsModal"));
+const ContactsView = lazy(() => import("./components/ContactsView"));
 const IncomingCallModal = lazy(() =>
   import("./components/IncomingCallModal").then((m) => ({ default: m.IncomingCallModal })),
 );
@@ -724,6 +732,13 @@ export default function App() {
   const [findUserInitialPhone, setFindUserInitialPhone] = useState("");
   const [friendRequestsOpen, setFriendRequestsOpen] = useState(false);
   const [pendingFriendRequestsCount, setPendingFriendRequestsCount] = useState(0);
+  const [pendingGroupInvitesCount, setPendingGroupInvitesCount] = useState(0);
+  const [contactsOpen, setContactsOpen] = useState(false);
+  const [onlineByUid, setOnlineByUid] = useState<Record<string, FriendOnlineStatusDto>>({});
+  const [sidebarMutualGroupsByUid, setSidebarMutualGroupsByUid] = useState<
+    Record<string, string[]>
+  >({});
+  const [sidebarMutualEpoch, setSidebarMutualEpoch] = useState(0);
   const [socialNotice, setSocialNotice] = useState<{
     text: string;
     tone: "info" | "success" | "warn" | "error";
@@ -1085,6 +1100,8 @@ export default function App() {
   const outboxSeqRef = useRef(0);
   const lastOptimisticTsRef = useRef(0);
   const aiChatOpenRef = useRef(aiChatOpen);
+  const contactsOpenRef = useRef(contactsOpen);
+  const sidebarMutualCacheRef = useRef<Map<string, Record<string, string[]>>>(new Map());
   const drawerOpenRef = useRef(drawerOpen);
   const aiConfigRef = useRef<AiConfigDto | null>(aiConfig);
   const aiEmergencyStoppingRef = useRef(false);
@@ -1210,12 +1227,15 @@ export default function App() {
   groupMembersCacheRef.current = groupMembersCache;
   pendingAttachmentsRef.current = pendingAttachments;
   aiChatOpenRef.current = aiChatOpen;
+  contactsOpenRef.current = contactsOpen;
   drawerOpenRef.current = drawerOpen;
   aiConfigRef.current = aiConfig;
   hasNewerHistoryRef.current = hasNewerHistory;
   updateInstallingRef.current = updateInstalling;
   quickSearchOpenRef.current = quickSearchOpen;
-  webAppHubOpenRef.current = Boolean(webAppHubOpen || (miniAppSidePanelOpen && miniAppFullMode));
+  webAppHubOpenRef.current = Boolean(
+    webAppHubOpen || contactsOpen || (miniAppSidePanelOpen && miniAppFullMode),
+  );
   const effectiveLocked = Boolean(authed && isLocked);
   effectiveLockedRef.current = effectiveLocked;
   const hasActiveVideoCall = Boolean(
@@ -1869,10 +1889,11 @@ export default function App() {
         if (targetFolder) {
           e.preventDefault();
           leaveWebApps();
+          setContactsOpen(false);
           setFolder(targetFolder);
         }
       } else if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-        if (hasBlockingOverlayRef.current || aiChatOpenRef.current) return;
+        if (hasBlockingOverlayRef.current || aiChatOpenRef.current || contactsOpenRef.current) return;
         const list = visibleThreadsRef.current;
         if (list.length === 0) return;
         e.preventDefault();
@@ -2669,6 +2690,11 @@ export default function App() {
     setProfileUid(null);
     setFriendRequestsOpen(false);
     setPendingFriendRequestsCount(0);
+    setPendingGroupInvitesCount(0);
+    setContactsOpen(false);
+    setOnlineByUid({});
+    setSidebarMutualGroupsByUid({});
+    sidebarMutualCacheRef.current.clear();
     setSocialNotice(null);
     setLeaveGroupTarget(null);
     setLeaveGroupSilent(false);
@@ -2865,6 +2891,7 @@ export default function App() {
         selectActiveAiSessionId(sid);
       }
       leaveWebApps();
+      setContactsOpen(false);
       setActiveThreadRootId(null);
       setDrawerOpen(false);
       setAiChatOpen(true);
@@ -2874,6 +2901,15 @@ export default function App() {
     },
     [leaveWebApps, selectActiveAiSessionId],
   );
+
+  const handleOpenContacts = useCallback(() => {
+    leaveWebApps();
+    setAiChatOpen(false);
+    setActiveThreadRootId(null);
+    setDrawerOpen(false);
+    setContactsOpen(true);
+    setMobilePane("chat");
+  }, [leaveWebApps]);
 
   useEffect(() => {
     if (!aiBackgroundNotice) return;
@@ -3543,6 +3579,7 @@ export default function App() {
         setActiveWebAppId(null);
         setWebAppHubOpen(false);
         setAiChatOpen(false);
+        setContactsOpen(false);
         setMiniAppFullMode(false);
         setMiniAppSidePanelOpen(true);
         setMiniAppSessionLoading(true);
@@ -4017,6 +4054,8 @@ export default function App() {
     try {
       const prevThreads = threadsRef.current;
       const list = await bridge.syncThreads("all");
+      sidebarMutualCacheRef.current.clear();
+      setSidebarMutualEpoch((n) => n + 1);
       threadsListGenRef.current += 1;
       setThreads(list);
       void bridge
@@ -4067,6 +4106,8 @@ export default function App() {
     try {
       const prevThreads = threadsRef.current;
       const list = await bridge.syncThreads("all");
+      sidebarMutualCacheRef.current.clear();
+      setSidebarMutualEpoch((n) => n + 1);
       threadsListGenRef.current += 1;
       setThreads(list);
       void bridge
@@ -4105,6 +4146,35 @@ export default function App() {
       setPendingFriendRequestsCount(Array.isArray(res.received) ? res.received.length : 0);
     } catch {
       // Best-effort badge refresh
+    }
+  }, []);
+
+  const refreshGroupInvitesCount = useCallback(async () => {
+    try {
+      const res = await bridge.groupInvitesList(0, null);
+      const count = Math.max(
+        typeof res.total === "number" && Number.isFinite(res.total) ? res.total : 0,
+        Array.isArray(res.invitations) ? res.invitations.length : 0,
+      );
+      setPendingGroupInvitesCount(count);
+    } catch {
+      // Best-effort badge refresh
+    }
+  }, []);
+
+  const refreshOnlineStatuses = useCallback(async () => {
+    try {
+      const list = await bridge.contactsGetOnlineStatuses();
+      if (!Array.isArray(list)) return;
+      setOnlineByUid((prev) => {
+        const next = { ...prev };
+        for (const item of list) {
+          if (item?.uid) next[item.uid] = item;
+        }
+        return next;
+      });
+    } catch {
+      // Best-effort presence refresh
     }
   }, []);
 
@@ -4509,6 +4579,7 @@ export default function App() {
         pendingSidebarScrollIdRef.current = null;
       }
       setAiChatOpen(false);
+      setContactsOpen(false);
       setSelectedId(tid);
     },
     [],
@@ -5405,6 +5476,17 @@ export default function App() {
   }, [authed, refreshFriendRequestsCount]);
 
   useEffect(() => {
+    if (!authed) return;
+    const timer = window.setTimeout(() => {
+      void refreshGroupInvitesCount();
+      void refreshOnlineStatuses();
+    }, 350);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [authed, refreshGroupInvitesCount, refreshOnlineStatuses]);
+
+  useEffect(() => {
     const q = filterText.trim();
     if (!authed || !hasHiddenPin || !isValidHiddenPin(q)) {
       setHiddenPinSearchMatched(false);
@@ -5535,6 +5617,8 @@ export default function App() {
             if (gid === selectedIdRef.current) {
               setDetailsRefreshTick((n) => n + 1);
             }
+            sidebarMutualCacheRef.current.clear();
+            setSidebarMutualEpoch((n) => n + 1);
             if (
               ev.kind === "group_updated" ||
               (ev.kind === "group_member_joined" &&
@@ -5543,6 +5627,11 @@ export default function App() {
               void refreshThreadsSilently();
             }
           }
+          return;
+        }
+
+        if (ev.kind === "group_invite_updated") {
+          void refreshGroupInvitesCount();
           return;
         }
 
@@ -5569,9 +5658,41 @@ export default function App() {
     authed,
     removeGroupThreadLocally,
     refreshFriendRequestsCount,
+    refreshGroupInvitesCount,
     refreshThreadsSilently,
     showSocialNotice,
   ]);
+
+  useEffect(() => {
+    if (!authed) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void bridge
+      .onPresenceUpdated((ev) => {
+        if (cancelled || !ev?.uid) return;
+        setOnlineByUid((prev) => ({
+          ...prev,
+          [ev.uid]: {
+            uid: ev.uid,
+            is_online: Boolean(ev.is_online),
+            last_online_ts: Number(ev.last_online_ts) || prev[ev.uid]?.last_online_ts || 0,
+            status: ev.is_online ? "online" : "offline",
+          },
+        }));
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [authed]);
 
   useEffect(() => {
     if (!leaveGroupTarget || effectiveLocked) return;
@@ -6434,8 +6555,12 @@ export default function App() {
       if (!q) return hiddenThreads;
       const scoredHidden: Array<{ t: ThreadDto; score: number }> = [];
       for (const t of hiddenThreads) {
+        const haystack = buildThreadSearchHaystack(t);
         const sc = Math.max(
-          scoreSearchMatch(`${t.title}\n${t.id}`, q),
+          scoreSearchMatch(t.title || "", q),
+          t.alias ? scoreSearchMatch(t.alias, q) : 0,
+          t.original_name ? scoreSearchMatch(t.original_name, q) : 0,
+          scoreSearchMatch(haystack, q),
           scoreSearchMatch(t.last_preview || "", q) * 0.5,
         );
         if (sc > 0) scoredHidden.push({ t, score: sc });
@@ -6445,10 +6570,16 @@ export default function App() {
     }
     if (q) {
       // Cross-folder %% substring search across ALL threads (including locked hidden threads
-      // matched strictly on title/id so hidden message previews never leak before PIN unlock).
+      // matched strictly on title/alias/original_name/id so hidden message previews never leak before PIN unlock).
       const scored: Array<{ t: ThreadDto; score: number }> = [];
       for (const t of threads) {
-        const titleScore = scoreSearchMatch(`${t.title}\n${t.id}`, q);
+        const haystack = buildThreadSearchHaystack(t);
+        const titleScore = Math.max(
+          scoreSearchMatch(t.title || "", q),
+          t.alias ? scoreSearchMatch(t.alias, q) : 0,
+          t.original_name ? scoreSearchMatch(t.original_name, q) : 0,
+          scoreSearchMatch(haystack, q),
+        );
         const previewScore =
           !t.is_hidden && titleScore === 0 ? scoreSearchMatch(t.last_preview || "", q) * 0.5 : 0;
         const best = Math.max(titleScore, previewScore);
@@ -6481,6 +6612,124 @@ export default function App() {
     unreadFilterPreservedId,
   ]);
   visibleThreadsRef.current = visibleThreads;
+
+  const sidebarTrimmedQuery = filterText.trim();
+  const sidebarMatchedDirectContacts = useMemo(() => {
+    if (!sidebarTrimmedQuery || isHiddenListVisible) return [];
+    return visibleThreads
+      .filter((t) => t.kind === "direct" && !t.is_hidden)
+      .slice(0, 10);
+  }, [sidebarTrimmedQuery, isHiddenListVisible, visibleThreads]);
+
+  const sidebarMatchedDirectUidsKey = useMemo(
+    () => sidebarMatchedDirectContacts.map((t) => t.id).join(","),
+    [sidebarMatchedDirectContacts],
+  );
+
+  useEffect(() => {
+    if (!authed || !sidebarTrimmedQuery || isHiddenListVisible || !sidebarMatchedDirectUidsKey) {
+      setSidebarMutualGroupsByUid({});
+      return;
+    }
+    const cacheKey = `${sidebarTrimmedQuery.toLowerCase()}::${sidebarMatchedDirectUidsKey}`;
+    const cached = sidebarMutualCacheRef.current.get(cacheKey);
+    if (cached) {
+      setSidebarMutualGroupsByUid(cached);
+      return;
+    }
+    let cancelled = false;
+    const uids = sidebarMatchedDirectUidsKey.split(",").filter(Boolean);
+    const timer = window.setTimeout(() => {
+      void bridge
+        .groupsFindByMemberUids(uids)
+        .then((res) => {
+          if (cancelled) return;
+          const safeMap = res && typeof res === "object" ? res : {};
+          if (sidebarMutualCacheRef.current.size >= 60) {
+            const oldestKey = sidebarMutualCacheRef.current.keys().next().value;
+            if (oldestKey !== undefined) sidebarMutualCacheRef.current.delete(oldestKey);
+          }
+          sidebarMutualCacheRef.current.set(cacheKey, safeMap);
+          setSidebarMutualGroupsByUid(safeMap);
+        })
+        .catch(() => {
+          if (!cancelled) setSidebarMutualGroupsByUid({});
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    authed,
+    sidebarTrimmedQuery,
+    isHiddenListVisible,
+    sidebarMatchedDirectUidsKey,
+    sidebarMutualEpoch,
+  ]);
+
+  const sidebarMutualGroups = useMemo(() => {
+    if (!sidebarTrimmedQuery || isHiddenListVisible || sidebarMatchedDirectContacts.length === 0) {
+      return [];
+    }
+    const directMatchedIds = new Set(visibleThreads.map((t) => t.id));
+    const groupLookup = new Map<string, ThreadDto>();
+    for (const t of threads) {
+      if (t.kind !== "group" || t.is_hidden) continue;
+      groupLookup.set(t.id, t);
+      const stripped = t.id.startsWith("g") ? t.id.slice(1) : t.id;
+      if (!groupLookup.has(stripped)) groupLookup.set(stripped, t);
+      const prefixed = t.id.startsWith("g") ? t.id : `g${t.id}`;
+      if (!groupLookup.has(prefixed)) groupLookup.set(prefixed, t);
+    }
+
+    const memberNameByUid = new Map<string, string>();
+    for (const contact of sidebarMatchedDirectContacts) {
+      const { primary } = formatDisplayNameWithOriginal(
+        contact.title,
+        contact.alias,
+        contact.original_name,
+      );
+      memberNameByUid.set(contact.id, primary || contact.title || contact.id);
+    }
+
+    const byGroupId = new Map<string, { thread: ThreadDto; memberNames: string[] }>();
+    for (const [uid, groupIds] of Object.entries(sidebarMutualGroupsByUid)) {
+      const memberName = memberNameByUid.get(uid);
+      if (!memberName || !Array.isArray(groupIds)) continue;
+      for (const rawGid of groupIds) {
+        const groupThread = groupLookup.get(rawGid);
+        if (!groupThread || groupThread.is_hidden || directMatchedIds.has(groupThread.id)) {
+          continue;
+        }
+        const existing = byGroupId.get(groupThread.id);
+        if (existing) {
+          if (!existing.memberNames.includes(memberName)) {
+            existing.memberNames.push(memberName);
+          }
+        } else {
+          byGroupId.set(groupThread.id, {
+            thread: groupThread,
+            memberNames: [memberName],
+          });
+        }
+      }
+    }
+
+    return Array.from(byGroupId.values())
+      .sort(
+        (a, b) =>
+          b.memberNames.length - a.memberNames.length || compareThreads(a.thread, b.thread),
+      )
+      .slice(0, 15);
+  }, [
+    sidebarTrimmedQuery,
+    isHiddenListVisible,
+    sidebarMatchedDirectContacts,
+    visibleThreads,
+    threads,
+    sidebarMutualGroupsByUid,
+  ]);
 
   useEffect(() => {
     const targetId = pendingSidebarScrollIdRef.current;
@@ -6924,7 +7173,7 @@ export default function App() {
   const handleRailFolderClick = useCallback(
     (targetFolderKey: string) => {
       const overlayOpen = Boolean(
-        activeWebApp || webAppHubVisible || miniAppFullVisible || aiChatOpen,
+        activeWebApp || webAppHubVisible || miniAppFullVisible || aiChatOpen || contactsOpen,
       );
       const res = resolveAppRailFolderClick({
         targetFolderKey,
@@ -6934,6 +7183,7 @@ export default function App() {
       });
       leaveWebApps();
       if (aiChatOpen) setAiChatOpen(false);
+      if (contactsOpen) setContactsOpen(false);
       prevFolderKeyRef.current = res.nextFolderKey;
       setFolder(res.nextFolderKey);
       setFolderUnreadOnly(res.nextUnreadOnly);
@@ -6947,6 +7197,7 @@ export default function App() {
       webAppHubVisible,
       miniAppFullVisible,
       aiChatOpen,
+      contactsOpen,
       folder,
       folderUnreadOnly,
       leaveWebApps,
@@ -6958,6 +7209,7 @@ export default function App() {
       selectedId &&
       hasActiveThread &&
       !aiChatOpen &&
+      !contactsOpen &&
       !activeWebApp &&
       !webAppHubOpen &&
       !miniAppFullVisible &&
@@ -7214,6 +7466,7 @@ export default function App() {
         return;
       }
       setAiChatOpen(false);
+      setContactsOpen(false);
       setWebAppHubOpen(false);
       setMiniAppFullMode(false);
       setActiveWebAppId(item.id);
@@ -7302,6 +7555,7 @@ export default function App() {
       setActiveWebAppId(null);
       setWebAppHubOpen(false);
       setAiChatOpen(false);
+      setContactsOpen(false);
       setMiniAppSidePanelOpen(true);
       setMiniAppFullMode(openFull);
       if (!openFull && layout.autoCompactDrawer) {
@@ -12204,6 +12458,7 @@ export default function App() {
             const cloudId = threads.find((t) => t.kind === "cloud")?.id || "cloud-me";
             openThreadById(cloudId);
           }}
+          onOpenContacts={handleOpenContacts}
           onOpenAiChat={handleOpenAiChat}
           onOpenScheduledMessages={() => {
             setScheduledInitialThreadId(selectedId);
@@ -12211,6 +12466,7 @@ export default function App() {
           }}
           onOpenArchived={() => {
             leaveWebApps();
+            setContactsOpen(false);
             setFolder("archived");
           }}
           onOpenFindUser={() => {
@@ -12219,6 +12475,7 @@ export default function App() {
           }}
           onOpenFriendRequests={() => setFriendRequestsOpen(true)}
           pendingFriendRequestsCount={pendingFriendRequestsCount}
+          pendingGroupInvitesCount={pendingGroupInvitesCount}
           onOpenFolders={() => {
             setEditingFolder(null);
             setFolderModalOpen(true);
@@ -12250,7 +12507,7 @@ export default function App() {
       <aside
         className={`tf-rail relative z-10 shrink-0 flex-col overflow-hidden ${
           layout.mode === "single"
-            ? mobilePane === "chat"
+            ? mobilePane === "chat" && !contactsOpen
               ? "hidden"
               : railDisplayMode === "icon-only"
                 ? "flex w-[52px]"
@@ -12292,8 +12549,10 @@ export default function App() {
         <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto px-1.5 py-1.5">
           {visibleBuiltInFolders.map((item) => {
             const Icon = item.icon;
-            const active = !activeWebApp && !webAppHubVisible && !aiChatOpen && folder === item.id;
-            const folderDisplayedInSidebar = !activeWebApp && !webAppHubVisible && folder === item.id;
+            const active =
+              !activeWebApp && !webAppHubVisible && !contactsOpen && !aiChatOpen && folder === item.id;
+            const folderDisplayedInSidebar =
+              !activeWebApp && !webAppHubVisible && !contactsOpen && folder === item.id;
             const supportsUnread = supportsFolderKeyUnreadFilter(item.id);
             const unreadFilterActive = folderDisplayedInSidebar && folderUnreadOnly && supportsUnread;
             const badge =
@@ -12373,8 +12632,10 @@ export default function App() {
 
           {customFolders.map((cf) => {
             const sel = `custom:${cf.id}`;
-            const active = !activeWebApp && !webAppHubVisible && !aiChatOpen && folder === sel;
-            const folderDisplayedInSidebar = !activeWebApp && !webAppHubVisible && folder === sel;
+            const active =
+              !activeWebApp && !webAppHubVisible && !contactsOpen && !aiChatOpen && folder === sel;
+            const folderDisplayedInSidebar =
+              !activeWebApp && !webAppHubVisible && !contactsOpen && folder === sel;
             const unreadFilterActive = folderDisplayedInSidebar && folderUnreadOnly;
             const badge = countFolderUnread(threads, sel, customFolders, muteTickNow);
             const isTextOnly = railDisplayMode === "text-only";
@@ -12471,6 +12732,59 @@ export default function App() {
             )}
           </button>
 
+          <div className="my-1 h-px w-8 shrink-0" style={{ background: "var(--border-subtle)" }} />
+          {(() => {
+            const active = contactsOpen && !activeWebApp && !webAppHubOpen && !miniAppFullVisible;
+            const contactsBadge = pendingFriendRequestsCount + pendingGroupInvitesCount;
+            const contactsLabel =
+              lang === "en" ? "Contacts" : lang === "ko" ? "연락처" : "Danh bạ";
+            const isTextOnly = railDisplayMode === "text-only";
+            return (
+              <button
+                type="button"
+                data-testid="rail-contacts-btn"
+                title={contactsLabel}
+                onClick={handleOpenContacts}
+                className={`tf-rail-btn ${active ? "tf-rail-btn-active" : ""} relative flex w-full shrink-0 rounded-xl ${
+                  railDisplayMode === "icon-only"
+                    ? "flex-col items-center justify-center py-2.5"
+                    : isTextOnly
+                      ? "flex-row items-center justify-between gap-1 py-2 pl-3 pr-2 text-left text-[12px] font-medium"
+                      : "flex-col items-center justify-center gap-1 py-2 text-xs font-medium"
+                }`}
+                style={{
+                  background: active ? "var(--rail-active-bg)" : undefined,
+                  color: active ? "var(--rail-text-active)" : "var(--rail-text)",
+                }}
+              >
+                {!isTextOnly && <BookUser className="h-5 w-5 shrink-0" />}
+                {railDisplayMode !== "icon-only" && (
+                  <span
+                    className={
+                      isTextOnly
+                        ? "min-w-0 flex-1 truncate text-left leading-tight"
+                        : "max-w-full truncate px-0.5"
+                    }
+                  >
+                    {contactsLabel}
+                  </span>
+                )}
+                {contactsBadge > 0 && (
+                  <span
+                    className={
+                      isTextOnly
+                        ? "shrink-0 min-w-[18px] rounded-full px-1.5 py-0.5 text-center text-[10px] font-bold leading-none"
+                        : "absolute right-1 top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
+                    }
+                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                  >
+                    {contactsBadge > 99 ? "99+" : contactsBadge}
+                  </span>
+                )}
+              </button>
+            );
+          })()}
+
           {(showTezaAiCard ||
             pendingAiApprovals.length > 0 ||
             aiIsStreaming ||
@@ -12478,7 +12792,7 @@ export default function App() {
             <>
               <div className="my-1 h-px w-8 shrink-0" style={{ background: "var(--border-subtle)" }} />
               {(() => {
-                const active = aiChatOpen && !activeWebApp && !webAppHubOpen;
+                const active = aiChatOpen && !activeWebApp && !webAppHubOpen && !contactsOpen;
                 const isTextOnly = railDisplayMode === "text-only";
                 const pendingCount = pendingAiApprovals.length;
                 const bgStreaming = aiIsStreaming && !active;
@@ -12596,6 +12910,7 @@ export default function App() {
                     void bridge.webappHideAll();
                   }
                   setAiChatOpen(false);
+                  setContactsOpen(false);
                   setActiveWebAppId(null);
                   setMiniAppFullMode(false);
                   setWebAppHubOpen(true);
@@ -12844,6 +13159,35 @@ export default function App() {
             }}
           />
         </Suspense>
+      ) : contactsOpen ? (
+        <Suspense fallback={webAppStageFallback}>
+          <ContactsView
+            threads={threads}
+            onlineByUid={onlineByUid}
+            pendingFriendRequestsCount={pendingFriendRequestsCount}
+            onOpenChatWithUser={(uid, name, avatar) => {
+              setContactsOpen(false);
+              leaveWebApps();
+              openDirectChatThread(uid, name || uid, avatar || "");
+            }}
+            onOpenThread={(threadId) => {
+              setContactsOpen(false);
+              openThreadById(threadId);
+            }}
+            onOpenProfile={(uid) => {
+              setProfileInitial(null);
+              setProfileUid(uid);
+            }}
+            onOpenFriendRequests={() => setFriendRequestsOpen(true)}
+            onOpenFindUser={() => {
+              setFindUserInitialPhone("");
+              setFindUserOpen(true);
+            }}
+            onOpenCreateGroup={() => setCreateGroupOpen(true)}
+            onRefreshThreads={refreshThreadsSilently}
+            onInvitesCountChanged={(count) => setPendingGroupInvitesCount(count)}
+          />
+        </Suspense>
       ) : (
         <>
       {/* Column 2: Resizable / Auto-Collapsing Thread List */}
@@ -12948,6 +13292,10 @@ export default function App() {
                           selectAndRevealThread(firstThread.id);
                           if (layout.mode === "single") setMobilePane("chat");
                         }
+                      } else if (sidebarMutualGroups.length > 0) {
+                        e.preventDefault();
+                        selectAndRevealThread(sidebarMutualGroups[0].thread.id);
+                        if (layout.mode === "single") setMobilePane("chat");
                       } else if (looksLikePhoneQuery(filterText)) {
                         e.preventDefault();
                         setFindUserInitialPhone(filterText.trim());
@@ -13489,7 +13837,7 @@ export default function App() {
             )
           )}
 
-          {visibleThreads.length === 0 ? (
+          {visibleThreads.length === 0 && sidebarMutualGroups.length === 0 ? (
             folderUnreadOnly &&
             canFilterCurrentFolderUnread &&
             !filterText.trim() &&
@@ -13681,20 +14029,40 @@ export default function App() {
                     className="min-w-0 flex-1 text-left focus:outline-none"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        <span
-                          className={`list-title-text truncate ${unread ? "font-bold" : "font-semibold"}`}
-                          style={{
-                            color: active
-                              ? "var(--text-on-active)"
-                              : unread
-                                ? "var(--text-primary)"
-                                : "var(--list-title)",
-                          }}
-                        >
-                          {thread.title}
-                        </span>
-                        {thread.is_hidden && (
+                      {(() => {
+                        const { primary: rowPrimaryTitle, secondary: rowOriginalTitle } =
+                          formatDisplayNameWithOriginal(
+                            thread.title,
+                            thread.alias,
+                            thread.original_name,
+                          );
+                        return (
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              className={`list-title-text truncate ${unread ? "font-bold" : "font-semibold"}`}
+                              style={{
+                                color: active
+                                  ? "var(--text-on-active)"
+                                  : unread
+                                    ? "var(--text-primary)"
+                                    : "var(--list-title)",
+                              }}
+                            >
+                              {rowPrimaryTitle || thread.title}
+                            </span>
+                            {rowOriginalTitle && (
+                              <span
+                                className="truncate text-[11.5px] font-normal"
+                                style={{
+                                  color: active
+                                    ? "var(--text-secondary-on-active)"
+                                    : "var(--text-secondary)",
+                                }}
+                              >
+                                ({rowOriginalTitle})
+                              </span>
+                            )}
+                            {thread.is_hidden && (
                           <span
                             className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
                             style={{
@@ -13752,7 +14120,9 @@ export default function App() {
                             <span className="truncate">{lbl.name}</span>
                           </span>
                         ))}
-                      </span>
+                          </span>
+                        );
+                      })()}
                       <div
                         className="flex shrink-0 items-center gap-1 text-xs"
                         style={{
@@ -13889,6 +14259,98 @@ export default function App() {
             >
               {t("loadMoreThreads", { count: visibleThreads.length - threadRenderLimit })}
             </button>
+          )}
+          {sidebarMutualGroups.length > 0 && layout.mode !== "compact" && (
+            <div className="mt-2 pt-2" style={{ borderTop: "1px solid var(--border-subtle)" }}>
+              <div
+                className="mb-1 flex items-center gap-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <Users className="h-3 w-3 shrink-0" />
+                <span>
+                  {lang === "en" ? "Mutual groups" : lang === "ko" ? "공통 그룹" : "Nhóm chung"}
+                </span>
+              </div>
+              {sidebarMutualGroups.map((entry) => {
+                const group = entry.thread;
+                const active = !aiChatOpen && !contactsOpen && group.id === selectedId;
+                const { primary: groupPrimary, secondary: groupSecondary } =
+                  formatDisplayNameWithOriginal(group.title, group.alias, group.original_name);
+                const memberText = entry.memberNames.slice(0, 3).join(", ");
+                return (
+                  <button
+                    key={`sidebar-mutual-${group.id}`}
+                    type="button"
+                    onClick={() => {
+                      selectAndRevealThread(group.id);
+                      if (layout.mode === "single") setMobilePane("chat");
+                    }}
+                    className={`tf-row mb-0.5 flex w-full items-center gap-3 rounded-xl px-2.5 text-left transition ${
+                      active ? "" : "hover-surface"
+                    }`}
+                    style={{
+                      paddingBlock: "var(--row-py)",
+                      background: active ? "var(--bg-active)" : undefined,
+                      color: active ? "var(--text-on-active)" : "var(--text-primary)",
+                    }}
+                  >
+                    <ThreadAvatar
+                      avatar={group.avatar}
+                      title={groupPrimary || group.title}
+                      kind="group"
+                      size="md"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className="list-title-text truncate font-semibold"
+                          style={{
+                            color: active ? "var(--text-on-active)" : "var(--list-title)",
+                          }}
+                        >
+                          {groupPrimary || group.title}
+                        </span>
+                        {groupSecondary && (
+                          <span
+                            className="truncate text-[11.5px] font-normal"
+                            style={{
+                              color: active
+                                ? "var(--text-secondary-on-active)"
+                                : "var(--text-secondary)",
+                            }}
+                          >
+                            ({groupSecondary})
+                          </span>
+                        )}
+                        <span
+                          className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
+                          style={{
+                            background: active ? "rgba(255,255,255,0.2)" : "var(--accent-soft)",
+                            color: active ? "var(--text-on-active)" : "var(--accent)",
+                          }}
+                        >
+                          {lang === "en" ? "Mutual" : lang === "ko" ? "공통" : "Nhóm chung"}
+                        </span>
+                      </div>
+                      <div
+                        className="mt-0.5 truncate text-[12.5px]"
+                        style={{
+                          color: active
+                            ? "var(--text-secondary-on-active)"
+                            : "var(--text-secondary)",
+                        }}
+                      >
+                        {lang === "en"
+                          ? `With ${memberText}`
+                          : lang === "ko"
+                            ? `${memberText} 참여`
+                            : `Có ${memberText}`}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           )}
         </div>
       </section>
@@ -14191,72 +14653,121 @@ export default function App() {
                     <ArrowLeft className="h-5 w-5" />
                   </button>
                 )}
-                {activeThread.kind === "direct" ? (
-                  <button
-                    type="button"
-                    onClick={() => setProfileUid(activeThread.id)}
-                    title={t("lookupProfile")}
-                    className="shrink-0 rounded-full transition hover:opacity-85"
-                  >
-                    <ThreadAvatar
-                      avatar={activeThread.avatar}
-                      title={activeThread.title}
-                      kind={activeThread.kind}
-                      size="sm"
-                    />
-                  </button>
-                ) : (
-                  <ThreadAvatar
-                    avatar={activeThread.avatar}
-                    title={activeThread.title}
-                    kind={activeThread.kind}
-                    size="sm"
-                  />
-                )}
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <h2 className="truncate text-[16px] font-semibold">{activeThread.title}</h2>
-                    {activeThread.is_hidden && (
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleHidden(activeThread, false)}
-                        title={t("unhideThread")}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold transition hover:opacity-85"
-                        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                      >
-                        <EyeOff className="h-3 w-3" />
-                        <span>{t("hiddenBadge")}</span>
-                      </button>
-                    )}
-                  </div>
-                  {(() => {
-                    const activeTypingLabel = formatTypingForThread(activeThread);
-                    return (
-                      <p
-                        className={`text-[13px] ${activeTypingLabel ? "font-medium italic" : ""}`}
-                        style={{
-                          color: activeTypingLabel ? "var(--accent)" : "var(--text-secondary)",
-                        }}
-                      >
-                        {activeTypingLabel
-                          ? activeTypingLabel
-                          : activeThread.kind === "group"
-                            ? (() => {
-                                const cnt =
-                                  activeThreadDetails?.total_members ||
-                                  groupMembersCache[activeThread.id]?.length ||
-                                  0;
-                                return cnt > 0
-                                  ? t("groupMembersLine", { count: cnt })
-                                  : t("groupChatLabel");
-                              })()
-                            : activeThread.kind === "cloud"
-                              ? t("myCloudShort")
-                              : t("directChatLabel")}
-                      </p>
+                {(() => {
+                  const activePresence =
+                    activeThread.kind === "direct" ? onlineByUid[activeThread.id] : undefined;
+                  const activeIsOnline = Boolean(activePresence?.is_online);
+                  const activePresenceLabel = activePresence
+                    ? formatOnlinePresence(
+                        activePresence.is_online,
+                        activePresence.last_online_ts,
+                        lang,
+                      )
+                    : "";
+                  const { primary: headerPrimaryTitle, secondary: headerOriginalTitle } =
+                    formatDisplayNameWithOriginal(
+                      activeThread.title,
+                      activeThread.alias,
+                      activeThread.original_name,
                     );
-                  })()}
-                </div>
+                  const activeTypingLabel = formatTypingForThread(activeThread);
+
+                  return (
+                    <>
+                      {activeThread.kind === "direct" ? (
+                        <button
+                          type="button"
+                          onClick={() => setProfileUid(activeThread.id)}
+                          title={t("lookupProfile")}
+                          className="relative shrink-0 rounded-full transition hover:opacity-85"
+                        >
+                          <ThreadAvatar
+                            avatar={activeThread.avatar}
+                            title={headerPrimaryTitle || activeThread.title}
+                            kind={activeThread.kind}
+                            size="sm"
+                          />
+                          {activeIsOnline && (
+                            <span
+                              title={activePresenceLabel}
+                              className="absolute right-0 bottom-0 h-2.5 w-2.5 rounded-full bg-emerald-500 ring-2"
+                              style={{ ["--tw-ring-color" as string]: "var(--bg-sidebar)" }}
+                            />
+                          )}
+                        </button>
+                      ) : (
+                        <ThreadAvatar
+                          avatar={activeThread.avatar}
+                          title={headerPrimaryTitle || activeThread.title}
+                          kind={activeThread.kind}
+                          size="sm"
+                        />
+                      )}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <h2 className="truncate text-[16px] font-semibold">
+                            {headerPrimaryTitle || activeThread.title}
+                          </h2>
+                          {headerOriginalTitle && (
+                            <span
+                              className="truncate text-[12.5px] font-normal"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              ({headerOriginalTitle})
+                            </span>
+                          )}
+                          {activeThread.is_hidden && (
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleHidden(activeThread, false)}
+                              title={t("unhideThread")}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold transition hover:opacity-85"
+                              style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                            >
+                              <EyeOff className="h-3 w-3" />
+                              <span>{t("hiddenBadge")}</span>
+                            </button>
+                          )}
+                        </div>
+                        <p
+                          className={`flex items-center gap-1.5 text-[13px] ${activeTypingLabel ? "font-medium italic" : ""}`}
+                          style={{
+                            color: activeTypingLabel
+                              ? "var(--accent)"
+                              : activeThread.kind === "direct" && activeIsOnline
+                                ? "var(--status-success-text)"
+                                : "var(--text-secondary)",
+                          }}
+                        >
+                          {activeTypingLabel ? (
+                            activeTypingLabel
+                          ) : activeThread.kind === "group" ? (
+                            (() => {
+                              const cnt =
+                                activeThreadDetails?.total_members ||
+                                groupMembersCache[activeThread.id]?.length ||
+                                0;
+                              return cnt > 0
+                                ? t("groupMembersLine", { count: cnt })
+                                : t("groupChatLabel");
+                            })()
+                          ) : activeThread.kind === "cloud" ? (
+                            t("myCloudShort")
+                          ) : activePresenceLabel ? (
+                            <>
+                              {activeIsOnline && (
+                                <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+                              )}
+                              <span className="truncate">{activePresenceLabel}</span>
+                            </>
+                          ) : (
+                            t("directChatLabel")
+                          )}
+                        </p>
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
               <div className="flex items-center gap-2">
                 {activeThread.kind === "direct" &&
@@ -15480,34 +15991,85 @@ export default function App() {
                 </button>
               </form>
             ) : (
-              <div className="mt-2 flex items-center justify-center gap-1.5">
-                <div className="text-[15.5px] font-semibold">{activeThread.title}</div>
-                {activeThread.kind === "direct" && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAliasDraft(activeThread.title);
-                      setAliasEditing(true);
-                    }}
-                    title={t("contactAliasEditBtn")}
-                    aria-label={t("contactAliasEditBtn")}
-                    className="hover-menu rounded-md p-1 transition"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
+              (() => {
+                const { primary: drawerPrimaryTitle, secondary: drawerOriginalTitle } =
+                  formatDisplayNameWithOriginal(
+                    activeThread.title,
+                    activeThread.alias,
+                    activeThread.original_name,
+                  );
+                return (
+                  <div className="mt-2 flex flex-col items-center">
+                    <div className="flex items-center justify-center gap-1.5">
+                      <div className="text-[15.5px] font-semibold">
+                        {drawerPrimaryTitle || activeThread.title}
+                      </div>
+                      {activeThread.kind === "direct" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAliasDraft(activeThread.alias || activeThread.title);
+                            setAliasEditing(true);
+                          }}
+                          title={t("contactAliasEditBtn")}
+                          aria-label={t("contactAliasEditBtn")}
+                          className="hover-menu rounded-md p-1 transition"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    {drawerOriginalTitle && (
+                      <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                        ({drawerOriginalTitle})
+                      </div>
+                    )}
+                  </div>
+                );
+              })()
             )}
-            <div className="text-[13px]" style={{ color: "var(--text-secondary)" }}>
-              {activeThread.kind === "group"
-                ? activeThreadDetails?.total_members
-                  ? t("groupMembersLine", { count: activeThreadDetails.total_members })
-                  : t("groupChatLabel")
-                : activeThread.kind === "cloud"
-                  ? t("myCloudShort")
-                  : t("directChatLabel")}
-            </div>
+            {(() => {
+              const drawerPresence =
+                activeThread.kind === "direct" ? onlineByUid[activeThread.id] : undefined;
+              const drawerPresenceLabel = drawerPresence
+                ? formatOnlinePresence(
+                    drawerPresence.is_online,
+                    drawerPresence.last_online_ts,
+                    lang,
+                  )
+                : "";
+              return (
+                <div
+                  className="mt-0.5 flex items-center justify-center gap-1.5 text-[13px]"
+                  style={{
+                    color:
+                      activeThread.kind === "direct" && drawerPresence?.is_online
+                        ? "var(--status-success-text)"
+                        : "var(--text-secondary)",
+                  }}
+                >
+                  {activeThread.kind === "group" ? (
+                    activeThreadDetails?.total_members ? (
+                      t("groupMembersLine", { count: activeThreadDetails.total_members })
+                    ) : (
+                      t("groupChatLabel")
+                    )
+                  ) : activeThread.kind === "cloud" ? (
+                    t("myCloudShort")
+                  ) : drawerPresenceLabel ? (
+                    <>
+                      {drawerPresence?.is_online && (
+                        <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+                      )}
+                      <span>{drawerPresenceLabel}</span>
+                    </>
+                  ) : (
+                    t("directChatLabel")
+                  )}
+                </div>
+              );
+            })()}
             {activeThread.kind === "direct" && (
               <button
                 type="button"

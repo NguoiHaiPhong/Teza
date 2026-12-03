@@ -4,16 +4,16 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 use crate::chat::messaging::detect_image_dimensions;
-use crate::chat::parser::{clean_group_id, normalize_avatar_url, pick_str};
+use crate::chat::parser::{clean_group_id, normalize_avatar_url, normalize_ts_ms, pick_str};
 use crate::chat::threads::{
     clean_uid, collect_id_list, ensure_not_expired, get_protocol_hosts, is_expired_err, obj,
     post_form_protocol_hosts, protocol_service_hosts, unwrap_data_str, unwrap_json_field,
     value_as_bool, value_as_i64,
 };
 use crate::chat::{
-    CreateGroupResultDto, GroupActionResultDto, GroupDeputyResultDto, GroupLinkDetailDto,
-    GroupSettingsDto, PendingGroupMemberDto, PendingGroupMembersResultDto,
-    PendingReviewItemResultDto, ReviewPendingMembersResultDto,
+    CreateGroupResultDto, GroupActionResultDto, GroupDeputyResultDto, GroupInvitationItemDto,
+    GroupInvitesListDto, GroupLinkDetailDto, GroupSettingsDto, PendingGroupMemberDto,
+    PendingGroupMembersResultDto, PendingReviewItemResultDto, ReviewPendingMembersResultDto,
 };
 use crate::session::Session;
 
@@ -821,6 +821,266 @@ pub async fn disable_group_link(
     parse_group_action_response(&resp, clean_gid, "Không thể tắt liên kết tham gia nhóm")
 }
 
+/// Build encrypted params for `GET {group}/api/group/inv-box/list` (`12170`).
+pub fn build_group_invites_list_body(page: u32, last_group_id: Option<&str>) -> Value {
+    let last_gid = last_group_id
+        .map(clean_group_id)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .map(|s| json!(s))
+        .unwrap_or(Value::Null);
+    obj(&[
+        ("mpage", json!(1)),
+        ("page", json!(page)),
+        ("invPerPage", json!(20)),
+        ("mcount", json!(10)),
+        ("lastGroupId", last_gid),
+        ("avatar_size", json!(160)),
+        ("member_avatar_size", json!(160)),
+    ])
+}
+
+/// Build encrypted params for `GET {group}/api/group/inv-box/join` (`12172`).
+pub fn build_accept_group_invite_body(clean_gid: &str) -> Value {
+    obj(&[("grid", json!(clean_gid)), ("lang", json!("vi"))])
+}
+
+/// Build encrypted params for `GET {group}/api/group/inv-box/mdel-inv` (`12171`).
+pub fn build_reject_group_invites_body(clean_gids: &[String], block: bool) -> Result<Value> {
+    let inv_items: Vec<Value> = clean_gids.iter().map(|gid| json!({ "grid": gid })).collect();
+    let invitations_json = serde_json::to_string(&inv_items)?;
+    Ok(obj(&[
+        ("invitations", json!(invitations_json)),
+        ("block", json!(if block { 1 } else { 0 })),
+    ]))
+}
+
+/// Parse response from `GET {group}/api/group/inv-box/list` (`12170`) into [`GroupInvitesListDto`].
+/// Zalo PC `26.11.12` marks `type == 1` (`PENDING_REVIEW`) as pending admin review.
+pub fn parse_group_invites_response(resp: &Value) -> Result<GroupInvitesListDto> {
+    check_group_error(resp, "Không thể tải danh sách lời mời vào nhóm")?;
+    let data_owned = resp.get("data").and_then(unwrap_json_field).map(|d| {
+        if let Some(inner) = d.get("data").and_then(unwrap_json_field) {
+            if inner.is_object() {
+                return inner;
+            }
+        }
+        d
+    });
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let has_more = data
+        .get("hasMore")
+        .or_else(|| data.get("has_more"))
+        .and_then(value_as_bool)
+        .unwrap_or(false);
+
+    let inv_node = data
+        .get("invitations")
+        .or_else(|| data.get("items"))
+        .or_else(|| data.get("list"))
+        .and_then(unwrap_json_field);
+
+    let mut invitations = Vec::new();
+    if let Some(arr) = inv_node.as_ref().and_then(Value::as_array) {
+        for item in arr {
+            let group_info_owned = item
+                .get("groupInfo")
+                .or_else(|| item.get("group_info"))
+                .and_then(unwrap_json_field);
+            let group_info = group_info_owned.as_ref().unwrap_or(item);
+            let inviter_info_owned = item
+                .get("inviterInfo")
+                .or_else(|| item.get("inviter_info"))
+                .and_then(unwrap_json_field);
+            let creator_info_owned = item
+                .get("grCreatorInfo")
+                .or_else(|| item.get("creatorInfo"))
+                .and_then(unwrap_json_field);
+
+            let Some(group_id) = pick_str(group_info, &["groupId", "grid", "group_id", "id"])
+                .or_else(|| pick_str(item, &["groupId", "grid", "group_id"]))
+                .map(|s| clean_group_id(&s).trim().to_string())
+                .filter(|s| !s.is_empty() && s != "0")
+            else {
+                continue;
+            };
+            if invitations
+                .iter()
+                .any(|existing: &GroupInvitationItemDto| existing.group_id == group_id)
+            {
+                continue;
+            }
+
+            let name = pick_str(group_info, &["name", "groupName", "displayName"])
+                .or_else(|| pick_str(item, &["name", "groupName", "displayName"]))
+                .unwrap_or_else(|| format!("Nhóm {group_id}"));
+            let avatar = pick_str(
+                group_info,
+                &["fullAvt", "avt", "avatar", "groupAvatar", "thumb"],
+            )
+            .or_else(|| pick_str(item, &["fullAvt", "avt", "avatar"]))
+            .map(|u| normalize_avatar_url(&u))
+            .unwrap_or_default();
+            let creator_id = pick_str(group_info, &["creatorId", "creator_id"])
+                .or_else(|| {
+                    creator_info_owned
+                        .as_ref()
+                        .and_then(|c| pick_str(c, &["id", "userId", "uid"]))
+                })
+                .or_else(|| pick_str(item, &["creatorId", "creator_id"]))
+                .map(|s| clean_uid(&s))
+                .unwrap_or_default();
+            let total_members = group_info
+                .get("totalMember")
+                .or_else(|| group_info.get("totalMembers"))
+                .or_else(|| group_info.get("total_members"))
+                .or_else(|| item.get("totalMember"))
+                .and_then(value_as_i64)
+                .map(|n| n.max(0) as u32)
+                .unwrap_or_else(|| {
+                    group_info
+                        .get("currentMems")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len() as u32)
+                        .unwrap_or(0)
+                });
+            let inviter_id = inviter_info_owned
+                .as_ref()
+                .and_then(|inv| pick_str(inv, &["id", "userId", "uid"]))
+                .or_else(|| pick_str(item, &["inviterId", "inviter_id", "fromUid", "from_uid"]))
+                .map(|s| clean_uid(&s))
+                .unwrap_or_default();
+            let inviter_name = inviter_info_owned
+                .as_ref()
+                .and_then(|inv| pick_str(inv, &["dName", "displayName", "zaloName", "name"]))
+                .or_else(|| pick_str(item, &["inviterName", "inviter_name"]))
+                .unwrap_or_else(|| inviter_id.clone());
+            let inviter_avatar = inviter_info_owned
+                .as_ref()
+                .and_then(|inv| pick_str(inv, &["avatar", "avt", "profile_avatar"]))
+                .or_else(|| pick_str(item, &["inviterAvatar", "inviter_avatar"]))
+                .map(|u| normalize_avatar_url(&u))
+                .unwrap_or_default();
+            let expired_ts = item
+                .get("expiredTs")
+                .or_else(|| item.get("expired_ts"))
+                .or_else(|| item.get("expiredTime"))
+                .and_then(value_as_i64)
+                .map(normalize_ts_ms)
+                .unwrap_or(0);
+
+            let raw_type = item
+                .get("type")
+                .or_else(|| item.get("inviteType"))
+                .or_else(|| item.get("invite_type"));
+            let (invite_type, is_pending_review) = match raw_type {
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if let Ok(n) = trimmed.parse::<i32>() {
+                        (n, n == 1)
+                    } else if trimmed.eq_ignore_ascii_case("pending_review") {
+                        (1, true)
+                    } else {
+                        (0, false)
+                    }
+                }
+                Some(v) => {
+                    let n = value_as_i64(v).unwrap_or(0) as i32;
+                    (n, n == 1)
+                }
+                None => (0, false),
+            };
+
+            invitations.push(GroupInvitationItemDto {
+                group_id,
+                name,
+                avatar,
+                creator_id,
+                total_members,
+                inviter_id,
+                inviter_name,
+                inviter_avatar,
+                expired_ts,
+                invite_type,
+                is_pending_review,
+            });
+        }
+    }
+
+    let total = data
+        .get("total")
+        .and_then(value_as_i64)
+        .map(|n| n.max(0) as u32)
+        .unwrap_or_else(|| invitations.len() as u32);
+    let last_group_id = pick_str(data, &["lastGroupId", "last_group_id"])
+        .map(|s| clean_group_id(&s).trim().to_string())
+        .filter(|s| !s.is_empty() && s != "0")
+        .or_else(|| invitations.last().map(|it| it.group_id.clone()));
+
+    Ok(GroupInvitesListDto {
+        invitations,
+        has_more,
+        total,
+        last_group_id,
+    })
+}
+
+/// Fetch received group invitations (`GET {group}/api/group/inv-box/list`, cmd `12170`).
+pub async fn fetch_group_invites(
+    session: &Session,
+    page: u32,
+    last_group_id: Option<&str>,
+) -> Result<GroupInvitesListDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let body = build_group_invites_list_body(page, last_group_id);
+    let resp = get_protocol_hosts(session, "group", "api/group/inv-box/list", &body).await?;
+    parse_group_invites_response(&resp)
+}
+
+/// Accept a group invitation from the invitation box (`GET {group}/api/group/inv-box/join`, cmd `12172`).
+pub async fn accept_group_invite(
+    session: &Session,
+    group_id: &str,
+) -> Result<GroupActionResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let clean_gid = clean_group_id(group_id).trim();
+    if clean_gid.is_empty() || clean_gid == "0" {
+        anyhow::bail!("Mã nhóm không hợp lệ");
+    }
+    let body = build_accept_group_invite_body(clean_gid);
+    let resp = get_protocol_hosts(session, "group", "api/group/inv-box/join", &body).await?;
+    parse_group_action_response(&resp, clean_gid, "Không thể tham gia nhóm từ lời mời")
+}
+
+/// Reject (and optionally block) one or more group invitations (`GET {group}/api/group/inv-box/mdel-inv`, cmd `12171`).
+pub async fn reject_group_invites(
+    session: &Session,
+    group_ids: &[String],
+    block: bool,
+) -> Result<GroupActionResultDto> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let mut clean_gids: Vec<String> = Vec::with_capacity(group_ids.len());
+    for raw in group_ids {
+        let gid = clean_group_id(raw).trim().to_string();
+        if !gid.is_empty() && gid != "0" && !clean_gids.iter().any(|x| x == &gid) {
+            clean_gids.push(gid);
+        }
+    }
+    if clean_gids.is_empty() {
+        anyhow::bail!("Vui lòng chọn ít nhất 1 lời mời nhóm");
+    }
+    let body = build_reject_group_invites_body(&clean_gids, block)?;
+    let resp = get_protocol_hosts(session, "group", "api/group/inv-box/mdel-inv", &body).await?;
+    let first_gid = clean_gids.first().map(String::as_str).unwrap_or("");
+    parse_group_action_response(&resp, first_gid, "Không thể từ chối lời mời vào nhóm")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1302,5 +1562,110 @@ mod tests {
         let fresh = parse_group_link_detail_response(&new_link_resp, "666", "err").unwrap();
         assert!(fresh.enabled);
         assert_eq!(fresh.link, "https://zalo.me/g/fresh999");
+    }
+
+    #[test]
+    fn group_invites_list_accept_reject_payloads_and_pending_review_parsing() {
+        let list_body_0 = build_group_invites_list_body(0, None);
+        assert_eq!(
+            list_body_0,
+            json!({
+                "mpage": 1,
+                "page": 0,
+                "invPerPage": 20,
+                "mcount": 10,
+                "lastGroupId": null,
+                "avatar_size": 160,
+                "member_avatar_size": 160
+            })
+        );
+        let list_body_1 = build_group_invites_list_body(1, Some("g998877"));
+        assert_eq!(list_body_1["page"], 1);
+        assert_eq!(list_body_1["lastGroupId"], "998877");
+
+        assert_eq!(
+            build_accept_group_invite_body("554433"),
+            json!({ "grid": "554433", "lang": "vi" })
+        );
+
+        let reject_block =
+            build_reject_group_invites_body(&["554433".into(), "667788".into()], true).unwrap();
+        assert_eq!(reject_block["block"], 1);
+        assert_eq!(
+            reject_block["invitations"],
+            r#"[{"grid":"554433"},{"grid":"667788"}]"#
+        );
+        let reject_no_block = build_reject_group_invites_body(&["554433".into()], false).unwrap();
+        assert_eq!(reject_no_block["block"], 0);
+
+        let resp = json!({
+            "error_code": 0,
+            "data": {
+                "hasMore": true,
+                "total": 12,
+                "invitations": [
+                    {
+                        "type": 0,
+                        "expiredTs": 1_800_000_000_i64,
+                        "groupInfo": {
+                            "groupId": "g112233",
+                            "name": "Nhóm Kỹ Thuật",
+                            "avt": "//s160-ava-grp-talk.zadn.vn/g1.jpg",
+                            "creatorId": "5001",
+                            "totalMember": 18
+                        },
+                        "inviterInfo": {
+                            "id": "5002_0",
+                            "dName": "Nguyễn Minh",
+                            "avatar": "https://s160-ava-talk.zadn.vn/minh.jpg"
+                        }
+                    },
+                    {
+                        "type": 1,
+                        "expiredTs": 1_800_000_500_000_i64,
+                        "groupInfo": {
+                            "groupId": "445566",
+                            "name": "Cộng Đồng AI",
+                            "avt": "",
+                            "creatorId": "6001",
+                            "totalMember": 250
+                        },
+                        "inviterInfo": {
+                            "id": "6002",
+                            "zaloName": "lan_ai",
+                            "avatar": ""
+                        }
+                    }
+                ]
+            }
+        });
+        let parsed = parse_group_invites_response(&resp).unwrap();
+        assert!(parsed.has_more);
+        assert_eq!(parsed.total, 12);
+        assert_eq!(parsed.last_group_id.as_deref(), Some("445566"));
+        assert_eq!(parsed.invitations.len(), 2);
+
+        assert_eq!(parsed.invitations[0].group_id, "112233");
+        assert_eq!(parsed.invitations[0].name, "Nhóm Kỹ Thuật");
+        assert_eq!(
+            parsed.invitations[0].avatar,
+            "https://s160-ava-grp-talk.zadn.vn/g1.jpg"
+        );
+        assert_eq!(parsed.invitations[0].creator_id, "5001");
+        assert_eq!(parsed.invitations[0].total_members, 18);
+        assert_eq!(parsed.invitations[0].inviter_id, "5002");
+        assert_eq!(parsed.invitations[0].inviter_name, "Nguyễn Minh");
+        assert_eq!(
+            parsed.invitations[0].inviter_avatar,
+            "https://s160-ava-talk.zadn.vn/minh.jpg"
+        );
+        assert_eq!(parsed.invitations[0].expired_ts, 1_800_000_000_000);
+        assert_eq!(parsed.invitations[0].invite_type, 0);
+        assert!(!parsed.invitations[0].is_pending_review);
+
+        assert_eq!(parsed.invitations[1].group_id, "445566");
+        assert_eq!(parsed.invitations[1].inviter_name, "lan_ai");
+        assert_eq!(parsed.invitations[1].invite_type, 1);
+        assert!(parsed.invitations[1].is_pending_review);
     }
 }

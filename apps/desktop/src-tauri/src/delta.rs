@@ -16,6 +16,10 @@ pub struct ThreadDeltaPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_preview: Option<String>,
@@ -39,6 +43,29 @@ pub struct ThreadDeltaPatch {
     pub last_read_in_ts: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_read_ts: Option<i64>,
+}
+
+impl ThreadDeltaPatch {
+    #[allow(dead_code)]
+    pub fn from_thread(thread: &ThreadDto) -> Self {
+        Self {
+            title: Some(thread.title.clone()),
+            original_name: Some(thread.original_name.clone()),
+            alias: Some(thread.alias.clone()),
+            avatar: Some(thread.avatar.clone()),
+            last_preview: Some(thread.last_preview.clone()),
+            last_ts: Some(thread.last_ts),
+            unread_count: Some(thread.unread_count),
+            is_pinned: Some(thread.is_pinned),
+            is_muted: Some(thread.is_muted),
+            muted_until_ts: Some(thread.muted_until_ts),
+            is_archived: Some(thread.is_archived),
+            is_hidden: Some(thread.is_hidden),
+            is_low_priority: Some(thread.is_low_priority),
+            last_read_in_ts: Some(thread.last_read_in_ts),
+            peer_read_ts: Some(thread.peer_read_ts),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +177,8 @@ mod tests {
                     thread: Box::new(ThreadDto {
                         id: "g456".into(),
                         title: "Team".into(),
+                        original_name: "Team Original".into(),
+                        alias: String::new(),
                         avatar: String::new(),
                         kind: ThreadKind::Group,
                         last_preview: "Hi".into(),
@@ -176,6 +205,8 @@ mod tests {
         assert_eq!(val["ops"][0]["thread_id"], "u123");
         assert_eq!(val["ops"][0]["patch"]["is_pinned"], true);
         assert!(val["ops"][0]["patch"].get("avatar").is_none());
+        assert!(val["ops"][0]["patch"].get("original_name").is_none());
+        assert!(val["ops"][0]["patch"].get("alias").is_none());
         assert_eq!(val["ops"][1]["op"], "unread_changed");
         assert_eq!(val["ops"][2]["op"], "message_deleted");
         assert_eq!(val["ops"][3]["op"], "thread_upsert");
@@ -183,5 +214,16 @@ mod tests {
 
         let roundtrip: CoreDeltaEnvelope = serde_json::from_value(val.clone()).unwrap();
         assert_eq!(serde_json::to_value(&roundtrip).unwrap(), val);
+
+        let full_patch = ThreadDeltaPatch::from_thread(&ThreadDto {
+            id: "u123".into(),
+            title: "Sếp An".into(),
+            original_name: "Nguyễn Văn An".into(),
+            alias: "Sếp An".into(),
+            ..Default::default()
+        });
+        assert_eq!(full_patch.title.as_deref(), Some("Sếp An"));
+        assert_eq!(full_patch.original_name.as_deref(), Some("Nguyễn Văn An"));
+        assert_eq!(full_patch.alias.as_deref(), Some("Sếp An"));
     }
 }

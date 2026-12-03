@@ -1,5 +1,6 @@
 //! User profiles, phone lookup, friend requests/blocking, and group membership/administration commands.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -11,11 +12,11 @@ use zalo_core::chat::groups::{
 use zalo_core::chat::parser::clean_group_id;
 use zalo_core::chat::threads;
 use zalo_core::chat::{
-    AddGroupMembersResultDto, CreateGroupResultDto, FolderFilter, FriendActionResultDto,
-    FriendRequestsListDto, GroupActionResultDto, GroupDeputyResultDto, GroupLinkDetailDto,
-    GroupSettingsDto, KickGroupMembersResultDto, LeaveGroupResultDto,
-    PendingGroupMembersResultDto, ReviewPendingMembersResultDto, ThreadDto, ThreadKind,
-    UserProfileDto,
+    AddGroupMembersResultDto, BlockedUserDto, ContactFriendDto, CreateGroupResultDto, FolderFilter,
+    FriendActionResultDto, FriendOnlineStatusDto, FriendRequestsListDto, GroupActionResultDto,
+    GroupDeputyResultDto, GroupInvitesListDto, GroupLinkDetailDto, GroupSettingsDto,
+    KickGroupMembersResultDto, LeaveGroupResultDto, PendingGroupMembersResultDto,
+    ReviewPendingMembersResultDto, ThreadDto, ThreadKind, UserProfileDto,
 };
 use zalo_core::session::Session;
 use zalo_core::store::MessageStore;
@@ -250,6 +251,9 @@ pub(crate) fn spawn_best_effort_threads_refresh(
                         remote_read_authoritative,
                     );
                 }
+                if !remote.group_member_uids.is_empty() {
+                    let _ = store.replace_group_member_index_batch(&remote.group_member_uids);
+                }
                 let inserted = store
                     .insert_missing_messages_batch(&remote.last_messages)
                     .unwrap_or_default();
@@ -294,6 +298,7 @@ pub(crate) async fn friend_remove(
         Err(e) => return Err(map_social_call_error(&app, &state, e).await),
     };
     if res.ok {
+        threads::invalidate_friends_cache(&sess_snapshot.profile.uid);
         let _ = app.emit(
             "core://social-event",
             &SocialWsEventDto {
@@ -324,6 +329,7 @@ pub(crate) async fn friend_send_request(
             Err(e) => return Err(map_social_call_error(&app, &state, e).await),
         };
     if res.auto_accepted && state.account.current_epoch() == account_epoch {
+        threads::invalidate_friends_cache(&sess_snapshot.profile.uid);
         let _ = app.emit(
             "core://social-event",
             &SocialWsEventDto {
@@ -368,6 +374,7 @@ pub(crate) async fn friend_accept_request(
         Err(e) => return Err(map_social_call_error(&app, &state, e).await),
     };
     if res.ok && state.account.current_epoch() == account_epoch {
+        threads::invalidate_friends_cache(&sess_snapshot.profile.uid);
         let _ = app.emit(
             "core://social-event",
             &SocialWsEventDto {
@@ -465,6 +472,7 @@ pub(crate) async fn friend_block_user(
         Err(e) => return Err(map_social_call_error(&app, &state, e).await),
     };
     if res.ok {
+        threads::invalidate_friends_cache(&sess_snapshot.profile.uid);
         let _ = app.emit(
             "core://social-event",
             &SocialWsEventDto {
@@ -491,6 +499,7 @@ pub(crate) async fn friend_unblock_user(
         Err(e) => return Err(map_social_call_error(&app, &state, e).await),
     };
     if res.ok {
+        threads::invalidate_friends_cache(&sess_snapshot.profile.uid);
         let _ = app.emit(
             "core://social-event",
             &SocialWsEventDto {
@@ -734,7 +743,9 @@ pub(crate) async fn group_create(
         let now_ms = chrono_now_ms();
         let initial_thread = ThreadDto {
             id: res.group_id.clone(),
-            title,
+            title: title.clone(),
+            original_name: title,
+            alias: String::new(),
             avatar: String::new(),
             kind: ThreadKind::Group,
             last_preview: String::new(),
@@ -749,12 +760,21 @@ pub(crate) async fn group_create(
             is_hidden: false,
             is_low_priority: false,
         };
+        let mut initial_members = res.success_members.clone();
+        if let Some(self_uid) = my_uid {
+            if !initial_members.iter().any(|u| u == self_uid) {
+                initial_members.push(self_uid.to_string());
+            }
+        }
         {
             let store = state.store.lock().await;
             if state.account.current_epoch() != account_epoch {
                 return Ok(res);
             }
             let _ = store.upsert_thread(&initial_thread);
+            if !initial_members.is_empty() {
+                let _ = store.replace_group_member_index(&res.group_id, &initial_members);
+            }
         }
         if state.account.current_epoch() != account_epoch {
             return Ok(res);
@@ -968,6 +988,156 @@ pub(crate) async fn group_disable_link(
         Ok(r) => Ok(r),
         Err(e) => Err(map_social_call_error(&app, &state, e).await),
     }
+}
+
+#[tauri::command]
+pub(crate) async fn contacts_list_friends(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<ContactFriendDto>, String> {
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    match threads::fetch_all_friends(&sess_snapshot).await {
+        Ok(list) => Ok(list),
+        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn contacts_get_online_statuses(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<FriendOnlineStatusDto>, String> {
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    match threads::fetch_friend_onlines(&sess_snapshot).await {
+        Ok(list) => Ok(list),
+        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn group_invites_list(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    page: Option<u32>,
+    last_group_id: Option<String>,
+) -> Result<GroupInvitesListDto, String> {
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    let clean_last_gid = last_group_id
+        .as_deref()
+        .map(clean_group_id)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .map(str::to_string);
+    match groups::fetch_group_invites(&sess_snapshot, page.unwrap_or(0), clean_last_gid.as_deref())
+        .await
+    {
+        Ok(list) => Ok(list),
+        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn group_invite_accept(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<GroupActionResultDto, String> {
+    let clean_gid = validate_social_group_id(&group_id)?;
+    let account_epoch = state.account.current_epoch();
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    let res = match groups::accept_group_invite(&sess_snapshot, &clean_gid).await {
+        Ok(r) => r,
+        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+    };
+    if state.account.current_epoch() == account_epoch {
+        let _ = app.emit(
+            "core://social-event",
+            &SocialWsEventDto {
+                kind: "group_invite_updated".to_string(),
+                thread_id: Some(res.group_id.clone()),
+                user_id: None,
+                self_removed: false,
+            },
+        );
+        let _ = app.emit("core://threads-updated", ());
+        spawn_best_effort_threads_refresh(
+            app,
+            account_epoch,
+            state.session.clone(),
+            state.store.clone(),
+            state.active_thread_id.clone(),
+        );
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub(crate) async fn group_invite_reject(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_ids: Vec<String>,
+    block: Option<bool>,
+) -> Result<GroupActionResultDto, String> {
+    let mut clean_gids: Vec<String> = Vec::with_capacity(group_ids.len());
+    for raw in &group_ids {
+        let gid = clean_group_id(raw).trim().to_string();
+        if !gid.is_empty() && gid != "0" && !clean_gids.iter().any(|x| x == &gid) {
+            clean_gids.push(gid);
+        }
+    }
+    if clean_gids.is_empty() {
+        return Err("Vui lòng chọn ít nhất 1 lời mời nhóm".into());
+    }
+    let account_epoch = state.account.current_epoch();
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    let res = match groups::reject_group_invites(&sess_snapshot, &clean_gids, block.unwrap_or(false))
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return Err(map_social_call_error(&app, &state, e).await),
+    };
+    if state.account.current_epoch() == account_epoch {
+        let _ = app.emit(
+            "core://social-event",
+            &SocialWsEventDto {
+                kind: "group_invite_updated".to_string(),
+                thread_id: (!res.group_id.is_empty()).then(|| res.group_id.clone()),
+                user_id: None,
+                self_removed: false,
+            },
+        );
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub(crate) async fn friend_list_blocked(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<BlockedUserDto>, String> {
+    let sess_snapshot = require_authenticated_session(&state).await?;
+    match threads::fetch_blocked_users(&sess_snapshot).await {
+        Ok(list) => Ok(list),
+        Err(e) => Err(map_social_call_error(&app, &state, e).await),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn groups_find_by_member_uids(
+    state: State<'_, AppState>,
+    member_uids: Vec<String>,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    if member_uids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let reader = state.store_reader.read().await.clone();
+    tokio::task::spawn_blocking(move || {
+        reader
+            .find_groups_by_member_uids(&member_uids)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

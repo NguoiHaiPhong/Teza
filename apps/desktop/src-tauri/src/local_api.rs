@@ -3100,6 +3100,8 @@ mod tests {
             ThreadDto {
                 id: "u_allowed".into(),
                 title: "Nguyễn Văn An".into(),
+                original_name: String::new(),
+                alias: String::new(),
                 avatar: String::new(),
                 kind: ThreadKind::Direct,
                 last_preview: "Xin chào".into(),
@@ -3117,6 +3119,8 @@ mod tests {
             ThreadDto {
                 id: "g_ops".into(),
                 title: "Nhóm Vận Hành".into(),
+                original_name: String::new(),
+                alias: String::new(),
                 avatar: String::new(),
                 kind: ThreadKind::Group,
                 last_preview: "Cảnh báo server".into(),
@@ -3134,6 +3138,8 @@ mod tests {
             ThreadDto {
                 id: "u_secret".into(),
                 title: "Riêng Tư".into(),
+                original_name: String::new(),
+                alias: String::new(),
                 avatar: String::new(),
                 kind: ThreadKind::Direct,
                 last_preview: "Bí mật".into(),

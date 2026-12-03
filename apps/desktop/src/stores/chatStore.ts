@@ -8,6 +8,8 @@ import {
 
 export interface ThreadDeltaPatch {
   title?: string;
+  original_name?: string;
+  alias?: string;
   avatar?: string;
   last_preview?: string;
   last_ts?: number;
@@ -178,6 +180,8 @@ export function createChatStore(): ChatStore {
     const updated: ThreadDto = {
       ...existing,
       ...(patch.title !== undefined ? { title: patch.title } : {}),
+      ...(patch.original_name !== undefined ? { original_name: patch.original_name } : {}),
+      ...(patch.alias !== undefined ? { alias: patch.alias } : {}),
       ...(patch.avatar !== undefined ? { avatar: patch.avatar } : {}),
       ...(patch.last_preview !== undefined ? { last_preview: patch.last_preview } : {}),
       ...(patch.last_ts !== undefined ? { last_ts: patch.last_ts } : {}),

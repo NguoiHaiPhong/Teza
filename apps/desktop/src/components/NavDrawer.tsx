@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Archive,
   ArrowDownToLine,
+  BookUser,
   Bookmark,
   Bot,
   CalendarClock,
@@ -46,11 +47,13 @@ export interface NavDrawerProps {
   archivedCount: number;
   hasPasscode: boolean;
   pendingFriendRequestsCount?: number;
+  pendingGroupInvitesCount?: number;
   aiEnabled?: boolean;
   pendingSchedulesCount?: number;
   attentionScheduleCount?: number;
   onOpenMyProfile: () => void;
   onOpenSavedMessages: () => void;
+  onOpenContacts?: () => void;
   onOpenAiChat?: () => void;
   onOpenScheduledMessages?: () => void;
   onOpenArchived: () => void;
@@ -78,11 +81,13 @@ export function NavDrawer({
   archivedCount,
   hasPasscode,
   pendingFriendRequestsCount = 0,
+  pendingGroupInvitesCount = 0,
   aiEnabled = false,
   pendingSchedulesCount = 0,
   attentionScheduleCount = 0,
   onOpenMyProfile,
   onOpenSavedMessages,
+  onOpenContacts,
   onOpenAiChat,
   onOpenScheduledMessages,
   onOpenArchived,
@@ -97,7 +102,9 @@ export function NavDrawer({
   onOpenUpdateModal,
   onLogout,
 }: NavDrawerProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const contactsBadgeCount = pendingFriendRequestsCount + pendingGroupInvitesCount;
+  const contactsLabel = lang === "en" ? "Contacts" : lang === "ko" ? "연락처" : "Danh bạ";
   const [confirmLogout, setConfirmLogout] = useState(false);
   const drawerRef = useRef<HTMLElement | null>(null);
   const prevFocusRef = useRef<HTMLElement | null>(null);
@@ -285,6 +292,30 @@ export function NavDrawer({
             <Bookmark className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
             <span>{t("savedMessages")}</span>
           </button>
+
+          {onOpenContacts && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenContacts();
+                onClose();
+              }}
+              className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
+            >
+              <span className="flex items-center gap-3">
+                <BookUser className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                <span>{contactsLabel}</span>
+              </span>
+              {contactsBadgeCount > 0 && (
+                <span
+                  className="rounded-full px-2 py-0.5 text-[11px] font-bold"
+                  style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                >
+                  {contactsBadgeCount > 99 ? "99+" : contactsBadgeCount}
+                </span>
+              )}
+            </button>
+          )}
 
           {onOpenAiChat && (
             <button

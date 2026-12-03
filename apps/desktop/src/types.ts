@@ -74,6 +74,8 @@ export type ConnectionStatus = "connecting" | "connected" | "reconnecting";
 export interface ThreadDto {
   id: string;
   title: string;
+  original_name?: string;
+  alias?: string;
   avatar: string;
   kind: ThreadKind;
   last_preview: string;
@@ -871,6 +873,60 @@ export interface SocialWsEventDto {
   thread_id: string | null;
   user_id: string | null;
   self_removed: boolean;
+}
+
+export interface ContactFriendDto {
+  uid: string;
+  display_name: string;
+  zalo_name: string;
+  alias: string;
+  avatar: string;
+  phone: string;
+  is_close_friend: boolean;
+  is_blocked: boolean;
+  is_online: boolean;
+  last_online_ts: number;
+  last_action_ts: number;
+}
+
+export interface FriendOnlineStatusDto {
+  uid: string;
+  is_online: boolean;
+  last_online_ts: number;
+  status: string;
+}
+
+export interface GroupInvitationItemDto {
+  group_id: string;
+  name: string;
+  avatar: string;
+  creator_id: string;
+  total_members: number;
+  inviter_id: string;
+  inviter_name: string;
+  inviter_avatar: string;
+  expired_ts: number;
+  invite_type: number;
+  is_pending_review: boolean;
+}
+
+export interface GroupInvitesListDto {
+  invitations: GroupInvitationItemDto[];
+  has_more: boolean;
+  total: number;
+  last_group_id: string | null;
+}
+
+export interface BlockedUserDto {
+  uid: string;
+  display_name: string;
+  avatar: string;
+}
+
+export interface PresenceUpdatedEvent {
+  uid: string;
+  is_online: boolean;
+  last_online_ts: number;
 }
 
 import type {

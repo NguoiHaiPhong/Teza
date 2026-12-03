@@ -524,6 +524,9 @@ pub(crate) async fn threads_sync(
             .map(|t| (t, remote.pinned_synced, remote.is_remote_read_authoritative(&t.id)))
             .collect();
         let _ = store.upsert_threads_synced_batch(&batch);
+        if !remote.group_member_uids.is_empty() {
+            let _ = store.replace_group_member_index_batch(&remote.group_member_uids);
+        }
         if remote.archived_synced {
             let _ = store.reconcile_archived_threads(&remote.archived_ids);
             if remote.archived_version > 0 {
@@ -1172,6 +1175,11 @@ pub(crate) async fn thread_get_details(
                 creator_id = details.creator_id;
                 admin_ids = details.admin_ids;
                 settings = details.settings;
+                let member_uids: Vec<String> = members.iter().map(|m| m.id.clone()).collect();
+                if !member_uids.is_empty() {
+                    let store = state.store.lock().await;
+                    let _ = store.replace_group_member_index(&thread_id, &member_uids);
+                }
             }
         }
     }
@@ -4562,65 +4570,67 @@ pub(crate) async fn contact_set_alias(
             return Err(format!("Cập nhật tên gợi nhớ thất bại: {e}"));
         }
     }
-    if !clean_alias.is_empty() {
+    let updated_thread = {
         let store = state.store.lock().await;
-        let _ = store.set_thread_title(&clean_uid, &clean_alias);
-        drop(store);
+        store
+            .set_thread_alias(&clean_uid, &clean_alias)
+            .ok()
+            .flatten()
+    };
+    if let Some(mut updated) = updated_thread {
+        // Fallback ONLY if clearing an alias on a brand-new row whose `original_name` was never populated.
+        if clean_alias.is_empty() && updated.original_name.trim().is_empty() {
+            let mut restored_name: Option<String> = None;
+            if sess_snapshot.is_authenticated() {
+                if let Ok(profile) =
+                    threads::fetch_user_profile(&sess_snapshot, &clean_uid, &HashMap::new()).await
+                {
+                    let candidate = if !profile.display_name.trim().is_empty() {
+                        profile.display_name.trim().to_string()
+                    } else {
+                        profile.zalo_name.trim().to_string()
+                    };
+                    if !candidate.is_empty() && candidate != clean_uid {
+                        restored_name = Some(candidate);
+                    }
+                }
+            }
+            if restored_name.is_none() {
+                let store = state.store.lock().await;
+                if let Ok(recent_msgs) = store.load_messages(&clean_uid, None, 30) {
+                    restored_name = recent_msgs
+                        .into_iter()
+                        .rev()
+                        .find(|m| {
+                            !m.is_outgoing
+                                && !m.sender_name.trim().is_empty()
+                                && m.sender_name.trim() != clean_uid
+                        })
+                        .map(|m| m.sender_name.trim().to_string());
+                }
+            }
+            if let Some(orig_name) = restored_name {
+                let store = state.store.lock().await;
+                let _ = store.upsert_thread_profile_meta(&clean_uid, &orig_name, "");
+                if let Ok(Some(refreshed)) = store.get_thread_by_id(&clean_uid) {
+                    updated = refreshed;
+                }
+            }
+        }
         emit_core_delta(
             &app,
             &state.account,
             vec![CoreDeltaOp::ThreadPatch {
                 thread_id: clean_uid,
                 patch: ThreadDeltaPatch {
-                    title: Some(clean_alias),
+                    title: Some(updated.title),
+                    original_name: Some(updated.original_name),
+                    alias: Some(updated.alias),
                     ..Default::default()
                 },
             }],
         );
     } else {
-        // Restore the friend's original display name in local SQLite `threads.title` so
-        // the deleted alias never stays stuck in UI.
-        let mut restored_name: Option<String> = None;
-        if sess_snapshot.is_authenticated() {
-            if let Ok(profile) =
-                threads::fetch_user_profile(&sess_snapshot, &clean_uid, &HashMap::new()).await
-            {
-                let candidate = if !profile.zalo_name.trim().is_empty() {
-                    profile.zalo_name.trim().to_string()
-                } else {
-                    profile.display_name.trim().to_string()
-                };
-                if !candidate.is_empty() && candidate != clean_uid {
-                    restored_name = Some(candidate);
-                }
-            }
-        }
-        if restored_name.is_none() {
-            let store = state.store.lock().await;
-            if let Ok(recent_msgs) = store.load_messages(&clean_uid, None, 30) {
-                restored_name = recent_msgs
-                    .into_iter()
-                    .rev()
-                    .find(|m| !m.is_outgoing && !m.sender_name.trim().is_empty() && m.sender_name.trim() != clean_uid)
-                    .map(|m| m.sender_name.trim().to_string());
-            }
-        }
-        if let Some(orig_name) = restored_name {
-            let store = state.store.lock().await;
-            let _ = store.set_thread_title(&clean_uid, &orig_name);
-            drop(store);
-            emit_core_delta(
-                &app,
-                &state.account,
-                vec![CoreDeltaOp::ThreadPatch {
-                    thread_id: clean_uid,
-                    patch: ThreadDeltaPatch {
-                        title: Some(orig_name),
-                        ..Default::default()
-                    },
-                }],
-            );
-        }
         let _ = app.emit("core://threads-updated", ());
     }
     Ok(())
@@ -5745,6 +5755,8 @@ mod tests {
             .upsert_thread(&ThreadDto {
                 id: "dm-777".into(),
                 title: "Minh".into(),
+                original_name: String::new(),
+                alias: String::new(),
                 avatar: String::new(),
                 kind: ThreadKind::Direct,
                 last_preview: "Nhắc hẹn: Họp giao ban".into(),

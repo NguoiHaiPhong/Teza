@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, Lock, Search, UserPlus, X } from "lucide-react";
+import { Loader2, Lock, Search, UserPlus, Users, X } from "lucide-react";
 import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
 import type { MessageDto, ThreadDto } from "../types";
+import { buildThreadSearchHaystack, formatDisplayNameWithOriginal } from "../utils/contactsHelpers";
 import { isImeComposingEvent, scoreSearchMatch } from "../utils/searchNormalize";
 import { looksLikePhoneQuery } from "../utils/threadState";
 import { ThreadAvatar } from "./ThreadAvatar";
@@ -45,7 +46,9 @@ export function QuickSearchModal({
   const [resultsQuery, setResultsQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [mutualGroupsByUid, setMutualGroupsByUid] = useState<Record<string, string[]>>({});
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const mutualCacheRef = useRef<Map<string, Record<string, string[]>>>(new Map());
 
   const hiddenThreadIds = useMemo(() => {
     const set = new Set<string>();
@@ -66,7 +69,8 @@ export function QuickSearchModal({
     const map = new Map<string, string>();
     for (const th of threads) {
       if (!th.is_hidden) {
-        map.set(th.id, th.title);
+        const { primary } = formatDisplayNameWithOriginal(th.title, th.alias, th.original_name);
+        map.set(th.id, primary || th.title);
       }
     }
     return map;
@@ -79,10 +83,18 @@ export function QuickSearchModal({
     const scored: Array<{ th: ThreadDto; score: number }> = [];
     for (const th of threads) {
       if (th.is_hidden && !onRequestUnlockHiddenThread) continue;
-      // For hidden threads, only match against title/id (never leak hidden message preview).
-      const titleScore = scoreSearchMatch(`${th.title}\n${th.id}`, trimmedQuery);
+      // For hidden threads, only match against title/alias/original_name/id (never leak hidden message preview).
+      const haystack = buildThreadSearchHaystack(th);
+      const titleScore = Math.max(
+        scoreSearchMatch(th.title || "", trimmedQuery),
+        th.alias ? scoreSearchMatch(th.alias, trimmedQuery) : 0,
+        th.original_name ? scoreSearchMatch(th.original_name, trimmedQuery) : 0,
+        scoreSearchMatch(haystack, trimmedQuery),
+      );
       const previewScore =
-        !th.is_hidden && titleScore === 0 ? scoreSearchMatch(th.last_preview || "", trimmedQuery) * 0.5 : 0;
+        !th.is_hidden && titleScore === 0
+          ? scoreSearchMatch(th.last_preview || "", trimmedQuery) * 0.5
+          : 0;
       const best = Math.max(titleScore, previewScore);
       if (best > 0) {
         scored.push({ th, score: best });
@@ -97,8 +109,113 @@ export function QuickSearchModal({
     return scored.slice(0, 30).map((item) => item.th);
   }, [threads, trimmedQuery, onSelectThread, onRequestUnlockHiddenThread]);
 
+  const matchedDirectContacts = useMemo(
+    () =>
+      matchedThreads
+        .filter((th) => th.kind === "direct" && !th.is_hidden)
+        .slice(0, 10),
+    [matchedThreads],
+  );
+  const matchedDirectUidsKey = useMemo(
+    () => matchedDirectContacts.map((th) => th.id).join(","),
+    [matchedDirectContacts],
+  );
+
+  useEffect(() => {
+    if (!open || !trimmedQuery || !matchedDirectUidsKey || !onSelectThread) {
+      setMutualGroupsByUid({});
+      return;
+    }
+    const cacheKey = `${trimmedQuery.toLowerCase()}::${matchedDirectUidsKey}`;
+    const cached = mutualCacheRef.current.get(cacheKey);
+    if (cached) {
+      setMutualGroupsByUid(cached);
+      return;
+    }
+    let cancelled = false;
+    const uids = matchedDirectUidsKey.split(",").filter(Boolean);
+    const timer = window.setTimeout(() => {
+      void bridge
+        .groupsFindByMemberUids(uids)
+        .then((res) => {
+          if (cancelled) return;
+          const safeMap = res && typeof res === "object" ? res : {};
+          if (mutualCacheRef.current.size >= 60) {
+            const oldestKey = mutualCacheRef.current.keys().next().value;
+            if (oldestKey !== undefined) mutualCacheRef.current.delete(oldestKey);
+          }
+          mutualCacheRef.current.set(cacheKey, safeMap);
+          setMutualGroupsByUid(safeMap);
+        })
+        .catch(() => {
+          if (!cancelled) setMutualGroupsByUid({});
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, trimmedQuery, matchedDirectUidsKey, onSelectThread]);
+
+  const mutualGroupEntries = useMemo(() => {
+    if (!trimmedQuery || !onSelectThread || matchedDirectContacts.length === 0) return [];
+    const directMatchedIds = new Set(matchedThreads.map((th) => th.id));
+    const groupLookup = new Map<string, ThreadDto>();
+    for (const th of threads) {
+      if (th.kind !== "group" || th.is_hidden) continue;
+      groupLookup.set(th.id, th);
+      const stripped = th.id.startsWith("g") ? th.id.slice(1) : th.id;
+      if (!groupLookup.has(stripped)) groupLookup.set(stripped, th);
+      const prefixed = th.id.startsWith("g") ? th.id : `g${th.id}`;
+      if (!groupLookup.has(prefixed)) groupLookup.set(prefixed, th);
+    }
+
+    const memberNameByUid = new Map<string, string>();
+    for (const contact of matchedDirectContacts) {
+      const { primary } = formatDisplayNameWithOriginal(
+        contact.title,
+        contact.alias,
+        contact.original_name,
+      );
+      memberNameByUid.set(contact.id, primary || contact.title || contact.id);
+    }
+
+    const byGroupId = new Map<string, { thread: ThreadDto; memberNames: string[] }>();
+    for (const [uid, groupIds] of Object.entries(mutualGroupsByUid)) {
+      const memberName = memberNameByUid.get(uid);
+      if (!memberName || !Array.isArray(groupIds)) continue;
+      for (const rawGid of groupIds) {
+        const groupThread = groupLookup.get(rawGid);
+        if (!groupThread || groupThread.is_hidden || directMatchedIds.has(groupThread.id)) {
+          continue;
+        }
+        const existing = byGroupId.get(groupThread.id);
+        if (existing) {
+          if (!existing.memberNames.includes(memberName)) {
+            existing.memberNames.push(memberName);
+          }
+        } else {
+          byGroupId.set(groupThread.id, {
+            thread: groupThread,
+            memberNames: [memberName],
+          });
+        }
+      }
+    }
+
+    return Array.from(byGroupId.values())
+      .sort(
+        (a, b) =>
+          b.memberNames.length - a.memberNames.length ||
+          b.thread.last_ts - a.thread.last_ts ||
+          a.thread.title.localeCompare(b.thread.title),
+      )
+      .slice(0, 12);
+  }, [trimmedQuery, onSelectThread, matchedDirectContacts, matchedThreads, threads, mutualGroupsByUid]);
+
   const phoneOffset = showPhoneLookup ? 1 : 0;
-  const msgOffset = phoneOffset + matchedThreads.length;
+  const mutualOffset = phoneOffset + matchedThreads.length;
+  const msgOffset = mutualOffset + mutualGroupEntries.length;
   const totalItems = msgOffset + freshResults.length;
   const safeActiveIndex = totalItems > 0 ? Math.min(activeIndex, totalItems - 1) : 0;
 
@@ -108,6 +225,8 @@ export function QuickSearchModal({
     setResultsQuery("");
     setSearching(false);
     setActiveIndex(0);
+    setMutualGroupsByUid({});
+    mutualCacheRef.current.clear();
   }, []);
 
   const handleClose = useCallback(() => {
@@ -251,9 +370,12 @@ export function QuickSearchModal({
                 e.preventDefault();
                 if (showPhoneLookup && safeActiveIndex === 0) {
                   handleSelectPhoneLookup();
-                } else if (safeActiveIndex < msgOffset) {
+                } else if (safeActiveIndex < mutualOffset) {
                   const chosenThread = matchedThreads[safeActiveIndex - phoneOffset];
                   if (chosenThread) handleSelectMatchedThread(chosenThread);
+                } else if (safeActiveIndex < msgOffset) {
+                  const chosenMutual = mutualGroupEntries[safeActiveIndex - mutualOffset];
+                  if (chosenMutual) handleSelectMatchedThread(chosenMutual.thread);
                 } else if (resultsAreFresh) {
                   const chosenMsg = freshResults[safeActiveIndex - msgOffset];
                   if (chosenMsg) handleSelectHit(chosenMsg);
@@ -304,6 +426,12 @@ export function QuickSearchModal({
               {matchedThreads.map((th, idx) => {
                 const combinedIdx = phoneOffset + idx;
                 const selected = combinedIdx === safeActiveIndex;
+                const { primary, secondary } = formatDisplayNameWithOriginal(
+                  th.title,
+                  th.alias,
+                  th.original_name,
+                );
+                const displayPrimary = primary || th.title;
                 return (
                   <button
                     key={th.id}
@@ -318,10 +446,18 @@ export function QuickSearchModal({
                       background: selected ? "var(--bg-hover)" : "transparent",
                     }}
                   >
-                    <ThreadAvatar avatar={th.avatar} title={th.title} kind={th.kind} size="sm" />
+                    <ThreadAvatar avatar={th.avatar} title={displayPrimary} kind={th.kind} size="sm" />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
-                        <span className="truncate text-[14px] font-semibold">{th.title}</span>
+                        <span className="truncate text-[14px] font-semibold">{displayPrimary}</span>
+                        {secondary && (
+                          <span
+                            className="truncate text-[12px] font-normal"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            ({secondary})
+                          </span>
+                        )}
                         {th.is_hidden && (
                           <span
                             className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
@@ -369,12 +505,83 @@ export function QuickSearchModal({
               })}
             </div>
           )}
+          {mutualGroupEntries.length > 0 && (
+            <div className="mb-1.5">
+              <div
+                className="flex items-center gap-1.5 px-3 py-1 text-[11px] font-semibold uppercase tracking-wider"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <Users className="h-3 w-3" />
+                <span>
+                  {lang === "en" ? "Mutual groups" : lang === "ko" ? "공통 그룹" : "Nhóm chung"}
+                </span>
+              </div>
+              {mutualGroupEntries.map((entry, idx) => {
+                const th = entry.thread;
+                const combinedIdx = mutualOffset + idx;
+                const selected = combinedIdx === safeActiveIndex;
+                const { primary, secondary } = formatDisplayNameWithOriginal(
+                  th.title,
+                  th.alias,
+                  th.original_name,
+                );
+                const displayPrimary = primary || th.title;
+                const memberListText = entry.memberNames.slice(0, 3).join(", ");
+                return (
+                  <button
+                    key={`mutual-${th.id}`}
+                    ref={(el) => {
+                      itemRefs.current[combinedIdx] = el;
+                    }}
+                    type="button"
+                    onMouseEnter={() => setActiveIndex(combinedIdx)}
+                    onClick={() => handleSelectMatchedThread(th)}
+                    className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition"
+                    style={{
+                      background: selected ? "var(--bg-hover)" : "transparent",
+                    }}
+                  >
+                    <ThreadAvatar avatar={th.avatar} title={displayPrimary} kind={th.kind} size="sm" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[14px] font-semibold">{displayPrimary}</span>
+                        {secondary && (
+                          <span
+                            className="truncate text-[12px] font-normal"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            ({secondary})
+                          </span>
+                        )}
+                        <span
+                          className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        >
+                          {lang === "en" ? "Mutual" : lang === "ko" ? "공통" : "Nhóm chung"}
+                        </span>
+                      </div>
+                      <div
+                        className="truncate text-[12px]"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {lang === "en"
+                          ? `With ${memberListText}`
+                          : lang === "ko"
+                            ? `${memberListText} 참여`
+                            : `Có ${memberListText}`}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
           {!trimmedQuery ? (
             <p className="py-8 text-center text-[13px]" style={{ color: "var(--text-secondary)" }}>
               {t("quickSearchHint")}
             </p>
           ) : searching || !resultsAreFresh ? (
-            matchedThreads.length === 0 && !showPhoneLookup ? (
+            matchedThreads.length === 0 && mutualGroupEntries.length === 0 && !showPhoneLookup ? (
               <div
                 className="flex items-center justify-center gap-2 py-8 text-[13px]"
                 style={{ color: "var(--text-secondary)" }}
@@ -383,13 +590,16 @@ export function QuickSearchModal({
                 <span>{t("loading")}</span>
               </div>
             ) : null
-          ) : matchedThreads.length === 0 && freshResults.length === 0 && !showPhoneLookup ? (
+          ) : matchedThreads.length === 0 &&
+            mutualGroupEntries.length === 0 &&
+            freshResults.length === 0 &&
+            !showPhoneLookup ? (
             <p className="py-8 text-center text-[13px]" style={{ color: "var(--text-secondary)" }}>
               {t("quickSearchNoResults")}
             </p>
           ) : freshResults.length > 0 ? (
             <div>
-              {matchedThreads.length > 0 && (
+              {(matchedThreads.length > 0 || mutualGroupEntries.length > 0) && (
                 <div
                   className="px-3 py-1 text-[11px] font-semibold uppercase tracking-wider"
                   style={{ color: "var(--text-secondary)" }}

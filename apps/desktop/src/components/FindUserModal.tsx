@@ -3,6 +3,7 @@ import { Ban, Check, Loader2, Lock, MessageSquare, Phone, Search, User, UserPlus
 import { bridge } from "../bridge";
 import { useI18n, type UiLanguage } from "../i18n";
 import type { ThreadDto, UserProfileDto } from "../types";
+import { buildThreadSearchHaystack, formatDisplayNameWithOriginal } from "../utils/contactsHelpers";
 import { isImeComposingEvent, scoreSearchMatch } from "../utils/searchNormalize";
 import { looksLikePhoneQuery } from "../utils/threadState";
 import { ThreadAvatar } from "./ThreadAvatar";
@@ -171,7 +172,13 @@ export function FindUserModal({
     const scored: Array<{ th: ThreadDto; score: number }> = [];
     for (const th of threads) {
       if (th.is_hidden && !onRequestUnlockHiddenThread) continue;
-      const sc = scoreSearchMatch(`${th.title}\n${th.id}`, trimmedInput);
+      const haystack = buildThreadSearchHaystack(th);
+      const sc = Math.max(
+        scoreSearchMatch(th.title || "", trimmedInput),
+        th.alias ? scoreSearchMatch(th.alias, trimmedInput) : 0,
+        th.original_name ? scoreSearchMatch(th.original_name, trimmedInput) : 0,
+        scoreSearchMatch(haystack, trimmedInput),
+      );
       if (sc > 0) {
         scored.push({ th, score: sc + (th.kind === "direct" ? 5 : 0) });
       }
@@ -348,52 +355,68 @@ export function FindUserModal({
                     ? `일치하는 연락처 및 대화 (${matchedLocalThreads.length})`
                     : `Danh bạ & hội thoại khớp (${matchedLocalThreads.length})`}
               </div>
-              {matchedLocalThreads.map((th) => (
-                <button
-                  key={th.id}
-                  type="button"
-                  onClick={() => {
-                    if (th.is_hidden) {
-                      handleClose();
-                      onRequestUnlockHiddenThread?.(th);
-                    } else {
-                      handleClose();
-                      onSelectThread?.(th);
-                    }
-                  }}
-                  className="hover-menu flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition"
-                >
-                  <ThreadAvatar avatar={th.avatar} title={th.title} kind={th.kind} size="sm" />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-[13.5px] font-medium">{th.title}</span>
-                      {th.is_hidden && (
-                        <span
-                          className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
-                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                        >
-                          <Lock className="h-2.5 w-2.5" />
-                        </span>
-                      )}
-                    </div>
-                    <div className="truncate text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
-                      {th.is_hidden
-                        ? lang === "en"
-                          ? "Hidden chat — enter PIN to open"
-                          : lang === "ko"
-                            ? "숨긴 대화 — PIN 입력"
-                            : "Trò chuyện ẩn — Nhập PIN để mở"
-                        : th.kind === "group"
+              {matchedLocalThreads.map((th) => {
+                const { primary, secondary } = formatDisplayNameWithOriginal(
+                  th.title,
+                  th.alias,
+                  th.original_name,
+                );
+                const displayPrimary = primary || th.title;
+                return (
+                  <button
+                    key={th.id}
+                    type="button"
+                    onClick={() => {
+                      if (th.is_hidden) {
+                        handleClose();
+                        onRequestUnlockHiddenThread?.(th);
+                      } else {
+                        handleClose();
+                        onSelectThread?.(th);
+                      }
+                    }}
+                    className="hover-menu flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition"
+                  >
+                    <ThreadAvatar avatar={th.avatar} title={displayPrimary} kind={th.kind} size="sm" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[13.5px] font-medium">{displayPrimary}</span>
+                        {secondary && (
+                          <span
+                            className="truncate text-[11.5px] font-normal"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            ({secondary})
+                          </span>
+                        )}
+                        {th.is_hidden && (
+                          <span
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                          >
+                            <Lock className="h-2.5 w-2.5" />
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+                        {th.is_hidden
                           ? lang === "en"
-                            ? "Group"
+                            ? "Hidden chat — enter PIN to open"
                             : lang === "ko"
-                              ? "그룹"
-                              : "Nhóm"
-                          : th.last_preview || th.id}
+                              ? "숨긴 대화 — PIN 입력"
+                              : "Trò chuyện ẩn — Nhập PIN để mở"
+                          : th.kind === "group"
+                            ? lang === "en"
+                              ? "Group"
+                              : lang === "ko"
+                                ? "그룹"
+                                : "Nhóm"
+                            : th.last_preview || th.id}
+                      </div>
                     </div>
-                  </div>
-                </button>
-              ))}
+                  </button>
+                );
+              })}
             </div>
           )}
 

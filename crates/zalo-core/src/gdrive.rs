@@ -4465,6 +4465,8 @@ mod tests {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
         src.save_chat_folder(&ChatFolderDto {
@@ -5529,6 +5531,8 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             })
             .unwrap();
             a.upsert_thread(&ThreadDto {
@@ -5547,6 +5551,8 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             })
             .unwrap();
             for (tid, mid, text, ts) in [
@@ -5992,6 +5998,8 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             }],
             messages: Vec::new(),
             folders: Vec::new(),

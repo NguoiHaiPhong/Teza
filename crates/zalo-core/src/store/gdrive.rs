@@ -1747,9 +1747,13 @@ impl MessageStore {
             };
             let aad = thread_aad(&t.id);
             let enc_title = self.cipher.encrypt_str(&aad, &t.title)?;
+            let enc_original_name = self.cipher.encrypt_str(&aad, t.original_name.trim())?;
+            let enc_alias = self.cipher.encrypt_str(&aad, t.alias.trim())?;
             let enc_avatar = self.cipher.encrypt_str(&aad, &t.avatar)?;
             let enc_preview = self.cipher.encrypt_str(&aad, &t.last_preview)?;
             let title_fallback = (t.title.trim().is_empty() || t.title == t.id) as i64;
+            let orig_empty = t.original_name.trim().is_empty() as i64;
+            let alias_empty = t.alias.trim().is_empty() as i64;
             let avatar_empty = t.avatar.is_empty() as i64;
             let preview_empty = t.last_preview.is_empty() as i64;
             let last_read_in_ts = normalize_ts_ms(t.last_read_in_ts);
@@ -1758,11 +1762,13 @@ impl MessageStore {
 
             tx.execute(
                 r#"
-                INSERT INTO threads (id, title, title_norm, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority)
-                VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?17, ?18)
+                INSERT INTO threads (id, title, title_norm, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority)
+                VALUES (?1, ?2, '', ?19, ?20, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?17, ?18)
                 ON CONFLICT(id) DO UPDATE SET
                     title = CASE WHEN ?14 = 1 THEN threads.title ELSE excluded.title END,
                     title_norm = '',
+                    original_name = CASE WHEN ?21 = 1 THEN threads.original_name ELSE excluded.original_name END,
+                    alias = CASE WHEN ?22 = 1 THEN threads.alias ELSE excluded.alias END,
                     avatar = CASE WHEN ?15 = 1 THEN threads.avatar ELSE excluded.avatar END,
                     kind = excluded.kind,
                     last_preview = CASE
@@ -1803,6 +1809,10 @@ impl MessageStore {
                     preview_empty,
                     t.is_hidden as i64,
                     t.is_low_priority as i64,
+                    enc_original_name,
+                    enc_alias,
+                    orig_empty,
+                    alias_empty,
                 ],
             )?;
         }

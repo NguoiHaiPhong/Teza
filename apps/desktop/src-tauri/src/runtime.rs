@@ -1322,9 +1322,38 @@ pub(crate) fn apply_ws_thread_sync_action(
                 }
             }
         }
-        "alias" | "profile" => {
+        "alias" => {
+            let sub = payload
+                .get("act")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let is_remove = matches!(sub.as_str(), "remove" | "delete" | "clear");
+            let alias_val = if is_remove {
+                String::new()
+            } else {
+                pick_str(payload, &["alias", "displayName", "name"]).unwrap_or_default()
+            };
+            if is_remove || !alias_val.is_empty() {
+                for tid in thread_ids {
+                    let resolved = resolve_stored_thread_id(store, tid);
+                    if resolved.is_empty() {
+                        continue;
+                    }
+                    if let Ok(Some(updated)) = store.set_thread_alias(&resolved, &alias_val) {
+                        if !updated.title.is_empty() && !is_raw_numeric_uid_like(&updated.title) {
+                            out.alias_updates.push((resolved, updated.title));
+                        }
+                    } else if !alias_val.is_empty() && !is_raw_numeric_uid_like(&alias_val) {
+                        out.alias_updates.push((resolved, alias_val.clone()));
+                    }
+                }
+            }
+        }
+        "profile" => {
             let name =
-                pick_str(payload, &["alias", "displayName", "zaloName", "name"]).unwrap_or_default();
+                pick_str(payload, &["displayName", "zaloName", "name"]).unwrap_or_default();
             let avatar = pick_str(payload, &["avatar", "avt", "fullAvt"])
                 .map(|u| normalize_avatar_url(&u))
                 .unwrap_or_default();
@@ -1336,7 +1365,14 @@ pub(crate) fn apply_ws_thread_sync_action(
                     }
                     let _ = store.upsert_thread_profile_meta(&resolved, &name, &avatar);
                     if !name.is_empty() && !is_raw_numeric_uid_like(&name) {
-                        out.alias_updates.push((resolved, name.clone()));
+                        let effective = store
+                            .get_thread_by_id(&resolved)
+                            .ok()
+                            .flatten()
+                            .map(|t| t.title)
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| name.clone());
+                        out.alias_updates.push((resolved, effective));
                     }
                 }
             }
@@ -1557,6 +1593,7 @@ pub(crate) async fn restart_ws_worker(
                     let mut orphaned_media_paths: Vec<String> = Vec::new();
                     let mut voip_events = Vec::new();
                     let mut typing_events: Vec<zalo_core::chat::TypingEventDto> = Vec::new();
+                    let mut presence_events: Vec<zalo_core::chat::PresenceUpdatedDto> = Vec::new();
                     let mut read_synced_events: Vec<(String, bool)> = Vec::new();
                     let mut social_events: Vec<SocialWsEventDto> = Vec::new();
                     let mut poll_updated_events: Vec<(String, Option<i64>)> = Vec::new();
@@ -2285,6 +2322,9 @@ pub(crate) async fn restart_ws_worker(
                                 WsParsedAction::Typing(ev) => {
                                     typing_events.push(ev);
                                 }
+                                WsParsedAction::Presence(ev) => {
+                                    presence_events.push(ev);
+                                }
                                 WsParsedAction::Voip(v) => voip_events.push(v),
                                 WsParsedAction::SocialEvent {
                                     kind,
@@ -2453,6 +2493,9 @@ pub(crate) async fn restart_ws_worker(
                     }
                     for ev in typing_events {
                         let _ = app.emit("core://typing", &ev);
+                    }
+                    for ev in presence_events {
+                        let _ = app.emit_to("main", "core://presence-updated", &ev);
                     }
                     if resync_labels {
                         let _ = app.emit("core://labels-updated", ());
@@ -2650,25 +2693,12 @@ pub(crate) async fn restart_ws_worker(
                                                 .and_then(|bare| resolved.get(bare))
                                         });
                                         if let Some((name, avatar)) = found {
-                                            if store
-                                                .upsert_thread_profile_meta(uid, name, avatar)
-                                                .unwrap_or(false)
+                                            if let Some(op) =
+                                                apply_hydrated_direct_thread_profile_patch(
+                                                    &store, uid, name, avatar,
+                                                )
                                             {
-                                                let title_opt = (!name.trim().is_empty()
-                                                    && !is_raw_numeric_uid_like(name))
-                                                .then(|| name.trim().to_string());
-                                                let avatar_opt = (!avatar.trim().is_empty())
-                                                    .then(|| avatar.trim().to_string());
-                                                if title_opt.is_some() || avatar_opt.is_some() {
-                                                    thread_delta_ops.push(CoreDeltaOp::ThreadPatch {
-                                                        thread_id: uid.clone(),
-                                                        patch: ThreadDeltaPatch {
-                                                            title: title_opt,
-                                                            avatar: avatar_opt,
-                                                            ..Default::default()
-                                                        },
-                                                    });
-                                                }
+                                                thread_delta_ops.push(op);
                                             }
                                         }
                                     }
@@ -2697,6 +2727,31 @@ pub(crate) async fn restart_ws_worker(
     });
 
     *guard = Some(handle);
+}
+
+pub(crate) fn apply_hydrated_direct_thread_profile_patch(
+    store: &MessageStore,
+    uid: &str,
+    name: &str,
+    avatar: &str,
+) -> Option<CoreDeltaOp> {
+    if !store
+        .upsert_thread_profile_meta(uid, name, avatar)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let updated = store.get_thread_by_id(uid).ok().flatten()?;
+    Some(CoreDeltaOp::ThreadPatch {
+        thread_id: uid.to_string(),
+        patch: ThreadDeltaPatch {
+            title: Some(updated.title),
+            original_name: Some(updated.original_name),
+            alias: Some(updated.alias),
+            avatar: Some(updated.avatar),
+            ..Default::default()
+        },
+    })
 }
 
 pub(crate) fn main_window_hwnd(app: &AppHandle) -> Option<usize> {
@@ -2939,6 +2994,8 @@ mod tests {
         ThreadDto {
             id: id.to_string(),
             title: title.to_string(),
+            original_name: String::new(),
+            alias: String::new(),
             avatar: String::new(),
             kind,
             last_preview: "preview".to_string(),
@@ -3302,6 +3359,121 @@ mod tests {
         assert!(store.get_message("t-ws", "good-2").unwrap().is_some());
         assert!(store.get_message("t-ws", "old-cleared").unwrap().is_none());
         assert!(store.get_message("t-ws", "tomb-1").unwrap().is_none());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_ws_thread_sync_alias_and_profile_preserve_original_name() {
+        let (dir, store) = make_temp_store("ws_alias_sync");
+        store
+            .upsert_thread(&make_thread("u-501", "Nguyễn Văn An", ThreadKind::Direct))
+            .unwrap();
+
+        // 1. Remote alias update sets `title` & `alias`, preserving `original_name`.
+        let out_set = apply_ws_thread_sync_action(
+            &store,
+            "alias",
+            &["u-501".to_string()],
+            &serde_json::json!({ "act": "update", "userId": "u-501", "alias": "Anh An" }),
+            1_796_000_100_000,
+        );
+        assert_eq!(out_set.alias_updates, vec![("u-501".to_string(), "Anh An".to_string())]);
+        let row1 = store.get_thread_by_id("u-501").unwrap().unwrap();
+        assert_eq!(row1.title, "Anh An");
+        assert_eq!(row1.alias, "Anh An");
+        assert_eq!(row1.original_name, "Nguyễn Văn An");
+
+        // 2. Remote profile displayName update updates `original_name` without clobbering active `alias`.
+        let out_prof = apply_ws_thread_sync_action(
+            &store,
+            "profile",
+            &["u-501".to_string()],
+            &serde_json::json!({ "act": "update", "userId": "u-501", "displayName": "Nguyễn Quốc An" }),
+            1_796_000_200_000,
+        );
+        assert_eq!(out_prof.alias_updates, vec![("u-501".to_string(), "Anh An".to_string())]);
+        let row2 = store.get_thread_by_id("u-501").unwrap().unwrap();
+        assert_eq!(row2.title, "Anh An");
+        assert_eq!(row2.alias, "Anh An");
+        assert_eq!(row2.original_name, "Nguyễn Quốc An");
+
+        // 3. Remote alias removal restores `title = original_name` immediately.
+        let out_rm = apply_ws_thread_sync_action(
+            &store,
+            "alias",
+            &["u-501".to_string()],
+            &serde_json::json!({ "act": "remove", "userId": "u-501" }),
+            1_796_000_300_000,
+        );
+        assert_eq!(
+            out_rm.alias_updates,
+            vec![("u-501".to_string(), "Nguyễn Quốc An".to_string())]
+        );
+        let row3 = store.get_thread_by_id("u-501").unwrap().unwrap();
+        assert_eq!(row3.title, "Nguyễn Quốc An");
+        assert_eq!(row3.alias, "");
+        assert_eq!(row3.original_name, "Nguyễn Quốc An");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hydrated_direct_thread_profile_patch_preserves_active_alias() {
+        let (dir, store) = make_temp_store("hydrate_alias_preserve");
+        store
+            .upsert_thread(&make_thread("u-601", "Trần Minh", ThreadKind::Direct))
+            .unwrap();
+        store.set_thread_alias("u-601", "Sếp Minh").unwrap();
+
+        let op = apply_hydrated_direct_thread_profile_patch(
+            &store,
+            "u-601",
+            "Trần Quang Minh",
+            "https://s120-ava-talk.zadn.vn/minh.jpg",
+        )
+        .expect("should emit thread patch");
+
+        match op {
+            CoreDeltaOp::ThreadPatch { thread_id, patch } => {
+                assert_eq!(thread_id, "u-601");
+                assert_eq!(patch.title.as_deref(), Some("Sếp Minh"));
+                assert_eq!(patch.original_name.as_deref(), Some("Trần Quang Minh"));
+                assert_eq!(patch.alias.as_deref(), Some("Sếp Minh"));
+                assert_eq!(
+                    patch.avatar.as_deref(),
+                    Some("https://s120-ava-talk.zadn.vn/minh.jpg")
+                );
+            }
+            other => panic!("expected ThreadPatch, got {other:?}"),
+        }
+
+        // Direct thread without alias updates title and original_name together.
+        store
+            .upsert_thread(&make_thread("u-602", "u-602", ThreadKind::Direct))
+            .unwrap();
+        let op2 = apply_hydrated_direct_thread_profile_patch(
+            &store,
+            "u-602",
+            "Lê Lan",
+            "https://s120-ava-talk.zadn.vn/lan.jpg",
+        )
+        .expect("should emit thread patch for unaliased thread");
+        match op2 {
+            CoreDeltaOp::ThreadPatch { thread_id, patch } => {
+                assert_eq!(thread_id, "u-602");
+                assert_eq!(patch.title.as_deref(), Some("Lê Lan"));
+                assert_eq!(patch.original_name.as_deref(), Some("Lê Lan"));
+                assert_eq!(patch.alias.as_deref(), Some(""));
+                assert_eq!(
+                    patch.avatar.as_deref(),
+                    Some("https://s120-ava-talk.zadn.vn/lan.jpg")
+                );
+            }
+            other => panic!("expected ThreadPatch, got {other:?}"),
+        }
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

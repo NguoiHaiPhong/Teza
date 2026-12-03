@@ -4426,6 +4426,8 @@ mod tests {
         ThreadDto {
             id: id.to_string(),
             title: title.to_string(),
+            original_name: String::new(),
+            alias: String::new(),
             avatar: String::new(),
             kind: ThreadKind::Direct,
             last_preview: "preview".to_string(),

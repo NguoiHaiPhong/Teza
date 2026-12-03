@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::chat::{
-    sanitize_text_styles, MessageDto, MessageMention, PollDto, PollOptionDto, QuoteRef,
-    ReactionSummary, TextStyleSpanDto, ThreadDto, ThreadKind, TypingEventDto,
+    sanitize_text_styles, MessageDto, MessageMention, PollDto, PollOptionDto, PresenceUpdatedDto,
+    QuoteRef, ReactionSummary, TextStyleSpanDto, ThreadDto, ThreadKind, TypingEventDto,
 };
 use crate::socket::{
     WsEvent, CMD_AUTHEN, CMD_CLEAR_UNREAD_1_1, CMD_CLEAR_UNREAD_GROUP, CMD_CTRL_ACTION,
@@ -132,6 +132,7 @@ pub enum WsParsedAction {
         count: Option<u32>,
     },
     Typing(TypingEventDto),
+    Presence(PresenceUpdatedDto),
     Voip(VoipControlEvent),
     SocialEvent {
         kind: String,
@@ -273,12 +274,22 @@ pub fn format_thread_preview(
 
 pub fn parse_friend_thread(v: &Value) -> Option<ThreadDto> {
     let id = pick_str(v, &["userId", "uid", "id", "friendId", "globalId"])?;
-    let title = pick_str(v, &["alias", "displayName", "zaloName", "display_name", "name"])
+    let profile = v.get("profile");
+    let original_name = pick_str(v, &["displayName", "zaloName", "display_name", "name"])
         .or_else(|| {
-            v.get("profile")
-                .and_then(|p| pick_str(p, &["alias", "displayName", "zaloName"]))
+            profile.and_then(|p| pick_str(p, &["displayName", "zaloName", "display_name", "name"]))
         })
-        .unwrap_or_else(|| id.clone());
+        .unwrap_or_default();
+    let alias = pick_str(v, &["alias"])
+        .or_else(|| profile.and_then(|p| pick_str(p, &["alias"])))
+        .unwrap_or_default();
+    let title = if !alias.is_empty() {
+        alias.clone()
+    } else if !original_name.is_empty() {
+        original_name.clone()
+    } else {
+        id.clone()
+    };
     let avatar = pick_str(v, &["avatar", "avt", "profile_avatar"])
         .map(|u| normalize_avatar_url(&u))
         .unwrap_or_default();
@@ -286,6 +297,8 @@ pub fn parse_friend_thread(v: &Value) -> Option<ThreadDto> {
     Some(ThreadDto {
         id,
         title,
+        original_name,
+        alias,
         avatar,
         kind: ThreadKind::Direct,
         last_preview: String::new(),
@@ -5565,6 +5578,72 @@ fn parse_social_control_event(
     }
 
     if act_type == "group" {
+        if matches!(resolved_sub.as_str(), "invite_multi" | "remove_multi") {
+            let mut thread_id = pick_str(data_node, &["groupId", "grid", "group_id", "id"])
+                .map(|s| clean_group_id(&s).trim().to_string())
+                .filter(|s| !s.is_empty() && s != "0" && s != "-1");
+            if thread_id.is_none() {
+                if let Some(err_map) = data_node
+                    .get("grid_error_map")
+                    .or_else(|| data_node.get("gridErrorMap"))
+                    .and_then(unwrap_json_object)
+                {
+                    if let Some(obj) = err_map.as_object() {
+                        let mut keys: Vec<String> = obj
+                            .keys()
+                            .map(|k| clean_group_id(k).trim().to_string())
+                            .filter(|s| !s.is_empty() && s != "0" && s != "-1")
+                            .collect();
+                        keys.sort();
+                        thread_id = keys.into_iter().next();
+                    }
+                }
+            }
+            if thread_id.is_none() {
+                let mut gids = Vec::new();
+                let gid_keys = ["groupId", "grid", "group_id", "id"];
+                for list_key in ["groupIds", "group_ids", "groups", "listGroup", "invitations", "items"] {
+                    if let Some(arr_val) = data_node.get(list_key) {
+                        collect_conv_ids_from_array(arr_val, &gid_keys, &mut gids);
+                    }
+                }
+                thread_id = gids.into_iter().next();
+            }
+            let mut user_candidates: Vec<String> = Vec::new();
+            for key in [
+                "from_uid",
+                "fromUid",
+                "to_uid",
+                "toUid",
+                "inviterId",
+                "inviter_id",
+                "sourceId",
+                "actorId",
+                "uid",
+                "userId",
+            ] {
+                if let Some(raw) = pick_str(data_node, &[key]) {
+                    let cleaned = clean_bare_uid(&raw);
+                    if !cleaned.is_empty()
+                        && cleaned != "0"
+                        && !user_candidates.contains(&cleaned)
+                    {
+                        user_candidates.push(cleaned);
+                    }
+                }
+            }
+            let user_id = user_candidates
+                .iter()
+                .find(|u| my_uid.is_empty() || !is_self_uid(u, my_uid))
+                .cloned()
+                .or_else(|| user_candidates.into_iter().next());
+            return Some(WsParsedAction::SocialEvent {
+                kind: "group_invite_updated".to_string(),
+                thread_id,
+                user_id,
+                self_removed: false,
+            });
+        }
         let kind = match resolved_sub.as_str() {
             "leave" => "group_left",
             "remove_member" | "block_member" => "group_member_removed",
@@ -5602,6 +5681,98 @@ fn parse_social_control_event(
     }
 
     None
+}
+
+fn parse_profile_presence_control_event(
+    sub_act: &str,
+    data_node: &Value,
+    my_uid: &str,
+) -> Option<WsParsedAction> {
+    let resolved_sub = if !sub_act.is_empty() {
+        sub_act.trim().to_ascii_lowercase()
+    } else {
+        data_node
+            .get("act")
+            .or_else(|| data_node.get("action"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+
+    let nested = data_node.get("data").and_then(unwrap_json_object);
+    let node = nested.as_ref().unwrap_or(data_node);
+
+    match resolved_sub.as_str() {
+        "online_status" => {
+            let uid = pick_str(node, &["uid", "userId", "friendId", "id"])
+                .or_else(|| pick_str(data_node, &["uid", "userId", "friendId"]))
+                .map(|s| clean_bare_uid(&s))
+                .filter(|s| !s.is_empty() && s != "0")?;
+            let last_online_ts = node
+                .get("lastOnline")
+                .or_else(|| node.get("last_online"))
+                .or_else(|| node.get("lastOnlineTime"))
+                .or_else(|| node.get("lastActionTime"))
+                .or_else(|| data_node.get("lastOnline"))
+                .and_then(parse_json_i64)
+                .map(normalize_ts_ms)
+                .unwrap_or(0);
+            let is_online = if let Some(explicit) = node
+                .get("isOnline")
+                .or_else(|| node.get("is_online"))
+                .or_else(|| node.get("online"))
+            {
+                value_as_bool_flag(explicit)
+            } else if let Some(status) = pick_str(node, &["status"]) {
+                let low = status.trim().to_ascii_lowercase();
+                !matches!(low.as_str(), "offline" | "invisible" | "0" | "false")
+            } else {
+                last_online_ts > 0
+            };
+            Some(WsParsedAction::Presence(PresenceUpdatedDto {
+                uid,
+                is_online,
+                last_online_ts,
+            }))
+        }
+        "mode" => {
+            let uid = pick_str(node, &["friendId", "uid", "userId", "id"])
+                .or_else(|| pick_str(data_node, &["friendId", "uid", "userId"]))
+                .map(|s| clean_bare_uid(&s))
+                .filter(|s| !s.is_empty() && s != "0")
+                .or_else(|| {
+                    let clean_me = clean_bare_uid(my_uid);
+                    (!clean_me.is_empty() && clean_me != "0").then_some(clean_me)
+                })?;
+            let mode_val = node
+                .get("mode")
+                .or_else(|| node.get("userMode"))
+                .or_else(|| node.get("user_mode"))
+                .or_else(|| data_node.get("mode"));
+            // Zalo PC `USER_MODE`: 0=AVAILABLE, 1=AWAY, 2=BUSY, 3=INVISIBLE.
+            let is_online = if let Some(mode_num) = mode_val.and_then(parse_json_i64) {
+                mode_num != 3
+            } else if let Some(mode_str) = mode_val.and_then(Value::as_str) {
+                let low = mode_str.trim().to_ascii_lowercase();
+                !matches!(low.as_str(), "invisible" | "offline" | "3" | "false")
+            } else {
+                false
+            };
+            let last_online_ts = node
+                .get("lastOnline")
+                .or_else(|| node.get("last_online"))
+                .or_else(|| node.get("ts"))
+                .and_then(parse_json_i64)
+                .map(normalize_ts_ms)
+                .unwrap_or(0);
+            Some(WsParsedAction::Presence(PresenceUpdatedDto {
+                uid,
+                is_online,
+                last_online_ts,
+            }))
+        }
+        _ => None,
+    }
 }
 
 fn strip_zalo_conv_prefix(raw: &str) -> String {
@@ -5930,6 +6101,28 @@ fn collect_controls_from_node(
         if let Some(typing_ev) = parse_typing_control_event(&act_type, &data_node, item, my_uid) {
             out.push(WsParsedAction::Typing(typing_ev));
             continue;
+        }
+        if act_type == "profile" {
+            let resolved_profile_sub = if !sub_act.is_empty() {
+                sub_act.as_str()
+            } else {
+                data_node
+                    .get("act")
+                    .or_else(|| data_node.get("action"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            };
+            if matches!(
+                resolved_profile_sub.trim().to_ascii_lowercase().as_str(),
+                "online_status" | "mode"
+            ) {
+                if let Some(presence_action) =
+                    parse_profile_presence_control_event(&sub_act, &data_node, my_uid)
+                {
+                    out.push(presence_action);
+                }
+                continue;
+            }
         }
         if matches!(
             act_type.as_str(),
@@ -9879,5 +10072,161 @@ mod tests {
             }
             other => panic!("expected Reaction, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_friend_thread_splits_original_name_and_alias_without_losing_original() {
+        let with_alias = json!({
+            "userId": "2001",
+            "displayName": "Nguyễn Văn An",
+            "zaloName": "an_nguyen",
+            "alias": "Anh An Dev",
+            "avatar": "//s160-ava-talk.zadn.vn/an.jpg"
+        });
+        let t1 = parse_friend_thread(&with_alias).expect("friend with alias");
+        assert_eq!(t1.id, "2001");
+        assert_eq!(t1.title, "Anh An Dev");
+        assert_eq!(t1.alias, "Anh An Dev");
+        assert_eq!(t1.original_name, "Nguyễn Văn An");
+        assert_eq!(t1.avatar, "https://s160-ava-talk.zadn.vn/an.jpg");
+
+        let no_alias = json!({
+            "userId": "2002",
+            "displayName": "Trần Thị Bình",
+            "alias": ""
+        });
+        let t2 = parse_friend_thread(&no_alias).expect("friend without alias");
+        assert_eq!(t2.title, "Trần Thị Bình");
+        assert_eq!(t2.original_name, "Trần Thị Bình");
+        assert_eq!(t2.alias, "");
+
+        let nested_profile = json!({
+            "uid": "2003",
+            "profile": {
+                "zaloName": "minh_zalo",
+                "alias": "Sếp Minh"
+            }
+        });
+        let t3 = parse_friend_thread(&nested_profile).expect("nested profile friend");
+        assert_eq!(t3.title, "Sếp Minh");
+        assert_eq!(t3.alias, "Sếp Minh");
+        assert_eq!(t3.original_name, "minh_zalo");
+    }
+
+    #[test]
+    fn ws_cmd_601_profile_presence_and_group_invite_events() {
+        let ev = WsEvent {
+            cmd: CMD_CTRL_PUSH_CTRL,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "controls": [
+                    {
+                        "content": {
+                            "act_type": "profile",
+                            "act": "online_status",
+                            "data": "{\"uid\":\"1001_0\",\"lastOnline\":1765000123}"
+                        }
+                    },
+                    {
+                        "content": {
+                            "act_type": "profile",
+                            "act": "mode",
+                            "data": { "friendId": "1002", "mode": 3 }
+                        }
+                    },
+                    {
+                        "content": {
+                            "act_type": "profile",
+                            "act": "mode",
+                            "data": { "friendId": "1003", "mode": 0 }
+                        }
+                    },
+                    {
+                        "content": {
+                            "act_type": "profile",
+                            "act": "update",
+                            "data": { "userId": "1004", "displayName": "Tên mới" }
+                        }
+                    },
+                    {
+                        "content": {
+                            "act_type": "group",
+                            "act": "invite_multi",
+                            "data": {
+                                "from_uid": "2005",
+                                "to_uid": "456",
+                                "grid_error_map": { "889900": 0 }
+                            }
+                        }
+                    },
+                    {
+                        "content": {
+                            "act_type": "group",
+                            "act": "remove_multi",
+                            "data": {
+                                "groupIds": ["g776655"],
+                                "from_uid": "2006"
+                            }
+                        }
+                    }
+                ]
+            }),
+        };
+
+        let actions = parse_ws_event(&ev, "456", "");
+        assert_eq!(actions.len(), 6);
+
+        assert!(matches!(
+            &actions[0],
+            WsParsedAction::Presence(PresenceUpdatedDto {
+                uid,
+                is_online: true,
+                last_online_ts: 1_765_000_123_000,
+            }) if uid == "1001"
+        ));
+        assert!(matches!(
+            &actions[1],
+            WsParsedAction::Presence(PresenceUpdatedDto {
+                uid,
+                is_online: false,
+                last_online_ts: 0,
+            }) if uid == "1002"
+        ));
+        assert!(matches!(
+            &actions[2],
+            WsParsedAction::Presence(PresenceUpdatedDto {
+                uid,
+                is_online: true,
+                last_online_ts: 0,
+            }) if uid == "1003"
+        ));
+        assert!(matches!(
+            &actions[3],
+            WsParsedAction::ThreadSync { kind, thread_ids, .. }
+                if kind == "profile" && thread_ids == &vec!["1004".to_string()]
+        ));
+        assert!(matches!(
+            &actions[4],
+            WsParsedAction::SocialEvent {
+                kind,
+                thread_id,
+                user_id,
+                self_removed: false,
+            } if kind == "group_invite_updated"
+                && thread_id.as_deref() == Some("889900")
+                && user_id.as_deref() == Some("2005")
+        ));
+        assert!(matches!(
+            &actions[5],
+            WsParsedAction::SocialEvent {
+                kind,
+                thread_id,
+                user_id,
+                self_removed: false,
+            } if kind == "group_invite_updated"
+                && thread_id.as_deref() == Some("776655")
+                && user_id.as_deref() == Some("2006")
+        ));
     }
 }

@@ -102,6 +102,8 @@ fn stores_encrypted_rows_on_disk_and_rejects_wrong_key() {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             })
             .unwrap();
         store
@@ -357,6 +359,8 @@ fn threads_sort_newest_message_first_and_auto_create_missing_preview() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     store
@@ -376,6 +380,8 @@ fn threads_sort_newest_message_first_and_auto_create_missing_preview() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     store
@@ -663,6 +669,8 @@ fn upsert_thread_synced_updates_remote_unpin_while_preserves_on_non_synced() {
     let t = ThreadDto {
         id: "t1".into(),
         title: "Alice".into(),
+        original_name: String::new(),
+        alias: String::new(),
         avatar: String::new(),
         kind: ThreadKind::Direct,
         last_preview: "hi".into(),
@@ -674,8 +682,8 @@ fn upsert_thread_synced_updates_remote_unpin_while_preserves_on_non_synced() {
         peer_read_ts: 0,
         muted_until_ts: 0,
         is_archived: false,
-            is_hidden: false,
-            is_low_priority: false,
+        is_hidden: false,
+        is_low_priority: false,
     };
     store.upsert_thread(&t).unwrap();
     assert!(store.list_threads(FolderFilter::All).unwrap()[0].is_pinned);
@@ -1094,6 +1102,8 @@ fn read_watermarks_and_peer_seen_persist_correctly() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
 
@@ -1213,6 +1223,8 @@ fn timed_mute_persists_and_expires_in_list_threads() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     store
@@ -1232,6 +1244,8 @@ fn timed_mute_persists_and_expires_in_list_threads() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
 
@@ -1278,6 +1292,8 @@ fn archive_and_folder_reorder_and_excluded_ids_persist() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     store.set_thread_archived("arch-1", true).unwrap();
@@ -1302,6 +1318,8 @@ fn archive_and_folder_reorder_and_excluded_ids_persist() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     let list = store.list_threads(FolderFilter::All).unwrap();
@@ -1626,6 +1644,8 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     store
@@ -1675,6 +1695,8 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     store
@@ -1694,6 +1716,8 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     store
@@ -1713,6 +1737,8 @@ fn mark_thread_read_and_clear_unread_upsert_advance_watermark_past_stale_message
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     let listed = store.list_threads(FolderFilter::All).unwrap();
@@ -1983,6 +2009,8 @@ fn upsert_thread_synced_with_read_state_clears_offline_read_and_protects_newer_w
         is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
     };
     store.upsert_thread(&initial).unwrap();
 
@@ -2495,6 +2523,8 @@ fn cloud_storage_manager_queries_breakdown_thread_usage_exclusive_prune_and_clea
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             })
             .unwrap();
     }
@@ -2747,6 +2777,8 @@ fn history_delta_export_and_idempotent_import_preserve_state_and_avoid_regressio
         is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
     })
     .unwrap();
 
@@ -3050,6 +3082,8 @@ fn delete_thread_cleans_messages_fts_translations_folders_and_orphans_without_to
         is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
     };
     store.upsert_thread(&make_thread("grp-del", "Nhóm Rời")).unwrap();
     store.upsert_thread(&make_thread("grp-keep", "Nhóm Giữ")).unwrap();
@@ -3964,6 +3998,8 @@ fn list_unread_messages_for_summary_respects_watermark_and_fallback() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     for (id, ts, out, rec) in [
@@ -3992,6 +4028,8 @@ fn list_unread_messages_for_summary_respects_watermark_and_fallback() {
         .upsert_thread(&ThreadDto {
             id: "t-zero".into(),
             title: "Nhóm B".into(),
+            original_name: String::new(),
+            alias: String::new(),
             avatar: String::new(),
             kind: ThreadKind::Group,
             last_preview: "hi".into(),
@@ -4192,6 +4230,8 @@ fn scheduled_messages_encrypted_atomic_claim_recovery_recurrence_and_misfire() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
 
@@ -5545,6 +5585,8 @@ fn stranger_thread_fallback_meta_profile_upsert_ensure_and_unresolved_listing() 
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         }
     };
     store
@@ -5692,6 +5734,8 @@ fn suffixed_numeric_uid_title_is_treated_as_placeholder_rejected_as_fallback_and
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     assert_eq!(
@@ -5962,6 +6006,8 @@ fn delete_message_and_delete_thread_tombstones_sync_prevent_resurrection_and_han
         is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
     };
     let make_msg = |tid: &str, mid: &str, text: &str, ts: i64| MessageDto {
         msg_id: mid.into(),
@@ -6468,6 +6514,8 @@ fn delete_thread_anchors_to_server_clock_and_step5_blocks_zombie_cloud_media() {
         is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
     })
     .unwrap();
     src.upsert_message(&MessageDto {
@@ -6526,6 +6574,8 @@ fn delete_thread_anchors_to_server_clock_and_step5_blocks_zombie_cloud_media() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         }],
         messages: vec![MessageDto {
             msg_id: "m_rejoin".into(),
@@ -7570,6 +7620,8 @@ fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_mess
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
 
@@ -7667,6 +7719,8 @@ fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_mess
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     assert!(store.list_threads(FolderFilter::All).unwrap().is_empty());
@@ -7699,6 +7753,8 @@ fn clear_and_delete_thread_wipes_history_blocks_stale_resync_and_allows_new_mess
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     assert_eq!(store.get_thread_row(tid).unwrap().unwrap().last_preview, "");
@@ -7765,6 +7821,8 @@ fn get_image_download_context_resolves_thread_title_ts_and_album_same_second_ind
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
 
@@ -7848,6 +7906,8 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     let sched = store
@@ -7888,6 +7948,8 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     store
@@ -7943,6 +8005,8 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     let batch = HistoryDeltaBatch {
@@ -8016,6 +8080,8 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     assert!(store.get_thread_row("t-remote-del").unwrap().is_none());
@@ -8311,6 +8377,8 @@ fn wal_reader_pool_reads_concurrently_and_async_fts_warmup_preserves_live_writes
             .upsert_thread(&ThreadDto {
                 id: "t-wal".into(),
                 title: "Nhóm WAL".into(),
+                original_name: String::new(),
+                alias: String::new(),
                 avatar: String::new(),
                 kind: ThreadKind::Group,
                 last_preview: "Xin chào".into(),
@@ -8322,8 +8390,8 @@ fn wal_reader_pool_reads_concurrently_and_async_fts_warmup_preserves_live_writes
                 peer_read_ts: 0,
                 muted_until_ts: 0,
                 is_archived: false,
-            is_hidden: false,
-            is_low_priority: false,
+                is_hidden: false,
+                is_low_priority: false,
             })
             .unwrap();
         for i in 0..620i64 {
@@ -8453,6 +8521,8 @@ fn contact_card_upsert_preserves_rich_metadata_across_sparse_ws_echoes() {
         is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
     };
     store.upsert_thread(&thread).unwrap();
 
@@ -8557,6 +8627,8 @@ fn hidden_threads_pin_and_priority_persist_and_exclude_search_leaks() {
         is_archived: false,
         is_hidden: false,
         is_low_priority: false,
+        original_name: String::new(),
+        alias: String::new(),
     };
 
     store.upsert_thread(&make_thread("t-pri", "Lan Anh")).unwrap();
@@ -8718,6 +8790,8 @@ fn schema_v4_repairs_inflated_unread_batch_upserts_poll_dedupe_and_cursor_pagina
         is_archived: false,
         is_hidden: false,
         is_low_priority: false,
+        original_name: String::new(),
+        alias: String::new(),
     };
 
     let make_msg = |tid: &str, mid: &str, ts: i64, is_outgoing: bool, text: &str| MessageDto {
@@ -8884,6 +8958,8 @@ fn list_threads_window_and_reader_bootstrap_queries_paginate_accurately() {
                     is_archived: false,
                     is_hidden: false,
                     is_low_priority: false,
+                    original_name: String::new(),
+                    alias: String::new(),
                 })
                 .unwrap();
         }
@@ -9577,6 +9653,8 @@ fn v5_page_encrypted_store_handles_literal_enc_v1_prefix_without_dos() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             last_read_in_ts: 0,
             peer_read_ts: 0,
         };
@@ -9655,6 +9733,8 @@ fn insert_missing_messages_batch_respects_gdrive_deleted_threads_tombstone() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             last_read_in_ts: 0,
             peer_read_ts: 0,
         };
@@ -9842,6 +9922,8 @@ fn phase_a_b_reconcile_hidden_archive_mute_pin_multitap_and_scoped_fts() {
                 is_archived: id == "u300",
                 is_hidden: id == "u300",
                 is_low_priority: false,
+                original_name: String::new(),
+                alias: String::new(),
             })
             .unwrap();
     }
@@ -10068,6 +10150,8 @@ fn existing_v5_db_without_rich_columns_migrates_cleanly_on_reopen_p0_1() {
                 is_archived: false,
                 is_hidden: false,
                 is_low_priority: false,
+                original_name: String::new(),
+                alias: String::new(),
             })
             .unwrap();
         let rich = MessageDto {
@@ -10136,6 +10220,8 @@ fn gdrive_export_and_import_preserves_all_six_rich_columns_p1_5() {
         is_archived: false,
         is_hidden: false,
         is_low_priority: false,
+        original_name: String::new(),
+        alias: String::new(),
     })
     .unwrap();
     let orig = MessageDto {
@@ -10451,6 +10537,8 @@ fn text_styles_preserved_across_upsert_load_search_and_cleared_on_recall() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
 
@@ -10569,6 +10657,8 @@ fn gdrive_export_import_and_encrypted_delta_preserve_text_styles() {
         is_archived: false,
         is_hidden: false,
         is_low_priority: false,
+        original_name: String::new(),
+        alias: String::new(),
     })
     .unwrap();
 
@@ -10692,6 +10782,8 @@ fn delete_message_recomputes_sidebar_preview_and_blocks_resurrection() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
 
@@ -10765,6 +10857,8 @@ fn delete_message_recomputes_sidebar_preview_and_blocks_resurrection() {
         is_archived: false,
         is_hidden: false,
         is_low_priority: false,
+        original_name: String::new(),
+        alias: String::new(),
     }];
     let mut last_msg_ids = std::collections::HashMap::new();
     last_msg_ids.insert("cloud-me".to_string(), "m3".to_string());
@@ -10820,6 +10914,8 @@ fn delete_message_by_any_id_only_me_recomputes_group_sidebar_preview() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
 
@@ -10894,6 +10990,8 @@ fn repair_stale_deleted_thread_previews_heals_legacy_cloud_and_preserves_fresh_d
                 is_archived: false,
                 is_hidden: false,
                 is_low_priority: false,
+                original_name: String::new(),
+                alias: String::new(),
             })
             .unwrap();
         store
@@ -10937,6 +11035,8 @@ fn repair_stale_deleted_thread_previews_heals_legacy_cloud_and_preserves_fresh_d
                 is_archived: false,
                 is_hidden: false,
                 is_low_priority: false,
+                original_name: String::new(),
+                alias: String::new(),
             })
             .unwrap();
     }
@@ -10982,6 +11082,8 @@ fn reconcile_authoritative_preview_and_gdrive_tombstone_update_sidebar() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     store
@@ -11022,6 +11124,8 @@ fn reconcile_authoritative_preview_and_gdrive_tombstone_update_sidebar() {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         })
         .unwrap();
     store
@@ -11777,6 +11881,8 @@ fn existing_v5_encrypted_db_migrates_miniapp_tables_safely_on_reopen() {
                 is_archived: false,
                 is_hidden: false,
                 is_low_priority: false,
+                original_name: String::new(),
+                alias: String::new(),
             })
             .unwrap();
         store
@@ -11866,6 +11972,8 @@ fn upsert_messages_batch_returning_persisted_and_preview_gap_detection() {
         is_archived: false,
         is_hidden: false,
         is_low_priority: false,
+        original_name: String::new(),
+        alias: String::new(),
     };
     let mk_msg = |tid: &str, mid: &str, text: &str, ts: i64| MessageDto {
         msg_id: mid.into(),
@@ -11999,6 +12107,311 @@ fn upsert_messages_batch_returning_persisted_and_preview_gap_detection() {
     assert!(store.get_message("t-fault", "good-2").unwrap().is_some());
     assert!(store.get_message("t-fault", "bad-row").unwrap().is_none());
 
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn existing_v5_encrypted_db_migrates_original_name_alias_and_group_member_index_on_reopen() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-b7-v5-mig-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("uid777_history.db");
+
+    // 1. Seed a real encrypted v5 DB, then simulate a pre-B7 v5 DB (no `original_name`/`alias`
+    //    columns on `main.threads`, no `main.group_member_index` table, and sentinel absent).
+    {
+        let store = MessageStore::open(&db_path).expect("open fresh v5 store");
+        store
+            .upsert_thread(&ThreadDto {
+                id: "1001".into(),
+                title: "Nguyễn Văn An".into(),
+                kind: ThreadKind::Direct,
+                last_preview: "Chào bạn".into(),
+                last_ts: 1_765_000_100_000,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE main.group_member_index;
+                 ALTER TABLE main.threads RENAME TO threads_old;
+                 CREATE TABLE main.threads (
+                     id TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     title_norm TEXT NOT NULL DEFAULT '',
+                     avatar TEXT NOT NULL DEFAULT '',
+                     kind TEXT NOT NULL DEFAULT 'direct',
+                     last_preview TEXT NOT NULL DEFAULT '',
+                     last_ts INTEGER NOT NULL DEFAULT 0,
+                     unread_count INTEGER NOT NULL DEFAULT 0,
+                     is_pinned INTEGER NOT NULL DEFAULT 0,
+                     is_muted INTEGER NOT NULL DEFAULT 0,
+                     last_read_in_ts INTEGER NOT NULL DEFAULT 0,
+                     peer_read_ts INTEGER NOT NULL DEFAULT 0,
+                     muted_until_ts INTEGER NOT NULL DEFAULT 0,
+                     is_archived INTEGER NOT NULL DEFAULT 0,
+                     is_hidden INTEGER NOT NULL DEFAULT 0,
+                     is_low_priority INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO main.threads (id, title, title_norm, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority)
+                 SELECT id, title, title_norm, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority
+                 FROM main.threads_old;
+                 DROP TABLE main.threads_old;
+                 DELETE FROM main.store_meta WHERE k = 'migrated_v5_contacts_index_v1';",
+            )
+            .expect("simulate pre-B7 v5 DB");
+    }
+
+    // 2. Reopen -> fast path MUST migrate `original_name`, `alias`, and `group_member_index`
+    //    while preserving existing threads and allowing immediate `set_thread_alias` restore!
+    let secret_alias = "BIET_DANH_SECRET_B7_992211";
+    {
+        let reopened = MessageStore::open(&db_path).expect("reopen and migrate B7 schema");
+        let t = reopened.get_thread_by_id("1001").unwrap().expect("existing thread preserved");
+        assert_eq!(t.title, "Nguyễn Văn An");
+        assert_eq!(t.original_name, "");
+        assert_eq!(t.alias, "");
+
+        // Setting alias on a migrated pre-B7 row captures its real `title` as `original_name`
+        let aliased = reopened.set_thread_alias("1001", secret_alias).unwrap().unwrap();
+        assert_eq!(aliased.title, secret_alias);
+        assert_eq!(aliased.alias, secret_alias);
+        assert_eq!(aliased.original_name, "Nguyễn Văn An");
+
+        // Index a group member to confirm `group_member_index` table + index work immediately
+        reopened
+            .replace_group_member_index("g88001", &["1001_0".into(), "1002_1".into()])
+            .unwrap();
+        let found = reopened.find_groups_by_member_uids(&["1001".into()]).unwrap();
+        assert_eq!(found.get("1001"), Some(&vec!["88001".to_string()]));
+
+        let sentinel: Option<String> = reopened
+            .conn
+            .query_row(
+                "SELECT v FROM main.store_meta WHERE k = 'migrated_v5_contacts_index_v1' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(sentinel.as_deref(), Some("1"));
+    }
+
+    // 3. Even if sentinel stays `'1'` while `group_member_index` is missing, belt-and-suspenders
+    //    fast-path check MUST force migration on reopen.
+    {
+        let reopened = MessageStore::open(&db_path).expect("fast-path reopen");
+        reopened
+            .conn
+            .execute("DROP TABLE main.group_member_index", [])
+            .unwrap();
+    }
+    {
+        let healed = MessageStore::open(&db_path).expect("belt-and-suspenders reopen");
+        let tbl_exists: i64 = healed
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'group_member_index')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tbl_exists, 1);
+        let t = healed.get_thread_by_id("1001").unwrap().unwrap();
+        assert_eq!(t.alias, secret_alias);
+        assert_eq!(t.original_name, "Nguyễn Văn An");
+    }
+
+    assert_split_v5_encrypted_on_disk(&db_path, &[secret_alias, "Nguyễn Văn An"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn thread_original_name_and_alias_upsert_and_set_thread_alias_roundtrip() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-alias-rt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("alias_rt.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    // 1. Upsert with both `original_name` and `alias` sets `title = alias` while preserving `original_name`.
+    store
+        .upsert_thread(&ThreadDto {
+            id: "2001".into(),
+            title: "Trần Minh".into(),
+            original_name: "Trần Minh".into(),
+            alias: "Sếp Minh".into(),
+            kind: ThreadKind::Direct,
+            last_ts: 1_765_000_010_000,
+            ..Default::default()
+        })
+        .unwrap();
+    let row = store.get_thread_by_id("2001").unwrap().unwrap();
+    assert_eq!(row.title, "Sếp Minh");
+    assert_eq!(row.alias, "Sếp Minh");
+    assert_eq!(row.original_name, "Trần Minh");
+
+    // 2. Upsert with empty or numeric `original_name` MUST NEVER clobber existing `original_name`.
+    store
+        .upsert_thread(&ThreadDto {
+            id: "2001".into(),
+            title: "2001".into(),
+            original_name: "2001".into(),
+            alias: String::new(),
+            kind: ThreadKind::Direct,
+            last_ts: 1_765_000_020_000,
+            ..Default::default()
+        })
+        .unwrap();
+    let row2 = store.get_thread_by_id("2001").unwrap().unwrap();
+    assert_eq!(row2.title, "Sếp Minh");
+    assert_eq!(row2.alias, "Sếp Minh");
+    assert_eq!(row2.original_name, "Trần Minh");
+
+    // 3. Updating profile meta updates `original_name` without clobbering active `alias` on `title`.
+    assert!(store
+        .upsert_thread_profile_meta("2001", "Trần Quốc Minh", "https://s160-ava-talk.zadn.vn/m.jpg")
+        .unwrap());
+    let row3 = store.get_thread_by_id("2001").unwrap().unwrap();
+    assert_eq!(row3.title, "Sếp Minh");
+    assert_eq!(row3.alias, "Sếp Minh");
+    assert_eq!(row3.original_name, "Trần Quốc Minh");
+
+    // 4. `set_thread_alias` updates alias & title immediately, and clearing restores `original_name`.
+    let renamed = store.set_thread_alias("2001", "Anh Minh CTO").unwrap().unwrap();
+    assert_eq!(renamed.title, "Anh Minh CTO");
+    assert_eq!(renamed.alias, "Anh Minh CTO");
+    assert_eq!(renamed.original_name, "Trần Quốc Minh");
+
+    let cleared = store.set_thread_alias("2001", "   ").unwrap().unwrap();
+    assert_eq!(cleared.title, "Trần Quốc Minh");
+    assert_eq!(cleared.alias, "");
+    assert_eq!(cleared.original_name, "Trần Quốc Minh");
+
+    // Also verify `list_threads` projection returns `original_name` and `alias`.
+    let listed = store.list_threads(FolderFilter::Direct).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].original_name, "Trần Quốc Minh");
+    assert_eq!(listed[0].alias, "");
+
+    // Unknown thread returns None cleanly.
+    assert!(store.set_thread_alias("does-not-exist", "X").unwrap().is_none());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn group_member_index_replace_find_reader_and_delete_cleanup() {
+    let dir = std::env::temp_dir().join(format!(
+        "teza-store-gmi-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("gmi.db");
+    let mut store = MessageStore::open(&db_path).unwrap();
+
+    // Seed 3 group threads with distinct recency/pin order.
+    store
+        .upsert_thread(&ThreadDto {
+            id: "5001".into(),
+            title: "Nhóm Cũ".into(),
+            kind: ThreadKind::Group,
+            last_ts: 1_765_000_010_000,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "5002".into(),
+            title: "Nhóm Mới".into(),
+            kind: ThreadKind::Group,
+            last_ts: 1_765_000_090_000,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "5003".into(),
+            title: "Nhóm Ghim".into(),
+            kind: ThreadKind::Group,
+            last_ts: 1_765_000_005_000,
+            is_pinned: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Normalize `g` prefix and `_ver` suffixes.
+    store
+        .replace_group_member_index("g5001", &["1001_0".into(), "1002_3".into(), "1001_5".into()])
+        .unwrap();
+    store
+        .replace_group_member_index("5002", &["1001".into(), "1003_0".into()])
+        .unwrap();
+    store
+        .replace_group_member_index("group_5003", &["1001_2".into()])
+        .unwrap();
+
+    let found = store
+        .find_groups_by_member_uids(&["1001_0".into(), "1002".into(), "9999".into()])
+        .unwrap();
+    // Pinned `5003` first, then newest `5002`, then `5001`.
+    assert_eq!(
+        found.get("1001"),
+        Some(&vec!["5003".to_string(), "5002".to_string(), "5001".to_string()])
+    );
+    assert_eq!(found.get("1002"), Some(&vec!["5001".to_string()]));
+    assert!(!found.contains_key("9999"));
+
+    // Replacing removes departed members cleanly.
+    store
+        .replace_group_member_index("5001", &["1004_0".into()])
+        .unwrap();
+    let found_after_replace = store
+        .find_groups_by_member_uids(&["1001".into(), "1002".into(), "1004".into()])
+        .unwrap();
+    assert_eq!(
+        found_after_replace.get("1001"),
+        Some(&vec!["5003".to_string(), "5002".to_string()])
+    );
+    assert!(!found_after_replace.contains_key("1002"));
+    assert_eq!(found_after_replace.get("1004"), Some(&vec!["5001".to_string()]));
+
+    // Concurrent WAL reader pool exposes the same query cleanly.
+    let reader = store.create_reader().unwrap();
+    let from_reader = reader
+        .find_groups_by_member_uids(&["1001".into(), "1004".into()])
+        .unwrap();
+    assert_eq!(
+        from_reader.get("1001"),
+        Some(&vec!["5003".to_string(), "5002".to_string()])
+    );
+    assert_eq!(from_reader.get("1004"), Some(&vec!["5001".to_string()]));
+
+    // Deleting a group thread removes its rows from `group_member_index`.
+    store.delete_thread("5002").unwrap();
+    let after_delete = store.find_groups_by_member_uids(&["1001".into()]).unwrap();
+    assert_eq!(after_delete.get("1001"), Some(&vec!["5003".to_string()]));
+
+    drop(reader);
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }

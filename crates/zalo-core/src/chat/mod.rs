@@ -7,9 +7,10 @@ pub mod threads;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadKind {
+    #[default]
     Direct,
     Group,
     Cloud,
@@ -27,10 +28,14 @@ pub enum FolderFilter {
     Cloud,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ThreadDto {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub original_name: String,
+    #[serde(default)]
+    pub alias: String,
     pub avatar: String,
     pub kind: ThreadKind,
     pub last_preview: String,
@@ -50,6 +55,97 @@ pub struct ThreadDto {
     pub is_hidden: bool,
     #[serde(default)]
     pub is_low_priority: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContactFriendDto {
+    pub uid: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub zalo_name: String,
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub phone: String,
+    #[serde(default)]
+    pub is_close_friend: bool,
+    #[serde(default)]
+    pub is_blocked: bool,
+    #[serde(default)]
+    pub is_online: bool,
+    #[serde(default)]
+    pub last_online_ts: i64,
+    #[serde(default)]
+    pub last_action_ts: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FriendOnlineStatusDto {
+    pub uid: String,
+    #[serde(default)]
+    pub is_online: bool,
+    #[serde(default)]
+    pub last_online_ts: i64,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupInvitationItemDto {
+    pub group_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub creator_id: String,
+    #[serde(default)]
+    pub total_members: u32,
+    #[serde(default)]
+    pub inviter_id: String,
+    #[serde(default)]
+    pub inviter_name: String,
+    #[serde(default)]
+    pub inviter_avatar: String,
+    #[serde(default)]
+    pub expired_ts: i64,
+    #[serde(default)]
+    pub invite_type: i32,
+    #[serde(default)]
+    pub is_pending_review: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupInvitesListDto {
+    #[serde(default)]
+    pub invitations: Vec<GroupInvitationItemDto>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default)]
+    pub last_group_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlockedUserDto {
+    pub uid: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PresenceUpdatedDto {
+    pub uid: String,
+    #[serde(default)]
+    pub is_online: bool,
+    #[serde(default)]
+    pub last_online_ts: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

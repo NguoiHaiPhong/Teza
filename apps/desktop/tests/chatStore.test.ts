@@ -145,3 +145,74 @@ test("chatStore applies O(1) core://delta patches, enforces monotonic (epoch, se
   unsubT2();
   unsubMsgs();
 });
+
+test("chatStore thread_patch updates and clears alias while preserving original_name", () => {
+  const store = createChatStore();
+  store.setThreads([
+    makeThread({
+      id: "u-minh",
+      title: "Trần Minh",
+      original_name: "Trần Minh",
+      alias: "",
+      last_ts: 1000,
+    }),
+  ]);
+
+  // 1. Setting an alias updates title, alias, and keeps original_name
+  const r1 = store.applyCoreDelta({
+    epoch: 1,
+    seq: 1,
+    ops: [
+      {
+        op: "thread_patch",
+        thread_id: "u-minh",
+        patch: {
+          title: "Anh Minh PM",
+          alias: "Anh Minh PM",
+          original_name: "Trần Minh",
+        },
+      },
+    ],
+  });
+  assert.equal(r1.accepted, true);
+  assert.equal(store.getThreadById("u-minh")?.title, "Anh Minh PM");
+  assert.equal(store.getThreadById("u-minh")?.alias, "Anh Minh PM");
+  assert.equal(store.getThreadById("u-minh")?.original_name, "Trần Minh");
+
+  // 2. Unrelated patch preserves existing alias & original_name
+  const r2 = store.applyCoreDelta({
+    epoch: 1,
+    seq: 2,
+    ops: [
+      {
+        op: "thread_patch",
+        thread_id: "u-minh",
+        patch: { unread_count: 2 },
+      },
+    ],
+  });
+  assert.equal(r2.accepted, true);
+  assert.equal(store.getThreadById("u-minh")?.alias, "Anh Minh PM");
+  assert.equal(store.getThreadById("u-minh")?.original_name, "Trần Minh");
+  assert.equal(store.getThreadById("u-minh")?.unread_count, 2);
+
+  // 3. Clearing alias with empty string "" restores title and empties alias while preserving original_name
+  const r3 = store.applyCoreDelta({
+    epoch: 1,
+    seq: 3,
+    ops: [
+      {
+        op: "thread_patch",
+        thread_id: "u-minh",
+        patch: {
+          title: "Trần Minh",
+          alias: "",
+        },
+      },
+    ],
+  });
+  assert.equal(r3.accepted, true);
+  assert.equal(store.getThreadById("u-minh")?.title, "Trần Minh");
+  assert.equal(store.getThreadById("u-minh")?.alias, "");
+  assert.equal(store.getThreadById("u-minh")?.original_name, "Trần Minh");
+});

@@ -15,10 +15,11 @@ use crate::chat::parser::{
     parse_reaction_item, pick_str, WsParsedAction,
 };
 use crate::chat::{
-    AddGroupMembersResultDto, ChatFolderDto, FriendActionResultDto, FriendRequestItemDto,
-    FriendRequestsListDto, GroupDetailsResult, KickGroupMembersResultDto, LeaveGroupResultDto,
-    MediaStoreItemDto, MediaStorePageDto, MessageDto, MutualGroupDto, PollDto, PollOptionDto,
-    ReactionSummary, ThreadDto, ThreadKind, ThreadMemberDto, UserProfileDto,
+    AddGroupMembersResultDto, BlockedUserDto, ChatFolderDto, ContactFriendDto,
+    FriendActionResultDto, FriendOnlineStatusDto, FriendRequestItemDto, FriendRequestsListDto,
+    GroupDetailsResult, KickGroupMembersResultDto, LeaveGroupResultDto, MediaStoreItemDto,
+    MediaStorePageDto, MessageDto, MutualGroupDto, PollDto, PollOptionDto, ReactionSummary,
+    ThreadDto, ThreadKind, ThreadMemberDto, UserProfileDto,
 };
 use crate::session::{is_session_expired_code, Session, SessionError};
 
@@ -76,30 +77,230 @@ pub(super) fn unwrap_data_str(mut resp: Value) -> Value {
     resp
 }
 
+/// TTL for the coalesced `GET {profile}/api/social/friend/getfriends` response cache.
+pub const FRIENDS_RAW_CACHE_TTL: Duration = Duration::from_secs(45);
+/// Cooldown duration after `/api/social/friend/onlines` returns HTTP 404 before probing it again.
+pub const FRIEND_ONLINES_404_COOLDOWN: Duration = Duration::from_secs(600);
+const FRIENDS_RAW_CACHE_MAX_ENTRIES: usize = 16;
+const FRIEND_ONLINES_COOLDOWN_MAX_ENTRIES: usize = 16;
+const FRIENDS_FETCH_LOCK_MAX_ENTRIES: usize = 32;
+const FRIENDS_GEN_MAX_ENTRIES: usize = 64;
+
+struct FriendsRawCacheState {
+    entries: HashMap<String, (Instant, Value)>,
+    generations: HashMap<String, u64>,
+    global_gen: u64,
+}
+
+fn friends_raw_cache() -> &'static Mutex<FriendsRawCacheState> {
+    static CACHE: OnceLock<Mutex<FriendsRawCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(FriendsRawCacheState {
+            entries: HashMap::new(),
+            generations: HashMap::new(),
+            global_gen: 0,
+        })
+    })
+}
+
+fn friends_fetch_locks(
+) -> &'static Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn friends_fetch_lock_for(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut map = friends_fetch_locks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(lock) = map.get(key) {
+        return std::sync::Arc::clone(lock);
+    }
+    if map.len() >= FRIENDS_FETCH_LOCK_MAX_ENTRIES {
+        map.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
+    }
+    let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(key.to_string(), std::sync::Arc::clone(&lock));
+    lock
+}
+
+fn friend_onlines_404_cache() -> &'static Mutex<HashMap<String, Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn friends_cache_key_for_uid(raw_uid: &str) -> String {
+    clean_uid(raw_uid)
+}
+
+fn friends_cache_key(session: &Session) -> String {
+    let uid = friends_cache_key_for_uid(&session.profile.uid);
+    if !uid.is_empty() {
+        uid
+    } else if !session.imei.trim().is_empty() {
+        format!("imei:{}", session.imei.trim())
+    } else {
+        "__default__".to_string()
+    }
+}
+
+fn get_cached_friends_raw_at(key: &str, now: Instant) -> Option<Value> {
+    let mut state = friends_raw_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((stored_at, val)) = state.entries.get(key) {
+        if now.saturating_duration_since(*stored_at) < FRIENDS_RAW_CACHE_TTL {
+            return Some(val.clone());
+        }
+        state.entries.remove(key);
+    }
+    None
+}
+
+fn current_friends_cache_gen(key: &str) -> (u64, u64) {
+    let state = friends_raw_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    (
+        state.global_gen,
+        state.generations.get(key).copied().unwrap_or(0),
+    )
+}
+
+fn store_cached_friends_raw_at(
+    key: &str,
+    expected_gen: (u64, u64),
+    val: Value,
+    now: Instant,
+) -> bool {
+    let mut state = friends_raw_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cur_gen = (
+        state.global_gen,
+        state.generations.get(key).copied().unwrap_or(0),
+    );
+    if cur_gen != expected_gen {
+        return false;
+    }
+    state
+        .entries
+        .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < FRIENDS_RAW_CACHE_TTL);
+    if state.entries.len() >= FRIENDS_RAW_CACHE_MAX_ENTRIES && !state.entries.contains_key(key) {
+        if let Some(oldest_key) = state
+            .entries
+            .iter()
+            .min_by_key(|(_, (ts, _))| *ts)
+            .map(|(k, _)| k.clone())
+        {
+            state.entries.remove(&oldest_key);
+        }
+    }
+    state.entries.insert(key.to_string(), (now, val));
+    true
+}
+
+/// Invalidate the cached `GET {profile}/api/social/friend/getfriends` response for `uid`
+/// (or all cached accounts if `uid` is empty) so subsequent fetches hit the server immediately.
+pub fn invalidate_friends_cache(uid: &str) {
+    let key = friends_cache_key_for_uid(uid);
+    let mut state = friends_raw_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if key.is_empty() {
+        state.entries.clear();
+        state.global_gen = state.global_gen.wrapping_add(1);
+    } else {
+        state.entries.remove(&key);
+        if state.generations.len() >= FRIENDS_GEN_MAX_ENTRIES
+            && !state.generations.contains_key(&key)
+        {
+            state.generations.clear();
+            state.global_gen = state.global_gen.wrapping_add(1);
+        }
+        let entry = state.generations.entry(key).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+}
+
+fn is_http_404_err(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<SessionError>(),
+        Some(SessionError::Http {
+            status: 404 | 405 | 410,
+            ..
+        })
+    ) || err.to_string().contains("HTTP 404")
+}
+
+fn is_friend_onlines_404_cooled_down_at(key: &str, now: Instant) -> bool {
+    let mut map = friend_onlines_404_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(&marked_at) = map.get(key) {
+        if now.saturating_duration_since(marked_at) < FRIEND_ONLINES_404_COOLDOWN {
+            return true;
+        }
+        map.remove(key);
+    }
+    false
+}
+
+fn mark_friend_onlines_404_at(key: &str, now: Instant) {
+    let mut map = friend_onlines_404_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, ts| now.saturating_duration_since(*ts) < FRIEND_ONLINES_404_COOLDOWN);
+    if map.len() >= FRIEND_ONLINES_COOLDOWN_MAX_ENTRIES && !map.contains_key(key) {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, ts)| **ts)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key.to_string(), now);
+}
+
+async fn fetch_raw_friends_cached(session: &Session) -> Result<Value> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let cache_key = friends_cache_key(session);
+    if let Some(cached) = get_cached_friends_raw_at(&cache_key, Instant::now()) {
+        return Ok(cached);
+    }
+
+    let fetch_lock = friends_fetch_lock_for(&cache_key);
+    let _guard = fetch_lock.lock().await;
+    if let Some(cached) = get_cached_friends_raw_at(&cache_key, Instant::now()) {
+        return Ok(cached);
+    }
+
+    let gen_before = current_friends_cache_gen(&cache_key);
+    let body = build_all_friends_body(&session.imei);
+    let resp = get_protocol_hosts_custom(
+        session,
+        "profile",
+        "api/social/friend/getfriends",
+        Some(&body),
+        Some("init=1"),
+    )
+    .await?;
+    ensure_error_code_zero(&resp, "Không thể tải danh sách bạn bè")?;
+    store_cached_friends_raw_at(&cache_key, gen_before, resp.clone(), Instant::now());
+    Ok(resp)
+}
+
 pub async fn get_friends(session: &Session) -> Result<Vec<ThreadDto>> {
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
-    let body = obj(&[
-        ("incInvalid", json!(1)),
-        ("page", json!(1)),
-        ("count", json!(2000)),
-        ("avatar_size", json!(160)),
-        ("actiontime", json!(0)),
-        ("imei", json!(session.imei)),
-    ]);
-    let params = session
-        .encoded_params(&body)
-        .map(|p| format!("params={p}"))
-        .unwrap_or_else(|_| Session::plain_params(&body));
-    let path_and_query = format!(
-        "/api/social/friend/getfriends?{}&{params}",
-        session.common_params()
-    );
-    let raw = session.get_endpoint("friend", &path_and_query).await?;
-    let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-    ensure_not_expired(&resp)?;
-    let data_root = resp.get("data").unwrap_or(&resp);
+    let resp = fetch_raw_friends_cached(session).await?;
+    let data_owned = resp.get("data").and_then(unwrap_json_field);
+    let data_root = data_owned.as_ref().unwrap_or(&resp);
 
     let items: &[Value] = match data_root {
         Value::Array(arr) => arr.as_slice(),
@@ -108,6 +309,9 @@ pub async fn get_friends(session: &Session) -> Result<Vec<ThreadDto>> {
         }
         Value::Object(o) if o.get("data").and_then(Value::as_array).is_some() => {
             o["data"].as_array().map(Vec::as_slice).unwrap_or(&[])
+        }
+        Value::Object(o) if o.get("items").and_then(Value::as_array).is_some() => {
+            o["items"].as_array().map(Vec::as_slice).unwrap_or(&[])
         }
         _ => &[],
     };
@@ -120,6 +324,8 @@ pub async fn get_friends(session: &Session) -> Result<Vec<ThreadDto>> {
         threads.push(ThreadDto {
             id: session.profile.send2me_id.clone(),
             title: "Cloud của tôi (Saved Messages)".into(),
+            original_name: "Cloud của tôi (Saved Messages)".into(),
+            alias: String::new(),
             avatar: String::new(),
             kind: ThreadKind::Cloud,
             last_preview: String::new(),
@@ -139,9 +345,99 @@ pub async fn get_friends(session: &Session) -> Result<Vec<ThreadDto>> {
     Ok(threads)
 }
 
-pub async fn get_groups(session: &Session) -> Result<Vec<ThreadDto>> {
+/// Extract all deduplicated member UIDs from a `getmg-v2` group info object (`memVerList`,
+/// stripping `_<ver>` suffixes from `"uid_ver"` entries, plus `creatorId`/`adminIds` and
+/// `currentMems` fallback).
+pub fn extract_group_member_uids_from_info(info: &Value) -> Vec<String> {
+    fn push_uid(member_uids: &mut Vec<String>, raw: &str) {
+        let uid = clean_uid(raw);
+        if !uid.is_empty() && uid != "0" && !member_uids.iter().any(|x| x == &uid) {
+            member_uids.push(uid);
+        }
+    }
+    let mut member_uids: Vec<String> = Vec::new();
+    if let Some(arr) = info.get("memVerList").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| item.as_u64().map(|n| n.to_string()))
+            {
+                push_uid(&mut member_uids, &s);
+            }
+        }
+    }
+    if let Some(creator) = pick_str(info, &["creatorId", "creator_id"]) {
+        push_uid(&mut member_uids, &creator);
+    }
+    if let Some(admins) = info.get("adminIds").and_then(Value::as_array) {
+        for a in admins {
+            if let Some(s) = a
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| a.as_u64().map(|n| n.to_string()))
+            {
+                push_uid(&mut member_uids, &s);
+            }
+        }
+    }
+    if member_uids.is_empty() {
+        if let Some(mems) = info.get("currentMems").and_then(Value::as_array) {
+            for m in mems {
+                if let Some(uid) = pick_str(m, &["id", "userId", "uid"]) {
+                    push_uid(&mut member_uids, &uid);
+                }
+            }
+        }
+    }
+    member_uids
+}
+
+/// Extract `clean_group_id -> Vec<member_uid>` from a `POST /api/group/getmg-v2` response,
+/// skipping any groups listed in `removedsGroup`.
+pub fn extract_group_member_uids_from_getmg_v2(resp: &Value) -> HashMap<String, Vec<String>> {
+    let data_node = resp
+        .pointer("/data/data")
+        .or_else(|| resp.get("data"))
+        .unwrap_or(resp);
+    let mut removed: HashSet<String> = HashSet::new();
+    if let Some(arr) = data_node.get("removedsGroup").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| item.as_u64().map(|n| n.to_string()))
+            {
+                let clean = clean_group_id(&s).trim().to_string();
+                if !clean.is_empty() {
+                    removed.insert(clean);
+                }
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    if let Some(info_map) = data_node.get("gridInfoMap").and_then(Value::as_object) {
+        for (raw_gid, info) in info_map {
+            let gid = clean_group_id(raw_gid).trim().to_string();
+            if gid.is_empty() || gid == "0" || removed.contains(&gid) {
+                continue;
+            }
+            let members = extract_group_member_uids_from_info(info);
+            if !members.is_empty() {
+                out.insert(gid, members);
+            }
+        }
+    }
+    out
+}
+
+/// Fetch all joined groups AND their `memVerList`-extracted member UID map (`group_id -> Vec<uid>`)
+/// in a single `getlg/v4` + `getmg-v2` round-trip so callers can persist `group_member_index`.
+pub async fn get_groups_with_member_uids(
+    session: &Session,
+) -> Result<(Vec<ThreadDto>, HashMap<String, Vec<String>>)> {
     if !session.is_authenticated() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), HashMap::new()));
     }
     let url = format!(
         "{}/api/group/getlg/v4?{}",
@@ -157,11 +453,11 @@ pub async fn get_groups(session: &Session) -> Result<Vec<ThreadDto>> {
         .unwrap_or(&resp);
 
     let Some(map) = data_node.get("gridVerMap").and_then(Value::as_object) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), HashMap::new()));
     };
     let gids: Vec<String> = map.keys().cloned().collect();
     if gids.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), HashMap::new()));
     }
 
     let (info_map, removed) = match fetch_group_profiles(session, &gids).await {
@@ -171,6 +467,7 @@ pub async fn get_groups(session: &Session) -> Result<Vec<ThreadDto>> {
     };
     let mut need_mem_uids: Vec<String> = Vec::new();
     let mut groups = Vec::new();
+    let mut group_member_uids: HashMap<String, Vec<String>> = HashMap::new();
     for gid in gids {
         let clean_gid = clean_group_id(&gid).to_string();
         if removed.contains(&gid) || removed.contains(&clean_gid) {
@@ -184,8 +481,17 @@ pub async fn get_groups(session: &Session) -> Result<Vec<ThreadDto>> {
             .and_then(|v| pick_str(v, &["fullAvt", "avt", "avatar", "groupAvatar", "thumb"]))
             .map(|u| normalize_avatar_url(&u))
             .unwrap_or_default();
-        if avatar.is_empty() {
-            if let Some(info_val) = info {
+        let canonical_id = if clean_gid.is_empty() {
+            gid.clone()
+        } else {
+            clean_gid.clone()
+        };
+        if let Some(info_val) = info {
+            let full_members = extract_group_member_uids_from_info(info_val);
+            if !full_members.is_empty() {
+                group_member_uids.insert(canonical_id.clone(), full_members);
+            }
+            if avatar.is_empty() {
                 let (mids, _) = extract_group_member_ids(info_val);
                 for uid in mids {
                     if !need_mem_uids.iter().any(|x| x == &uid) {
@@ -194,14 +500,11 @@ pub async fn get_groups(session: &Session) -> Result<Vec<ThreadDto>> {
                 }
             }
         }
-        let canonical_id = if clean_gid.is_empty() {
-            gid.clone()
-        } else {
-            clean_gid.clone()
-        };
         groups.push(ThreadDto {
             id: canonical_id,
-            title,
+            title: title.clone(),
+            original_name: title,
+            alias: String::new(),
             avatar,
             kind: ThreadKind::Group,
             last_preview: String::new(),
@@ -239,7 +542,11 @@ pub async fn get_groups(session: &Session) -> Result<Vec<ThreadDto>> {
             }
         }
     }
-    Ok(groups)
+    Ok((groups, group_member_uids))
+}
+
+pub async fn get_groups(session: &Session) -> Result<Vec<ThreadDto>> {
+    Ok(get_groups_with_member_uids(session).await?.0)
 }
 
 async fn fetch_group_profiles_batch(
@@ -1302,37 +1609,163 @@ fn apply_unread_marks_to_threads(
     }
 }
 
-async fn fetch_alias_map(session: &Session) -> Result<HashMap<String, String>> {
-    if !session.is_authenticated() {
-        return Ok(HashMap::new());
-    }
-    let body = obj(&[("page", json!(1)), ("count", json!(500)), ("imei", json!(session.imei))]);
-    let params = session
-        .encoded_params(&body)
-        .map(|p| format!("params={p}"))
-        .unwrap_or_else(|_| Session::plain_params(&body));
-    let path_and_query = format!("/api/alias/list?{}&{params}", session.common_params());
-    let raw = session.get_endpoint("alias", &path_and_query).await?;
-    let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-    ensure_not_expired(&resp)?;
+/// Build encrypted params for `GET {alias}/api/alias/list/v2` (`12205`).
+pub fn build_alias_list_v2_body(page: u32, count: u32, imei: &str) -> Value {
+    obj(&[
+        ("page", json!(page)),
+        ("count", json!(count)),
+        ("src", json!(0)),
+        ("imei", json!(imei)),
+    ])
+}
 
-    let mut aliases = HashMap::new();
-    let data = resp.get("data").unwrap_or(&resp);
-    let items = data
+/// Parse one page of `/api/alias/list/v2` or `/api/alias/list` response into `(entries, has_more)`.
+pub fn parse_alias_list_page(
+    resp: &Value,
+    expected_count: usize,
+) -> Result<(Vec<(String, String)>, bool)> {
+    ensure_not_expired(resp)?;
+    if let Some(code) = resp.get("error_code").and_then(value_as_i64) {
+        if code != 0 {
+            let msg = pick_str(resp, &["error_message", "message"])
+                .unwrap_or_else(|| format!("alias/list lỗi {code}"));
+            anyhow::bail!("{msg}");
+        }
+    }
+    let data_owned = resp.get("data").and_then(unwrap_json_field);
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let items_owned = data
         .get("items")
         .or_else(|| data.get("list"))
-        .or_else(|| data.as_array().map(|_| data))
-        .and_then(Value::as_array);
+        .and_then(unwrap_json_field);
+    let items = items_owned
+        .as_ref()
+        .and_then(Value::as_array)
+        .or_else(|| data.as_array());
+
+    let mut out = Vec::new();
+    let mut raw_count = 0usize;
     if let Some(arr) = items {
+        raw_count = arr.len();
         for item in arr {
             if let (Some(uid), Some(alias)) = (
                 pick_str(item, &["userId", "uid", "friendId", "id"]),
                 pick_str(item, &["alias", "displayName", "name"]),
             ) {
                 let clean = clean_uid(&uid);
-                if !clean.is_empty() && clean != "0" {
-                    aliases.insert(clean, alias);
+                let clean_alias = alias.trim().to_string();
+                if !clean.is_empty() && clean != "0" && !clean_alias.is_empty() {
+                    out.push((clean, clean_alias));
                 }
+            }
+        }
+    }
+
+    let has_more = if let Some(hm) = data
+        .get("hasMore")
+        .or_else(|| data.get("has_more"))
+        .and_then(value_as_bool)
+    {
+        hm
+    } else {
+        expected_count > 0 && raw_count >= expected_count
+    };
+    Ok((out, has_more && raw_count > 0))
+}
+
+/// Apply user-defined aliases onto direct threads while preserving `original_name`.
+pub fn apply_alias_map_to_threads(threads: &mut [ThreadDto], aliases: &HashMap<String, String>) {
+    if aliases.is_empty() {
+        return;
+    }
+    for t in threads.iter_mut() {
+        if t.kind == ThreadKind::Direct {
+            if let Some(alias) = aliases.get(&t.id) {
+                let clean_alias = alias.trim();
+                if clean_alias.is_empty() {
+                    continue;
+                }
+                if t.original_name.trim().is_empty()
+                    && t.alias.trim().is_empty()
+                    && !t.title.trim().is_empty()
+                    && t.title != t.id
+                    && !is_raw_numeric_id(&t.title)
+                {
+                    t.original_name = t.title.clone();
+                }
+                t.alias = clean_alias.to_string();
+                t.title = clean_alias.to_string();
+            }
+        }
+    }
+}
+
+async fn fetch_alias_map_v1_fallback(session: &Session) -> Result<HashMap<String, String>> {
+    const COUNT: u32 = 500;
+    const MAX_PAGES: u32 = 20;
+    let mut aliases = HashMap::new();
+    for page in 1..=MAX_PAGES {
+        let body = obj(&[
+            ("page", json!(page)),
+            ("count", json!(COUNT)),
+            ("imei", json!(session.imei)),
+        ]);
+        let params = session
+            .encoded_params(&body)
+            .map(|p| format!("params={p}"))
+            .unwrap_or_else(|_| Session::plain_params(&body));
+        let path_and_query = format!("/api/alias/list?{}&{params}", session.common_params());
+        let raw = session.get_endpoint("alias", &path_and_query).await?;
+        let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+        let (entries, has_more) = parse_alias_list_page(&resp, COUNT as usize)?;
+        for (uid, alias) in entries {
+            aliases.insert(uid, alias);
+        }
+        if !has_more {
+            break;
+        }
+    }
+    Ok(aliases)
+}
+
+/// Fetch all contact aliases by paginating `GET {alias}/api/alias/list/v2` (`12205`,
+/// `{ page, count: 200, src: 0, imei }` while `hasMore == true`), falling back to `/api/alias/list`.
+pub async fn fetch_alias_map(session: &Session) -> Result<HashMap<String, String>> {
+    if !session.is_authenticated() {
+        return Ok(HashMap::new());
+    }
+    const COUNT: u32 = 200;
+    const MAX_PAGES: u32 = 50;
+    let mut aliases = HashMap::new();
+    for page in 1..=MAX_PAGES {
+        let body = build_alias_list_v2_body(page, COUNT, &session.imei);
+        let params = session
+            .encoded_params(&body)
+            .map(|p| format!("params={p}"))
+            .unwrap_or_else(|_| Session::plain_params(&body));
+        let path_and_query = format!("/api/alias/list/v2?{}&{params}", session.common_params());
+        let page_res: Result<(Vec<(String, String)>, bool)> = async {
+            let raw = session.get_endpoint("alias", &path_and_query).await?;
+            let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+            parse_alias_list_page(&resp, COUNT as usize)
+        }
+        .await;
+        match page_res {
+            Ok((entries, has_more)) => {
+                for (uid, alias) in entries {
+                    aliases.insert(uid, alias);
+                }
+                if !has_more {
+                    return Ok(aliases);
+                }
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(_) if page == 1 => {
+                return fetch_alias_map_v1_fallback(session).await;
+            }
+            Err(_) => {
+                // Return aliases gathered from earlier pages rather than losing them on a tail error.
+                return Ok(aliases);
             }
         }
     }
@@ -2347,15 +2780,16 @@ fn materialize_discovered_direct_threads(
         if !seen.insert(uid.clone()) {
             continue;
         }
-        let title = alias_map
-            .get(&uid)
-            .cloned()
-            .unwrap_or_else(|| uid.clone());
+        let alias_opt = alias_map.get(&uid).cloned();
+        let alias = alias_opt.clone().unwrap_or_default();
+        let title = alias_opt.unwrap_or_else(|| uid.clone());
         let is_pinned = pinned_direct_ids.contains(&uid);
         let unread_count = u32::from(unread_user_ids.contains(&uid));
         threads.push(ThreadDto {
             id: uid.clone(),
             title,
+            original_name: String::new(),
+            alias,
             avatar: String::new(),
             kind: ThreadKind::Direct,
             last_preview: String::new(),
@@ -2393,19 +2827,21 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
         .collect();
     let mut seen: HashSet<String> = threads.iter().map(|t| t.id.clone()).collect();
 
-    match get_groups(session).await {
-        Ok(groups) => {
+    let group_member_uids = match get_groups_with_member_uids(session).await {
+        Ok((groups, member_map)) => {
             for g in groups {
                 if seen.insert(g.id.clone()) {
                     threads.push(g);
                 }
             }
+            member_map
         }
         Err(e) if is_expired_err(&e) => return Err(e),
         Err(e) => {
             eprintln!("[litechat][threads] get_groups failed: {e}");
+            HashMap::new()
         }
-    }
+    };
 
     let (
         last_msgs_res,
@@ -2684,9 +3120,19 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
     for t in &mut threads {
         if t.kind == ThreadKind::Direct {
             if let Some(p) = extra_profiles.get(&t.id) {
-                if t.title.trim().is_empty() || t.title == t.id || is_raw_numeric_id(&t.title) {
-                    if let Some(name) =
-                        pick_str(p, &["displayName", "zaloName", "name", "display_name"])
+                if let Some(name) =
+                    pick_str(p, &["displayName", "zaloName", "name", "display_name"])
+                {
+                    if t.original_name.trim().is_empty()
+                        || t.original_name == t.id
+                        || is_raw_numeric_id(&t.original_name)
+                    {
+                        t.original_name = name.clone();
+                    }
+                    if t.alias.trim().is_empty()
+                        && (t.title.trim().is_empty()
+                            || t.title == t.id
+                            || is_raw_numeric_id(&t.title))
                     {
                         t.title = name;
                     }
@@ -2700,16 +3146,9 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
         }
     }
 
-    // Apply user-defined aliases AFTER all threads (including strangers) are created & populated.
-    if !aliases.is_empty() {
-        for t in &mut threads {
-            if t.kind == ThreadKind::Direct {
-                if let Some(alias) = aliases.get(&t.id) {
-                    t.title = alias.clone();
-                }
-            }
-        }
-    }
+    // Apply user-defined aliases AFTER all threads (including strangers) are created & populated,
+    // preserving `original_name` before setting `title = alias`.
+    apply_alias_map_to_threads(&mut threads, &aliases);
 
     // Hydrate up to 12 newly discovered non-friend direct threads that still have `last_ts == 0`
     // (e.g., from pinned/unread/archived/hidden/label lists) so they show real previews & times.
@@ -2760,13 +3199,22 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
                         threads[idx].last_preview = preview;
                     }
                     if !last_msg.is_outgoing
-                        && (threads[idx].title.trim().is_empty()
-                            || threads[idx].title == threads[idx].id
-                            || is_raw_numeric_id(&threads[idx].title))
                         && !last_msg.sender_name.trim().is_empty()
                         && !is_raw_numeric_id(&last_msg.sender_name)
                     {
-                        threads[idx].title = last_msg.sender_name.clone();
+                        if threads[idx].original_name.trim().is_empty()
+                            || threads[idx].original_name == threads[idx].id
+                            || is_raw_numeric_id(&threads[idx].original_name)
+                        {
+                            threads[idx].original_name = last_msg.sender_name.clone();
+                        }
+                        if threads[idx].alias.trim().is_empty()
+                            && (threads[idx].title.trim().is_empty()
+                                || threads[idx].title == threads[idx].id
+                                || is_raw_numeric_id(&threads[idx].title))
+                        {
+                            threads[idx].title = last_msg.sender_name.clone();
+                        }
                     }
                     last_messages.push(last_msg.clone());
                 } else {
@@ -2794,6 +3242,7 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
     Ok(SyncedThreads {
         threads,
         friend_names,
+        group_member_uids,
         pinned_synced,
         remote_read_known,
         last_messages,
@@ -2827,6 +3276,7 @@ pub fn sort_threads_by_recent(threads: &mut [ThreadDto]) {
 pub struct SyncedThreads {
     pub threads: Vec<ThreadDto>,
     pub friend_names: HashMap<String, String>,
+    pub group_member_uids: HashMap<String, Vec<String>>,
     pub pinned_synced: bool,
     pub remote_read_known: HashSet<String>,
     pub last_messages: Vec<MessageDto>,
@@ -3804,9 +4254,17 @@ pub fn apply_last_msgs_to_threads_with_ids(
         } else {
             ThreadKind::Direct
         };
+        let resolved_title = info.fallback_title.unwrap_or_else(|| tid.clone());
+        let original_name = if resolved_title != tid && !is_raw_numeric_id(&resolved_title) {
+            resolved_title.clone()
+        } else {
+            String::new()
+        };
         threads.push(ThreadDto {
-            id: tid.clone(),
-            title: info.fallback_title.unwrap_or(tid),
+            id: tid,
+            title: resolved_title,
+            original_name,
+            alias: String::new(),
             avatar: String::new(),
             kind,
             last_preview: info.preview,
@@ -6906,7 +7364,11 @@ pub async fn remove_friend(session: &Session, user_id: &str) -> Result<FriendAct
     }
     let body = obj(&[("fid", json!(uid)), ("imei", json!(session.imei))]);
     let resp = post_form_protocol_hosts(session, "friend", "api/friend/remove", &body).await?;
-    parse_friend_action_response(&resp, &uid, "remove")
+    let res = parse_friend_action_response(&resp, &uid, "remove")?;
+    if res.ok {
+        invalidate_friends_cache(&session.profile.uid);
+    }
+    Ok(res)
 }
 
 pub async fn send_friend_request(
@@ -6923,7 +7385,11 @@ pub async fn send_friend_request(
     }
     let body = build_send_friend_request_body(&uid, message, &session.imei);
     let resp = post_form_protocol_hosts(session, "friend", "api/friend/sendreq", &body).await?;
-    parse_send_friend_request_response(&resp, &uid)
+    let res = parse_send_friend_request_response(&resp, &uid)?;
+    if res.auto_accepted {
+        invalidate_friends_cache(&session.profile.uid);
+    }
+    Ok(res)
 }
 
 pub async fn accept_friend_request(
@@ -6939,7 +7405,11 @@ pub async fn accept_friend_request(
     }
     let body = obj(&[("fid", json!(uid)), ("language", json!("vi"))]);
     let resp = post_form_protocol_hosts(session, "friend", "api/friend/accept", &body).await?;
-    parse_friend_action_response(&resp, &uid, "accept")
+    let res = parse_friend_action_response(&resp, &uid, "accept")?;
+    if res.ok {
+        invalidate_friends_cache(&session.profile.uid);
+    }
+    Ok(res)
 }
 
 pub async fn reject_friend_request(
@@ -7032,7 +7502,11 @@ pub async fn block_user(session: &Session, user_id: &str) -> Result<FriendAction
     }
     let body = obj(&[("fid", json!(uid)), ("imei", json!(session.imei))]);
     let resp = post_form_protocol_hosts(session, "friend", "api/friend/block", &body).await?;
-    parse_friend_action_response(&resp, &uid, "block")
+    let res = parse_friend_action_response(&resp, &uid, "block")?;
+    if res.ok {
+        invalidate_friends_cache(&session.profile.uid);
+    }
+    Ok(res)
 }
 
 pub async fn unblock_user(session: &Session, user_id: &str) -> Result<FriendActionResultDto> {
@@ -7045,7 +7519,524 @@ pub async fn unblock_user(session: &Session, user_id: &str) -> Result<FriendActi
     }
     let body = obj(&[("fid", json!(uid)), ("imei", json!(session.imei))]);
     let resp = post_form_protocol_hosts(session, "friend", "api/friend/unblock", &body).await?;
-    parse_friend_action_response(&resp, &uid, "unblock")
+    let res = parse_friend_action_response(&resp, &uid, "unblock")?;
+    if res.ok {
+        invalidate_friends_cache(&session.profile.uid);
+    }
+    Ok(res)
+}
+
+async fn get_protocol_hosts_custom(
+    session: &Session,
+    svc: &str,
+    path: &str,
+    body: Option<&Value>,
+    extra_query: Option<&str>,
+) -> Result<Value> {
+    let hosts = protocol_service_hosts(session, svc);
+    let encoded = match body {
+        Some(b) => Some(session.encoded_params(b)?),
+        None => None,
+    };
+    let clean_path = path.trim_start_matches('/');
+    let mut last_err = anyhow::anyhow!("Không có máy chủ khả dụng cho {clean_path}");
+    for host in &hosts {
+        let mut url = format!(
+            "{}/{}?{}",
+            host.trim_end_matches('/'),
+            clean_path,
+            session.common_params()
+        );
+        if let Some(ref p) = encoded {
+            url.push_str("&params=");
+            url.push_str(p);
+        }
+        if let Some(extra) = extra_query.filter(|s| !s.is_empty()) {
+            url.push('&');
+            url.push_str(extra.trim_start_matches('&'));
+        }
+        match session.get_json(&url).await {
+            Ok(raw) => {
+                let dec = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                ensure_not_expired(&dec)?;
+                if dec.is_object() {
+                    return Ok(dec);
+                }
+                last_err = anyhow::anyhow!("Phản hồi không hợp lệ từ máy chủ cho {clean_path}");
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Build encrypted params for `GET {profile}/api/social/friend/getfriends` (`11137`).
+pub fn build_all_friends_body(imei: &str) -> Value {
+    obj(&[
+        ("incInvalid", json!(1)),
+        ("page", json!(1)),
+        ("count", json!(20000)),
+        ("avatar_size", json!(160)),
+        ("actiontime", json!(0)),
+        ("imei", json!(imei)),
+    ])
+}
+
+/// Build encrypted params for `GET {profile}/api/social/friend/onlines` (`11290`).
+pub fn build_friend_onlines_body(imei: &str) -> Value {
+    obj(&[("imei", json!(imei))])
+}
+
+/// Build encrypted params for `GET {friend}/api/friend/blocklistv2` (`11429`).
+pub fn build_blocked_users_body(page: u32) -> Value {
+    obj(&[("page", json!(page)), ("count", json!(50)), ("avatar", json!(75))])
+}
+
+/// Parse `GET {profile}/api/social/friend/getclosedfriends` (`11141`) response into a UID set.
+pub fn parse_close_friends_response(resp: &Value) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if resp
+        .get("error_code")
+        .and_then(value_as_i64)
+        .is_some_and(|c| c != 0)
+    {
+        return out;
+    }
+    let data_owned = resp.get("data").and_then(unwrap_json_field);
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let candidates: Option<&Vec<Value>> = data.as_array().or_else(|| {
+        for key in [
+            "closedFriends",
+            "closeFriends",
+            "closed_friends",
+            "close_friends",
+            "friends",
+            "items",
+            "list",
+            "data",
+        ] {
+            if let Some(arr) = data.get(key).and_then(Value::as_array) {
+                return Some(arr);
+            }
+        }
+        None
+    });
+    if let Some(arr) = candidates {
+        for item in arr {
+            let raw = match item {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Object(_) => pick_str(item, &["userId", "uid", "id", "friendId"]),
+                _ => None,
+            };
+            if let Some(s) = raw {
+                let uid = clean_uid(&s);
+                if !uid.is_empty() && uid != "0" {
+                    out.insert(uid);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Zalo PC `26.11.12` `online_configs.user_active_time` threshold (3 minutes = 180,000 ms).
+pub const FRIEND_ACTIVE_THRESHOLD_MS: i64 = 180_000;
+
+/// Parse `GET {profile}/api/social/friend/getfriends` (`11137`) response merged with close-friend
+/// UIDs and alias map into rich [`ContactFriendDto`] items preserving both `display_name`/`zalo_name` and `alias`,
+/// evaluating online recency relative to `now_ms`.
+pub fn parse_contact_friends_response_at(
+    resp: &Value,
+    close_friend_ids: &HashSet<String>,
+    aliases: &HashMap<String, String>,
+    my_uid: &str,
+    send2me_id: &str,
+    now_ms: i64,
+) -> Result<Vec<ContactFriendDto>> {
+    ensure_error_code_zero(resp, "Không thể tải danh sách bạn bè")?;
+    let data_owned = resp.get("data").and_then(unwrap_json_field);
+    let data_root = data_owned.as_ref().unwrap_or(resp);
+    let items: &[Value] = match data_root {
+        Value::Array(arr) => arr.as_slice(),
+        Value::Object(o) if o.get("friends").and_then(Value::as_array).is_some() => {
+            o["friends"].as_array().map(Vec::as_slice).unwrap_or(&[])
+        }
+        Value::Object(o) if o.get("data").and_then(Value::as_array).is_some() => {
+            o["data"].as_array().map(Vec::as_slice).unwrap_or(&[])
+        }
+        Value::Object(o) if o.get("items").and_then(Value::as_array).is_some() => {
+            o["items"].as_array().map(Vec::as_slice).unwrap_or(&[])
+        }
+        _ => &[],
+    };
+
+    let clean_me = clean_uid(my_uid);
+    let clean_cloud = clean_uid(send2me_id);
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+
+    for item in items {
+        let Some(uid) = pick_str(item, &["userId", "uid", "id", "friendId", "globalId"])
+            .map(|s| clean_uid(&s))
+            .filter(|s| !s.is_empty() && s != "0")
+        else {
+            continue;
+        };
+        if (!clean_me.is_empty() && uid == clean_me)
+            || (!clean_cloud.is_empty() && uid == clean_cloud)
+            || !seen.insert(uid.clone())
+        {
+            continue;
+        }
+        let profile = item.get("profile");
+        let zalo_name = pick_str(item, &["zaloName", "zalo_name", "username"])
+            .or_else(|| profile.and_then(|p| pick_str(p, &["zaloName", "zalo_name"])))
+            .unwrap_or_default();
+        let display_name = pick_str(item, &["displayName", "display_name", "name"])
+            .or_else(|| profile.and_then(|p| pick_str(p, &["displayName", "display_name", "name"])))
+            .or_else(|| (!zalo_name.is_empty()).then(|| zalo_name.clone()))
+            .unwrap_or_else(|| uid.clone());
+        let alias = aliases
+            .get(&uid)
+            .cloned()
+            .or_else(|| pick_str(item, &["alias"]))
+            .or_else(|| profile.and_then(|p| pick_str(p, &["alias"])))
+            .unwrap_or_default();
+        let avatar = pick_str(item, &["avatar", "avt", "profile_avatar"])
+            .or_else(|| profile.and_then(|p| pick_str(p, &["avatar", "avt"])))
+            .map(|u| normalize_avatar_url(&u))
+            .unwrap_or_default();
+        let phone = pick_str(item, &["phoneNumber", "phone_number", "phone"])
+            .or_else(|| profile.and_then(|p| pick_str(p, &["phoneNumber", "phone"])))
+            .unwrap_or_default();
+        let is_close_friend = close_friend_ids.contains(&uid)
+            || item
+                .get("isCloseFriend")
+                .or_else(|| item.get("isClosedFriend"))
+                .or_else(|| item.get("is_close_friend"))
+                .and_then(value_as_bool)
+                .unwrap_or(false);
+        let is_blocked = item
+            .get("isBlocked")
+            .or_else(|| item.get("is_blocked"))
+            .and_then(value_as_bool)
+            .unwrap_or(false);
+        let last_action_ts = item
+            .get("lastActionTime")
+            .or_else(|| item.get("lastAction"))
+            .or_else(|| item.get("last_action_ts"))
+            .and_then(value_as_i64)
+            .map(normalize_ts_ms)
+            .unwrap_or(0);
+        let raw_last_online_ts = item
+            .get("lastOnlineTime")
+            .or_else(|| item.get("lastOnline"))
+            .or_else(|| item.get("last_online_ts"))
+            .and_then(value_as_i64)
+            .map(normalize_ts_ms)
+            .unwrap_or(0);
+        let last_online_ts = if raw_last_online_ts == 0 && last_action_ts > 0 {
+            last_action_ts
+        } else {
+            raw_last_online_ts
+        };
+        let explicit_is_online = item
+            .get("isOnline")
+            .or_else(|| item.get("is_online"))
+            .or_else(|| item.get("online"))
+            .and_then(value_as_bool);
+        let is_online = explicit_is_online.unwrap_or_else(|| {
+            last_online_ts > 0
+                && now_ms > 0
+                && now_ms.saturating_sub(last_online_ts) <= FRIEND_ACTIVE_THRESHOLD_MS
+        });
+
+        out.push(ContactFriendDto {
+            uid,
+            display_name,
+            zalo_name,
+            alias,
+            avatar,
+            phone,
+            is_close_friend,
+            is_blocked,
+            is_online,
+            last_online_ts,
+            last_action_ts,
+        });
+    }
+
+    Ok(out)
+}
+
+/// Parse `GET {profile}/api/social/friend/getfriends` (`11137`) response merged with close-friend
+/// UIDs and alias map into rich [`ContactFriendDto`] items preserving both `display_name`/`zalo_name` and `alias`.
+pub fn parse_contact_friends_response(
+    resp: &Value,
+    close_friend_ids: &HashSet<String>,
+    aliases: &HashMap<String, String>,
+    my_uid: &str,
+    send2me_id: &str,
+) -> Result<Vec<ContactFriendDto>> {
+    parse_contact_friends_response_at(
+        resp,
+        close_friend_ids,
+        aliases,
+        my_uid,
+        send2me_id,
+        chrono::Utc::now().timestamp_millis(),
+    )
+}
+
+/// Derive [`FriendOnlineStatusDto`] entries from parsed [`ContactFriendDto`] items
+/// (used when `/api/social/friend/onlines` is unavailable / returns 404).
+pub fn friend_onlines_from_contact_friends(
+    friends: &[ContactFriendDto],
+) -> Vec<FriendOnlineStatusDto> {
+    friends
+        .iter()
+        .filter(|f| f.last_online_ts > 0 || f.is_online)
+        .map(|f| FriendOnlineStatusDto {
+            uid: f.uid.clone(),
+            is_online: f.is_online,
+            last_online_ts: f.last_online_ts,
+            status: if f.is_online {
+                "online".to_string()
+            } else {
+                "offline".to_string()
+            },
+        })
+        .collect()
+}
+
+/// Fetch full contact friends list (`GET {profile}/api/social/friend/getfriends` + `&init=1`),
+/// merged with close friends (`GET {profile}/api/social/friend/getclosedfriends`) and paginated
+/// aliases (`fetch_alias_map`), preserving both `display_name`/`zalo_name` and `alias`.
+pub async fn fetch_all_friends(session: &Session) -> Result<Vec<ContactFriendDto>> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let (friends_res, close_res, aliases_res) = tokio::join!(
+        fetch_raw_friends_cached(session),
+        get_protocol_hosts_custom(
+            session,
+            "profile",
+            "api/social/friend/getclosedfriends",
+            None,
+            None,
+        ),
+        fetch_alias_map(session),
+    );
+    let friends_resp = friends_res?;
+    let close_ids = match close_res {
+        Ok(v) => parse_close_friends_response(&v),
+        Err(e) if is_expired_err(&e) => return Err(e),
+        Err(e) => {
+            eprintln!("[litechat][contacts] getclosedfriends failed: {e}");
+            HashSet::new()
+        }
+    };
+    let aliases = match aliases_res {
+        Ok(m) => m,
+        Err(e) if is_expired_err(&e) => return Err(e),
+        Err(e) => {
+            eprintln!("[litechat][contacts] fetch_alias_map failed: {e}");
+            HashMap::new()
+        }
+    };
+    parse_contact_friends_response(
+        &friends_resp,
+        &close_ids,
+        &aliases,
+        &session.profile.uid,
+        &session.profile.send2me_id,
+    )
+}
+
+/// Parse `GET {profile}/api/social/friend/onlines` (`11290`) response into [`FriendOnlineStatusDto`].
+pub fn parse_friend_onlines_response(resp: &Value) -> Result<Vec<FriendOnlineStatusDto>> {
+    ensure_error_code_zero(resp, "Không thể tải trạng thái trực tuyến bạn bè")?;
+    let data_owned = resp.get("data").and_then(unwrap_json_field);
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let onlines_owned = data
+        .get("onlines")
+        .or_else(|| resp.get("onlines"))
+        .and_then(unwrap_json_field);
+    let items: &[Value] = onlines_owned
+        .as_ref()
+        .and_then(Value::as_array)
+        .or_else(|| data.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for entry in items {
+        let Some(uid) = pick_str(entry, &["userId", "uid", "id", "friendId"])
+            .map(|s| clean_uid(&s))
+            .filter(|s| !s.is_empty() && s != "0")
+        else {
+            continue;
+        };
+        if !seen.insert(uid.clone()) {
+            continue;
+        }
+        let raw_status = pick_str(entry, &["status"]).unwrap_or_default();
+        // Zalo sometimes embeds a JSON string inside `status`, e.g. `{"status":"online"}`.
+        let status = if raw_status.starts_with('{') && raw_status.ends_with('}') {
+            serde_json::from_str::<Value>(&raw_status)
+                .ok()
+                .and_then(|v| pick_str(&v, &["status", "state"]))
+                .unwrap_or(raw_status)
+        } else {
+            raw_status
+        };
+        let last_online_ts = entry
+            .get("lastOnline")
+            .or_else(|| entry.get("last_online"))
+            .or_else(|| entry.get("lastOnlineTime"))
+            .or_else(|| entry.get("lastActionTime"))
+            .and_then(value_as_i64)
+            .map(normalize_ts_ms)
+            .unwrap_or(0);
+        let is_online = if let Some(explicit) = entry
+            .get("isOnline")
+            .or_else(|| entry.get("is_online"))
+            .or_else(|| entry.get("online"))
+            .and_then(value_as_bool)
+        {
+            explicit
+        } else {
+            let low = status.trim().to_ascii_lowercase();
+            !matches!(low.as_str(), "offline" | "invisible" | "0" | "false")
+        };
+        out.push(FriendOnlineStatusDto {
+            uid,
+            is_online,
+            last_online_ts,
+            status,
+        });
+    }
+    Ok(out)
+}
+
+/// Fetch friend online / last-seen statuses (`GET {profile}/api/social/friend/onlines`, cmd `11290`).
+/// Caches HTTP 404 cooldown per account (`FRIEND_ONLINES_404_COOLDOWN`) so nginx isn't hammered
+/// on every call, and falls back to the coalesced `getfriends` cache using `lastActionTime` and
+/// `FRIEND_ACTIVE_THRESHOLD_MS`.
+pub async fn fetch_friend_onlines(session: &Session) -> Result<Vec<FriendOnlineStatusDto>> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let cache_key = friends_cache_key(session);
+    let mut primary_err: Option<anyhow::Error> = None;
+
+    if !is_friend_onlines_404_cooled_down_at(&cache_key, Instant::now()) {
+        let body = build_friend_onlines_body(&session.imei);
+        let primary_res = match get_protocol_hosts(session, "profile", "api/social/friend/onlines", &body).await {
+            Ok(resp) => parse_friend_onlines_response(&resp),
+            Err(e) => Err(e),
+        };
+        match primary_res {
+            Ok(list) => return Ok(list),
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => {
+                if is_http_404_err(&e) {
+                    mark_friend_onlines_404_at(&cache_key, Instant::now());
+                }
+                primary_err = Some(e);
+            }
+        }
+    }
+
+    let friends_resp = match fetch_raw_friends_cached(session).await {
+        Ok(v) => v,
+        Err(e) if is_expired_err(&e) => return Err(e),
+        Err(fallback_err) => return Err(primary_err.unwrap_or(fallback_err)),
+    };
+    let empty_close = HashSet::new();
+    let empty_aliases = HashMap::new();
+    let friends = parse_contact_friends_response(
+        &friends_resp,
+        &empty_close,
+        &empty_aliases,
+        &session.profile.uid,
+        &session.profile.send2me_id,
+    )?;
+    Ok(friend_onlines_from_contact_friends(&friends))
+}
+
+/// Parse one page of `GET {friend}/api/friend/blocklistv2` (`11429`) response into `(users, has_more)`.
+pub fn parse_blocked_users_page(resp: &Value) -> Result<(Vec<BlockedUserDto>, bool)> {
+    ensure_error_code_zero(resp, "Không thể tải danh sách người đã chặn")?;
+    let data_owned = resp.get("data").and_then(unwrap_json_field);
+    let data = data_owned.as_ref().unwrap_or(resp);
+    let profiles_owned = data
+        .get("profiles")
+        .or_else(|| data.get("items"))
+        .or_else(|| data.get("list"))
+        .or_else(|| data.get("users"))
+        .and_then(unwrap_json_field);
+    let profiles: &[Value] = profiles_owned
+        .as_ref()
+        .and_then(Value::as_array)
+        .or_else(|| data.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut out = Vec::with_capacity(profiles.len());
+    for p in profiles {
+        let Some(uid) = pick_str(p, &["userId", "uid", "id", "friendId"])
+            .map(|s| clean_uid(&s))
+            .filter(|s| !s.is_empty() && s != "0")
+        else {
+            continue;
+        };
+        let display_name = pick_str(p, &["displayName", "zaloName", "dName", "name", "display_name"])
+            .unwrap_or_else(|| uid.clone());
+        let avatar = pick_str(p, &["avatar", "avt", "profile_avatar"])
+            .map(|u| normalize_avatar_url(&u))
+            .unwrap_or_default();
+        out.push(BlockedUserDto {
+            uid,
+            display_name,
+            avatar,
+        });
+    }
+
+    let has_more = data
+        .get("has_more")
+        .or_else(|| data.get("hasMore"))
+        .and_then(value_as_bool)
+        .unwrap_or(false);
+    Ok((out, has_more && !profiles.is_empty()))
+}
+
+/// Fetch all blocked users by paginating `GET {friend}/api/friend/blocklistv2` (`11429`,
+/// `{ page, count: 50, avatar: 75 }` while `has_more` is truthy, capped at 50 pages).
+pub async fn fetch_blocked_users(session: &Session) -> Result<Vec<BlockedUserDto>> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    const MAX_PAGES: u32 = 50;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let body = build_blocked_users_body(page);
+        let resp = get_protocol_hosts(session, "friend", "api/friend/blocklistv2", &body).await?;
+        let (items, has_more) = parse_blocked_users_page(&resp)?;
+        for user in items {
+            if seen.insert(user.uid.clone()) {
+                out.push(user);
+            }
+        }
+        if !has_more {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 pub async fn leave_group(
@@ -7901,6 +8892,8 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             },
             ThreadDto {
                 id: "friend-a".into(),
@@ -7918,6 +8911,8 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             },
             ThreadDto {
                 id: "888111".into(),
@@ -7935,6 +8930,8 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             },
         ];
 
@@ -8004,6 +9001,8 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             },
             ThreadDto {
                 id: "999888777".into(),
@@ -8021,6 +9020,8 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             },
         ];
 
@@ -8368,6 +9369,8 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             },
             ThreadDto {
                 id: "u-seen-bool".into(),
@@ -8385,6 +9388,8 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             },
             ThreadDto {
                 id: "u-unknown".into(),
@@ -8402,6 +9407,8 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             },
             ThreadDto {
                 id: "u-no-last-msg".into(),
@@ -8419,6 +9426,8 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             },
         ];
 
@@ -9502,6 +10511,8 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             },
             ThreadDto {
                 id: "888001".into(),
@@ -9519,6 +10530,8 @@ mod tests {
                 is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
             },
         ];
 
@@ -9663,6 +10676,8 @@ mod tests {
             is_archived: false,
             is_hidden: false,
             is_low_priority: false,
+            original_name: String::new(),
+            alias: String::new(),
         }];
         let last_msgs = json!({
             "msgs": [
@@ -10373,5 +11388,447 @@ mod tests {
         assert_eq!(recovered_group[0].thread_id, "g555001");
         assert_eq!(recovered_group[0].msg_id, "99005551");
         assert_eq!(recovered_group[0].text, "[Tin nhắn]");
+    }
+
+    #[test]
+    fn alias_v2_pagination_and_apply_preserves_original_name() {
+        let body = build_alias_list_v2_body(2, 200, "imei-alias");
+        assert_eq!(
+            body,
+            json!({ "page": 2, "count": 200, "src": 0, "imei": "imei-alias" })
+        );
+
+        let page1 = json!({
+            "error_code": 0,
+            "data": {
+                "hasMore": true,
+                "items": [
+                    { "userId": "1001_0", "alias": "Sếp An" },
+                    { "userId": "1002", "alias": "Anh Bình" }
+                ]
+            }
+        });
+        let (entries1, has_more1) = parse_alias_list_page(&page1, 200).unwrap();
+        assert!(has_more1);
+        assert_eq!(
+            entries1,
+            vec![
+                ("1001".to_string(), "Sếp An".to_string()),
+                ("1002".to_string(), "Anh Bình".to_string()),
+            ]
+        );
+
+        let page2 = json!({
+            "error_code": 0,
+            "data": {
+                "hasMore": false,
+                "items": [
+                    { "userId": "1003", "alias": "Chị Chi" }
+                ]
+            }
+        });
+        let (entries2, has_more2) = parse_alias_list_page(&page2, 200).unwrap();
+        assert!(!has_more2);
+        assert_eq!(entries2, vec![("1003".to_string(), "Chị Chi".to_string())]);
+
+        let mut threads = vec![
+            ThreadDto {
+                id: "1001".into(),
+                title: "Nguyễn Văn An".into(),
+                original_name: String::new(),
+                alias: String::new(),
+                kind: ThreadKind::Direct,
+                ..Default::default()
+            },
+            ThreadDto {
+                id: "1002".into(),
+                title: "1002".into(),
+                original_name: String::new(),
+                alias: String::new(),
+                kind: ThreadKind::Direct,
+                ..Default::default()
+            },
+        ];
+        let mut aliases = HashMap::new();
+        aliases.insert("1001".into(), "Sếp An".into());
+        aliases.insert("1002".into(), "Anh Bình".into());
+        apply_alias_map_to_threads(&mut threads, &aliases);
+
+        assert_eq!(threads[0].title, "Sếp An");
+        assert_eq!(threads[0].alias, "Sếp An");
+        assert_eq!(threads[0].original_name, "Nguyễn Văn An");
+
+        assert_eq!(threads[1].title, "Anh Bình");
+        assert_eq!(threads[1].alias, "Anh Bình");
+        // Numeric fallback ID must NOT pollute `original_name`.
+        assert_eq!(threads[1].original_name, "");
+    }
+
+    #[test]
+    fn extract_group_member_uids_from_getmg_v2_strips_versions_and_skips_removed() {
+        let resp = json!({
+            "error_code": 0,
+            "data": {
+                "gridInfoMap": {
+                    "g55001": {
+                        "name": "Nhóm Dev",
+                        "creatorId": "1001_0",
+                        "adminIds": ["1002_3"],
+                        "memVerList": ["1001_9", "1002_3", "1003_1", "1003_2", "0"]
+                    },
+                    "55002": {
+                        "name": "Nhóm Đã Rời",
+                        "memVerList": ["1001_0", "1004_0"]
+                    }
+                },
+                "removedsGroup": ["g55002"]
+            }
+        });
+        let map = extract_group_member_uids_from_getmg_v2(&resp);
+        assert_eq!(map.len(), 1);
+        assert_eq!(
+            map.get("55001"),
+            Some(&vec!["1001".to_string(), "1002".to_string(), "1003".to_string()])
+        );
+        assert!(!map.contains_key("55002"));
+    }
+
+    #[test]
+    fn parse_contacts_friends_onlines_and_blocked_users() {
+        let friends_body = build_all_friends_body("imei-f");
+        assert_eq!(
+            friends_body,
+            json!({
+                "incInvalid": 1,
+                "page": 1,
+                "count": 20000,
+                "avatar_size": 160,
+                "actiontime": 0,
+                "imei": "imei-f"
+            })
+        );
+
+        let close_resp = json!({
+            "error_code": 0,
+            "data": ["1001_0", 1009]
+        });
+        let close_ids = parse_close_friends_response(&close_resp);
+        assert!(close_ids.contains("1001"));
+        assert!(close_ids.contains("1009"));
+
+        let mut aliases = HashMap::new();
+        aliases.insert("1001".to_string(), "Bạn Thân An".to_string());
+
+        let friends_resp = json!({
+            "error_code": 0,
+            "data": [
+                {
+                    "userId": "1001",
+                    "displayName": "Nguyễn An",
+                    "zaloName": "an_ng",
+                    "avatar": "//s160-ava-talk.zadn.vn/an.jpg",
+                    "phoneNumber": "0901234567",
+                    "isBlocked": 0,
+                    "lastActionTime": 1_765_000_010_i64,
+                    "lastOnlineTime": 1_765_000_020_i64
+                },
+                {
+                    "userId": "9999",
+                    "displayName": "Me Self"
+                },
+                {
+                    "userId": "cloud_9999",
+                    "displayName": "Cloud"
+                },
+                {
+                    "userId": "1002",
+                    "displayName": "Trần Bình",
+                    "zaloName": "binh_tr",
+                    "isBlocked": 1,
+                    "isOnline": true
+                }
+            ]
+        });
+        let friends = parse_contact_friends_response(
+            &friends_resp,
+            &close_ids,
+            &aliases,
+            "9999",
+            "cloud_9999",
+        )
+        .unwrap();
+        assert_eq!(friends.len(), 2);
+        assert_eq!(friends[0].uid, "1001");
+        assert_eq!(friends[0].display_name, "Nguyễn An");
+        assert_eq!(friends[0].zalo_name, "an_ng");
+        assert_eq!(friends[0].alias, "Bạn Thân An");
+        assert_eq!(friends[0].phone, "0901234567");
+        assert!(friends[0].is_close_friend);
+        assert!(!friends[0].is_blocked);
+        assert_eq!(friends[0].last_action_ts, 1_765_000_010_000);
+        assert_eq!(friends[0].last_online_ts, 1_765_000_020_000);
+        assert_eq!(friends[1].uid, "1002");
+        assert!(!friends[1].is_close_friend);
+        assert!(friends[1].is_blocked);
+        assert!(friends[1].is_online);
+
+        assert_eq!(build_friend_onlines_body("imei-onl"), json!({ "imei": "imei-onl" }));
+        let onlines_resp = json!({
+            "error_code": 0,
+            "data": {
+                "onlines": [
+                    { "userId": "1001_0", "status": "online", "lastOnline": 1_765_000_500_i64 },
+                    { "userId": "1002", "status": "{\"status\":\"offline\"}", "lastOnline": 1_765_000_100_i64 }
+                ]
+            }
+        });
+        let onlines = parse_friend_onlines_response(&onlines_resp).unwrap();
+        assert_eq!(onlines.len(), 2);
+        assert_eq!(onlines[0].uid, "1001");
+        assert!(onlines[0].is_online);
+        assert_eq!(onlines[0].status, "online");
+        assert_eq!(onlines[0].last_online_ts, 1_765_000_500_000);
+        assert_eq!(onlines[1].uid, "1002");
+        assert!(!onlines[1].is_online);
+        assert_eq!(onlines[1].status, "offline");
+
+        assert_eq!(
+            build_blocked_users_body(2),
+            json!({ "page": 2, "count": 50, "avatar": 75 })
+        );
+        let blocked_resp = json!({
+            "error_code": 0,
+            "data": {
+                "has_more": 1,
+                "profiles": [
+                    {
+                        "userId": "3001_0",
+                        "displayName": "Spam Account",
+                        "avatar": "https://s75-ava-talk.zadn.vn/spam.jpg"
+                    },
+                    {
+                        "userId": "3002",
+                        "zaloName": "anon_user",
+                        "avatar": "//s75-ava-talk.zadn.vn/default"
+                    }
+                ]
+            }
+        });
+        let (blocked, has_more) = parse_blocked_users_page(&blocked_resp).unwrap();
+        assert!(has_more);
+        assert_eq!(blocked.len(), 2);
+        assert_eq!(blocked[0].uid, "3001");
+        assert_eq!(blocked[0].display_name, "Spam Account");
+        assert_eq!(blocked[0].avatar, "https://s75-ava-talk.zadn.vn/spam.jpg");
+        assert_eq!(blocked[1].uid, "3002");
+        assert_eq!(blocked[1].display_name, "anon_user");
+        assert_eq!(blocked[1].avatar, "");
+    }
+
+    #[test]
+    fn parse_contact_friends_online_fallback_and_threshold() {
+        let now_ms: i64 = 1_765_000_500_000;
+        let resp = json!({
+            "error_code": 0,
+            "data": [
+                {
+                    // Recent lastActionTime within FRIEND_ACTIVE_THRESHOLD_MS (180_000 ms), no lastOnlineTime -> online
+                    "userId": "2001",
+                    "displayName": "Active Friend",
+                    "lastActionTime": now_ms - (FRIEND_ACTIVE_THRESHOLD_MS - 1_000),
+                    "lastOnlineTime": 0
+                },
+                {
+                    // Exact boundary == FRIEND_ACTIVE_THRESHOLD_MS -> online
+                    "userId": "2002",
+                    "displayName": "Boundary Friend",
+                    "lastActionTime": now_ms - FRIEND_ACTIVE_THRESHOLD_MS
+                },
+                {
+                    // Stale lastActionTime (> 180_000 ms) -> offline, still retains last_online_ts fallback
+                    "userId": "2003",
+                    "displayName": "Offline Friend",
+                    "lastActionTime": now_ms - (FRIEND_ACTIVE_THRESHOLD_MS + 1_000)
+                },
+                {
+                    // Explicit isOnline: false stays authoritative even when lastActionTime is recent
+                    "userId": "2004",
+                    "displayName": "Explicit Offline",
+                    "lastActionTime": now_ms - 5_000,
+                    "isOnline": false
+                },
+                {
+                    // Explicit isOnline: true stays authoritative even when timestamps are 0
+                    "userId": "2005",
+                    "displayName": "Explicit Online",
+                    "isOnline": true
+                },
+                {
+                    // No timestamps and no explicit flag -> offline and omitted from derived online statuses
+                    "userId": "2006",
+                    "displayName": "No Presence"
+                }
+            ]
+        });
+
+        let friends = parse_contact_friends_response_at(
+            &resp,
+            &HashSet::new(),
+            &HashMap::new(),
+            "9999",
+            "cloud_9999",
+            now_ms,
+        )
+        .unwrap();
+        assert_eq!(friends.len(), 6);
+
+        assert_eq!(friends[0].uid, "2001");
+        assert!(friends[0].is_online);
+        assert_eq!(friends[0].last_online_ts, now_ms - (FRIEND_ACTIVE_THRESHOLD_MS - 1_000));
+        assert_eq!(friends[0].last_action_ts, now_ms - (FRIEND_ACTIVE_THRESHOLD_MS - 1_000));
+
+        assert_eq!(friends[1].uid, "2002");
+        assert!(friends[1].is_online);
+        assert_eq!(friends[1].last_online_ts, now_ms - FRIEND_ACTIVE_THRESHOLD_MS);
+
+        assert_eq!(friends[2].uid, "2003");
+        assert!(!friends[2].is_online);
+        assert_eq!(friends[2].last_online_ts, now_ms - (FRIEND_ACTIVE_THRESHOLD_MS + 1_000));
+
+        assert_eq!(friends[3].uid, "2004");
+        assert!(!friends[3].is_online);
+        assert_eq!(friends[3].last_online_ts, now_ms - 5_000);
+
+        assert_eq!(friends[4].uid, "2005");
+        assert!(friends[4].is_online);
+        assert_eq!(friends[4].last_online_ts, 0);
+
+        assert_eq!(friends[5].uid, "2006");
+        assert!(!friends[5].is_online);
+        assert_eq!(friends[5].last_online_ts, 0);
+
+        let derived = friend_onlines_from_contact_friends(&friends);
+        assert_eq!(derived.len(), 5);
+        assert!(derived.iter().all(|s| s.uid != "2006"));
+        assert_eq!(derived[0].uid, "2001");
+        assert!(derived[0].is_online);
+        assert_eq!(derived[0].status, "online");
+        assert_eq!(derived[1].uid, "2002");
+        assert!(derived[1].is_online);
+        assert_eq!(derived[1].status, "online");
+        assert_eq!(derived[2].uid, "2003");
+        assert!(!derived[2].is_online);
+        assert_eq!(derived[2].status, "offline");
+        assert_eq!(derived[3].uid, "2004");
+        assert!(!derived[3].is_online);
+        assert_eq!(derived[3].status, "offline");
+        assert_eq!(derived[4].uid, "2005");
+        assert!(derived[4].is_online);
+        assert_eq!(derived[4].status, "online");
+    }
+
+    #[test]
+    fn friends_raw_cache_hit_expiry_invalidation_and_generation_guard() {
+        let uid1 = "990001";
+        let uid2 = "990002";
+        invalidate_friends_cache(uid1);
+        invalidate_friends_cache(uid2);
+
+        let t0 = Instant::now();
+        let payload1 = json!({ "error_code": 0, "data": [{ "userId": "101" }] });
+        let payload2 = json!({ "error_code": 0, "data": [{ "userId": "202" }] });
+
+        // Store and hit within 45s TTL
+        let gen1 = current_friends_cache_gen(uid1);
+        assert!(store_cached_friends_raw_at(uid1, gen1, payload1.clone(), t0));
+        let gen2 = current_friends_cache_gen(uid2);
+        assert!(store_cached_friends_raw_at(uid2, gen2, payload2.clone(), t0));
+
+        assert_eq!(
+            get_cached_friends_raw_at(uid1, t0 + Duration::from_secs(44)),
+            Some(payload1.clone())
+        );
+        // Expired at exact TTL boundary (45s)
+        assert_eq!(
+            get_cached_friends_raw_at(uid1, t0 + FRIENDS_RAW_CACHE_TTL),
+            None
+        );
+
+        // Re-populate uid1, then capture in-flight generation before mutation invalidation
+        let gen_inflight = current_friends_cache_gen(uid1);
+        assert!(store_cached_friends_raw_at(uid1, gen_inflight, payload1.clone(), t0));
+        invalidate_friends_cache(uid1);
+
+        // uid1 is evicted immediately while uid2 remains cached
+        assert_eq!(get_cached_friends_raw_at(uid1, t0 + Duration::from_secs(1)), None);
+        assert_eq!(
+            get_cached_friends_raw_at(uid2, t0 + Duration::from_secs(1)),
+            Some(payload2.clone())
+        );
+        // Stale in-flight fetch using pre-invalidation generation must NOT poison the cache
+        assert!(!store_cached_friends_raw_at(
+            uid1,
+            gen_inflight,
+            payload1.clone(),
+            t0 + Duration::from_secs(2)
+        ));
+        assert_eq!(get_cached_friends_raw_at(uid1, t0 + Duration::from_secs(2)), None);
+
+        // Fresh generation after invalidation stores cleanly
+        let gen_fresh = current_friends_cache_gen(uid1);
+        assert!(store_cached_friends_raw_at(
+            uid1,
+            gen_fresh,
+            payload1.clone(),
+            t0 + Duration::from_secs(3)
+        ));
+        assert_eq!(
+            get_cached_friends_raw_at(uid1, t0 + Duration::from_secs(4)),
+            Some(payload1)
+        );
+
+        // Global invalidation clears all accounts and rejects stale in-flight writes
+        let gen_before_global = current_friends_cache_gen(uid2);
+        invalidate_friends_cache("");
+        assert_eq!(get_cached_friends_raw_at(uid1, t0 + Duration::from_secs(5)), None);
+        assert_eq!(get_cached_friends_raw_at(uid2, t0 + Duration::from_secs(5)), None);
+        assert!(!store_cached_friends_raw_at(
+            uid2,
+            gen_before_global,
+            payload2,
+            t0 + Duration::from_secs(6)
+        ));
+    }
+
+    #[test]
+    fn friend_onlines_404_cooldown_hit_expiry_and_err_detection() {
+        let uid = "990099";
+        let t0 = Instant::now();
+        assert!(!is_friend_onlines_404_cooled_down_at(uid, t0));
+
+        let err_404: anyhow::Error = SessionError::Http {
+            status: 404,
+            body: "Not Found".into(),
+        }
+        .into();
+        let err_429: anyhow::Error = SessionError::Http {
+            status: 429,
+            body: "Too Many Requests".into(),
+        }
+        .into();
+        let err_expired: anyhow::Error = SessionError::Expired { code: -108 }.into();
+        assert!(is_http_404_err(&err_404));
+        assert!(!is_http_404_err(&err_429));
+        assert!(!is_http_404_err(&err_expired));
+
+        mark_friend_onlines_404_at(uid, t0);
+        assert!(is_friend_onlines_404_cooled_down_at(
+            uid,
+            t0 + Duration::from_secs(599)
+        ));
+        assert!(!is_friend_onlines_404_cooled_down_at(
+            uid,
+            t0 + FRIEND_ONLINES_404_COOLDOWN
+        ));
     }
 }
