@@ -1000,6 +1000,11 @@ export default function App() {
   const [miniAppPostSummaryReq, setMiniAppPostSummaryReq] =
     useState<MiniAppChatPostSummaryEvent | null>(null);
   const [miniAppPostSummarySending, setMiniAppPostSummarySending] = useState(false);
+  const [pendingAiMiniAppBuild, setPendingAiMiniAppBuild] = useState<{
+    groupId?: string;
+    groupTitle?: string;
+  } | null>(null);
+  const [enablingMiniAppBuilder, setEnablingMiniAppBuilder] = useState(false);
   const [closeToTray, setCloseToTray] = useState<boolean>(
     () => localStorage.getItem("litechat.closeToTray") !== "0",
   );
@@ -1316,6 +1321,7 @@ export default function App() {
       rtfComposerModalOpen ||
       Boolean(miniAppPermModal) ||
       Boolean(miniAppPostSummaryReq) ||
+      Boolean(pendingAiMiniAppBuild) ||
       miniAppQuickBuilderCtx.open ||
       settingsOpen ||
       localBackupModalState.open ||
@@ -2760,6 +2766,8 @@ export default function App() {
     setDismissedRestoreBannerIds(new Set());
     setGdriveRestoreBusy(false);
     setLocalBackupModalState({ open: false, tab: "export" });
+    setPendingAiMiniAppBuild(null);
+    setEnablingMiniAppBuilder(false);
     setLeaveGroupTarget(null);
     setLeaveGroupSilent(false);
     setLeaveGroupBusy(false);
@@ -7786,6 +7794,7 @@ export default function App() {
       navDrawerOpen ||
       Boolean(miniAppPermModal) ||
       Boolean(miniAppPostSummaryReq) ||
+      Boolean(pendingAiMiniAppBuild) ||
       miniAppQuickBuilderCtx.open ||
       settingsOpen ||
       folderModalOpen ||
@@ -8404,7 +8413,7 @@ export default function App() {
     [handleCloseMiniAppSidePanel, refreshGroupMiniApps],
   );
 
-  const handleQuickBuildMiniAppWithAi = useCallback(
+  const openAiMiniAppBuildChat = useCallback(
     (groupId?: string, groupTitle?: string) => {
       const prompt = groupId
         ? tRef.current("miniAppAiQuickPromptGroup", {
@@ -8420,12 +8429,55 @@ export default function App() {
       leaveWebApps();
       setAiChatOpen(true);
       if (layout.mode === "single") setMobilePane("chat");
-      if (!aiConfigRef.current?.allow_miniapp_builder) {
-        showSocialNotice(tRef.current("miniAppAiBuilderEnableHint"), "warn");
-      }
     },
-    [layout.mode, leaveWebApps, showSocialNotice],
+    [layout.mode, leaveWebApps],
   );
+
+  const handleQuickBuildMiniAppWithAi = useCallback(
+    (groupId?: string, groupTitle?: string) => {
+      if (!aiConfigRef.current?.allow_miniapp_builder) {
+        setPendingAiMiniAppBuild({ groupId, groupTitle });
+        return;
+      }
+      openAiMiniAppBuildChat(groupId, groupTitle);
+    },
+    [openAiMiniAppBuildChat],
+  );
+
+  const handleConfirmEnableAiMiniAppBuilder = useCallback(async () => {
+    if (!pendingAiMiniAppBuild || enablingMiniAppBuilder) return;
+    const target = pendingAiMiniAppBuild;
+    setEnablingMiniAppBuilder(true);
+    try {
+      await handleAiQuickSwitchConfig({ allow_miniapp_builder: true });
+      setPendingAiMiniAppBuild(null);
+      showSocialNotice(tRef.current("miniAppAiBuilderEnabledToast"), "success");
+      openAiMiniAppBuildChat(target.groupId, target.groupTitle);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setEnablingMiniAppBuilder(false);
+    }
+  }, [
+    enablingMiniAppBuilder,
+    handleAiQuickSwitchConfig,
+    openAiMiniAppBuildChat,
+    pendingAiMiniAppBuild,
+    showError,
+    showSocialNotice,
+  ]);
+
+  useEffect(() => {
+    if (!pendingAiMiniAppBuild) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !enablingMiniAppBuilder) {
+        e.preventDefault();
+        setPendingAiMiniAppBuild(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingAiMiniAppBuild, enablingMiniAppBuilder]);
 
   const miniAppGroupTargets = useMemo(() => {
     const myUid = myProfile?.uid?.trim() || "";
@@ -12649,6 +12701,7 @@ export default function App() {
             onOpenGroupInviteLink={handleOpenGroupInviteLink}
             onReminderRsvp={handleReminderRsvp}
             onCopyError={showError}
+            onShowNotice={showSocialNotice}
             onVotePoll={handleVotePoll}
             onAddPollOption={handleAddPollOption}
             onLockPoll={handleLockPoll}
@@ -12697,6 +12750,7 @@ export default function App() {
       handleForwardSingle,
       handleSaveRemoteFile,
       showError,
+      showSocialNotice,
       translationsByMsg,
       activeThreadLang,
       replyGraph.repliesByRoot,
@@ -15379,6 +15433,8 @@ export default function App() {
               onDeleteLocal={handleDeleteLocalMessage}
               onOpenImage={openLightboxForUrl}
               onOpenProfile={(uid) => setProfileUid(uid)}
+              onLookupPhone={handleLookupContactCardPhone}
+              onShowNotice={showSocialNotice}
               onForward={(target) => setForwardMessages([target])}
               onTranslate={handleTranslateSingle}
               onHideTranslation={(msgId) =>
@@ -19415,6 +19471,100 @@ export default function App() {
           onCreated={handleQuickBuilderCreated}
         />
       </Suspense>
+
+      {pendingAiMiniAppBuild && !effectiveLocked && (
+        <div
+          className="fixed inset-0 z-[85] flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="miniapp-ai-builder-enable-title"
+          onClick={() => {
+            if (!enablingMiniAppBuilder) setPendingAiMiniAppBuild(null);
+          }}
+        >
+          <div
+            className="w-full max-w-md space-y-4 rounded-2xl p-5 shadow-2xl"
+            style={{
+              background: "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+              color: "var(--text-primary)",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                >
+                  <Sparkles className="h-4.5 w-4.5" />
+                </span>
+                <h3 id="miniapp-ai-builder-enable-title" className="text-sm font-semibold">
+                  {t("miniAppAiBuilderEnableModalTitle")}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={enablingMiniAppBuilder}
+                onClick={() => setPendingAiMiniAppBuild(null)}
+                className="hover-menu rounded-lg p-1 text-xs disabled:opacity-50"
+                style={{ color: "var(--text-secondary)" }}
+                aria-label={t("close")}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              {t("miniAppAiBuilderEnableModalDesc")}
+            </p>
+            <div
+              className="flex items-start gap-2 rounded-xl px-3 py-2 text-[11.5px] leading-relaxed"
+              style={{
+                background: "var(--bg-sidebar)",
+                border: "1px solid var(--border-subtle)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+              <span>{t("aiMiniAppBuilderSafetyNote")}</span>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={enablingMiniAppBuilder}
+                onClick={() => setPendingAiMiniAppBuild(null)}
+                className="hover-menu rounded-xl px-3.5 py-2 text-xs font-medium disabled:opacity-50"
+                style={{
+                  background: "var(--bg-sidebar)",
+                  border: "1px solid var(--border-subtle)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                {t("cancel")}
+              </button>
+              <button
+                type="button"
+                disabled={enablingMiniAppBuilder}
+                onClick={() => void handleConfirmEnableAiMiniAppBuilder()}
+                className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-60"
+                style={{ background: "var(--accent)" }}
+              >
+                {enablingMiniAppBuilder ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>{t("miniAppAiBuilderEnableModalEnabling")}</span>
+                  </>
+                ) : (
+                  <>
+                    <Blocks className="h-3.5 w-3.5" />
+                    <span>{t("miniAppAiBuilderEnableModalConfirm")}</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <PasscodeLockScreen
         open={effectiveLocked}

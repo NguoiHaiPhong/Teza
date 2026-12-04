@@ -82,6 +82,8 @@ interface Props {
   onDeleteLocal: (msg: MessageDto) => void;
   onOpenImage: (url: string, title: string, opts?: { threadId?: string; msgId?: string }) => void;
   onOpenProfile: (userId: string) => void;
+  onLookupPhone?: (phone: string) => void;
+  onShowNotice?: (message: string, tone?: "info" | "success" | "warn" | "error") => void;
   onForward: (msg: MessageDto) => void;
   onTranslate: (msg: MessageDto) => void;
   onHideTranslation: (msgId: string) => void;
@@ -165,6 +167,8 @@ export function ReplyThreadPanel({
   onOpenStickerPack,
   onOpenStickerStore,
   onRtfExpandedChange,
+  onLookupPhone,
+  onShowNotice,
   onError,
 }: Props) {
   const { lang, t } = useI18n();
@@ -476,6 +480,7 @@ export function ReplyThreadPanel({
                   onJumpToMsg={handleJumpSmart}
                   onOpenImage={onOpenImage}
                   onOpenProfile={onOpenProfile}
+                  onLookupPhone={onLookupPhone}
                   mentionMembers={displayMentionMembers ?? mentionMembers}
                   onForward={onForward}
                   onTranslate={onTranslate}
@@ -487,6 +492,7 @@ export function ReplyThreadPanel({
                   onDiscardFailed={onDiscardFailed}
                   discardDisabled={activeUploadIds?.has(m.msg_id) ?? false}
                   onCopyError={onError}
+                  onShowNotice={onShowNotice}
                   blockedStickerRule={
                     blockedStickerRules ? matchBlockedStickerRule(m, blockedStickerRules) : null
                   }

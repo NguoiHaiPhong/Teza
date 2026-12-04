@@ -4,6 +4,7 @@ import type { MessageDto } from "../src/types.ts";
 import {
   PHONE_NUMBER_REGEX,
   enrichContactCardFromCandidates,
+  findCopyableNumbersInText,
   findPhoneNumbersInText,
   formatReminderCountdown,
   isCallMessage,
@@ -16,6 +17,7 @@ import {
   parsePollPayload,
   parseReminderPayload,
   splitTextPhoneNumbers,
+  splitTextPhonesAndCopyableNumbers,
   splitTextWithLinksAndPhones,
 } from "../src/utils/richMessage.ts";
 
@@ -612,5 +614,86 @@ test("phone number detection matches VN & international formats and rejects URLs
     { text: "Call " },
     { text: "1900 1234", phone: "19001234" },
     { text: " now" },
+  ]);
+});
+
+test("phone detection handles spaced hyphens (0931 - 567 - 555) and strict VN prefixes, while copyable numbers cover >=4 digits", () => {
+  const spacedSamples: Array<[string, string[]]> = [
+    [
+      "Có phải cứ số liền nhau thì 1-click 0967651823 to copy có phải đẹp ko",
+      ["0967651823"],
+    ],
+    [
+      "Ví dụ 0931 567 555, 0931-567-555 hay 0931 - 567 - 555 đều nhận diện được",
+      ["0931567555", "0931567555", "0931567555"],
+    ],
+    ["Số (+84) 931 - 567 - 555 hoặc 84 931 - 567 - 555", ["+84931567555", "84931567555"]],
+    ["0931 - 567 - 555 - 0987 - 654 - 321", ["0931567555", "0987654321"]],
+    ["Tổng đài 1800 - 1090 và máy bàn (024) 3822 - 1234", ["18001090", "02438221234"]],
+  ];
+  for (const [sample, expected] of spacedSamples) {
+    assert.deepEqual(
+      findPhoneNumbersInText(sample).map((m) => m.normalized),
+      expected,
+      `Expected phone matches for: ${sample}`,
+    );
+  }
+
+  // Non-VN invalid 01/04/06 prefixes must NOT be highlighted as phones,
+  // but ARE still copyable numeric sequences (>= 4 digits).
+  assert.deepEqual(findPhoneNumbersInText("Mã nội bộ 0112233445 và 0412345678"), []);
+  assert.deepEqual(
+    findCopyableNumbersInText("Mã nội bộ 0112233445 và 0412345678").map((m) => m.normalized),
+    ["0112233445", "0412345678"],
+  );
+
+  // Copyable numbers >= 4 digits preserve raw (for Ctrl+Right-click) & normalized (for Right-click menu).
+  const copyHits = findCopyableNumbersInText(
+    "OTP 4829, STK 1903 4567 8901 23, mã 1234 - 5678, tiền 1.500.000, ít 123",
+  );
+  assert.deepEqual(
+    copyHits.map((m) => ({ raw: m.raw, normalized: m.normalized })),
+    [
+      { raw: "4829", normalized: "4829" },
+      { raw: "1903 4567 8901 23", normalized: "19034567890123" },
+      { raw: "1234 - 5678", normalized: "12345678" },
+      { raw: "1.500.000", normalized: "1500000" },
+    ],
+  );
+
+  // Dates, times, IPv4, URLs, and word-glued numbers are excluded from copyable numbers.
+  const excluded = [
+    "Ngày 2026-12-04 hoặc 04/12/2026 hoặc 04.12.2026",
+    "Lúc 14:12 và 09:30:45",
+    "IP 192.168.1.1",
+    "https://example.com/12345678",
+    "order_123456 và abc9876",
+  ];
+  for (const sample of excluded) {
+    assert.deepEqual(
+      findCopyableNumbersInText(sample),
+      [],
+      `Expected NO copyable number matches for: ${sample}`,
+    );
+  }
+
+  // Combined splitter marks valid phones with both `phone` and `copyableNumber`,
+  // and non-phone >=4 digit numbers with `copyableNumber` only.
+  const combined = splitTextPhonesAndCopyableNumbers(
+    "Gọi 0931 - 567 - 555 gửi OTP 4829 lúc 15:00",
+  );
+  assert.deepEqual(combined, [
+    { text: "Gọi " },
+    {
+      text: "0931 - 567 - 555",
+      phone: "0931567555",
+      copyableNumber: { raw: "0931 - 567 - 555", normalized: "0931567555" },
+    },
+    { text: " gửi OTP " },
+    {
+      text: "4829",
+      copyableNumber: { raw: "4829", normalized: "4829" },
+    },
+    { text: " lúc 15:00" },
   ]);
 });

@@ -1339,6 +1339,10 @@ export const ko: Record<TranslationKey, string> = {
   copyPhoneNumber: "전화번호 복사",
   phoneNumberCopied: "전화번호가 복사되었습니다",
   lookupPhoneAction: "전화번호 조회",
+  phoneNumberTooltip: "클릭하여 Zalo 조회 · 우클릭: 숫자 복사 · Ctrl+우클릭: 원문 그대로 복사",
+  copyDetectedNumberMenu: "번호 복사 {number}",
+  copyDetectedNumberMenuTitle: "정규화된 번호 복사 (Ctrl + 우클릭 시 원문 그대로 복사)",
+  copiedNumberToast: "{number} 복사됨",
   sendContactCardModalTitle: "연락처 카드 보내기",
   sendContactCardSearchPlaceholder: "이름 또는 ID로 연락처 검색...",
   sendContactCardSelfLabel: "내 연락처 카드",
@@ -1669,7 +1673,7 @@ export const ko: Record<TranslationKey, string> = {
   aiPermTezaT0DescAntigravity:
     "Teza MCP 도구를 연결하지 않습니다. Antigravity가 독립적으로만 대화합니다.",
   aiPermSysS2DescAntigravity:
-    "Antigravity 시스템 도구와 win_* 자동 승인을 허용합니다 (OS 핵심 폴더 및 Teza 키는 항상 차단).",
+    "Antigravity를 샌드박스 없이 --dangerously-skip-permissions로 실행합니다 (모든 Windows 네이티브 셸/파일 도구를 확인 없이 자동 승인). Teza MCP 규칙(T0~T3)과 미니 앱 설치 승인은 유지됩니다 — 완전히 신뢰하는 경우에만 켜세요.",
   aiPermAllowedThreadsHintAntigravity:
     "비워 두면 모든 대화에 적용됩니다. 특정 대화를 추가하면 해당 대화에서만 자동 작업을 허용합니다.",
   aiObsidianVaultDescAntigravity:
@@ -1952,6 +1956,12 @@ export const ko: Record<TranslationKey, string> = {
   aiMiniAppBuilderActiveBadge: "미니 앱 도구 8개 활성화",
   aiMiniAppBuilderDesc: "S1/S2 시스템 권한을 열지 않고도 Antigravity 및 ZeroClaw가 SDK 명세를 읽고, 미니 앱 초안을 작성·검증하며 Sandbox Preview를 열 수 있습니다.",
   aiMiniAppBuilderSafetyNote: "AI는 격리된 ai_workspace/miniapps/ 내부에만 파일을 쓸 수 있으며, 설치 또는 그룹 제출 전에는 항상 원클릭 승인을 요청합니다.",
+  aiMiniAppBuilderSaveNowBtn: "지금 저장",
+  miniAppAiBuilderEnableModalTitle: "AI 미니 앱 제작 권한을 켤까요?",
+  miniAppAiBuilderEnableModalDesc: "Teza MCP 서버에서 격리된 ai_workspace/miniapps/ 전용 미니 앱 도구 8개(miniapp_get_sdk_spec, 검증, 미리보기 등)를 활성화합니다. 설치 또는 그룹 제출 전에는 항상 원클릭 승인을 요청합니다.",
+  miniAppAiBuilderEnableModalConfirm: "권한 켜고 계속",
+  miniAppAiBuilderEnableModalEnabling: "활성화 중...",
+  miniAppAiBuilderEnabledToast: "AI 미니 앱 제작 도구 8개가 활성화되었습니다.",
 
   // Teza Mini Apps (Phases 3, 4 & 5)
   miniAppSourceStore: "Teza 스토어",

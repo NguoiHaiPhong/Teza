@@ -1335,7 +1335,7 @@ export function AiSettingsSection({
       desc: isAntigravityBackend
         ? tr(
             "aiPermSysS2DescAntigravity",
-            "Mở 100% công cụ hệ thống của Antigravity và tự duyệt lệnh win_* trong phạm vi an toàn (vẫn chặn thư mục lõi OS & khóa Teza).",
+            "Chạy Antigravity không hộp cát kèm --dangerously-skip-permissions (tự duyệt toàn bộ lệnh shell/tệp Windows mà không hỏi lại). Các quy tắc Teza MCP (T0–T3) và duyệt cài Mini App vẫn được giữ nguyên — chỉ bật khi tin cậy hoàn toàn.",
           )
         : tr(
             "aiPermSysS2Desc",
@@ -2696,29 +2696,40 @@ export function AiSettingsSection({
               }}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
                   <Blocks className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
                   <span>{t("aiMiniAppBuilderTitle")}</span>
-                  {allowMiniAppBuilder && (
+                  {Boolean(config?.allow_miniapp_builder) !== allowMiniAppBuilder ? (
+                    <>
+                      <span
+                        className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                        style={{
+                          background: "rgba(245, 158, 11, 0.16)",
+                          color: "var(--status-warn-text)",
+                        }}
+                      >
+                        {t("aiObsidianVaultUnsaved")}
+                      </span>
+                      <button
+                        type="submit"
+                        disabled={saving}
+                        className="rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                        style={{ background: "var(--accent)" }}
+                      >
+                        {t("aiMiniAppBuilderSaveNowBtn")}
+                      </button>
+                    </>
+                  ) : allowMiniAppBuilder ? (
                     <span
                       className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                      style={
-                        Boolean(config?.allow_miniapp_builder) === allowMiniAppBuilder
-                          ? {
-                              background: "rgba(16, 185, 129, 0.16)",
-                              color: "var(--status-success-text)",
-                            }
-                          : {
-                              background: "rgba(245, 158, 11, 0.16)",
-                              color: "var(--status-warn-text)",
-                            }
-                      }
+                      style={{
+                        background: "rgba(16, 185, 129, 0.16)",
+                        color: "var(--status-success-text)",
+                      }}
                     >
-                      {Boolean(config?.allow_miniapp_builder) === allowMiniAppBuilder
-                        ? t("aiMiniAppBuilderActiveBadge")
-                        : t("aiObsidianVaultUnsaved")}
+                      {t("aiMiniAppBuilderActiveBadge")}
                     </span>
-                  )}
+                  ) : null}
                 </div>
 
                 <button

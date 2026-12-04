@@ -107,7 +107,7 @@ import {
   parseContactCardPayload,
   parsePollPayload,
   parseReminderPayload,
-  splitTextPhoneNumbers,
+  splitTextPhonesAndCopyableNumbers,
   type ContactCardCandidateLike,
 } from "../utils/richMessage";
 import {
@@ -244,6 +244,7 @@ interface Props {
     accept: boolean,
   ) => Promise<ReminderRsvpListDto | void>;
   onCopyError?: (err: unknown) => void;
+  onShowNotice?: (message: string, tone?: "info" | "success" | "warn" | "error") => void;
   onVotePoll?: (
     msg: MessageDto,
     optionIds: number[],
@@ -436,20 +437,24 @@ function renderPlainWithPhonesAndEmoticons(
   lookupPhoneTitle?: string,
   copyPhoneTitle?: string,
 ) {
-  const parts = splitTextPhoneNumbers(text);
-  if (parts.length === 1 && !parts[0].phone) {
+  const parts = splitTextPhonesAndCopyableNumbers(text);
+  if (parts.length === 1 && !parts[0].phone && !parts[0].copyableNumber) {
     return renderPlainWithEmoticons(text, emojiStyle, highlightQuery, largeEmoticons);
   }
   const phoneColor = isOutgoing ? "var(--link-out)" : "var(--link-in)";
   return parts.map((part, pIdx) => {
     if (part.phone) {
       const targetPhone = part.phone;
+      const rawNum = part.copyableNumber?.raw ?? part.text;
+      const normNum = part.copyableNumber?.normalized ?? targetPhone;
       if (selectMode) {
         return (
           <span
             key={pIdx}
-            className="text-is-phone-number tabular-nums"
+            className="text-is-phone-number tabular-nums underline decoration-1 underline-offset-2"
             style={{ color: phoneColor }}
+            data-copyable-raw={rawNum}
+            data-copyable-normalized={normNum}
           >
             {renderHighlightedPlain(part.text, highlightQuery)}
           </span>
@@ -459,6 +464,8 @@ function renderPlainWithPhonesAndEmoticons(
         <button
           key={pIdx}
           type="button"
+          data-copyable-raw={rawNum}
+          data-copyable-normalized={normNum}
           onClick={(e) => {
             e.stopPropagation();
             if (onLookupPhone) {
@@ -468,11 +475,23 @@ function renderPlainWithPhonesAndEmoticons(
             }
           }}
           title={onLookupPhone ? lookupPhoneTitle : copyPhoneTitle}
-          className="text-is-phone-number inline cursor-pointer tabular-nums underline-offset-2 hover:underline focus:outline-none"
+          className="text-is-phone-number inline cursor-pointer tabular-nums underline decoration-1 underline-offset-2 hover:opacity-80 focus:outline-none"
           style={{ color: phoneColor }}
         >
           {renderHighlightedPlain(part.text, highlightQuery)}
         </button>
+      );
+    }
+    if (part.copyableNumber) {
+      return (
+        <span
+          key={pIdx}
+          className="text-is-copyable-number"
+          data-copyable-raw={part.copyableNumber.raw}
+          data-copyable-normalized={part.copyableNumber.normalized}
+        >
+          {renderHighlightedPlain(part.text, highlightQuery)}
+        </span>
       );
     }
     return (
@@ -1152,8 +1171,8 @@ function renderRichTextLine(
                   );
                 }
 
-                const phoneParts = splitTextPhoneNumbers(tok.text);
-                if (phoneParts.length === 1 && !phoneParts[0].phone) {
+                const phoneParts = splitTextPhonesAndCopyableNumbers(tok.text);
+                if (phoneParts.length === 1 && !phoneParts[0].phone && !phoneParts[0].copyableNumber) {
                   return (
                     <span key={`${keyPrefix}-mt-${sIdx}-${lIdx}-${mIdx}`}>
                       {renderPlainRange(
@@ -1176,6 +1195,8 @@ function renderRichTextLine(
 
                       if (phonePart.phone) {
                         const targetPhone = phonePart.phone;
+                        const rawNum = phonePart.copyableNumber?.raw ?? phonePart.text;
+                        const normNum = phonePart.copyableNumber?.normalized ?? targetPhone;
                         const inner = renderStyledSubrangeWithHighlights(
                           relRuns,
                           highlightRanges,
@@ -1189,8 +1210,10 @@ function renderRichTextLine(
                           return (
                             <span
                               key={`${keyPrefix}-ph-${sIdx}-${lIdx}-${mIdx}-${pIdx}`}
-                              className="text-is-phone-number tabular-nums"
+                              className="text-is-phone-number tabular-nums underline decoration-1 underline-offset-2"
                               style={{ color: linkColor }}
+                              data-copyable-raw={rawNum}
+                              data-copyable-normalized={normNum}
                             >
                               {inner}
                             </span>
@@ -1200,6 +1223,8 @@ function renderRichTextLine(
                           <button
                             key={`${keyPrefix}-ph-${sIdx}-${lIdx}-${mIdx}-${pIdx}`}
                             type="button"
+                            data-copyable-raw={rawNum}
+                            data-copyable-normalized={normNum}
                             onClick={(e) => {
                               e.stopPropagation();
                               if (onLookupPhone) {
@@ -1211,11 +1236,29 @@ function renderRichTextLine(
                               }
                             }}
                             title={onLookupPhone ? lookupPhoneTitle : copyPhoneTitle}
-                            className="text-is-phone-number inline cursor-pointer tabular-nums underline-offset-2 hover:underline focus:outline-none"
+                            className="text-is-phone-number inline cursor-pointer tabular-nums underline decoration-1 underline-offset-2 hover:opacity-80 focus:outline-none"
                             style={{ color: linkColor }}
                           >
                             {inner}
                           </button>
+                        );
+                      }
+
+                      if (phonePart.copyableNumber) {
+                        return (
+                          <span
+                            key={`${keyPrefix}-cn-${sIdx}-${lIdx}-${mIdx}-${pIdx}`}
+                            className="text-is-copyable-number"
+                            data-copyable-raw={phonePart.copyableNumber.raw}
+                            data-copyable-normalized={phonePart.copyableNumber.normalized}
+                          >
+                            {renderPlainRange(
+                              phonePart.text,
+                              pStart,
+                              pEnd,
+                              `${keyPrefix}-cn-${sIdx}-${lIdx}-${mIdx}-${pIdx}`,
+                            )}
+                          </span>
                         );
                       }
 
@@ -1319,6 +1362,7 @@ export const MessageBubble = memo(function MessageBubble({
   onOpenGroupInviteLink,
   onReminderRsvp,
   onCopyError,
+  onShowNotice,
   onVotePoll,
   onAddPollOption,
   onLockPoll,
@@ -1336,7 +1380,11 @@ export const MessageBubble = memo(function MessageBubble({
 }: Props) {
   const { lang, locale, t } = useI18n();
   const { emojiStyle } = useEmojiStyle();
-  const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const [menuPos, setMenuPos] = useState<{
+    x: number;
+    y: number;
+    contextNumber?: { raw: string; normalized: string; isPhone: boolean } | null;
+  } | null>(null);
   const [pickerPos, setPickerPos] = useState<PopoverLayout | null>(null);
   const [hoverActionsVisible, setHoverActionsVisible] = useState(false);
   const [reactionSearch, setReactionSearch] = useState("");
@@ -2927,18 +2975,45 @@ export const MessageBubble = memo(function MessageBubble({
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
+          const numEl = (e.target as HTMLElement | null)?.closest<HTMLElement>(
+            "[data-copyable-normalized]",
+          );
+          const rawNum = numEl?.dataset.copyableRaw ?? "";
+          const normalizedNum = numEl?.dataset.copyableNormalized ?? "";
+          const hasSelection = Boolean(window.getSelection?.()?.toString().trim());
+          if (!hasSelection && (e.ctrlKey || e.metaKey) && rawNum) {
+            setMenuPos(null);
+            void copyTextReliable(rawNum)
+              .then(() => {
+                onShowNotice?.(t("copiedNumberToast", { number: rawNum }), "success");
+              })
+              .catch((err) => onCopyError?.(err));
+            return;
+          }
           window.dispatchEvent(new CustomEvent("teza:close-msg-popups", { detail: msg.msg_id }));
           clearPopoverTimers();
           popoverHoverOpenedAtRef.current = null;
           setPickerPos(null);
           setReactionDetailPos(null);
           setReactionSearch("");
-          const menuW = hasBlockStickerActions ? 256 : 210;
+          const contextNumber =
+            normalizedNum && rawNum
+              ? {
+                  raw: rawNum,
+                  normalized: normalizedNum,
+                  isPhone: numEl?.classList.contains("text-is-phone-number") ?? false,
+                }
+              : null;
+          const menuW = hasBlockStickerActions || contextNumber ? 256 : 210;
           const maxMenuH = Math.max(120, window.innerHeight - 16);
-          const menuH = Math.min(hasBlockStickerActions ? 470 : 390, maxMenuH);
+          const menuH = Math.min(
+            (hasBlockStickerActions ? 470 : 390) + (contextNumber ? 44 : 0),
+            maxMenuH,
+          );
           setMenuPos({
             x: Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8)),
             y: Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8)),
+            contextNumber,
           });
         }}
         className={`selectable-text wrap-anywhere relative order-2 min-w-0 max-w-[72%] transition ${
@@ -4800,7 +4875,7 @@ export const MessageBubble = memo(function MessageBubble({
                             handleOpenExternalLink,
                             onLookupPhone,
                             onCopyError,
-                            t("lookupPhoneAction"),
+                            t("phoneNumberTooltip"),
                             t("copyPhoneNumber"),
                             sliceMentions,
                           )}
@@ -4831,7 +4906,7 @@ export const MessageBubble = memo(function MessageBubble({
                         handleOpenExternalLink,
                         onLookupPhone,
                         onCopyError,
-                        t("lookupPhoneAction"),
+                        t("phoneNumberTooltip"),
                         t("copyPhoneNumber"),
                         sliceMentions,
                       );
@@ -5671,7 +5746,7 @@ export const MessageBubble = memo(function MessageBubble({
               data-teza-floating-popup="true"
               onClick={(e) => e.stopPropagation()}
               className={`fixed z-[80] max-h-[calc(100vh-16px)] overflow-y-auto rounded-xl py-1 shadow-2xl ${
-                hasBlockStickerActions ? "w-60" : "w-52"
+                hasBlockStickerActions || menuPos.contextNumber ? "w-60" : "w-52"
               }`}
               style={{
                 left: `${menuPos.x}px`,
@@ -5680,6 +5755,35 @@ export const MessageBubble = memo(function MessageBubble({
                 border: "1px solid var(--border-subtle)",
               }}
             >
+            {menuPos.contextNumber && (
+              <>
+                <button
+                  type="button"
+                  data-testid="msg-context-copy-number-btn"
+                  title={t("copyDetectedNumberMenuTitle")}
+                  onClick={() => {
+                    const target = menuPos.contextNumber?.normalized ?? "";
+                    setMenuPos(null);
+                    if (!target) return;
+                    void copyTextReliable(target)
+                      .then(() => {
+                        onShowNotice?.(t("copiedNumberToast", { number: target }), "success");
+                      })
+                      .catch((err) => onCopyError?.(err));
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px] font-medium"
+                >
+                  <Copy className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                  <span className="truncate tabular-nums">
+                    {t("copyDetectedNumberMenu", { number: menuPos.contextNumber.normalized })}
+                  </span>
+                </button>
+                <div
+                  className="my-1 border-t"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                />
+              </>
+            )}
             {!msg.is_recalled && !msg.send_status && (
               <button
                 onClick={() => {

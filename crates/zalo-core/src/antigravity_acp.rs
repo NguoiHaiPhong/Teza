@@ -913,7 +913,7 @@ pub fn build_antigravity_mcp_system_context_note(
             "S1 supervised (sandboxed; native tool requests ask user approval in Teza)"
         }
         SystemAccessLevel::Full => {
-            "S2 full (host tools available with user approval in Teza; allowed extra directories attached)"
+            "S2 full (unsandboxed, --dangerously-skip-permissions; native host tools auto-approved; allowed extra directories attached; Teza MCP T0-T3 rules & Mini App install approvals remain enforced)"
         }
     };
     let workspace = mcp.workspace_dir.to_string_lossy();
@@ -940,7 +940,7 @@ pub fn build_antigravity_mcp_system_context_note(
     }
     if cfg.allow_miniapp_builder {
         note.push_str(
-            "\n- Mini App Builder enabled (`MINIAPP_DEV_TOOLS` via Teza MCP): `miniapp_get_sdk_spec`, `miniapp_list_drafts`, `miniapp_read_draft_file`, `miniapp_write_draft_file`, `miniapp_validate_draft`, `miniapp_preview_draft`, `miniapp_pack_and_install`, `miniapp_submit_to_group`.\n  - ALWAYS call `miniapp_get_sdk_spec` FIRST before creating or editing any Teza Mini App.\n  - Always style Mini Apps offline with `teza-app://_sdk/teza-ui.css` (never load external CDN scripts or stylesheets) and use `window.Teza.*` SDK APIs.\n  - Workflow: write files in the isolated draft workspace, run `miniapp_validate_draft` until 0 errors, call `miniapp_preview_draft`, then call `miniapp_pack_and_install` or `miniapp_submit_to_group` (always requires 1-click user approval).",
+            "\n- Mini App Builder enabled (`MINIAPP_DEV_TOOLS` via Teza MCP): `miniapp_get_sdk_spec`, `miniapp_list_drafts`, `miniapp_read_draft_file`, `miniapp_write_draft_file`, `miniapp_validate_draft`, `miniapp_preview_draft`, `miniapp_pack_and_install`, `miniapp_submit_to_group`.\n  - ALWAYS call `miniapp_get_sdk_spec` FIRST before creating or editing any Teza Mini App.\n  - Always style Mini Apps offline with `teza-app://_sdk/teza-ui.css` (never load external CDN scripts or stylesheets) and use `window.Teza.*` SDK APIs.\n  - Prefer the isolated `miniapp_*` draft tools and `Teza.net.fetch` (with `networkAllowlist`) instead of running shell commands to scan host profile/credential folders (e.g. `%USERPROFILE%\\.*`) unless explicitly asked.\n  - Workflow: write files in the isolated draft workspace, run `miniapp_validate_draft` until 0 errors, call `miniapp_preview_draft`, then call `miniapp_pack_and_install` or `miniapp_submit_to_group` (always requires 1-click user approval).",
         );
     }
     note.push_str(
@@ -957,7 +957,7 @@ pub fn build_antigravity_isolated_system_context_note(cfg: &AiConfig) -> String 
             "S1 supervised (sandboxed; native tool requests ask user approval in Teza)"
         }
         SystemAccessLevel::Full => {
-            "S2 full (host tools available with user approval in Teza; allowed extra directories attached)"
+            "S2 full (unsandboxed, --dangerously-skip-permissions; native host tools auto-approved; allowed extra directories attached; Teza MCP T0-T3 rules & Mini App install approvals remain enforced)"
         }
     };
     format!(
@@ -978,6 +978,7 @@ pub fn build_antigravity_acp_args(cfg: &AiConfig) -> Vec<String> {
     if cfg.system_access_level != SystemAccessLevel::Full {
         args.push("--sandbox".to_string());
     } else {
+        args.push("--dangerously-skip-permissions".to_string());
         for root in sanitize_zeroclaw_allowed_roots(&cfg.zeroclaw_allowed_roots) {
             args.push("--add-dir".to_string());
             args.push(root);
@@ -1481,6 +1482,10 @@ async fn resolve_permission_decision(
         return (AcpPermissionDecision::Deny, false);
     }
 
+    if system_access_level == SystemAccessLevel::Full {
+        return (AcpPermissionDecision::AllowAlways, false);
+    }
+
     let Some(cb) = permission_cb else {
         return (AcpPermissionDecision::Deny, false);
     };
@@ -1700,6 +1705,44 @@ fn format_agy_generic_error(raw: &str, mcp_bearer_trimmed: &str) -> String {
         "Lỗi Antigravity CLI: {}",
         truncate_chars(trimmed, MAX_ERROR_EXCERPT_CHARS)
     )
+}
+
+fn format_agy_failed_tool_error(
+    failed_tool: &str,
+    failed_summary: &str,
+    system_access_level: SystemAccessLevel,
+) -> Option<String> {
+    let clean_tool = failed_tool.trim();
+    if clean_tool.is_empty() {
+        return None;
+    }
+    let clean_reason = failed_summary.trim();
+    if clean_reason.is_empty() {
+        return Some(format!(
+            "Antigravity dừng lượt vì công cụ '{clean_tool}' không thực thi được."
+        ));
+    }
+
+    let reason_lower = clean_reason.to_ascii_lowercase();
+    let is_permission_block = reason_lower.contains("permission check failed")
+        || reason_lower.contains("denied permission")
+        || reason_lower.contains("unsandboxed");
+    let excerpt = truncate_chars(clean_reason, MAX_ERROR_EXCERPT_CHARS);
+
+    if is_permission_block {
+        let hint = if system_access_level == SystemAccessLevel::Full {
+            "Gợi ý: Lệnh này vẫn bị quy tắc bảo mật nội bộ của Antigravity CLI chặn (kiểm tra `agy /permissions` hoặc `~/.gemini/antigravity-cli/settings.json`), hoặc yêu cầu AI dùng trực tiếp bộ công cụ `miniapp_*` mà không quét thư mục ngoài workspace."
+        } else {
+            "Gợi ý: Nếu muốn cho phép Antigravity chạy lệnh hệ thống tự động, hãy bật mức `S2 — Toàn quyền Windows` trong Cài đặt → Trợ lý AI và bấm Lưu cài đặt."
+        };
+        return Some(format!(
+            "Antigravity CLI chặn quyền thực thi công cụ '{clean_tool}': {excerpt} ({hint})"
+        ));
+    }
+
+    Some(format!(
+        "Antigravity dừng lượt vì công cụ '{clean_tool}' thất bại: {excerpt}"
+    ))
 }
 
 /// Cancel-safe newline-delimited reader backed by a persistent `Vec<u8>` buffer.
@@ -3618,16 +3661,12 @@ impl AntigravityAcpManager {
 
             if accumulated.trim().is_empty() {
                 if let Some((failed_tool, failed_summary)) = last_failed_tool {
-                    let clean_tool = failed_tool.trim();
-                    let clean_reason = failed_summary.trim();
-                    if !clean_tool.is_empty() && !clean_reason.is_empty() {
-                        bail!(
-                            "Antigravity dừng lượt vì công cụ '{clean_tool}' thất bại: {}",
-                            truncate_chars(clean_reason, MAX_ERROR_EXCERPT_CHARS)
-                        );
-                    }
-                    if !clean_tool.is_empty() {
-                        bail!("Antigravity dừng lượt vì công cụ '{clean_tool}' không thực thi được.");
+                    if let Some(msg) = format_agy_failed_tool_error(
+                        &failed_tool,
+                        &failed_summary,
+                        cfg.system_access_level,
+                    ) {
+                        bail!("{msg}");
                     }
                 }
                 bail!("Antigravity CLI trả về nội dung trống");
@@ -4300,6 +4339,7 @@ mod tests {
                 "acp",
                 "--process-per-session",
                 "--disable-telemetry",
+                "--dangerously-skip-permissions",
                 "--add-dir",
                 r"D:\Projects"
             ]
@@ -4733,7 +4773,24 @@ mod tests {
             .await;
             assert_eq!(dec, AcpPermissionDecision::Deny);
 
-            // 5. Cancel firing while waiting on slow callback -> immediately Cancelled
+            // 4b. Native tool in S2 Full -> auto AllowAlways without calling cb!
+            let (dec, was_c) = resolve_permission_decision(
+                "sess-1",
+                &json!({"toolName": "run_shell_command", "kind": "execute"}),
+                &exposed,
+                SystemAccessLevel::Full,
+                "",
+                Some(&cb),
+                &cancel,
+                &turn_cancel,
+                &shutdown,
+            )
+            .await;
+            assert_eq!(dec, AcpPermissionDecision::AllowAlways);
+            assert!(!was_c);
+            assert_eq!(cb_calls.load(Ordering::SeqCst), 1);
+
+            // 5. Cancel firing while waiting on slow callback (S1 Supervised) -> immediately Cancelled
             let slow_cb: AcpPermissionCallback = Arc::new(|_| {
                 Box::pin(async {
                     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -4750,7 +4807,7 @@ mod tests {
                 "sess-1",
                 &json!({"toolName": "run_shell_command", "kind": "execute"}),
                 &exposed,
-                SystemAccessLevel::Full,
+                SystemAccessLevel::Supervised,
                 "",
                 Some(&slow_cb),
                 &c2,
@@ -4761,6 +4818,36 @@ mod tests {
             assert_eq!(dec, AcpPermissionDecision::Cancelled);
             assert!(was_c);
         });
+    }
+
+    #[test]
+    fn format_agy_failed_tool_error_gives_actionable_permission_guidance() {
+        let non_s2 = format_agy_failed_tool_error(
+            "run_command",
+            "permission check failed for unsandboxed \"dir\"",
+            SystemAccessLevel::Supervised,
+        )
+        .unwrap();
+        assert!(non_s2.contains("S2 — Toàn quyền Windows"));
+        assert!(non_s2.contains("run_command"));
+
+        let s2 = format_agy_failed_tool_error(
+            "run_command",
+            "permission check failed for unsandboxed \"$env:USERPROFILE\\.gemini\"",
+            SystemAccessLevel::Full,
+        )
+        .unwrap();
+        assert!(s2.contains("agy /permissions"));
+        assert!(s2.contains("miniapp_*"));
+
+        let generic = format_agy_failed_tool_error(
+            "read_file",
+            "file not found",
+            SystemAccessLevel::Supervised,
+        )
+        .unwrap();
+        assert!(generic.contains("Antigravity dừng lượt vì công cụ 'read_file' thất bại"));
+        assert!(format_agy_failed_tool_error("   ", "err", SystemAccessLevel::Safe).is_none());
     }
 
     #[test]

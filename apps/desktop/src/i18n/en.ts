@@ -1339,6 +1339,10 @@ export const en: Record<TranslationKey, string> = {
   copyPhoneNumber: "Copy phone number",
   phoneNumberCopied: "Phone number copied",
   lookupPhoneAction: "Look up phone number",
+  phoneNumberTooltip: "Click to look up on Zalo · Right-click: copy normalized number · Ctrl+Right-click: copy exact text",
+  copyDetectedNumberMenu: "Copy number {number}",
+  copyDetectedNumberMenuTitle: "Copy normalized number (hold Ctrl + Right-click on the number to copy exact text)",
+  copiedNumberToast: "Copied {number}",
   sendContactCardModalTitle: "Send contact card",
   sendContactCardSearchPlaceholder: "Search contacts by name or ID...",
   sendContactCardSelfLabel: "My contact card",
@@ -1668,7 +1672,7 @@ export const en: Record<TranslationKey, string> = {
   aiPermTezaT0DescAntigravity:
     "No Teza MCP tools attached. Antigravity chats independently only.",
   aiPermSysS2DescAntigravity:
-    "Enables full Antigravity system tools and auto-approved win_* calls (OS core folders & Teza keys remain blocked).",
+    "Runs Antigravity unsandboxed with --dangerously-skip-permissions (auto-approves all native Windows shell/file tools without prompts). Teza MCP rules (T0–T3) and Mini App install approvals remain enforced — enable only if fully trusted.",
   aiPermAllowedThreadsHintAntigravity:
     "Leave empty to allow all conversations. Add specific chats to restrict where AI can act autonomously.",
   aiObsidianVaultDescAntigravity:
@@ -1951,6 +1955,12 @@ export const en: Record<TranslationKey, string> = {
   aiMiniAppBuilderActiveBadge: "8 Mini App tools enabled",
   aiMiniAppBuilderDesc: "Allows Antigravity and ZeroClaw to read the SDK spec, write Mini App drafts, run security validation, and open Sandbox Previews without enabling S1/S2 system access.",
   aiMiniAppBuilderSafetyNote: "AI can only write inside isolated ai_workspace/miniapps/ and ALWAYS asks 1-click approval before installing or submitting to a group.",
+  aiMiniAppBuilderSaveNowBtn: "Save now",
+  miniAppAiBuilderEnableModalTitle: "Enable AI Mini App Builder?",
+  miniAppAiBuilderEnableModalDesc: "This unlocks 8 Mini App tools (miniapp_get_sdk_spec, validate, preview) on the Teza MCP server inside the isolated ai_workspace/miniapps/ directory. AI always asks 1-click approval before installing or submitting to a group.",
+  miniAppAiBuilderEnableModalConfirm: "Enable & continue",
+  miniAppAiBuilderEnableModalEnabling: "Enabling...",
+  miniAppAiBuilderEnabledToast: "Enabled 8 AI Mini App Builder tools.",
 
   // Teza Mini Apps (Phases 3, 4 & 5)
   miniAppSourceStore: "Teza Store",

@@ -1349,6 +1349,10 @@ export const vi = {
   copyPhoneNumber: "Sao chép số điện thoại",
   phoneNumberCopied: "Đã sao chép số điện thoại",
   lookupPhoneAction: "Tra cứu số điện thoại",
+  phoneNumberTooltip: "Bấm để tra cứu Zalo · Chuột phải: sao chép số · Ctrl+Chuột phải: sao chép nguyên văn",
+  copyDetectedNumberMenu: "Sao chép số {number}",
+  copyDetectedNumberMenuTitle: "Sao chép số đã chuẩn hóa (giữ Ctrl + Chuột phải trên số để sao chép nguyên văn)",
+  copiedNumberToast: "Đã sao chép {number}",
   sendContactCardModalTitle: "Gửi danh thiếp",
   sendContactCardSearchPlaceholder: "Tìm liên hệ theo tên hoặc ID...",
   sendContactCardSelfLabel: "Danh thiếp của tôi",
@@ -1676,7 +1680,7 @@ export const vi = {
   aiPermTezaT0DescAntigravity:
     "Không gắn công cụ Teza MCP nào. Antigravity chỉ trò chuyện độc lập.",
   aiPermSysS2DescAntigravity:
-    "Mở 100% công cụ hệ thống của Antigravity và tự duyệt lệnh win_* trong phạm vi an toàn (vẫn chặn thư mục lõi OS & khóa Teza).",
+    "Chạy Antigravity không hộp cát kèm --dangerously-skip-permissions (tự duyệt toàn bộ lệnh shell/tệp Windows mà không hỏi lại). Các quy tắc Teza MCP (T0–T3) và duyệt cài Mini App vẫn được giữ nguyên — chỉ bật khi tin cậy hoàn toàn.",
   aiPermAllowedThreadsHintAntigravity:
     "Để trống = áp dụng cho tất cả hội thoại. Thêm hội thoại cụ thể để chỉ cho phép AI tự động thao tác trong các đoạn chat đó.",
   aiObsidianVaultDescAntigravity:
@@ -1959,6 +1963,12 @@ export const vi = {
   aiMiniAppBuilderActiveBadge: "Đã bật 8 công cụ Mini App",
   aiMiniAppBuilderDesc: "Cho phép Antigravity và ZeroClaw đọc chuẩn SDK, viết mã nguồn Mini App, kiểm định tự động và mở Sandbox Preview trực tiếp mà không cần mở quyền hệ thống S1/S2.",
   aiMiniAppBuilderSafetyNote: "AI chỉ được ghi tệp bên trong vùng nháp cô lập ai_workspace/miniapps/ và LUÔN hỏi duyệt 1-click trước khi cài đặt hoặc nộp lên nhóm.",
+  aiMiniAppBuilderSaveNowBtn: "Lưu ngay",
+  miniAppAiBuilderEnableModalTitle: "Bật quyền AI xây dựng Mini App?",
+  miniAppAiBuilderEnableModalDesc: "Tính năng này mở 8 công cụ Mini App (miniapp_get_sdk_spec, kiểm định, xem trước) trên Teza MCP trong vùng nháp cô lập ai_workspace/miniapps/. AI luôn hỏi duyệt 1 chạm trước khi cài hoặc nộp Mini App lên nhóm.",
+  miniAppAiBuilderEnableModalConfirm: "Bật quyền & tiếp tục ngay",
+  miniAppAiBuilderEnableModalEnabling: "Đang bật quyền...",
+  miniAppAiBuilderEnabledToast: "Đã bật 8 công cụ AI xây dựng Mini App.",
 
   // Teza Mini Apps (Phases 3, 4 & 5)
   miniAppSourceStore: "Teza Store",

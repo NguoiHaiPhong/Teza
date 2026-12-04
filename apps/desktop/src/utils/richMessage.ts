@@ -308,6 +308,22 @@ export interface TextPhonePart {
   phone?: string;
 }
 
+export interface CopyableNumberMatch {
+  raw: string;
+  normalized: string;
+  start: number;
+  end: number;
+}
+
+export interface TextPhoneOrNumberPart {
+  text: string;
+  phone?: string;
+  copyableNumber?: {
+    raw: string;
+    normalized: string;
+  };
+}
+
 export interface TextLinkOrPhonePart {
   text: string;
   url?: string;
@@ -316,16 +332,17 @@ export interface TextLinkOrPhonePart {
 
 /**
  * Candidate regex for Vietnamese & international phone numbers:
- * - International `+<cc>` (e.g. `+84 912 345 678`, `(+84) 912-345-678`, `+82 10-1234-5678`)
- * - Vietnamese `84...` (`84912345678`, `84 912 345 678`)
- * - Vietnamese `0...` mobile & landline (`0912345678`, `0912 345 678`, `0912.345.678`, `0912-345-678`, `(028) 3822 1234`)
- * - Vietnamese hotlines (`1900 1234`, `1800 1090`, `1900123456`)
+ * - International `+<cc>` (e.g. `+84 912 345 678`, `(+84) 912 - 345 - 678`, `+82 10-1234-5678`)
+ * - Vietnamese `84...` (`84912345678`, `84 912 345 678`, `84 931 - 567 - 555`)
+ * - Vietnamese `0...` mobile & landline (`0912345678`, `0931 567 555`, `0931.567.555`,
+ *   `0931-567-555`, `0931 - 567 - 555`, `(028) 3822 1234`)
+ * - Vietnamese hotlines (`1900 1234`, `1800 - 1090`, `1900123456`)
  *
- * Final validation & boundary filtering (rejecting URLs, dates, timestamps, and >= 12
- * contiguous digit IDs) is enforced by `findPhoneNumbersInText`.
+ * Final validation, VN prefix checks, and separator backtracking (so `"0912 345 678 - 0987 654 321"`
+ * splits into two phones instead of swallowing both) are enforced by `findPhoneNumbersInText`.
  */
 export const PHONE_NUMBER_REGEX =
-  /(?:\(\+[1-9]\d{0,2}\)|\+[1-9]\d{0,2})(?:(?:[ .-]?\(\d{1,4}\))?(?:[ .-]\d{2,4}(?!:)){1,4}|\d{7,13})|84(?:[ .-][1-9]\d{1,3}(?:[ .-]\d{2,4}(?!:)){1,3}|[1-9]\d{7,9})|\(0[1-9]\d{0,2}\)[ .-]?\d{3,4}(?:[ .-]\d{2,4}(?!:)){1,2}|0[1-9]\d{0,2}(?:[ .-]\d{2,4}(?!:)){2,4}|0[1-9]\d{7,9}|1[89]00(?:(?:[ .-]\d{2,4}(?!:)){1,2}|\d{4,6})/g;
+  /(?:\(\+[1-9]\d{0,2}\)|\+[1-9]\d{0,2})(?:(?:[ .-]?\(\d{1,4}\))?(?:(?:\s*-\s*|[ .])\d{2,4}(?![\d:])){1,5}|\d{7,13})|84(?:(?:\s*-\s*|[ .])[1-9]\d{1,3}(?:(?:\s*-\s*|[ .])\d{2,4}(?![\d:])){1,4}|[1-9]\d{7,9})|\(0[2-9]\d{0,2}\)(?:\s*-\s*|[ .])?\d{3,4}(?:(?:\s*-\s*|[ .])\d{2,4}(?![\d:])){1,3}|0[235789]\d{0,2}(?:(?:\s*-\s*|[ .])\d{2,4}(?![\d:])){2,5}|0[235789]\d{7,9}|1[89]00(?:(?:(?:\s*-\s*|[ .])\d{2,4}(?![\d:])){1,2}|\d{4,6})/g;
 
 export function normalizePhoneNumber(raw: string): string {
   const trimmed = (raw || "").trim();
@@ -336,10 +353,7 @@ export function normalizePhoneNumber(raw: string): string {
   return hasLeadingPlus ? `+${digits}` : digits;
 }
 
-function isValidPhoneMatch(text: string, raw: string, start: number, end: number): boolean {
-  if (!raw) return false;
-
-  // Reject matches glued to alphanumeric characters, underscores, slashes, `@`, or numeric prefixes.
+function isValidNumberBoundary(text: string, start: number, end: number): boolean {
   if (start > 0) {
     const prev = text[start - 1];
     if (/[0-9A-Za-z_\p{L}+/@]/u.test(prev)) return false;
@@ -362,6 +376,34 @@ function isValidPhoneMatch(text: string, raw: string, start: number, end: number
     }
   }
 
+  return true;
+}
+
+function isDateLikeSequence(raw: string): boolean {
+  const trimmed = raw.trim();
+  // YYYY-MM-DD / YYYY.MM.DD / YYYY/MM/DD (with optional spaces around `-`)
+  if (/^(?:19|20)\d{2}\s*[-./]\s*(?:0?[1-9]|1[0-2])\s*[-./]\s*(?:0?[1-9]|[12]\d|3[01])$/.test(trimmed)) {
+    return true;
+  }
+  // DD-MM-YYYY / DD.MM.YYYY / DD/MM/YYYY
+  if (/^(?:0?[1-9]|[12]\d|3[01])\s*[-./]\s*(?:0?[1-9]|1[0-2])\s*[-./]\s*(?:19|20)\d{2}$/.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function isIpv4LikeSequence(raw: string): boolean {
+  const trimmed = raw.trim();
+  const parts = trimmed.split(".");
+  if (parts.length !== 4) return false;
+  return parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255);
+}
+
+function isValidPhoneMatch(text: string, raw: string, start: number, end: number): boolean {
+  if (!raw) return false;
+  if (!isValidNumberBoundary(text, start, end)) return false;
+  if (isDateLikeSequence(raw) || isIpv4LikeSequence(raw)) return false;
+
   const normalized = normalizePhoneNumber(raw);
   const hasPlus = normalized.startsWith("+");
   const digits = hasPlus ? normalized.slice(1) : normalized;
@@ -373,9 +415,11 @@ function isValidPhoneMatch(text: string, raw: string, start: number, end: number
 
   if (hasPlus) {
     if (digits.startsWith("84")) {
-      const restLen = digits.length - 2;
-      // `+84` + 8..10 digits (or `+84 (0)` + 8..10 digits)
-      return restLen >= 8 && restLen <= 11;
+      const rest = digits.slice(2);
+      const local = rest.startsWith("0") ? rest.slice(1) : rest;
+      if (/^[35789]\d{8}$/.test(local)) return true;
+      if (/^2\d{8,9}$/.test(local)) return true;
+      return false;
     }
     return digits.length >= 9 && digits.length <= 15;
   }
@@ -385,12 +429,18 @@ function isValidPhoneMatch(text: string, raw: string, start: number, end: number
   }
 
   if (digits.startsWith("84")) {
-    const restLen = digits.length - 2;
-    return restLen >= 8 && restLen <= 10;
+    const local = digits.slice(2);
+    if (/^[35789]\d{8}$/.test(local)) return true;
+    if (/^2\d{8,9}$/.test(local)) return true;
+    return false;
   }
 
   if (digits.startsWith("0")) {
-    return digits.length >= 9 && digits.length <= 11;
+    // Vietnamese mobile numbers: 03x, 05x, 07x, 08x, 09x (exact 10 digits)
+    if (/^0[35789]\d{8}$/.test(digits)) return true;
+    // Vietnamese landlines: 02x (10..11 digits)
+    if (/^02\d{8,9}$/.test(digits)) return true;
+    return false;
   }
 
   return false;
@@ -398,7 +448,8 @@ function isValidPhoneMatch(text: string, raw: string, start: number, end: number
 
 /**
  * Find validated Vietnamese & international phone numbers in plain text.
- * Automatically skips spans inside `http(s)://` URLs.
+ * Automatically skips spans inside `http(s)://` URLs and trims greedy separator tails
+ * so adjacent phones like `"0912 345 678 - 0987 654 321"` are both detected cleanly.
  */
 export function findPhoneNumbersInText(text: string): PhoneNumberMatch[] {
   if (!text) return [];
@@ -410,21 +461,147 @@ export function findPhoneNumbersInText(text: string): PhoneNumberMatch[] {
 
   const matches: PhoneNumberMatch[] = [];
   const re = new RegExp(PHONE_NUMBER_REGEX.source, "g");
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    re.lastIndex = cursor;
+    const m = re.exec(text);
+    if (!m) break;
+
+    const raw = m[0];
+    const start = m.index;
+    const end = start + raw.length;
+    if (urlSpans.some((u) => start < u.end && end > u.start)) {
+      cursor = end;
+      continue;
+    }
+
+    let acceptedRaw: string | null = null;
+    let acceptedEnd = end;
+
+    if (isValidPhoneMatch(text, raw, start, end)) {
+      acceptedRaw = raw;
+    } else {
+      // Backtrack along internal separator boundaries (e.g. "0912 345 678 - 0987 654 321"
+      // where a greedy match swallowed the start of the next phone number).
+      const sepPositions: number[] = [];
+      for (const sep of raw.matchAll(/\s*-\s*|[ .]/g)) {
+        if (typeof sep.index === "number" && sep.index > 0) {
+          sepPositions.push(sep.index);
+        }
+      }
+      for (let i = sepPositions.length - 1; i >= 0; i -= 1) {
+        const prefix = raw.slice(0, sepPositions[i]).trimEnd();
+        const candidateEnd = start + prefix.length;
+        if (prefix && isValidPhoneMatch(text, prefix, start, candidateEnd)) {
+          acceptedRaw = prefix;
+          acceptedEnd = candidateEnd;
+          break;
+        }
+      }
+    }
+
+    if (acceptedRaw) {
+      const normalized = normalizePhoneNumber(acceptedRaw);
+      if (normalized) {
+        matches.push({ raw: acceptedRaw, normalized, start, end: acceptedEnd });
+      }
+      cursor = acceptedEnd;
+    } else {
+      cursor = Math.max(start + 1, end);
+    }
+  }
+  return matches;
+}
+
+const COPYABLE_NUMBER_CANDIDATE_REGEX =
+  /(?:\(\+[1-9]\d{0,2}\)|\+[1-9]\d{0,2}|\d+)(?:(?:\s*-\s*|[ .])\d+(?![\d:]))*/g;
+
+/**
+ * Find copyable numeric sequences (>= 4 digits) in plain text, supporting digits
+ * separated by spaces, hyphens (`-` or ` - `), or dots (e.g. OTPs, bank accounts,
+ * order IDs, CCCDs, amounts), while excluding URLs, dates, times, and IPv4s.
+ */
+export function findCopyableNumbersInText(text: string): CopyableNumberMatch[] {
+  if (!text) return [];
+  const urlSpans: Array<{ start: number; end: number }> = [];
+  for (const m of text.matchAll(/https?:\/\/[^\s<>"']+/gi)) {
+    const s = m.index ?? 0;
+    urlSpans.push({ start: s, end: s + m[0].length });
+  }
+
+  const matches: CopyableNumberMatch[] = [];
+  const re = new RegExp(COPYABLE_NUMBER_CANDIDATE_REGEX.source, "g");
   for (const m of text.matchAll(re)) {
     const raw = m[0];
     const start = m.index ?? 0;
     const end = start + raw.length;
-    if (urlSpans.some((u) => start < u.end && end > u.start)) {
-      continue;
-    }
-    if (!isValidPhoneMatch(text, raw, start, end)) {
-      continue;
-    }
+    if (!raw) continue;
+    if (urlSpans.some((u) => start < u.end && end > u.start)) continue;
+    if (!isValidNumberBoundary(text, start, end)) continue;
+    if (isDateLikeSequence(raw) || isIpv4LikeSequence(raw)) continue;
+
     const normalized = normalizePhoneNumber(raw);
-    if (!normalized) continue;
+    const digits = normalized.startsWith("+") ? normalized.slice(1) : normalized;
+    if (digits.length < 4) continue;
     matches.push({ raw, normalized, start, end });
   }
   return matches;
+}
+
+/**
+ * Split a plain-text (non-URL) segment into plain text, validated phone numbers
+ * (underlined + clickable for Zalo lookup), and copyable numeric sequences (>= 4 digits).
+ */
+export function splitTextPhonesAndCopyableNumbers(text: string): TextPhoneOrNumberPart[] {
+  if (!text) return [];
+  const phoneHits = findPhoneNumbersInText(text);
+  const parts: TextPhoneOrNumberPart[] = [];
+
+  const pushNonPhoneSegment = (segment: string) => {
+    if (!segment) return;
+    const numHits = findCopyableNumbersInText(segment);
+    if (numHits.length === 0) {
+      parts.push({ text: segment });
+      return;
+    }
+    let segCursor = 0;
+    for (const hit of numHits) {
+      if (hit.start > segCursor) {
+        parts.push({ text: segment.slice(segCursor, hit.start) });
+      }
+      parts.push({
+        text: hit.raw,
+        copyableNumber: { raw: hit.raw, normalized: hit.normalized },
+      });
+      segCursor = hit.end;
+    }
+    if (segCursor < segment.length) {
+      parts.push({ text: segment.slice(segCursor) });
+    }
+  };
+
+  if (phoneHits.length === 0) {
+    pushNonPhoneSegment(text);
+    return parts.length > 0 ? parts : [{ text }];
+  }
+
+  let cursor = 0;
+  for (const hit of phoneHits) {
+    if (hit.start > cursor) {
+      pushNonPhoneSegment(text.slice(cursor, hit.start));
+    }
+    parts.push({
+      text: hit.raw,
+      phone: hit.normalized,
+      copyableNumber: { raw: hit.raw, normalized: hit.normalized },
+    });
+    cursor = hit.end;
+  }
+  if (cursor < text.length) {
+    pushNonPhoneSegment(text.slice(cursor));
+  }
+  return parts;
 }
 
 /**
