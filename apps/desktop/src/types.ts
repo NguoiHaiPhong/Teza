@@ -1426,6 +1426,31 @@ export interface MiniAppCreateFromFilesInput {
   targetGroupId?: string | null;
 }
 
+export interface MiniAppForkToDraftInput {
+  source_app_id: string;
+  group_id?: string | null;
+  version?: string | null;
+  draft_id?: string | null;
+  new_app_id?: string | null;
+  new_name?: string | null;
+  new_version?: string | null;
+  overwrite?: boolean;
+}
+
+export interface MiniAppForkDraftResultDto {
+  draftId: string;
+  sourceAppId: string;
+  sourceVersion: string;
+  sourceKind: string;
+  manifestId: string;
+  manifestName: string;
+  manifestVersion: string;
+  manifestIdRewritten: boolean;
+  fileCount: number;
+  totalBytes: number;
+  files: string[];
+}
+
 export interface MiniAppGroupUpdatedEvent {
   group_id: string;
   event: string;

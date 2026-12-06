@@ -190,7 +190,11 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
             last_error TEXT NOT NULL DEFAULT '',
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
-            sent_at_ts INTEGER NOT NULL DEFAULT 0
+            sent_at_ts INTEGER NOT NULL DEFAULT 0,
+            task_kind TEXT NOT NULL DEFAULT 'message',
+            snapshot_attachment INTEGER NOT NULL DEFAULT 0,
+            attachment_source_name TEXT NOT NULL DEFAULT '',
+            last_result TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS main.idx_scheduled_messages_status_send_at
             ON scheduled_messages(status, send_at_ts);
@@ -204,6 +208,7 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
             token_prefix TEXT NOT NULL,
             scopes TEXT NOT NULL,
             allowed_thread_ids_json TEXT NOT NULL DEFAULT '[]',
+            allowed_attachment_roots_json TEXT NOT NULL DEFAULT '[]',
             rate_limit_per_min INTEGER NOT NULL DEFAULT 20,
             enabled INTEGER NOT NULL DEFAULT 1,
             created_at INTEGER NOT NULL,
@@ -495,6 +500,41 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
     ensure_column_on_conn(conn, "hist", "messages", "thumb_url", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column_on_conn(conn, "hist", "messages", "text_styles_json", "TEXT")?;
     ensure_column_on_conn(conn, "hist", "messages", "ttl_ms", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column_on_conn(
+        conn,
+        "main",
+        "scheduled_messages",
+        "task_kind",
+        "TEXT NOT NULL DEFAULT 'message'",
+    )?;
+    ensure_column_on_conn(
+        conn,
+        "main",
+        "scheduled_messages",
+        "snapshot_attachment",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column_on_conn(
+        conn,
+        "main",
+        "scheduled_messages",
+        "attachment_source_name",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column_on_conn(
+        conn,
+        "main",
+        "scheduled_messages",
+        "last_result",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column_on_conn(
+        conn,
+        "main",
+        "api_clients",
+        "allowed_attachment_roots_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS hist.idx_messages_ttl_expiry
             ON messages(ts, ttl_ms)

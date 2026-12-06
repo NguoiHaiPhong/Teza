@@ -492,6 +492,7 @@ pub fn run() {
             commands::miniapps::miniapp_hub_start_challenge,
             commands::miniapps::miniapp_hub_verify_challenge,
             commands::miniapps::miniapp_create_from_files,
+            commands::miniapps::miniapp_fork_to_draft,
             commands::media::pick_image_file,
             commands::chat::quick_messages_list,
             commands::chat::quick_message_create,

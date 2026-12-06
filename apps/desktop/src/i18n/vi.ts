@@ -1852,6 +1852,11 @@ export const vi = {
   miniAppAiBuilderEnableHint: "Hãy bật \"Cho phép AI xây dựng Mini App\" trong Cài đặt AI để AI tự tạo & xem trước Mini App.",
   miniAppAiQuickPromptPersonal: "Hãy gọi miniapp_get_sdk_spec trước, sau đó xây dựng cho tôi 1 Mini App cá nhân gọn đẹp dùng teza-ui.css, kiểm định bằng miniapp_validate_draft và mở xem trước bằng miniapp_preview_draft.",
   miniAppAiQuickPromptGroup: "Hãy gọi miniapp_get_sdk_spec trước, sau đó xây dựng 1 Mini App nhóm dùng Teza.groupDb cho nhóm \"{group}\" (ID: {groupId}), kiểm định 0 lỗi bằng miniapp_validate_draft rồi mở xem trước bằng miniapp_preview_draft.",
+  miniAppEditWithAiBtn: "Sửa với AI",
+  miniAppEditWithAiTitle: "Sao chép mã nguồn Mini App này ra bản nháp để Trợ lý AI chỉnh sửa",
+  miniAppForkedToDraftToast: "Đã tạo bản nháp \"{draftId}\" từ \"{name}\" — hãy nhập yêu cầu sửa cho AI",
+  miniAppAiEditPromptPersonal: "Tôi vừa sao chép Mini App \"{name}\" (id nguồn: {sourceAppId}) sang bản nháp \"{draftId}\" (manifest id: {manifestId} v{version}, tệp: {files}). Hãy dùng miniapp_read_draft_file đọc mã nguồn bản nháp này, chỉnh sửa theo yêu cầu dưới đây, kiểm định 0 lỗi bằng miniapp_validate_draft, mở xem trước bằng miniapp_preview_draft và chỉ cài bằng miniapp_pack_and_install khi tôi xác nhận.\n\nYêu cầu chỉnh sửa của tôi: ",
+  miniAppAiEditPromptGroup: "Tôi vừa sao chép Mini App nhóm \"{name}\" (id nguồn: {sourceAppId}) sang bản nháp \"{draftId}\" (manifest id: {manifestId} v{version}, tệp: {files}) cho nhóm \"{group}\" (ID: {groupId}). Hãy dùng miniapp_read_draft_file đọc mã nguồn bản nháp này, chỉnh sửa theo yêu cầu dưới đây, kiểm định 0 lỗi bằng miniapp_validate_draft, mở xem trước bằng miniapp_preview_draft và chỉ nộp lên nhóm bằng miniapp_submit_to_group khi tôi xác nhận.\n\nYêu cầu chỉnh sửa của tôi: ",
 
   // Mini App Store Scaffold
   miniAppStoreSearchPlaceholder: "Tìm kiếm Mini App trong kho (hỗ trợ tiếng Việt không dấu)...",

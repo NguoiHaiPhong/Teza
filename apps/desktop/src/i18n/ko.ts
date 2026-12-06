@@ -1845,6 +1845,11 @@ export const ko: Record<TranslationKey, string> = {
   miniAppAiBuilderEnableHint: "AI 설정에서 \"AI의 미니 앱 제작 허용\"을 켜면 AI가 미니 앱을 생성하고 미리볼 수 있습니다.",
   miniAppAiQuickPromptPersonal: "먼저 miniapp_get_sdk_spec을 호출한 뒤 teza-ui.css를 사용해 깔끔한 개인 미니 앱을 작성하고, miniapp_validate_draft로 검증 후 miniapp_preview_draft로 미리보기를 열어주세요.",
   miniAppAiQuickPromptGroup: "먼저 miniapp_get_sdk_spec을 호출한 뒤 그룹 \"{group}\"(ID: {groupId})용 Teza.groupDb 협업 미니 앱을 작성하고, miniapp_validate_draft로 오류 0건을 확인한 뒤 miniapp_preview_draft로 미리보기를 열어주세요.",
+  miniAppEditWithAiBtn: "AI로 수정",
+  miniAppEditWithAiTitle: "이 미니 앱 소스를 초안으로 복사해 AI가 수정할 수 있게 합니다",
+  miniAppForkedToDraftToast: "\"{name}\"을(를) 초안 \"{draftId}\"(으)로 복사했습니다 — AI에게 수정 사항을 입력하세요",
+  miniAppAiEditPromptPersonal: "미니 앱 \"{name}\"(원본 ID: {sourceAppId})을(를) 초안 \"{draftId}\"(manifest id: {manifestId} v{version}, 파일: {files})로 복사했습니다. miniapp_read_draft_file로 초안 코드를 읽고 아래 요청대로 수정한 뒤, miniapp_validate_draft로 오류 0건을 확인하고 miniapp_preview_draft로 미리보기를 열어주세요. 제가 승인한 후에만 miniapp_pack_and_install로 설치해주세요.\n\n수정 요청 사항: ",
+  miniAppAiEditPromptGroup: "그룹 미니 앱 \"{name}\"(원본 ID: {sourceAppId})을(를) 그룹 \"{group}\"(ID: {groupId})용 초안 \"{draftId}\"(manifest id: {manifestId} v{version}, 파일: {files})로 복사했습니다. miniapp_read_draft_file로 초안 코드를 읽고 아래 요청대로 수정한 뒤, miniapp_validate_draft로 오류 0건을 확인하고 miniapp_preview_draft로 미리보기를 열어주세요. 제가 승인한 후에만 miniapp_submit_to_group으로 제출해주세요.\n\n수정 요청 사항: ",
 
   // Mini App Store Scaffold
   miniAppStoreSearchPlaceholder: "스토어에서 미니 앱 검색...",

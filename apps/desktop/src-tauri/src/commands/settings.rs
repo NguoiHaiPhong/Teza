@@ -825,11 +825,19 @@ pub(crate) async fn local_api_create_client(
     name: String,
     scopes: Vec<String>,
     allowed_thread_ids: Vec<String>,
+    allowed_attachment_roots: Option<Vec<String>>,
     rate_limit_per_min: u32,
 ) -> Result<CreatedApiClientDto, String> {
     let store = state.store.lock().await;
+    let roots = allowed_attachment_roots.unwrap_or_default();
     store
-        .create_api_client(&name, &scopes, &allowed_thread_ids, rate_limit_per_min)
+        .create_api_client_with_attachment_roots(
+            &name,
+            &scopes,
+            &allowed_thread_ids,
+            &roots,
+            rate_limit_per_min,
+        )
         .map_err(|e| e.to_string())
 }
 
@@ -840,15 +848,17 @@ pub(crate) async fn local_api_update_client(
     enabled: Option<bool>,
     scopes: Option<Vec<String>>,
     allowed_thread_ids: Option<Vec<String>>,
+    allowed_attachment_roots: Option<Vec<String>>,
     rate_limit_per_min: Option<u32>,
 ) -> Result<Option<ApiClientDto>, String> {
     let store = state.store.lock().await;
     store
-        .update_api_client(
+        .update_api_client_with_attachment_roots(
             &id,
             enabled,
             scopes.as_deref(),
             allowed_thread_ids.as_deref(),
+            allowed_attachment_roots.as_deref(),
             rate_limit_per_min,
         )
         .map_err(|e| e.to_string())

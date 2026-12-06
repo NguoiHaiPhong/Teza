@@ -166,8 +166,10 @@ struct ApiScheduledMessageDto {
     thread_id: String,
     thread_title: String,
     thread_kind: String,
+    task_kind: String,
     text: String,
     has_attachment: bool,
+    snapshot_attachment: bool,
     send_at_ts: i64,
     next_attempt_ts: Option<i64>,
     recurrence: String,
@@ -176,6 +178,7 @@ struct ApiScheduledMessageDto {
     status: String,
     retry_count: u32,
     last_error: String,
+    last_result: String,
     created_at: i64,
     updated_at: i64,
     sent_at_ts: i64,
@@ -188,8 +191,10 @@ impl From<ScheduledMessageDto> for ApiScheduledMessageDto {
             thread_id: item.thread_id,
             thread_title: item.thread_title,
             thread_kind: item.thread_kind,
+            task_kind: item.task_kind,
             text: item.text,
             has_attachment: !item.attachment_path.trim().is_empty(),
+            snapshot_attachment: item.snapshot_attachment,
             send_at_ts: item.send_at_ts,
             next_attempt_ts: item.next_attempt_ts,
             recurrence: item.recurrence,
@@ -198,6 +203,7 @@ impl From<ScheduledMessageDto> for ApiScheduledMessageDto {
             status: item.status,
             retry_count: item.retry_count,
             last_error: item.last_error,
+            last_result: item.last_result,
             created_at: item.created_at,
             updated_at: item.updated_at,
             sent_at_ts: item.sent_at_ts,
@@ -777,8 +783,14 @@ impl LocalApiManager {
         scheduler: SchedulerHandle,
     ) {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let teza_data_root = self
+            .config_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         let ctx = Arc::new(ServerContext {
             bound_port: actual_addr.port(),
+            teza_data_root,
             config: self.config.clone(),
             rate_limiter: self.rate_limiter.clone(),
             in_flight_idempotency: self.in_flight_idempotency.clone(),
@@ -904,6 +916,7 @@ impl LocalApiManager {
 
 struct ServerContext {
     bound_port: u16,
+    teza_data_root: PathBuf,
     config: Arc<Mutex<LocalApiConfig>>,
     rate_limiter: Arc<Mutex<RateLimiterState>>,
     in_flight_idempotency: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
@@ -1570,9 +1583,19 @@ async fn route_and_handle_request(req: &HttpRequest, ctx: &ServerContext) -> Htt
         ("GET", "/v1/health") => handle_health(req, &client, ctx).await,
         ("GET", "/v1/threads") => handle_list_threads(req, &client, ctx).await,
         ("GET", "/v1/schedules") => handle_list_schedules(req, &client, ctx).await,
-        ("POST", "/v1/messages/send") => handle_send_message(req, &client, ctx).await,
+        ("POST", "/v1/messages/send") | ("POST", "/v1/messages/send-file") => {
+            handle_send_message(req, &client, ctx).await
+        }
         ("POST", "/v1/messages/schedule") => handle_schedule_message(req, &client, ctx).await,
-        (_, "/v1/health" | "/v1/threads" | "/v1/schedules" | "/v1/messages/send" | "/v1/messages/schedule") => {
+        (
+            _,
+            "/v1/health"
+            | "/v1/threads"
+            | "/v1/schedules"
+            | "/v1/messages/send"
+            | "/v1/messages/send-file"
+            | "/v1/messages/schedule",
+        ) => {
             record_audit(
                 ctx,
                 &client.id,
@@ -2137,9 +2160,20 @@ struct SendMessageRequestBody {
     thread_id: String,
     #[serde(default)]
     kind: Option<String>,
+    #[serde(default)]
     text: String,
     #[serde(default)]
+    attachment_path: Option<String>,
+    #[serde(default)]
     idempotency_key: Option<String>,
+}
+
+fn classify_attachment_validation_error(err: &str) -> (u16, &'static str) {
+    if err.contains("allowed_attachment_roots") || err.contains("bảo vệ") {
+        (403, "forbidden_attachment_path")
+    } else {
+        (400, "invalid_attachment_path")
+    }
 }
 
 async fn handle_send_message(
@@ -2229,8 +2263,14 @@ async fn handle_send_message(
     }
 
     let trimmed_text = body.text.trim();
+    let raw_attachment = body
+        .attachment_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let char_count = trimmed_text.chars().count();
-    if trimmed_text.is_empty() || char_count > MAX_MESSAGE_TEXT_CHARS {
+    if (trimmed_text.is_empty() && raw_attachment.is_none()) || char_count > MAX_MESSAGE_TEXT_CHARS
+    {
         record_audit(
             ctx,
             &client.id,
@@ -2240,16 +2280,45 @@ async fn handle_send_message(
             thread_id,
             400,
             "invalid_text",
-            "Message text must be 1..=4000 characters",
+            "Message requires non-empty text (<= 4000 chars) or attachment_path",
             now_ms,
         )
         .await;
         return HttpResponse::error(
             400,
             "invalid_text",
-            "Message text must be non-empty and <= 4000 characters",
+            "Message requires non-empty text (<= 4000 characters) or attachment_path",
         );
     }
+
+    let resolved_attachment = if let Some(att_raw) = raw_attachment {
+        match crate::mcp_bridge::validate_local_api_attachment_path(
+            att_raw,
+            &client.allowed_attachment_roots,
+            &ctx.teza_data_root,
+        ) {
+            Ok((path, _size)) => Some(path),
+            Err(msg) => {
+                let (status, code) = classify_attachment_validation_error(&msg);
+                record_audit(
+                    ctx,
+                    &client.id,
+                    &client.name,
+                    &req.method,
+                    &req.path,
+                    thread_id,
+                    status,
+                    code,
+                    &msg,
+                    now_ms,
+                )
+                .await;
+                return HttpResponse::error(status, code, &msg);
+            }
+        }
+    } else {
+        None
+    };
 
     let explicit_kind = match body.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => match parse_explicit_thread_kind(raw) {
@@ -2303,6 +2372,7 @@ async fn handle_send_message(
             "thread_id": thread_id,
             "kind": explicit_kind.map(thread_kind_str),
             "text": trimmed_text,
+            "attachment_path": resolved_attachment.as_ref().map(|p| p.to_string_lossy().into_owned()),
         })
         .to_string()
         .as_bytes(),
@@ -2456,7 +2526,14 @@ async fn handle_send_message(
         }
     }
 
-    match messaging::send_text(&sess_snapshot, thread_id, kind, trimmed_text).await {
+    let send_res = if let Some(ref att_path) = resolved_attachment {
+        messaging::send_attachment_file(&sess_snapshot, thread_id, kind, att_path, trimmed_text)
+            .await
+    } else {
+        messaging::send_text(&sess_snapshot, thread_id, kind, trimmed_text).await
+    };
+
+    match send_res {
         Ok(msg) => {
             // #6: Re-check that the active account UID has not changed mid-send before
             // mutating `store_arc` or emitting `core://message-new`.
@@ -2477,6 +2554,8 @@ async fn handle_send_message(
                 "ok": true,
                 "msg_id": msg.msg_id,
                 "thread_id": msg.thread_id,
+                "msg_type": msg.msg_type,
+                "attachment_name": msg.attachment_name,
                 "ts": msg.ts,
             });
             let resp_body = resp_val.to_string();
@@ -2512,6 +2591,42 @@ async fn handle_send_message(
 
             ctx.sink.emit_json("core://message-new", &msg);
             ctx.sink.emit_json("core://threads-updated", &());
+
+            // Non-image Zalo `chat.file` (`asyncfile/msg`) strips `desc`; dispatch companion caption separately.
+            if resolved_attachment.is_some()
+                && msg.msg_type == "chat.file"
+                && !trimmed_text.is_empty()
+            {
+                if let Ok(caption_msg) =
+                    messaging::send_text(&sess_snapshot, thread_id, kind, trimmed_text).await
+                {
+                    let still_same_cap = {
+                        let sess = ctx.sess_arc.lock().await;
+                        sess.is_authenticated() && sess.profile.uid == expected_uid
+                    };
+                    if still_same_cap {
+                        {
+                            let mut store = ctx.store_arc.lock().await;
+                            let _ = store.upsert_message(&caption_msg);
+                            let cap_preview =
+                                format_thread_preview(&caption_msg.text, true, "", false);
+                            let _ = store.update_thread_preview_with_fallback_kind_and_meta(
+                                &caption_msg.thread_id,
+                                &cap_preview,
+                                caption_msg.ts,
+                                false,
+                                true,
+                                Some(kind),
+                                None,
+                                None,
+                            );
+                        }
+                        ctx.sink.emit_json("core://message-new", &caption_msg);
+                        ctx.sink.emit_json("core://threads-updated", &());
+                    }
+                }
+            }
+
             record_audit(
                 ctx,
                 &client.id,
@@ -2574,12 +2689,20 @@ async fn handle_send_message(
 
 #[derive(Debug, Deserialize)]
 struct ScheduleMessageRequestBody {
+    #[serde(default)]
     thread_id: String,
     #[serde(default)]
     kind: Option<String>,
     #[serde(default)]
     thread_title: Option<String>,
+    #[serde(default)]
+    task_kind: Option<String>,
+    #[serde(default)]
     text: String,
+    #[serde(default)]
+    attachment_path: Option<String>,
+    #[serde(default)]
+    snapshot_attachment: bool,
     send_at_ts: i64,
     #[serde(default)]
     recurrence: Option<String>,
@@ -2660,8 +2783,40 @@ async fn handle_schedule_message(
         }
     };
 
+    let task_kind = match body
+        .task_kind
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+    {
+        None => "message".to_string(),
+        Some(ref s) if s.is_empty() => "message".to_string(),
+        Some(s) if matches!(s.as_str(), "message" | "ai_prompt") => s,
+        Some(_) => {
+            record_audit(
+                ctx,
+                &client.id,
+                &client.name,
+                &req.method,
+                &req.path,
+                "",
+                400,
+                "invalid_task_kind",
+                "task_kind must be message or ai_prompt",
+                now_ms,
+            )
+            .await;
+            return HttpResponse::error(
+                400,
+                "invalid_task_kind",
+                "Invalid task_kind (expected message or ai_prompt)",
+            );
+        }
+    };
+
     let thread_id = body.thread_id.trim();
-    if thread_id.is_empty() || thread_id.chars().count() > MAX_THREAD_ID_CHARS {
+    if (task_kind == "message" && thread_id.is_empty())
+        || thread_id.chars().count() > MAX_THREAD_ID_CHARS
+    {
         record_audit(
             ctx,
             &client.id,
@@ -2671,7 +2826,7 @@ async fn handle_schedule_message(
             thread_id,
             400,
             "invalid_thread_id",
-            "thread_id must be non-empty and <= 128 characters",
+            "thread_id must be non-empty (for message) and <= 128 characters",
             now_ms,
         )
         .await;
@@ -2682,7 +2837,7 @@ async fn handle_schedule_message(
         );
     }
 
-    if !is_thread_allowed(client, thread_id) {
+    if !thread_id.is_empty() && !is_thread_allowed(client, thread_id) {
         record_audit(
             ctx,
             &client.id,
@@ -2704,7 +2859,18 @@ async fn handle_schedule_message(
     }
 
     let trimmed_text = body.text.trim();
-    if trimmed_text.is_empty() || trimmed_text.chars().count() > MAX_MESSAGE_TEXT_CHARS {
+    let raw_attachment = body
+        .attachment_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let text_chars = trimmed_text.chars().count();
+    let content_invalid = if task_kind == "ai_prompt" {
+        trimmed_text.is_empty() || text_chars > MAX_MESSAGE_TEXT_CHARS
+    } else {
+        (trimmed_text.is_empty() && raw_attachment.is_none()) || text_chars > MAX_MESSAGE_TEXT_CHARS
+    };
+    if content_invalid {
         record_audit(
             ctx,
             &client.id,
@@ -2714,16 +2880,45 @@ async fn handle_schedule_message(
             thread_id,
             400,
             "invalid_text",
-            "Message text must be 1..=4000 characters",
+            "Schedule requires non-empty text (<= 4000 chars) or attachment_path",
             now_ms,
         )
         .await;
         return HttpResponse::error(
             400,
             "invalid_text",
-            "Message text must be non-empty and <= 4000 characters",
+            "Schedule requires non-empty text (<= 4000 characters) or attachment_path",
         );
     }
+
+    let resolved_attachment = if let Some(att_raw) = raw_attachment {
+        match crate::mcp_bridge::validate_local_api_attachment_path(
+            att_raw,
+            &client.allowed_attachment_roots,
+            &ctx.teza_data_root,
+        ) {
+            Ok((path, _size)) => Some(path),
+            Err(msg) => {
+                let (status, code) = classify_attachment_validation_error(&msg);
+                record_audit(
+                    ctx,
+                    &client.id,
+                    &client.name,
+                    &req.method,
+                    &req.path,
+                    thread_id,
+                    status,
+                    code,
+                    &msg,
+                    now_ms,
+                )
+                .await;
+                return HttpResponse::error(status, code, &msg);
+            }
+        }
+    } else {
+        None
+    };
 
     // #10: Reject past timestamps (<= now_ms) and timestamps > 5 years in the future.
     let normalized_send_at_ts = normalize_ts_ms(body.send_at_ts);
@@ -2756,7 +2951,14 @@ async fn handle_schedule_message(
     {
         None => "once".to_string(),
         Some(ref s) if s.is_empty() => "once".to_string(),
-        Some(s) if matches!(s.as_str(), "once" | "daily" | "weekly" | "monthly") => s,
+        Some(s)
+            if matches!(
+                s.as_str(),
+                "once" | "daily" | "weekdays" | "weekly" | "monthly"
+            ) =>
+        {
+            s
+        }
         Some(_) => {
             record_audit(
                 ctx,
@@ -2767,14 +2969,14 @@ async fn handle_schedule_message(
                 thread_id,
                 400,
                 "invalid_recurrence",
-                "recurrence must be once, daily, weekly, or monthly",
+                "recurrence must be once, daily, weekdays, weekly, or monthly",
                 now_ms,
             )
             .await;
             return HttpResponse::error(
                 400,
                 "invalid_recurrence",
-                "Invalid recurrence (expected once, daily, weekly, or monthly)",
+                "Invalid recurrence (expected once, daily, weekdays, weekly, or monthly)",
             );
         }
     };
@@ -2863,13 +3065,17 @@ async fn handle_schedule_message(
         .map(ToString::to_string);
     let effective_grace_secs = body.misfire_grace_secs.unwrap_or(600).max(0);
 
+    let snapshot_attachment = resolved_attachment.is_some() && body.snapshot_attachment;
     let request_hash = sha256_hex(
         serde_json::json!({
             "op": "schedule",
+            "task_kind": &task_kind,
             "thread_id": thread_id,
             "kind": explicit_kind.map(thread_kind_str),
             "thread_title": explicit_title.as_deref(),
             "text": trimmed_text,
+            "attachment_path": resolved_attachment.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "snapshot_attachment": snapshot_attachment,
             "send_at_ts": normalized_send_at_ts,
             "recurrence": &recurrence,
             "misfire_policy": &misfire_policy,
@@ -2952,6 +3158,49 @@ async fn handle_schedule_message(
         None
     };
 
+    let (effective_attachment_path, attachment_source_name, created_snapshot_path) =
+        if let Some(ref resolved_path) = resolved_attachment {
+            if snapshot_attachment {
+                match crate::scheduler::create_attachment_snapshot(
+                    &ctx.teza_data_root,
+                    resolved_path,
+                )
+                .await
+                {
+                    Ok((snap_path, orig_name)) => (
+                        snap_path.to_string_lossy().into_owned(),
+                        orig_name,
+                        Some(snap_path),
+                    ),
+                    Err(err) => {
+                        record_audit(
+                            ctx,
+                            &client.id,
+                            &client.name,
+                            &req.method,
+                            &req.path,
+                            thread_id,
+                            500,
+                            "snapshot_error",
+                            &err,
+                            now_ms,
+                        )
+                        .await;
+                        return HttpResponse::error(500, "snapshot_error", &err);
+                    }
+                }
+            } else {
+                let orig_name = resolved_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                (resolved_path.to_string_lossy().into_owned(), orig_name, None)
+            }
+        } else {
+            (String::new(), String::new(), None)
+        };
+
     let created = {
         let store = ctx.store_arc.lock().await;
         // #67b: Rely on `create_scheduled_message`'s built-in `lookup_thread_title_and_kind`
@@ -2962,8 +3211,11 @@ async fn handle_schedule_message(
             thread_kind: explicit_kind
                 .map(|k| thread_kind_str(k).to_string())
                 .unwrap_or_default(),
+            task_kind,
             text: trimmed_text.to_string(),
-            attachment_path: String::new(),
+            attachment_path: effective_attachment_path,
+            snapshot_attachment,
+            attachment_source_name,
             send_at_ts: normalized_send_at_ts,
             recurrence,
             misfire_policy,
@@ -2997,6 +3249,12 @@ async fn handle_schedule_message(
             Err(err) => Err(err),
         }
     };
+
+    if created.is_err() {
+        if let Some(snap) = created_snapshot_path {
+            let _ = tokio::fs::remove_file(snap).await;
+        }
+    }
 
     match created {
         Ok((sched, resp_body)) => {
@@ -3940,6 +4198,7 @@ mod tests {
                             recurrence: "once".into(),
                             misfire_policy: "send_on_resume".into(),
                             misfire_grace_secs: 600,
+                            ..Default::default()
                         })
                         .unwrap();
                 }
@@ -3954,6 +4213,7 @@ mod tests {
                         recurrence: "once".into(),
                         misfire_policy: "send_on_resume".into(),
                         misfire_grace_secs: 600,
+                        ..Default::default()
                     })
                     .unwrap();
 
@@ -4124,6 +4384,177 @@ mod tests {
                 MAX_AUDIT_PATH_CHARS,
                 "logged audit path must be truncated to {MAX_AUDIT_PATH_CHARS} chars"
             );
+        });
+    }
+
+    #[test]
+    fn local_api_attachment_roots_schedule_weekdays_snapshot_and_ai_prompt() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let env = setup_test_env().await;
+            let port = env.bound_addr.port();
+
+            // Authenticate dummy session so /v1/messages/schedule and /v1/messages/send proceed past auth check.
+            set_test_authenticated(&env.sess_arc, true).await;
+
+            // Place user report folders OUTSIDE `env.dir` (`teza_data_root`) because `is_path_forbidden`
+            // strictly blocks reading inside Teza's private data directory even if added to allowed roots.
+            let external_root = std::env::temp_dir().join(format!(
+                "teza-local-api-ext-{}-{}",
+                std::process::id(),
+                TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&external_root);
+            let allowed_dir = external_root.join("reports_allowed");
+            let outside_dir = external_root.join("outside_secret");
+            std::fs::create_dir_all(&allowed_dir).unwrap();
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            let report_file = allowed_dir.join("daily_report.xlsx");
+            let secret_file = outside_dir.join("secret.txt");
+            let private_teza_file = env.dir.join("private_probe.txt");
+            std::fs::write(&report_file, b"PK\x03\x04fake-xlsx-content").unwrap();
+            std::fs::write(&secret_file, b"top-secret").unwrap();
+            std::fs::write(&private_teza_file, b"teza-internal").unwrap();
+
+            let (no_roots_token, with_roots_token) = {
+                let store = env.store_arc.lock().await;
+                let c1 = store
+                    .create_api_client("No Roots Bot", &["send".into(), "schedule".into()], &[], 60)
+                    .unwrap();
+                let c2 = store
+                    .create_api_client_with_attachment_roots(
+                        "Report Bot",
+                        &["send".into(), "schedule".into()],
+                        &["grp_ops".into()],
+                        &[allowed_dir.to_string_lossy().into_owned()],
+                        60,
+                    )
+                    .unwrap();
+                (c1.raw_token, c2.raw_token)
+            };
+
+            let future_ts = now_epoch_ms() + 3_600_000;
+
+            // 1. Client without allowed_attachment_roots MUST get 403 forbidden_attachment_path.
+            let body_no_root = serde_json::json!({
+                "thread_id": "grp_ops",
+                "text": "Gửi báo cáo",
+                "attachment_path": report_file.to_string_lossy(),
+                "send_at_ts": future_ts,
+            })
+            .to_string();
+            let (st1, _, resp1) = send_raw_http(
+                env.bound_addr,
+                &format!(
+                    "POST /v1/messages/schedule HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {no_roots_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_no_root}",
+                    body_no_root.len()
+                ),
+            )
+            .await;
+            assert_eq!(st1, 403, "body={resp1}");
+            assert!(resp1.contains("forbidden_attachment_path"), "body={resp1}");
+
+            // 2. Client with allowed_attachment_roots requesting outside file MUST get 403.
+            let body_outside = serde_json::json!({
+                "thread_id": "grp_ops",
+                "attachment_path": secret_file.to_string_lossy(),
+            })
+            .to_string();
+            let (st2, _, resp2) = send_raw_http(
+                env.bound_addr,
+                &format!(
+                    "POST /v1/messages/send-file HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {with_roots_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_outside}",
+                    body_outside.len()
+                ),
+            )
+            .await;
+            assert_eq!(st2, 403, "body={resp2}");
+            assert!(resp2.contains("forbidden_attachment_path"), "body={resp2}");
+
+            // 3. Valid schedule with weekdays + attachment inside allowed root + snapshot_attachment = true.
+            let body_ok = serde_json::json!({
+                "thread_id": "grp_ops",
+                "text": "Báo cáo sáng T2-T6",
+                "attachment_path": report_file.to_string_lossy(),
+                "snapshot_attachment": true,
+                "send_at_ts": future_ts,
+                "recurrence": "weekdays",
+            })
+            .to_string();
+            let (st3, _, resp3) = send_raw_http(
+                env.bound_addr,
+                &format!(
+                    "POST /v1/messages/schedule HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {with_roots_token}\r\nIdempotency-Key: wk-snap-1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_ok}",
+                    body_ok.len()
+                ),
+            )
+            .await;
+            assert_eq!(st3, 200, "body={resp3}");
+            let j3: serde_json::Value = serde_json::from_str(&resp3).unwrap();
+            assert_eq!(j3["schedule"]["recurrence"], "weekdays");
+            assert_eq!(j3["schedule"]["has_attachment"], true);
+            assert_eq!(j3["schedule"]["snapshot_attachment"], true);
+            assert!(!resp3.contains("daily_report.xlsx"), "must redact path: {resp3}");
+
+            // Verify snapshot file physically exists under scheduled_snapshots and survives deleting original.
+            let stored = {
+                let store = env.store_arc.lock().await;
+                store
+                    .get_scheduled_message(j3["schedule"]["id"].as_str().unwrap())
+                    .unwrap()
+                    .unwrap()
+            };
+            assert!(stored.snapshot_attachment);
+            assert_eq!(stored.attachment_source_name, "daily_report.xlsx");
+            assert!(std::path::Path::new(&stored.attachment_path).is_file());
+            assert_ne!(
+                std::path::PathBuf::from(&stored.attachment_path),
+                report_file
+            );
+
+            // 4. Valid AI prompt schedule via Local API.
+            let body_ai = serde_json::json!({
+                "task_kind": "ai_prompt",
+                "thread_id": "grp_ops",
+                "text": "Đọc báo cáo và gửi tóm tắt",
+                "send_at_ts": future_ts + 60_000,
+                "recurrence": "weekdays",
+            })
+            .to_string();
+            let (st4, _, resp4) = send_raw_http(
+                env.bound_addr,
+                &format!(
+                    "POST /v1/messages/schedule HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {with_roots_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_ai}",
+                    body_ai.len()
+                ),
+            )
+            .await;
+            assert_eq!(st4, 200, "body={resp4}");
+            let j4: serde_json::Value = serde_json::from_str(&resp4).unwrap();
+            assert_eq!(j4["schedule"]["task_kind"], "ai_prompt");
+            assert_eq!(j4["schedule"]["recurrence"], "weekdays");
+
+            // 5. Defense-in-depth: even if someone adds teza_data_root, reading inside teza_data_root MUST fail 403.
+            let body_private = serde_json::json!({
+                "thread_id": "grp_ops",
+                "attachment_path": private_teza_file.to_string_lossy(),
+            })
+            .to_string();
+            let (st5, _, resp5) = send_raw_http(
+                env.bound_addr,
+                &format!(
+                    "POST /v1/messages/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {with_roots_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_private}",
+                    body_private.len()
+                ),
+            )
+            .await;
+            assert_eq!(st5, 403, "body={resp5}");
+            assert!(resp5.contains("forbidden_attachment_path"), "body={resp5}");
+
+            let _ = std::fs::remove_dir_all(&external_root);
         });
     }
 }

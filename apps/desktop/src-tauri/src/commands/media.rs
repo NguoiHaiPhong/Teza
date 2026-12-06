@@ -3201,11 +3201,13 @@ pub(crate) async fn raw_attachment_stage_chunk(
         return Err("Thiếu mã phiên tải tệp tạm".into());
     }
     let trimmed = chunk_base64.trim();
-    let max_b64_len = (messaging::MAX_ATTACHMENT_BYTES as usize)
+    // Guard per-IPC chunk size (16 MiB) while allowing unlimited total staged file size on disk.
+    const RAW_STAGE_CHUNK_MAX_BYTES: usize = 16 * 1024 * 1024;
+    let max_b64_len = RAW_STAGE_CHUNK_MAX_BYTES
         .div_ceil(3)
         .saturating_mul(4);
     if trimmed.len() > max_b64_len {
-        return Err("Phần dữ liệu tệp vượt quá giới hạn kích thước cho phép".into());
+        return Err("Phần dữ liệu tệp trong một lần ghi vượt quá 16 MiB".into());
     }
     let chunk = B64_STANDARD
         .decode(trimmed)
@@ -3223,12 +3225,9 @@ pub(crate) async fn raw_attachment_stage_chunk(
     };
 
     let chunk_len = chunk.len() as u64;
-    let projected = current_bytes
+    let _ = current_bytes
         .checked_add(chunk_len)
-        .ok_or_else(|| "Kích thước tệp vượt quá giới hạn cho phép".to_string())?;
-    if projected > messaging::MAX_ATTACHMENT_BYTES {
-        return Err("Tệp vượt quá giới hạn kích thước cho phép".into());
-    }
+        .ok_or_else(|| "Kích thước tệp vượt quá giới hạn u64".to_string())?;
 
     if chunk.is_empty() {
         return Ok(current_bytes);
@@ -3248,7 +3247,7 @@ pub(crate) async fn raw_attachment_stage_chunk(
         .map_err(|e| format!("Không đồng bộ được dữ liệu tệp tạm: {e}"))?;
     drop(file);
 
-    let (updated_total, overflow_path) = {
+    let updated_total = {
         let mut map = state
             .staged_raw_uploads
             .lock()
@@ -3257,19 +3256,9 @@ pub(crate) async fn raw_attachment_stage_chunk(
             return Err("Phiên tải tệp tạm đã kết thúc hoặc bị hủy".into());
         };
         let next = entry.bytes_written.saturating_add(chunk_len);
-        if next > messaging::MAX_ATTACHMENT_BYTES {
-            let removed = map.remove(clean_id).map(|s| s.path);
-            (0, removed)
-        } else {
-            entry.bytes_written = next;
-            (next, None)
-        }
+        entry.bytes_written = next;
+        next
     };
-
-    if let Some(path) = overflow_path {
-        let _ = tokio::fs::remove_file(path).await;
-        return Err("Tệp vượt quá giới hạn kích thước cho phép".into());
-    }
 
     Ok(updated_total)
 }
@@ -4947,8 +4936,8 @@ mod tests {
             enable_new_endpoint_upload_photo: true,
             time_undomsg_secs: 86_400,
         });
-        assert_eq!(dto.max_size_mb, 1024);
-        assert_eq!(dto.max_bytes, 1024 * 1024 * 1024);
+        assert_eq!(dto.max_size_mb, 2048);
+        assert_eq!(dto.max_bytes, 2048 * 1024 * 1024);
         assert_eq!(dto.chunk_size_bytes, 64_000);
         assert_eq!(dto.max_file, 10);
         assert_eq!(dto.restricted_ext, vec!["exe", "bat"]);

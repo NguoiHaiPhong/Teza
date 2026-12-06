@@ -470,6 +470,16 @@ const TOOL_LABELS: Readonly<Record<string, Record<UiLanguage, string>>> = {
     en: "Read Mini App SDK spec",
     ko: "미니 앱 SDK 명세 읽기",
   },
+  miniapp_list_installed: {
+    vi: "Liệt kê Mini App đã cài & dựng sẵn",
+    en: "List installed & built-in Mini Apps",
+    ko: "설치된 및 기본 미니 앱 목록 조회",
+  },
+  miniapp_fork_to_draft: {
+    vi: "Sao chép Mini App ra bản nháp để sửa",
+    en: "Fork Mini App to draft",
+    ko: "미니 앱을 초안으로 복사",
+  },
   miniapp_list_drafts: {
     vi: "Liệt kê bản nháp Mini App",
     en: "List Mini App drafts",

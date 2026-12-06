@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Underline, Undo2, Upload, Users, X, Zap } from "lucide-react";
-import { bridge, isTauri, MAX_ATTACHMENT_BYTES } from "../bridge";
+import { bridge, isTauri } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
 import type {
   DraftTranslateEngine,
@@ -631,19 +631,12 @@ export function Composer({
   const prevReplyIdRef = useRef<string | null>(replyTo?.msg_id ?? null);
   const prevFocusSignalRef = useRef<number>(focusSignal);
 
-  // Gói 3: Dynamic file upload limits & per-thread active uploads
+  // Gói 3: Dynamic file upload limits & per-thread active uploads (no local file size ceiling)
   const effectiveLimits = useMemo(
     () => normalizeShareFileLimits(shareFileLimits),
     [shareFileLimits],
   );
-  const rawFileLimits = useMemo<ShareFileLimitsDto>(() => {
-    const maxMb = Math.min(effectiveLimits.max_size_mb, MAX_ATTACHMENT_BYTES / (1024 * 1024));
-    return {
-      ...effectiveLimits,
-      max_size_mb: maxMb,
-      max_bytes: maxMb * 1024 * 1024,
-    };
-  }, [effectiveLimits]);
+  const rawFileLimits = effectiveLimits;
   const baseThreadId = threadKey?.split(":thread:")[0] ?? threadKey;
   const baseThreadIdRef = useRef(baseThreadId);
   baseThreadIdRef.current = baseThreadId;

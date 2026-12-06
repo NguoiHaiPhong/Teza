@@ -16,12 +16,13 @@ import {
   Repeat,
   Search,
   Send,
+  Sparkles,
   Trash2,
   User,
   Users,
   X,
 } from "lucide-react";
-import { bridge, isTauri, MAX_ATTACHMENT_BYTES } from "../bridge";
+import { bridge, isTauri } from "../bridge";
 import { useI18n } from "../i18n";
 import type { AttachmentMeta, ThreadDto, ThreadKind } from "../types";
 import { filterThreadsBySearchQuery, isImeComposingEvent } from "../utils/searchNormalize";
@@ -40,6 +41,7 @@ import {
   type CreateScheduledMessageInput,
   type ScheduleMisfirePolicy,
   type ScheduleRecurrence,
+  type ScheduleTaskKind,
   type ScheduledMessageDto,
   type UpdateScheduledMessageInput,
 } from "../utils/automationHelpers";
@@ -76,6 +78,7 @@ type ScheduleFilterTab = "pending" | "sent" | "attention" | "all";
 const RECURRENCE_OPTIONS: { value: ScheduleRecurrence; label: string }[] = [
   { value: "once", label: "Một lần" },
   { value: "daily", label: "Hằng ngày" },
+  { value: "weekdays", label: "Thứ 2–Thứ 6" },
   { value: "weekly", label: "Hằng tuần" },
   { value: "monthly", label: "Hằng tháng" },
 ];
@@ -167,8 +170,11 @@ export function ScheduledMessagesModal({
   const [manualThreadTitle, setManualThreadTitle] = useState("");
   const [manualKind, setManualKind] = useState<ThreadKind>("direct");
 
+  const [taskKind, setTaskKind] = useState<ScheduleTaskKind>("message");
+  const [noTargetForAi, setNoTargetForAi] = useState(false);
   const [text, setText] = useState("");
   const [attachmentPath, setAttachmentPath] = useState("");
+  const [snapshotAttachment, setSnapshotAttachment] = useState(false);
   const [attachmentSizeBytes, setAttachmentSizeBytes] = useState<number | null>(null);
   const [pickingAttachment, setPickingAttachment] = useState(false);
   const [dateTimeStr, setDateTimeStr] = useState(() =>
@@ -217,8 +223,11 @@ export function ScheduledMessagesModal({
   useEffect(() => {
     if (!open) return;
     setEditingItem(null);
+    setTaskKind("message");
+    setNoTargetForAi(false);
     setText("");
     setAttachmentPath("");
+    setSnapshotAttachment(false);
     setAttachmentSizeBytes(null);
     setDateTimeStr(toLocalDatetimeInputValue(Date.now() + 10 * 60_000));
     setRecurrence("once");
@@ -341,8 +350,11 @@ export function ScheduledMessagesModal({
 
   const resetFormFields = () => {
     setEditingItem(null);
+    setTaskKind("message");
+    setNoTargetForAi(false);
     setText("");
     setAttachmentPath("");
+    setSnapshotAttachment(false);
     setAttachmentSizeBytes(null);
     setDateTimeStr(toLocalDatetimeInputValue(Date.now() + 10 * 60_000));
     setRecurrence("once");
@@ -359,8 +371,11 @@ export function ScheduledMessagesModal({
   const startEditing = (item: ScheduledMessageDto) => {
     const now = Date.now();
     setEditingItem(item);
+    setTaskKind(item.task_kind === "ai_prompt" ? "ai_prompt" : "message");
+    setNoTargetForAi(item.task_kind === "ai_prompt" && !item.thread_id.trim());
     setText(item.text);
     setAttachmentPath(item.attachment_path || "");
+    setSnapshotAttachment(Boolean(item.snapshot_attachment));
     setAttachmentSizeBytes(null);
     const futureFallback = item.send_at_ts > now ? item.send_at_ts : now + 10 * 60_000;
     setDateTimeStr(toLocalDatetimeInputValue(futureFallback, now));
@@ -407,17 +422,6 @@ export function ScheduledMessagesModal({
       setFeedback({ tone: "error", text: t("composerAttachmentEmptyError") });
       return;
     }
-    if (file.size > MAX_ATTACHMENT_BYTES) {
-      setFeedback({
-        tone: "error",
-        text: t("composerAttachmentTooLargeError", {
-          name: file.name,
-          size: formatAttachmentBytes(file.size),
-          maxMb: MAX_ATTACHMENT_BYTES / (1024 * 1024),
-        }),
-      });
-      return;
-    }
     setAttachmentPath(file.name);
     setAttachmentSizeBytes(file.size);
   };
@@ -436,7 +440,16 @@ export function ScheduledMessagesModal({
 
     const cleanText = text.trim();
     const cleanAttachment = attachmentPath.trim();
-    if (!cleanText && !cleanAttachment) {
+    const isAiPrompt = taskKind === "ai_prompt";
+    if (isAiPrompt) {
+      if (!cleanText) {
+        setFeedback({
+          tone: "error",
+          text: "Vui lòng nhập yêu cầu (prompt) cho tác vụ AI theo lịch.",
+        });
+        return;
+      }
+    } else if (!cleanText && !cleanAttachment) {
       setFeedback({ tone: "error", text: t("schedEmptyContentError") });
       return;
     }
@@ -452,15 +465,17 @@ export function ScheduledMessagesModal({
       return;
     }
 
-    if (!editingItem) {
+    if (!editingItem && !(isAiPrompt && noTargetForAi)) {
       if (recipientMode === "thread" && !selectedThread) {
-        setFeedback({
-          tone: "error",
-          text: "Vui lòng chọn hội thoại nhận tin hoặc chuyển sang chế độ Nhập ID thủ công.",
-        });
-        return;
+        if (!isAiPrompt) {
+          setFeedback({
+            tone: "error",
+            text: "Vui lòng chọn hội thoại nhận tin hoặc chuyển sang chế độ Nhập ID thủ công.",
+          });
+          return;
+        }
       }
-      if (recipientMode === "manual" && !manualThreadId.trim()) {
+      if (recipientMode === "manual" && !manualThreadId.trim() && !isAiPrompt) {
         setFeedback({ tone: "error", text: "Vui lòng nhập ID hội thoại / người nhận." });
         return;
       }
@@ -472,8 +487,10 @@ export function ScheduledMessagesModal({
       if (editingItem) {
         const previousStatus = editingItem.status;
         const updated = await onUpdate(editingItem.id, {
+          task_kind: taskKind,
           text: cleanText,
           attachment_path: cleanAttachment,
+          snapshot_attachment: Boolean(cleanAttachment && snapshotAttachment),
           send_at_ts: parsedMs,
           recurrence,
           misfire_policy: misfirePolicy,
@@ -495,22 +512,32 @@ export function ScheduledMessagesModal({
         let targetTitle = "";
         let targetKind: ThreadKind = "direct";
 
-        if (recipientMode === "thread" && selectedThread) {
+        if (isAiPrompt && noTargetForAi) {
+          targetId = "";
+          targetTitle = "Tác vụ AI";
+          targetKind = "direct";
+        } else if (recipientMode === "thread" && selectedThread) {
           targetId = selectedThread.id;
           targetTitle = selectedThread.title;
           targetKind = selectedThread.kind;
-        } else {
+        } else if (manualThreadId.trim()) {
           targetId = manualThreadId.trim();
           targetTitle = manualThreadTitle.trim() || `ID ${targetId}`;
           targetKind = manualKind;
+        } else if (isAiPrompt) {
+          targetId = "";
+          targetTitle = "Tác vụ AI";
+          targetKind = "direct";
         }
 
         await onCreate({
           thread_id: targetId,
           thread_title: targetTitle,
           thread_kind: targetKind,
+          task_kind: taskKind,
           text: cleanText,
           attachment_path: cleanAttachment || undefined,
+          snapshot_attachment: Boolean(cleanAttachment && snapshotAttachment),
           send_at_ts: parsedMs,
           recurrence,
           misfire_policy: misfirePolicy,
@@ -707,6 +734,55 @@ export function ScheduledMessagesModal({
               )}
             </div>
 
+            {/* Task kind switcher: Message/File vs Scheduled AI Job */}
+            <div className="space-y-1.5">
+              <div
+                className="grid grid-cols-2 gap-1.5 rounded-xl p-1"
+                style={{ background: "var(--bg-surface)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setTaskKind("message")}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition"
+                  style={{
+                    background: taskKind === "message" ? "var(--bg-active)" : "transparent",
+                    color:
+                      taskKind === "message" ? "var(--text-on-active)" : "var(--text-secondary)",
+                  }}
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  <span>Tin nhắn / Tài liệu</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTaskKind("ai_prompt")}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition"
+                  style={{
+                    background: taskKind === "ai_prompt" ? "var(--bg-active)" : "transparent",
+                    color:
+                      taskKind === "ai_prompt" ? "var(--text-on-active)" : "var(--text-secondary)",
+                  }}
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>Tác vụ AI theo lịch</span>
+                </button>
+              </div>
+              {taskKind === "ai_prompt" && (
+                <div
+                  className="rounded-xl px-2.5 py-2 text-[11px] leading-relaxed"
+                  style={{
+                    background: "var(--accent-soft)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  Đến giờ hẹn, Teza sẽ tự chạy prompt AI (dùng quyền AI hiện tại{" "}
+                  <span className="font-mono font-semibold">T2/T3</span> &{" "}
+                  <span className="font-mono font-semibold">S1/S2</span> khi ứng dụng đang mở). Với
+                  Cloud API không có công cụ MCP, kết quả sẽ tự gửi tới hội thoại mục tiêu đã chọn.
+                </div>
+              )}
+            </div>
+
             {/* Recipient section */}
             {editingItem ? (
               <div
@@ -717,23 +793,49 @@ export function ScheduledMessagesModal({
                 }}
               >
                 <div className="mb-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                  Người nhận / Hội thoại
+                  {taskKind === "ai_prompt"
+                    ? "Hội thoại mục tiêu (AI)"
+                    : "Người nhận / Hội thoại"}
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate font-semibold">{editingItem.thread_title}</span>
-                  <span
-                    className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-                    style={{ background: "var(--chip-bg)", color: "var(--text-secondary)" }}
-                  >
-                    {formatThreadKindLabel(editingItem.thread_kind)}
+                  <span className="truncate font-semibold">
+                    {editingItem.thread_title || "Tác vụ AI"}
                   </span>
+                  {editingItem.thread_id && (
+                    <span
+                      className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                      style={{ background: "var(--chip-bg)", color: "var(--text-secondary)" }}
+                    >
+                      {formatThreadKindLabel(editingItem.thread_kind)}
+                    </span>
+                  )}
                 </div>
-                <div className="mt-0.5 font-mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                  ID: {editingItem.thread_id}
-                </div>
+                {editingItem.thread_id && (
+                  <div
+                    className="mt-0.5 font-mono text-[11px]"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    ID: {editingItem.thread_id}
+                  </div>
+                )}
               </div>
             ) : (
               <div className="space-y-2">
+                {taskKind === "ai_prompt" && (
+                  <label className="flex cursor-pointer items-center gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      checked={noTargetForAi}
+                      onChange={(e) => setNoTargetForAi(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[var(--accent)]"
+                    />
+                    <span style={{ color: "var(--text-secondary)" }}>
+                      Không cố định 1 hội thoại (AI tự chọn theo nội dung prompt)
+                    </span>
+                  </label>
+                )}
+                {!(taskKind === "ai_prompt" && noTargetForAi) && (
+                  <>
                 <div className="grid grid-cols-2 gap-1.5 rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
                   <button
                     type="button"
@@ -918,14 +1020,18 @@ export function ScheduledMessagesModal({
                     </div>
                   </div>
                 )}
+                  </>
+                )}
               </div>
             )}
 
-            {/* Message text */}
+            {/* Message text / AI prompt */}
             <div>
               <div className="mb-1 flex items-center justify-between text-xs">
                 <label className="font-medium" style={{ color: "var(--text-secondary)" }}>
-                  Nội dung tin nhắn
+                  {taskKind === "ai_prompt"
+                    ? "Yêu cầu cho Trợ lý AI (Prompt)"
+                    : "Nội dung tin nhắn"}
                 </label>
                 <span
                   className="font-mono text-[11px]"
@@ -938,7 +1044,11 @@ export function ScheduledMessagesModal({
                 rows={4}
                 value={text}
                 onChange={(e) => setText(e.target.value)}
-                placeholder="Nhập nội dung tin nhắn muốn tự động gửi..."
+                placeholder={
+                  taskKind === "ai_prompt"
+                    ? "VD: Đọc file báo cáo Manpower control daily.xlsx mới nhất, tóm tắt số liệu chính rồi gửi kèm file vào nhóm..."
+                    : "Nhập nội dung tin nhắn muốn tự động gửi..."
+                }
                 className="w-full resize-y rounded-xl px-3 py-2 text-xs leading-relaxed outline-none"
                 style={{
                   background: "var(--bg-surface)",
@@ -984,45 +1094,76 @@ export function ScheduledMessagesModal({
                 onChange={handleFallbackFileChange}
               />
               {attachmentPath.trim() && (
-                <div
-                  className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs"
-                  style={{
-                    background: "var(--bg-surface)",
-                    border: "1px solid var(--border-subtle)",
-                  }}
-                  title={attachmentPath}
-                >
-                  <div className="flex min-w-0 items-center gap-2">
-                    {isImageAttachmentPath(attachmentPath) ? (
-                      <ImageIcon className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                    ) : (
-                      <FileText className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                    )}
-                    <span className="truncate font-medium">
-                      {selectedAttachmentBasename || t("attachmentFallbackLabel")}
-                    </span>
-                    {attachmentSizeBytes !== null && (
+                <div className="space-y-1.5">
+                  <div
+                    className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                    title={attachmentPath}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      {isImageAttachmentPath(attachmentPath) ? (
+                        <ImageIcon className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                      ) : (
+                        <FileText className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+                      )}
+                      <span className="truncate font-medium">
+                        {editingItem?.attachment_source_name &&
+                        editingItem.attachment_path === attachmentPath
+                          ? editingItem.attachment_source_name
+                          : selectedAttachmentBasename || t("attachmentFallbackLabel")}
+                      </span>
+                      {attachmentSizeBytes !== null && (
+                        <span
+                          className="shrink-0 font-mono text-[10.5px]"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          ({formatAttachmentBytes(attachmentSizeBytes)})
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAttachmentPath("");
+                        setSnapshotAttachment(false);
+                        setAttachmentSizeBytes(null);
+                      }}
+                      className="hover-menu shrink-0 rounded-md p-1 transition"
+                      style={{ color: "var(--text-secondary)" }}
+                      title={t("schedRemoveAttachmentTitle")}
+                      aria-label={t("schedRemoveAttachmentTitle")}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <label
+                    className="flex cursor-pointer items-start gap-2 rounded-xl px-2.5 py-2 text-[11.5px]"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={snapshotAttachment}
+                      onChange={(e) => setSnapshotAttachment(e.target.checked)}
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
+                    />
+                    <span className="min-w-0 leading-snug">
+                      <span className="block font-medium">Lưu bản sao cố định (snapshot)</span>
                       <span
-                        className="shrink-0 font-mono text-[10.5px]"
+                        className="block text-[10.5px]"
                         style={{ color: "var(--text-secondary)" }}
                       >
-                        ({formatAttachmentBytes(attachmentSizeBytes)})
+                        {snapshotAttachment
+                          ? "Teza sẽ sao lưu một bản cố định ngay lúc tạo lịch để tránh file bị xoá/đổi tên."
+                          : "Mặc định: đọc tệp tại đường dẫn gốc lúc đến giờ gửi (luôn lấy bản mới nhất)."}
                       </span>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAttachmentPath("");
-                      setAttachmentSizeBytes(null);
-                    }}
-                    className="hover-menu shrink-0 rounded-md p-1 transition"
-                    style={{ color: "var(--text-secondary)" }}
-                    title={t("schedRemoveAttachmentTitle")}
-                    aria-label={t("schedRemoveAttachmentTitle")}
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
+                    </span>
+                  </label>
                 </div>
               )}
             </div>
@@ -1272,8 +1413,11 @@ export function ScheduledMessagesModal({
                   const canDelete = item.status !== "sending";
                   const isEditingThis = editingItem?.id === item.id;
                   const itemAttachmentPath = (item.attachment_path || "").trim();
-                  const itemAttachmentName = extractAttachmentBasename(itemAttachmentPath);
+                  const itemAttachmentName =
+                    (item.attachment_source_name || "").trim() ||
+                    extractAttachmentBasename(itemAttachmentPath);
                   const hasItemAttachment = Boolean(itemAttachmentPath);
+                  const isItemAi = item.task_kind === "ai_prompt";
 
                   return (
                     <div
@@ -1290,21 +1434,40 @@ export function ScheduledMessagesModal({
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
+                            {isItemAi && (
+                              <span
+                                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                                style={{
+                                  background: "var(--accent-soft)",
+                                  color: "var(--accent)",
+                                }}
+                              >
+                                <Sparkles className="h-3 w-3" />
+                                <span>AI</span>
+                              </span>
+                            )}
                             <span className="truncate text-[13.5px] font-semibold">
-                              {item.thread_title || item.thread_id}
+                              {item.thread_title || item.thread_id || "Tác vụ AI"}
                             </span>
-                            <span
-                              className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-                              style={{ background: "var(--chip-bg)", color: "var(--text-secondary)" }}
-                            >
-                              {formatThreadKindLabel(item.thread_kind)}
-                            </span>
-                            <span
-                              className="font-mono text-[10.5px]"
-                              style={{ color: "var(--text-secondary)" }}
-                            >
-                              #{item.thread_id}
-                            </span>
+                            {item.thread_id && (
+                              <>
+                                <span
+                                  className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                                  style={{
+                                    background: "var(--chip-bg)",
+                                    color: "var(--text-secondary)",
+                                  }}
+                                >
+                                  {formatThreadKindLabel(item.thread_kind)}
+                                </span>
+                                <span
+                                  className="font-mono text-[10.5px]"
+                                  style={{ color: "var(--text-secondary)" }}
+                                >
+                                  #{item.thread_id}
+                                </span>
+                              </>
+                            )}
                           </div>
                         </div>
 
@@ -1325,21 +1488,32 @@ export function ScheduledMessagesModal({
                         }}
                       >
                         {hasItemAttachment && (
-                          <div
-                            className="inline-flex max-w-full items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] font-medium"
-                            style={{
-                              background: "var(--accent-soft)",
-                              color: "var(--accent)",
-                            }}
-                            title={itemAttachmentPath}
-                          >
-                            {isImageAttachmentPath(itemAttachmentPath) ? (
-                              <ImageIcon className="h-3.5 w-3.5 shrink-0" />
-                            ) : (
-                              <FileText className="h-3.5 w-3.5 shrink-0" />
-                            )}
-                            <span className="truncate">
-                              {itemAttachmentName || t("attachmentFallbackLabel")}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <div
+                              className="inline-flex max-w-full items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] font-medium"
+                              style={{
+                                background: "var(--accent-soft)",
+                                color: "var(--accent)",
+                              }}
+                              title={itemAttachmentPath}
+                            >
+                              {isImageAttachmentPath(itemAttachmentName || itemAttachmentPath) ? (
+                                <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+                              ) : (
+                                <FileText className="h-3.5 w-3.5 shrink-0" />
+                              )}
+                              <span className="truncate">
+                                {itemAttachmentName || t("attachmentFallbackLabel")}
+                              </span>
+                            </div>
+                            <span
+                              className="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                              style={{
+                                background: "var(--chip-bg)",
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              {item.snapshot_attachment ? "Bản sao cố định" : "Đọc bản mới nhất"}
                             </span>
                           </div>
                         )}
@@ -1351,6 +1525,32 @@ export function ScheduledMessagesModal({
                           <div style={{ color: "var(--text-secondary)" }}>—</div>
                         ) : null}
                       </div>
+
+                      {/* Last AI run result */}
+                      {item.last_result && item.last_result.trim() && (
+                        <div
+                          className="selectable-text wrap-anywhere flex items-start gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] leading-relaxed"
+                          style={{
+                            background: "rgba(34, 197, 94, 0.1)",
+                            color: "var(--text-primary)",
+                            border: "1px solid rgba(34, 197, 94, 0.25)",
+                          }}
+                        >
+                          <CheckCircle2
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                            style={{ color: "var(--status-success-text)" }}
+                          />
+                          <div className="min-w-0 flex-1 whitespace-pre-wrap">
+                            <span
+                              className="mr-1 font-semibold"
+                              style={{ color: "var(--status-success-text)" }}
+                            >
+                              Kết quả AI gần nhất:
+                            </span>
+                            {item.last_result}
+                          </div>
+                        </div>
+                      )}
 
                       {/* Metadata row */}
                       <div

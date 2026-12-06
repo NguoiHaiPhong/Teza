@@ -28,9 +28,63 @@ pub fn encode_aes(key: &[u8], text: &str) -> anyhow::Result<String> {
     Ok(B64.encode(ct))
 }
 
+fn percent_decode_base64_str(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Normalize a possibly percent-encoded or whitespace-padded Base64 AES payload
+/// (matching Zalo PC 26.11.12 `decodeAES` which runs `decodeURIComponent(e)` before Base64 parse).
+pub fn decode_aes_base64_bytes(b64: &str) -> anyhow::Result<Vec<u8>> {
+    let trimmed = b64.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Empty AES Base64 payload");
+    }
+    let decoded_pct = if trimmed.contains('%') {
+        std::borrow::Cow::Owned(percent_decode_base64_str(trimmed))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    let clean: std::borrow::Cow<'_, str> = if decoded_pct.bytes().any(|b| b.is_ascii_whitespace()) {
+        std::borrow::Cow::Owned(
+            decoded_pct
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect(),
+        )
+    } else {
+        decoded_pct
+    };
+    if let Ok(raw) = B64.decode(clean.as_ref()) {
+        return Ok(raw);
+    }
+    // Fallback for URL-safe Base64 (`-`/`_`) or missing `=` padding.
+    let mut normalized = clean.replace('-', "+").replace('_', "/");
+    let rem = normalized.len() % 4;
+    if rem != 0 {
+        normalized.extend(std::iter::repeat_n('=', 4 - rem));
+    }
+    Ok(B64.decode(&normalized)?)
+}
+
 /// Decode Base64 AES-128/256-CBC (zero IV, PKCS#7) ciphertext into UTF-8.
 pub fn decode_aes(key: &[u8], b64: &str) -> anyhow::Result<String> {
-    let mut buf = B64.decode(b64.trim())?;
+    let mut buf = decode_aes_base64_bytes(b64)?;
     let pt = match key.len() {
         16 => {
             let dec = cbc::Decryptor::<Aes128>::new_from_slices(key, &ZERO_IV)?;
@@ -109,6 +163,21 @@ mod tests {
         let key = b"0123456789abcdef0123456789abcdef";
         let ct = encode_aes(key, r#"{"hello":"litechat"}"#).unwrap();
         assert_eq!(decode_aes(key, &ct).unwrap(), r#"{"hello":"litechat"}"#);
+    }
+
+    #[test]
+    fn aes_decode_handles_percent_encoded_and_whitespace_base64() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let payload = r#"{"error_code":0,"data":{"msgs":[{"msgId":"9001","content":"Xin chào!"}]}}"#;
+        let ct = encode_aes(key, payload).unwrap();
+        let pct_encoded = ct
+            .replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D");
+        assert_eq!(decode_aes(key, &pct_encoded).unwrap(), payload);
+
+        let wrapped = format!("  {}\r\n{}  ", &pct_encoded[..12], &pct_encoded[12..]);
+        assert_eq!(decode_aes(key, &wrapped).unwrap(), payload);
     }
 
     #[test]

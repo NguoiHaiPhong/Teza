@@ -1507,10 +1507,10 @@ pub fn is_upload_cancelled_error(err: &anyhow::Error) -> bool {
     err.to_string().contains(UPLOAD_CANCELLED_ERR)
 }
 
-/// Dynamic WS `file_done` wait timeout scaled to file size: `(20 + MB / 25).clamp(20, 120)` secs.
+/// Dynamic WS `file_done` wait timeout scaled to file size: `(20 + MB / 25).clamp(20, 600)` secs.
 pub fn compute_async_file_done_timeout(total_size_bytes: u64) -> Duration {
     let total_size_mb = total_size_bytes / (1024 * 1024);
-    let secs = 20u64.saturating_add(total_size_mb / 25).clamp(20, 120);
+    let secs = 20u64.saturating_add(total_size_mb / 25).clamp(20, 600);
     Duration::from_secs(secs)
 }
 
@@ -1806,57 +1806,27 @@ pub fn validate_attachment_size(total_size: u64) -> Result<()> {
     if total_size == 0 {
         anyhow::bail!("Tệp đính kèm rỗng (0 byte)");
     }
-    if total_size > MAX_ATTACHMENT_BYTES {
-        anyhow::bail!(
-            "Tệp quá lớn ({:.1} MB, tối đa {} MB)",
-            total_size as f64 / (1024.0 * 1024.0),
-            MAX_ATTACHMENT_BYTES / (1024 * 1024)
-        );
-    }
     Ok(())
 }
 
 pub fn validate_attachment_size_with_limits(
     total_size: u64,
-    limits: &ShareFileLimits,
+    _limits: &ShareFileLimits,
 ) -> Result<()> {
     if total_size == 0 {
         anyhow::bail!("Tệp đính kèm rỗng (0 byte)");
-    }
-    let max_bytes = limits.max_bytes();
-    if total_size > max_bytes {
-        let max_mb = limits.effective_max_size_mb();
-        let limit_label = if max_mb >= 1024 && max_mb.is_multiple_of(1024) {
-            format!("{} GB", max_mb / 1024)
-        } else {
-            format!("{max_mb} MB")
-        };
-        anyhow::bail!(
-            "Tệp quá lớn ({:.1} MB, tối đa {limit_label})",
-            total_size as f64 / (1024.0 * 1024.0),
-        );
     }
     Ok(())
 }
 
-/// Validate image size when sending as a photo (honors `limits.max_size_photo_mb` with a
-/// generous floor of 25 MB, capped by `limits.effective_max_size_mb()`, so client-resized and
-/// normal photos are never falsely rejected while still blocking huge uncompressed files).
+/// Validate image size when sending as a photo (no artificial client-side upper cap;
+/// oversized images automatically fall back to original file upload unless `force_image = Some(true)`).
 pub fn validate_photo_size_with_limits(
     total_size: u64,
-    limits: &ShareFileLimits,
+    _limits: &ShareFileLimits,
 ) -> Result<()> {
     if total_size == 0 {
         anyhow::bail!("Tệp đính kèm rỗng (0 byte)");
-    }
-    let eff_file_mb = limits.effective_max_size_mb();
-    let max_photo_mb = limits.max_size_photo_mb.max(25).min(eff_file_mb);
-    let max_bytes = max_photo_mb.saturating_mul(1024 * 1024);
-    if total_size > max_bytes {
-        anyhow::bail!(
-            "Tệp quá lớn ({:.1} MB, tối đa {max_photo_mb} MB cho ảnh)",
-            total_size as f64 / (1024.0 * 1024.0),
-        );
     }
     Ok(())
 }
@@ -5248,19 +5218,18 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
     if is_upload_cancelled(cancel) {
         anyhow::bail!(UPLOAD_CANCELLED_ERR);
     }
-    let send_as_image = force_image.unwrap_or_else(|| is_image_extension(file_name));
+    let max_photo_bytes = limits
+        .effective_max_size_photo_mb()
+        .max(25)
+        .saturating_mul(1024 * 1024);
+    let send_as_image = match force_image {
+        Some(v) => v,
+        None => is_image_extension(file_name) && total_size <= max_photo_bytes,
+    };
     // Pre-check restricted extensions BEFORE reading/uploading any chunks.
     validate_attachment_extension(file_name, limits)?;
-    if let Some(cap_bytes) = max_size_cap {
-        let mut capped = limits.normalized();
-        let cap_mb = (cap_bytes / (1024 * 1024)).max(1);
-        capped.max_size_mb = capped.max_size_mb.min(cap_mb);
-        if send_as_image {
-            validate_photo_size_with_limits(total_size, &capped)?;
-        } else {
-            validate_attachment_size_with_limits(total_size, &capped)?;
-        }
-    } else if send_as_image {
+    let _ = max_size_cap;
+    if send_as_image {
         validate_photo_size_with_limits(total_size, limits)?;
     } else {
         validate_attachment_size_with_limits(total_size, limits)?;
@@ -5725,7 +5694,7 @@ pub async fn send_attachment_bytes_with_options_and_ttl(
         None,
         opts,
         &limits,
-        Some(MAX_ATTACHMENT_BYTES),
+        None,
         ttl_ms,
         None,
         None,
@@ -7743,7 +7712,8 @@ mod tests {
         assert!(validate_attachment_size(0).is_err());
         assert!(validate_attachment_size(1).is_ok());
         assert!(validate_attachment_size(MAX_ATTACHMENT_BYTES).is_ok());
-        assert!(validate_attachment_size(MAX_ATTACHMENT_BYTES + 1).is_err());
+        assert!(validate_attachment_size(MAX_ATTACHMENT_BYTES + 1).is_ok());
+        assert!(validate_attachment_size(10 * 1024 * 1024 * 1024).is_ok());
 
         assert!(is_image_extension("photo.PNG"));
         assert!(is_image_extension("a.jpeg"));
@@ -8710,11 +8680,9 @@ mod tests {
         assert!(validate_attachment_size_with_limits(0, &limits).is_err());
         assert!(validate_attachment_size_with_limits(500 * 1024 * 1024, &limits).is_ok());
         assert!(validate_attachment_size_with_limits(1024 * 1024 * 1024, &limits).is_ok());
-        let too_big = validate_attachment_size_with_limits(1024 * 1024 * 1024 + 1, &limits)
-            .unwrap_err()
-            .to_string();
-        assert!(too_big.contains("Tệp quá lớn"));
-        assert!(too_big.contains("1 GB"));
+        // No artificial client-side upper cap: multi-GB attachments are allowed locally.
+        assert!(validate_attachment_size_with_limits(1024 * 1024 * 1024 + 1, &limits).is_ok());
+        assert!(validate_attachment_size_with_limits(10 * 1024 * 1024 * 1024, &limits).is_ok());
 
         // Restricted extension check is case-insensitive and suggests `.zip`.
         assert!(validate_attachment_extension("report.pdf", &limits).is_ok());
@@ -8734,7 +8702,7 @@ mod tests {
         assert!(blocked_ps1.contains(".ps1"));
         assert!(blocked_ps1.contains(".zip"));
 
-        // Dynamic file_done timeout: (20 + total_size_mb / 25).clamp(20, 120)
+        // Dynamic file_done timeout: (20 + total_size_mb / 25).clamp(20, 600)
         assert_eq!(compute_async_file_done_timeout(0), Duration::from_secs(20));
         assert_eq!(
             compute_async_file_done_timeout(24 * 1024 * 1024),
@@ -8754,7 +8722,11 @@ mod tests {
         );
         assert_eq!(
             compute_async_file_done_timeout(5000 * 1024 * 1024),
-            Duration::from_secs(120)
+            Duration::from_secs(220)
+        );
+        assert_eq!(
+            compute_async_file_done_timeout(20_000 * 1024 * 1024),
+            Duration::from_secs(600)
         );
     }
 

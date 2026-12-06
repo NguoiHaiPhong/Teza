@@ -77,6 +77,7 @@ interface Props {
     targetGroupId: string | null,
   ) => Promise<void> | void;
   onBuildMiniAppWithAi?: () => void;
+  onForkMiniAppWithAi?: (app: MiniAppInstallDto) => Promise<void> | void;
   onOpenQuickBuilder?: () => void;
 }
 
@@ -105,6 +106,7 @@ export function WebAppHub({
   onProbeGroupAdminRole,
   onStoreAppInstalled,
   onBuildMiniAppWithAi,
+  onForkMiniAppWithAi,
   onOpenQuickBuilder,
 }: Props) {
   const { t } = useI18n();
@@ -237,6 +239,16 @@ export function WebAppHub({
     setBusyMiniAppId(app.app_id);
     try {
       await onUninstallMiniApp(app.app_id);
+    } finally {
+      setBusyMiniAppId(null);
+    }
+  };
+
+  const handleForkWithAiClick = async (app: MiniAppInstallDto) => {
+    if (!onForkMiniAppWithAi || busyMiniAppId) return;
+    setBusyMiniAppId(app.app_id);
+    try {
+      await onForkMiniAppWithAi(app);
     } finally {
       setBusyMiniAppId(null);
     }
@@ -644,6 +656,27 @@ export function WebAppHub({
                                 style={{ color: "var(--text-secondary)" }}
                               >
                                 <Shield className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                            {canBuildWithAi && onForkMiniAppWithAi && (
+                              <button
+                                type="button"
+                                data-testid={`miniapp-fork-ai-btn-${app.app_id}`}
+                                disabled={isBusy}
+                                onClick={() => void handleForkWithAiClick(app)}
+                                title={t("miniAppEditWithAiTitle")}
+                                className="hover-menu inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold disabled:opacity-50"
+                                style={{
+                                  background: "var(--bg-surface)",
+                                  color: "var(--accent)",
+                                }}
+                              >
+                                {isBusy ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Sparkles className="h-3 w-3" />
+                                )}
+                                <span>{t("miniAppEditWithAiBtn")}</span>
                               </button>
                             )}
                             {!isBuiltin && onUninstallMiniApp && (

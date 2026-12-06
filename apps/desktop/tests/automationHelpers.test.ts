@@ -46,6 +46,7 @@ import {
   getScheduleStatusTone,
   isImageAttachmentPath,
   normalizeEpochMs,
+  parseAllowedAttachmentRootsInput,
   parseAllowedThreadIdsInput,
   parseInlineMarkdown,
   parseSimpleMarkdownBlocks,
@@ -66,9 +67,21 @@ const FORBIDDEN_BRAND_REGEX = new RegExp(
 test("formatScheduleRecurrence maps all recurrence values and falls back cleanly", () => {
   assert.equal(formatScheduleRecurrence("once"), "Một lần");
   assert.equal(formatScheduleRecurrence("daily"), "Hằng ngày");
+  assert.equal(formatScheduleRecurrence("weekdays"), "Thứ 2–Thứ 6");
   assert.equal(formatScheduleRecurrence("weekly"), "Hằng tuần");
   assert.equal(formatScheduleRecurrence("monthly"), "Hằng tháng");
   assert.equal(formatScheduleRecurrence("unknown"), "Một lần");
+});
+
+test("parseAllowedAttachmentRootsInput preserves Windows spaces and deduplicates", () => {
+  assert.deepEqual(
+    parseAllowedAttachmentRootsInput(
+      ' "J:\\Daily Reports"\n C:\\Users\\Alice\\My Docs ; j:\\daily reports \r\n\n',
+    ),
+    ["J:\\Daily Reports", "C:\\Users\\Alice\\My Docs"],
+  );
+  assert.deepEqual(parseAllowedAttachmentRootsInput(""), []);
+  assert.match(formatAuditOutcome(403, "forbidden_attachment_path"), /allowed_attachment_roots/);
 });
 
 test("formatScheduleMisfirePolicy and formatThreadKindLabel map all values", () => {

@@ -287,6 +287,11 @@ export interface GroupAdminPanelProps {
   ) => Promise<void>;
   onRemoveGroupMiniApp?: (groupId: string, appId: string, version: string) => Promise<void>;
   onQuickBuildMiniAppWithAi?: (groupId: string, groupTitle: string) => void;
+  onForkGroupMiniAppWithAi?: (
+    groupId: string,
+    groupTitle: string,
+    binding: MiniAppGroupBindingDto,
+  ) => Promise<void> | void;
   onQuickBuildMiniAppFromTemplate?: (groupId: string, groupTitle: string) => void;
   onPostHubChallengeToGroup?: (groupId: string, challengeMessage: string) => Promise<void>;
   // Phase 2 (A4): Full Group Admin
@@ -643,6 +648,7 @@ export function GroupAdminPanel({
   onReviewGroupMiniApp,
   onRemoveGroupMiniApp,
   onQuickBuildMiniAppWithAi,
+  onForkGroupMiniAppWithAi,
   onQuickBuildMiniAppFromTemplate,
   onPostHubChallengeToGroup,
   isCreator = false,
@@ -1946,6 +1952,23 @@ export function GroupAdminPanel({
     }
   };
 
+  const handleForkBindingWithAi = async (binding: MiniAppGroupBindingDto) => {
+    if (!onForkGroupMiniAppWithAi || isLocked || miniAppBusyKey) return;
+    const key = `fork:${binding.app_id}@${binding.version}`;
+    setMiniAppBusyKey(key);
+    setMiniAppNotice(null);
+    try {
+      await onForkGroupMiniAppWithAi(groupId, groupTitle, binding);
+    } catch (err) {
+      setMiniAppNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, t("groupMiniAppActionError")),
+      });
+    } finally {
+      setMiniAppBusyKey(null);
+    }
+  };
+
   if (!hasAdminControls && !hasMiniAppSupport) {
     return null;
   }
@@ -2207,7 +2230,7 @@ export function GroupAdminPanel({
                           </span>
                         )}
                       </div>
-                      <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
                         {onOpenGroupMiniApp && (
                           <button
                             type="button"
@@ -2217,6 +2240,28 @@ export function GroupAdminPanel({
                           >
                             <PanelRightOpen className="h-3 w-3" />
                             <span>{t("miniAppLaunchSidePanelBtn")}</span>
+                          </button>
+                        )}
+                        {onForkGroupMiniAppWithAi && (
+                          <button
+                            type="button"
+                            data-testid={`group-miniapp-fork-ai-btn-${binding.app_id}`}
+                            disabled={isLocked || Boolean(miniAppBusyKey)}
+                            onClick={() => void handleForkBindingWithAi(binding)}
+                            title={t("miniAppEditWithAiTitle")}
+                            className="hover-menu inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold disabled:opacity-50"
+                            style={{
+                              background: "var(--bg-surface)",
+                              border: "1px solid var(--border-subtle)",
+                              color: "var(--accent)",
+                            }}
+                          >
+                            {miniAppBusyKey === `fork:${key}` ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Sparkles className="h-3 w-3" />
+                            )}
+                            <span>{t("miniAppEditWithAiBtn")}</span>
                           </button>
                         )}
                         {isLeaderOrDeputy && onRemoveGroupMiniApp && (

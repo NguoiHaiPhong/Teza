@@ -1,7 +1,7 @@
 //! Authentication, thread management, messaging, reminders, polls, stickers, GIFs, contact cards, search, and schedules.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -396,6 +396,10 @@ pub(crate) async fn auth_start_qr(
                     }
                     return;
                 }
+                let _ = Session::load_or_create_device_imei(
+                    &paths.device_imei_file(),
+                    Some(&sess_snapshot.imei),
+                );
                 if !is_current() {
                     return;
                 }
@@ -417,6 +421,11 @@ pub(crate) async fn auth_start_qr(
                     prev_vault.flush_access_touches(&store_arc).await;
                     let db_path = paths.history_db(Some(&profile.uid));
                     rebind_store_and_reader(&store_arc, &store_reader_arc, &db_path, true).await;
+                    // Fresh QR session starts a fresh server-side WS queue; clear stale cursors.
+                    {
+                        let store = store_arc.lock().await;
+                        let _ = store.clear_ws_queue_cursors();
+                    }
                     if let Some(st) = app.try_state::<AppState>() {
                         st.account.bump_epoch();
                     }
@@ -481,7 +490,13 @@ pub(crate) async fn auth_logout(app: AppHandle, state: State<'_, AppState>) -> R
         } else {
             None
         };
-        *sess = Session::new_with_relay(sess.relay.clone()).map_err(|e| e.to_string())?;
+        let stable_imei = Session::load_or_create_device_imei(
+            &state.paths.device_imei_file(),
+            Some(&sess.imei),
+        )
+        .unwrap_or_else(|_| sess.imei.clone());
+        *sess = Session::new_with_relay_and_imei(sess.relay.clone(), stable_imei)
+            .map_err(|e| e.to_string())?;
         prev
     };
     if let Some(prev_sess) = prev_sess_opt {
@@ -3091,6 +3106,10 @@ pub(crate) async fn sync_remote_thread_history(ctx: &RemoteThreadSyncCtx) -> Opt
                 .await;
                 return None;
             }
+            eprintln!(
+                "[teza][history] getrecentv2 failed (kind={:?}): {e}",
+                ctx.kind
+            );
             fetched_empty = true;
         }
     }
@@ -3424,6 +3443,10 @@ pub(crate) async fn messages_load(
                                 true,
                             )
                             .await;
+                        } else {
+                            eprintln!(
+                                "[teza][history] getoldv2 failed (kind={kind:?}): {e}"
+                            );
                         }
                     }
                 }
@@ -6419,12 +6442,18 @@ pub(crate) async fn schedule_create(
     state: State<'_, AppState>,
     mut input: NewScheduledMessageInput,
 ) -> Result<ScheduledMessageDto, String> {
-    if input.thread_id.trim().is_empty() {
+    let is_ai_prompt = input.task_kind.trim().eq_ignore_ascii_case("ai_prompt");
+    if !is_ai_prompt && input.thread_id.trim().is_empty() {
         return Err("Mã cuộc trò chuyện không được để trống".into());
     }
-    if input.text.trim().is_empty() && input.attachment_path.trim().is_empty() {
+    if is_ai_prompt {
+        if input.text.trim().is_empty() {
+            return Err("Cần nhập yêu cầu (prompt) cho tác vụ AI theo lịch".into());
+        }
+    } else if input.text.trim().is_empty() && input.attachment_path.trim().is_empty() {
         return Err("Cần nhập nội dung tin nhắn hoặc chọn tệp đính kèm".into());
     }
+    let mut created_snapshot: Option<PathBuf> = None;
     if !input.attachment_path.trim().is_empty() {
         let canonical = {
             let approved = state
@@ -6433,13 +6462,41 @@ pub(crate) async fn schedule_create(
                 .unwrap_or_else(|e| e.into_inner());
             validate_approved_attachment_path(&approved, Path::new(input.attachment_path.trim()))?
         };
-        input.attachment_path = canonical.to_string_lossy().into_owned();
+        if input.snapshot_attachment {
+            let (snap_path, orig_name) =
+                crate::scheduler::create_attachment_snapshot(&state.paths.root, &canonical).await?;
+            input.attachment_path = snap_path.to_string_lossy().into_owned();
+            input.attachment_source_name = orig_name;
+            created_snapshot = Some(snap_path);
+        } else {
+            let orig_name = canonical
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            input.attachment_path = canonical.to_string_lossy().into_owned();
+            if input.attachment_source_name.trim().is_empty() {
+                input.attachment_source_name = orig_name;
+            }
+        }
+    } else {
+        input.snapshot_attachment = false;
+        input.attachment_source_name.clear();
     }
-    let created = {
+    let created_res = {
         let store = state.store.lock().await;
         store
             .create_scheduled_message(&input)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    };
+    let created = match created_res {
+        Ok(dto) => dto,
+        Err(err) => {
+            if let Some(snap) = created_snapshot {
+                let _ = tokio::fs::remove_file(snap).await;
+            }
+            return Err(err);
+        }
     };
     state.scheduler.notify_changed();
     let _ = app.emit("core://schedule-updated", &created);
@@ -6453,17 +6510,30 @@ pub(crate) async fn schedule_update(
     id: String,
     mut input: UpdateScheduledMessageInput,
 ) -> Result<Option<ScheduledMessageDto>, String> {
+    let existing = {
+        let store = state.store.lock().await;
+        store.get_scheduled_message(&id).ok().flatten()
+    };
+    let mut created_snapshot: Option<PathBuf> = None;
+    let mut old_snapshot_to_cleanup: Option<String> = None;
+
     if let Some(ref att_raw) = input.attachment_path {
         let trimmed = att_raw.trim();
-        if !trimmed.is_empty() {
-            let unchanged = {
-                let store = state.store.lock().await;
-                store
-                    .get_scheduled_message(&id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|cur| cur.attachment_path.trim() == trimmed)
-            };
+        if trimmed.is_empty() {
+            input.snapshot_attachment = Some(false);
+            input.attachment_source_name = Some(String::new());
+            if let Some(ref cur) = existing {
+                if cur.snapshot_attachment && !cur.attachment_path.trim().is_empty() {
+                    old_snapshot_to_cleanup = Some(cur.attachment_path.clone());
+                }
+            }
+        } else {
+            let unchanged = existing
+                .as_ref()
+                .is_some_and(|cur| cur.attachment_path.trim() == trimmed);
+            let want_snapshot = input
+                .snapshot_attachment
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|c| c.snapshot_attachment));
             if !unchanged {
                 let canonical = {
                     let approved = state
@@ -6472,16 +6542,84 @@ pub(crate) async fn schedule_update(
                         .unwrap_or_else(|e| e.into_inner());
                     validate_approved_attachment_path(&approved, Path::new(trimmed))?
                 };
-                input.attachment_path = Some(canonical.to_string_lossy().into_owned());
+                if want_snapshot {
+                    let (snap_path, orig_name) = crate::scheduler::create_attachment_snapshot(
+                        &state.paths.root,
+                        &canonical,
+                    )
+                    .await?;
+                    input.attachment_path = Some(snap_path.to_string_lossy().into_owned());
+                    input.attachment_source_name = Some(orig_name);
+                    input.snapshot_attachment = Some(true);
+                    created_snapshot = Some(snap_path);
+                } else {
+                    let orig_name = canonical
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    input.attachment_path = Some(canonical.to_string_lossy().into_owned());
+                    input.attachment_source_name = Some(orig_name);
+                    input.snapshot_attachment = Some(false);
+                }
+                if let Some(ref cur) = existing {
+                    if cur.snapshot_attachment && !cur.attachment_path.trim().is_empty() {
+                        old_snapshot_to_cleanup = Some(cur.attachment_path.clone());
+                    }
+                }
+            } else if want_snapshot
+                && existing.as_ref().is_some_and(|cur| !cur.snapshot_attachment)
+            {
+                // Same source path, user just opted into creating a frozen snapshot copy.
+                let src_path = Path::new(trimmed);
+                let (snap_path, orig_name) =
+                    crate::scheduler::create_attachment_snapshot(&state.paths.root, src_path)
+                        .await?;
+                input.attachment_path = Some(snap_path.to_string_lossy().into_owned());
+                input.attachment_source_name = Some(orig_name);
+                input.snapshot_attachment = Some(true);
+                created_snapshot = Some(snap_path);
+            }
+        }
+    } else if input.snapshot_attachment == Some(true) {
+        // User toggled snapshot ON without re-picking attachment path.
+        if let Some(ref cur) = existing {
+            if !cur.snapshot_attachment && !cur.attachment_path.trim().is_empty() {
+                let (snap_path, orig_name) = crate::scheduler::create_attachment_snapshot(
+                    &state.paths.root,
+                    Path::new(cur.attachment_path.trim()),
+                )
+                .await?;
+                input.attachment_path = Some(snap_path.to_string_lossy().into_owned());
+                input.attachment_source_name = Some(orig_name);
+                created_snapshot = Some(snap_path);
             }
         }
     }
-    let updated = {
+
+    let updated_res = {
         let store = state.store.lock().await;
         store
             .update_scheduled_message(&id, &input)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
     };
+    let updated = match updated_res {
+        Ok(val) => val,
+        Err(err) => {
+            if let Some(snap) = created_snapshot {
+                let _ = tokio::fs::remove_file(snap).await;
+            }
+            return Err(err);
+        }
+    };
+    if updated.is_none() {
+        if let Some(snap) = created_snapshot {
+            let _ = tokio::fs::remove_file(snap).await;
+        }
+    } else if let Some(old_snap) = old_snapshot_to_cleanup {
+        crate::scheduler::remove_attachment_snapshot_if_managed(&state.paths.root, &old_snap)
+            .await;
+    }
     if let Some(ref dto) = updated {
         state.scheduler.notify_changed();
         let _ = app.emit("core://schedule-updated", dto);
@@ -6524,6 +6662,10 @@ pub(crate) async fn schedule_delete(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<bool, String> {
+    let existing = {
+        let store = state.store.lock().await;
+        store.get_scheduled_message(&id).ok().flatten()
+    };
     let deleted = {
         let store = state.store.lock().await;
         store
@@ -6531,6 +6673,15 @@ pub(crate) async fn schedule_delete(
             .map_err(|e| e.to_string())?
     };
     if deleted {
+        if let Some(ref dto) = existing {
+            if dto.snapshot_attachment && !dto.attachment_path.trim().is_empty() {
+                crate::scheduler::remove_attachment_snapshot_if_managed(
+                    &state.paths.root,
+                    &dto.attachment_path,
+                )
+                .await;
+            }
+        }
         state.scheduler.notify_changed();
         let _ = app.emit("core://schedule-updated", serde_json::Value::Null);
     }

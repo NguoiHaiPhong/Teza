@@ -53,8 +53,8 @@ pub use gdrive::{
     HistoryDeltaImportReport, HistoryTranslationRecord, PendingCloudDeleteRecord,
 };
 pub use local_api::{
-    generate_api_token, hash_api_token, ApiAuditLogDto, ApiClientDto, ApiIdempotencyRecord,
-    CreatedApiClientDto,
+    generate_api_token, hash_api_token, sanitize_allowed_attachment_roots, ApiAuditLogDto,
+    ApiClientDto, ApiIdempotencyRecord, CreatedApiClientDto,
 };
 pub use local_backup::LocalHistoryStoreImportStats;
 pub use media::{

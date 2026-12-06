@@ -7,19 +7,33 @@
 //! retry backoff on transient errors.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 
+use zalo_core::ai::{
+    ai_chat_stream_session_with_backends, check_ai_relay_policy, AiBackend, AiCancelToken,
+    AiOperation, AiStreamEvent,
+};
+use zalo_core::antigravity_acp::{AcpPermissionCallback, AcpPermissionPrompt};
 use zalo_core::chat::messaging;
 use zalo_core::chat::parser::format_thread_preview;
 use zalo_core::chat::ThreadKind;
 use zalo_core::media_vault::MediaVault;
 use zalo_core::session::{Session, SessionError};
 use zalo_core::store::{MessageStore, ScheduledMessageDto};
+
+/// Directory under `<data_dir>` holding optional frozen snapshots of scheduled attachments.
+const SCHEDULED_SNAPSHOTS_DIR: &str = "scheduled_snapshots";
+/// Maximum wall-clock runtime for a single scheduled AI prompt job (5 minutes).
+const SCHEDULED_AI_JOB_TIMEOUT_SECS: u64 = 300;
+/// Maximum characters stored in `scheduled_messages.last_result`.
+const MAX_AI_JOB_RESULT_CHARS: usize = 1_500;
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Upper bound on idle sleep between schedule checks when no sooner item exists.
 pub const MAX_SCHEDULER_SLEEP_SECS: u64 = 60;
@@ -81,12 +95,134 @@ pub enum MisfireDecision {
     Ask,
 }
 
-/// Returns `true` for recurring schedule cadences (`daily`, `weekly`, `monthly`).
+/// Returns `true` for recurring schedule cadences (`daily`, `weekdays`, `weekly`, `monthly`).
 pub fn is_recurring(recurrence: &str) -> bool {
     matches!(
         recurrence.trim().to_ascii_lowercase().as_str(),
-        "daily" | "weekly" | "monthly"
+        "daily" | "weekdays" | "weekly" | "monthly"
     )
+}
+
+fn sanitize_snapshot_filename(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("attachment.bin");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+/// Create a managed disk-to-disk snapshot copy of `src_path` under
+/// `<teza_data_root>/scheduled_snapshots/`, returning `(snapshot_path, original_display_name)`.
+pub async fn create_attachment_snapshot(
+    teza_data_root: &Path,
+    src_path: &Path,
+) -> Result<(PathBuf, String), String> {
+    let meta = tokio::fs::metadata(src_path)
+        .await
+        .map_err(|e| format!("Không đọc được tệp nguồn để lưu bản sao cố định: {e}"))?;
+    if !meta.is_file() {
+        return Err("Đường dẫn tệp đính kèm không phải tệp hợp lệ".into());
+    }
+    if meta.len() == 0 {
+        return Err("Tệp đính kèm rỗng (0 byte)".into());
+    }
+    let orig_name = src_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment.bin")
+        .to_string();
+    let snap_dir = teza_data_root.join(SCHEDULED_SNAPSHOTS_DIR);
+    zalo_core::data_dir::ensure_private_dir(&snap_dir)
+        .map_err(|e| format!("Không tạo được thư mục bản sao lịch hẹn: {e}"))?;
+
+    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let safe_orig = sanitize_snapshot_filename(&orig_name);
+    let dst_name = format!(
+        "snap-{}-{}-{seq}__{safe_orig}",
+        now_epoch_ms(),
+        std::process::id()
+    );
+    let dst_path = snap_dir.join(dst_name);
+    tokio::fs::copy(src_path, &dst_path)
+        .await
+        .map_err(|e| format!("Không sao chép được tệp bản sao cố định: {e}"))?;
+    Ok((dst_path, orig_name))
+}
+
+/// Remove a snapshot file ONLY if it physically resides inside `<teza_data_root>/scheduled_snapshots/`.
+/// Never deletes user source files outside the managed snapshot directory.
+pub async fn remove_attachment_snapshot_if_managed(teza_data_root: &Path, path_str: &str) {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let snap_dir = teza_data_root.join(SCHEDULED_SNAPSHOTS_DIR);
+    let Ok(snap_root) = std::fs::canonicalize(&snap_dir) else {
+        return;
+    };
+    let Ok(target) = std::fs::canonicalize(Path::new(trimmed)) else {
+        return;
+    };
+    if target.starts_with(&snap_root) && target != snap_root {
+        let _ = tokio::fs::remove_file(target).await;
+    }
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+pub(crate) fn build_scheduled_ai_prompt(item: &ScheduledMessageDto) -> String {
+    let mut lines = vec![format!(
+        "[Tác vụ AI tự động theo lịch — ID: {}]",
+        item.id
+    )];
+    if !item.thread_id.trim().is_empty() {
+        lines.push(format!(
+            "Hội thoại mục tiêu: \"{}\" (thread_id: {}, loại: {})",
+            item.thread_title, item.thread_id, item.thread_kind
+        ));
+    }
+    if !item.attachment_path.trim().is_empty() {
+        let name_hint = if !item.attachment_source_name.trim().is_empty() {
+            format!(" (tên tệp gốc: {})", item.attachment_source_name.trim())
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "Tệp đính kèm tham chiếu: \"{}\"{name_hint}",
+            item.attachment_path.trim()
+        ));
+    }
+    lines.push(String::new());
+    lines.push("Yêu cầu của người dùng:".to_string());
+    lines.push(item.text.trim().to_string());
+    lines.join("\n")
 }
 
 /// Resolve the effective grace window in seconds: honors explicit `0` (strict 0s grace)
@@ -465,6 +601,20 @@ async fn process_claimed_schedule(
 
     let expected_uid = sess_snapshot.profile.uid.clone();
 
+    if item.task_kind.eq_ignore_ascii_case("ai_prompt") {
+        return process_scheduled_ai_job(
+            app,
+            sess_arc,
+            store_arc,
+            media_vault_arc,
+            gdrive_arc,
+            &sess_snapshot,
+            expected_uid,
+            item,
+        )
+        .await;
+    }
+
     let kind = if item.thread_kind.trim().is_empty() {
         let store = store_arc.lock().await;
         store
@@ -478,19 +628,33 @@ async fn process_claimed_schedule(
 
     let att_trimmed = item.attachment_path.trim();
     let text_trimmed = item.text.trim();
+    let display_att_name = item.attachment_source_name.trim();
 
     let send_result = if !att_trimmed.is_empty() {
         let att_path = Path::new(att_trimmed);
         match tokio::fs::metadata(att_path).await {
             Ok(meta) if meta.is_file() => {
-                messaging::send_attachment_file(
-                    &sess_snapshot,
-                    &item.thread_id,
-                    kind,
-                    att_path,
-                    text_trimmed,
-                )
-                .await
+                if !display_att_name.is_empty() {
+                    messaging::send_attachment_file_named(
+                        &sess_snapshot,
+                        &item.thread_id,
+                        kind,
+                        att_path,
+                        display_att_name,
+                        text_trimmed,
+                        None,
+                    )
+                    .await
+                } else {
+                    messaging::send_attachment_file(
+                        &sess_snapshot,
+                        &item.thread_id,
+                        kind,
+                        att_path,
+                        text_trimmed,
+                    )
+                    .await
+                }
             }
             _ => {
                 // Missing local attachment will not recover on automatic retry.
@@ -604,46 +768,64 @@ async fn process_claimed_schedule(
                 }
             }
 
-            // #31: Ingest sent attachment into MediaVault and notify Google Drive sync.
+            // #31: Ingest sent attachment into MediaVault (capped at 100 MiB to avoid duplicating
+            // huge files locally) and notify Google Drive sync.
             if !att_trimmed.is_empty() {
                 let src_path = PathBuf::from(att_trimmed);
-                let file_name = src_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|n| !n.trim().is_empty())
-                    .unwrap_or("attachment.bin")
-                    .to_string();
-                let media_kind = crate::infer_media_kind_for_attachment(&file_name, &msg.msg_type);
-                let mime = crate::infer_mime_from_filename_and_bytes(&file_name, None);
-                let url_opt = msg.attachment_url.clone();
-                let tid = msg.thread_id.clone();
-                let mid = msg.msg_id.clone();
-                let orig_name = msg.attachment_name.clone().or(Some(file_name));
-                let vault = media_vault_arc.read().await.clone();
-                let store_ingest = store_arc.clone();
-                let gdrive_ingest = gdrive_arc.clone();
-                let sess_ingest = sess_arc.clone();
-                let expected_uid_ingest = expected_uid.clone();
+                let src_size = tokio::fs::metadata(&src_path)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                if crate::commands::media::should_auto_ingest_outgoing_attachment(src_size) {
+                    let file_name = src_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or("attachment.bin")
+                        .to_string();
+                    let media_kind = crate::infer_media_kind_for_attachment(&file_name, &msg.msg_type);
+                    let mime = crate::infer_mime_from_filename_and_bytes(&file_name, None);
+                    let url_opt = msg.attachment_url.clone();
+                    let tid = msg.thread_id.clone();
+                    let mid = msg.msg_id.clone();
+                    let orig_name = msg.attachment_name.clone().or(Some(file_name));
+                    let vault = media_vault_arc.read().await.clone();
+                    let store_ingest = store_arc.clone();
+                    let gdrive_ingest = gdrive_arc.clone();
+                    let sess_ingest = sess_arc.clone();
+                    let expected_uid_ingest = expected_uid.clone();
+                    tokio::spawn(async move {
+                        let still_same = {
+                            let sess = sess_ingest.lock().await;
+                            sess.is_authenticated() && sess.profile.uid == expected_uid_ingest
+                        };
+                        if !still_same {
+                            return;
+                        }
+                        let _ = vault
+                            .ingest_local_file(
+                                &store_ingest,
+                                &src_path,
+                                media_kind,
+                                mime,
+                                url_opt.as_deref(),
+                                Some((tid.as_str(), mid.as_str())),
+                                orig_name.as_deref(),
+                            )
+                            .await;
+                        gdrive_ingest.notify_sync();
+                    });
+                }
+            }
+            // Clean up managed snapshot copy once a one-off schedule completes.
+            if item.snapshot_attachment && !is_recurring(&item.recurrence) && !att_trimmed.is_empty()
+            {
+                let data_root = app.state::<crate::AppState>().paths.root.clone();
+                let snap_path_owned = att_trimmed.to_string();
                 tokio::spawn(async move {
-                    let still_same = {
-                        let sess = sess_ingest.lock().await;
-                        sess.is_authenticated() && sess.profile.uid == expected_uid_ingest
-                    };
-                    if !still_same {
-                        return;
-                    }
-                    let _ = vault
-                        .ingest_local_file(
-                            &store_ingest,
-                            &src_path,
-                            media_kind,
-                            mime,
-                            url_opt.as_deref(),
-                            Some((tid.as_str(), mid.as_str())),
-                            orig_name.as_deref(),
-                        )
-                        .await;
-                    gdrive_ingest.notify_sync();
+                    // Brief delay so best-effort MediaVault ingest finishes reading if active.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    remove_attachment_snapshot_if_managed(&data_root, &snap_path_owned).await;
                 });
             }
             gdrive_arc.notify_sync();
@@ -672,6 +854,411 @@ async fn process_claimed_schedule(
                 let store = store_arc.lock().await;
                 store
                     .fail_or_retry_scheduled_message(&item.id, &err_text, retry_at, finish_now)
+                    .ok()
+                    .flatten()
+            };
+            emit_schedule_updated(app, updated.as_ref());
+            ScheduleStepOutcome::Attempted
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_scheduled_ai_job(
+    app: &AppHandle,
+    sess_arc: &Arc<Mutex<Session>>,
+    store_arc: &Arc<Mutex<MessageStore>>,
+    media_vault_arc: &Arc<RwLock<Arc<MediaVault>>>,
+    gdrive_arc: &Arc<crate::GDriveRuntime>,
+    sess_snapshot: &Session,
+    expected_uid: String,
+    item: ScheduledMessageDto,
+) -> ScheduleStepOutcome {
+    let state = app.state::<crate::AppState>();
+    let cfg = state.ai_config.lock().await.clone();
+    let finish_now = now_epoch_ms();
+
+    if !cfg.enabled {
+        let updated = {
+            let store = store_arc.lock().await;
+            store
+                .fail_or_retry_scheduled_message(
+                    &item.id,
+                    "Trợ lý AI đang tắt trong Cài đặt — không thể chạy tác vụ AI theo lịch",
+                    None,
+                    finish_now,
+                )
+                .ok()
+                .flatten()
+        };
+        emit_schedule_updated(app, updated.as_ref());
+        return ScheduleStepOutcome::NoNetworkAttempt;
+    }
+
+    let relay = state.relay_cfg.lock().await.clone();
+    if let Err(err) = check_ai_relay_policy(&cfg, &relay, AiOperation::Chat) {
+        let updated = {
+            let store = store_arc.lock().await;
+            store
+                .fail_or_retry_scheduled_message(
+                    &item.id,
+                    &format!("Tác vụ AI bị chặn bởi chính sách Relay: {err}"),
+                    None,
+                    finish_now,
+                )
+                .ok()
+                .flatten()
+        };
+        emit_schedule_updated(app, updated.as_ref());
+        return ScheduleStepOutcome::NoNetworkAttempt;
+    }
+
+    let att_trimmed = item.attachment_path.trim();
+    if !att_trimmed.is_empty() {
+        let exists = tokio::fs::metadata(Path::new(att_trimmed))
+            .await
+            .is_ok_and(|m| m.is_file());
+        if !exists {
+            let updated = {
+                let store = store_arc.lock().await;
+                store
+                    .fail_or_retry_scheduled_message(
+                        &item.id,
+                        "Tệp đính kèm tham chiếu cho tác vụ AI không còn tồn tại trên máy",
+                        None,
+                        finish_now,
+                    )
+                    .ok()
+                    .flatten()
+            };
+            emit_schedule_updated(app, updated.as_ref());
+            return ScheduleStepOutcome::NoNetworkAttempt;
+        }
+    }
+
+    let sid = format!("sched-ai-{}", item.id);
+    let prompt_full = build_scheduled_ai_prompt(&item);
+    let cancel_token = AiCancelToken::new();
+
+    let mcp_bridge_cfg = if matches!(cfg.backend, AiBackend::Zeroclaw | AiBackend::Antigravity) {
+        state.mcp_bridge.set_active_session_id(&sid);
+        state.mcp_bridge.endpoint_config_for(&cfg).await
+    } else {
+        None
+    };
+
+    let permission_cb: Option<AcpPermissionCallback> = if cfg.backend == AiBackend::Antigravity {
+        let bridge = state.mcp_bridge.clone();
+        Some(Arc::new(move |prompt: AcpPermissionPrompt| {
+            let bridge = bridge.clone();
+            Box::pin(async move {
+                let risk = crate::commands::ai::classify_antigravity_permission_risk(
+                    &prompt.kind,
+                    &prompt.tool_name,
+                );
+                let grant_key = format!("agy_sys:{}:{}", prompt.kind, prompt.tool_name);
+                let decision = bridge
+                    .request_external_approval(
+                        &prompt.session_id,
+                        &prompt.tool_name,
+                        &grant_key,
+                        "system",
+                        risk,
+                        prompt.title,
+                        prompt.summary,
+                        prompt.details,
+                    )
+                    .await;
+                crate::commands::ai::map_external_approval_decision(decision)
+            })
+        }))
+    } else {
+        None
+    };
+
+    let app_for_ev = app.clone();
+    let sid_for_ev = sid.clone();
+    let ai_fut = ai_chat_stream_session_with_backends(
+        &cfg,
+        &relay,
+        Some(&state.paths.root),
+        Some(&state.zeroclaw_acp),
+        Some(&state.antigravity_acp),
+        &sid,
+        &[],
+        &prompt_full,
+        Some(&cancel_token),
+        mcp_bridge_cfg.as_ref(),
+        permission_cb,
+        move |ev| {
+            if let AiStreamEvent::ToolCall {
+                tool_call_id,
+                tool_name,
+                status,
+                summary,
+            } = ev
+            {
+                let _ = app_for_ev.emit(
+                    "core://ai-tool-activity",
+                    serde_json::json!({
+                        "session_id": sid_for_ev,
+                        "tool_call_id": tool_call_id,
+                        "tool_name": tool_name,
+                        "status": status,
+                        "summary": summary,
+                    }),
+                );
+            }
+        },
+    );
+
+    let ai_res = match tokio::time::timeout(
+        Duration::from_secs(SCHEDULED_AI_JOB_TIMEOUT_SECS),
+        ai_fut,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            cancel_token.cancel();
+            Err(anyhow::anyhow!(
+                "Tác vụ AI theo lịch vượt quá giới hạn thời gian ({SCHEDULED_AI_JOB_TIMEOUT_SECS}s)"
+            ))
+        }
+    };
+
+    let same_account = {
+        let sess = sess_arc.lock().await;
+        sess.is_authenticated() && sess.profile.uid == expected_uid
+    };
+    if !same_account {
+        eprintln!(
+            "[teza][scheduler] account switched mid-AI-job for schedule {}; aborting DB/UI updates",
+            item.id
+        );
+        return ScheduleStepOutcome::Attempted;
+    }
+
+    let done_now = now_epoch_ms();
+    match ai_res {
+        Ok(reply) => {
+            let reply_text = reply.text.trim();
+            // For Cloud API backends (which do not have MCP tool-calling), if a target `thread_id`
+            // was chosen, automatically deliver the generated reply (and optional attachment) there.
+            if cfg.backend == AiBackend::CloudApi && !item.thread_id.trim().is_empty() {
+                let kind = if item.thread_kind.trim().is_empty() {
+                    let store = store_arc.lock().await;
+                    store
+                        .get_thread_kind(&item.thread_id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(ThreadKind::Direct)
+                } else {
+                    parse_thread_kind(&item.thread_kind)
+                };
+                let delivery_res = if !att_trimmed.is_empty() {
+                    let display_att_name = item.attachment_source_name.trim();
+                    let att_path = Path::new(att_trimmed);
+                    if !display_att_name.is_empty() {
+                        messaging::send_attachment_file_named(
+                            sess_snapshot,
+                            &item.thread_id,
+                            kind,
+                            att_path,
+                            display_att_name,
+                            reply_text,
+                            None,
+                        )
+                        .await
+                    } else {
+                        messaging::send_attachment_file(
+                            sess_snapshot,
+                            &item.thread_id,
+                            kind,
+                            att_path,
+                            reply_text,
+                        )
+                        .await
+                    }
+                } else if !reply_text.is_empty() {
+                    messaging::send_text(sess_snapshot, &item.thread_id, kind, reply_text).await
+                } else {
+                    Err(anyhow::anyhow!("Trợ lý AI trả về nội dung trống"))
+                };
+
+                match delivery_res {
+                    Ok(msg) => {
+                        let fallback_title =
+                            Some(item.thread_title.trim()).filter(|s| !s.is_empty());
+                        {
+                            let mut store = store_arc.lock().await;
+                            let _ = store.upsert_message(&msg);
+                            let preview = format_thread_preview(&msg.text, true, "", false);
+                            let _ = store.update_thread_preview_with_fallback_kind_and_meta(
+                                &msg.thread_id,
+                                &preview,
+                                msg.ts,
+                                false,
+                                true,
+                                Some(kind),
+                                fallback_title,
+                                None,
+                            );
+                        }
+                        let _ = app.emit("core://message-new", &msg);
+                        let _ = app.emit("core://threads-updated", ());
+
+                        if !att_trimmed.is_empty()
+                            && msg.msg_type == "chat.file"
+                            && !reply_text.is_empty()
+                        {
+                            if let Ok(cap_msg) = messaging::send_text(
+                                sess_snapshot,
+                                &item.thread_id,
+                                kind,
+                                reply_text,
+                            )
+                            .await
+                            {
+                                {
+                                    let mut store = store_arc.lock().await;
+                                    let _ = store.upsert_message(&cap_msg);
+                                    let preview =
+                                        format_thread_preview(&cap_msg.text, true, "", false);
+                                    let _ = store.update_thread_preview_with_fallback_kind_and_meta(
+                                        &cap_msg.thread_id,
+                                        &preview,
+                                        cap_msg.ts,
+                                        false,
+                                        true,
+                                        Some(kind),
+                                        fallback_title,
+                                        None,
+                                    );
+                                }
+                                let _ = app.emit("core://message-new", &cap_msg);
+                                let _ = app.emit("core://threads-updated", ());
+                            }
+                        }
+
+                        if !att_trimmed.is_empty() {
+                            let src_path = PathBuf::from(att_trimmed);
+                            let src_size = tokio::fs::metadata(&src_path)
+                                .await
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            if crate::commands::media::should_auto_ingest_outgoing_attachment(
+                                src_size,
+                            ) {
+                                let file_name = item
+                                    .attachment_source_name
+                                    .trim()
+                                    .to_string();
+                                let effective_name = if file_name.is_empty() {
+                                    src_path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("attachment.bin")
+                                        .to_string()
+                                } else {
+                                    file_name
+                                };
+                                let media_kind = crate::infer_media_kind_for_attachment(
+                                    &effective_name,
+                                    &msg.msg_type,
+                                );
+                                let mime =
+                                    crate::infer_mime_from_filename_and_bytes(&effective_name, None);
+                                let vault = media_vault_arc.read().await.clone();
+                                let store_ingest = store_arc.clone();
+                                let gdrive_ingest = gdrive_arc.clone();
+                                let tid = msg.thread_id.clone();
+                                let mid = msg.msg_id.clone();
+                                let url_opt = msg.attachment_url.clone();
+                                let orig_name = msg.attachment_name.clone().or(Some(effective_name));
+                                tokio::spawn(async move {
+                                    let _ = vault
+                                        .ingest_local_file(
+                                            &store_ingest,
+                                            &src_path,
+                                            media_kind,
+                                            mime,
+                                            url_opt.as_deref(),
+                                            Some((tid.as_str(), mid.as_str())),
+                                            orig_name.as_deref(),
+                                        )
+                                        .await;
+                                    gdrive_ingest.notify_sync();
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if is_expired_err(&err) {
+                            let updated = {
+                                let store = store_arc.lock().await;
+                                store
+                                    .revert_scheduled_message_to_pending(&item.id)
+                                    .ok()
+                                    .flatten()
+                            };
+                            emit_schedule_updated(app, updated.as_ref());
+                            return ScheduleStepOutcome::SessionExpired {
+                                expected_uid,
+                                reason: "Phiên đăng nhập đã hết hạn. Vui lòng quét lại mã QR."
+                                    .to_string(),
+                            };
+                        }
+                        let err_text =
+                            format!("Tác vụ AI đã tạo nội dung nhưng gửi tin thất bại: {err}");
+                        let retry_at = next_retry_ts(item.retry_count, done_now);
+                        let updated = {
+                            let store = store_arc.lock().await;
+                            store
+                                .fail_or_retry_scheduled_message(
+                                    &item.id, &err_text, retry_at, done_now,
+                                )
+                                .ok()
+                                .flatten()
+                        };
+                        emit_schedule_updated(app, updated.as_ref());
+                        return ScheduleStepOutcome::Attempted;
+                    }
+                }
+            }
+
+            let summary = if reply_text.is_empty() {
+                "Đã hoàn tất tác vụ AI.".to_string()
+            } else {
+                truncate_chars(reply_text, MAX_AI_JOB_RESULT_CHARS)
+            };
+            let updated_sched = {
+                let store = store_arc.lock().await;
+                store
+                    .complete_scheduled_message_with_result(&item.id, done_now, Some(&summary))
+                    .ok()
+                    .flatten()
+            };
+            emit_schedule_updated(app, updated_sched.as_ref());
+            if item.snapshot_attachment && !is_recurring(&item.recurrence) && !att_trimmed.is_empty()
+            {
+                let data_root = state.paths.root.clone();
+                let snap_path_owned = att_trimmed.to_string();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    remove_attachment_snapshot_if_managed(&data_root, &snap_path_owned).await;
+                });
+            }
+            gdrive_arc.notify_sync();
+            ScheduleStepOutcome::Attempted
+        }
+        Err(err) => {
+            let err_text = format!("Chạy tác vụ AI theo lịch thất bại: {err}");
+            let retry_at = next_retry_ts(item.retry_count, done_now);
+            let updated = {
+                let store = store_arc.lock().await;
+                store
+                    .fail_or_retry_scheduled_message(&item.id, &err_text, retry_at, done_now)
                     .ok()
                     .flatten()
             };
@@ -829,8 +1416,11 @@ mod tests {
             thread_id: "u_1".into(),
             thread_title: "User 1".into(),
             thread_kind: "direct".into(),
+            task_kind: "message".into(),
             text: "Hello".into(),
             attachment_path: String::new(),
+            snapshot_attachment: false,
+            attachment_source_name: String::new(),
             send_at_ts: send_at,
             next_attempt_ts: Some(send_at + 120_000),
             bypass_misfire: false,
@@ -841,6 +1431,7 @@ mod tests {
             status: "sending".into(),
             retry_count: 1,
             last_error: String::new(),
+            last_result: String::new(),
             created_at: send_at - 60_000,
             updated_at: send_at,
             sent_at_ts: 0,
@@ -884,5 +1475,85 @@ mod tests {
             evaluate_misfire_decision(&send_now_skip, send_at + 86_400_000),
             MisfireDecision::Proceed
         );
+    }
+
+    #[test]
+    fn weekdays_recurrence_snapshot_lifecycle_and_ai_prompt_builder() {
+        assert!(is_recurring("weekdays"));
+        assert!(is_recurring("WEEKDAYS"));
+        assert!(!is_recurring("once"));
+        assert_eq!(
+            classify_misfire(1_700_000_000_000, 1_700_000_700_000, "skip", 600, "weekdays"),
+            MisfireDecision::Skip {
+                advance_recurring: true
+            }
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let root = std::env::temp_dir().join(format!(
+                "teza-sched-snap-test-{}-{}",
+                std::process::id(),
+                now_epoch_ms()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let orig = root.join("Manpower control daily.xlsx");
+            std::fs::write(&orig, b"report-v1").unwrap();
+
+            let (snap_path, display_name) =
+                create_attachment_snapshot(&root, &orig).await.unwrap();
+            assert_eq!(display_name, "Manpower control daily.xlsx");
+            assert!(snap_path.is_file());
+            assert_eq!(std::fs::read(&snap_path).unwrap(), b"report-v1");
+
+            // Updating original leaves snapshot frozen.
+            std::fs::write(&orig, b"report-v2").unwrap();
+            assert_eq!(std::fs::read(&snap_path).unwrap(), b"report-v1");
+
+            // Safety: remove_attachment_snapshot_if_managed NEVER deletes user source file outside scheduled_snapshots.
+            remove_attachment_snapshot_if_managed(&root, &orig.to_string_lossy()).await;
+            assert!(orig.is_file());
+
+            // Managed snapshot IS removed cleanly.
+            remove_attachment_snapshot_if_managed(&root, &snap_path.to_string_lossy()).await;
+            assert!(!snap_path.exists());
+
+            let _ = std::fs::remove_dir_all(&root);
+        });
+
+        let ai_item = ScheduledMessageDto {
+            id: "sched_ai_1".into(),
+            thread_id: "grp_ops".into(),
+            thread_title: "Nhóm Vận Hành".into(),
+            thread_kind: "group".into(),
+            task_kind: "ai_prompt".into(),
+            text: "Đọc file Excel và gửi tóm tắt sáng".into(),
+            attachment_path: r"J:\reports\daily.xlsx".into(),
+            snapshot_attachment: false,
+            attachment_source_name: "daily.xlsx".into(),
+            send_at_ts: 1_700_000_000_000,
+            next_attempt_ts: None,
+            bypass_misfire: false,
+            anchor_day: None,
+            recurrence: "weekdays".into(),
+            misfire_policy: "ask".into(),
+            misfire_grace_secs: 600,
+            status: "pending".into(),
+            retry_count: 0,
+            last_error: String::new(),
+            last_result: String::new(),
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+            sent_at_ts: 0,
+        };
+        let prompt = build_scheduled_ai_prompt(&ai_item);
+        assert!(prompt.contains("sched_ai_1"));
+        assert!(prompt.contains("grp_ops"));
+        assert!(prompt.contains("daily.xlsx"));
+        assert!(prompt.contains("Đọc file Excel và gửi tóm tắt sáng"));
     }
 }

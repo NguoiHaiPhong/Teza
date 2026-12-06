@@ -38,13 +38,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch, Mutex, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
+use crate::commands::miniapps::{build_install_list, fork_miniapp_to_draft_core};
 use crate::file_dialog;
 use crate::miniapps::builtins::{get_builtin_miniapp, BUILTIN_MINIAPPS};
-use crate::miniapps::drafts::DraftWorkspace;
+use crate::miniapps::drafts::{DraftWorkspace, ForkDraftOptions};
 use crate::miniapps::drivers::{
     encode_zalo_approval_message, GroupAdminRoleSet, SharedFolderDriver,
 };
-use crate::miniapps::manifest::MiniAppPermission;
+use crate::miniapps::manifest::{MiniAppManifest, MiniAppPermission};
 use crate::miniapps::package::{
     load_miniapp_from_dir, unpack_teza_app_bytes_to_dir, verify_sha256_hex,
 };
@@ -82,7 +83,6 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 const MAX_BEARER_TOKEN_BYTES: usize = 512;
 const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 180;
 const MAX_AUDIT_ENTRIES: usize = 200;
-const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB
 const MAX_PS_COMMAND_BYTES: usize = 32 * 1024;
 const MAX_PS_OUTPUT_BYTES: usize = 128 * 1024; // 128 KiB per stream
 const MAX_WIN_READ_BYTES_DEFAULT: usize = 131_072;
@@ -145,8 +145,10 @@ const OBSIDIAN_TOOLS: [&str; 4] = [
     "obsidian_append_daily_note",
 ];
 
-const MINIAPP_DEV_TOOLS: [&str; 8] = [
+const MINIAPP_DEV_TOOLS: [&str; 10] = [
     "miniapp_get_sdk_spec",
+    "miniapp_list_installed",
+    "miniapp_fork_to_draft",
     "miniapp_list_drafts",
     "miniapp_read_draft_file",
     "miniapp_write_draft_file",
@@ -1422,7 +1424,7 @@ fn build_tool_schema(name: &str) -> Value {
             }),
         ),
         "send_attachment" => (
-            "Send a local file or image (<= 50 MiB, outside forbidden system paths) to a Teza conversation.",
+            "Send a local file or image (no client-side size cap, outside forbidden system paths) to a Teza conversation.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1485,18 +1487,20 @@ fn build_tool_schema(name: &str) -> Value {
             }),
         ),
         "create_schedule" => (
-            "Schedule a future text and/or file message to be sent automatically by Teza.",
+            "Schedule a future text/file message ('message') or recurring/one-off autonomous AI task ('ai_prompt') in Teza.",
             json!({
                 "type": "object",
                 "properties": {
-                    "thread_id": { "type": "string" },
+                    "task_kind": { "type": "string", "enum": ["message", "ai_prompt"], "description": "Default 'message'. Use 'ai_prompt' to schedule an AI prompt run." },
+                    "thread_id": { "type": "string", "description": "Required for 'message'; optional target conversation for 'ai_prompt'." },
                     "text": { "type": "string" },
                     "attachment_path": { "type": "string" },
+                    "snapshot_attachment": { "type": "boolean", "description": "Default false (reads live file at send time). Set true to freeze a snapshot copy." },
                     "send_at_ts": { "type": "integer", "description": "Future Unix timestamp in ms or seconds" },
-                    "recurrence": { "type": "string", "enum": ["once", "daily", "weekly", "monthly"] },
+                    "recurrence": { "type": "string", "enum": ["once", "daily", "weekdays", "weekly", "monthly"] },
                     "misfire_policy": { "type": "string", "enum": ["ask", "skip", "send_on_resume"] }
                 },
-                "required": ["thread_id", "send_at_ts"]
+                "required": ["send_at_ts"]
             }),
         ),
         "manage_schedule" => (
@@ -1680,6 +1684,32 @@ fn build_tool_schema(name: &str) -> Value {
                 "properties": {
                     "section": { "type": "string", "enum": ["all", "sdk", "css", "manifest", "templates"] }
                 }
+            }),
+        ),
+        "miniapp_list_installed" => (
+            "List all built-in and installed Teza Mini Apps (including `vn.teza.overtime-register` and custom apps). Optionally pass `group_id` to also inspect Mini Apps bound to that Zalo group before forking/modifying them.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "group_id": { "type": "string", "description": "Optional Zalo group thread ID to also list active/pending group Mini App bindings." }
+                }
+            }),
+        ),
+        "miniapp_fork_to_draft" => (
+            "Clone an existing built-in, installed personal, or group Mini App's complete source files (`manifest.json`, `icon.svg`, `index.html`, `style.css`, `app.js`, etc.) into `<data_dir>/ai_workspace/miniapps/<draft_id>/` so you can inspect and modify it cleanly. Built-in IDs are automatically rewritten to a custom ID (e.g. `vn.custom.overtime-register`); custom apps auto-bump their patch SemVer.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source_app_id": { "type": "string", "description": "Source Mini App ID to fork (e.g. 'vn.teza.overtime-register')." },
+                    "group_id": { "type": "string", "description": "Optional Zalo group thread ID when forking a group-bound Mini App package." },
+                    "version": { "type": "string", "description": "Optional specific version when multiple versions exist in a group." },
+                    "draft_id": { "type": "string", "description": "Optional target draft folder slug (auto-generated unique slug if omitted)." },
+                    "new_app_id": { "type": "string", "description": "Optional custom manifest ID (must not collide with a built-in app ID)." },
+                    "new_name": { "type": "string", "description": "Optional custom display name for the forked Mini App." },
+                    "new_version": { "type": "string", "description": "Optional SemVer MAJOR.MINOR.PATCH version." },
+                    "overwrite": { "type": "boolean", "description": "If true, replace an existing draft folder with the same draft_id (default: false)." }
+                },
+                "required": ["source_app_id"]
             }),
         ),
         "miniapp_list_drafts" => (
@@ -2064,10 +2094,69 @@ fn validate_attachment_source_path(
     if size == 0 {
         return Err("Tệp đính kèm rỗng (0 byte)".into());
     }
-    if size > MAX_ATTACHMENT_BYTES {
-        return Err("Tệp đính kèm vượt quá giới hạn 50 MiB".into());
+    Ok((resolved, size))
+}
+
+/// Shared path validator for Local HTTP API attachment sends & schedules:
+/// - Rejects control chars / NTFS ADS / relative paths
+/// - Canonicalizes symlinks/junctions safely
+/// - Always blocks OS/SSH/Teza private data paths (`is_path_forbidden`)
+/// - Requires the resolved file to reside inside one of the client's `allowed_attachment_roots`
+pub(crate) fn validate_local_api_attachment_path(
+    raw: &str,
+    allowed_roots: &[String],
+    teza_data_root: &Path,
+) -> Result<(PathBuf, u64), String> {
+    if allowed_roots.is_empty() {
+        return Err(
+            "API client chưa cấu hình thư mục được phép (allowed_attachment_roots) để gửi tệp"
+                .into(),
+        );
     }
-    messaging::validate_attachment_size(size).map_err(|e| e.to_string())?;
+    let clean = validate_raw_path_chars(raw)?;
+    let input = PathBuf::from(clean);
+    if !input.is_absolute() {
+        return Err("attachment_path phải là đường dẫn tuyệt đối trên máy cục bộ".into());
+    }
+    let resolved = resolve_path_safely(&input)?;
+    let workspace_dir = teza_data_root.join("ai_workspace");
+    if is_path_forbidden(&resolved, &workspace_dir, teza_data_root) {
+        return Err(format!(
+            "Không được phép gửi tệp từ thư mục được bảo vệ: {}",
+            resolved.display()
+        ));
+    }
+    let mut allowed_matched = false;
+    for root_raw in allowed_roots {
+        let root_trim = root_raw.trim();
+        if root_trim.is_empty() {
+            continue;
+        }
+        let root_path = PathBuf::from(root_trim);
+        if !root_path.is_absolute() {
+            continue;
+        }
+        let root_resolved = resolve_path_safely(&root_path).unwrap_or(root_path);
+        if path_starts_with_ci(&resolved, &root_resolved) {
+            allowed_matched = true;
+            break;
+        }
+    }
+    if !allowed_matched {
+        return Err(format!(
+            "Đường dẫn tệp nằm ngoài danh sách thư mục được phép (allowed_attachment_roots): {}",
+            resolved.display()
+        ));
+    }
+    let meta = std::fs::metadata(&resolved)
+        .map_err(|_| format!("Không tìm thấy tệp đính kèm: {}", resolved.display()))?;
+    if !meta.is_file() {
+        return Err("Đường dẫn tệp đính kèm phải là một tệp hợp lệ".into());
+    }
+    let size = meta.len();
+    if size == 0 {
+        return Err("Tệp đính kèm rỗng (0 byte)".into());
+    }
     Ok((resolved, size))
 }
 
@@ -2921,6 +3010,14 @@ async fn execute_mcp_tool_call(tool_name: &str, args: Value, ctx: &McpServerCont
         "miniapp_get_sdk_spec" => wrap_auto(
             tool_miniapp_get_sdk_spec(&args, ctx).await,
             "Đọc tài liệu SDK Mini App",
+        ),
+        "miniapp_list_installed" => wrap_auto(
+            tool_miniapp_list_installed(&args, ctx).await,
+            "Liệt kê Mini App đã cài & dựng sẵn",
+        ),
+        "miniapp_fork_to_draft" => wrap_auto(
+            tool_miniapp_fork_to_draft(&args, ctx).await,
+            "Sao chép Mini App ra bản nháp để sửa",
         ),
         "miniapp_list_drafts" => wrap_auto(
             tool_miniapp_list_drafts(ctx).await,
@@ -4029,27 +4126,30 @@ async fn tool_send_attachment(
         }
     }
 
-    // Best-effort ingest into MediaVault matching `message_send_attachment_path`.
-    let vault = ctx.deps.media_vault.read().await.clone();
-    let media_kind = if messaging::is_image_extension(&file_name) {
-        "image"
-    } else if saved.msg_type.contains("video") {
-        "video"
-    } else {
-        "file"
-    };
-    let mime = messaging::mime_from_extension(&file_name);
-    let _ = vault
-        .ingest_local_file(
-            &ctx.deps.store,
-            &resolved,
-            media_kind,
-            mime,
-            saved.attachment_url.as_deref(),
-            Some((saved.thread_id.as_str(), saved.msg_id.as_str())),
-            saved.attachment_name.as_deref().or(Some(file_name.as_str())),
-        )
-        .await;
+    // Best-effort ingest into MediaVault matching `message_send_attachment_path`
+    // (skip >100 MiB files so huge uploads never duplicate gigabytes into local vault).
+    if crate::commands::media::should_auto_ingest_outgoing_attachment(size_bytes) {
+        let vault = ctx.deps.media_vault.read().await.clone();
+        let media_kind = if messaging::is_image_extension(&file_name) {
+            "image"
+        } else if saved.msg_type.contains("video") {
+            "video"
+        } else {
+            "file"
+        };
+        let mime = messaging::mime_from_extension(&file_name);
+        let _ = vault
+            .ingest_local_file(
+                &ctx.deps.store,
+                &resolved,
+                media_kind,
+                mime,
+                saved.attachment_url.as_deref(),
+                Some((saved.thread_id.as_str(), saved.msg_id.as_str())),
+                saved.attachment_name.as_deref().or(Some(file_name.as_str())),
+            )
+            .await;
+    }
     ctx.sink.notify_gdrive_sync();
 
     Ok((
@@ -4508,10 +4608,28 @@ async fn tool_create_schedule(
     session_id: &str,
     ctx: &McpServerContext,
 ) -> Result<(ApprovalOutcome, String, Value), (String, String, String)> {
-    let thread_id = req_str(args, "thread_id")
-        .map_err(|e| ("auto".into(), "Tạo tin hẹn giờ".into(), e))?;
+    let task_kind = opt_str(args, "task_kind")
+        .unwrap_or("message")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(task_kind.as_str(), "message" | "ai_prompt") {
+        return Err((
+            "auto".into(),
+            "Tạo lịch hẹn".into(),
+            "task_kind phải là 'message' hoặc 'ai_prompt'".into(),
+        ));
+    }
+    let thread_id = opt_str(args, "thread_id").unwrap_or("").trim().to_string();
+    if task_kind == "message" && thread_id.is_empty() {
+        return Err((
+            "auto".into(),
+            "Tạo tin hẹn giờ".into(),
+            "Thiếu tham số thread_id".into(),
+        ));
+    }
     let text = opt_str(args, "text").unwrap_or("").trim().to_string();
     let att_raw = opt_str(args, "attachment_path").unwrap_or("").trim().to_string();
+    let snapshot_attachment = opt_bool(args, "snapshot_attachment").unwrap_or(false);
     let send_at_raw = opt_i64(args, "send_at_ts")
         .ok_or_else(|| ("auto".into(), "Tạo tin hẹn giờ".into(), "Thiếu tham số send_at_ts".into()))?;
     let recurrence = opt_str(args, "recurrence").unwrap_or("once").trim().to_ascii_lowercase();
@@ -4520,7 +4638,15 @@ async fn tool_create_schedule(
         .trim()
         .to_ascii_lowercase();
 
-    if text.is_empty() && att_raw.is_empty() {
+    if task_kind == "ai_prompt" {
+        if text.is_empty() {
+            return Err((
+                "auto".into(),
+                "Tạo tác vụ AI theo lịch".into(),
+                "Cần nhập nội dung prompt (text) cho tác vụ AI theo lịch".into(),
+            ));
+        }
+    } else if text.is_empty() && att_raw.is_empty() {
         return Err((
             "auto".into(),
             "Tạo tin hẹn giờ".into(),
@@ -4528,7 +4654,9 @@ async fn tool_create_schedule(
         ));
     }
 
-    enforce_allowed_thread_scope(cfg, &thread_id)?;
+    if !thread_id.is_empty() {
+        enforce_allowed_thread_scope(cfg, &thread_id)?;
+    }
 
     let send_at_ts = normalize_ts_ms(send_at_raw);
     let now = now_ms();
@@ -4547,26 +4675,38 @@ async fn tool_create_schedule(
         ));
     }
 
-    let attachment_path = if !att_raw.is_empty() {
+    let resolved_att = if !att_raw.is_empty() {
         let (resolved, _) =
             validate_attachment_source_path(&att_raw, &ctx.workspace_dir, &ctx.paths.root)
                 .map_err(|e| ("blocked".into(), "Chặn tệp hẹn giờ".into(), e))?;
-        file_dialog::normalize_os_display_path(&resolved)
-            .to_string_lossy()
-            .into_owned()
+        Some(resolved)
     } else {
-        String::new()
+        None
     };
 
-    let (title, kind) = lookup_thread_display_and_kind(&ctx.deps.store, &thread_id).await;
-    let kind_str = match kind {
-        ThreadKind::Direct => "direct",
-        ThreadKind::Group => "group",
-        ThreadKind::Cloud => "cloud",
-    }
-    .to_string();
+    let display_att_path = resolved_att
+        .as_ref()
+        .map(|p| file_dialog::normalize_os_display_path(p).to_string_lossy().into_owned())
+        .unwrap_or_default();
 
-    let summary = format!("Hẹn giờ gửi tới {title} lúc {send_at_ts}");
+    let (title, kind_str) = if !thread_id.is_empty() {
+        let (t, k) = lookup_thread_display_and_kind(&ctx.deps.store, &thread_id).await;
+        let ks = match k {
+            ThreadKind::Direct => "direct",
+            ThreadKind::Group => "group",
+            ThreadKind::Cloud => "cloud",
+        }
+        .to_string();
+        (t, ks)
+    } else {
+        ("Tác vụ AI".to_string(), "direct".to_string())
+    };
+
+    let summary = if task_kind == "ai_prompt" {
+        format!("Lên lịch tác vụ AI ({title}) lúc {send_at_ts}")
+    } else {
+        format!("Hẹn giờ gửi tới {title} lúc {send_at_ts}")
+    };
     let need_approval = cfg.teza_access_level == TezaAccessLevel::Supervised;
     let decision = maybe_require_approval(
         ctx,
@@ -4576,16 +4716,22 @@ async fn tool_create_schedule(
         "create_schedule",
         "teza",
         "medium",
-        format!("Tạo tin hẹn giờ tới {title}"),
+        if task_kind == "ai_prompt" {
+            format!("Tạo tác vụ AI theo lịch ({title})")
+        } else {
+            format!("Tạo tin hẹn giờ tới {title}")
+        },
         summary.clone(),
         json!({
+            "task_kind": task_kind,
             "recipient": title,
             "recipient_name": title,
             "thread_title": title,
             "thread_id": thread_id,
             "text": text,
-            "attachment": attachment_path,
-            "attachment_path": attachment_path,
+            "attachment": display_att_path,
+            "attachment_path": display_att_path,
+            "snapshot_attachment": snapshot_attachment && resolved_att.is_some(),
             "send_at_ts": send_at_ts,
             "schedule_time": format!("{send_at_ts}"),
             "recurrence": recurrence,
@@ -4594,23 +4740,60 @@ async fn tool_create_schedule(
     )
     .await?;
 
+    let (attachment_path, attachment_source_name, effective_snapshot, created_snap) =
+        if let Some(ref resolved) = resolved_att {
+            if snapshot_attachment {
+                let (snap_path, orig_name) =
+                    crate::scheduler::create_attachment_snapshot(&ctx.paths.root, resolved)
+                        .await
+                        .map_err(|e| (decision.audit_str().into(), summary.clone(), e))?;
+                (
+                    snap_path.to_string_lossy().into_owned(),
+                    orig_name,
+                    true,
+                    Some(snap_path),
+                )
+            } else {
+                let orig_name = resolved
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                (display_att_path, orig_name, false, None)
+            }
+        } else {
+            (String::new(), String::new(), false, None)
+        };
+
     let input = NewScheduledMessageInput {
         thread_id: thread_id.clone(),
         thread_title: title,
         thread_kind: kind_str,
+        task_kind,
         text,
         attachment_path,
+        snapshot_attachment: effective_snapshot,
+        attachment_source_name,
         send_at_ts,
         recurrence,
         misfire_policy,
         misfire_grace_secs: 600,
     };
 
-    let created = {
+    let created_res = {
         let store = ctx.deps.store.lock().await;
         store
             .create_scheduled_message(&input)
-            .map_err(|e| (decision.audit_str().into(), summary.clone(), e.to_string()))?
+            .map_err(|e| (decision.audit_str().into(), summary.clone(), e.to_string()))
+    };
+    let created = match created_res {
+        Ok(dto) => dto,
+        Err(err) => {
+            if let Some(snap) = created_snap {
+                let _ = tokio::fs::remove_file(snap).await;
+            }
+            return Err(err);
+        }
     };
     ctx.deps.scheduler.notify_changed();
     ctx.sink.emit_json("core://schedule-updated", &created);
@@ -4650,7 +4833,9 @@ async fn tool_manage_schedule(
                 ("auto".into(), "Quản lý lịch hẹn".into(), format!("Không tìm thấy lịch hẹn '{schedule_id}'"))
             })?
     };
-    enforce_allowed_thread_scope(cfg, &existing.thread_id)?;
+    if !existing.thread_id.trim().is_empty() {
+        enforce_allowed_thread_scope(cfg, &existing.thread_id)?;
+    }
 
     let summary = format!("Lịch hẹn {schedule_id}: {action}");
     let need_approval = cfg.teza_access_level == TezaAccessLevel::Supervised;
@@ -4706,6 +4891,13 @@ async fn tool_manage_schedule(
                     .map_err(|e| (decision.audit_str().into(), summary.clone(), e.to_string()))?
             };
             if ok {
+                if existing.snapshot_attachment && !existing.attachment_path.trim().is_empty() {
+                    crate::scheduler::remove_attachment_snapshot_if_managed(
+                        &ctx.paths.root,
+                        &existing.attachment_path,
+                    )
+                    .await;
+                }
                 ctx.deps.scheduler.notify_changed();
                 ctx.sink.emit_json("core://schedule-updated", &Value::Null);
             }
@@ -6518,6 +6710,157 @@ async fn tool_miniapp_get_sdk_spec(
             "supported_permissions": perms,
             "builtin_app_ids": builtins,
             "spec_markdown": SDK_SPEC_MARKDOWN,
+        }),
+    ))
+}
+
+async fn tool_miniapp_list_installed(
+    args: &Value,
+    ctx: &McpServerContext,
+) -> Result<(String, Value), String> {
+    let group_id = opt_str(args, "group_id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref gid) = group_id {
+        if gid.contains("..")
+            || gid.contains('/')
+            || gid.contains('\\')
+            || gid.contains(':')
+            || gid.bytes().any(|b| b < 0x20 || b == 0x7F)
+        {
+            return Err(format!("group_id không hợp lệ: '{gid}'"));
+        }
+    }
+
+    let (installed, group_bindings) = {
+        let store = ctx.deps.store.lock().await;
+        let list = build_install_list(&store)?;
+        let g_list = if let Some(ref gid) = group_id {
+            store
+                .list_miniapp_group_bindings(gid, None)
+                .map_err(|e| e.to_string())?
+        } else {
+            Vec::new()
+        };
+        (list, g_list)
+    };
+
+    let installed_json: Vec<Value> = installed
+        .into_iter()
+        .map(|item| {
+            let perms: Vec<&str> = item
+                .manifest
+                .permissions
+                .iter()
+                .map(|p| p.as_str())
+                .collect();
+            json!({
+                "app_id": item.app_id,
+                "name": item.manifest.name,
+                "version": item.version,
+                "scope": item.scope,
+                "source": item.source,
+                "is_builtin": item.is_builtin,
+                "enabled": item.enabled,
+                "description": item.manifest.description,
+                "permissions": perms,
+                "network_allowlist": item.manifest.network_allowlist,
+            })
+        })
+        .collect();
+
+    let group_json: Vec<Value> = group_bindings
+        .into_iter()
+        .map(|rec| {
+            let parsed = MiniAppManifest::parse_and_validate(&rec.manifest_json).ok();
+            let perms: Vec<&str> = parsed
+                .as_ref()
+                .map(|m| m.permissions.iter().map(|p| p.as_str()).collect())
+                .unwrap_or_default();
+            json!({
+                "group_id": rec.group_id,
+                "app_id": rec.app_id,
+                "name": parsed.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| rec.app_id.clone()),
+                "version": rec.version,
+                "status": rec.status,
+                "is_builtin": get_builtin_miniapp(&rec.app_id).is_some(),
+                "description": parsed.as_ref().map(|m| m.description.clone()).unwrap_or_default(),
+                "permissions": perms,
+            })
+        })
+        .collect();
+
+    let installed_count = installed_json.len();
+    let group_count = group_json.len();
+    let summary = match group_id.as_deref() {
+        Some(gid) => format!("Liệt kê {installed_count} Mini App (và {group_count} Mini App của nhóm {gid})"),
+        None => format!("Liệt kê {installed_count} Mini App đã cài & dựng sẵn"),
+    };
+    Ok((
+        summary,
+        json!({
+            "ok": true,
+            "count": installed_count,
+            "installed": installed_json,
+            "group_id": group_id,
+            "group_bindings": group_json,
+        }),
+    ))
+}
+
+async fn tool_miniapp_fork_to_draft(
+    args: &Value,
+    ctx: &McpServerContext,
+) -> Result<(String, Value), String> {
+    let source_app_id = req_str(args, "source_app_id")?;
+    let group_id = opt_str_owned(args, "group_id");
+    let version = opt_str_owned(args, "version");
+    let opts = ForkDraftOptions {
+        draft_id: opt_str_owned(args, "draft_id"),
+        new_app_id: opt_str_owned(args, "new_app_id"),
+        new_name: opt_str_owned(args, "new_name"),
+        new_version: opt_str_owned(args, "new_version"),
+        overwrite: opt_bool(args, "overwrite").unwrap_or(false),
+    };
+    let relay = ctx.deps.session.lock().await.relay.clone();
+    let res = fork_miniapp_to_draft_core(
+        &ctx.paths.root,
+        &ctx.deps.store,
+        relay,
+        &source_app_id,
+        group_id.as_deref(),
+        version.as_deref(),
+        opts,
+    )
+    .await?;
+
+    let summary = format!(
+        "Sao chép '{}' ({}) sang bản nháp '{}' ({} v{})",
+        res.source_app_id, res.source_kind, res.draft_id, res.manifest_id, res.manifest_version
+    );
+    Ok((
+        summary,
+        json!({
+            "ok": true,
+            "draft_id": res.draft_id,
+            "source_app_id": res.source_app_id,
+            "source_version": res.source_version,
+            "source_kind": res.source_kind,
+            "manifest_id": res.manifest_id,
+            "manifest_name": res.manifest_name,
+            "manifest_version": res.manifest_version,
+            "manifest_id_rewritten": res.manifest_id_rewritten,
+            "file_count": res.file_count,
+            "total_bytes": res.total_bytes,
+            "files": res.files,
+            "next_steps": [
+                "Use miniapp_read_draft_file to inspect files in this draft before editing.",
+                "Apply requested edits with miniapp_write_draft_file.",
+                "Run miniapp_validate_draft until valid=true (0 errors).",
+                "Call miniapp_preview_draft so the user can test live.",
+                "After user approval, call miniapp_submit_to_group (group apps) or miniapp_pack_and_install (personal apps)."
+            ]
         }),
     ))
 }
@@ -9529,6 +9872,116 @@ mod tests {
             std::fs::read(&approved_pkg_path).unwrap(),
             approved_bytes_before
         );
+
+        // 7. miniapp_list_installed + miniapp_fork_to_draft (built-in overtime & custom group app)
+        let (_, inst_list_resp) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {
+                    "name": "miniapp_list_installed",
+                    "arguments": { "group_id": "g_team_01" }
+                }
+            }),
+        )
+        .await;
+        assert!(inst_list_resp["result"].get("isError").is_none());
+        let inst_list_json: Value = serde_json::from_str(
+            inst_list_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let installed_arr = inst_list_json["installed"].as_array().unwrap();
+        assert!(installed_arr
+            .iter()
+            .any(|a| a["app_id"] == "vn.teza.overtime-register" && a["is_builtin"] == true));
+        assert!(installed_arr
+            .iter()
+            .any(|a| a["app_id"] == "vn.teza.ai-test-app" && a["is_builtin"] == false));
+        let group_arr = inst_list_json["group_bindings"].as_array().unwrap();
+        assert!(group_arr
+            .iter()
+            .any(|g| g["app_id"] == "vn.teza.ai-test-app" && g["status"] == "approved"));
+
+        let (_, fork_ot_resp) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {
+                    "name": "miniapp_fork_to_draft",
+                    "arguments": { "source_app_id": "vn.teza.overtime-register" }
+                }
+            }),
+        )
+        .await;
+        assert!(fork_ot_resp["result"].get("isError").is_none());
+        let fork_ot_json: Value = serde_json::from_str(
+            fork_ot_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fork_ot_json["draft_id"], "overtime-register-edit");
+        assert_eq!(fork_ot_json["manifest_id"], "vn.custom.overtime-register");
+        assert_eq!(fork_ot_json["manifest_id_rewritten"], true);
+        assert_eq!(fork_ot_json["file_count"], 5);
+
+        let (_, lint_fork_resp) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 24,
+                "method": "tools/call",
+                "params": {
+                    "name": "miniapp_validate_draft",
+                    "arguments": { "draft_id": "overtime-register-edit" }
+                }
+            }),
+        )
+        .await;
+        let lint_fork_json: Value = serde_json::from_str(
+            lint_fork_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lint_fork_json["valid"], true);
+
+        let (_, fork_grp_resp) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 25,
+                "method": "tools/call",
+                "params": {
+                    "name": "miniapp_fork_to_draft",
+                    "arguments": {
+                        "source_app_id": "vn.teza.ai-test-app",
+                        "group_id": "g_team_01"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(fork_grp_resp["result"].get("isError").is_none());
+        let fork_grp_json: Value = serde_json::from_str(
+            fork_grp_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fork_grp_json["manifest_id"], "vn.teza.ai-test-app");
+        assert_eq!(fork_grp_json["manifest_version"], "1.0.1");
+        assert_eq!(fork_grp_json["manifest_id_rewritten"], false);
 
         bridge.stop().await;
         let _ = std::fs::remove_dir_all(&root);

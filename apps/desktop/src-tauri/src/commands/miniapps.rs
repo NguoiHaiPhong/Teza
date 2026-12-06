@@ -30,7 +30,9 @@ use crate::file_dialog;
 use crate::miniapps::builtins::{
     get_builtin_miniapp, pack_builtin_miniapp, BUILTIN_MINIAPPS,
 };
-use crate::miniapps::drafts::{validate_draft_file_map, validate_draft_id, DraftWorkspace};
+use crate::miniapps::drafts::{
+    validate_draft_file_map, validate_draft_id, DraftWorkspace, ForkDraftOptions, ForkDraftResult,
+};
 use crate::miniapps::drivers::{
     encode_zalo_approval_message, encode_zalo_event_message,
     parse_and_verify_zalo_approval_message, reduce_group_db_events, GroupAdminRoleSet,
@@ -50,8 +52,9 @@ use crate::miniapps::net_proxy::{
     NetFetchRequest, NetProxyPolicyOptions, NET_PROXY_MAX_RESPONSE_BODY_BYTES,
 };
 use crate::miniapps::package::{
-    build_teza_app_zip_bytes, load_local_miniapp_package, parse_teza_app_zip_bytes, sha256_file,
-    unpack_teza_app_bytes_to_dir, verify_sha256_hex, PackedMiniApp, MAX_PACKAGE_ARCHIVE_BYTES,
+    build_teza_app_zip_bytes, load_local_miniapp_package, load_miniapp_from_dir,
+    parse_teza_app_zip_bytes, sha256_file, unpack_teza_app_bytes_to_dir, verify_sha256_hex,
+    PackedMiniApp, MAX_PACKAGE_ARCHIVE_BYTES,
 };
 use crate::miniapps::protocol::{
     build_strict_csp_header, inject_html_bootstrap, parse_teza_app_uri, resolve_mime_type,
@@ -924,7 +927,7 @@ fn normalize_permission_decision_input(raw: &str) -> Result<&'static str, String
     }
 }
 
-fn build_install_list(store: &MessageStore) -> Result<Vec<MiniAppInstallDto>, String> {
+pub(crate) fn build_install_list(store: &MessageStore) -> Result<Vec<MiniAppInstallDto>, String> {
     let persisted = store.list_miniapp_installs().map_err(|e| e.to_string())?;
     let mut by_id: HashMap<String, MiniAppInstallRecord> = persisted
         .into_iter()
@@ -4980,6 +4983,301 @@ pub(crate) async fn miniapp_create_from_files(
         archive_bytes,
         "template",
         target_group_id,
+    )
+    .await
+}
+
+fn validate_safe_group_id_for_fork(raw: &str) -> Result<String, String> {
+    let gid = raw.trim().to_string();
+    if gid.is_empty() {
+        return Err("group_id không được để trống.".into());
+    }
+    if gid.contains("..")
+        || gid.contains('/')
+        || gid.contains('\\')
+        || gid.contains(':')
+        || gid.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return Err(format!("group_id không hợp lệ: '{gid}'"));
+    }
+    Ok(gid)
+}
+
+struct ResolvedForkSource {
+    files: BTreeMap<String, Vec<u8>>,
+    source_version: String,
+    source_kind: &'static str,
+    is_source_builtin: bool,
+}
+
+/// Resolves verified source files for a built-in, installed personal, or group-bound Mini App
+/// and forks them into `<data_root>/ai_workspace/miniapps/<draft_id>/`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fork_miniapp_to_draft_core(
+    data_root: &Path,
+    store_arc: &Arc<tokio::sync::Mutex<MessageStore>>,
+    relay: RelayConfig,
+    source_app_id: &str,
+    group_id: Option<&str>,
+    version: Option<&str>,
+    opts: ForkDraftOptions,
+) -> Result<ForkDraftResult, String> {
+    let clean_app_id = source_app_id.trim().to_string();
+    if clean_app_id.is_empty() {
+        return Err("source_app_id không được để trống.".into());
+    }
+    validate_app_id(&clean_app_id).map_err(|e| format!("source_app_id không hợp lệ: {e}"))?;
+
+    let clean_group_id = match group_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_safe_group_id_for_fork(raw)?),
+        None => None,
+    };
+    let clean_version = version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut resolved: Option<ResolvedForkSource> = None;
+
+    // 1. Group binding lookup when `group_id` is supplied (prefer approved latest matching version).
+    if let Some(ref gid) = clean_group_id {
+        let (bindings, driver_cfg) = {
+            let store = store_arc.lock().await;
+            let list = store
+                .list_miniapp_group_bindings(gid, None)
+                .map_err(|e| e.to_string())?;
+            let drv = store
+                .get_or_default_miniapp_group_driver(gid)
+                .map_err(|e| e.to_string())?;
+            (list, drv)
+        };
+        let mut matching: Vec<MiniAppGroupBindingRecord> = bindings
+            .into_iter()
+            .filter(|b| {
+                b.app_id == clean_app_id
+                    && clean_version
+                        .as_deref()
+                        .is_none_or(|ver| b.version == ver)
+            })
+            .collect();
+        matching.sort_by(|a, b| {
+            let a_ok = usize::from(a.status == MINIAPP_BINDING_APPROVED);
+            let b_ok = usize::from(b.status == MINIAPP_BINDING_APPROVED);
+            b_ok.cmp(&a_ok).then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+
+        if let Some(binding) = matching.into_iter().next() {
+            let is_builtin = get_builtin_miniapp(&clean_app_id).is_some();
+            if !binding.package_path.trim().is_empty() {
+                let pkg_path = PathBuf::from(&binding.package_path);
+                let expected_sha = binding.sha256.clone();
+                let expected_id = binding.app_id.clone();
+                let expected_ver = binding.version.clone();
+                let (manifest, files) = tokio::task::spawn_blocking(move || {
+                    verify_and_load_verified_package(
+                        &pkg_path,
+                        &expected_sha,
+                        &expected_id,
+                        Some(&expected_ver),
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                resolved = Some(ResolvedForkSource {
+                    files,
+                    source_version: manifest.version,
+                    source_kind: "group_binding",
+                    is_source_builtin: is_builtin,
+                });
+            } else if let Some(builtin) = get_builtin_miniapp(&clean_app_id) {
+                let manifest = builtin.manifest().map_err(|e| e.to_string())?;
+                resolved = Some(ResolvedForkSource {
+                    files: builtin.to_file_map(),
+                    source_version: manifest.version,
+                    source_kind: "builtin",
+                    is_source_builtin: true,
+                });
+            } else if driver_cfg.driver_kind == MINIAPP_DRIVER_SHARED_FOLDER
+                && !driver_cfg.shared_folder_path.trim().is_empty()
+            {
+                let shared_path = driver_cfg.shared_folder_path.clone();
+                let gid_c = gid.clone();
+                let app_c = binding.app_id.clone();
+                let ver_c = binding.version.clone();
+                let sha_c = binding.sha256.clone();
+                let (manifest, files) = tokio::task::spawn_blocking(move || {
+                    let drv = SharedFolderDriver::new(&shared_path);
+                    let (rec, packed) = drv
+                        .load_verified_approved_package(&gid_c, &app_c, &ver_c)
+                        .map_err(|e| e.to_string())?;
+                    if !verify_sha256_hex(&rec.sha256, &sha_c) {
+                        return Err("SHA-256 trên thư mục dùng chung không khớp bản duyệt.".into());
+                    }
+                    Ok::<_, String>((packed.manifest, packed.files))
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                resolved = Some(ResolvedForkSource {
+                    files,
+                    source_version: manifest.version,
+                    source_kind: "group_binding",
+                    is_source_builtin: is_builtin,
+                });
+            } else if driver_cfg.driver_kind == MINIAPP_DRIVER_HUB
+                && !driver_cfg.hub_url.trim().is_empty()
+            {
+                let hub_client = HubClient::from_data_dir(data_root, &driver_cfg.hub_url, relay)
+                    .map_err(|e| e.to_string())?;
+                let (packed, _) = hub_client
+                    .download_group_app(gid, &binding.app_id, &binding.version, &binding.sha256)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                resolved = Some(ResolvedForkSource {
+                    files: packed.files,
+                    source_version: packed.manifest.version,
+                    source_kind: "group_binding",
+                    is_source_builtin: is_builtin,
+                });
+            } else {
+                return Err(format!(
+                    "Không tìm thấy gói tệp nguồn cho Mini App nhóm '{clean_app_id}'."
+                ));
+            }
+        }
+    }
+
+    // 2. Installed custom (personal / Store / AI-built) Mini App package or unpacked folder.
+    if resolved.is_none() {
+        let installed_row = {
+            let store = store_arc.lock().await;
+            store
+                .get_miniapp_install(&clean_app_id)
+                .map_err(|e| e.to_string())?
+        };
+        if let Some(row) = installed_row.filter(|r| r.source != "builtin") {
+            let pkg_path = data_root
+                .join("miniapps")
+                .join("packages")
+                .join("personal")
+                .join(format!("{clean_app_id}.teza-app"));
+            let install_dir = data_root
+                .join("miniapps")
+                .join("installed")
+                .join(&clean_app_id);
+            let expected_sha = row.sha256.clone();
+            let expected_id = row.app_id.clone();
+            let expected_ver = row.version.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                if pkg_path.exists() {
+                    verify_and_load_verified_package(
+                        &pkg_path,
+                        &expected_sha,
+                        &expected_id,
+                        Some(&expected_ver),
+                    )
+                } else if install_dir.exists() {
+                    let (packed, _) =
+                        load_miniapp_from_dir(&install_dir).map_err(|e| e.to_string())?;
+                    Ok((packed.manifest, packed.files))
+                } else {
+                    Err(format!(
+                        "Không tìm thấy gói cài đặt của Mini App '{expected_id}' trên đĩa."
+                    ))
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            let is_builtin = get_builtin_miniapp(&clean_app_id).is_some();
+            resolved = Some(ResolvedForkSource {
+                files: loaded.1,
+                source_version: loaded.0.version,
+                source_kind: "installed",
+                is_source_builtin: is_builtin,
+            });
+        }
+    }
+
+    // 3. Embedded built-in Mini App (e.g. `vn.teza.overtime-register`).
+    if resolved.is_none() {
+        if let Some(builtin) = get_builtin_miniapp(&clean_app_id) {
+            let manifest = builtin.manifest().map_err(|e| e.to_string())?;
+            resolved = Some(ResolvedForkSource {
+                files: builtin.to_file_map(),
+                source_version: manifest.version,
+                source_kind: "builtin",
+                is_source_builtin: true,
+            });
+        }
+    }
+
+    let Some(ResolvedForkSource {
+        files,
+        source_version,
+        source_kind,
+        is_source_builtin,
+    }) = resolved
+    else {
+        return Err(format!(
+            "Không tìm thấy Mini App '{clean_app_id}' trong danh sách dựng sẵn, đã cài hoặc của nhóm."
+        ));
+    };
+
+    let root = data_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        DraftWorkspace::from_data_dir(&root)
+            .fork_from_file_map(
+                &files,
+                &clean_app_id,
+                &source_version,
+                source_kind,
+                is_source_builtin,
+                &opts,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MiniAppForkToDraftInput {
+    pub source_app_id: String,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub draft_id: Option<String>,
+    #[serde(default)]
+    pub new_app_id: Option<String>,
+    #[serde(default)]
+    pub new_name: Option<String>,
+    #[serde(default)]
+    pub new_version: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[tauri::command]
+pub(crate) async fn miniapp_fork_to_draft(
+    state: State<'_, AppState>,
+    input: MiniAppForkToDraftInput,
+) -> Result<ForkDraftResult, String> {
+    let relay = state.relay_cfg.lock().await.clone();
+    fork_miniapp_to_draft_core(
+        &state.paths.root,
+        &state.store,
+        relay,
+        &input.source_app_id,
+        input.group_id.as_deref(),
+        input.version.as_deref(),
+        ForkDraftOptions {
+            draft_id: input.draft_id,
+            new_app_id: input.new_app_id,
+            new_name: input.new_name,
+            new_version: input.new_version,
+            overwrite: input.overwrite,
+        },
     )
     .await
 }

@@ -986,6 +986,14 @@ var records = await Teza.groupDb.list('entries');
 await Teza.ui.exportCsv('tang-ca.csv', ['Ngày', 'Họ tên', 'Giờ', 'Trạng thái'], rows);
 await Teza.chat.postSummary('Tổng hợp tăng ca hôm nay: ' + records.length + ' đơn');
 ```
+
+## 8. Forking & Modifying Existing Built-in or Installed Mini Apps
+- Never rebuild an existing Mini App from scratch when the user asks to edit it (e.g. built-in `vn.teza.overtime-register` "Đăng ký tăng ca" or an installed group/personal Mini App).
+- Call `miniapp_list_installed` (pass `group_id` when targeting a group Mini App) to inspect available built-in, personal, and group Mini App IDs.
+- Call `miniapp_fork_to_draft` with `source_app_id` (and `group_id` if group-bound) to clone all source assets (`manifest.json`, `icon.svg`, `index.html`, `style.css`, `app.js`, etc.) into `<data_dir>/ai_workspace/miniapps/<draft_id>/`.
+  - Built-in IDs (`builtin_app_ids`) cannot be overwritten directly: `miniapp_fork_to_draft` automatically rewrites `id` to a valid custom ID (e.g. `vn.custom.overtime-register`) and sets `version: "1.0.0"`.
+  - Custom installed/group apps keep their `id` and auto-bump the patch version (e.g. `1.0.0` -> `1.0.1`) so group SHA-256 immutability checks pass cleanly.
+- Read/modify files with `miniapp_read_draft_file` & `miniapp_write_draft_file`, validate with `miniapp_validate_draft`, preview with `miniapp_preview_draft`, and install/submit with `miniapp_pack_and_install` or `miniapp_submit_to_group`.
 "#;
 
 /// Exportable `teza-miniapp-builder/SKILL.md` for Antigravity IDE / ZeroClaw developers.
@@ -1000,21 +1008,26 @@ Follow this exact workflow whenever creating or modifying a Teza Mini App:
 
 1. **Read the live SDK contract first**:
    - Call `miniapp_get_sdk_spec` before writing any code so you have the exact `manifest.json` schema, `window.Teza.*` APIs, `teza-ui.css` classes, and Golden Templates.
-2. **Work strictly inside the isolated draft workspace**:
+2. **Fork existing Built-in or Installed Mini Apps before modifying them**:
+   - When the user asks to modify or customize an existing Mini App (for example, built-in `vn.teza.overtime-register` "Đăng ký tăng ca" or an installed group/personal Mini App), NEVER rewrite it from scratch unless asked.
+   - First call `miniapp_list_installed` (pass `group_id` when working on a group Mini App) to inspect installed & built-in app IDs.
+   - Then call `miniapp_fork_to_draft` with `source_app_id` (and `group_id` if group-bound). Teza copies every original file (`manifest.json`, `icon.svg`, `index.html`, `style.css`, `app.js`, etc.) into `<data_dir>/ai_workspace/miniapps/<draft_id>/`, automatically assigning a safe non-builtin `id` for built-in apps (e.g. `vn.custom.overtime-register`) or bumping the SemVer patch version for custom apps.
+3. **Work strictly inside the isolated draft workspace**:
    - Inspect existing drafts with `miniapp_list_drafts` / `miniapp_read_draft_file`.
    - Write files (`manifest.json`, `icon.svg`, `index.html`, `app.js`, `style.css`) using `miniapp_write_draft_file`.
-3. **Follow strict Teza Sandbox & Offline rules**:
+4. **Follow strict Teza Sandbox & Offline rules**:
    - Include `<link rel="stylesheet" href="teza-app://_sdk/teza-ui.css">` — NEVER use external CDN `<script>` or `<link>` URLs.
    - Put JavaScript in separate `app.js` files (`<script src="app.js" defer></script>`).
    - NEVER access `window.__TAURI__`, `window.parent`, `window.top`, `localStorage`, `document.cookie`, `eval()`, or raw `fetch()`.
    - Use `Teza.local` for personal persistence, `Teza.groupDb` for group data, `Teza.composer.insertText` for chat templates, `Teza.chat.postSummary` for confirmed summaries, `Teza.ui.exportCsv` / `Teza.ui.exportXlsx` for Excel exports, and `Teza.net.fetch` ONLY for declared `networkAllowlist` domains.
    - Escape all untrusted text via `textContent` (never inject raw message text into `innerHTML`).
-4. **Validate until 0 errors**:
+5. **Validate until 0 errors**:
    - Run `miniapp_validate_draft` and fix every reported error (and address warnings).
-5. **Preview safely before installing**:
+6. **Preview safely before installing**:
    - Call `miniapp_preview_draft` so the user can test the app inside Teza's Sandbox Preview Side Panel with mock/local state.
-6. **Package & Install (1-click human approval)**:
+7. **Package & Install (1-click human approval)**:
    - Only when the user approves the preview, call `miniapp_pack_and_install` (personal) or `miniapp_submit_to_group` (group). Teza always prompts the user for 1-click approval showing every declared permission and `networkAllowlist` entry.
+   - Built-in IDs (e.g. `vn.teza.overtime-register`) cannot be overwritten directly; after submitting a forked custom ID to a group, remind the Group Admin they can remove the original built-in binding if they only want the customized version visible.
 "#;
 
 /// Resolve an embedded SDK asset under `/_sdk/<path>`.

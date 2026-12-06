@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Code2,
   Copy,
+  FolderOpen,
   KeyRound,
   Loader2,
   Lock,
@@ -19,6 +20,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { bridge, isTauri } from "../bridge";
 import { useI18n } from "../i18n";
 import type { ThreadDto } from "../types";
 import { copyTextReliable } from "../utils/clipboard";
@@ -39,6 +41,7 @@ import {
   formatLocalDateTime,
   formatThreadKindLabel,
   getAuditStatusTone,
+  parseAllowedAttachmentRootsInput,
   parseAllowedThreadIdsInput,
   sanitizeLocalApiPort,
   validateLocalApiMinIntervalMs,
@@ -80,8 +83,8 @@ export interface LocalApiPanelProps {
 type SnippetTab = "curl" | "powershell" | "python";
 
 const SCOPE_OPTIONS: { id: ApiClientScope; label: string; desc: string }[] = [
-  { id: "send", label: "send", desc: "Gửi tin nhắn trực tiếp" },
-  { id: "schedule", label: "schedule", desc: "Tạo tin nhắn hẹn giờ" },
+  { id: "send", label: "send", desc: "Gửi tin nhắn & tài liệu trực tiếp" },
+  { id: "schedule", label: "schedule", desc: "Tạo lịch hẹn tin nhắn / tài liệu / AI" },
   { id: "read_threads", label: "read_threads", desc: "Đọc danh sách hội thoại & lịch hẹn" },
 ];
 
@@ -137,6 +140,7 @@ export function LocalApiPanel({
     () => new Set<ApiClientScope>(["send", "read_threads"]),
   );
   const [allowedIdsRaw, setAllowedIdsRaw] = useState("");
+  const [allowedAttachmentRootsRaw, setAllowedAttachmentRootsRaw] = useState("");
   const [pickerThreadId, setPickerThreadId] = useState("");
   const [rateLimitInput, setRateLimitInput] = useState("20");
   const [creatingClient, setCreatingClient] = useState(false);
@@ -145,6 +149,7 @@ export function LocalApiPanel({
   const [editingClientId, setEditingClientId] = useState<string | null>(null);
   const [editScopes, setEditScopes] = useState<Set<ApiClientScope>>(() => new Set());
   const [editAllowedIdsRaw, setEditAllowedIdsRaw] = useState("");
+  const [editAllowedAttachmentRootsRaw, setEditAllowedAttachmentRootsRaw] = useState("");
   const [editPickerThreadId, setEditPickerThreadId] = useState("");
   const [editRateLimitInput, setEditRateLimitInput] = useState("20");
 
@@ -246,6 +251,16 @@ export function LocalApiPanel({
   const parsedEditAllowedIds = useMemo(
     () => parseAllowedThreadIdsInput(editAllowedIdsRaw),
     [editAllowedIdsRaw],
+  );
+
+  const parsedAllowedAttachmentRoots = useMemo(
+    () => parseAllowedAttachmentRootsInput(allowedAttachmentRootsRaw),
+    [allowedAttachmentRootsRaw],
+  );
+
+  const parsedEditAllowedAttachmentRoots = useMemo(
+    () => parseAllowedAttachmentRootsInput(editAllowedAttachmentRootsRaw),
+    [editAllowedAttachmentRootsRaw],
   );
 
   const threadTitleMap = useMemo(() => {
@@ -415,6 +430,35 @@ export function LocalApiPanel({
     setEditAllowedIdsRaw(existing.length > 0 ? `${existing.join("\n")}\n${id}` : id);
   };
 
+  const handlePickAttachmentRoot = async (target: "create" | "edit") => {
+    if (!isTauri()) return;
+    try {
+      const picked = await bridge.aiPickAllowedRootDir(
+        "Chọn thư mục được phép gửi tài liệu qua Local API",
+      );
+      if (!picked?.trim()) return;
+      const clean = picked.trim();
+      if (target === "create") {
+        const existing = parseAllowedAttachmentRootsInput(allowedAttachmentRootsRaw);
+        if (!existing.some((r) => r.toLowerCase() === clean.toLowerCase())) {
+          setAllowedAttachmentRootsRaw(existing.length > 0 ? `${existing.join("\n")}\n${clean}` : clean);
+        }
+      } else {
+        const existing = parseAllowedAttachmentRootsInput(editAllowedAttachmentRootsRaw);
+        if (!existing.some((r) => r.toLowerCase() === clean.toLowerCase())) {
+          setEditAllowedAttachmentRootsRaw(
+            existing.length > 0 ? `${existing.join("\n")}\n${clean}` : clean,
+          );
+        }
+      }
+    } catch (err) {
+      setFeedback({
+        tone: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   const handleCreateClient = async (e: React.FormEvent) => {
     e.preventDefault();
     if (creatingClientRef.current || isClientsLocked) return;
@@ -449,12 +493,14 @@ export function LocalApiPanel({
         name: cleanName,
         scopes,
         allowed_thread_ids: parsedAllowedIds,
+        allowed_attachment_roots: parsedAllowedAttachmentRoots,
         rate_limit_per_min: parsedRate,
       });
       setJustCreated(created);
       setCopiedToken(false);
       setAppName("");
       setAllowedIdsRaw("");
+      setAllowedAttachmentRootsRaw("");
       setFeedback({
         tone: "ok",
         text: `Đã tạo ứng dụng "${created.client.name}". Hãy sao chép Token ngay bây giờ!`,
@@ -479,6 +525,7 @@ export function LocalApiPanel({
     setEditingClientId(client.id);
     setEditScopes(new Set<ApiClientScope>(validScopes));
     setEditAllowedIdsRaw(client.allowed_thread_ids.join("\n"));
+    setEditAllowedAttachmentRootsRaw((client.allowed_attachment_roots ?? []).join("\n"));
     setEditRateLimitInput(String(client.rate_limit_per_min));
     if (!editPickerThreadId && threads.length > 0) {
       setEditPickerThreadId(threads[0].id);
@@ -513,6 +560,7 @@ export function LocalApiPanel({
       await onUpdateClient(client.id, {
         scopes,
         allowed_thread_ids: parsedEditAllowedIds,
+        allowed_attachment_roots: parsedEditAllowedAttachmentRoots,
         rate_limit_per_min: parsedRate,
       });
       setEditingClientId(null);
@@ -1139,6 +1187,57 @@ export function LocalApiPanel({
                 />
               </div>
 
+              {/* Whitelist allowed_attachment_roots */}
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    className="text-xs font-medium"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    Thư mục được phép gửi tài liệu (tùy chọn — mỗi dòng 1 đường dẫn tuyệt đối)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    {parsedAllowedAttachmentRoots.length > 0 && (
+                      <span
+                        className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                      >
+                        {parsedAllowedAttachmentRoots.length} thư mục
+                      </span>
+                    )}
+                    {isTauri() && (
+                      <button
+                        type="button"
+                        disabled={isClientsLocked || creatingClient}
+                        onClick={() => void handlePickAttachmentRoot("create")}
+                        className="hover-menu inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
+                        style={{
+                          background: "var(--card-bg)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--accent)",
+                        }}
+                      >
+                        <FolderOpen className="h-3 w-3" />
+                        <span>Chọn thư mục</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <textarea
+                  rows={2}
+                  disabled={isClientsLocked || creatingClient}
+                  value={allowedAttachmentRootsRaw}
+                  onChange={(e) => setAllowedAttachmentRootsRaw(e.target.value)}
+                  placeholder="Để trống = chỉ cho phép gửi văn bản (mặc định an toàn). VD: J:\Reports"
+                  className="w-full resize-y rounded-xl px-3 py-2 font-mono text-xs outline-none disabled:opacity-50"
+                  style={{
+                    background: "var(--bg-stage)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                />
+              </div>
+
               <div className="flex justify-end">
                 <button
                   type="submit"
@@ -1323,6 +1422,26 @@ export function LocalApiPanel({
                           </span>
                         )}
 
+                        {(client.allowed_attachment_roots?.length ?? 0) > 0 ? (
+                          <span
+                            className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium"
+                            style={toneStyle("success")}
+                            title={(client.allowed_attachment_roots ?? []).join("\n")}
+                          >
+                            <FolderOpen className="h-3 w-3" />
+                            <span>
+                              Tài liệu: {client.allowed_attachment_roots?.length} thư mục
+                            </span>
+                          </span>
+                        ) : (
+                          <span
+                            className="rounded-md px-2 py-0.5 font-medium"
+                            style={toneStyle("neutral")}
+                          >
+                            Chỉ văn bản
+                          </span>
+                        )}
+
                         <span
                           className="rounded-md px-2 py-0.5 font-mono"
                           style={{ background: "var(--card-bg)", color: "var(--text-secondary)" }}
@@ -1484,6 +1603,59 @@ export function LocalApiPanel({
                             </div>
                           </div>
 
+                          <div className="space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-1">
+                              <label
+                                className="text-[11.5px] font-medium"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                Thư mục được phép gửi tài liệu (để trống = chỉ văn bản)
+                              </label>
+                              <div className="flex items-center gap-1.5">
+                                {parsedEditAllowedAttachmentRoots.length > 0 && (
+                                  <span
+                                    className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                                    style={{
+                                      background: "var(--accent-soft)",
+                                      color: "var(--accent)",
+                                    }}
+                                  >
+                                    {parsedEditAllowedAttachmentRoots.length} thư mục
+                                  </span>
+                                )}
+                                {isTauri() && (
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handlePickAttachmentRoot("edit")}
+                                    className="hover-menu inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium"
+                                    style={{
+                                      background: "var(--card-bg)",
+                                      border: "1px solid var(--border-subtle)",
+                                      color: "var(--accent)",
+                                    }}
+                                  >
+                                    <FolderOpen className="h-3 w-3" />
+                                    <span>Chọn thư mục</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <textarea
+                              rows={2}
+                              disabled={isBusy}
+                              value={editAllowedAttachmentRootsRaw}
+                              onChange={(e) => setEditAllowedAttachmentRootsRaw(e.target.value)}
+                              placeholder="Mỗi dòng 1 đường dẫn thư mục tuyệt đối (VD: J:\Reports)"
+                              className="w-full resize-y rounded-lg px-2.5 py-1.5 font-mono text-xs outline-none"
+                              style={{
+                                background: "var(--bg-surface)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--text-primary)",
+                              }}
+                            />
+                          </div>
+
                           <div className="flex items-center justify-end gap-2">
                             <button
                               type="button"
@@ -1616,6 +1788,19 @@ export function LocalApiPanel({
 
         <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
           {t("localApiSnippetIdempotencyNote")}
+        </p>
+        <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+          Để gửi kèm tài liệu, thêm trường{" "}
+          <code className="rounded px-1 py-0.5 font-mono" style={{ background: "var(--bg-surface)" }}>
+            "attachment_path": "J:\\Reports\\bao_cao.xlsx"
+          </code>{" "}
+          vào <code className="font-mono">POST /v1/messages/send</code> (hoặc{" "}
+          <code className="font-mono">/v1/messages/send-file</code> /{" "}
+          <code className="font-mono">/v1/messages/schedule</code> hỗ trợ thêm{" "}
+          <code className="font-mono">"recurrence": "weekdays"</code>,{" "}
+          <code className="font-mono">"snapshot_attachment": true</code>,{" "}
+          <code className="font-mono">"task_kind": "ai_prompt"</code>). Nhớ cấp thư mục tương ứng trong
+          mục <strong>Thư mục được phép gửi tài liệu</strong> của ứng dụng API.
         </p>
       </section>
 

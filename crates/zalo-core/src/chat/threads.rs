@@ -130,6 +130,11 @@ fn friend_onlines_404_cache() -> &'static Mutex<HashMap<String, Instant>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn close_friends_404_cache() -> &'static Mutex<HashMap<String, Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn friends_cache_key_for_uid(raw_uid: &str) -> String {
     clean_uid(raw_uid)
 }
@@ -249,6 +254,36 @@ fn is_friend_onlines_404_cooled_down_at(key: &str, now: Instant) -> bool {
 
 fn mark_friend_onlines_404_at(key: &str, now: Instant) {
     let mut map = friend_onlines_404_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, ts| now.saturating_duration_since(*ts) < FRIEND_ONLINES_404_COOLDOWN);
+    if map.len() >= FRIEND_ONLINES_COOLDOWN_MAX_ENTRIES && !map.contains_key(key) {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, ts)| **ts)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key.to_string(), now);
+}
+
+fn is_close_friends_404_cooled_down_at(key: &str, now: Instant) -> bool {
+    let mut map = close_friends_404_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(&marked_at) = map.get(key) {
+        if now.saturating_duration_since(marked_at) < FRIEND_ONLINES_404_COOLDOWN {
+            return true;
+        }
+        map.remove(key);
+    }
+    false
+}
+
+fn mark_close_friends_404_at(key: &str, now: Instant) {
+    let mut map = close_friends_404_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     map.retain(|_, ts| now.saturating_duration_since(*ts) < FRIEND_ONLINES_404_COOLDOWN);
@@ -1254,51 +1289,55 @@ pub async fn get_last_msgs(session: &Session) -> Result<Value> {
     if conv_hosts.is_empty() && !session.domains.conversation.is_empty() {
         push_unique_host(&mut conv_hosts, &session.domains.conversation);
     }
-    let mut fallback_hosts = conv_hosts.clone();
-    for h in session.domains.candidates("chat") {
-        push_unique_host(&mut fallback_hosts, &h);
+    if conv_hosts.is_empty() {
+        anyhow::bail!("Thiếu cấu hình máy chủ conversation cho preloadconvers/get-last-msgs");
     }
-
-    let attempts: [(&str, &[String]); 2] = [
-        ("api/preloadconvers/get-last-msgs", &conv_hosts),
-        ("api/message/get-last-msgs", &fallback_hosts),
-    ];
 
     let mut empty_ok_resp: Option<Value> = None;
     let mut last_err: Option<anyhow::Error> = None;
 
-    for (path, hosts) in attempts {
-        for host in hosts {
-            let url = format!(
-                "{}/{path}?{}&{params}",
-                host.trim_end_matches('/'),
-                session.common_params()
-            );
-            match session.get_json(&url).await {
-                Ok(raw) => {
-                    let resp =
-                        unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-                    ensure_not_expired(&resp)?;
-                    let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
-                    if code != 0 {
-                        eprintln!("[litechat][threads] {path} ({host}) error_code={code}");
-                        last_err = Some(anyhow::anyhow!("{path} error_code={code}"));
+    for host in &conv_hosts {
+        let url = format!(
+            "{}/api/preloadconvers/get-last-msgs?{}&{params}",
+            host.trim_end_matches('/'),
+            session.common_params()
+        );
+        match session.get_json(&url).await {
+            Ok(raw) => {
+                let decrypted = match session
+                    .maybe_decrypt_strict(raw, Some(session.session_key_bytes()))
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!(
+                            "[litechat][threads] api/preloadconvers/get-last-msgs ({host}) decrypt error: {e}"
+                        );
+                        last_err = Some(e);
                         continue;
                     }
-                    if !collect_last_msg_entries(&resp).is_empty() {
-                        return Ok(resp);
-                    }
-                    if empty_ok_resp.is_none() {
-                        empty_ok_resp = Some(resp);
-                    }
-                    // Try fallback endpoint/host if preloadconvers returned empty buckets.
-                    break;
+                };
+                let resp = unwrap_data_str(decrypted);
+                ensure_not_expired(&resp)?;
+                let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
+                if code != 0 {
+                    eprintln!(
+                        "[litechat][threads] api/preloadconvers/get-last-msgs ({host}) error_code={code}"
+                    );
+                    last_err = Some(anyhow::anyhow!("api/preloadconvers/get-last-msgs error_code={code}"));
+                    continue;
                 }
-                Err(e) if is_expired_err(&e) => return Err(e),
-                Err(e) => {
-                    eprintln!("[litechat][threads] {path} ({host}) error: {e}");
-                    last_err = Some(e);
+                if !collect_last_msg_entries(&resp).is_empty() {
+                    return Ok(resp);
                 }
+                if empty_ok_resp.is_none() {
+                    empty_ok_resp = Some(resp);
+                }
+                break;
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => {
+                eprintln!("[litechat][threads] api/preloadconvers/get-last-msgs ({host}) error: {e}");
+                last_err = Some(e);
             }
         }
     }
@@ -1309,9 +1348,9 @@ pub async fn get_last_msgs(session: &Session) -> Result<Value> {
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Không thể tải danh sách tin nhắn gần nhất")))
 }
 
-/// Safe batch size per `GET {conversation}/api/preloadconvers/get-last-msgs` (`10053`) call
-/// (Zalo PC 26.11.12 caps `max_preload_msg: 40`; chunking at 50 keeps query strings compact).
-pub const PRELOAD_LAST_MSGS_BATCH_SIZE: usize = 50;
+/// Safe batch size per `GET {conversation}/api/preloadconvers/get-last-msgs` (`10053`) call,
+/// matching Zalo PC 26.11.12 `max_preload_msg: 40`.
+pub const PRELOAD_LAST_MSGS_BATCH_SIZE: usize = 40;
 /// Exact batch size per `GET {chat}/api/preloadconvers/get-last-seen` (`12009`) call
 /// verified from Zalo PC 26.11.12 `_fetchLastSeenThenProcess` (`v(group, 50)`, `v(oneone, 50)`).
 pub const PRELOAD_LAST_SEEN_BATCH_SIZE: usize = 50;
@@ -1394,6 +1433,61 @@ pub fn build_preload_last_msgs_map(
             .filter(|s| is_valid_preload_server_msg_id(s))
             .unwrap_or("0");
         map.insert(key, json!(msg_val));
+    }
+    map
+}
+
+/// Build the Zalo PC 26.11.12–exact `threadIdLocalMsgId` map (`getLocalMsgIdForPreload`,
+/// `max_preload_msg = 40`): includes ONLY the most recent threads that already have a valid
+/// server `msg_id`, capped at `max_entries`, returning `{}` when no thread has a local server
+/// message yet. Never floods the server with hundreds of `"0"` placeholder entries.
+pub fn build_preload_last_msgs_local_map(
+    threads: &[(String, ThreadKind, Option<String>)],
+    max_entries: usize,
+) -> Map<String, Value> {
+    let cap = max_entries.max(1);
+    let mut map = Map::new();
+    for (raw_id, kind, local_msg_id) in threads {
+        if map.len() >= cap {
+            break;
+        }
+        if *kind == ThreadKind::Cloud {
+            continue;
+        }
+        let Some(valid_msg_id) = local_msg_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_valid_preload_server_msg_id(s))
+        else {
+            continue;
+        };
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty()
+            || trimmed == "0"
+            || trimmed == "-1"
+            || trimmed.eq_ignore_ascii_case("cloud-me")
+            || trimmed.to_ascii_lowercase().starts_with("cloud_")
+        {
+            continue;
+        }
+        let is_group = *kind == ThreadKind::Group
+            || trimmed.starts_with("group_")
+            || trimmed.starts_with('g')
+            || trimmed.starts_with('G');
+        let key = if is_group {
+            let bare = clean_group_id(trimmed).trim();
+            if bare.is_empty() || bare == "0" {
+                continue;
+            }
+            format!("{bare}_1")
+        } else {
+            let bare = clean_uid(trimmed);
+            if bare.is_empty() || bare == "0" {
+                continue;
+            }
+            format!("{bare}_0")
+        };
+        map.entry(key).or_insert_with(|| json!(valid_msg_id));
     }
     map
 }
@@ -1786,7 +1880,19 @@ async fn get_preload_last_msgs_chunk_raw(
         );
         match session.get_json(&url).await {
             Ok(raw) => {
-                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                let decrypted = match session
+                    .maybe_decrypt_strict(raw, Some(session.session_key_bytes()))
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!(
+                            "[litechat][preloadconvers] get-last-msgs ({host}) decrypt error: {e}"
+                        );
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+                let resp = unwrap_data_str(decrypted);
                 ensure_not_expired(&resp)?;
                 let code = resp.get("error_code").and_then(value_as_i64).unwrap_or(0);
                 if code == 0 {
@@ -1794,12 +1900,16 @@ async fn get_preload_last_msgs_chunk_raw(
                 }
                 let msg = pick_str(&resp, &["error_message", "message"])
                     .unwrap_or_else(|| format!("error_code={code}"));
+                eprintln!(
+                    "[litechat][preloadconvers] get-last-msgs ({host}) error_code={code}: {msg}"
+                );
                 last_err = Some(anyhow::anyhow!(
                     "preloadconvers/get-last-msgs ({host}) lỗi {code}: {msg}"
                 ));
             }
             Err(e) if is_expired_err(&e) => return Err(e),
             Err(e) => {
+                eprintln!("[litechat][preloadconvers] get-last-msgs ({host}) error: {e}");
                 last_err = Some(e);
             }
         }
@@ -1809,8 +1919,9 @@ async fn get_preload_last_msgs_chunk_raw(
     }))
 }
 
-/// Fetch `GET {conversation}/api/preloadconvers/get-last-msgs` (`10053`) in safe chunks of
-/// [`PRELOAD_LAST_MSGS_BATCH_SIZE`] threads (sending `"0"` for threads with no local messages yet).
+/// Fetch `GET {conversation}/api/preloadconvers/get-last-msgs` (`10053`) matching Zalo PC 26.11.12
+/// (`getLocalMsgIdForPreload`, `max_preload_msg: 40`): sends a single request with up to 40 most
+/// recent threads that have a persisted server `msg_id` (or `{}` when none exist locally yet).
 pub async fn preload_convers_last_msgs(
     session: &Session,
     thread_local_msgs: &[(String, ThreadKind, Option<String>)],
@@ -1819,20 +1930,8 @@ pub async fn preload_convers_last_msgs(
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
-    let full_map = build_preload_last_msgs_map(thread_local_msgs);
-    let mut chunk_maps: Vec<Map<String, Value>> = Vec::new();
-    if full_map.is_empty() {
-        chunk_maps.push(Map::new());
-    } else {
-        let entries: Vec<(String, Value)> = full_map.into_iter().collect();
-        for chunk in entries.chunks(PRELOAD_LAST_MSGS_BATCH_SIZE) {
-            let mut m = Map::with_capacity(chunk.len());
-            for (k, v) in chunk {
-                m.insert(k.clone(), v.clone());
-            }
-            chunk_maps.push(m);
-        }
-    }
+    let local_map = build_preload_last_msgs_local_map(thread_local_msgs, PRELOAD_LAST_MSGS_BATCH_SIZE);
+    let chunk_maps: Vec<Map<String, Value>> = vec![local_map];
 
     let mut all_messages: Vec<MessageDto> = Vec::new();
     let mut seen_msg_keys: HashSet<(String, String)> = HashSet::new();
@@ -1945,8 +2044,19 @@ pub async fn preload_convers_last_seen(
             );
             match session.get_json(&url).await {
                 Ok(raw) => {
-                    let resp =
-                        unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                    let decrypted = match session
+                        .maybe_decrypt_strict(raw, Some(session.session_key_bytes()))
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!(
+                                "[litechat][preloadconvers] get-last-seen ({host}) decrypt error: {e}"
+                            );
+                            last_err = Some(e);
+                            continue;
+                        }
+                    };
+                    let resp = unwrap_data_str(decrypted);
                     ensure_not_expired(&resp)?;
                     match parse_preload_last_seen_response(&resp) {
                         Ok(entries) => {
@@ -4001,11 +4111,45 @@ pub(super) fn value_as_bool(v: &Value) -> Option<bool> {
         })
 }
 
+fn has_history_container_keys(v: &Value) -> bool {
+    v.is_array()
+        || v.as_object().is_some_and(|map| {
+            ["msgs", "groupMsgs", "pageMsgs", "list", "items", "hasMore", "has_more", "more"]
+                .iter()
+                .any(|k| map.contains_key(*k))
+        })
+}
+
 fn unwrap_history_data_node(resp: &Value) -> Option<Value> {
-    match resp.get("data") {
-        Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
-        Some(v) => Some(v.clone()),
-        None => None,
+    let mut cur = match resp {
+        Value::String(s) => serde_json::from_str::<Value>(s.trim()).ok()?,
+        other => other.clone(),
+    };
+    let mut unwrapped_any = false;
+    for _ in 0..3 {
+        if has_history_container_keys(&cur) {
+            return Some(cur);
+        }
+        let Some(inner) = cur.get("data") else {
+            break;
+        };
+        unwrapped_any = true;
+        cur = match inner {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                serde_json::from_str::<Value>(trimmed).ok()?
+            }
+            Value::Null => return None,
+            other => other.clone(),
+        };
+    }
+    if unwrapped_any && (cur.is_array() || cur.is_object()) {
+        Some(cur)
+    } else {
+        None
     }
 }
 
@@ -5220,6 +5364,94 @@ fn parse_remote_history_page(
     })
 }
 
+fn cloud_msg_hosts(session: &Session) -> Vec<String> {
+    let mut hosts = session.domains.candidates("group_cloud_message");
+    if !session.domains.cloud_msg.is_empty() {
+        push_unique_host(&mut hosts, &session.domains.cloud_msg);
+    }
+    if hosts.is_empty() {
+        push_unique_host(&mut hosts, crate::endpoints::CLOUD_MSG_FALLBACK);
+    }
+    hosts
+}
+
+fn build_cloud_history_url(
+    host: &str,
+    endpoint: &str,
+    common_params: &str,
+    params: &str,
+) -> String {
+    // Zalo PC 26.11.12 `getCM` passes `idReq` to `_get` (`iNuq`), which appends
+    // `param_nretry(idReq)` (`&nretry=0` on attempt 0). Omitting `&nretry=0` causes
+    // `tt-group-cm.api.zaloapp.com` to reject requests at the gateway with `error_code: 604`.
+    format!(
+        "{}/api/cm/{endpoint}?{common_params}&params={params}&nretry=0",
+        host.trim_end_matches('/'),
+    )
+}
+
+async fn fetch_cloud_history_page_from_hosts(
+    session: &Session,
+    endpoint: &str,
+    params: &str,
+    thread_id: &str,
+    kind: ThreadKind,
+    exclude_msg_id: Option<&str>,
+) -> Result<RemoteHistoryPage> {
+    let my_uid = session.profile.uid.as_str();
+    let send2me = session.profile.send2me_id.as_str();
+    let hosts = cloud_msg_hosts(session);
+    let common_params = session.common_params();
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for host in &hosts {
+        let url = build_cloud_history_url(host, endpoint, &common_params, params);
+        match session.get_json(&url).await {
+            Ok(raw) => {
+                let decrypted = match session
+                    .maybe_decrypt_strict(raw, Some(session.session_key_bytes()))
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!(
+                            "[litechat][history] {endpoint} ({host}, kind={kind:?}) decrypt error: {e}"
+                        );
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+                let resp = unwrap_data_str(decrypted);
+                match parse_remote_history_page(
+                    &resp,
+                    thread_id,
+                    my_uid,
+                    send2me,
+                    kind == ThreadKind::Group,
+                    exclude_msg_id,
+                ) {
+                    Ok(page) => return Ok(page),
+                    Err(e) if is_expired_err(&e) => return Err(e),
+                    Err(e) => {
+                        eprintln!(
+                            "[litechat][history] {endpoint} ({host}, kind={kind:?}) error: {e}"
+                        );
+                        last_err = Some(e);
+                    }
+                }
+            }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => {
+                eprintln!("[litechat][history] {endpoint} ({host}, kind={kind:?}) error: {e}");
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!("Không thể tải lịch sử tin nhắn từ máy chủ ({endpoint})")
+    }))
+}
+
 pub async fn fetch_thread_history_page(
     session: &Session,
     thread_id: &str,
@@ -5234,7 +5466,6 @@ pub async fn fetch_thread_history_page(
         });
     }
     let clean = clean_group_id(thread_id);
-    let my_uid = session.profile.uid.as_str();
     let send2me = session.profile.send2me_id.as_str();
 
     let mut m = Map::new();
@@ -5248,18 +5479,8 @@ pub async fn fetch_thread_history_page(
     }
     m.insert("src".into(), json!(1));
     let params = session.encoded_params(&Value::Object(m))?;
-    let host = if session.domains.cloud_msg.is_empty() {
-        crate::endpoints::CLOUD_MSG_FALLBACK
-    } else {
-        session.domains.cloud_msg.trim_end_matches('/')
-    };
-    let url = format!(
-        "{host}/api/cm/getrecentv2?{}&params={params}&nretry=0",
-        session.common_params()
-    );
-    let raw = session.get_json(&url).await?;
-    let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-    parse_remote_history_page(&resp, thread_id, my_uid, send2me, kind == ThreadKind::Group, None)
+    fetch_cloud_history_page_from_hosts(session, "getrecentv2", &params, thread_id, kind, None)
+        .await
 }
 
 pub async fn fetch_thread_history(
@@ -5293,7 +5514,6 @@ pub async fn fetch_older_thread_history_page(
         });
     }
     let clean = clean_group_id(thread_id);
-    let my_uid = session.profile.uid.as_str();
     let send2me = session.profile.send2me_id.as_str();
 
     let mut m = Map::new();
@@ -5308,25 +5528,15 @@ pub async fn fetch_older_thread_history_page(
     m.insert("src".into(), json!(3));
 
     let params = session.encoded_params(&Value::Object(m))?;
-    let host = if session.domains.cloud_msg.is_empty() {
-        crate::endpoints::CLOUD_MSG_FALLBACK
-    } else {
-        session.domains.cloud_msg.trim_end_matches('/')
-    };
-    let url = format!(
-        "{host}/api/cm/getoldv2?{}&params={params}&nretry=0",
-        session.common_params()
-    );
-    let raw = session.get_json(&url).await?;
-    let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-    parse_remote_history_page(
-        &resp,
+    fetch_cloud_history_page_from_hosts(
+        session,
+        "getoldv2",
+        &params,
         thread_id,
-        my_uid,
-        send2me,
-        kind == ThreadKind::Group,
+        kind,
         Some(before_msg_id),
     )
+    .await
 }
 
 pub async fn fetch_older_thread_history(
@@ -8535,23 +8745,36 @@ pub async fn fetch_all_friends(session: &Session) -> Result<Vec<ContactFriendDto
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
+    let cache_key = friends_cache_key(session);
+    let skip_close_friends = is_close_friends_404_cooled_down_at(&cache_key, Instant::now());
     let (friends_res, close_res, aliases_res) = tokio::join!(
         fetch_raw_friends_cached(session),
-        get_protocol_hosts_custom(
-            session,
-            "profile",
-            "api/social/friend/getclosedfriends",
-            None,
-            None,
-        ),
+        async {
+            if skip_close_friends {
+                return Ok(Value::Null);
+            }
+            get_protocol_hosts_custom(
+                session,
+                "profile",
+                "api/social/friend/getclosedfriends",
+                None,
+                None,
+            )
+            .await
+        },
         fetch_alias_map(session),
     );
     let friends_resp = friends_res?;
     let close_ids = match close_res {
+        Ok(Value::Null) => HashSet::new(),
         Ok(v) => parse_close_friends_response(&v),
         Err(e) if is_expired_err(&e) => return Err(e),
         Err(e) => {
-            eprintln!("[litechat][contacts] getclosedfriends failed: {e}");
+            if is_http_404_err(&e) {
+                mark_close_friends_404_at(&cache_key, Instant::now());
+            } else {
+                eprintln!("[litechat][contacts] getclosedfriends failed: {e}");
+            }
             HashSet::new()
         }
     };
@@ -12833,5 +13056,106 @@ mod tests {
         );
         let exp = parse_preload_last_seen_response(&json!({ "error_code": 600 })).unwrap_err();
         assert!(is_expired_err(&exp));
+    }
+
+    #[test]
+    fn preload_last_msgs_local_map_caps_at_40_and_skips_uninitialized_threads() {
+        let mut inputs: Vec<(String, ThreadKind, Option<String>)> = Vec::new();
+        inputs.push(("cloud-me".into(), ThreadKind::Cloud, Some("999".into())));
+        inputs.push(("no-local-1".into(), ThreadKind::Direct, None));
+        inputs.push(("local-only".into(), ThreadKind::Direct, Some("local-123".into())));
+        for i in 1..=60 {
+            let kind = if i % 2 == 0 {
+                ThreadKind::Group
+            } else {
+                ThreadKind::Direct
+            };
+            inputs.push((format!("{}", 10_000 + i), kind, Some(format!("{}", 700_000 + i))));
+        }
+
+        let map = build_preload_last_msgs_local_map(&inputs, PRELOAD_LAST_MSGS_BATCH_SIZE);
+        assert_eq!(PRELOAD_LAST_MSGS_BATCH_SIZE, 40);
+        assert_eq!(map.len(), 40);
+        assert!(!map.contains_key("no-local-1_0"));
+        assert!(!map.contains_key("local-only_0"));
+        assert!(!map.contains_key("cloud-me_0"));
+        assert_eq!(map.get("10001_0").and_then(Value::as_str), Some("700001"));
+        assert_eq!(map.get("10002_1").and_then(Value::as_str), Some("700002"));
+        assert!(!map.contains_key("10041_0"));
+
+        // When no thread has a local server msgId yet, returns empty `{}` (matching Zalo PC).
+        let empty = build_preload_last_msgs_local_map(
+            &[("10001".into(), ThreadKind::Direct, None)],
+            PRELOAD_LAST_MSGS_BATCH_SIZE,
+        );
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn extract_history_items_unwraps_double_nested_and_top_level_group_msgs() {
+        let double_nested = json!({
+            "error_code": 0,
+            "data": {
+                "data": "{\"groupMsgs\":[{\"msgId\":\"501\",\"content\":\"Hi\"}],\"hasMore\":1}"
+            }
+        });
+        let items = extract_history_items(&double_nested).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["msgId"], "501");
+        assert!(extract_history_has_more(&double_nested, items.len()));
+
+        let top_level = json!({
+            "groupMsgs": [{ "msgId": "502", "content": "Top" }],
+            "hasMore": 0
+        });
+        let top_items = extract_history_items(&top_level).unwrap();
+        assert_eq!(top_items.len(), 1);
+        assert_eq!(top_items[0]["msgId"], "502");
+        assert!(!extract_history_has_more(&top_level, top_items.len()));
+
+        let no_data = json!({ "error_code": 0 });
+        assert!(extract_history_items(&no_data).unwrap().is_empty());
+        assert!(!extract_history_has_more(&no_data, 0));
+    }
+
+    #[test]
+    fn close_friends_404_cooldown_hit_and_expiry() {
+        let uid = "880088";
+        let t0 = Instant::now();
+        assert!(!is_close_friends_404_cooled_down_at(uid, t0));
+        mark_close_friends_404_at(uid, t0);
+        assert!(is_close_friends_404_cooled_down_at(
+            uid,
+            t0 + Duration::from_secs(599)
+        ));
+        assert!(!is_close_friends_404_cooled_down_at(
+            uid,
+            t0 + FRIEND_ONLINES_404_COOLDOWN
+        ));
+    }
+
+    #[test]
+    fn cloud_history_url_includes_required_nretry_param() {
+        let recent = build_cloud_history_url(
+            "https://tt-group-cm.api.zaloapp.com/",
+            "getrecentv2",
+            "zpw_ver=697&zpw_type=30",
+            "ENC_PAYLOAD",
+        );
+        assert_eq!(
+            recent,
+            "https://tt-group-cm.api.zaloapp.com/api/cm/getrecentv2?zpw_ver=697&zpw_type=30&params=ENC_PAYLOAD&nretry=0"
+        );
+
+        let old = build_cloud_history_url(
+            "https://tt-group-cm.api.zaloapp.com",
+            "getoldv2",
+            "zpw_ver=697&zpw_type=30",
+            "ENC_PAYLOAD",
+        );
+        assert_eq!(
+            old,
+            "https://tt-group-cm.api.zaloapp.com/api/cm/getoldv2?zpw_ver=697&zpw_type=30&params=ENC_PAYLOAD&nretry=0"
+        );
     }
 }

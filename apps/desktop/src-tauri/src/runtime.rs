@@ -618,7 +618,10 @@ pub(crate) async fn clear_expired_session(
     }
     {
         let mut sess = sess_arc.lock().await;
-        if let Ok(fresh) = Session::new_with_relay(sess.relay.clone()) {
+        let stable_imei =
+            Session::load_or_create_device_imei(&paths.device_imei_file(), Some(&sess.imei))
+                .unwrap_or_else(|_| sess.imei.clone());
+        if let Ok(fresh) = Session::new_with_relay_and_imei(sess.relay.clone(), stable_imei) {
             *sess = fresh;
         } else {
             sess.zpw_sek = None;
@@ -1523,7 +1526,11 @@ pub(crate) async fn restart_ws_worker(
     let sess_arc_for_ws = sess_arc.clone();
 
     let handle = tokio::spawn(async move {
-        let mut rx = socket::spawn(sess_clone.clone_shallow());
+        let initial_cursors = {
+            let store = store_arc.lock().await;
+            store.load_ws_queue_cursors()
+        };
+        let mut rx = socket::spawn_with_cursors(sess_clone.clone_shallow(), initial_cursors);
         let initial_titles = if let Some(st) = app.try_state::<AppState>() {
             let reader = st.store_reader.read().await.clone();
             tokio::task::spawn_blocking(move || reader.resolve_known_titles().unwrap_or_default())
@@ -1547,6 +1554,14 @@ pub(crate) async fn restart_ws_worker(
             match sig {
                 WsSignal::Status(status) => {
                     let _ = app.emit("core://connection-status", status);
+                }
+                WsSignal::QueueCursor { queue_key, cursor } => {
+                    let store = store_arc.lock().await;
+                    let _ = store.save_ws_queue_cursor(&queue_key, &cursor);
+                }
+                WsSignal::ResetQueueCursors => {
+                    let store = store_arc.lock().await;
+                    let _ = store.clear_ws_queue_cursors();
                 }
                 WsSignal::Expired { code, message } => {
                     let reason = format!(
@@ -3210,21 +3225,37 @@ pub(crate) fn init_session_with_relay_fallback(
     session_path: &Path,
     relay_cfg: RelayConfig,
 ) -> (Session, RelayConfig) {
+    let imei_path = session_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("device_imei.txt");
     match Session::load_from_file_with_relay(session_path, relay_cfg.clone()) {
-        Ok(sess) => (sess, relay_cfg),
-        Err(load_err) => match Session::new_with_relay(relay_cfg.clone()) {
-            Ok(sess) => (sess, relay_cfg),
-            Err(init_err) => {
-                eprintln!(
-                    "[teza][startup] Failed to initialize session with saved relay config (load={load_err}; init={init_err}); falling back to default direct relay config"
-                );
-                let default_relay = RelayConfig::default();
-                let sess = Session::load_from_file_with_relay(session_path, default_relay.clone())
-                    .or_else(|_| Session::new_with_relay(default_relay.clone()))
-                    .expect("Failed to initialize session with default relay config");
-                (sess, default_relay)
+        Ok(sess) => {
+            let _ = Session::load_or_create_device_imei(&imei_path, Some(&sess.imei));
+            (sess, relay_cfg)
+        }
+        Err(load_err) => {
+            let stable_imei = Session::load_or_create_device_imei(&imei_path, None).ok();
+            let make_fresh = |cfg: RelayConfig| match stable_imei.clone() {
+                Some(imei) => Session::new_with_relay_and_imei(cfg, imei),
+                None => Session::new_with_relay(cfg),
+            };
+            match make_fresh(relay_cfg.clone()) {
+                Ok(sess) => (sess, relay_cfg),
+                Err(init_err) => {
+                    eprintln!(
+                        "[teza][startup] Failed to initialize session with saved relay config (load={load_err}; init={init_err}); falling back to default direct relay config"
+                    );
+                    let default_relay = RelayConfig::default();
+                    let sess =
+                        Session::load_from_file_with_relay(session_path, default_relay.clone())
+                            .or_else(|_| make_fresh(default_relay.clone()))
+                            .expect("Failed to initialize session with default relay config");
+                    let _ = Session::load_or_create_device_imei(&imei_path, Some(&sess.imei));
+                    (sess, default_relay)
+                }
             }
-        },
+        }
     }
 }
 

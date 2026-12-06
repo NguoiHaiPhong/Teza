@@ -461,7 +461,9 @@ export const DEFAULT_AI_SYSTEM_PROMPT =
 
 // ==================== Item #2: Scheduled Messages DTOs ====================
 
-export type ScheduleRecurrence = "once" | "daily" | "weekly" | "monthly";
+export type ScheduleTaskKind = "message" | "ai_prompt";
+
+export type ScheduleRecurrence = "once" | "daily" | "weekdays" | "weekly" | "monthly";
 
 export type ScheduleMisfirePolicy = "skip" | "send_on_resume" | "ask";
 
@@ -478,8 +480,11 @@ export interface ScheduledMessageDto {
   thread_id: string;
   thread_title: string;
   thread_kind: ThreadKind;
+  task_kind?: ScheduleTaskKind;
   text: string;
   attachment_path: string;
+  snapshot_attachment?: boolean;
+  attachment_source_name?: string;
   send_at_ts: number;
   recurrence: ScheduleRecurrence;
   misfire_policy: ScheduleMisfirePolicy;
@@ -487,6 +492,7 @@ export interface ScheduledMessageDto {
   status: ScheduleStatus;
   retry_count: number;
   last_error: string;
+  last_result?: string;
   created_at: number;
   updated_at: number;
   sent_at_ts: number;
@@ -496,8 +502,11 @@ export interface CreateScheduledMessageInput {
   thread_id: string;
   thread_title: string;
   thread_kind: ThreadKind;
+  task_kind?: ScheduleTaskKind;
   text: string;
   attachment_path?: string;
+  snapshot_attachment?: boolean;
+  attachment_source_name?: string;
   send_at_ts: number;
   recurrence: ScheduleRecurrence;
   misfire_policy: ScheduleMisfirePolicy;
@@ -507,8 +516,11 @@ export interface CreateScheduledMessageInput {
 export interface UpdateScheduledMessageInput {
   thread_title?: string;
   thread_kind?: ThreadKind;
+  task_kind?: ScheduleTaskKind;
   text?: string;
   attachment_path?: string;
+  snapshot_attachment?: boolean;
+  attachment_source_name?: string;
   send_at_ts?: number;
   recurrence?: ScheduleRecurrence;
   misfire_policy?: ScheduleMisfirePolicy;
@@ -540,6 +552,7 @@ export interface ApiClientDto {
   token_prefix: string;
   scopes: string[];
   allowed_thread_ids: string[];
+  allowed_attachment_roots?: string[];
   rate_limit_per_min: number;
   enabled: boolean;
   created_at: number;
@@ -568,6 +581,7 @@ export interface CreateApiClientInput {
   name: string;
   scopes: ApiClientScope[];
   allowed_thread_ids: string[];
+  allowed_attachment_roots?: string[];
   rate_limit_per_min: number;
 }
 
@@ -575,6 +589,7 @@ export interface UpdateApiClientInput {
   enabled?: boolean;
   scopes?: ApiClientScope[];
   allowed_thread_ids?: string[];
+  allowed_attachment_roots?: string[];
   rate_limit_per_min?: number;
 }
 
@@ -691,6 +706,8 @@ export function formatScheduleRecurrence(rec: ScheduleRecurrence | string): stri
       return "Một lần";
     case "daily":
       return "Hằng ngày";
+    case "weekdays":
+      return "Thứ 2–Thứ 6";
     case "weekly":
       return "Hằng tuần";
     case "monthly":
@@ -778,6 +795,21 @@ export function parseAllowedThreadIdsInput(raw: string): string[] {
     const clean = part.trim();
     if (!clean || seen.has(clean)) continue;
     seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+export function parseAllowedAttachmentRootsInput(raw: string): string[] {
+  if (!raw || typeof raw !== "string") return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\r\n;]+/)) {
+    const clean = part.trim().replace(/^"+|"+$/g, "").trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
     out.push(clean);
   }
   return out;
@@ -939,6 +971,12 @@ export function formatAuditOutcome(statusCode: number, outcome: string): string 
   }
   if (norm === "forbidden_thread" || norm === "thread_not_allowed") {
     return "Hội thoại ngoài danh sách cho phép";
+  }
+  if (norm === "forbidden_attachment_path") {
+    return "Tệp nằm ngoài thư mục được phép (allowed_attachment_roots)";
+  }
+  if (norm === "invalid_attachment_path") {
+    return "Đường dẫn tệp đính kèm không hợp lệ";
   }
   if (norm === "forbidden_origin" || norm === "csrf_blocked") {
     return "Bị chặn (CSRF Origin)";

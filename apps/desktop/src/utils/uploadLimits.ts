@@ -106,19 +106,13 @@ export function normalizeShareFileLimits(
 
   let maxSizeMb = DEFAULT_SHARE_FILE_LIMITS.max_size_mb;
   if (typeof raw.max_size_mb === "number" && Number.isFinite(raw.max_size_mb)) {
-    maxSizeMb = Math.min(
-      MAX_SHARE_FILE_SIZE_MB,
-      Math.max(MIN_SHARE_FILE_SIZE_MB, Math.floor(raw.max_size_mb)),
-    );
+    maxSizeMb = Math.max(MIN_SHARE_FILE_SIZE_MB, Math.floor(raw.max_size_mb));
   } else if (
     typeof raw.max_bytes === "number" &&
     Number.isFinite(raw.max_bytes) &&
     raw.max_bytes > 0
   ) {
-    maxSizeMb = Math.min(
-      MAX_SHARE_FILE_SIZE_MB,
-      Math.max(MIN_SHARE_FILE_SIZE_MB, Math.floor(raw.max_bytes / BYTES_PER_MB)),
-    );
+    maxSizeMb = Math.max(MIN_SHARE_FILE_SIZE_MB, Math.floor(raw.max_bytes / BYTES_PER_MB));
   }
 
   let chunkSizeBytes = DEFAULT_SHARE_FILE_LIMITS.chunk_size_bytes;
@@ -178,25 +172,17 @@ export function normalizeShareFileLimits(
 
 /**
  * Validate a candidate upload file against dynamic share-file limits.
- * Checks blocked extensions first, then maximum byte ceiling.
+ * Checks blocked extensions only — no artificial client-side file size cap.
  */
 export function validateFileAgainstLimits(
   fileName: string,
-  sizeBytes: number,
+  _sizeBytes: number,
   limits: ShareFileLimitsDto,
 ): FileLimitValidationResult {
   const normalized = normalizeShareFileLimits(limits);
   const ext = extractFileExtension(fileName);
   if (ext && normalized.restricted_ext.includes(ext)) {
     return { ok: false, reason: "restricted_ext", ext };
-  }
-  if (sizeBytes > normalized.max_bytes) {
-    return {
-      ok: false,
-      reason: "too_large",
-      maxBytes: normalized.max_bytes,
-      maxMb: normalized.max_size_mb,
-    };
   }
   return { ok: true };
 }

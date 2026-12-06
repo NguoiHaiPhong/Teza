@@ -52,8 +52,8 @@ test("normalizeShareFileLimits clamps bounds, photo limit, and normalizes restri
     enable_new_endpoint_upload_photo: true,
     restricted_ext: [".EXE", "  ..Bat ", "exe", "", "   ", ".PS1", "cmd"],
   });
-  assert.equal(clampedHigh.max_size_mb, MAX_SHARE_FILE_SIZE_MB);
-  assert.equal(clampedHigh.max_bytes, 1024 * MB);
+  assert.equal(clampedHigh.max_size_mb, 2048);
+  assert.equal(clampedHigh.max_bytes, 2048 * MB);
   assert.equal(clampedHigh.chunk_size_bytes, MAX_SHARE_CHUNK_BYTES);
   assert.equal(clampedHigh.max_file, 25);
   assert.equal(clampedHigh.max_size_photo_mb, 100);
@@ -124,9 +124,14 @@ test("validateFileAgainstLimits blocks restricted extensions and oversized files
     { ok: false, reason: "restricted_ext", ext: "msi" },
   );
 
+  // No artificial client-side upper cap: multi-GB files pass local validation.
   assert.deepEqual(
     validateFileAgainstLimits("video.mp4", 300 * MB + 1, limits),
-    { ok: false, reason: "too_large", maxBytes: 300 * MB, maxMb: 300 },
+    { ok: true },
+  );
+  assert.deepEqual(
+    validateFileAgainstLimits("backup.tar.gz", 5 * GB, limits),
+    { ok: true },
   );
 
   // Even unnormalized caller limits work safely

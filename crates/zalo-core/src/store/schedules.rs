@@ -21,9 +21,15 @@ pub struct ScheduledMessageDto {
     pub thread_id: String,
     pub thread_title: String,
     pub thread_kind: String,
+    #[serde(default = "default_sched_task_kind")]
+    pub task_kind: String,
     pub text: String,
     #[serde(default)]
     pub attachment_path: String,
+    #[serde(default)]
+    pub snapshot_attachment: bool,
+    #[serde(default)]
+    pub attachment_source_name: String,
     pub send_at_ts: i64,
     #[serde(default)]
     pub next_attempt_ts: Option<i64>,
@@ -38,6 +44,8 @@ pub struct ScheduledMessageDto {
     pub retry_count: u32,
     #[serde(default)]
     pub last_error: String,
+    #[serde(default)]
+    pub last_result: String,
     pub created_at: i64,
     pub updated_at: i64,
     pub sent_at_ts: i64,
@@ -45,6 +53,10 @@ pub struct ScheduledMessageDto {
 
 fn default_sched_thread_kind() -> String {
     "direct".to_string()
+}
+
+fn default_sched_task_kind() -> String {
+    "message".to_string()
 }
 
 fn default_sched_recurrence() -> String {
@@ -61,14 +73,21 @@ fn default_sched_misfire_grace_secs() -> i64 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewScheduledMessageInput {
+    #[serde(default)]
     pub thread_id: String,
     #[serde(default)]
     pub thread_title: String,
     #[serde(default = "default_sched_thread_kind")]
     pub thread_kind: String,
+    #[serde(default = "default_sched_task_kind")]
+    pub task_kind: String,
     pub text: String,
     #[serde(default)]
     pub attachment_path: String,
+    #[serde(default)]
+    pub snapshot_attachment: bool,
+    #[serde(default)]
+    pub attachment_source_name: String,
     pub send_at_ts: i64,
     #[serde(default = "default_sched_recurrence")]
     pub recurrence: String,
@@ -78,6 +97,25 @@ pub struct NewScheduledMessageInput {
     pub misfire_grace_secs: i64,
 }
 
+impl Default for NewScheduledMessageInput {
+    fn default() -> Self {
+        Self {
+            thread_id: String::new(),
+            thread_title: String::new(),
+            thread_kind: default_sched_thread_kind(),
+            task_kind: default_sched_task_kind(),
+            text: String::new(),
+            attachment_path: String::new(),
+            snapshot_attachment: false,
+            attachment_source_name: String::new(),
+            send_at_ts: 0,
+            recurrence: default_sched_recurrence(),
+            misfire_policy: default_sched_misfire_policy(),
+            misfire_grace_secs: default_sched_misfire_grace_secs(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateScheduledMessageInput {
     #[serde(default)]
@@ -85,9 +123,15 @@ pub struct UpdateScheduledMessageInput {
     #[serde(default)]
     pub thread_kind: Option<String>,
     #[serde(default)]
+    pub task_kind: Option<String>,
+    #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]
     pub attachment_path: Option<String>,
+    #[serde(default)]
+    pub snapshot_attachment: Option<bool>,
+    #[serde(default)]
+    pub attachment_source_name: Option<String>,
     #[serde(default)]
     pub send_at_ts: Option<i64>,
     #[serde(default)]
@@ -186,6 +230,24 @@ pub fn compute_next_occurrence_in_tz<Tz: TimeZone>(
                 step_days = step_days.checked_add(1)?;
             }
         }
+        "weekdays" => {
+            let day_diff = (target_local.date_naive() - base_date).num_days();
+            let mut step_days = (day_diff - 1).max(1);
+            loop {
+                let cand_date = base_date.checked_add_days(Days::new(step_days as u64))?;
+                if !matches!(
+                    cand_date.weekday(),
+                    chrono::Weekday::Sat | chrono::Weekday::Sun
+                ) {
+                    let cand_dt = resolve_local_datetime_in_tz(tz, cand_date.and_time(wall_time))?;
+                    let cand_ms = cand_dt.timestamp_millis();
+                    if cand_ms > target_min {
+                        return Some(cand_ms);
+                    }
+                }
+                step_days = step_days.checked_add(1)?;
+            }
+        }
         "weekly" => {
             let day_diff = (target_local.date_naive() - base_date).num_days();
             let approx_weeks = day_diff.max(0) / 7;
@@ -260,10 +322,19 @@ fn normalize_sched_thread_kind(raw: &str) -> Result<&'static str> {
     }
 }
 
+fn normalize_sched_task_kind(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "message" => Ok("message"),
+        "ai_prompt" => Ok("ai_prompt"),
+        other => bail!("Loại lịch hẹn không hợp lệ: {other}"),
+    }
+}
+
 fn normalize_sched_recurrence(raw: &str) -> Result<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "once" => Ok("once"),
         "daily" => Ok("daily"),
+        "weekdays" => Ok("weekdays"),
         "weekly" => Ok("weekly"),
         "monthly" => Ok("monthly"),
         other => bail!("Chu kỳ lặp không hợp lệ: {other}"),
@@ -319,7 +390,8 @@ impl MessageStore {
     const SCHEDULED_MSG_SELECT_COLS: &'static str = "id, thread_id, thread_title, thread_kind, text, attachment_path,
                     send_at_ts, recurrence, misfire_policy, misfire_grace_secs,
                     status, retry_count, last_error, created_at, updated_at, sent_at_ts,
-                    next_attempt_ts, bypass_misfire, anchor_day";
+                    next_attempt_ts, bypass_misfire, anchor_day,
+                    task_kind, snapshot_attachment, attachment_source_name, last_result";
 
     fn decode_scheduled_message_row(
         &self,
@@ -344,24 +416,45 @@ impl MessageStore {
         let next_attempt_ts: Option<i64> = row.get(16)?;
         let bypass_misfire: i64 = row.get(17)?;
         let raw_anchor_day: Option<i64> = row.get(18)?;
+        let task_kind_raw: String = row.get(19)?;
+        let snapshot_attachment: i64 = row.get(20)?;
+        let enc_attachment_source_name: String = row.get(21)?;
+        let enc_last_result: String = row.get(22)?;
         let anchor_day = raw_anchor_day
             .and_then(|d| u32::try_from(d).ok())
             .filter(|&d| (1..=31).contains(&d))
             .or_else(|| local_day_of_month(send_at_ts));
+        let task_kind = normalize_sched_task_kind(&task_kind_raw)
+            .unwrap_or("message")
+            .to_string();
 
         let aad = sched_aad(&id);
         let thread_title = self.cipher.decrypt_str(&aad, &enc_thread_title)?;
         let text = self.cipher.decrypt_str(&aad, &enc_text)?;
         let attachment_path = self.cipher.decrypt_str(&aad, &enc_attachment_path)?;
         let last_error = self.cipher.decrypt_str(&aad, &enc_last_error)?;
+        let attachment_source_name = if enc_attachment_source_name.is_empty() {
+            String::new()
+        } else {
+            self.cipher
+                .decrypt_or_legacy(&aad, &enc_attachment_source_name)?
+        };
+        let last_result = if enc_last_result.is_empty() {
+            String::new()
+        } else {
+            self.cipher.decrypt_or_legacy(&aad, &enc_last_result)?
+        };
 
         Ok(ScheduledMessageDto {
             id,
             thread_id,
             thread_title,
             thread_kind,
+            task_kind,
             text,
             attachment_path,
+            snapshot_attachment: snapshot_attachment != 0,
+            attachment_source_name,
             send_at_ts,
             next_attempt_ts,
             bypass_misfire: bypass_misfire != 0,
@@ -372,6 +465,7 @@ impl MessageStore {
             status,
             retry_count: retry_count.max(0) as u32,
             last_error,
+            last_result,
             created_at,
             updated_at,
             sent_at_ts,
@@ -382,11 +476,16 @@ impl MessageStore {
         &self,
         input: &NewScheduledMessageInput,
     ) -> Result<ScheduledMessageDto> {
+        let task_kind = normalize_sched_task_kind(&input.task_kind)?;
         let thread_id = input.thread_id.trim();
-        if thread_id.is_empty() {
+        if task_kind == "message" && thread_id.is_empty() {
             bail!("thread_id không được để trống");
         }
-        if input.text.trim().is_empty() && input.attachment_path.trim().is_empty() {
+        if task_kind == "ai_prompt" {
+            if input.text.trim().is_empty() {
+                bail!("Cần nhập yêu cầu (prompt) cho tác vụ AI theo lịch");
+            }
+        } else if input.text.trim().is_empty() && input.attachment_path.trim().is_empty() {
             bail!("Cần nhập nội dung tin nhắn hoặc tệp đính kèm");
         }
         let send_at_ts = normalize_ts_ms(input.send_at_ts);
@@ -395,7 +494,11 @@ impl MessageStore {
         }
         let anchor_day = local_day_of_month(send_at_ts);
 
-        let thread_meta = self.lookup_thread_title_and_kind(thread_id)?;
+        let thread_meta = if thread_id.is_empty() {
+            None
+        } else {
+            self.lookup_thread_title_and_kind(thread_id)?
+        };
         let thread_title = if !input.thread_title.trim().is_empty() {
             input.thread_title.trim().to_string()
         } else if let Some((ref t, _)) = thread_meta {
@@ -404,6 +507,8 @@ impl MessageStore {
             } else {
                 t.clone()
             }
+        } else if thread_id.is_empty() {
+            "Tác vụ AI".to_string()
         } else {
             thread_id.to_string()
         };
@@ -423,20 +528,29 @@ impl MessageStore {
         let id = generate_prefixed_id("sched")?;
         let now_ms = Utc::now().timestamp_millis();
         let attachment_path = input.attachment_path.trim().to_string();
+        let snapshot_attachment = !attachment_path.is_empty() && input.snapshot_attachment;
+        let attachment_source_name = if attachment_path.is_empty() {
+            String::new()
+        } else {
+            input.attachment_source_name.trim().to_string()
+        };
         let aad = sched_aad(&id);
         let enc_title = self.cipher.encrypt_str(&aad, &thread_title)?;
         let enc_text = self.cipher.encrypt_str(&aad, &input.text)?;
         let enc_att = self.cipher.encrypt_str(&aad, &attachment_path)?;
+        let enc_att_name = self.cipher.encrypt_str(&aad, &attachment_source_name)?;
         let enc_err = self.cipher.encrypt_str(&aad, "")?;
+        let enc_res = self.cipher.encrypt_str(&aad, "")?;
 
         self.conn.execute(
             "INSERT INTO scheduled_messages (
                 id, thread_id, thread_title, thread_kind, text, attachment_path,
                 send_at_ts, next_attempt_ts, bypass_misfire, anchor_day,
                 recurrence, misfire_policy, misfire_grace_secs,
-                status, retry_count, last_error, created_at, updated_at, sent_at_ts
+                status, retry_count, last_error, created_at, updated_at, sent_at_ts,
+                task_kind, snapshot_attachment, attachment_source_name, last_result
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, ?8, ?9, ?10, ?11, 'pending', 0, ?12, ?13, ?13, 0)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, ?8, ?9, ?10, ?11, 'pending', 0, ?12, ?13, ?13, 0, ?14, ?15, ?16, ?17)",
             params![
                 id,
                 thread_id,
@@ -451,6 +565,10 @@ impl MessageStore {
                 misfire_grace_secs,
                 enc_err,
                 now_ms,
+                task_kind,
+                snapshot_attachment as i64,
+                enc_att_name,
+                enc_res,
             ],
         )?;
 
@@ -459,8 +577,11 @@ impl MessageStore {
             thread_id: thread_id.to_string(),
             thread_title,
             thread_kind: thread_kind.to_string(),
+            task_kind: task_kind.to_string(),
             text: input.text.clone(),
             attachment_path,
+            snapshot_attachment,
+            attachment_source_name,
             send_at_ts,
             next_attempt_ts: None,
             bypass_misfire: false,
@@ -471,6 +592,7 @@ impl MessageStore {
             status: "pending".to_string(),
             retry_count: 0,
             last_error: String::new(),
+            last_result: String::new(),
             created_at: now_ms,
             updated_at: now_ms,
             sent_at_ts: 0,
@@ -501,13 +623,34 @@ impl MessageStore {
         if let Some(ref kind) = input.thread_kind {
             cur.thread_kind = normalize_sched_thread_kind(kind)?.to_string();
         }
+        if let Some(ref tk) = input.task_kind {
+            cur.task_kind = normalize_sched_task_kind(tk)?.to_string();
+        }
         if let Some(ref text) = input.text {
             cur.text = text.clone();
         }
         if let Some(ref att) = input.attachment_path {
             cur.attachment_path = att.trim().to_string();
+            if cur.attachment_path.is_empty() {
+                cur.snapshot_attachment = false;
+                cur.attachment_source_name.clear();
+            }
         }
-        if cur.text.trim().is_empty() && cur.attachment_path.trim().is_empty() {
+        if let Some(snap) = input.snapshot_attachment {
+            cur.snapshot_attachment = !cur.attachment_path.is_empty() && snap;
+        }
+        if let Some(ref src_name) = input.attachment_source_name {
+            cur.attachment_source_name = if cur.attachment_path.is_empty() {
+                String::new()
+            } else {
+                src_name.trim().to_string()
+            };
+        }
+        if cur.task_kind == "ai_prompt" {
+            if cur.text.trim().is_empty() {
+                bail!("Cần nhập yêu cầu (prompt) cho tác vụ AI theo lịch");
+            }
+        } else if cur.text.trim().is_empty() && cur.attachment_path.trim().is_empty() {
             bail!("Cần nhập nội dung tin nhắn hoặc tệp đính kèm");
         }
         let mut send_at_changed = false;
@@ -555,6 +698,7 @@ impl MessageStore {
         let enc_title = self.cipher.encrypt_str(&aad, &cur.thread_title)?;
         let enc_text = self.cipher.encrypt_str(&aad, &cur.text)?;
         let enc_att = self.cipher.encrypt_str(&aad, &cur.attachment_path)?;
+        let enc_att_name = self.cipher.encrypt_str(&aad, &cur.attachment_source_name)?;
         let enc_err = self.cipher.encrypt_str(&aad, &cur.last_error)?;
 
         let affected = self.conn.execute(
@@ -573,7 +717,10 @@ impl MessageStore {
                  status = ?13,
                  retry_count = ?14,
                  last_error = ?15,
-                 updated_at = ?16
+                 updated_at = ?16,
+                 task_kind = ?17,
+                 snapshot_attachment = ?18,
+                 attachment_source_name = ?19
              WHERE id = ?1 AND status NOT IN ('sending', 'sent')",
             params![
                 cur.id,
@@ -592,6 +739,9 @@ impl MessageStore {
                 i64::from(cur.retry_count),
                 enc_err,
                 cur.updated_at,
+                cur.task_kind,
+                cur.snapshot_attachment as i64,
+                enc_att_name,
             ],
         )?;
         if affected == 0 {
@@ -886,13 +1036,27 @@ impl MessageStore {
         id: &str,
         now_ms: i64,
     ) -> Result<Option<ScheduledMessageDto>> {
+        self.complete_scheduled_message_with_result(id, now_ms, None)
+    }
+
+    pub fn complete_scheduled_message_with_result(
+        &self,
+        id: &str,
+        now_ms: i64,
+        last_result: Option<&str>,
+    ) -> Result<Option<ScheduledMessageDto>> {
         let now_ms = normalize_ts_ms(now_ms);
         self.conn.execute_batch("BEGIN IMMEDIATE;")?;
         let res = (|| -> Result<Option<ScheduledMessageDto>> {
             let Some(mut cur) = self.get_scheduled_message(id)? else {
                 return Ok(None);
             };
-            let enc_empty_err = self.cipher.encrypt_str(&sched_aad(&cur.id), "")?;
+            let aad = sched_aad(&cur.id);
+            let enc_empty_err = self.cipher.encrypt_str(&aad, "")?;
+            if let Some(res_text) = last_result {
+                cur.last_result = res_text.trim().to_string();
+            }
+            let enc_last_result = self.cipher.encrypt_str(&aad, &cur.last_result)?;
             cur.last_error.clear();
             cur.updated_at = now_ms;
             cur.sent_at_ts = now_ms;
@@ -921,14 +1085,16 @@ impl MessageStore {
                          anchor_day = ?3,
                          retry_count = 0,
                          last_error = ?4,
-                         updated_at = ?5,
-                         sent_at_ts = ?5
+                         last_result = ?5,
+                         updated_at = ?6,
+                         sent_at_ts = ?6
                      WHERE id = ?1",
                     params![
                         cur.id,
                         cur.send_at_ts,
                         anchor_day.map(i64::from),
                         enc_empty_err,
+                        enc_last_result,
                         now_ms
                     ],
                 )?;
@@ -940,10 +1106,11 @@ impl MessageStore {
                          next_attempt_ts = NULL,
                          bypass_misfire = 0,
                          last_error = ?2,
-                         updated_at = ?3,
-                         sent_at_ts = ?3
+                         last_result = ?3,
+                         updated_at = ?4,
+                         sent_at_ts = ?4
                      WHERE id = ?1",
-                    params![cur.id, enc_empty_err, now_ms],
+                    params![cur.id, enc_empty_err, enc_last_result, now_ms],
                 )?;
             }
             Ok(Some(cur))

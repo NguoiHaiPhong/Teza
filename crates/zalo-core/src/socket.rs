@@ -1,5 +1,6 @@
 //! Real-time `zpw_ws` WebSocket client with AES-GCM + zlib/gzip frame decryption.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use futures_util::{SinkExt, StreamExt};
 use generic_array::typenum::U16;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -194,10 +195,26 @@ impl WsEvent {
     }
 }
 
+/// Persistent WebSocket offline-queue pull cursor (`lastActionId` + up to 10 `preIds`),
+/// matching Zalo PC 26.11.12 `queueIds.getLastActionIdsForSocket`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsQueueCursor {
+    pub last_id: Value,
+    #[serde(default)]
+    pub pre_ids: Vec<Value>,
+}
+
+const MAX_WS_QUEUE_PRE_IDS: usize = 10;
+
 #[derive(Debug, Clone)]
 pub enum WsSignal {
     Status(WsStatus),
     Event(WsEvent),
+    QueueCursor {
+        queue_key: String,
+        cursor: WsQueueCursor,
+    },
+    ResetQueueCursors,
     Expired { code: i64, message: String },
 }
 
@@ -408,12 +425,62 @@ fn queues_from_auth(auth: &Value) -> Vec<(u16, u8)> {
     out
 }
 
-fn pull_frame(cmd: u16, sub_cmd: u8, req_id: &str) -> Vec<u8> {
+fn is_none_ids_queue(cmd: u16) -> bool {
+    matches!(cmd, CMD_PULL_MSG_518 | CMD_PULL_ACK_GROUP)
+}
+
+fn is_offline_pull_cursor_cmd(cmd: u16) -> bool {
+    matches!(
+        cmd,
+        CMD_PULL_MSG_1_1
+            | CMD_PULL_MSG_GROUP
+            | CMD_PULL_MSG_E2EE_1_1
+            | CMD_PULL_MSG_513
+            | CMD_PULL_MSG_514
+            | CMD_PULL_MSG_515
+            | CMD_PULL_MSG_E2EE_GROUP
+            | CMD_PULL_MSG_517
+            | CMD_CTRL_PULL_CTRL
+            | CMD_CTRL_PULL_VOIP
+            | CMD_CTRL_PULL_610
+            | CMD_REACTION_PULL_GROUP
+    )
+}
+
+fn has_reset_last_action_id(payload: &Value) -> bool {
+    payload
+        .pointer("/data/resetLastActionId")
+        .or_else(|| payload.get("resetLastActionId"))
+        .is_some_and(is_valid_advancing_pull_cursor)
+}
+
+fn pull_frame_with_cursor(
+    cmd: u16,
+    sub_cmd: u8,
+    req_id: &str,
+    cursor: Option<&WsQueueCursor>,
+) -> Vec<u8> {
+    let (last_id, pre_ids) = if !is_none_ids_queue(cmd) {
+        match cursor.filter(|c| is_valid_advancing_pull_cursor(&c.last_id)) {
+            Some(c) => {
+                let capped: Vec<Value> = c
+                    .pre_ids
+                    .iter()
+                    .take(MAX_WS_QUEUE_PRE_IDS)
+                    .cloned()
+                    .collect();
+                (c.last_id.clone(), Value::Array(capped))
+            }
+            None => (json!(1), json!([])),
+        }
+    } else {
+        (json!(1), json!([]))
+    };
     let data = json!({
         "first": true,
         "reqId": req_id,
-        "lastId": 1,
-        "preIds": [],
+        "lastId": last_id,
+        "preIds": pre_ids,
     });
     encode_frame(cmd, sub_cmd, 1, Some(&data))
 }
@@ -502,10 +569,21 @@ fn compute_backoff_after_run(
 
 /// Spawn background `zpw_ws` loop. Dropping the returned receiver terminates the loop.
 pub fn spawn(sess: Session) -> mpsc::UnboundedReceiver<WsSignal> {
+    spawn_with_cursors(sess, HashMap::new())
+}
+
+/// Spawn background `zpw_ws` loop initialized with persisted per-queue offline pull cursors
+/// (`"{cmd}_{sub_cmd}" -> WsQueueCursor`) so restarts resume cleanly from the last acknowledged
+/// `lastActionId` like Zalo PC 26.11.12.
+pub fn spawn_with_cursors(
+    sess: Session,
+    initial_cursors: HashMap<String, WsQueueCursor>,
+) -> mpsc::UnboundedReceiver<WsSignal> {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let mut backoff = 2u64;
         let mut endpoint_idx = 0usize;
+        let mut queue_cursors = initial_cursors;
         loop {
             if tx.is_closed() {
                 break;
@@ -517,7 +595,7 @@ pub fn spawn(sess: Session) -> mpsc::UnboundedReceiver<WsSignal> {
             let run_res = tokio::select! {
                 biased;
                 _ = tx.closed() => break,
-                res = run_once(&sess, &tx, endpoint_idx, &mut reached_authed) => res,
+                res = run_once(&sess, &tx, endpoint_idx, &mut reached_authed, &mut queue_cursors) => res,
             };
             let is_clean_disconnect = match run_res {
                 Ok(WsRunOutcome::Disconnected) => true,
@@ -565,6 +643,7 @@ async fn run_once(
     tx: &mpsc::UnboundedSender<WsSignal>,
     endpoint_idx: usize,
     reached_authed: &mut bool,
+    queue_cursors: &mut HashMap<String, WsQueueCursor>,
 ) -> Result<WsRunOutcome> {
     let url = build_ws_url(sess, endpoint_idx);
     if !crate::session::is_allowed_zalo_ws_url(&url) {
@@ -598,7 +677,7 @@ async fn run_once(
         )
         .await
         .map_err(|_| anyhow!("ws relay upgrade timeout"))??;
-        ws_loop(ws, tx, reached_authed).await
+        ws_loop_with_cursors(ws, tx, reached_authed, queue_cursors).await
     } else {
         let (ws, _resp) = tokio::time::timeout(
             Duration::from_secs(WS_HANDSHAKE_TIMEOUT_SECS),
@@ -606,7 +685,7 @@ async fn run_once(
         )
         .await
         .map_err(|_| anyhow!("ws connect timeout"))??;
-        ws_loop(ws, tx, reached_authed).await
+        ws_loop_with_cursors(ws, tx, reached_authed, queue_cursors).await
     }
 }
 
@@ -680,10 +759,24 @@ fn has_more_flag(payload: &Value) -> bool {
     }
 }
 
+#[cfg(test)]
 async fn ws_loop<S>(
+    ws: WebSocketStream<S>,
+    tx: &mpsc::UnboundedSender<WsSignal>,
+    reached_authed: &mut bool,
+) -> Result<WsRunOutcome>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut cursors = HashMap::new();
+    ws_loop_with_cursors(ws, tx, reached_authed, &mut cursors).await
+}
+
+async fn ws_loop_with_cursors<S>(
     mut ws: WebSocketStream<S>,
     tx: &mpsc::UnboundedSender<WsSignal>,
     reached_authed: &mut bool,
+    queue_cursors: &mut HashMap<String, WsQueueCursor>,
 ) -> Result<WsRunOutcome>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -839,9 +932,11 @@ where
                         }
                         let id = format!("req_{req_id}");
                         req_id += 1;
+                        let qkey = format!("{qcmd}_{qsub}");
+                        let saved_cursor = queue_cursors.get(&qkey);
                         send_ws_with_timeout(
                             &mut ws,
-                            Message::Binary(pull_frame(qcmd, qsub, &id)),
+                            Message::Binary(pull_frame_with_cursor(qcmd, qsub, &id, saved_cursor)),
                             "pull",
                         )
                         .await?;
@@ -943,6 +1038,30 @@ where
                                 "get_msg",
                             )
                             .await?;
+                        }
+                    }
+                }
+
+                if is_offline_pull_cursor_cmd(cmd) {
+                    if has_reset_last_action_id(&payload) {
+                        queue_cursors.clear();
+                        let _ = tx.send(WsSignal::ResetQueueCursors);
+                    } else if let Some((last_id, pre_ids_val)) =
+                        extract_pull_next_cursor(cmd, sub_cmd, &payload)
+                    {
+                        let pre_ids: Vec<Value> = pre_ids_val
+                            .as_array()
+                            .map(|arr| arr.iter().take(MAX_WS_QUEUE_PRE_IDS).cloned().collect())
+                            .unwrap_or_default();
+                        let cursor = WsQueueCursor { last_id, pre_ids };
+                        let qkey = format!("{cmd}_{sub_cmd}");
+                        let changed = queue_cursors.get(&qkey) != Some(&cursor);
+                        if changed {
+                            queue_cursors.insert(qkey.clone(), cursor.clone());
+                            let _ = tx.send(WsSignal::QueueCursor {
+                                queue_key: qkey,
+                                cursor,
+                            });
                         }
                     }
                 }
@@ -1887,5 +2006,140 @@ mod tests {
         assert_eq!(pull_nexts.len(), 2);
         assert_eq!(pull_nexts[0]["lastId"], json!("700001"));
         assert_eq!(pull_nexts[1]["lastId"], json!("700002"));
+    }
+
+    #[tokio::test]
+    async fn ws_loop_reuses_persisted_cursors_on_auth_and_emits_cursor_updates_and_reset() {
+        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let srv = tokio::spawn(async move {
+            let mut server_ws = tokio_tungstenite::accept_async(server_io).await.unwrap();
+            let auth_inner = json!({
+                "error_code": 0,
+                "data": {
+                    "qCmds": [
+                        { "cmd": 510, "subCmd": 0 },
+                        { "cmd": 519, "subCmd": 0 }
+                    ]
+                }
+            });
+            let auth = json!({
+                "encrypt": 0,
+                "data": auth_inner.to_string(),
+            });
+            server_ws
+                .send(Message::Binary(encode_frame(CMD_AUTHEN, 0, 1, Some(&auth))))
+                .await
+                .unwrap();
+
+            // Capture the 2 initial pull frames sent by client
+            let mut initial_pulls = Vec::new();
+            for _ in 0..2 {
+                if let Some(Ok(Message::Binary(frame))) = server_ws.next().await {
+                    if let Some((_, cmd, sub, body)) = decode_frame(&frame) {
+                        initial_pulls.push((cmd, sub, body));
+                    }
+                }
+            }
+
+            // Send offline pull response advancing 510_0 cursor
+            let pull_resp = json!({
+                "encrypt": 0,
+                "data": {
+                    "more": 0,
+                    "lastActionId": "990022",
+                    "queueStatus": {
+                        "510_0": { "lastId": "990022", "ids": ["a1", "a2"] }
+                    },
+                    "msgs": []
+                }
+            });
+            server_ws
+                .send(Message::Binary(encode_frame(
+                    CMD_PULL_MSG_1_1,
+                    0,
+                    1,
+                    Some(&pull_resp),
+                )))
+                .await
+                .unwrap();
+
+            // Send resetLastActionId frame on 510_0
+            let reset_resp = json!({
+                "encrypt": 0,
+                "data": {
+                    "more": 0,
+                    "resetLastActionId": "999999",
+                    "msgs": []
+                }
+            });
+            server_ws
+                .send(Message::Binary(encode_frame(
+                    CMD_PULL_MSG_1_1,
+                    0,
+                    1,
+                    Some(&reset_resp),
+                )))
+                .await
+                .unwrap();
+
+            initial_pulls
+        });
+
+        let (client_ws, _) = tokio_tungstenite::client_async("ws://localhost/", client_io)
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut reached_authed = false;
+        let mut cursors = HashMap::new();
+        cursors.insert(
+            "510_0".to_string(),
+            WsQueueCursor {
+                last_id: json!("880011"),
+                pre_ids: vec![json!("p1"), json!("p2")],
+            },
+        );
+        cursors.insert(
+            "519_0".to_string(),
+            WsQueueCursor {
+                last_id: json!("770011"),
+                pre_ids: vec![json!("ignored")],
+            },
+        );
+
+        let _ = tokio::time::timeout(
+            Duration::from_millis(300),
+            ws_loop_with_cursors(client_ws, &tx, &mut reached_authed, &mut cursors),
+        )
+        .await;
+        let initial_pulls = srv.await.unwrap();
+
+        let p510 = initial_pulls.iter().find(|(c, _, _)| *c == 510).unwrap();
+        assert_eq!(p510.2["lastId"], json!("880011"));
+        assert_eq!(p510.2["preIds"], json!(["p1", "p2"]));
+
+        // `519` is in `none_ids_queue`, so it MUST always send lastId=1, preIds=[]
+        let p519 = initial_pulls.iter().find(|(c, _, _)| *c == 519).unwrap();
+        assert_eq!(p519.2["lastId"], json!(1));
+        assert_eq!(p519.2["preIds"], json!([]));
+
+        let mut saw_cursor = None;
+        let mut saw_reset = false;
+        while let Ok(sig) = rx.try_recv() {
+            match sig {
+                WsSignal::QueueCursor { queue_key, cursor } => {
+                    saw_cursor = Some((queue_key, cursor));
+                }
+                WsSignal::ResetQueueCursors => {
+                    saw_reset = true;
+                }
+                _ => {}
+            }
+        }
+        let (qkey, cur) = saw_cursor.expect("expected QueueCursor signal");
+        assert_eq!(qkey, "510_0");
+        assert_eq!(cur.last_id, json!("990022"));
+        assert_eq!(cur.pre_ids, vec![json!("a1"), json!("a2")]);
+        assert!(saw_reset);
+        assert!(cursors.is_empty());
     }
 }

@@ -1844,6 +1844,11 @@ export const en: Record<TranslationKey, string> = {
   miniAppAiBuilderEnableHint: "Enable \"Allow AI to build Mini Apps\" in AI Settings so AI can create & preview Mini Apps.",
   miniAppAiQuickPromptPersonal: "Please call miniapp_get_sdk_spec first, then build a clean personal Mini App using teza-ui.css, validate with miniapp_validate_draft, and open it with miniapp_preview_draft.",
   miniAppAiQuickPromptGroup: "Please call miniapp_get_sdk_spec first, then build a collaborative group Mini App using Teza.groupDb for group \"{group}\" (ID: {groupId}), validate with miniapp_validate_draft until 0 errors, and open preview with miniapp_preview_draft.",
+  miniAppEditWithAiBtn: "Edit with AI",
+  miniAppEditWithAiTitle: "Fork this Mini App's source files into a draft so AI can customize it",
+  miniAppForkedToDraftToast: "Forked \"{name}\" to draft \"{draftId}\" — describe your changes to AI",
+  miniAppAiEditPromptPersonal: "I forked Mini App \"{name}\" (source: {sourceAppId}) into draft \"{draftId}\" (manifest id: {manifestId} v{version}, files: {files}). Please read this draft with miniapp_read_draft_file, apply the changes below, validate until 0 errors with miniapp_validate_draft, open preview with miniapp_preview_draft, and install via miniapp_pack_and_install only after I approve.\n\nRequested changes: ",
+  miniAppAiEditPromptGroup: "I forked group Mini App \"{name}\" (source: {sourceAppId}) into draft \"{draftId}\" (manifest id: {manifestId} v{version}, files: {files}) for group \"{group}\" (ID: {groupId}). Please read this draft with miniapp_read_draft_file, apply the changes below, validate until 0 errors with miniapp_validate_draft, open preview with miniapp_preview_draft, and submit via miniapp_submit_to_group only after I approve.\n\nRequested changes: ",
 
   // Mini App Store Scaffold
   miniAppStoreSearchPlaceholder: "Search Mini Apps in store...",

@@ -4267,6 +4267,7 @@ fn scheduled_messages_encrypted_atomic_claim_recovery_recurrence_and_misfire() {
             recurrence: "once".into(),
             misfire_policy: "ask".into(),
             misfire_grace_secs: 600,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(s1.thread_title, "Nhóm Vận Hành Mật");
@@ -4284,6 +4285,7 @@ fn scheduled_messages_encrypted_atomic_claim_recovery_recurrence_and_misfire() {
             recurrence: "daily".into(),
             misfire_policy: "skip".into(),
             misfire_grace_secs: 300,
+            ..Default::default()
         })
         .unwrap();
 
@@ -4298,6 +4300,7 @@ fn scheduled_messages_encrypted_atomic_claim_recovery_recurrence_and_misfire() {
             recurrence: "once".into(),
             misfire_policy: "send_on_resume".into(),
             misfire_grace_secs: 600,
+            ..Default::default()
         })
         .unwrap();
 
@@ -7229,6 +7232,7 @@ fn scheduled_messages_cadence_revert_edit_reset_delete_guard_filter_and_migratio
             recurrence: "monthly".into(),
             misfire_policy: "ask".into(),
             misfire_grace_secs: 600,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(monthly.anchor_day, Some(31));
@@ -7420,6 +7424,7 @@ fn scheduled_messages_cadence_revert_edit_reset_delete_guard_filter_and_migratio
                 recurrence: "once".into(),
                 misfire_policy: "send_on_resume".into(),
                 misfire_grace_secs: 600,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -7435,6 +7440,7 @@ fn scheduled_messages_cadence_revert_edit_reset_delete_guard_filter_and_migratio
                 recurrence: "once".into(),
                 misfire_policy: "send_on_resume".into(),
                 misfire_grace_secs: 600,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -7951,6 +7957,7 @@ fn audit_p0_delete_cancels_schedules_sets_remote_watermark_and_recall_wipes_quot
             recurrence: "once".into(),
             misfire_policy: "send_on_resume".into(),
             misfire_grace_secs: 600,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(sched.status, "pending");
@@ -12971,5 +12978,213 @@ fn fast_path_startup_migrates_pre_phase4_v5_db_for_sticker_cache_cleanly() {
     );
 
     drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ws_queue_cursors_and_recent_group_cloud_threads_roundtrip() {
+    let dir = phase3_temp_dir("ws_queue_cursors_roundtrip");
+    let db_path = dir.join("history.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    assert!(store.load_ws_queue_cursors().is_empty());
+    let cur_510 = crate::socket::WsQueueCursor {
+        last_id: serde_json::json!("7459001"),
+        pre_ids: vec![serde_json::json!("p1"), serde_json::json!("p2")],
+    };
+    store.save_ws_queue_cursor("510_0", &cur_510).unwrap();
+    let loaded = store.load_ws_queue_cursors();
+    assert_eq!(loaded.get("510_0"), Some(&cur_510));
+
+    store.clear_ws_queue_cursors().unwrap();
+    assert!(store.load_ws_queue_cursors().is_empty());
+
+    // Populate Direct, Cloud, active Group, archived Group, hidden Group
+    for t in [
+        ThreadDto {
+            id: "u1".into(),
+            title: "Direct".into(),
+            kind: ThreadKind::Direct,
+            last_ts: 9000,
+            ..Default::default()
+        },
+        ThreadDto {
+            id: "g_active_1".into(),
+            title: "Active 1".into(),
+            kind: ThreadKind::Group,
+            last_ts: 5000,
+            ..Default::default()
+        },
+        ThreadDto {
+            id: "g_pinned".into(),
+            title: "Pinned Group".into(),
+            kind: ThreadKind::Group,
+            last_ts: 1000,
+            is_pinned: true,
+            ..Default::default()
+        },
+        ThreadDto {
+            id: "cloud-me".into(),
+            title: "Cloud".into(),
+            kind: ThreadKind::Cloud,
+            last_ts: 4000,
+            ..Default::default()
+        },
+        ThreadDto {
+            id: "g_archived".into(),
+            title: "Archived".into(),
+            kind: ThreadKind::Group,
+            last_ts: 8000,
+            is_archived: true,
+            ..Default::default()
+        },
+        ThreadDto {
+            id: "g_hidden".into(),
+            title: "Hidden".into(),
+            kind: ThreadKind::Group,
+            last_ts: 8500,
+            is_hidden: true,
+            ..Default::default()
+        },
+    ] {
+        store.upsert_thread(&t).unwrap();
+    }
+
+    let recent = store.list_recent_group_and_cloud_threads(10).unwrap();
+    let ids: Vec<&str> = recent.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, vec!["g_pinned", "g_active_1", "cloud-me"]);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scheduled_weekdays_ai_prompt_snapshot_and_api_attachment_roots_roundtrip() {
+    use chrono::{FixedOffset, NaiveDate, TimeZone};
+
+    let dir = phase3_temp_dir("sched_upgrade_roundtrip");
+    let db_path = dir.join("history.db");
+    let store = MessageStore::open(&db_path).unwrap();
+
+    // 1. Weekdays recurrence skips Sat & Sun cleanly in fixed +07:00 timezone.
+    let tz_vn = FixedOffset::east_opt(7 * 3600).unwrap();
+    // 2026-12-04 is Friday 08:30 +07:00
+    let fri_ts = tz_vn
+        .from_local_datetime(
+            &NaiveDate::from_ymd_opt(2026, 12, 4)
+                .unwrap()
+                .and_hms_opt(8, 30, 0)
+                .unwrap(),
+        )
+        .unwrap()
+        .timestamp_millis();
+    // Next weekday must be Monday 2026-12-07 08:30 +07:00
+    let mon_ts = tz_vn
+        .from_local_datetime(
+            &NaiveDate::from_ymd_opt(2026, 12, 7)
+                .unwrap()
+                .and_hms_opt(8, 30, 0)
+                .unwrap(),
+        )
+        .unwrap()
+        .timestamp_millis();
+    let tue_ts = tz_vn
+        .from_local_datetime(
+            &NaiveDate::from_ymd_opt(2026, 12, 8)
+                .unwrap()
+                .and_hms_opt(8, 30, 0)
+                .unwrap(),
+        )
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(
+        compute_next_occurrence_in_tz(&tz_vn, fri_ts, None, "weekdays", fri_ts + 1_000),
+        Some(mon_ts)
+    );
+    assert_eq!(
+        compute_next_occurrence_in_tz(&tz_vn, mon_ts, None, "weekdays", mon_ts + 1_000),
+        Some(tue_ts)
+    );
+
+    // 2. AI prompt scheduled job supports optional thread_id, weekdays recurrence, snapshot metadata, and encrypted last_result.
+    let ai_job = store
+        .create_scheduled_message(&NewScheduledMessageInput {
+            thread_id: String::new(),
+            thread_title: String::new(),
+            thread_kind: String::new(),
+            task_kind: "ai_prompt".into(),
+            text: "Đọc báo cáo Manpower và gửi tóm tắt sáng".into(),
+            attachment_path: r"J:\reports\snapshot__manpower.xlsx".into(),
+            snapshot_attachment: true,
+            attachment_source_name: "manpower.xlsx".into(),
+            send_at_ts: fri_ts,
+            recurrence: "weekdays".into(),
+            misfire_policy: "ask".into(),
+            misfire_grace_secs: 600,
+        })
+        .unwrap();
+    assert_eq!(ai_job.task_kind, "ai_prompt");
+    assert_eq!(ai_job.thread_title, "Tác vụ AI");
+    assert!(ai_job.snapshot_attachment);
+    assert_eq!(ai_job.attachment_source_name, "manpower.xlsx");
+    assert_eq!(ai_job.recurrence, "weekdays");
+
+    let completed = store
+        .complete_scheduled_message_with_result(
+            &ai_job.id,
+            fri_ts + 5_000,
+            Some("Đã tổng hợp 42 dòng và gửi vào nhóm Vận hành."),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.status, "pending");
+    assert_eq!(
+        completed.last_result,
+        "Đã tổng hợp 42 dòng và gửi vào nhóm Vận hành."
+    );
+    assert!(completed.send_at_ts > fri_ts);
+
+    // 3. API client allowed_attachment_roots CRUD + verify_api_token roundtrip.
+    let root_a = if cfg!(target_os = "windows") {
+        r"J:\Reports"
+    } else {
+        "/tmp/reports"
+    };
+    let root_b = if cfg!(target_os = "windows") {
+        r"D:\Exports"
+    } else {
+        "/var/exports"
+    };
+    let created = store
+        .create_api_client_with_attachment_roots(
+            "Report Bot",
+            &["send".into(), "schedule".into()],
+            &["grp-1".into()],
+            &[root_a.into(), "relative/ignored".into(), root_a.into()],
+            30,
+        )
+        .unwrap();
+    assert_eq!(created.client.allowed_attachment_roots, vec![root_a]);
+
+    let verified = store
+        .verify_api_token(&created.raw_token, fri_ts)
+        .unwrap()
+        .expect("token should verify");
+    assert_eq!(verified.allowed_attachment_roots, vec![root_a]);
+
+    let updated = store
+        .update_api_client_with_attachment_roots(
+            &created.client.id,
+            None,
+            None,
+            None,
+            Some(&[root_a.into(), root_b.into()]),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.allowed_attachment_roots, vec![root_a, root_b]);
+
+    drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }

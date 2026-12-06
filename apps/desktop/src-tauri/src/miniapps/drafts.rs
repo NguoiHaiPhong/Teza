@@ -10,9 +10,11 @@ use std::time::UNIX_EPOCH;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::miniapps::builtins::get_builtin_miniapp;
 use crate::miniapps::manifest::{
-    check_allowed_asset_extension, is_windows_reserved_device_name, validate_relative_asset_path,
-    MiniAppManifest, MiniAppPermission,
+    check_allowed_asset_extension, is_windows_reserved_device_name, validate_app_id,
+    validate_relative_asset_path, validate_semver, MiniAppManifest, MiniAppPermission,
+    MAX_MANIFEST_NAME_CHARS,
 };
 use crate::miniapps::package::{MAX_PACKAGE_FILES, MAX_PACKAGE_UNCOMPRESSED_BYTES};
 
@@ -70,6 +72,31 @@ pub struct DraftWriteResult {
     pub bytes_written: u64,
     pub total_draft_bytes: u64,
     pub file_count: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ForkDraftOptions {
+    pub draft_id: Option<String>,
+    pub new_app_id: Option<String>,
+    pub new_name: Option<String>,
+    pub new_version: Option<String>,
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkDraftResult {
+    pub draft_id: String,
+    pub source_app_id: String,
+    pub source_version: String,
+    pub source_kind: String,
+    pub manifest_id: String,
+    pub manifest_name: String,
+    pub manifest_version: String,
+    pub manifest_id_rewritten: bool,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub files: Vec<String>,
 }
 
 /// Strict draft workspace manager rooted exclusively inside `<data_dir>/ai_workspace/miniapps/`.
@@ -348,6 +375,304 @@ impl DraftWorkspace {
 
         Ok(validate_draft_file_map(draft_id, &files))
     }
+
+    /// Picks a unique valid `<draft_id>` slug derived from `source_app_id` that does not collide
+    /// with any existing directory in this draft workspace.
+    pub fn suggest_draft_id(&self, source_app_id: &str) -> String {
+        let tail = source_app_id
+            .trim()
+            .rsplit('.')
+            .next()
+            .unwrap_or("miniapp");
+        let mut slug: String = tail
+            .chars()
+            .map(|c| {
+                let lc = c.to_ascii_lowercase();
+                if lc.is_ascii_lowercase() || lc.is_ascii_digit() || lc == '-' || lc == '_' {
+                    lc
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        while slug.contains("--") {
+            slug = slug.replace("--", "-");
+        }
+        let slug = slug.trim_matches(['-', '_', '.']);
+        let base: String = if slug.is_empty()
+            || !slug
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            "miniapp".to_string()
+        } else {
+            slug.chars().take(48).collect()
+        };
+        let base = base.trim_end_matches(['-', '.']);
+        let base = if base.is_empty() { "miniapp" } else { base };
+
+        let first = format!("{base}-edit");
+        if validate_draft_id(&first).is_ok() && !self.root.join(&first).exists() {
+            return first;
+        }
+        for n in 2..=999 {
+            let candidate = format!("{base}-edit-{n}");
+            if validate_draft_id(&candidate).is_ok() && !self.root.join(&candidate).exists() {
+                return candidate;
+            }
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1);
+        format!("app-edit-{ts}")
+    }
+
+    /// Clones a verified source file map (built-in, installed personal, or group Mini App package)
+    /// into `<data_dir>/ai_workspace/miniapps/<draft_id>/`, safely rewriting `manifest.json` so
+    /// built-in IDs are never overwritten and custom apps get an upgraded SemVer by default.
+    pub fn fork_from_file_map(
+        &self,
+        source_files: &BTreeMap<String, Vec<u8>>,
+        source_app_id: &str,
+        source_version: &str,
+        source_kind: &str,
+        is_source_builtin: bool,
+        opts: &ForkDraftOptions,
+    ) -> Result<ForkDraftResult> {
+        let draft_id = match opts
+            .draft_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => {
+                validate_draft_id(explicit)?;
+                explicit.to_string()
+            }
+            None => self.suggest_draft_id(source_app_id),
+        };
+
+        ensure_no_symlink_in_existing_ancestors(&self.root)?;
+        let draft_root = self.draft_dir(&draft_id)?;
+        if draft_root.exists() {
+            let meta = fs::symlink_metadata(&draft_root)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!("Đường dẫn bản nháp '{draft_id}' không phải thư mục hợp lệ");
+            }
+            let has_entries = fs::read_dir(&draft_root)?.next().is_some();
+            if has_entries && !opts.overwrite {
+                bail!(
+                    "Bản nháp '{draft_id}' đã tồn tại. Hãy chọn draft_id khác hoặc bật overwrite=true."
+                );
+            }
+        }
+
+        let raw_manifest_bytes = source_files
+            .get("manifest.json")
+            .ok_or_else(|| anyhow!("Gói nguồn '{source_app_id}' thiếu tệp manifest.json"))?;
+        let raw_manifest_str = std::str::from_utf8(raw_manifest_bytes)
+            .context("manifest.json nguồn không phải văn bản UTF-8 hợp lệ")?;
+
+        let (rewritten_manifest_str, rewritten_manifest, manifest_id_rewritten) =
+            rewrite_forked_manifest_json(
+                raw_manifest_str,
+                opts.new_app_id.as_deref(),
+                opts.new_name.as_deref(),
+                opts.new_version.as_deref(),
+                is_source_builtin,
+            )?;
+
+        // Pre-validate every asset path, extension, and size cap before writing anything to disk.
+        let mut prepared: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut total_bytes: u64 = 0;
+        for (raw_path, bytes) in source_files {
+            let norm_rel = validate_relative_asset_path(raw_path)?;
+            check_allowed_draft_extension(&norm_rel)?;
+            let effective_bytes = if norm_rel == "manifest.json" {
+                rewritten_manifest_str.as_bytes().to_vec()
+            } else {
+                bytes.clone()
+            };
+            let len = effective_bytes.len() as u64;
+            if len > MAX_DRAFT_SINGLE_FILE_BYTES {
+                bail!(
+                    "Tệp '{norm_rel}' vượt quá giới hạn đơn tệp {} MiB trong vùng nháp",
+                    MAX_DRAFT_SINGLE_FILE_BYTES / (1024 * 1024)
+                );
+            }
+            total_bytes = total_bytes
+                .checked_add(len)
+                .ok_or_else(|| anyhow!("Tràn bộ đếm dung lượng bản nháp"))?;
+            if total_bytes > MAX_DRAFT_TOTAL_BYTES {
+                bail!(
+                    "Tổng dung lượng bản nháp '{draft_id}' vượt quá {} MiB",
+                    MAX_DRAFT_TOTAL_BYTES / (1024 * 1024)
+                );
+            }
+            prepared.insert(norm_rel, effective_bytes);
+        }
+        if prepared.len() > MAX_DRAFT_FILES {
+            bail!(
+                "Gói nguồn vượt quá giới hạn tối đa {MAX_DRAFT_FILES} tệp trong vùng nháp"
+            );
+        }
+
+        fs::create_dir_all(&self.root)?;
+        if opts.overwrite && draft_root.exists() {
+            ensure_no_symlink_on_path(&self.root, &draft_root)?;
+            let canon_root = fs::canonicalize(&self.root)?;
+            let canon_draft = fs::canonicalize(&draft_root)?;
+            if !canon_draft.starts_with(&canon_root) || canon_draft == canon_root {
+                bail!("Phát hiện đường dẫn bản nháp vượt ranh giới khi ghi đè");
+            }
+            fs::remove_dir_all(&draft_root)?;
+        }
+
+        for (rel, bytes) in &prepared {
+            self.write_draft_file_bytes(&draft_id, rel, bytes)?;
+        }
+
+        let files: Vec<String> = prepared.keys().cloned().collect();
+        Ok(ForkDraftResult {
+            draft_id,
+            source_app_id: source_app_id.to_string(),
+            source_version: source_version.to_string(),
+            source_kind: source_kind.to_string(),
+            manifest_id: rewritten_manifest.id,
+            manifest_name: rewritten_manifest.name,
+            manifest_version: rewritten_manifest.version,
+            manifest_id_rewritten,
+            file_count: files.len(),
+            total_bytes,
+            files,
+        })
+    }
+}
+
+/// Generates a valid custom (non-builtin) Mini App ID from a source app ID.
+pub fn suggest_custom_app_id(source_app_id: &str) -> String {
+    let lower = source_app_id.trim().to_ascii_lowercase();
+    let candidate = if let Some(rest) = lower.strip_prefix("vn.teza.") {
+        format!("vn.custom.{rest}")
+    } else if !lower.is_empty() {
+        format!("{lower}-custom")
+    } else {
+        "vn.custom.miniapp".to_string()
+    };
+    let mut cleaned: String = candidate
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '.' || *c == '-')
+        .take(64)
+        .collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", ".");
+    }
+    let trimmed = cleaned.trim_end_matches(['.', '-']).to_string();
+    if validate_app_id(&trimmed).is_ok() && get_builtin_miniapp(&trimmed).is_none() {
+        trimmed
+    } else {
+        "vn.custom.miniapp".to_string()
+    }
+}
+
+/// Increments the patch number of a SemVer string (e.g. `1.2.3` -> `1.2.4`).
+pub fn bump_patch_semver(version: &str) -> String {
+    let core = version
+        .trim()
+        .split('+')
+        .next()
+        .unwrap_or("")
+        .split('-')
+        .next()
+        .unwrap_or("");
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() == 3 {
+        if let (Ok(maj), Ok(min), Ok(pat)) = (
+            parts[0].parse::<u64>(),
+            parts[1].parse::<u64>(),
+            parts[2].parse::<u64>(),
+        ) {
+            let bumped = format!("{maj}.{min}.{}", pat.saturating_add(1));
+            if validate_semver(&bumped).is_ok() {
+                return bumped;
+            }
+        }
+    }
+    "1.0.1".to_string()
+}
+
+fn append_custom_name_suffix(orig_name: &str) -> String {
+    const SUFFIX: &str = " (Tùy chỉnh)";
+    let trimmed = orig_name.trim();
+    if trimmed.ends_with(SUFFIX) {
+        return trimmed.chars().take(MAX_MANIFEST_NAME_CHARS).collect();
+    }
+    let suffix_len = SUFFIX.chars().count();
+    let max_base = MAX_MANIFEST_NAME_CHARS.saturating_sub(suffix_len);
+    let base: String = trimmed.chars().take(max_base).collect();
+    format!("{}{SUFFIX}", base.trim_end())
+}
+
+fn rewrite_forked_manifest_json(
+    raw_manifest: &str,
+    new_app_id: Option<&str>,
+    new_name: Option<&str>,
+    new_version: Option<&str>,
+    is_source_builtin: bool,
+) -> Result<(String, MiniAppManifest, bool)> {
+    let orig_manifest = MiniAppManifest::parse_and_validate(raw_manifest)
+        .context("manifest.json nguồn không hợp lệ")?;
+    let mut val: serde_json::Value =
+        serde_json::from_str(raw_manifest).context("manifest.json nguồn không phải JSON hợp lệ")?;
+    let obj = val
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("manifest.json nguồn phải là JSON object"))?;
+
+    let target_id = match new_app_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => {
+            validate_app_id(explicit)?;
+            if get_builtin_miniapp(explicit).is_some() {
+                bail!(
+                    "Không thể dùng trùng mã id Mini App dựng sẵn '{explicit}'. Vui lòng chọn mã id tùy chỉnh khác (VD: '{}').",
+                    suggest_custom_app_id(explicit)
+                );
+            }
+            explicit.to_string()
+        }
+        None if is_source_builtin => suggest_custom_app_id(&orig_manifest.id),
+        None => orig_manifest.id.clone(),
+    };
+    let manifest_id_rewritten = target_id != orig_manifest.id;
+
+    let target_name = match new_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => explicit.to_string(),
+        None if manifest_id_rewritten => append_custom_name_suffix(&orig_manifest.name),
+        None => orig_manifest.name.clone(),
+    };
+
+    let target_version = match new_version.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => {
+            validate_semver(explicit)?;
+            explicit.to_string()
+        }
+        None if manifest_id_rewritten => "1.0.0".to_string(),
+        None => bump_patch_semver(&orig_manifest.version),
+    };
+
+    obj.insert("id".to_string(), serde_json::Value::String(target_id));
+    obj.insert("name".to_string(), serde_json::Value::String(target_name));
+    obj.insert(
+        "version".to_string(),
+        serde_json::Value::String(target_version),
+    );
+
+    let pretty = serde_json::to_string_pretty(&val)
+        .context("Không tuần tự hóa được manifest.json sau khi nhân bản")?;
+    let validated = MiniAppManifest::parse_and_validate(&pretty)
+        .context("manifest.json sau khi nhân bản không đạt chuẩn kiểm định")?;
+    Ok((pretty, validated, manifest_id_rewritten))
 }
 
 /// Pure static linter over an in-memory map of draft files (reusable for tests & builtin audits).
@@ -1171,5 +1496,151 @@ localStorage.setItem('a', 'b');
         let report = validate_draft_file_map("net-ok", &files);
         assert!(report.valid, "errors: {:?}", report.errors);
         assert!(report.warnings.is_empty(), "warnings: {:?}", report.warnings);
+    }
+
+    #[test]
+    fn fork_builtin_overtime_creates_valid_custom_draft_and_blocks_builtin_id() {
+        use crate::miniapps::builtins::{get_builtin_miniapp, BUILTIN_ID_OVERTIME_REGISTER};
+
+        let data_dir = unique_temp_dir("fork-builtin");
+        let ws = DraftWorkspace::from_data_dir(&data_dir);
+        let ot = get_builtin_miniapp(BUILTIN_ID_OVERTIME_REGISTER).unwrap();
+        let ot_manifest = ot.manifest().unwrap();
+        let files = ot.to_file_map();
+
+        // 1. Default fork rewrites builtin ID, keeps all 5 assets, and passes static validation.
+        let forked = ws
+            .fork_from_file_map(
+                &files,
+                ot.id,
+                &ot_manifest.version,
+                "builtin",
+                true,
+                &ForkDraftOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(forked.draft_id, "overtime-register-edit");
+        assert_eq!(forked.manifest_id, "vn.custom.overtime-register");
+        assert_eq!(forked.manifest_version, "1.0.0");
+        assert!(forked.manifest_id_rewritten);
+        assert!(forked.manifest_name.ends_with("(Tùy chỉnh)"));
+        assert_eq!(forked.file_count, 5);
+        assert!(forked.files.contains(&"app.js".to_string()));
+        assert!(forked.files.contains(&"style.css".to_string()));
+
+        let report = ws.validate_draft(&forked.draft_id).unwrap();
+        assert!(report.valid, "forked builtin failed validation: {:?}", report.errors);
+
+        // 2. Second default fork auto-picks unique suffix without clobbering first draft.
+        let forked2 = ws
+            .fork_from_file_map(
+                &files,
+                ot.id,
+                &ot_manifest.version,
+                "builtin",
+                true,
+                &ForkDraftOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(forked2.draft_id, "overtime-register-edit-2");
+
+        // 3. Explicit collision without overwrite fails closed.
+        let dup_err = ws.fork_from_file_map(
+            &files,
+            ot.id,
+            &ot_manifest.version,
+            "builtin",
+            true,
+            &ForkDraftOptions {
+                draft_id: Some("overtime-register-edit".into()),
+                overwrite: false,
+                ..Default::default()
+            },
+        );
+        assert!(dup_err.is_err());
+
+        // 4. Explicit builtin ID override fails closed.
+        let builtin_id_err = ws.fork_from_file_map(
+            &files,
+            ot.id,
+            &ot_manifest.version,
+            "builtin",
+            true,
+            &ForkDraftOptions {
+                draft_id: Some("overtime-override".into()),
+                new_app_id: Some(BUILTIN_ID_OVERTIME_REGISTER.into()),
+                ..Default::default()
+            },
+        );
+        assert!(builtin_id_err.is_err());
+
+        // 5. Overwrite cleans stale extra files in the target draft.
+        ws.write_draft_file(&forked.draft_id, "stale.js", "console.log('old');")
+            .unwrap();
+        let overwritten = ws
+            .fork_from_file_map(
+                &files,
+                ot.id,
+                &ot_manifest.version,
+                "builtin",
+                true,
+                &ForkDraftOptions {
+                    draft_id: Some(forked.draft_id.clone()),
+                    overwrite: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!overwritten.files.contains(&"stale.js".to_string()));
+        assert!(ws.read_draft_file(&forked.draft_id, "stale.js").is_err());
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn fork_custom_app_preserves_id_and_bumps_patch_semver() {
+        let data_dir = unique_temp_dir("fork-custom");
+        let ws = DraftWorkspace::from_data_dir(&data_dir);
+        let mut files = BTreeMap::new();
+        files.insert(
+            "manifest.json".into(),
+            r#"{
+                "schemaVersion": 1,
+                "id": "vn.acme.leave-tracker",
+                "name": "Theo dõi nghỉ phép",
+                "version": "1.2.3",
+                "scope": "group",
+                "placements": ["side-panel"],
+                "entry": "index.html",
+                "permissions": ["theme:read", "group:db"],
+                "networkAllowlist": []
+            }"#
+            .as_bytes()
+            .to_vec(),
+        );
+        files.insert(
+            "index.html".into(),
+            br#"<!doctype html><html><head><link rel="stylesheet" href="teza-app://_sdk/teza-ui.css"></head><body><script src="app.js" defer></script></body></html>"#
+                .to_vec(),
+        );
+        files.insert("app.js".into(), br#"Teza.groupDb.list('leaves');"#.to_vec());
+
+        let forked = ws
+            .fork_from_file_map(
+                &files,
+                "vn.acme.leave-tracker",
+                "1.2.3",
+                "group_binding",
+                false,
+                &ForkDraftOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(forked.draft_id, "leave-tracker-edit");
+        assert_eq!(forked.manifest_id, "vn.acme.leave-tracker");
+        assert_eq!(forked.manifest_name, "Theo dõi nghỉ phép");
+        assert_eq!(forked.manifest_version, "1.2.4");
+        assert!(!forked.manifest_id_rewritten);
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

@@ -1003,6 +1003,7 @@ export default function App() {
   const [pendingAiMiniAppBuild, setPendingAiMiniAppBuild] = useState<{
     groupId?: string;
     groupTitle?: string;
+    customPrompt?: string;
   } | null>(null);
   const [enablingMiniAppBuilder, setEnablingMiniAppBuilder] = useState(false);
   const [closeToTray, setCloseToTray] = useState<boolean>(
@@ -8414,13 +8415,15 @@ export default function App() {
   );
 
   const openAiMiniAppBuildChat = useCallback(
-    (groupId?: string, groupTitle?: string) => {
-      const prompt = groupId
-        ? tRef.current("miniAppAiQuickPromptGroup", {
-            group: groupTitle || groupId,
-            groupId,
-          })
-        : tRef.current("miniAppAiQuickPromptPersonal");
+    (groupId?: string, groupTitle?: string, customPrompt?: string) => {
+      const prompt =
+        customPrompt ??
+        (groupId
+          ? tRef.current("miniAppAiQuickPromptGroup", {
+              group: groupTitle || groupId,
+              groupId,
+            })
+          : tRef.current("miniAppAiQuickPromptPersonal"));
       const sid = activeAiSessionIdRef.current || "default";
       setAiDraftBySession((prev) => ({
         ...prev,
@@ -8434,14 +8437,63 @@ export default function App() {
   );
 
   const handleQuickBuildMiniAppWithAi = useCallback(
-    (groupId?: string, groupTitle?: string) => {
+    (groupId?: string, groupTitle?: string, customPrompt?: string) => {
       if (!aiConfigRef.current?.allow_miniapp_builder) {
-        setPendingAiMiniAppBuild({ groupId, groupTitle });
+        setPendingAiMiniAppBuild({ groupId, groupTitle, customPrompt });
         return;
       }
-      openAiMiniAppBuildChat(groupId, groupTitle);
+      openAiMiniAppBuildChat(groupId, groupTitle, customPrompt);
     },
     [openAiMiniAppBuildChat],
+  );
+
+  const handleForkMiniAppWithAi = useCallback(
+    async (opts: {
+      appId: string;
+      name: string;
+      groupId?: string;
+      groupTitle?: string;
+      version?: string;
+    }) => {
+      try {
+        const forked = await bridge.miniappForkToDraft({
+          source_app_id: opts.appId,
+          group_id: opts.groupId ?? null,
+          version: opts.version ?? null,
+        });
+        showSocialNotice(
+          tRef.current("miniAppForkedToDraftToast", {
+            draftId: forked.draftId,
+            name: opts.name || forked.manifestName,
+          }),
+          "success",
+        );
+        const filesSummary = forked.files.join(", ");
+        const prompt = opts.groupId
+          ? tRef.current("miniAppAiEditPromptGroup", {
+              name: opts.name || forked.manifestName,
+              sourceAppId: forked.sourceAppId,
+              draftId: forked.draftId,
+              manifestId: forked.manifestId,
+              version: forked.manifestVersion,
+              files: filesSummary,
+              group: opts.groupTitle || opts.groupId,
+              groupId: opts.groupId,
+            })
+          : tRef.current("miniAppAiEditPromptPersonal", {
+              name: opts.name || forked.manifestName,
+              sourceAppId: forked.sourceAppId,
+              draftId: forked.draftId,
+              manifestId: forked.manifestId,
+              version: forked.manifestVersion,
+              files: filesSummary,
+            });
+        handleQuickBuildMiniAppWithAi(opts.groupId, opts.groupTitle, prompt);
+      } catch (err) {
+        showError(err);
+      }
+    },
+    [handleQuickBuildMiniAppWithAi, showError, showSocialNotice],
   );
 
   const handleConfirmEnableAiMiniAppBuilder = useCallback(async () => {
@@ -8452,7 +8504,7 @@ export default function App() {
       await handleAiQuickSwitchConfig({ allow_miniapp_builder: true });
       setPendingAiMiniAppBuild(null);
       showSocialNotice(tRef.current("miniAppAiBuilderEnabledToast"), "success");
-      openAiMiniAppBuildChat(target.groupId, target.groupTitle);
+      openAiMiniAppBuildChat(target.groupId, target.groupTitle, target.customPrompt);
     } catch (err) {
       showError(err);
     } finally {
@@ -10884,8 +10936,8 @@ export default function App() {
               }
             }
             if (att.kind === "raw" && !cachedRawBytes) {
-              const rawBytes = new Uint8Array(await att.file.arrayBuffer());
-              if (att.isImage) {
+              if (att.isImage && att.sizeBytes > 0 && att.sizeBytes <= 25 * 1024 * 1024) {
+                const rawBytes = new Uint8Array(await att.file.arrayBuffer());
                 const prepared = await normalizePhotoBytesForUpload(
                   rawBytes,
                   att.fileName,
@@ -10894,7 +10946,8 @@ export default function App() {
                 cachedRawBytes = prepared.bytes;
                 effectiveFileName = prepared.fileName;
               } else {
-                cachedRawBytes = rawBytes;
+                // Stream large non-image files and huge images directly from Blob in 2 MiB chunks
+                // without materializing the full file into WebView RAM.
                 effectiveFileName = att.fileName;
               }
               if (
@@ -10906,7 +10959,7 @@ export default function App() {
               }
               // Cache prepared bytes & filename on the outbox entry so manual retry skips re-encoding.
               const curEntry = findOutboxEntry(outboxByThreadRef.current, tempId, targetThreadId);
-              if (curEntry?.attachment) {
+              if (curEntry?.attachment && cachedRawBytes) {
                 commitOutbox(
                   upsertOutboxEntry(outboxByThreadRef.current, {
                     ...curEntry,
@@ -11014,7 +11067,7 @@ export default function App() {
                 return bridge.sendRawAttachment(
                   targetThreadId,
                   effectiveFileName,
-                  cachedRawBytes!,
+                  cachedRawBytes ?? (att.kind === "raw" ? att.file : new Uint8Array(0)),
                   caption,
                   ownedPreviewUrl,
                   attempt,
@@ -13937,6 +13990,21 @@ export default function App() {
             onProbeGroupAdminRole={handleProbeGroupAdminRole}
             onStoreAppInstalled={handleStoreAppInstalled}
             onBuildMiniAppWithAi={() => handleQuickBuildMiniAppWithAi()}
+            onForkMiniAppWithAi={(app) =>
+              handleForkMiniAppWithAi({
+                appId: app.app_id,
+                name: app.manifest.name,
+                version: app.version,
+                groupId:
+                  activeThread?.kind === "group" && app.scope === "group"
+                    ? activeThread.id
+                    : undefined,
+                groupTitle:
+                  activeThread?.kind === "group" && app.scope === "group"
+                    ? activeThread.title
+                    : undefined,
+              })
+            }
             onOpenQuickBuilder={() =>
               setMiniAppQuickBuilderCtx({
                 open: true,
@@ -17515,6 +17583,15 @@ export default function App() {
                           onRemoveGroupMiniApp={handleRemoveGroupMiniApp}
                           onQuickBuildMiniAppWithAi={(gid, title) =>
                             handleQuickBuildMiniAppWithAi(gid, title)
+                          }
+                          onForkGroupMiniAppWithAi={(gid, title, binding) =>
+                            handleForkMiniAppWithAi({
+                              appId: binding.app_id,
+                              name: binding.manifest.name,
+                              groupId: gid,
+                              groupTitle: title,
+                              version: binding.version,
+                            })
                           }
                           onQuickBuildMiniAppFromTemplate={(gid, title) =>
                             setMiniAppQuickBuilderCtx({

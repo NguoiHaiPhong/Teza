@@ -473,6 +473,8 @@ test("obsidian MCP tools format display names and render write_file approval pre
 test("miniapp MCP tools format display names, block allow_session on install/submit, and extract approval previews", () => {
   const miniAppTools = [
     "miniapp_get_sdk_spec",
+    "miniapp_list_installed",
+    "miniapp_fork_to_draft",
     "miniapp_list_drafts",
     "miniapp_read_draft_file",
     "miniapp_write_draft_file",

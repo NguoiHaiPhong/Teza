@@ -20,6 +20,8 @@ pub struct ApiClientDto {
     pub scopes: Vec<String>,
     #[serde(default)]
     pub allowed_thread_ids: Vec<String>,
+    #[serde(default)]
+    pub allowed_attachment_roots: Vec<String>,
     pub rate_limit_per_min: u32,
     pub enabled: bool,
     pub created_at: i64,
@@ -131,6 +133,34 @@ pub(super) fn sanitize_allowed_thread_ids(ids: &[String]) -> Vec<String> {
     out
 }
 
+pub fn sanitize_allowed_attachment_roots(roots: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in roots {
+        let trimmed = raw.trim().trim_matches('"').trim();
+        if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+            continue;
+        }
+        let path = std::path::Path::new(trimmed);
+        if !path.is_absolute() {
+            continue;
+        }
+        let already = out.iter().any(|existing| {
+            #[cfg(target_os = "windows")]
+            {
+                existing.eq_ignore_ascii_case(trimmed)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                existing == trimmed
+            }
+        });
+        if !already {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 fn sanitize_rate_limit_per_min(raw: u32) -> u32 {
     if raw == 0 {
         20
@@ -155,6 +185,7 @@ impl MessageStore {
         let enabled: i64 = row.get(6)?;
         let created_at: i64 = row.get(7)?;
         let last_used_at: i64 = row.get(8)?;
+        let allowed_roots_json: String = row.get(9)?;
 
         let scopes = scopes_csv
             .split(',')
@@ -164,6 +195,8 @@ impl MessageStore {
             .collect();
         let allowed_thread_ids: Vec<String> =
             serde_json::from_str(&allowed_json).unwrap_or_default();
+        let allowed_attachment_roots: Vec<String> =
+            serde_json::from_str(&allowed_roots_json).unwrap_or_default();
 
         Ok(ApiClientDto {
             id,
@@ -171,6 +204,7 @@ impl MessageStore {
             token_prefix,
             scopes,
             allowed_thread_ids,
+            allowed_attachment_roots,
             rate_limit_per_min: rate_limit_per_min.max(1) as u32,
             enabled: enabled != 0,
             created_at,
@@ -183,7 +217,8 @@ impl MessageStore {
             .conn
             .query_row(
                 "SELECT id, name, token_prefix, scopes, allowed_thread_ids_json,
-                        rate_limit_per_min, enabled, created_at, last_used_at
+                        rate_limit_per_min, enabled, created_at, last_used_at,
+                        allowed_attachment_roots_json
                  FROM api_clients
                  WHERE id = ?1
                  LIMIT 1",
@@ -201,6 +236,23 @@ impl MessageStore {
         allowed_thread_ids: &[String],
         rate_limit_per_min: u32,
     ) -> Result<CreatedApiClientDto> {
+        self.create_api_client_with_attachment_roots(
+            name,
+            scopes,
+            allowed_thread_ids,
+            &[],
+            rate_limit_per_min,
+        )
+    }
+
+    pub fn create_api_client_with_attachment_roots(
+        &self,
+        name: &str,
+        scopes: &[String],
+        allowed_thread_ids: &[String],
+        allowed_attachment_roots: &[String],
+        rate_limit_per_min: u32,
+    ) -> Result<CreatedApiClientDto> {
         let clean_name = name.trim();
         if clean_name.is_empty() {
             bail!("Tên ứng dụng API không được để trống");
@@ -210,6 +262,7 @@ impl MessageStore {
         }
         let clean_scopes = sanitize_api_scopes(scopes)?;
         let clean_allowed = sanitize_allowed_thread_ids(allowed_thread_ids);
+        let clean_roots = sanitize_allowed_attachment_roots(allowed_attachment_roots);
         let rate_limit = sanitize_rate_limit_per_min(rate_limit_per_min);
 
         let id = generate_prefixed_id("client")?;
@@ -218,14 +271,15 @@ impl MessageStore {
         let token_prefix: String = raw_token.chars().take(12).collect();
         let scopes_csv = clean_scopes.join(",");
         let allowed_json = serde_json::to_string(&clean_allowed)?;
+        let allowed_roots_json = serde_json::to_string(&clean_roots)?;
         let now_ms = Utc::now().timestamp_millis();
 
         self.conn.execute(
             "INSERT INTO api_clients (
                 id, name, token_hash, token_prefix, scopes, allowed_thread_ids_json,
-                rate_limit_per_min, enabled, created_at, last_used_at
+                allowed_attachment_roots_json, rate_limit_per_min, enabled, created_at, last_used_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, 0)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, 0)",
             params![
                 id,
                 clean_name,
@@ -233,6 +287,7 @@ impl MessageStore {
                 token_prefix,
                 scopes_csv,
                 allowed_json,
+                allowed_roots_json,
                 i64::from(rate_limit),
                 now_ms,
             ],
@@ -245,6 +300,7 @@ impl MessageStore {
                 token_prefix,
                 scopes: clean_scopes,
                 allowed_thread_ids: clean_allowed,
+                allowed_attachment_roots: clean_roots,
                 rate_limit_per_min: rate_limit,
                 enabled: true,
                 created_at: now_ms,
@@ -257,7 +313,8 @@ impl MessageStore {
     pub fn list_api_clients(&self) -> Result<Vec<ApiClientDto>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, name, token_prefix, scopes, allowed_thread_ids_json,
-                    rate_limit_per_min, enabled, created_at, last_used_at
+                    rate_limit_per_min, enabled, created_at, last_used_at,
+                    allowed_attachment_roots_json
              FROM api_clients
              ORDER BY created_at DESC, id DESC",
         )?;
@@ -275,6 +332,25 @@ impl MessageStore {
         allowed_thread_ids: Option<&[String]>,
         rate_limit_per_min: Option<u32>,
     ) -> Result<Option<ApiClientDto>> {
+        self.update_api_client_with_attachment_roots(
+            id,
+            enabled,
+            scopes,
+            allowed_thread_ids,
+            None,
+            rate_limit_per_min,
+        )
+    }
+
+    pub fn update_api_client_with_attachment_roots(
+        &self,
+        id: &str,
+        enabled: Option<bool>,
+        scopes: Option<&[String]>,
+        allowed_thread_ids: Option<&[String]>,
+        allowed_attachment_roots: Option<&[String]>,
+        rate_limit_per_min: Option<u32>,
+    ) -> Result<Option<ApiClientDto>> {
         let Some(mut cur) = self.get_api_client_by_id(id)? else {
             return Ok(None);
         };
@@ -287,24 +363,30 @@ impl MessageStore {
         if let Some(ids) = allowed_thread_ids {
             cur.allowed_thread_ids = sanitize_allowed_thread_ids(ids);
         }
+        if let Some(roots) = allowed_attachment_roots {
+            cur.allowed_attachment_roots = sanitize_allowed_attachment_roots(roots);
+        }
         if let Some(rl) = rate_limit_per_min {
             cur.rate_limit_per_min = sanitize_rate_limit_per_min(rl);
         }
 
         let scopes_csv = cur.scopes.join(",");
         let allowed_json = serde_json::to_string(&cur.allowed_thread_ids)?;
+        let allowed_roots_json = serde_json::to_string(&cur.allowed_attachment_roots)?;
         let affected = self.conn.execute(
             "UPDATE api_clients
              SET enabled = ?2,
                  scopes = ?3,
                  allowed_thread_ids_json = ?4,
-                 rate_limit_per_min = ?5
+                 allowed_attachment_roots_json = ?5,
+                 rate_limit_per_min = ?6
              WHERE id = ?1",
             params![
                 cur.id,
                 cur.enabled as i64,
                 scopes_csv,
                 allowed_json,
+                allowed_roots_json,
                 i64::from(cur.rate_limit_per_min),
             ],
         )?;
@@ -349,13 +431,14 @@ impl MessageStore {
             .conn
             .query_row(
                 "SELECT id, name, token_prefix, scopes, allowed_thread_ids_json,
-                        rate_limit_per_min, enabled, created_at, last_used_at, token_hash
+                        rate_limit_per_min, enabled, created_at, last_used_at,
+                        allowed_attachment_roots_json, token_hash
                  FROM api_clients
                  WHERE token_hash = ?1
                  LIMIT 1",
                 params![&candidate_hash],
                 |r| {
-                    let stored_hash: String = r.get(9)?;
+                    let stored_hash: String = r.get(10)?;
                     let dto = Self::decode_api_client_row(r)?;
                     Ok((stored_hash, dto))
                 },

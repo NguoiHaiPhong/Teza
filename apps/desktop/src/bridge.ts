@@ -87,6 +87,8 @@ import type {
   MiniAppChatPostSummaryEvent,
   MiniAppComposerInsertEvent,
   MiniAppCreateFromFilesInput,
+  MiniAppForkDraftResultDto,
+  MiniAppForkToDraftInput,
   MiniAppGroupBindingDto,
   MiniAppGroupDriverConfigDto,
   MiniAppGroupDriverKind,
@@ -2699,7 +2701,7 @@ export const bridge = {
   async sendRawAttachment(
     threadId: string,
     fileName: string,
-    bytes: Uint8Array,
+    payload: Uint8Array | Blob,
     caption: string,
     previewUrl?: string | null,
     attempt = 0,
@@ -2714,11 +2716,9 @@ export const bridge = {
       thumbBase64?: string | null;
     } | null,
   ): Promise<MessageDto> {
-    if (bytes.byteLength === 0) {
+    const totalLength = payload instanceof Uint8Array ? payload.byteLength : payload.size;
+    if (totalLength === 0) {
       throw new Error("Tệp đính kèm rỗng (0 byte)");
-    }
-    if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
-      throw new Error(`Tệp vượt quá giới hạn ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB`);
     }
     const isVideo = /\.(mp4|mov|webm|mkv|m4v|avi)$/i.test(fileName.trim());
     if (!isTauri()) {
@@ -2754,13 +2754,17 @@ export const bridge = {
     }
     // Never send videos via single-shot base64 attachment fallback — always stage so
     // `raw_attachment_stage_send` routes them through native `chat.video` (`msgType = 5`).
-    if (!album && !isVideo && bytes.byteLength <= RAW_IPC_SINGLE_SHOT_MAX_BYTES) {
+    if (!album && !isVideo && totalLength <= RAW_IPC_SINGLE_SHOT_MAX_BYTES) {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const smallBytes =
+        payload instanceof Uint8Array
+          ? payload
+          : new Uint8Array(await payload.arrayBuffer());
       return invoke<MessageDto>("message_send_base64_attachment", {
         threadId,
         fileName,
         caption,
-        dataBase64: uint8ArrayToBase64(bytes),
+        dataBase64: uint8ArrayToBase64(smallBytes),
         attempt,
         uploadId: uploadId ?? null,
         clientId: clientId ?? null,
@@ -2771,12 +2775,13 @@ export const bridge = {
     if (!stageId) {
       stageId = await invoke<string>("raw_attachment_stage_begin", { fileName });
       try {
-        for (let offset = 0; offset < bytes.byteLength; offset += RAW_IPC_CHUNK_BYTES) {
+        for (let offset = 0; offset < totalLength; offset += RAW_IPC_CHUNK_BYTES) {
           await new Promise<void>((resolve) => setTimeout(resolve, 0));
-          const slice = bytes.subarray(
-            offset,
-            Math.min(offset + RAW_IPC_CHUNK_BYTES, bytes.byteLength),
-          );
+          const end = Math.min(offset + RAW_IPC_CHUNK_BYTES, totalLength);
+          const slice =
+            payload instanceof Uint8Array
+              ? payload.subarray(offset, end)
+              : new Uint8Array(await payload.slice(offset, end).arrayBuffer());
           await invoke<number>("raw_attachment_stage_chunk", {
             uploadId: stageId,
             chunkBase64: uint8ArrayToBase64(slice),
@@ -6059,8 +6064,11 @@ export const bridge = {
       thread_id: input.thread_id,
       thread_title: input.thread_title,
       thread_kind: input.thread_kind,
+      task_kind: input.task_kind ?? "message",
       text: input.text,
       attachment_path: input.attachment_path ?? "",
+      snapshot_attachment: Boolean(input.snapshot_attachment),
+      attachment_source_name: input.attachment_source_name ?? "",
       send_at_ts: input.send_at_ts,
       recurrence: input.recurrence,
       misfire_policy: input.misfire_policy,
@@ -6071,10 +6079,13 @@ export const bridge = {
       const created: ScheduledMessageDto = {
         id: `demo-sched-${now}-${Math.random().toString(36).slice(2, 6)}`,
         thread_id: payload.thread_id,
-        thread_title: payload.thread_title || payload.thread_id,
+        thread_title: payload.thread_title || payload.thread_id || "Tác vụ AI",
         thread_kind: payload.thread_kind,
+        task_kind: payload.task_kind,
         text: payload.text,
         attachment_path: payload.attachment_path,
+        snapshot_attachment: payload.snapshot_attachment,
+        attachment_source_name: payload.attachment_source_name,
         send_at_ts: payload.send_at_ts,
         recurrence: payload.recurrence,
         misfire_policy: payload.misfire_policy,
@@ -6082,6 +6093,7 @@ export const bridge = {
         status: "pending",
         retry_count: 0,
         last_error: "",
+        last_result: "",
         created_at: now,
         updated_at: now,
         sent_at_ts: 0,
@@ -6103,8 +6115,15 @@ export const bridge = {
         ...DEMO_SCHEDULES[idx],
         ...(input.thread_title !== undefined ? { thread_title: input.thread_title } : {}),
         ...(input.thread_kind !== undefined ? { thread_kind: input.thread_kind } : {}),
+        ...(input.task_kind !== undefined ? { task_kind: input.task_kind } : {}),
         ...(input.text !== undefined ? { text: input.text } : {}),
         ...(input.attachment_path !== undefined ? { attachment_path: input.attachment_path } : {}),
+        ...(input.snapshot_attachment !== undefined
+          ? { snapshot_attachment: input.snapshot_attachment }
+          : {}),
+        ...(input.attachment_source_name !== undefined
+          ? { attachment_source_name: input.attachment_source_name }
+          : {}),
         ...(input.send_at_ts !== undefined ? { send_at_ts: input.send_at_ts } : {}),
         ...(input.recurrence !== undefined ? { recurrence: input.recurrence } : {}),
         ...(input.misfire_policy !== undefined ? { misfire_policy: input.misfire_policy } : {}),
@@ -6226,6 +6245,7 @@ export const bridge = {
         token_prefix: rawToken.slice(0, 12),
         scopes: [...input.scopes],
         allowed_thread_ids: [...input.allowed_thread_ids],
+        allowed_attachment_roots: [...(input.allowed_attachment_roots ?? [])],
         rate_limit_per_min: input.rate_limit_per_min,
         enabled: true,
         created_at: now,
@@ -6238,6 +6258,7 @@ export const bridge = {
       name: input.name,
       scopes: input.scopes,
       allowedThreadIds: input.allowed_thread_ids,
+      allowedAttachmentRoots: input.allowed_attachment_roots ?? [],
       rateLimitPerMin: input.rate_limit_per_min,
     });
   },
@@ -6255,6 +6276,9 @@ export const bridge = {
         ...(input.allowed_thread_ids !== undefined
           ? { allowed_thread_ids: [...input.allowed_thread_ids] }
           : {}),
+        ...(input.allowed_attachment_roots !== undefined
+          ? { allowed_attachment_roots: [...input.allowed_attachment_roots] }
+          : {}),
         ...(typeof input.rate_limit_per_min === "number"
           ? { rate_limit_per_min: input.rate_limit_per_min }
           : {}),
@@ -6267,6 +6291,7 @@ export const bridge = {
       enabled: input.enabled ?? null,
       scopes: input.scopes ?? null,
       allowedThreadIds: input.allowed_thread_ids ?? null,
+      allowedAttachmentRoots: input.allowed_attachment_roots ?? null,
       rateLimitPerMin: input.rate_limit_per_min ?? null,
     });
   },
@@ -7499,6 +7524,42 @@ export const bridge = {
     return invoke<MiniAppStoreInstallResultDto>("miniapp_create_from_files", {
       files: input.files,
       targetGroupId: input.targetGroupId ?? null,
+    });
+  },
+  async miniappForkToDraft(
+    input: MiniAppForkToDraftInput,
+  ): Promise<MiniAppForkDraftResultDto> {
+    if (!isTauri()) {
+      const cleanId = input.source_app_id.trim();
+      const tail = (cleanId.split(".").pop() || "miniapp").replace(/[^a-z0-9_-]/gi, "-").toLowerCase();
+      const draftId = input.draft_id?.trim() || `${tail}-edit`;
+      const isBuiltin = DEMO_MINIAPP_INSTALLS.some((m) => m.app_id === cleanId && m.is_builtin);
+      const manifestId =
+        input.new_app_id?.trim() ||
+        (isBuiltin
+          ? cleanId.startsWith("vn.teza.")
+            ? `vn.custom.${cleanId.slice("vn.teza.".length)}`
+            : `${cleanId}-custom`
+          : cleanId);
+      const matched = DEMO_MINIAPP_INSTALLS.find((m) => m.app_id === cleanId);
+      const baseName = matched?.manifest.name || cleanId;
+      return {
+        draftId,
+        sourceAppId: cleanId,
+        sourceVersion: input.version?.trim() || matched?.version || "1.0.0",
+        sourceKind: isBuiltin ? "builtin" : input.group_id ? "group_binding" : "installed",
+        manifestId,
+        manifestName:
+          input.new_name?.trim() || (manifestId !== cleanId ? `${baseName} (Tùy chỉnh)` : baseName),
+        manifestVersion: input.new_version?.trim() || (manifestId !== cleanId ? "1.0.0" : "1.0.1"),
+        manifestIdRewritten: manifestId !== cleanId,
+        fileCount: 4,
+        totalBytes: 2048,
+        files: ["manifest.json", "icon.svg", "index.html", "app.js"],
+      };
+    }
+    return invoke<MiniAppForkDraftResultDto>("miniapp_fork_to_draft", {
+      input,
     });
   },
 

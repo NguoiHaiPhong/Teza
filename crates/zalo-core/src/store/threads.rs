@@ -2278,4 +2278,78 @@ impl MessageStore {
         Ok(updated)
     }
 
+    /// Return up to `limit` most recent active (non-archived, non-hidden) Group and Cloud threads
+    /// so post-login / reconnect background sync can refresh recent group histories automatically.
+    pub fn list_recent_group_and_cloud_threads(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(String, ThreadKind)>> {
+        let cap = limit.max(1) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind
+             FROM threads
+             WHERE kind IN ('group', 'cloud')
+               AND is_archived = 0
+               AND is_hidden = 0
+             ORDER BY is_pinned DESC, last_ts DESC, id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![cap], |r| {
+                let id: String = r.get(0)?;
+                let kind_str: String = r.get(1)?;
+                let kind = if kind_str == "cloud" {
+                    ThreadKind::Cloud
+                } else {
+                    ThreadKind::Group
+                };
+                Ok((id, kind))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Load persisted WebSocket offline-queue cursors (`"{cmd}_{sub_cmd}" -> WsQueueCursor`)
+    /// from `main.store_meta["ws_queue_cursors_v1"]` so restarts resume cleanly from the last
+    /// acknowledged `lastActionId` like Zalo PC 26.11.12.
+    pub fn load_ws_queue_cursors(
+        &self,
+    ) -> std::collections::HashMap<String, crate::socket::WsQueueCursor> {
+        let Some(raw) = self.get_meta_string("ws_queue_cursors_v1").ok().flatten() else {
+            return std::collections::HashMap::new();
+        };
+        serde_json::from_str::<std::collections::HashMap<String, crate::socket::WsQueueCursor>>(
+            &raw,
+        )
+        .unwrap_or_default()
+    }
+
+    /// Upsert one WebSocket offline-queue cursor (`"{cmd}_{sub_cmd}"`) into `main.store_meta`.
+    pub fn save_ws_queue_cursor(
+        &self,
+        queue_key: &str,
+        cursor: &crate::socket::WsQueueCursor,
+    ) -> Result<()> {
+        let key = queue_key.trim();
+        if key.is_empty() {
+            return Ok(());
+        }
+        let mut map = self.load_ws_queue_cursors();
+        if map.get(key) == Some(cursor) {
+            return Ok(());
+        }
+        if map.len() >= 32 && !map.contains_key(key) {
+            map.clear();
+        }
+        map.insert(key.to_string(), cursor.clone());
+        let encoded = serde_json::to_string(&map)?;
+        self.set_meta_string("ws_queue_cursors_v1", &encoded)
+    }
+
+    /// Clear all persisted WebSocket offline-queue cursors (called on fresh QR login or
+    /// server `resetLastActionId`).
+    pub fn clear_ws_queue_cursors(&self) -> Result<()> {
+        self.set_meta_string("ws_queue_cursors_v1", "{}")
+    }
+
 }

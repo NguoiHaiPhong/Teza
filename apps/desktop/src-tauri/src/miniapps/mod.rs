@@ -25,9 +25,10 @@ pub use builtins::{
 };
 #[allow(unused_imports)]
 pub use drafts::{
-    validate_draft_file_map, validate_draft_id, DraftSummary, DraftValidationIssue,
-    DraftValidationReport, DraftWorkspace, DraftWriteResult, ValidationSeverity,
-    MAX_DRAFT_FILES, MAX_DRAFT_SINGLE_FILE_BYTES, MAX_DRAFT_TOTAL_BYTES,
+    bump_patch_semver, suggest_custom_app_id, validate_draft_file_map, validate_draft_id,
+    DraftSummary, DraftValidationIssue, DraftValidationReport, DraftWorkspace, DraftWriteResult,
+    ForkDraftOptions, ForkDraftResult, ValidationSeverity, MAX_DRAFT_FILES,
+    MAX_DRAFT_SINGLE_FILE_BYTES, MAX_DRAFT_TOTAL_BYTES,
 };
 #[allow(unused_imports)]
 pub use drivers::{

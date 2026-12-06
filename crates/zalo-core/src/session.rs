@@ -989,13 +989,12 @@ impl Default for ShareFileLimits {
 }
 
 impl ShareFileLimits {
-    /// Clamped maximum file size in MiB (`1..=1024`, hard 1 GiB ceiling).
+    /// Minimum-floored maximum file size in MiB (no artificial client-side upper cap).
     pub fn effective_max_size_mb(&self) -> u64 {
-        self.max_size_mb
-            .clamp(MIN_SHAREFILE_MAX_SIZE_MB, MAX_SHAREFILE_MAX_SIZE_MB)
+        self.max_size_mb.max(MIN_SHAREFILE_MAX_SIZE_MB)
     }
 
-    /// Maximum upload size in bytes, clamped to `1 MiB..=1 GiB`.
+    /// Maximum upload size in bytes derived from server-reported `max_size_mb` (informational).
     pub fn max_bytes(&self) -> u64 {
         self.effective_max_size_mb().saturating_mul(1024 * 1024)
     }
@@ -1176,8 +1175,7 @@ impl ShareFileLimits {
                 .or_else(|| sf.get("max_size_share_file"))
                 .and_then(parse_positive_u64)
             {
-                self.max_size_mb =
-                    max_mb.clamp(MIN_SHAREFILE_MAX_SIZE_MB, MAX_SHAREFILE_MAX_SIZE_MB);
+                self.max_size_mb = max_mb.max(MIN_SHAREFILE_MAX_SIZE_MB);
             }
 
             if let Some(chunk_bytes) = sf.get("chunk_size_file").and_then(parse_positive_u64) {
@@ -1300,14 +1298,22 @@ impl Session {
     }
 
     pub fn new_with_relay(relay: RelayConfig) -> Result<Self> {
+        let imei = generate_imei()?;
+        Self::new_with_relay_and_imei(relay, imei)
+    }
+
+    pub fn new_with_relay_and_imei(relay: RelayConfig, imei: String) -> Result<Self> {
         let jar = Arc::new(Jar::default());
         let http = build_http_client(jar.clone(), &relay)?;
         let media_http = build_media_http_client(&relay)?;
-        let imei = generate_imei()?;
+        let effective_imei = match sanitize_persisted_imei(&imei) {
+            Some(valid) => valid.to_string(),
+            None => generate_imei()?,
+        };
         let computer_name = detect_computer_name();
         let now_ms = chrono::Utc::now().timestamp_millis();
         Ok(Self {
-            imei,
+            imei: effective_imei,
             computer_name,
             first_launch_time: now_ms,
             zpw_sek: None,
@@ -1320,6 +1326,24 @@ impl Session {
             http,
             media_http,
         })
+    }
+
+    /// Load a machine-persistent Zalo client IMEI from `imei_path` (matching Zalo PC's
+    /// `getZaloClientID()`), seeding from `seed_imei` (e.g. an existing `session.json`) or
+    /// generating once and persisting atomically so session expiration or re-login keeps a
+    /// stable PC device identity.
+    pub fn load_or_create_device_imei(imei_path: &Path, seed_imei: Option<&str>) -> Result<String> {
+        if let Ok(raw) = std::fs::read_to_string(imei_path) {
+            if let Some(valid) = sanitize_persisted_imei(&raw) {
+                return Ok(valid.to_string());
+            }
+        }
+        let chosen = match seed_imei.and_then(sanitize_persisted_imei) {
+            Some(valid) => valid.to_string(),
+            None => generate_imei()?,
+        };
+        let _ = crate::data_dir::write_private_atomic(imei_path, chosen.as_bytes());
+        Ok(chosen)
     }
 
     pub fn set_relay(&mut self, relay: RelayConfig) -> Result<()> {
@@ -2092,9 +2116,30 @@ impl Session {
         if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') || key.is_empty() {
             return v;
         }
+        let outer_code = v.get("error_code").and_then(Value::as_i64).unwrap_or(0);
         match crypto::decode_aes(key, trimmed) {
-            Ok(plain) => serde_json::from_str::<Value>(&plain).unwrap_or(v),
-            Err(_) => v,
+            Ok(plain) => match serde_json::from_str::<Value>(&plain) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    if outer_code == 0 {
+                        eprintln!(
+                            "[litechat][crypto] maybe_decrypt JSON parse failed (plain_len={}): {err}",
+                            plain.len()
+                        );
+                    }
+                    v
+                }
+            },
+            Err(err) => {
+                if outer_code == 0 && looks_like_encrypted_data_b64(trimmed) {
+                    eprintln!(
+                        "[litechat][crypto] maybe_decrypt AES failed (key_len={}, data_len={}): {err}",
+                        key.len(),
+                        trimmed.len()
+                    );
+                }
+                v
+            }
         }
     }
 
@@ -2872,12 +2917,12 @@ fn value_as_nonempty_str(v: Option<&Value>) -> Option<String> {
 
 fn looks_like_encrypted_data_b64(trimmed: &str) -> bool {
     trimmed.len() >= 16
-        && trimmed.len().is_multiple_of(4)
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-        && B64
-            .decode(trimmed)
+        && trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_' | b'%')
+        })
+        && crypto::decode_aes_base64_bytes(trimmed)
             .is_ok_and(|raw| raw.len() >= 16 && raw.len().is_multiple_of(16))
 }
 
@@ -2966,6 +3011,20 @@ pub fn seed_zpw_sek_cookies(jar: &Jar, sek: &str) {
             jar.add_cookie_str(&format!("zpw_sek={sek}; Path=/"), &url);
             jar.add_cookie_str("_zlang=vi; Path=/", &url);
         }
+    }
+}
+
+fn sanitize_persisted_imei(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 8
+        && trimmed.len() <= 128
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        Some(trimmed)
+    } else {
+        None
     }
 }
 
@@ -4233,7 +4292,7 @@ mod tests {
             enable_new_endpoint_upload_photo: true,
             time_undomsg_secs: DEFAULT_TIME_UNDOMSG_SECS,
         };
-        assert_eq!(high.max_bytes(), 1024 * 1024 * 1024);
+        assert_eq!(high.max_bytes(), 4096 * 1024 * 1024);
         assert_eq!(high.effective_chunk_size(), 8_388_608);
         assert_eq!(high.effective_max_size_photo_mb(), 100);
         assert!(high.normalized().enable_new_endpoint_upload_photo);
@@ -4273,12 +4332,12 @@ mod tests {
         assert_eq!(s.sharefile_limits().max_size_photo_mb, 25);
         assert!(s.sharefile_limits().enable_new_endpoint_upload_photo);
 
-        // Parse comma/semicolon-separated string + stringified numbers & clamp > 1024 MB and < 64_000 B.
+        // Parse comma/semicolon-separated string + stringified numbers (preserve > 1024 MB without local ceiling; clamp chunks < 64_000 B).
         s.apply_server_info(&serde_json::json!({
             "settings": r#"{"features":{"sharefile":{"max_size_share_file_v3":"2048","chunk_size_file":"32000","max_file":"15","max_size_photo":"250","restricted_ext_file":".cmd, PS1 ; .vbs;cmd"},"file_photo_limit":{"enable_new_endpoint_upload_photo":0}}}"#
         }));
         let parsed2 = s.sharefile_limits();
-        assert_eq!(parsed2.max_size_mb, 1024);
+        assert_eq!(parsed2.max_size_mb, 2048);
         assert_eq!(parsed2.effective_chunk_size(), 64_000);
         assert_eq!(parsed2.max_file, 15);
         assert_eq!(parsed2.max_size_photo_mb, 100);
@@ -4673,5 +4732,73 @@ mod tests {
             compute_http_date_clock_update("Wed, 01 Jan 2010 00:00:00 GMT", local_fast_ms, 0, 0),
             None
         );
+    }
+
+    #[test]
+    fn device_imei_persists_across_relogins_and_seeds_from_existing_session() {
+        let dir = std::env::temp_dir().join(format!(
+            "teza_device_imei_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let paths = crate::data_dir::StoragePaths::from_dir(&dir).unwrap();
+        let imei_file = paths.device_imei_file();
+
+        // First call seeds from existing session IMEI when present
+        let seeded = Session::load_or_create_device_imei(
+            &imei_file,
+            Some("11112222-3333-4444-5555-666677778888"),
+        )
+        .unwrap();
+        assert_eq!(seeded, "11112222-3333-4444-5555-666677778888");
+
+        // Subsequent calls return the persisted IMEI even if a different seed is provided
+        let reloaded = Session::load_or_create_device_imei(
+            &imei_file,
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+        )
+        .unwrap();
+        assert_eq!(reloaded, "11112222-3333-4444-5555-666677778888");
+
+        let s = Session::new_with_relay_and_imei(RelayConfig::default(), reloaded.clone()).unwrap();
+        assert_eq!(s.imei, reloaded);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maybe_decrypt_strict_decodes_percent_encoded_aes_and_rejects_bad_percent_ciphertext() {
+        let mut s = Session::new().unwrap();
+        let key = b"0123456789abcdef0123456789abcdef";
+        s.set_zpw_enk("0123456789abcdef0123456789abcdef");
+
+        let ct = crypto::encode_aes(key, r#"{"error_code":0,"data":{"groupMsgs":[{"msgId":"12"}]}}"#)
+            .unwrap();
+        let pct = ct
+            .replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D");
+        let ok_val = s
+            .maybe_decrypt_strict(serde_json::json!({ "error_code": 0, "data": pct }), None)
+            .unwrap();
+        assert_eq!(
+            ok_val.pointer("/data/groupMsgs/0/msgId"),
+            Some(&serde_json::json!("12"))
+        );
+
+        // Corrupt ciphertext with percent-encoding still recognized as encrypted & rejected strictly
+        let bad_key = b"fedcba9876543210fedcba9876543210";
+        let wrong_ct = crypto::encode_aes(bad_key, r#"{"error_code":0}"#).unwrap();
+        let wrong_pct = wrong_ct
+            .replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D");
+        assert!(looks_like_encrypted_data_b64(&wrong_pct));
+        assert!(s
+            .maybe_decrypt_strict(
+                serde_json::json!({ "error_code": 0, "data": wrong_pct }),
+                None
+            )
+            .is_err());
     }
 }

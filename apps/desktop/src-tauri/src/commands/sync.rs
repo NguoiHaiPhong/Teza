@@ -33,11 +33,12 @@ use zalo_core::store::{
     MEDIA_LOCAL_STATE_LOCAL, MEDIA_LOCAL_STATE_MISSING,
 };
 
-use crate::commands::chat::persist_recovered_last_messages;
+use crate::commands::chat::{persist_recovered_last_messages, resolve_and_upsert_remote_messages};
 use crate::delta::{emit_core_delta, CoreDeltaOp, ThreadDeltaPatch};
 use crate::file_dialog;
 use crate::runtime::{
     chrono_now_ms, clear_expired_session, expired_code, main_window_hwnd, AppState, TempFileGuard,
+    ThreadMessagesSyncedPayload,
 };
 
 pub(crate) const GDRIVE_MEDIA_SYNC_BATCH_LIMIT: usize = 50;
@@ -2488,8 +2489,181 @@ pub(crate) async fn execute_preload_convers(
         emit_core_delta(app, &state.account, delta_ops);
         let _ = app.emit("core://threads-updated", ());
     }
+    eprintln!(
+        "[teza][preloadconvers] ok: updated_threads={}, inserted_messages={}, updated_seen_threads={}",
+        dto.updated_threads, dto.inserted_messages, dto.updated_seen_threads
+    );
+
+    // Best-effort bounded background refresh of recent active Group + Cloud threads so missed
+    // group messages from while offline appear automatically without clicking each group one by one.
+    let recent_cloud_targets = {
+        let store = state.store.lock().await;
+        store
+            .list_recent_group_and_cloud_threads(POST_SYNC_RECENT_GROUPS_LIMIT)
+            .unwrap_or_default()
+    };
+    if !recent_cloud_targets.is_empty() && sess_snapshot.is_authenticated() {
+        let app_bg = app.clone();
+        let sess_bg = sess_snapshot;
+        let account_epoch = state.account.current_epoch();
+        tauri::async_runtime::spawn(async move {
+            sync_recent_group_and_cloud_threads(
+                app_bg,
+                sess_bg,
+                account_epoch,
+                recent_cloud_targets,
+            )
+            .await;
+        });
+    }
 
     Ok(dto)
+}
+
+const POST_SYNC_RECENT_GROUPS_LIMIT: usize = 12;
+const POST_SYNC_RECENT_GROUPS_CONCURRENCY: usize = 3;
+const POST_SYNC_RECENT_GROUPS_MSG_COUNT: u32 = 25;
+
+async fn sync_recent_group_and_cloud_threads(
+    app: AppHandle,
+    sess: Session,
+    account_epoch: u64,
+    targets: Vec<(String, ThreadKind)>,
+) {
+    let is_same_epoch = || {
+        app.try_state::<AppState>()
+            .is_some_and(|st| st.account.current_epoch() == account_epoch)
+    };
+    if !is_same_epoch() || !sess.is_authenticated() {
+        return;
+    }
+
+    let mut any_updated = false;
+    let mut synced_threads = 0usize;
+    let mut fetched_msgs = 0usize;
+    for batch in targets.chunks(POST_SYNC_RECENT_GROUPS_CONCURRENCY) {
+        if !is_same_epoch() {
+            return;
+        }
+        let futs = batch.iter().map(|(tid, kind)| {
+            let s = sess.clone_shallow();
+            let tid_owned = tid.clone();
+            let k = *kind;
+            async move {
+                let res = threads::fetch_thread_history_page(
+                    &s,
+                    &tid_owned,
+                    k,
+                    POST_SYNC_RECENT_GROUPS_MSG_COUNT,
+                )
+                .await;
+                (tid_owned, k, res)
+            }
+        });
+        let results = futures_util::future::join_all(futs).await;
+        for (tid, kind, res) in results {
+            if !is_same_epoch() {
+                return;
+            }
+            let Some(st) = app.try_state::<AppState>() else {
+                return;
+            };
+            match res {
+                Ok(mut page) => {
+                    if page.messages.is_empty() {
+                        continue;
+                    }
+                    synced_threads += 1;
+                    fetched_msgs += page.messages.len();
+                    let prev_latest_ts = {
+                        let store = st.store.lock().await;
+                        store
+                            .get_thread_by_id(&tid)
+                            .ok()
+                            .flatten()
+                            .map(|t| t.last_ts)
+                            .unwrap_or(0)
+                    };
+                    resolve_and_upsert_remote_messages(
+                        &app,
+                        &st.store,
+                        &sess,
+                        &tid,
+                        kind,
+                        &mut page.messages,
+                        true,
+                    )
+                    .await;
+                    let new_max_ts = page.messages.iter().map(|m| m.ts).max().unwrap_or(0);
+                    if new_max_ts > prev_latest_ts {
+                        any_updated = true;
+                    }
+                    let is_active = st
+                        .active_thread_id
+                        .lock()
+                        .await
+                        .as_deref()
+                        == Some(tid.as_str());
+                    if is_active && is_same_epoch() {
+                        let reader = st.store_reader.read().await.clone();
+                        let tid_for_read = tid.clone();
+                        if let Ok(Ok(mut latest_msgs)) = tokio::task::spawn_blocking(move || {
+                            reader.load_messages_before(&tid_for_read, None, None, 51)
+                        })
+                        .await
+                        {
+                            let has_more = latest_msgs.len() > 50 || page.has_more;
+                            if latest_msgs.len() > 50 {
+                                let excess = latest_msgs.len() - 50;
+                                latest_msgs.drain(0..excess);
+                            }
+                            let _ = app.emit(
+                                "core://thread-messages-synced",
+                                ThreadMessagesSyncedPayload {
+                                    thread_id: tid,
+                                    messages: latest_msgs,
+                                    has_more,
+                                },
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Some(code) = expired_code(&e) {
+                        let reason = format!(
+                            "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                        );
+                        clear_expired_session(
+                            &app,
+                            &st.session,
+                            Some(&st.ws_task),
+                            &st.paths,
+                            reason,
+                            true,
+                        )
+                        .await;
+                        return;
+                    }
+                    eprintln!(
+                        "[teza][sync] background recent group sync error (kind={kind:?}): {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    if any_updated && is_same_epoch() {
+        if let Some(st) = app.try_state::<AppState>() {
+            emit_core_delta(&app, &st.account, vec![CoreDeltaOp::ThreadsInvalidate]);
+        }
+        let _ = app.emit("core://threads-updated", ());
+    }
+    eprintln!(
+        "[teza][sync] recent group/cloud sync finished: targets={}, synced_threads={}, fetched_msgs={}",
+        targets.len(),
+        synced_threads,
+        fetched_msgs
+    );
 }
 
 #[tauri::command]

@@ -49,6 +49,12 @@ impl StoragePaths {
         self.root.join("session.json")
     }
 
+    /// Persistent machine-scoped Zalo client IMEI file (mirrors Zalo PC's `getZaloClientID()`
+    /// so session expiration or re-login keeps a stable PC device identity).
+    pub fn device_imei_file(&self) -> PathBuf {
+        self.root.join("device_imei.txt")
+    }
+
     pub fn translate_file(&self) -> PathBuf {
         self.root.join("translate.json")
     }
