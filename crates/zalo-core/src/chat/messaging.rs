@@ -17,6 +17,7 @@ use crate::chat::parser::{
     clean_group_id, normalize_media_url, normalize_ts_ms, pick_str, sticker_image_url,
     PhotoUploadDoneEvent, VoiceUploadDoneEvent,
 };
+use crate::chat::threads::{ensure_not_expired, is_expired_err, protocol_service_hosts};
 use crate::chat::{
     sanitize_text_styles, LinkPreviewDto, MessageDto, MessageMention, PhotoAlbumBundle, QuoteRef,
     TextStyleSpanDto, ThreadKind,
@@ -271,27 +272,280 @@ pub fn parse_sticker_detail_item(
     parse_single_sticker_value(&node, fallback, category)
 }
 
+const STICKER_DETAIL_MEM_CACHE_MAX: usize = 512;
+
+#[derive(Default)]
+struct StickerDetailMemCache {
+    seq: u64,
+    entries: HashMap<u64, (u64, StickerItem)>,
+}
+
+fn sticker_detail_mem_cache() -> &'static Mutex<StickerDetailMemCache> {
+    static CACHE: OnceLock<Mutex<StickerDetailMemCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(StickerDetailMemCache::default()))
+}
+
+fn last_healthy_sticker_host() -> &'static Mutex<Option<String>> {
+    static HOST: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    HOST.get_or_init(|| Mutex::new(None))
+}
+
+fn record_healthy_sticker_host(host: &str) {
+    let clean = host.trim().trim_end_matches('/');
+    if clean.is_empty() {
+        return;
+    }
+    let mut guard = last_healthy_sticker_host()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(clean.to_string());
+}
+
+/// Seed the process-wide in-memory sticker metadata cache so subsequent sticker
+/// suggestions hydrate `cate_id` and animated sprite URLs in 0ms without hitting
+/// `/api/message/sticker/sticker_detail`.
+pub fn seed_sticker_detail_mem_cache(items: &[StickerItem]) {
+    let mut guard = sticker_detail_mem_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for item in items {
+        if item.id == 0
+            || (item.cate_id == 0
+                && item.sticker_sprite_url.is_empty()
+                && item.sticker_webp_url.is_empty())
+        {
+            continue;
+        }
+        guard.seq = guard.seq.wrapping_add(1);
+        let seq = guard.seq;
+        guard.entries.insert(item.id, (seq, item.clone()));
+    }
+    while guard.entries.len() > STICKER_DETAIL_MEM_CACHE_MAX {
+        if let Some(oldest_id) = guard
+            .entries
+            .iter()
+            .min_by_key(|(_, (s, _))| *s)
+            .map(|(id, _)| *id)
+        {
+            guard.entries.remove(&oldest_id);
+        } else {
+            break;
+        }
+    }
+}
+
+fn cached_sticker_detail(sticker_id: u64) -> Option<StickerItem> {
+    if sticker_id == 0 {
+        return None;
+    }
+    let mut guard = sticker_detail_mem_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let next_seq = guard.seq.wrapping_add(1);
+    if let Some((seq, item)) = guard.entries.get_mut(&sticker_id) {
+        *seq = next_seq;
+        let cloned = item.clone();
+        guard.seq = next_seq;
+        Some(cloned)
+    } else {
+        None
+    }
+}
+
+/// Adaptive `(primary_timeout, legacy_timeout, detail_timeout, max_concurrent)` tuple
+/// tuned for direct connections vs Relay/proxy tunnels where `pool_max_idle_per_host(0)`
+/// performs a fresh SOCKS5/CONNECT + DNS + TLS handshake per HTTP request.
+pub(crate) fn sticker_suggest_timeouts(relay_enabled: bool) -> (Duration, Duration, Duration, usize) {
+    if relay_enabled {
+        (
+            Duration::from_secs(10),
+            Duration::from_secs(7),
+            Duration::from_secs(5),
+            3,
+        )
+    } else {
+        (
+            Duration::from_secs(7),
+            Duration::from_secs(5),
+            Duration::from_secs(4),
+            4,
+        )
+    }
+}
+
+fn sticker_suggest_hosts(session: &Session) -> Vec<String> {
+    let mut hosts = protocol_service_hosts(session, "sticker");
+    let primary = session.domains.sticker.trim().trim_end_matches('/');
+    if !primary.is_empty()
+        && crate::session::is_allowed_zalo_http_url(primary)
+        && !hosts.iter().any(|h| h == primary)
+    {
+        hosts.insert(0, primary.to_string());
+    }
+    let preferred = last_healthy_sticker_host()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(pref) = preferred {
+        if let Some(pos) = hosts.iter().position(|h| h == &pref) {
+            if pos > 0 {
+                let h = hosts.remove(pos);
+                hosts.insert(0, h);
+            }
+        }
+    }
+    hosts
+}
+
+fn should_retry_transient_suggest_error(err: &anyhow::Error) -> bool {
+    if is_expired_err(err) {
+        return false;
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("ruleset")
+        || lower.contains("0x02")
+        || lower.contains("407")
+        || lower.contains("proxy auth")
+        || lower.contains("host không hợp lệ")
+    {
+        return false;
+    }
+    lower.contains("connection reset")
+        || lower.contains("unexpected eof")
+        || lower.contains("early eof")
+        || lower.contains("broken pipe")
+        || lower.contains("incomplete message")
+        || lower.contains("closed before message completed")
+        || lower.contains("connection aborted")
+}
+
+fn should_try_legacy_after_primary_failure(err: &anyhow::Error) -> bool {
+    if is_expired_err(err) {
+        return false;
+    }
+    match err.downcast_ref::<SessionError>() {
+        Some(SessionError::Http { status, .. }) => matches!(*status, 400 | 404 | 405 | 410 | 501),
+        Some(SessionError::Protocol { .. }) => true,
+        _ => false,
+    }
+}
+
+fn sanitize_suggest_error_for_log(err: &anyhow::Error) -> String {
+    let raw = err.to_string();
+    let mut cleaned = String::with_capacity(raw.len().min(180));
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '?' {
+            cleaned.push_str("?[redacted]");
+            while let Some(&nc) = chars.peek() {
+                if nc.is_whitespace() || matches!(nc, '"' | '\'' | ')' | ']' | '}') {
+                    break;
+                }
+                chars.next();
+            }
+            continue;
+        }
+        cleaned.push(if c.is_control() { ' ' } else { c });
+        if cleaned.len() >= 180 {
+            cleaned.push_str("...");
+            break;
+        }
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 async fn fetch_sticker_detail(
     session: &Session,
     sticker_id: u64,
     category: &str,
 ) -> Option<StickerItem> {
-    let base = session.domains.sticker.trim_end_matches('/');
-    if base.is_empty() || sticker_id == 0 {
+    if sticker_id == 0 {
+        return None;
+    }
+    if let Some(mut hit) = cached_sticker_detail(sticker_id) {
+        if !category.is_empty() {
+            hit.category = category.to_string();
+        }
+        return Some(hit);
+    }
+    let hosts = sticker_suggest_hosts(session);
+    if hosts.is_empty() {
         return None;
     }
     let body = obj(&[("sid", json!(sticker_id))]);
     let params = session.encoded_params(&body).ok()?;
-    let url = format!(
-        "{base}/api/message/sticker/sticker_detail?{}&params={params}",
-        session.common_params()
-    );
-    let raw = tokio::time::timeout(std::time::Duration::from_secs(2), session.get_json(&url))
-        .await
-        .ok()?
-        .ok()?;
-    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-    parse_sticker_detail_item(&dec, sticker_id, category)
+    let common = session.common_params();
+    let (_, _, detail_timeout, _) = sticker_suggest_timeouts(session.relay.enabled);
+
+    for host in &hosts {
+        let url = format!(
+            "{}/api/message/sticker/sticker_detail?{common}&params={params}",
+            host.trim_end_matches('/')
+        );
+        for attempt in 0..2 {
+            match session.get_json_with_timeout(&url, detail_timeout).await {
+                Ok(raw) => {
+                    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                    if ensure_not_expired(&dec).is_err() {
+                        return None;
+                    }
+                    let err_code = dec.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+                    if err_code != 0 {
+                        break;
+                    }
+                    record_healthy_sticker_host(host);
+                    if let Some(parsed) = parse_sticker_detail_item(&dec, sticker_id, category) {
+                        seed_sticker_detail_mem_cache(std::slice::from_ref(&parsed));
+                        return Some(parsed);
+                    }
+                    return None;
+                }
+                Err(err) => {
+                    if is_expired_err(&err) {
+                        return None;
+                    }
+                    if attempt == 0 && should_retry_transient_suggest_error(&err) {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn merge_hydrated_sticker(slot: &mut StickerItem, hydrated: StickerItem) {
+    if hydrated.cate_id > 0 {
+        slot.cate_id = hydrated.cate_id;
+    }
+    if hydrated.sticker_type > 0 {
+        slot.sticker_type = hydrated.sticker_type;
+    }
+    if crate::session::is_allowed_media_url(&hydrated.url) {
+        slot.url = hydrated.url;
+    }
+    if !hydrated.sticker_sprite_url.is_empty() {
+        slot.sticker_sprite_url = hydrated.sticker_sprite_url;
+    }
+    if !hydrated.sticker_webp_url.is_empty() {
+        slot.sticker_webp_url = hydrated.sticker_webp_url;
+    }
+    if hydrated.total_frames > 0 {
+        slot.total_frames = hydrated.total_frames;
+    }
+    if hydrated.duration > 0 {
+        slot.duration = hydrated.duration;
+    }
+    if hydrated.fkey > 0 {
+        slot.fkey = hydrated.fkey;
+    }
+    if hydrated.ext > 0 {
+        slot.ext = hydrated.ext;
+    }
 }
 
 async fn hydrate_missing_sticker_details(
@@ -299,51 +553,40 @@ async fn hydrate_missing_sticker_details(
     mut items: Vec<StickerItem>,
     max_hydrate: usize,
 ) -> Vec<StickerItem> {
-    let indices: Vec<(usize, u64, String)> = items
-        .iter()
-        .enumerate()
-        .filter(|(_, it)| it.cate_id == 0 && it.id > 30)
-        .take(max_hydrate)
-        .map(|(idx, it)| (idx, it.id, it.category.clone()))
-        .collect();
-    if indices.is_empty() {
+    let mut pending_indices: Vec<(usize, u64, String)> = Vec::new();
+    for (idx, it) in items.iter_mut().enumerate() {
+        if it.cate_id > 0 || it.id <= 30 {
+            if it.cate_id > 0 {
+                seed_sticker_detail_mem_cache(std::slice::from_ref(it));
+            }
+            continue;
+        }
+        if let Some(hit) = cached_sticker_detail(it.id) {
+            merge_hydrated_sticker(it, hit);
+            continue;
+        }
+        if pending_indices.len() < max_hydrate {
+            pending_indices.push((idx, it.id, it.category.clone()));
+        }
+    }
+    if pending_indices.is_empty() {
         return items;
     }
+    let (_, _, _, max_concurrent) = sticker_suggest_timeouts(session.relay.enabled);
+    let sem = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
     let mut set = tokio::task::JoinSet::new();
-    for (idx, sid, cat) in indices {
+    for (idx, sid, cat) in pending_indices {
         let sess_c = session.clone_shallow();
-        set.spawn(async move { (idx, fetch_sticker_detail(&sess_c, sid, &cat).await) });
+        let sem_c = Arc::clone(&sem);
+        set.spawn(async move {
+            let _permit = sem_c.acquire_owned().await.ok();
+            (idx, fetch_sticker_detail(&sess_c, sid, &cat).await)
+        });
     }
     while let Some(res) = set.join_next().await {
         if let Ok((idx, Some(hydrated))) = res {
             if let Some(slot) = items.get_mut(idx) {
-                if hydrated.cate_id > 0 {
-                    slot.cate_id = hydrated.cate_id;
-                }
-                if hydrated.sticker_type > 0 {
-                    slot.sticker_type = hydrated.sticker_type;
-                }
-                if crate::session::is_allowed_media_url(&hydrated.url) {
-                    slot.url = hydrated.url;
-                }
-                if !hydrated.sticker_sprite_url.is_empty() {
-                    slot.sticker_sprite_url = hydrated.sticker_sprite_url;
-                }
-                if !hydrated.sticker_webp_url.is_empty() {
-                    slot.sticker_webp_url = hydrated.sticker_webp_url;
-                }
-                if hydrated.total_frames > 0 {
-                    slot.total_frames = hydrated.total_frames;
-                }
-                if hydrated.duration > 0 {
-                    slot.duration = hydrated.duration;
-                }
-                if hydrated.fkey > 0 {
-                    slot.fkey = hydrated.fkey;
-                }
-                if hydrated.ext > 0 {
-                    slot.ext = hydrated.ext;
-                }
+                merge_hydrated_sticker(slot, hydrated);
             }
         }
     }
@@ -375,6 +618,66 @@ fn strip_vietnamese_diacritics(input: &str) -> String {
             other => other,
         })
         .collect()
+}
+
+/// Normalize a sticker suggestion query key (trim, collapse inner whitespace, lowercase).
+pub fn normalize_sticker_suggest_key(keyword: &str) -> String {
+    keyword
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Lowercase, normalize whitespace, and strip Vietnamese diacritics for fuzzy local matching.
+pub fn fold_vietnamese_for_search(input: &str) -> String {
+    let norm = normalize_sticker_suggest_key(input);
+    strip_vietnamese_diacritics(&norm)
+}
+
+/// Map common Vietnamese / Korean / English shorthand phrases into a canonical emotion bucket
+/// (`thanks`, `haha`, `ok`, `hi`, `love`, `cry`, `angry`, `sleep`, `bye`, `happy`, `sorry`,
+/// `cute`, `eat`, `tired`, `good`).
+pub fn canonical_emotion_bucket(keyword: &str) -> Option<&'static str> {
+    let folded = fold_vietnamese_for_search(keyword);
+    if folded.is_empty() {
+        return None;
+    }
+    match folded.as_str() {
+        "tks" | "tk" | "ty" | "thx" | "cam on" | "camon" | "thank" | "thanks" | "thank you"
+        | "감사" | "감사합니다" | "감사해요" | "고마워" | "고마워요" | "ㄱㅅ" => {
+            Some("thanks")
+        }
+        "hihi" | "hehe" | "kaka" | "kkk" | "haha" | "hahaha" | "cuoi" | "lol" | "lmao"
+        | "ㅋㅋ" | "ㅋㅋㅋ" | "ㅎㅎ" | "ㅎㅎㅎ" => Some("haha"),
+        "okie" | "oke" | "okela" | "oki" | "ok" | "duoc" | "dc" | "알겠어" | "알겠습니다"
+        | "오케이" | "ㅇㅋ" | "네" | "응" => Some("ok"),
+        "chao" | "xin chao" | "alo" | "helo" | "hello" | "hey" | "hi" | "안녕"
+        | "안녕하세요" | "하이" | "ㅎㅇ" => Some("hi"),
+        "yeu" | "iu" | "thuong" | "tim" | "love" | "사랑" | "사랑해" | "좋아" | "좋아해" => {
+            Some("love")
+        }
+        "buon" | "bun" | "khoc" | "huhu" | "sad" | "cry" | "ㅠㅠ" | "ㅜㅜ" | "슬퍼"
+        | "울어" => Some("cry"),
+        "gian" | "tuc" | "cay" | "angry" | "화나" | "짜증" => Some("angry"),
+        "ngu" | "ngu ngon" | "g9" | "gn" | "good night" | "sleep" | "잘자" | "굿나잇"
+        | "졸려" => Some("sleep"),
+        "tam biet" | "pp" | "bai" | "bye" | "goodbye" | "바이" | "잘가" | "안녕히" => {
+            Some("bye")
+        }
+        "chuc mung" | "cmsn" | "hpbd" | "vui" | "tuyet" | "happy" | "축하" | "축하해"
+        | "행복" => Some("happy"),
+        "xin loi" | "sr" | "xl" | "sorry" | "미안" | "미안해" | "죄송" | "죄송합니다" => {
+            Some("sorry")
+        }
+        "de thuong" | "xinh" | "cute" | "귀여워" | "귀엽" => Some("cute"),
+        "doi" | "an" | "eat" | "배고파" | "밥" => Some("eat"),
+        "met" | "chan" | "tired" | "피곤" | "피곤해" => Some("tired"),
+        "good" | "tot" | "hay" | "chuan" | "đỉnh" | "dinh" | "좋아요" | "굿" => {
+            Some("good")
+        }
+        _ => None,
+    }
 }
 
 /// Produce ordered fallback suggestion keywords for Vietnamese/Korean/English shorthand
@@ -437,61 +740,188 @@ pub fn canonical_sticker_fallback_keywords(keyword: &str) -> Vec<String> {
     out
 }
 
-async fn fetch_sticker_suggest(
+struct SuggestEndpointRequest<'a> {
+    endpoint_path: &'a str,
+    endpoint_label: &'a str,
+    timeout: Duration,
+    category: &'a str,
+    kw_len: usize,
+}
+
+async fn call_sticker_suggest_endpoint(
+    session: &Session,
+    hosts: &[String],
+    params: &str,
+    req: SuggestEndpointRequest<'_>,
+) -> Result<Vec<StickerItem>> {
+    let common = session.common_params();
+    let clean_path = req.endpoint_path.trim_start_matches('/');
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for host in hosts {
+        let base = host.trim_end_matches('/');
+        let url = format!("{base}/{clean_path}?{common}&params={params}");
+        let started = Instant::now();
+        for attempt in 0..2 {
+            match session.get_json_with_timeout(&url, req.timeout).await {
+                Ok(raw) => {
+                    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                    ensure_not_expired(&dec)?;
+                    let err_code = dec.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+                    if err_code != 0 {
+                        let msg = dec
+                            .get("error_message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Sticker suggest API error")
+                            .to_string();
+                        let err: anyhow::Error = SessionError::Protocol {
+                            code: err_code,
+                            message: msg,
+                        }
+                        .into();
+                        eprintln!(
+                            "[teza][sticker-suggest] {} rejected host={base} relay={} elapsed_ms={} kw_len={} error_code={err_code} err={}",
+                            req.endpoint_label,
+                            session.relay.enabled,
+                            started.elapsed().as_millis(),
+                            req.kw_len,
+                            sanitize_suggest_error_for_log(&err)
+                        );
+                        last_err = Some(err);
+                        break;
+                    }
+                    record_healthy_sticker_host(base);
+                    let items = parse_sticker_response_items(&dec, req.category);
+                    return Ok(items);
+                }
+                Err(err) => {
+                    if is_expired_err(&err) {
+                        return Err(err);
+                    }
+                    if attempt == 0 && should_retry_transient_suggest_error(&err) {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                    eprintln!(
+                        "[teza][sticker-suggest] {} failed host={base} relay={} elapsed_ms={} kw_len={} err={}",
+                        req.endpoint_label,
+                        session.relay.enabled,
+                        started.elapsed().as_millis(),
+                        req.kw_len,
+                        sanitize_suggest_error_for_log(&err)
+                    );
+                    last_err = Some(err);
+                    break;
+                }
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!("Không có máy chủ sticker khả dụng cho {clean_path}")
+    }))
+}
+
+async fn fetch_sticker_suggest_result(
     session: &Session,
     keyword: &str,
     category: &str,
     hydrate_limit: usize,
-) -> Vec<StickerItem> {
-    let base = session.domains.sticker.trim_end_matches('/');
-    if base.is_empty() {
-        return Vec::new();
+) -> Result<Vec<StickerItem>> {
+    let hosts = sticker_suggest_hosts(session);
+    if hosts.is_empty() {
+        anyhow::bail!("Chưa có địa chỉ máy chủ sticker");
     }
+    let kw_len = keyword.chars().count();
+    let (primary_timeout, legacy_timeout, _, _) = sticker_suggest_timeouts(session.relay.enabled);
 
-    // Primary endpoint: modern Zalo Web sticker suggest endpoint (`/suggest/stickers`)
+    // Primary endpoint: modern Zalo Web/PC sticker suggest endpoint (`/suggest/stickers`)
     let primary_body = obj(&[
         ("keyword", json!(keyword)),
         ("gif", json!(1)),
         ("guggy", json!(0)),
         ("imei", json!(session.imei)),
     ]);
-    if let Ok(params) = session.encoded_params(&primary_body) {
-        let url = format!(
-            "{base}/api/message/sticker/suggest/stickers?{}&params={params}",
-            session.common_params()
-        );
-        if let Ok(Ok(raw)) =
-            tokio::time::timeout(std::time::Duration::from_secs(4), session.get_json(&url)).await
-        {
-            let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-            let items = parse_sticker_response_items(&dec, category);
-            if !items.is_empty() {
-                return hydrate_missing_sticker_details(session, items, hydrate_limit).await;
+    let primary_params = session.encoded_params(&primary_body)?;
+    match call_sticker_suggest_endpoint(
+        session,
+        &hosts,
+        &primary_params,
+        SuggestEndpointRequest {
+            endpoint_path: "api/message/sticker/suggest/stickers",
+            endpoint_label: "primary",
+            timeout: primary_timeout,
+            category,
+            kw_len,
+        },
+    )
+    .await
+    {
+        Ok(items) if !items.is_empty() => {
+            return Ok(hydrate_missing_sticker_details(session, items, hydrate_limit).await);
+        }
+        Ok(_empty) => {
+            // Primary answered cleanly (`error_code == 0`) with 0 items — try legacy `/suggest`
+            // on the now-preferred healthy host, but treat a transient legacy failure as empty
+            // since primary already proved connectivity and clean empty response.
+            let legacy_body = obj(&[("keyword", json!(keyword)), ("imei", json!(session.imei))]);
+            if let Ok(legacy_params) = session.encoded_params(&legacy_body) {
+                let ordered_hosts = sticker_suggest_hosts(session);
+                match call_sticker_suggest_endpoint(
+                    session,
+                    &ordered_hosts,
+                    &legacy_params,
+                    SuggestEndpointRequest {
+                        endpoint_path: "api/message/sticker/suggest",
+                        endpoint_label: "legacy",
+                        timeout: legacy_timeout,
+                        category,
+                        kw_len,
+                    },
+                )
+                .await
+                {
+                    Ok(items) if !items.is_empty() => {
+                        return Ok(
+                            hydrate_missing_sticker_details(session, items, hydrate_limit).await,
+                        );
+                    }
+                    Err(e) if is_expired_err(&e) => return Err(e),
+                    _ => {}
+                }
             }
+            Ok(Vec::new())
+        }
+        Err(err) => {
+            if is_expired_err(&err) || !should_try_legacy_after_primary_failure(&err) {
+                return Err(err);
+            }
+            let legacy_body = obj(&[("keyword", json!(keyword)), ("imei", json!(session.imei))]);
+            let legacy_params = session.encoded_params(&legacy_body)?;
+            let items = call_sticker_suggest_endpoint(
+                session,
+                &hosts,
+                &legacy_params,
+                SuggestEndpointRequest {
+                    endpoint_path: "api/message/sticker/suggest",
+                    endpoint_label: "legacy",
+                    timeout: legacy_timeout,
+                    category,
+                    kw_len,
+                },
+            )
+            .await?;
+            Ok(hydrate_missing_sticker_details(session, items, hydrate_limit).await)
         }
     }
-
-    // Legacy fallback endpoint (`/suggest`)
-    let body = obj(&[("keyword", json!(keyword)), ("imei", json!(session.imei))]);
-    let Ok(params) = session.encoded_params(&body) else {
-        return Vec::new();
-    };
-    let url = format!(
-        "{base}/api/message/sticker/suggest?{}&params={params}",
-        session.common_params()
-    );
-    let Ok(Ok(raw)) =
-        tokio::time::timeout(std::time::Duration::from_secs(3), session.get_json(&url)).await
-    else {
-        return Vec::new();
-    };
-    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-    let items = parse_sticker_response_items(&dec, category);
-    hydrate_missing_sticker_details(session, items, hydrate_limit).await
 }
 
-pub async fn list_stickers(session: &Session, recent: Vec<StickerItem>) -> Result<Vec<StickerItem>> {
+pub async fn list_stickers_with_buckets(
+    session: &Session,
+    recent: Vec<StickerItem>,
+) -> Result<(Vec<StickerItem>, Vec<(String, Vec<StickerItem>)>)> {
     let mut out = Vec::new();
+    let mut buckets: Vec<(String, Vec<StickerItem>)> = Vec::new();
     let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for mut s in recent {
         if s.id > 0 && seen.insert(s.id) {
@@ -507,14 +937,24 @@ pub async fn list_stickers(session: &Session, recent: Vec<StickerItem>) -> Resul
             "", "haha", "hi", "love", "ok", "cry", "thanks", "angry", "happy", "cute", "bye",
             "good",
         ];
+        let (_, _, _, max_concurrent) = sticker_suggest_timeouts(session.relay.enabled);
+        let sem = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
         let mut set = tokio::task::JoinSet::new();
         for kw in keywords {
             let sess_c = session.clone_shallow();
             let kw_s = kw.to_string();
-            set.spawn(async move { fetch_sticker_suggest(&sess_c, &kw_s, "Gợi ý", 4).await });
+            let sem_c = Arc::clone(&sem);
+            set.spawn(async move {
+                let _permit = sem_c.acquire_owned().await.ok();
+                let res = fetch_sticker_suggest_result(&sess_c, &kw_s, "Gợi ý", 4).await;
+                (kw_s, res)
+            });
         }
         while let Some(res) = set.join_next().await {
-            if let Ok(items) = res {
+            if let Ok((kw_s, Ok(items))) = res {
+                if !kw_s.is_empty() && !items.is_empty() {
+                    buckets.push((kw_s, items.clone()));
+                }
                 for s in items {
                     if seen.insert(s.id) {
                         out.push(s);
@@ -529,7 +969,12 @@ pub async fn list_stickers(session: &Session, recent: Vec<StickerItem>) -> Resul
             out.push(s);
         }
     }
-    Ok(out)
+    Ok((out, buckets))
+}
+
+pub async fn list_stickers(session: &Session, recent: Vec<StickerItem>) -> Result<Vec<StickerItem>> {
+    let (items, _) = list_stickers_with_buckets(session, recent).await?;
+    Ok(items)
 }
 
 pub async fn search_stickers(session: &Session, keyword: &str) -> Result<Vec<StickerItem>> {
@@ -538,14 +983,14 @@ pub async fn search_stickers(session: &Session, keyword: &str) -> Result<Vec<Sti
         return list_stickers(session, Vec::new()).await;
     }
     if !session.is_authenticated() {
-        return Ok(Vec::new());
+        anyhow::bail!("Chưa đăng nhập");
     }
-    let primary = fetch_sticker_suggest(session, trimmed, "Tìm kiếm", 12).await;
+    let primary = fetch_sticker_suggest_result(session, trimmed, "Tìm kiếm", 12).await?;
     if !primary.is_empty() {
         return Ok(primary);
     }
     for fallback in canonical_sticker_fallback_keywords(trimmed).into_iter().take(2) {
-        let items = fetch_sticker_suggest(session, &fallback, "Tìm kiếm", 12).await;
+        let items = fetch_sticker_suggest_result(session, &fallback, "Tìm kiếm", 12).await?;
         if !items.is_empty() {
             return Ok(items);
         }
@@ -554,6 +999,10 @@ pub async fn search_stickers(session: &Session, keyword: &str) -> Result<Vec<Sti
 }
 
 /// Fast real-time sticker suggestion query while typing in the composer.
+///
+/// Distinguishes genuine empty server responses (`Ok(vec![])`) from transient
+/// network/timeout/Relay/protocol failures (`Err(...)`) so callers never poison
+/// negative caches when the user's network hiccups.
 pub async fn suggest_stickers(
     session: &Session,
     keyword: &str,
@@ -561,13 +1010,18 @@ pub async fn suggest_stickers(
 ) -> Result<Vec<StickerItem>> {
     let trimmed = keyword.trim();
     let max_items = limit.clamp(1, 24);
-    if trimmed.is_empty() || trimmed.chars().count() > 32 || !session.is_authenticated() {
+    if trimmed.is_empty() || trimmed.chars().count() > 32 {
         return Ok(Vec::new());
     }
-    let mut items = fetch_sticker_suggest(session, trimmed, "Gợi ý", max_items.min(12)).await;
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let mut items =
+        fetch_sticker_suggest_result(session, trimmed, "Gợi ý", max_items.min(12)).await?;
     if items.is_empty() {
         for fallback in canonical_sticker_fallback_keywords(trimmed).into_iter().take(2) {
-            items = fetch_sticker_suggest(session, &fallback, "Gợi ý", max_items.min(12)).await;
+            items =
+                fetch_sticker_suggest_result(session, &fallback, "Gợi ý", max_items.min(12)).await?;
             if !items.is_empty() {
                 break;
             }
@@ -7901,6 +8355,101 @@ mod tests {
 
         let gn = canonical_sticker_fallback_keywords("g9");
         assert!(gn.contains(&"sleep".to_string()));
+    }
+
+    #[test]
+    fn sticker_suggest_timeouts_and_retry_policies_handle_relay_and_errors() {
+        let (d_pri, d_leg, d_det, d_conc) = sticker_suggest_timeouts(false);
+        let (r_pri, r_leg, r_det, r_conc) = sticker_suggest_timeouts(true);
+        assert!(r_pri > d_pri && d_pri >= Duration::from_secs(7));
+        assert!(r_leg > d_leg && d_leg >= Duration::from_secs(5));
+        assert!(r_det > d_det && d_det >= Duration::from_secs(4));
+        assert!(r_conc <= d_conc && r_conc >= 2);
+
+        let eof_err = anyhow::anyhow!("connection reset by peer");
+        assert!(should_retry_transient_suggest_error(&eof_err));
+        assert!(!should_try_legacy_after_primary_failure(&eof_err));
+
+        let timeout_err: anyhow::Error = SessionError::Network("timeout: deadline elapsed".into()).into();
+        assert!(!should_retry_transient_suggest_error(&timeout_err));
+        assert!(!should_try_legacy_after_primary_failure(&timeout_err));
+
+        let policy_err = anyhow::anyhow!("SOCKS5 connection not allowed by ruleset (0x02)");
+        assert!(!should_retry_transient_suggest_error(&policy_err));
+
+        let expired_err: anyhow::Error = SessionError::Expired { code: 600 }.into();
+        assert!(!should_retry_transient_suggest_error(&expired_err));
+        assert!(!should_try_legacy_after_primary_failure(&expired_err));
+
+        let http404: anyhow::Error = SessionError::Http {
+            status: 404,
+            body: "not found".into(),
+        }
+        .into();
+        assert!(should_try_legacy_after_primary_failure(&http404));
+
+        let http503: anyhow::Error = SessionError::Http {
+            status: 503,
+            body: "busy".into(),
+        }
+        .into();
+        assert!(!should_try_legacy_after_primary_failure(&http503));
+
+        let leak_err = anyhow::anyhow!(
+            "error sending request for url (https://tt-sticker-wpa.chat.zalo.me/api/message/sticker/suggest/stickers?zpw_ver=697&params=SECRET_BASE64): timeout"
+        );
+        let sanitized = sanitize_suggest_error_for_log(&leak_err);
+        assert!(!sanitized.contains("SECRET_BASE64"));
+        assert!(sanitized.contains("?[redacted]"));
+        assert!(sanitized.contains("timeout"));
+    }
+
+    #[test]
+    fn sticker_suggest_hosts_promotes_healthy_host_and_dedups() {
+        let mut sess = Session::new().unwrap();
+        sess.domains.sticker = "https://tt-sticker-wpa.chat.zalo.me".into();
+        sess.domains.service_map_candidates.insert(
+            "sticker".into(),
+            vec![
+                "https://tt-sticker-wpa.chat.zalo.me".into(),
+                "https://sticker-wpa.chat.zalo.me".into(),
+            ],
+        );
+        record_healthy_sticker_host("https://sticker-wpa.chat.zalo.me");
+        let hosts = sticker_suggest_hosts(&sess);
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0], "https://sticker-wpa.chat.zalo.me");
+        assert_eq!(hosts[1], "https://tt-sticker-wpa.chat.zalo.me");
+        // Restore default host order so other tests see canonical primary first.
+        record_healthy_sticker_host("https://tt-sticker-wpa.chat.zalo.me");
+    }
+
+    #[test]
+    fn canonical_emotion_bucket_and_mem_detail_cache_work() {
+        assert_eq!(canonical_emotion_bucket("  Cảm   Ơn  "), Some("thanks"));
+        assert_eq!(canonical_emotion_bucket("okie"), Some("ok"));
+        assert_eq!(canonical_emotion_bucket("감사합니다"), Some("thanks"));
+        assert_eq!(canonical_emotion_bucket("ㅋㅋㅋ"), Some("haha"));
+        assert_eq!(canonical_emotion_bucket("báo cáo tuần này"), None);
+        assert_eq!(normalize_sticker_suggest_key("  Ngủ   Ngon "), "ngủ ngon");
+        assert_eq!(fold_vietnamese_for_search("Đẹp   quá"), "dep qua");
+
+        let sample = StickerItem {
+            id: 987_654_321,
+            cate_id: 4201,
+            sticker_type: 7,
+            url: "https://api.zaloapp.com/api/emoticon/sticker/webpc?eid=987654321&size=130".into(),
+            category: "Gợi ý".into(),
+            sticker_sprite_url: "https://stk.zdn.vn/sprite_987654321.png".into(),
+            total_frames: 6,
+            duration: 180,
+            ..Default::default()
+        };
+        seed_sticker_detail_mem_cache(std::slice::from_ref(&sample));
+        let hit = cached_sticker_detail(987_654_321).expect("cached sticker detail");
+        assert_eq!(hit.cate_id, 4201);
+        assert_eq!(hit.total_frames, 6);
+        assert_eq!(hit.sticker_sprite_url, sample.sticker_sprite_url);
     }
 
     #[test]

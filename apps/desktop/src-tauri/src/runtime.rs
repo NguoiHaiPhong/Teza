@@ -64,6 +64,7 @@ pub struct StickerRuntimeCache {
     pub pack_stickers: HashMap<i64, (std::time::Instant, Vec<StickerItem>)>,
     pub sticker_details: HashMap<i64, StickerItem>,
     pub personalized: Option<(std::time::Instant, i64, Vec<i64>)>,
+    pub suggest_index: Option<HashMap<String, Vec<StickerItem>>>,
 }
 
 impl StickerRuntimeCache {
@@ -75,6 +76,7 @@ impl StickerRuntimeCache {
             self.pack_stickers.clear();
             self.sticker_details.clear();
             self.personalized = None;
+            self.suggest_index = None;
         }
     }
 

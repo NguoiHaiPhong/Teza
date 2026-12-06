@@ -5419,8 +5419,245 @@ pub(crate) async fn thread_fetch_media_store(
     .map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct StickerSuggestResultDto {
+    pub items: Vec<messaging::StickerItem>,
+    pub source: String,
+    pub degraded: bool,
+}
+
+async fn persist_sticker_suggest_entries(
+    state: &AppState,
+    epoch: u64,
+    entries: &[(String, Vec<messaging::StickerItem>)],
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut hydrated_batch: Vec<messaging::StickerItem> = Vec::new();
+    let mut seen_hydrated: HashSet<u64> = HashSet::new();
+    for (_, items) in entries {
+        messaging::seed_sticker_detail_mem_cache(items);
+        for item in items {
+            if item.id > 0
+                && (item.cate_id > 0
+                    || !item.sticker_sprite_url.is_empty()
+                    || !item.sticker_webp_url.is_empty())
+                && seen_hydrated.insert(item.id)
+            {
+                hydrated_batch.push(item.clone());
+            }
+        }
+    }
+    {
+        let mut store = state.store.lock().await;
+        let _ = store.upsert_cached_sticker_suggest_entries(entries);
+        if !hydrated_batch.is_empty() {
+            let _ = store.upsert_cached_stickers_batch(&hydrated_batch);
+        }
+    }
+    {
+        let mut cache = state.account.sticker_cache.lock().await;
+        cache.ensure_epoch(epoch);
+        for item in &hydrated_batch {
+            cache.sticker_details.insert(item.id as i64, item.clone());
+        }
+        if let Some(ref mut index) = cache.suggest_index {
+            for (raw_key, items) in entries {
+                let key = messaging::normalize_sticker_suggest_key(raw_key);
+                if !key.is_empty() && !items.is_empty() {
+                    index.insert(key, items.iter().take(12).cloned().collect());
+                }
+            }
+        }
+    }
+}
+
+async fn resolve_local_sticker_suggest_fallback(
+    state: &AppState,
+    epoch: u64,
+    keyword: &str,
+    limit: usize,
+) -> Vec<messaging::StickerItem> {
+    let trimmed = keyword.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let norm = messaging::normalize_sticker_suggest_key(trimmed);
+    let folded = messaging::fold_vietnamese_for_search(trimmed);
+    let bucket = messaging::canonical_emotion_bucket(trimmed);
+    let mut lookup_keys: Vec<String> = Vec::new();
+    let mut push_key = |k: &str| {
+        let clean = messaging::normalize_sticker_suggest_key(k);
+        if !clean.is_empty() && !lookup_keys.iter().any(|x| x == &clean) {
+            lookup_keys.push(clean);
+        }
+    };
+    push_key(&norm);
+    for cand in messaging::canonical_sticker_fallback_keywords(trimmed) {
+        push_key(&cand);
+    }
+    if let Some(b) = bucket {
+        push_key(b);
+    }
+    if !folded.is_empty() {
+        push_key(&folded);
+    }
+
+    // 1. Lazy-load persisted SQLite suggest index into RAM cache once per account epoch
+    let cached_index = {
+        let mut cache = state.account.sticker_cache.lock().await;
+        cache.ensure_epoch(epoch);
+        cache.suggest_index.clone()
+    };
+    let suggest_index = match cached_index {
+        Some(idx) => idx,
+        None => {
+            let loaded = {
+                let store = state.store.lock().await;
+                store.get_cached_sticker_suggest_index().unwrap_or_default()
+            };
+            let mut cache = state.account.sticker_cache.lock().await;
+            cache.ensure_epoch(epoch);
+            cache.suggest_index = Some(loaded.clone());
+            loaded
+        }
+    };
+
+    let mut out: Vec<messaging::StickerItem> = Vec::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+
+    for key in &lookup_keys {
+        if let Some(items) = suggest_index.get(key) {
+            for item in items {
+                if item.id > 0 && seen.insert(item.id) {
+                    out.push(item.clone());
+                    if out.len() >= limit {
+                        messaging::seed_sticker_detail_mem_cache(&out);
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Match installed / cached sticker pack names & descriptions locally
+    let search_terms: Vec<String> = lookup_keys
+        .iter()
+        .map(|k| messaging::fold_vietnamese_for_search(k))
+        .filter(|t| t.chars().count() >= 2)
+        .collect();
+    if !search_terms.is_empty() && out.len() < limit {
+        let (matching_cates, cached_pack_map) = {
+            let mut cache = state.account.sticker_cache.lock().await;
+            cache.ensure_epoch(epoch);
+            let mut cats: Vec<StickerCategoryDto> = cache.category_by_id.values().cloned().collect();
+            if cats.is_empty() {
+                if let Some((_, ref list)) = cache.categories {
+                    cats = list.clone();
+                }
+            }
+            let matching: Vec<i64> = cats
+                .iter()
+                .filter(|c| {
+                    let hay = messaging::fold_vietnamese_for_search(&format!("{} {}", c.name, c.desc));
+                    search_terms.iter().any(|term| hay.contains(term))
+                })
+                .map(|c| c.id)
+                .take(4)
+                .collect();
+            let mut packs = HashMap::new();
+            for cid in &matching {
+                if let Some((_, ref stks)) = cache.pack_stickers.get(cid) {
+                    packs.insert(*cid, stks.clone());
+                }
+            }
+            (matching, packs)
+        };
+
+        let matching_cates = if matching_cates.is_empty() {
+            let store = state.store.lock().await;
+            store
+                .get_cached_sticker_categories()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|c| {
+                    let hay = messaging::fold_vietnamese_for_search(&format!("{} {}", c.name, c.desc));
+                    search_terms.iter().any(|term| hay.contains(term))
+                })
+                .map(|c| c.id)
+                .take(4)
+                .collect()
+        } else {
+            matching_cates
+        };
+
+        for cid in matching_cates {
+            let pack_items = if let Some(list) = cached_pack_map.get(&cid) {
+                list.clone()
+            } else {
+                let store = state.store.lock().await;
+                store.list_cached_stickers_by_cate(cid).unwrap_or_default()
+            };
+            for item in pack_items {
+                if item.id > 0 && seen.insert(item.id) {
+                    out.push(item);
+                    if out.len() >= limit {
+                        messaging::seed_sticker_detail_mem_cache(&out);
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Last-resort offline fallback for recognized common emotion triggers ONLY:
+    // surface the user's own recently used stickers so normal non-emotion messages never spam unrelated stickers.
+    if out.is_empty() && bucket.is_some() {
+        let recent_cap = limit.min(8);
+        let store = state.store.lock().await;
+        for (id, cate_id, sticker_type, url) in
+            store.list_recent_stickers_with_types(16).unwrap_or_default()
+        {
+            if id == 0 || !seen.insert(id) {
+                continue;
+            }
+            let item = if let Ok(Some(mut cached)) = store.get_cached_sticker(id as i64) {
+                if cached.cate_id == 0 {
+                    cached.cate_id = cate_id;
+                }
+                if cached.sticker_type == 0 {
+                    cached.sticker_type = sticker_type;
+                }
+                if cached.url.is_empty() {
+                    cached.url = url;
+                }
+                cached.category = "Gần đây".into();
+                cached
+            } else {
+                messaging::StickerItem {
+                    id,
+                    cate_id,
+                    sticker_type,
+                    url,
+                    category: "Gần đây".into(),
+                    ..Default::default()
+                }
+            };
+            out.push(item);
+            if out.len() >= recent_cap {
+                break;
+            }
+        }
+    }
+
+    messaging::seed_sticker_detail_mem_cache(&out);
+    out
+}
+
 #[tauri::command]
 pub(crate) async fn stickers_list(state: State<'_, AppState>) -> Result<Vec<messaging::StickerItem>, String> {
+    let epoch = state.account.current_epoch();
     let recent: Vec<messaging::StickerItem> = {
         let store = state.store.lock().await;
         store
@@ -5453,13 +5690,19 @@ pub(crate) async fn stickers_list(state: State<'_, AppState>) -> Result<Vec<mess
             })
             .collect()
     };
+    messaging::seed_sticker_detail_mem_cache(&recent);
     let sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
     };
-    messaging::list_stickers(&sess_snapshot, recent)
+    let (items, buckets) = messaging::list_stickers_with_buckets(&sess_snapshot, recent)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    messaging::seed_sticker_detail_mem_cache(&items);
+    if !buckets.is_empty() {
+        persist_sticker_suggest_entries(&state, epoch, &buckets).await;
+    }
+    Ok(items)
 }
 
 const STICKER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
@@ -5607,6 +5850,7 @@ async fn load_pack_detail_inner(
                 for item in &list {
                     cache.sticker_details.insert(item.id as i64, item.clone());
                 }
+                messaging::seed_sticker_detail_mem_cache(&list);
                 list
             }
             Err(err) => {
@@ -5620,12 +5864,15 @@ async fn load_pack_detail_inner(
                 if fallback.is_empty() {
                     return Err(err.to_string());
                 }
+                messaging::seed_sticker_detail_mem_cache(&fallback);
                 fallback
             }
         }
     } else {
         let store = state.store.lock().await;
-        store.list_cached_stickers_by_cate(cate_id).unwrap_or_default()
+        let list = store.list_cached_stickers_by_cate(cate_id).unwrap_or_default();
+        messaging::seed_sticker_detail_mem_cache(&list);
+        list
     };
 
     if category.total_stickers == 0 && !stickers_vec.is_empty() {
@@ -5793,6 +6040,7 @@ pub(crate) async fn sticker_detail_get(
     {
         let reader = state.account.store_reader.read().await.clone();
         if let Ok(Some(hit)) = reader.get_cached_sticker(sticker_id) {
+            messaging::seed_sticker_detail_mem_cache(std::slice::from_ref(&hit));
             let mut cache = state.account.sticker_cache.lock().await;
             cache.ensure_epoch(epoch);
             cache.sticker_details.insert(sticker_id, hit.clone());
@@ -5808,6 +6056,7 @@ pub(crate) async fn sticker_detail_get(
     if sess_snapshot.is_authenticated() {
         match stickers::fetch_sticker_detail_full(&sess_snapshot, sticker_id).await {
             Ok(item) => {
+                messaging::seed_sticker_detail_mem_cache(std::slice::from_ref(&item));
                 {
                     let store = state.store.lock().await;
                     let _ = store.upsert_cached_sticker(&item);
@@ -5938,31 +6187,98 @@ pub(crate) async fn sticker_personalized_update(
 
 #[tauri::command]
 pub(crate) async fn stickers_search(
+    app: AppHandle,
     state: State<'_, AppState>,
     keyword: String,
 ) -> Result<Vec<messaging::StickerItem>, String> {
+    let epoch = state.account.current_epoch();
     let sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
     };
-    messaging::search_stickers(&sess_snapshot, &keyword)
-        .await
-        .map_err(|e| e.to_string())
+    match messaging::search_stickers(&sess_snapshot, &keyword).await {
+        Ok(items) => {
+            if !items.is_empty() {
+                let mut entries: Vec<(String, Vec<messaging::StickerItem>)> = Vec::new();
+                let norm = messaging::normalize_sticker_suggest_key(&keyword);
+                if !norm.is_empty() {
+                    entries.push((norm.clone(), items.clone()));
+                }
+                if let Some(bucket) = messaging::canonical_emotion_bucket(&keyword) {
+                    if bucket != norm {
+                        entries.push((bucket.to_string(), items.clone()));
+                    }
+                }
+                persist_sticker_suggest_entries(&state, epoch, &entries).await;
+            }
+            Ok(items)
+        }
+        Err(err) => {
+            if let Some(reason) = handle_sticker_session_expired(&app, &state, &err).await {
+                return Err(reason);
+            }
+            let fallback =
+                resolve_local_sticker_suggest_fallback(&state, epoch, &keyword, 24).await;
+            if !fallback.is_empty() {
+                return Ok(fallback);
+            }
+            Err(err.to_string())
+        }
+    }
 }
 
 #[tauri::command]
 pub(crate) async fn stickers_suggest(
+    app: AppHandle,
     state: State<'_, AppState>,
     keyword: String,
     limit: Option<usize>,
-) -> Result<Vec<messaging::StickerItem>, String> {
+) -> Result<StickerSuggestResultDto, String> {
+    let max_items = limit.unwrap_or(16).clamp(1, 24);
+    let epoch = state.account.current_epoch();
     let sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
     };
-    messaging::suggest_stickers(&sess_snapshot, &keyword, limit.unwrap_or(16))
-        .await
-        .map_err(|e| e.to_string())
+    match messaging::suggest_stickers(&sess_snapshot, &keyword, max_items).await {
+        Ok(items) => {
+            if !items.is_empty() {
+                let mut entries: Vec<(String, Vec<messaging::StickerItem>)> = Vec::new();
+                let norm = messaging::normalize_sticker_suggest_key(&keyword);
+                if !norm.is_empty() {
+                    entries.push((norm.clone(), items.clone()));
+                }
+                if let Some(bucket) = messaging::canonical_emotion_bucket(&keyword) {
+                    if bucket != norm {
+                        entries.push((bucket.to_string(), items.clone()));
+                    }
+                }
+                persist_sticker_suggest_entries(&state, epoch, &entries).await;
+            }
+            Ok(StickerSuggestResultDto {
+                items,
+                source: "remote".into(),
+                degraded: false,
+            })
+        }
+        Err(err) => {
+            if let Some(reason) = handle_sticker_session_expired(&app, &state, &err).await {
+                return Err(reason);
+            }
+            let fallback =
+                resolve_local_sticker_suggest_fallback(&state, epoch, &keyword, max_items).await;
+            let source = if fallback.is_empty() {
+                "remote_error"
+            } else {
+                "local_fallback"
+            };
+            Ok(StickerSuggestResultDto {
+                items: fallback,
+                source: source.into(),
+                degraded: true,
+            })
+        }
+    }
 }
 
 #[tauri::command]

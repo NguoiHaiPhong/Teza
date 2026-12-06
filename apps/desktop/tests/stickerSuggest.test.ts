@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { StickerItem } from "../src/types.ts";
+import type { StickerItem, StickerPackDetailDto } from "../src/types.ts";
 import {
   extractStickerSuggestQuery,
+  matchLocalFallbackStickers,
   StickerSuggestCache,
 } from "../src/utils/stickerSuggest.ts";
 
@@ -82,4 +83,67 @@ test("StickerSuggestCache caches case-insensitively, respects TTLs, and evicts L
 
   // Hit result expires after TTL
   assert.equal(cache.get("haha", 11_500), undefined);
+});
+
+test("StickerSuggestCache never caches degraded empty errors and uses short TTL for degraded fallbacks", () => {
+  const cache = new StickerSuggestCache(10, 600_000, 30_000, 15_000);
+  const s1 = [makeSticker(101)];
+  const s2 = [makeSticker(202)];
+
+  // Network/Relay failure returning empty must NEVER poison negative cache.
+  cache.set("ok", [], 1_000, { degraded: true });
+  assert.equal(cache.get("ok", 1_001), undefined);
+
+  // Degraded fallback items expire quickly (15s) instead of 10m so live Zalo resumes promptly.
+  cache.set("ok", s1, 1_000, { degraded: true });
+  assert.deepEqual(cache.get("ok", 10_000), s1);
+  assert.equal(cache.get("ok", 16_500), undefined);
+
+  // A degraded empty error must NOT overwrite a still-valid healthy hit.
+  cache.set("haha", s2, 20_000, { degraded: false });
+  cache.set("haha", [], 21_000, { degraded: true });
+  assert.deepEqual(cache.get("haha", 22_000), s2);
+});
+
+test("matchLocalFallbackStickers matches pack titles/descriptions and restricts recent fallback to canonical emotions", () => {
+  const thanksPack: StickerPackDetailDto = {
+    category: {
+      id: 77,
+      name: "Cảm ơn & Lịch sự",
+      desc: "Nhãn dán cảm ơn công sở",
+      icon_url: "",
+      icon_preview: "",
+      total_stickers: 2,
+      status: 1,
+      is_installed: true,
+    },
+    stickers: [makeSticker(701, 77), makeSticker(702, 77)],
+  };
+  const recentStickers: StickerItem[] = [
+    { ...makeSticker(901, 88), category: "Gần đây" },
+    { ...makeSticker(902, 88), category: "Gợi ý" },
+  ];
+
+  // Shorthand / Korean maps to canonical "thanks" -> matches Vietnamese pack name
+  const viaTks = matchLocalFallbackStickers("tks", [thanksPack], recentStickers, 8);
+  assert.deepEqual(
+    viaTks.map((s) => s.id),
+    [701, 702],
+  );
+  const viaKo = matchLocalFallbackStickers("감사합니다", [thanksPack], recentStickers, 8);
+  assert.deepEqual(
+    viaKo.map((s) => s.id),
+    [701, 702],
+  );
+
+  // Recognized canonical emotion with no matching pack falls back to recent stickers ONLY
+  const viaHaha = matchLocalFallbackStickers("haha", [thanksPack], recentStickers, 8);
+  assert.deepEqual(
+    viaHaha.map((s) => s.id),
+    [901],
+  );
+
+  // Ordinary non-emotion business phrase must NOT spam unrelated recent stickers
+  const ordinary = matchLocalFallbackStickers("báo cáo tuần", [thanksPack], recentStickers, 8);
+  assert.deepEqual(ordinary, []);
 });

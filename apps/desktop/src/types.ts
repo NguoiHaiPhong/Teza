@@ -378,6 +378,12 @@ export interface StickerPersonalizedStateDto {
   installed_packs: StickerPackDetailDto[];
 }
 
+export interface StickerSuggestResult {
+  items: StickerItem[];
+  source: "remote" | "local_fallback" | "remote_error";
+  degraded: boolean;
+}
+
 export interface GifItem {
   id: string;
   url: string;

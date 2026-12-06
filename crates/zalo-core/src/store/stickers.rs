@@ -1,20 +1,31 @@
 //! Encrypted SQLite caching (`main.sticker_cache` + `main.store_meta`) for
 //! animated sticker metadata, personalized sticker pack lists, and store categories.
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{MessageStore, MessageStoreReader};
-use crate::chat::messaging::StickerItem;
+use crate::chat::messaging::{normalize_sticker_suggest_key, StickerItem};
 use crate::chat::StickerCategoryDto;
 
 const STICKER_PERSONALIZED_META_KEY: &str = "sticker_personalized_state_v1";
 const STICKER_STORE_CATEGORIES_META_KEY: &str = "sticker_store_categories_v1";
+const STICKER_SUGGEST_INDEX_META_KEY: &str = "sticker_suggest_index_v1";
+const MAX_CACHED_SUGGEST_KEYWORDS: usize = 64;
+const MAX_CACHED_SUGGEST_ITEMS_PER_KEYWORD: usize = 12;
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct StoredPersonalizedMeta {
     version: i64,
     sticker_cates: Vec<i64>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+struct StoredSuggestBucket {
+    updated_ts: i64,
+    items: Vec<StickerItem>,
 }
 
 fn row_to_sticker_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<StickerItem> {
@@ -214,6 +225,91 @@ impl MessageStore {
         self.conn.execute(
             "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES (?1, ?2)",
             params![STICKER_STORE_CATEGORIES_META_KEY, json_str],
+        )?;
+        Ok(())
+    }
+
+    fn load_stored_suggest_index_raw(&self) -> Result<HashMap<String, StoredSuggestBucket>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT v FROM main.store_meta WHERE k = ?1 LIMIT 1",
+                params![STICKER_SUGGEST_INDEX_META_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(raw
+            .and_then(|s| serde_json::from_str::<HashMap<String, StoredSuggestBucket>>(&s).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn get_cached_sticker_suggest_index(&self) -> Result<HashMap<String, Vec<StickerItem>>> {
+        let raw = self.load_stored_suggest_index_raw()?;
+        Ok(raw
+            .into_iter()
+            .filter(|(k, b)| !k.is_empty() && !b.items.is_empty())
+            .map(|(k, b)| (k, b.items))
+            .collect())
+    }
+
+    pub fn upsert_cached_sticker_suggest_entries(
+        &self,
+        entries: &[(String, Vec<StickerItem>)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut index = self.load_stored_suggest_index_raw()?;
+        let base_ts = chrono::Utc::now().timestamp_millis();
+        let mut changed = false;
+        for (offset, (raw_key, items)) in entries.iter().enumerate() {
+            let key = normalize_sticker_suggest_key(raw_key);
+            if key.is_empty() || key.chars().count() > 32 || items.is_empty() {
+                continue;
+            }
+            let mut deduped: Vec<StickerItem> = Vec::with_capacity(
+                items.len().min(MAX_CACHED_SUGGEST_ITEMS_PER_KEYWORD),
+            );
+            let mut seen = std::collections::HashSet::new();
+            for item in items {
+                if item.id == 0 || !seen.insert(item.id) {
+                    continue;
+                }
+                deduped.push(item.clone());
+                if deduped.len() >= MAX_CACHED_SUGGEST_ITEMS_PER_KEYWORD {
+                    break;
+                }
+            }
+            if deduped.is_empty() {
+                continue;
+            }
+            index.insert(
+                key,
+                StoredSuggestBucket {
+                    updated_ts: base_ts.saturating_add(offset as i64),
+                    items: deduped,
+                },
+            );
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+        while index.len() > MAX_CACHED_SUGGEST_KEYWORDS {
+            if let Some(oldest_key) = index
+                .iter()
+                .min_by_key(|(_, b)| b.updated_ts)
+                .map(|(k, _)| k.clone())
+            {
+                index.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        let json_str = serde_json::to_string(&index)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES (?1, ?2)",
+            params![STICKER_SUGGEST_INDEX_META_KEY, json_str],
         )?;
         Ok(())
     }

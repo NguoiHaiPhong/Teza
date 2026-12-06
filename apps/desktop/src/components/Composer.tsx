@@ -87,6 +87,7 @@ import {
 } from "../utils/retroEmoticons";
 import {
   extractStickerSuggestQuery,
+  matchLocalFallbackStickers,
   sharedStickerSuggestCache,
   STICKER_SUGGEST_DEBOUNCE_MS,
   STICKER_SUGGEST_LIMIT,
@@ -1881,6 +1882,9 @@ export function Composer({
     }
   }, [activeSuggestQuery, suggestDismissedFor]);
 
+  const localStickerFallbackRef = useRef({ installedStickerPacks, stickers });
+  localStickerFallbackRef.current = { installedStickerPacks, stickers };
+
   useEffect(() => {
     if (!activeSuggestQuery || activeSuggestQuery === suggestDismissedFor || !onSendSticker) {
       setSuggestedStickers([]);
@@ -1897,17 +1901,48 @@ export function Composer({
     const timer = window.setTimeout(() => {
       void bridge
         .suggestStickers(activeSuggestQuery, STICKER_SUGGEST_LIMIT)
-        .then((items) => {
-          sharedStickerSuggestCache.set(activeSuggestQuery, items);
+        .then((res) => {
+          let finalItems = res.items;
+          const degraded = res.degraded;
+          if (degraded && finalItems.length === 0) {
+            const { installedStickerPacks: packs, stickers: known } =
+              localStickerFallbackRef.current;
+            finalItems = matchLocalFallbackStickers(
+              activeSuggestQuery,
+              packs,
+              known,
+              STICKER_SUGGEST_LIMIT,
+            );
+          }
+          if (finalItems.length > 0) {
+            seedStickerDetailCache(finalItems);
+          }
+          sharedStickerSuggestCache.set(activeSuggestQuery, finalItems, Date.now(), {
+            degraded,
+          });
           if (!cancelled) {
-            setSuggestedStickers(items);
-            setSuggestedForQuery(activeSuggestQuery);
+            setSuggestedStickers(finalItems);
+            setSuggestedForQuery(finalItems.length > 0 || !degraded ? activeSuggestQuery : null);
           }
         })
         .catch(() => {
+          const { installedStickerPacks: packs, stickers: known } =
+            localStickerFallbackRef.current;
+          const fallbackItems = matchLocalFallbackStickers(
+            activeSuggestQuery,
+            packs,
+            known,
+            STICKER_SUGGEST_LIMIT,
+          );
+          if (fallbackItems.length > 0) {
+            seedStickerDetailCache(fallbackItems);
+            sharedStickerSuggestCache.set(activeSuggestQuery, fallbackItems, Date.now(), {
+              degraded: true,
+            });
+          }
           if (!cancelled) {
-            setSuggestedStickers([]);
-            setSuggestedForQuery(null);
+            setSuggestedStickers(fallbackItems);
+            setSuggestedForQuery(fallbackItems.length > 0 ? activeSuggestQuery : null);
           }
         });
     }, STICKER_SUGGEST_DEBOUNCE_MS);

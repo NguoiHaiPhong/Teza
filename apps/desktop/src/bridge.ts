@@ -140,6 +140,7 @@ import type {
   StickerItem,
   StickerPackDetailDto,
   StickerPersonalizedStateDto,
+  StickerSuggestResult,
   TextStyleSpanDto,
   ThreadDetailsDto,
   ThreadDto,
@@ -3005,14 +3006,31 @@ export const bridge = {
     }
     return invoke<StickerItem[]>("stickers_search", { keyword });
   },
-  async suggestStickers(keyword: string, limit = 16): Promise<StickerItem[]> {
+  async suggestStickers(keyword: string, limit = 16): Promise<StickerSuggestResult> {
     const trimmed = keyword.trim();
-    if (!trimmed) return [];
+    if (!trimmed) {
+      return { items: [], source: "remote", degraded: false };
+    }
     if (!isTauri()) {
       const all = await this.listStickers();
-      return all.slice(0, Math.max(1, Math.min(limit, 8)));
+      return {
+        items: all.slice(0, Math.max(1, Math.min(limit, 8))),
+        source: "remote",
+        degraded: false,
+      };
     }
-    return invoke<StickerItem[]>("stickers_suggest", { keyword: trimmed, limit });
+    const res = await invoke<StickerSuggestResult | StickerItem[]>("stickers_suggest", {
+      keyword: trimmed,
+      limit,
+    });
+    if (Array.isArray(res)) {
+      return { items: res, source: "remote", degraded: false };
+    }
+    return {
+      items: Array.isArray(res?.items) ? res.items : [],
+      source: res?.source ?? "remote",
+      degraded: Boolean(res?.degraded),
+    };
   },
   async sendSticker(threadId: string, sticker: StickerItem): Promise<MessageDto> {
     if (!isTauri()) {

@@ -13188,3 +13188,42 @@ fn scheduled_weekdays_ai_prompt_snapshot_and_api_attachment_roots_roundtrip() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sticker_suggest_index_persists_dedups_and_evicts_lru() {
+    let dir = phase3_temp_dir("sticker_suggest_index");
+    let store = MessageStore::open(&dir).unwrap();
+
+    let make_stk = |id: u64| crate::chat::messaging::StickerItem {
+        id,
+        cate_id: 100,
+        sticker_type: 7,
+        url: format!("https://api.zaloapp.com/api/emoticon/sticker/webpc?eid={id}&size=130"),
+        category: "Gợi ý".into(),
+        ..Default::default()
+    };
+
+    store
+        .upsert_cached_sticker_suggest_entries(&[
+            ("  Cảm   Ơn ".into(), vec![make_stk(10), make_stk(10), make_stk(11)]),
+            ("thanks".into(), (1..=20).map(make_stk).collect()),
+        ])
+        .unwrap();
+
+    let loaded = store.get_cached_sticker_suggest_index().unwrap();
+    assert_eq!(loaded.get("cảm ơn").map(|v| v.len()), Some(2));
+    assert_eq!(loaded.get("thanks").map(|v| v.len()), Some(12));
+
+    // Insert 70 distinct keys to verify cap at 64 keywords (LRU eviction).
+    let bulk: Vec<(String, Vec<crate::chat::messaging::StickerItem>)> = (0..70)
+        .map(|i| (format!("kw_{i:02}"), vec![make_stk(500 + i)]))
+        .collect();
+    store.upsert_cached_sticker_suggest_entries(&bulk).unwrap();
+    let after_bulk = store.get_cached_sticker_suggest_index().unwrap();
+    assert_eq!(after_bulk.len(), 64);
+    assert!(after_bulk.contains_key("kw_69"));
+    assert!(!after_bulk.contains_key("cảm ơn"));
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
