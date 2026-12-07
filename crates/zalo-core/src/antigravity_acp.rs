@@ -910,7 +910,11 @@ pub fn build_antigravity_mcp_system_context_note(
     let sys_label = match cfg.system_access_level {
         SystemAccessLevel::Safe => "S0 safe (sandboxed, native host actions auto-denied)",
         SystemAccessLevel::Supervised => {
-            "S1 supervised (sandboxed; native tool requests ask user approval in Teza)"
+            if cfg.allow_auto_file_write {
+                "S1 supervised + auto file read/write/create (prefer Teza MCP `win_find_files`/`win_list_dir`/`win_read_file`/`win_write_file` which run automatically inside allowed folders and `ai_workspace`; native host tools/PowerShell/open ask user approval in Teza)"
+            } else {
+                "S1 supervised (sandboxed; Teza MCP `win_find_files`/`win_list_dir`/`win_read_file` run automatically inside allowed folders; writes and native host tool requests ask user approval in Teza)"
+            }
         }
         SystemAccessLevel::Full => {
             "S2 full (unsandboxed, --dangerously-skip-permissions; native host tools auto-approved; allowed extra directories attached; Teza MCP T0-T3 rules & Mini App install approvals remain enforced)"
@@ -954,7 +958,11 @@ pub fn build_antigravity_isolated_system_context_note(cfg: &AiConfig) -> String 
     let sys_label = match cfg.system_access_level {
         SystemAccessLevel::Safe => "S0 safe (sandboxed, native host actions auto-denied)",
         SystemAccessLevel::Supervised => {
-            "S1 supervised (sandboxed; native tool requests ask user approval in Teza)"
+            if cfg.allow_auto_file_write {
+                "S1 supervised + auto file read/write/create (prefer Teza MCP `win_find_files`/`win_list_dir`/`win_read_file`/`win_write_file` which run automatically inside allowed folders and `ai_workspace`; native host tools/PowerShell/open ask user approval in Teza)"
+            } else {
+                "S1 supervised (sandboxed; Teza MCP `win_find_files`/`win_list_dir`/`win_read_file` run automatically inside allowed folders; writes and native host tool requests ask user approval in Teza)"
+            }
         }
         SystemAccessLevel::Full => {
             "S2 full (unsandboxed, --dangerously-skip-permissions; native host tools auto-approved; allowed extra directories attached; Teza MCP T0-T3 rules & Mini App install approvals remain enforced)"
@@ -2642,6 +2650,14 @@ pub fn compute_antigravity_fingerprint(
             "allow_miniapp_builder=1"
         } else {
             "allow_miniapp_builder=0"
+        },
+    );
+    update_hasher_field(
+        &mut hasher,
+        if cfg.allow_auto_file_write {
+            "allow_auto_file_write=1"
+        } else {
+            "allow_auto_file_write=0"
         },
     );
 

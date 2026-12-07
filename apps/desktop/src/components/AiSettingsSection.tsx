@@ -242,6 +242,7 @@ export function AiSettingsSection({
   const [obsidianVaultPath, setObsidianVaultPath] = useState("");
   const [pickingObsidianDir, setPickingObsidianDir] = useState(false);
   const [allowMiniAppBuilder, setAllowMiniAppBuilder] = useState(false);
+  const [allowAutoFileWrite, setAllowAutoFileWrite] = useState(false);
   const [allowedThreadIds, setAllowedThreadIds] = useState<string[]>([]);
   const [selectedThreadIdToAdd, setSelectedThreadIdToAdd] = useState("");
   const [manualThreadIdInput, setManualThreadIdInput] = useState("");
@@ -345,6 +346,7 @@ export function AiSettingsSection({
     setAllowedThreadIds(normalizeAllowedThreadIds(config.zeroclaw_allowed_thread_ids));
     setObsidianVaultPath((config.obsidian_vault_path ?? "").trim());
     setAllowMiniAppBuilder(Boolean(config.allow_miniapp_builder));
+    setAllowAutoFileWrite(Boolean(config.allow_auto_file_write));
 
     setSystemPrompt(config.system_prompt || DEFAULT_AI_SYSTEM_PROMPT);
     setSummaryLanguage(config.summary_language || "vi");
@@ -430,6 +432,7 @@ export function AiSettingsSection({
       systemAccessLevel: normalizeSystemAccessLevel(config.system_access_level),
       obsidianVaultPath: (config.obsidian_vault_path ?? "").trim(),
       allowMiniAppBuilder: Boolean(config.allow_miniapp_builder),
+      allowAutoFileWrite: Boolean(config.allow_auto_file_write),
       allowedRootsJson: JSON.stringify(normalizeAllowedRoots(config.zeroclaw_allowed_roots)),
       allowedThreadIdsJson: JSON.stringify(
         normalizeAllowedThreadIds(config.zeroclaw_allowed_thread_ids),
@@ -460,6 +463,7 @@ export function AiSettingsSection({
         systemAccessLevel !== hydratedBaseline.systemAccessLevel ||
         obsidianVaultPath.trim() !== hydratedBaseline.obsidianVaultPath ||
         allowMiniAppBuilder !== hydratedBaseline.allowMiniAppBuilder ||
+        allowAutoFileWrite !== hydratedBaseline.allowAutoFileWrite ||
         allowedRootInput.trim().length > 0 ||
         selectedThreadIdToAdd.trim().length > 0 ||
         manualThreadIdInput.trim().length > 0 ||
@@ -958,6 +962,7 @@ export function AiSettingsSection({
           zeroclaw_allowed_thread_ids: normalizedThreadIds,
           obsidian_vault_path: obsidianVaultPath.trim(),
           allow_miniapp_builder: allowMiniAppBuilder,
+          allow_auto_file_write: allowAutoFileWrite,
           system_prompt: systemPrompt.trim() || DEFAULT_AI_SYSTEM_PROMPT,
           summary_language: summaryLanguage || "vi",
           max_summary_messages: clampSummaryMessageCount(maxSummaryMessages),
@@ -1114,6 +1119,7 @@ export function AiSettingsSection({
         zeroclaw_allowed_thread_ids: normalizedThreadIds,
         obsidian_vault_path: obsidianVaultPath.trim(),
         allow_miniapp_builder: allowMiniAppBuilder,
+        allow_auto_file_write: allowAutoFileWrite,
         system_prompt: systemPrompt.trim() || DEFAULT_AI_SYSTEM_PROMPT,
         summary_language: summaryLanguage || "vi",
         max_summary_messages: clampSummaryMessageCount(maxSummaryMessages),
@@ -2548,6 +2554,57 @@ export function AiSettingsSection({
                     </button>
                   )}
                 </div>
+
+                {systemAccessLevel === "supervised" && (
+                  <div
+                    className="flex items-start justify-between gap-3 rounded-lg px-2.5 py-2"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: allowAutoFileWrite
+                        ? "1px solid var(--accent)"
+                        : "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-xs font-semibold">
+                        {tr(
+                          "aiPermAutoFileWriteTitle",
+                          "Tự động đọc / ghi / tạo mới tệp trong Thư mục được phép (không hỏi duyệt)",
+                        )}
+                      </div>
+                      <p
+                        className="text-[11px] leading-relaxed"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {tr(
+                          "aiPermAutoFileWriteDesc",
+                          "Cho phép AI tự do tạo mới, sửa hoặc nối tệp bên trong các thư mục được phép & ai_workspace mà không dừng chờ bấm duyệt (rất tiện cho tác vụ hẹn giờ tự động). Lệnh PowerShell và mở ứng dụng ở mức S1 vẫn hỏi duyệt.",
+                        )}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      data-testid="ai-auto-file-write-toggle"
+                      aria-checked={allowAutoFileWrite}
+                      aria-label={tr(
+                        "aiPermAutoFileWriteTitle",
+                        "Tự động đọc / ghi / tạo mới tệp trong Thư mục được phép",
+                      )}
+                      onClick={() => setAllowAutoFileWrite((prev) => !prev)}
+                      className="relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full transition"
+                      style={{
+                        background: allowAutoFileWrite ? "var(--accent)" : "var(--chip-bg)",
+                      }}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
+                          allowAutoFileWrite ? "translate-x-[18px]" : "translate-x-[3px]"
+                        }`}
+                      />
+                    </button>
+                  </div>
+                )}
 
                 {/* Read-only note showing workspace_dir & protected forbidden_paths */}
                 <div

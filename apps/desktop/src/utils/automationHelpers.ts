@@ -108,6 +108,7 @@ export interface AiConfigDto {
   zeroclaw_safe_tools?: boolean;
   teza_access_level?: TezaAccessLevel;
   system_access_level?: SystemAccessLevel;
+  allow_auto_file_write?: boolean;
   zeroclaw_allowed_roots?: string[];
   zeroclaw_allowed_thread_ids?: string[];
   obsidian_vault_path?: string;
@@ -131,6 +132,7 @@ export interface AiConfigUpdateDto {
   zeroclaw_safe_tools?: boolean;
   teza_access_level?: TezaAccessLevel;
   system_access_level?: SystemAccessLevel;
+  allow_auto_file_write?: boolean;
   zeroclaw_allowed_roots?: string[];
   zeroclaw_allowed_thread_ids?: string[];
   obsidian_vault_path?: string;

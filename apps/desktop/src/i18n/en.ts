@@ -1165,6 +1165,9 @@ export const en: Record<TranslationKey, string> = {
   aiPermHighRiskBody:
     "When AI reads Teza messages while having Full Windows (S2) or Autonomous (T3) access, untrusted instructions hidden in incoming chats could trigger unintended messages or system commands. Restrict scope below and use the red E-Stop button in AI Chat anytime to halt immediately.",
   aiPermAllowedRootsTitle: "Allowed Windows Workspace Folders",
+  aiPermAutoFileWriteTitle: "Auto-allow file read / write / create inside allowed folders",
+  aiPermAutoFileWriteDesc:
+    "Lets AI create, edit, or append files inside allowed folders and ai_workspace without prompting every time (ideal for scheduled AI automation). PowerShell and file-open actions at S1 still require approval.",
   aiPermAllowedRootsEmpty:
     "Leave empty to use safe defaults (Desktop, Documents, Downloads, and the AI workspace folder).",
   aiPermAllowedRootsPlaceholder:

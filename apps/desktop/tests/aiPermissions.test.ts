@@ -148,6 +148,7 @@ test("formatToolDisplayName maps prefixed and unprefixed MCP tools across vi, en
     "create_reminder",
     "manage_social",
     "win_list_dir",
+    "win_find_files",
     "win_read_file",
     "win_write_file",
     "win_run_powershell",

@@ -68,6 +68,7 @@ import type {
   StickerItem,
   TextStyleSpanDto,
   ThreadKind,
+  ZInstantHydratedContentDto,
 } from "../types";
 import { validateZaloGroupInviteUrl } from "../utils/qrSvg";
 import {
@@ -119,6 +120,7 @@ import {
 import {
   formatLocationCoords,
   isDoodleMessageType,
+  mergeZInstantHydratedContent,
   parseLocationCardPayload,
   parseOaListActionPayload,
   parseZInstantPayload,
@@ -1457,6 +1459,9 @@ export const MessageBubble = memo(function MessageBubble({
   const [copiedCodeIdx, setCopiedCodeIdx] = useState<number | null>(null);
   const codeCopiedTimerRef = useRef<number | null>(null);
   const hydratedPollIdsRef = useRef<Set<number>>(new Set());
+  const [hydratedZInstant, setHydratedZInstant] = useState<ZInstantHydratedContentDto | null>(null);
+  const [zInstantHydrating, setZInstantHydrating] = useState(false);
+  const [zInstantExpanded, setZInstantExpanded] = useState(false);
 
   useEffect(() => {
     setRecentReactions(loadRecentReactions());
@@ -1589,15 +1594,60 @@ export const MessageBubble = memo(function MessageBubble({
     !isRecalledTombstoneOnly && !reminderData && !pollData && !callData && !contactCardData
       ? parseOaListActionPayload(msg.attachment_name)
       : null;
-  const zInstantData =
-    !isRecalledTombstoneOnly &&
-    !reminderData &&
-    !pollData &&
-    !callData &&
-    !contactCardData &&
-    !oaListData
-      ? parseZInstantPayload(msg.attachment_name)
-      : null;
+  const zInstantData = useMemo(
+    () =>
+      !isRecalledTombstoneOnly &&
+      !reminderData &&
+      !pollData &&
+      !callData &&
+      !contactCardData &&
+      !oaListData
+        ? parseZInstantPayload(msg.attachment_name)
+        : null,
+    [
+      isRecalledTombstoneOnly,
+      reminderData,
+      pollData,
+      callData,
+      contactCardData,
+      oaListData,
+      msg.attachment_name,
+    ],
+  );
+  useEffect(() => {
+    setZInstantExpanded(false);
+    const dataUrl = zInstantData?.data_url?.trim();
+    if (!dataUrl) {
+      setHydratedZInstant(null);
+      setZInstantHydrating(false);
+      return;
+    }
+    let cancelled = false;
+    setZInstantHydrating(true);
+    void bridge
+      .fetchZInstantContent(dataUrl, zInstantData?.checksum, zInstantData?.bundle_data ?? null)
+      .then((res) => {
+        if (!cancelled) {
+          setHydratedZInstant(res);
+          setZInstantHydrating(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setZInstantHydrating(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [zInstantData?.data_url, zInstantData?.checksum, msg.msg_id]);
+  const mergedZInstantView = useMemo(
+    () =>
+      zInstantData
+        ? mergeZInstantHydratedContent(zInstantData, hydratedZInstant, t("zInstantDefaultCta"))
+        : null,
+    [zInstantData, hydratedZInstant, t],
+  );
   const locationCardData =
     !isRecalledTombstoneOnly &&
     !reminderData &&
@@ -2132,6 +2182,8 @@ export const MessageBubble = memo(function MessageBubble({
       } else {
         textToCopy = formatTezaAppPreview(msg.text);
       }
+    } else if (mergedZInstantView?.copyText) {
+      textToCopy = mergedZInstantView.copyText;
     }
     void copyTextReliable(textToCopy).catch((err) => onCopyError?.(err));
     setMenuPos(null);
@@ -4634,120 +4686,206 @@ export const MessageBubble = memo(function MessageBubble({
               );
             })()}
           </div>
-        ) : zInstantData ? (
-          <div
-            data-testid="zinstant-card"
-            onDoubleClick={(e) => e.stopPropagation()}
-            className="my-0.5 w-[300px] max-w-full overflow-hidden rounded-xl shadow-xs"
-            style={{
-              background: msg.is_outgoing ? "rgba(0,0,0,0.18)" : "var(--bg-surface)",
-              border: "1px solid var(--border-subtle)",
-            }}
-          >
-            {zInstantData.thumb && (
-              <div className="overflow-hidden border-b" style={{ borderColor: "var(--border-subtle)" }}>
-                <RelayImage
-                  src={zInstantData.thumb}
-                  threadId={msg.thread_id}
-                  msgId={msg.msg_id}
-                  alt={zInstantData.title || t("zInstantCardBadge")}
-                  referrerPolicy="no-referrer"
-                  className="max-h-36 w-full object-cover"
-                  loading="lazy"
-                />
-              </div>
-            )}
-            <div className="px-3 py-2.5">
-              <div className="flex items-start gap-2.5">
-                {zInstantData.icon ? (
-                  <RelayImage
-                    src={zInstantData.icon}
-                    threadId={msg.thread_id}
-                    msgId={msg.msg_id}
-                    alt={zInstantData.title || t("zInstantCardBadge")}
-                    referrerPolicy="no-referrer"
-                    className="mt-0.5 h-8 w-8 shrink-0 rounded-lg object-cover"
-                    loading="lazy"
-                  />
-                ) : (
-                  <span
-                    className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
-                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                  >
-                    <Bell className="h-3.5 w-3.5" />
-                  </span>
-                )}
-                <div className="min-w-0 flex-1">
+        ) : zInstantData && mergedZInstantView ? (
+          (() => {
+            const fullBody = mergedZInstantView.paragraphs.join("\n\n");
+            const isLongBody = fullBody.length > 520;
+            const visibleBody =
+              isLongBody && !zInstantExpanded ? `${fullBody.slice(0, 520).trimEnd()}…` : fullBody;
+            const hasManyRows = mergedZInstantView.rows.length > 8;
+            const visibleRows =
+              hasManyRows && !zInstantExpanded
+                ? mergedZInstantView.rows.slice(0, 8)
+                : mergedZInstantView.rows;
+            const hasExpandable = isLongBody || hasManyRows;
+            const isRichWide =
+              fullBody.length > 180 ||
+              mergedZInstantView.rows.length > 0 ||
+              mergedZInstantView.bannerImages.length > 0;
+
+            return (
+              <div
+                data-testid="zinstant-card"
+                onDoubleClick={(e) => e.stopPropagation()}
+                className={`my-0.5 ${isRichWide ? "w-[356px]" : "w-[300px]"} max-w-full overflow-hidden rounded-xl shadow-xs`}
+                style={{
+                  background: msg.is_outgoing ? "rgba(0,0,0,0.18)" : "var(--bg-surface)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                {mergedZInstantView.bannerImages.length > 0 && (
                   <div
-                    className="text-[10.5px] font-semibold uppercase tracking-wide"
-                    style={{ color: "var(--accent)" }}
+                    className="overflow-hidden border-b"
+                    style={{ borderColor: "var(--border-subtle)" }}
                   >
-                    {t("zInstantCardBadge")}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!selectMode) {
+                          onOpenImage(
+                            mergedZInstantView.bannerImages[0],
+                            mergedZInstantView.title || t("zInstantCardBadge"),
+                          );
+                        }
+                      }}
+                      className="block w-full cursor-pointer overflow-hidden"
+                    >
+                      <RelayImage
+                        src={mergedZInstantView.bannerImages[0]}
+                        threadId={msg.thread_id}
+                        msgId={msg.msg_id}
+                        alt={mergedZInstantView.title || t("zInstantCardBadge")}
+                        referrerPolicy="no-referrer"
+                        className="max-h-44 w-full object-cover transition hover:brightness-95"
+                        loading="lazy"
+                      />
+                    </button>
                   </div>
-                  {zInstantData.title && (
-                    <div className="mt-0.5 text-[13.5px] font-semibold leading-snug">
-                      {zInstantData.title}
+                )}
+                <div className="px-3 py-2.5">
+                  <div className="flex items-start gap-2.5">
+                    {zInstantData.icon ? (
+                      <RelayImage
+                        src={zInstantData.icon}
+                        threadId={msg.thread_id}
+                        msgId={msg.msg_id}
+                        alt={mergedZInstantView.title || t("zInstantCardBadge")}
+                        referrerPolicy="no-referrer"
+                        className="mt-0.5 h-8 w-8 shrink-0 rounded-lg object-cover"
+                        loading="lazy"
+                      />
+                    ) : (
+                      <span
+                        className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
+                        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                      >
+                        <Bell className="h-3.5 w-3.5" />
+                      </span>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className="text-[10.5px] font-semibold uppercase tracking-wide"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        {t("zInstantCardBadge")}
+                      </div>
+                      {mergedZInstantView.title && (
+                        <div className="mt-0.5 text-[13.5px] font-semibold leading-snug break-words">
+                          {mergedZInstantView.title}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  {visibleBody && (
+                    <div
+                      className="mt-2 whitespace-pre-wrap break-words text-[12.5px] leading-[1.48]"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {visibleBody}
+                    </div>
+                  )}
+                  {visibleRows.length > 0 && (
+                    <div
+                      className="mt-2.5 divide-y rounded-lg border text-[12px]"
+                      style={{
+                        borderColor: "var(--border-subtle)",
+                        background: "var(--quote-bg)",
+                      }}
+                    >
+                      {visibleRows.map((row, idx) => (
+                        <div
+                          key={`zi-row-${idx}`}
+                          className="flex items-start justify-between gap-3 px-2.5 py-1.5"
+                          style={{ borderColor: "var(--border-subtle)" }}
+                        >
+                          <span
+                            className="shrink-0 max-w-[44%] font-medium break-words"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {row.label}
+                          </span>
+                          <span className="min-w-0 flex-1 text-right font-semibold break-words">
+                            {row.value}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {hasExpandable && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setZInstantExpanded((prev) => !prev);
+                      }}
+                      className="mt-2 inline-flex items-center gap-1 text-[12px] font-semibold transition hover:opacity-80"
+                      style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
+                    >
+                      {zInstantExpanded
+                        ? lang === "en"
+                          ? "Show less"
+                          : lang === "ko"
+                            ? "접기"
+                            : "Thu gọn"
+                        : lang === "en"
+                          ? "Read full content"
+                          : lang === "ko"
+                            ? "전체 보기"
+                            : "Xem đầy đủ"}
+                    </button>
+                  )}
+                  {zInstantHydrating && (
+                    <div
+                      className="mt-2 flex items-center gap-1.5 text-[11px]"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                      <span>
+                        {lang === "en"
+                          ? "Loading full details..."
+                          : lang === "ko"
+                            ? "상세 내용 불러오는 중..."
+                            : "Đang tải đầy đủ nội dung..."}
+                      </span>
                     </div>
                   )}
                 </div>
+                {mergedZInstantView.actions.length > 0 && (
+                  <div
+                    className="divide-y border-t"
+                    style={{ borderColor: "var(--border-subtle)" }}
+                  >
+                    {mergedZInstantView.actions.map((act, idx) => {
+                      const clickable = Boolean(act.href && !selectMode);
+                      return (
+                        <button
+                          key={`zinstant-btn-${idx}`}
+                          type="button"
+                          disabled={!clickable}
+                          onClick={(e) => {
+                            if (!clickable) return;
+                            e.stopPropagation();
+                            handleOpenExternalLink(act.href);
+                          }}
+                          className={`flex w-full items-center justify-center gap-1.5 px-3 py-2 text-[12.5px] font-semibold transition ${
+                            clickable ? "hover-menu cursor-pointer" : "cursor-default opacity-50"
+                          }`}
+                          style={{
+                            color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
+                            borderColor: "var(--border-subtle)",
+                          }}
+                        >
+                          <span className="truncate">{act.title}</span>
+                          {clickable && <ExternalLink className="h-3.5 w-3.5 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-              {zInstantData.message && (
-                <div
-                  className="mt-2 whitespace-pre-wrap break-words text-[12.5px] leading-[1.42]"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  {zInstantData.message}
-                </div>
-              )}
-            </div>
-            {(() => {
-              const allActions: Array<{ title: string; href: string }> = [
-                ...zInstantData.buttons.map((b) => ({ title: b.title, href: b.href })),
-              ];
-              if (
-                zInstantData.href &&
-                !allActions.some((a) => a.href === zInstantData.href)
-              ) {
-                allActions.unshift({
-                  title: zInstantData.cta || t("zInstantDefaultCta"),
-                  href: zInstantData.href,
-                });
-              }
-              if (allActions.length === 0) return null;
-              return (
-                <div
-                  className="divide-y border-t"
-                  style={{ borderColor: "var(--border-subtle)" }}
-                >
-                  {allActions.map((act, idx) => {
-                    const clickable = Boolean(act.href && !selectMode);
-                    return (
-                      <button
-                        key={`zinstant-btn-${idx}`}
-                        type="button"
-                        disabled={!clickable}
-                        onClick={(e) => {
-                          if (!clickable) return;
-                          e.stopPropagation();
-                          handleOpenExternalLink(act.href);
-                        }}
-                        className={`flex w-full items-center justify-center gap-1.5 px-3 py-2 text-[12.5px] font-semibold transition ${
-                          clickable ? "hover-menu cursor-pointer" : "cursor-default opacity-50"
-                        }`}
-                        style={{
-                          color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
-                          borderColor: "var(--border-subtle)",
-                        }}
-                      >
-                        <span className="truncate">{act.title}</span>
-                        {clickable && <ExternalLink className="h-3.5 w-3.5 shrink-0" />}
-                      </button>
-                    );
-                  })}
-                </div>
-              );
-            })()}
-          </div>
+            );
+          })()
         ) : locationCardData ? (
           <div
             data-testid="location-card"

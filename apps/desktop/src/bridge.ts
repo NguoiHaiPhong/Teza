@@ -36,6 +36,7 @@ import type {
   BatchSaveFileItemInput,
   BatchSaveFilesResultDto,
   BlockedUserDto,
+  ZInstantHydratedContentDto,
   BoardListDto,
   BoardTopicItemDto,
   BoardUpdatedEvent,
@@ -329,6 +330,7 @@ let DEMO_AI_CONFIG: AiConfigDto = {
   zeroclaw_allowed_roots: [],
   zeroclaw_allowed_thread_ids: [],
   allow_miniapp_builder: false,
+  allow_auto_file_write: false,
   antigravity_path: DEFAULT_ANTIGRAVITY_PATH,
   antigravity_effort: "",
   system_prompt: DEFAULT_AI_SYSTEM_PROMPT,
@@ -1803,6 +1805,11 @@ function touchDemoThread(threadId: string, preview: string, ts: number) {
   }
 }
 
+const ZINSTANT_HYDRATE_CACHE = new Map<
+  string,
+  Promise<ZInstantHydratedContentDto | null>
+>();
+
 export const bridge = {
   async appBootstrapSnapshot(
     initialThreadsLimit = 60,
@@ -3006,6 +3013,35 @@ export const bridge = {
     }
     const normalized = trimmed.replace(/\\\//g, "/").replace(/^\/\//, "https://");
     return invoke<string>("fetch_image_data_url", { url: normalized });
+  },
+  async fetchZInstantContent(
+    dataUrl: string,
+    checksum?: string,
+    bundleData?: Record<string, unknown> | null,
+  ): Promise<ZInstantHydratedContentDto | null> {
+    const trimmed = (dataUrl || "").trim();
+    if (!trimmed || !isTauri()) {
+      return null;
+    }
+    const cacheKey = `${trimmed}|${checksum || ""}|${bundleData ? JSON.stringify(bundleData) : ""}`;
+    const existing = ZINSTANT_HYDRATE_CACHE.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
+    const pending = invoke<ZInstantHydratedContentDto>("fetch_zinstant_content", {
+      dataUrl: trimmed,
+      checksum: checksum || null,
+      bundleData: bundleData ?? null,
+    }).catch(() => {
+      ZINSTANT_HYDRATE_CACHE.delete(cacheKey);
+      return null;
+    });
+    if (ZINSTANT_HYDRATE_CACHE.size > 200) {
+      const oldest = ZINSTANT_HYDRATE_CACHE.keys().next().value;
+      if (oldest) ZINSTANT_HYDRATE_CACHE.delete(oldest);
+    }
+    ZINSTANT_HYDRATE_CACHE.set(cacheKey, pending);
+    return pending;
   },
   async togglePinMessage(
     threadId: string,
@@ -5528,6 +5564,9 @@ export const bridge = {
       if (typeof update.allow_miniapp_builder === "boolean") {
         next.allow_miniapp_builder = update.allow_miniapp_builder;
       }
+      if (typeof update.allow_auto_file_write === "boolean") {
+        next.allow_auto_file_write = update.allow_auto_file_write;
+      }
       if (typeof update.system_prompt === "string") {
         next.system_prompt = update.system_prompt;
       }
@@ -6012,7 +6051,7 @@ export const bridge = {
       const sysLevel = DEMO_AI_CONFIG.system_access_level ?? "safe";
       const tezaCount =
         tezaLevel === "read_only" ? 10 : tezaLevel === "supervised" || tezaLevel === "autonomous" ? 21 : 0;
-      const sysCount = sysLevel === "supervised" || sysLevel === "full" ? 5 : 0;
+      const sysCount = sysLevel === "supervised" || sysLevel === "full" ? 6 : 0;
       const obsidianCount = (DEMO_AI_CONFIG.obsidian_vault_path ?? "").trim() ? 4 : 0;
       const miniAppCount = DEMO_AI_CONFIG.allow_miniapp_builder ? 8 : 0;
       const totalTools = tezaCount + sysCount + obsidianCount + miniAppCount;

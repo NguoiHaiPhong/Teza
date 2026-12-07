@@ -1165,6 +1165,9 @@ export const ko: Record<TranslationKey, string> = {
   aiPermHighRiskBody:
     "AI가 Teza 대화를 읽으면서 Windows 전체 권한(S2) 또는 자동 실행(T3)을 가지면, 외부 메시지에 숨겨진 지시로 원치 않는 전송이나 시스템 명령이 실행될 수 있습니다. 아래에서 허용 범위를 제한하고 필요 시 AI 채팅의 빨간 E-Stop 버튼으로 즉시 중지하세요.",
   aiPermAllowedRootsTitle: "허용된 Windows 작업 폴더",
+  aiPermAutoFileWriteTitle: "허용 폴더 내 파일 읽기 / 쓰기 / 생성 자동 허용",
+  aiPermAutoFileWriteDesc:
+    "허용된 폴더 및 ai_workspace 내에서 매번 승인 없이 AI가 파일을 생성·수정할 수 있도록 합니다(예약 자동화에 유용). S1의 PowerShell 및 파일 열기는 계속 승인을 요청합니다.",
   aiPermAllowedRootsEmpty:
     "비워 두면 안전한 기본 폴더(바탕 화면, 문서, 다운로드 및 AI 작업 폴더)가 사용됩니다.",
   aiPermAllowedRootsPlaceholder:

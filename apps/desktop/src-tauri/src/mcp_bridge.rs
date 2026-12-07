@@ -130,8 +130,9 @@ const TEZA_CONTROL_TOOLS: [&str; 11] = [
     "manage_social",
 ];
 
-const SYSTEM_TOOLS: [&str; 5] = [
+const SYSTEM_TOOLS: [&str; 6] = [
     "win_list_dir",
+    "win_find_files",
     "win_read_file",
     "win_write_file",
     "win_run_powershell",
@@ -1584,6 +1585,22 @@ fn build_tool_schema(name: &str) -> Value {
                 "required": ["path"]
             }),
         ),
+        "win_find_files" => (
+            "Recursively search files inside an allowed Windows folder by keyword, extension, or recent modification time, sorted newest-first by default.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Root allowed folder to search inside" },
+                    "name_contains": { "type": "string", "description": "Optional case/accent-insensitive substring filter on filename or relative path" },
+                    "extensions": { "type": "array", "items": { "type": "string" }, "description": "Optional list of file extensions (e.g. ['xlsx', 'pdf', 'docx'])" },
+                    "max_depth": { "type": "integer", "minimum": 0, "maximum": 12, "description": "Max folder depth (default 5)" },
+                    "modified_within_hours": { "type": "number", "minimum": 0, "description": "Optional filter keeping only files modified within the last N hours" },
+                    "sort_by": { "type": "string", "enum": ["newest", "oldest", "largest", "name"], "description": "Sort order (default 'newest')" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Max matching files to return (default 20)" }
+                },
+                "required": ["path"]
+            }),
+        ),
         "win_read_file" => (
             "Read UTF-8 text content from an allowed Windows file (up to 512 KiB).",
             json!({
@@ -2987,6 +3004,7 @@ async fn execute_mcp_tool_call(tool_name: &str, args: Value, ctx: &McpServerCont
 
         // ---- Windows & Office System Tools (S1+) ----
         "win_list_dir" => wrap_auto(tool_win_list_dir(&args, &cfg, ctx).await, "Liệt kê thư mục"),
+        "win_find_files" => wrap_auto(tool_win_find_files(&args, &cfg, ctx).await, "Tìm tệp Windows"),
         "win_read_file" => wrap_auto(tool_win_read_file(&args, &cfg, ctx).await, "Đọc tệp Windows"),
         "win_write_file" => tool_win_write_file(&args, &cfg, &session_id, ctx).await,
         "win_run_powershell" => tool_win_run_powershell(&args, &cfg, &session_id, ctx).await,
@@ -5544,6 +5562,237 @@ async fn tool_win_list_dir(
     ))
 }
 
+async fn tool_win_find_files(
+    args: &Value,
+    cfg: &AiConfig,
+    ctx: &McpServerContext,
+) -> Result<(String, Value), String> {
+    const MAX_SCAN_ENTRIES: usize = 15_000;
+
+    let raw_path = req_str(args, "path")?;
+    let name_contains = opt_str(args, "name_contains")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(strip_vi_accents)
+        .unwrap_or_default();
+    let extensions: Vec<String> = args
+        .get("extensions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let max_depth = opt_usize(args, "max_depth").unwrap_or(5).min(12);
+    let limit = opt_usize(args, "limit").unwrap_or(20).clamp(1, 200);
+    let sort_by = opt_str(args, "sort_by")
+        .unwrap_or("newest")
+        .trim()
+        .to_ascii_lowercase();
+    let min_modified_ts: Option<i64> = args
+        .get("modified_within_hours")
+        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
+        .filter(|h| h.is_finite() && *h >= 0.0)
+        .map(|hours| {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let window_ms = (hours * 3_600_000.0).round() as i64;
+            now_ms.saturating_sub(window_ms)
+        });
+
+    let resolved = validate_win_path(
+        &raw_path,
+        cfg.system_access_level,
+        cfg,
+        &ctx.workspace_dir,
+        &ctx.paths.root,
+        true,
+    )?;
+    if !resolved.is_dir() {
+        return Err(format!("Không phải thư mục: {}", resolved.display()));
+    }
+
+    let ws = ctx.workspace_dir.clone();
+    let root = ctx.paths.root.clone();
+    let dir_clone = resolved.clone();
+    let sort_by_clone = sort_by.clone();
+
+    let (files, total_matched, scanned_entries, scan_truncated) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, usize, usize, bool), String> {
+            struct FoundFile {
+                name: String,
+                path: String,
+                relative_path: String,
+                extension: String,
+                size_bytes: u64,
+                modified_ts: i64,
+            }
+
+            let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+            queue.push_back((dir_clone.clone(), 0));
+            let mut matched: Vec<FoundFile> = Vec::new();
+            let mut scanned: usize = 0;
+            let mut truncated = false;
+
+            while let Some((cur_dir, depth)) = queue.pop_front() {
+                if scanned >= MAX_SCAN_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+                let Ok(rd) = std::fs::read_dir(&cur_dir) else {
+                    continue;
+                };
+                for entry_res in rd {
+                    if scanned >= MAX_SCAN_ENTRIES {
+                        truncated = true;
+                        break;
+                    }
+                    let Ok(entry) = entry_res else {
+                        continue;
+                    };
+                    scanned += 1;
+                    let entry_path = entry.path();
+                    let Ok(sym_meta) = std::fs::symlink_metadata(&entry_path) else {
+                        continue;
+                    };
+                    if sym_meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    if let Ok(entry_res_path) = resolve_path_safely(&entry_path) {
+                        if is_path_forbidden(&entry_res_path, &ws, &root) {
+                            continue;
+                        }
+                    }
+
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if sym_meta.is_dir() {
+                        if depth < max_depth {
+                            let lower_dir = name.to_ascii_lowercase();
+                            if !matches!(
+                                lower_dir.as_str(),
+                                ".git" | "node_modules" | "$recycle.bin" | "system volume information"
+                            ) {
+                                queue.push_back((entry_path, depth + 1));
+                            }
+                        }
+                        continue;
+                    }
+                    if !sym_meta.is_file() {
+                        continue;
+                    }
+
+                    let ext = entry_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if !extensions.is_empty() && !extensions.iter().any(|wanted| wanted == &ext) {
+                        continue;
+                    }
+
+                    let rel = entry_path
+                        .strip_prefix(&dir_clone)
+                        .unwrap_or(&entry_path)
+                        .to_string_lossy()
+                        .into_owned();
+                    if !name_contains.is_empty() {
+                        let hay = strip_vi_accents(&rel);
+                        if !hay.contains(&name_contains) {
+                            continue;
+                        }
+                    }
+
+                    let modified_ts = sym_meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    if let Some(min_ts) = min_modified_ts {
+                        if modified_ts < min_ts {
+                            continue;
+                        }
+                    }
+
+                    matched.push(FoundFile {
+                        name,
+                        path: file_dialog::normalize_os_display_path(&entry_path)
+                            .to_string_lossy()
+                            .into_owned(),
+                        relative_path: rel,
+                        extension: ext,
+                        size_bytes: sym_meta.len(),
+                        modified_ts,
+                    });
+                }
+            }
+
+            match sort_by_clone.as_str() {
+                "oldest" => matched.sort_by(|a, b| {
+                    a.modified_ts
+                        .cmp(&b.modified_ts)
+                        .then_with(|| a.relative_path.cmp(&b.relative_path))
+                }),
+                "largest" => matched.sort_by(|a, b| {
+                    b.size_bytes
+                        .cmp(&a.size_bytes)
+                        .then_with(|| b.modified_ts.cmp(&a.modified_ts))
+                }),
+                "name" => matched.sort_by(|a, b| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                        .then_with(|| b.modified_ts.cmp(&a.modified_ts))
+                }),
+                _ => matched.sort_by(|a, b| {
+                    b.modified_ts
+                        .cmp(&a.modified_ts)
+                        .then_with(|| a.relative_path.cmp(&b.relative_path))
+                }),
+            }
+
+            let total = matched.len();
+            let items: Vec<Value> = matched
+                .into_iter()
+                .take(limit)
+                .map(|f| {
+                    json!({
+                        "name": f.name,
+                        "path": f.path,
+                        "relative_path": f.relative_path,
+                        "extension": f.extension,
+                        "size_bytes": f.size_bytes,
+                        "modified_ts": f.modified_ts,
+                    })
+                })
+                .collect();
+            Ok((items, total, scanned, truncated))
+        })
+        .await
+        .map_err(|e| format!("Lỗi tác vụ tìm tệp: {e}"))??;
+
+    let display = file_dialog::normalize_os_display_path(&resolved)
+        .to_string_lossy()
+        .into_owned();
+    Ok((
+        format!("Tìm thấy {total_matched} tệp phù hợp trong {display} (trả về {})", files.len()),
+        json!({
+            "path": display,
+            "total_matched": total_matched,
+            "returned_count": files.len(),
+            "scanned_entries": scanned_entries,
+            "truncated": scan_truncated || total_matched > files.len(),
+            "sort_by": sort_by,
+            "files": files,
+        }),
+    ))
+}
+
 async fn tool_win_read_file(
     args: &Value,
     cfg: &AiConfig,
@@ -5646,7 +5895,8 @@ async fn tool_win_write_file(
         .into_owned();
     let mode = if append { "append" } else { "overwrite" };
     let summary = format!("Ghi tệp ({mode}): {display_path} ({} bytes)", content.len());
-    let need_approval = cfg.system_access_level == SystemAccessLevel::Supervised;
+    let need_approval =
+        cfg.system_access_level == SystemAccessLevel::Supervised && !cfg.allow_auto_file_write;
 
     let decision = maybe_require_approval(
         ctx,
@@ -7770,9 +8020,9 @@ mod tests {
             (TezaAccessLevel::ReadOnly, SystemAccessLevel::Safe, 10),
             (TezaAccessLevel::Supervised, SystemAccessLevel::Safe, 21),
             (TezaAccessLevel::Autonomous, SystemAccessLevel::Safe, 21),
-            (TezaAccessLevel::Isolated, SystemAccessLevel::Supervised, 5),
-            (TezaAccessLevel::Supervised, SystemAccessLevel::Supervised, 26),
-            (TezaAccessLevel::Autonomous, SystemAccessLevel::Full, 26),
+            (TezaAccessLevel::Isolated, SystemAccessLevel::Supervised, 6),
+            (TezaAccessLevel::Supervised, SystemAccessLevel::Supervised, 27),
+            (TezaAccessLevel::Autonomous, SystemAccessLevel::Full, 27),
         ];
 
         for (teza, sys, expected) in cases {
@@ -9982,6 +10232,92 @@ mod tests {
         assert_eq!(fork_grp_json["manifest_id"], "vn.teza.ai-test-app");
         assert_eq!(fork_grp_json["manifest_version"], "1.0.1");
         assert_eq!(fork_grp_json["manifest_id_rewritten"], false);
+
+        bridge.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn win_find_files_searches_recursively_and_allow_auto_file_write_works_at_s1() {
+        let cfg = AiConfig {
+            system_access_level: SystemAccessLevel::Supervised,
+            allow_auto_file_write: true,
+            ..AiConfig::default()
+        };
+        let (root, bridge, addr, _, _, events) = spawn_test_bridge("find-and-autowrite", cfg).await;
+        let token = bridge.bearer_token_for_test().to_string();
+        let ws = managed_ai_workspace_dir(&root);
+        let sub = ws.join("reports").join("2026");
+        std::fs::create_dir_all(&sub).unwrap();
+        let old_report = sub.join("bao_cao_cu.xlsx");
+        let new_report = sub.join("Báo_cáo_mới_nhất.xlsx");
+        let note_txt = ws.join("notes.txt");
+        std::fs::write(&old_report, b"old").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(&new_report, b"newest-report-bytes").unwrap();
+        std::fs::write(&note_txt, b"plain").unwrap();
+
+        // 1. win_find_files filters recursively by Vietnamese accent-insensitive keyword + extension and sorts newest-first
+        let (st, resp) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "win_find_files",
+                    "arguments": {
+                        "path": ws.to_string_lossy(),
+                        "name_contains": "bao_cao",
+                        "extensions": [".xlsx"],
+                        "sort_by": "newest"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(resp["result"].get("isError").is_none());
+        let found: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(found["total_matched"], 2);
+        let files = found["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["name"], "Báo_cáo_mới_nhất.xlsx");
+        assert_eq!(files[1]["name"], "bao_cao_cu.xlsx");
+
+        // 2. With allow_auto_file_write=true at S1, win_write_file creates a new file without interactive approval
+        let created_path = ws.join("auto_created").join("summary.md");
+        let (st2, resp2) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "win_write_file",
+                    "arguments": {
+                        "path": created_path.to_string_lossy(),
+                        "content": "# Auto Summary\nOK"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st2, 200);
+        assert!(resp2["result"].get("isError").is_none());
+        assert_eq!(
+            std::fs::read_to_string(&created_path).unwrap(),
+            "# Auto Summary\nOK"
+        );
+        // Zero interactive approval events emitted
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(ev, _)| ev == "core://ai-tool-approval"));
 
         bridge.stop().await;
         let _ = std::fs::remove_dir_all(&root);

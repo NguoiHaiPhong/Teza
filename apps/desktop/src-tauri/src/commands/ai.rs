@@ -239,6 +239,7 @@ pub(crate) async fn ai_update_config(
     }
     let permissions_changed = prev.teza_access_level != staged.teza_access_level
         || prev.system_access_level != staged.system_access_level
+        || prev.allow_auto_file_write != staged.allow_auto_file_write
         || prev.zeroclaw_allowed_roots != staged.zeroclaw_allowed_roots
         || prev.zeroclaw_allowed_thread_ids != staged.zeroclaw_allowed_thread_ids
         || prev.obsidian_vault_path != staged.obsidian_vault_path

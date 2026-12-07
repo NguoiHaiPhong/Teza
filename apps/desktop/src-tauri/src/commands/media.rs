@@ -1271,6 +1271,61 @@ pub(crate) async fn fetch_image_data_url(
     Ok(data_url)
 }
 
+const MAX_ZINSTANT_REMOTE_FETCH_BYTES: usize = 512 * 1024;
+const ZINSTANT_CACHE_DIR: &str = "zinstant_cache";
+
+#[tauri::command]
+pub(crate) async fn fetch_zinstant_content(
+    state: State<'_, AppState>,
+    data_url: String,
+    checksum: Option<String>,
+    bundle_data: Option<serde_json::Value>,
+) -> Result<zalo_core::chat::parser::ZInstantHydratedContent, String> {
+    let clean_url = zalo_core::chat::parser::sanitize_zinstant_data_url(&data_url);
+    if clean_url.is_empty() {
+        return Err("URL nội dung ZInstant không hợp lệ hoặc không thuộc máy chủ Zalo chính thức".into());
+    }
+    let clean_checksum = checksum.unwrap_or_default();
+    let bundle_json = bundle_data
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok())
+        .unwrap_or_default();
+
+    let cache_key = MediaVault::sha256_url(&format!(
+        "zinstant-v1|{clean_url}|{}|{bundle_json}",
+        clean_checksum.trim()
+    ));
+
+    let cache_dir = state.paths.root.join(ZINSTANT_CACHE_DIR);
+    let cache_file = cache_dir.join(format!("{cache_key}.json"));
+    if let Ok(cached_bytes) = tokio::fs::read(&cache_file).await {
+        if let Ok(parsed) =
+            serde_json::from_slice::<zalo_core::chat::parser::ZInstantHydratedContent>(&cached_bytes)
+        {
+            return Ok(parsed);
+        }
+    }
+
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    let (bytes, _mime) = sess_snapshot
+        .download_media_bytes(&clean_url, MAX_ZINSTANT_REMOTE_FETCH_BYTES)
+        .await
+        .map_err(|e| format!("Không tải được nội dung chi tiết thông báo: {e}"))?;
+
+    let hydrated =
+        zalo_core::chat::parser::parse_zinstant_remote_document(&bytes, bundle_data.as_ref())?;
+
+    if let Ok(serialized) = serde_json::to_vec(&hydrated) {
+        let _ = zalo_core::data_dir::ensure_private_dir(&cache_dir);
+        let _ = zalo_core::data_dir::write_private_atomic(&cache_file, &serialized);
+    }
+
+    Ok(hydrated)
+}
+
 pub(crate) const MAX_ATTACHMENT_IMAGE_DATA_URL_BYTES: u64 = 25 * 1024 * 1024;
 
 pub(crate) fn read_raster_image_file_as_data_url(path: &Path) -> Result<String, String> {

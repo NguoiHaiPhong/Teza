@@ -429,6 +429,7 @@ pub struct AiConfig {
     pub zeroclaw_allowed_thread_ids: Vec<String>,
     pub obsidian_vault_path: String,
     pub allow_miniapp_builder: bool,
+    pub allow_auto_file_write: bool,
     pub system_prompt: String,
     pub summary_language: String,
     pub max_summary_messages: usize,
@@ -464,6 +465,7 @@ impl fmt::Debug for AiConfig {
             )
             .field("obsidian_vault_path", &self.obsidian_vault_path)
             .field("allow_miniapp_builder", &self.allow_miniapp_builder)
+            .field("allow_auto_file_write", &self.allow_auto_file_write)
             .field("system_prompt", &self.system_prompt)
             .field("summary_language", &self.summary_language)
             .field("max_summary_messages", &self.max_summary_messages)
@@ -491,6 +493,7 @@ impl Default for AiConfig {
             zeroclaw_allowed_thread_ids: Vec::new(),
             obsidian_vault_path: String::new(),
             allow_miniapp_builder: false,
+            allow_auto_file_write: false,
             system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
             summary_language: DEFAULT_SUMMARY_LANGUAGE.into(),
             max_summary_messages: DEFAULT_MAX_SUMMARY_MESSAGES,
@@ -523,6 +526,8 @@ pub struct AiConfigPublic {
     pub obsidian_vault_path: String,
     #[serde(default)]
     pub allow_miniapp_builder: bool,
+    #[serde(default)]
+    pub allow_auto_file_write: bool,
     pub system_prompt: String,
     pub summary_language: String,
     pub max_summary_messages: usize,
@@ -560,6 +565,8 @@ pub struct AiConfigUpdate {
     pub obsidian_vault_path: Option<String>,
     #[serde(default)]
     pub allow_miniapp_builder: Option<bool>,
+    #[serde(default)]
+    pub allow_auto_file_write: Option<bool>,
     pub system_prompt: Option<String>,
     pub summary_language: Option<String>,
     pub max_summary_messages: Option<usize>,
@@ -599,6 +606,7 @@ impl fmt::Debug for AiConfigUpdate {
             )
             .field("obsidian_vault_path", &self.obsidian_vault_path)
             .field("allow_miniapp_builder", &self.allow_miniapp_builder)
+            .field("allow_auto_file_write", &self.allow_auto_file_write)
             .field("system_prompt", &self.system_prompt)
             .field("summary_language", &self.summary_language)
             .field("max_summary_messages", &self.max_summary_messages)
@@ -782,6 +790,8 @@ struct SealedAiConfigFile {
     obsidian_vault_path: String,
     #[serde(default)]
     allow_miniapp_builder: bool,
+    #[serde(default)]
+    allow_auto_file_write: bool,
     #[serde(default = "default_system_prompt")]
     system_prompt: String,
     #[serde(default = "default_summary_language")]
@@ -1359,6 +1369,11 @@ impl AiConfig {
             } else {
                 file.allow_miniapp_builder
             },
+            allow_auto_file_write: if is_legacy_backend {
+                false
+            } else {
+                file.allow_auto_file_write
+            },
             system_prompt: sanitize_system_prompt(&file.system_prompt),
             summary_language: sanitize_summary_language(&file.summary_language),
             max_summary_messages: clamp_max_summary_messages(file.max_summary_messages),
@@ -1389,6 +1404,7 @@ impl AiConfig {
             ),
             obsidian_vault_path: sanitize_obsidian_vault_path(&self.obsidian_vault_path),
             allow_miniapp_builder: self.allow_miniapp_builder,
+            allow_auto_file_write: self.allow_auto_file_write,
             system_prompt: sanitize_system_prompt(&self.system_prompt),
             summary_language: sanitize_summary_language(&self.summary_language),
             max_summary_messages: clamp_max_summary_messages(self.max_summary_messages),
@@ -1492,6 +1508,9 @@ impl AiConfig {
         if let Some(allow_builder) = upd.allow_miniapp_builder {
             next.allow_miniapp_builder = allow_builder;
         }
+        if let Some(allow_auto_write) = upd.allow_auto_file_write {
+            next.allow_auto_file_write = allow_auto_write;
+        }
         if let Some(prompt) = upd.system_prompt {
             next.system_prompt = sanitize_system_prompt(&prompt);
         }
@@ -1562,6 +1581,7 @@ impl AiConfig {
             ),
             obsidian_vault_path: sanitize_obsidian_vault_path(&self.obsidian_vault_path),
             allow_miniapp_builder: self.allow_miniapp_builder,
+            allow_auto_file_write: self.allow_auto_file_write,
             system_prompt: self.system_prompt.clone(),
             summary_language: self.summary_language.clone(),
             max_summary_messages: self.max_summary_messages,
@@ -4279,7 +4299,11 @@ pub fn build_zeroclaw_mcp_system_context_note(
     let sys_label = match cfg.system_access_level {
         SystemAccessLevel::Safe => "S0 safe (no local shell or host file writes)",
         SystemAccessLevel::Supervised => {
-            "S1 supervised (Windows/PowerShell/file tools via Teza MCP; writes/PowerShell/open wait for user approval)"
+            if cfg.allow_auto_file_write {
+                "S1 supervised + auto file read/write/create (`win_find_files`/`win_list_dir`/`win_read_file`/`win_write_file` run automatically inside allowed folders and `ai_workspace`; PowerShell/open still require approval)"
+            } else {
+                "S1 supervised (Windows/PowerShell/file tools via Teza MCP; `win_find_files`/`win_list_dir`/`win_read_file` run automatically; writes/PowerShell/open wait for user approval)"
+            }
         }
         SystemAccessLevel::Full => {
             "S2 full (native ZeroClaw shell/file tools unlocked; OS system directories and Teza private DB/key root remain forbidden)"
@@ -5654,6 +5678,14 @@ fn compute_acp_fingerprint(
             "allow_miniapp_builder=1"
         } else {
             "allow_miniapp_builder=0"
+        },
+    );
+    update_hasher_field(
+        &mut hasher,
+        if cfg.allow_auto_file_write {
+            "allow_auto_file_write=1"
+        } else {
+            "allow_auto_file_write=0"
         },
     );
 
@@ -7701,6 +7733,7 @@ where
         zeroclaw_allowed_thread_ids: Vec::new(),
         obsidian_vault_path: String::new(),
         allow_miniapp_builder: false,
+        allow_auto_file_write: false,
         ..cfg.clone()
     };
 
@@ -7821,6 +7854,7 @@ pub async fn ai_translate_text_with_tone_and_relay(
         zeroclaw_allowed_thread_ids: Vec::new(),
         obsidian_vault_path: String::new(),
         allow_miniapp_builder: false,
+        allow_auto_file_write: false,
         ..cfg.clone()
     };
     let (system_prompt, user_prompt) = build_translate_prompts_with_tone(text, effective_lang, tone);
@@ -7966,6 +8000,7 @@ mod tests {
             zeroclaw_allowed_thread_ids: Vec::new(),
             obsidian_vault_path: String::new(),
             allow_miniapp_builder: false,
+            allow_auto_file_write: false,
             system_prompt: "Trợ lý ngắn gọn.".into(),
             summary_language: "EN".into(),
             max_summary_messages: 200,
@@ -10885,6 +10920,79 @@ model_provider = "openrouter.default"
             Path::new("zeroclaw.exe"),
             Path::new(r"C:\Teza"),
             &def,
+            "default",
+            "sys",
+            Some(&mcp),
+        );
+        let fp_on = compute_acp_fingerprint(
+            Path::new("zeroclaw.exe"),
+            Path::new(r"C:\Teza"),
+            &enabled_cfg,
+            "default",
+            "sys",
+            Some(&mcp),
+        );
+        assert_ne!(fp_off, fp_on);
+    }
+
+    #[test]
+    fn allow_auto_file_write_defaults_false_round_trips_and_updates_context_notes() {
+        let def = AiConfig::default();
+        assert!(!def.allow_auto_file_write);
+        assert!(!def.to_public().allow_auto_file_write);
+
+        // Partial update enables allow_auto_file_write and preserves when omitted
+        let upd: AiConfigUpdate = serde_json::from_str(
+            r#"{"system_access_level": "supervised", "allow_auto_file_write": true}"#,
+        )
+        .unwrap();
+        let enabled_cfg = def.with_update(upd).unwrap();
+        assert!(enabled_cfg.allow_auto_file_write);
+        assert!(enabled_cfg.to_public().allow_auto_file_write);
+
+        let noop_upd: AiConfigUpdate = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        let preserved = enabled_cfg.with_update(noop_upd).unwrap();
+        assert!(preserved.allow_auto_file_write);
+
+        // Disk persistence round-trip
+        let dir = std::env::temp_dir().join(format!(
+            "teza-ai-auto-file-write-{}-{}",
+            std::process::id(),
+            ZEROCLAW_EPHEMERAL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = ai_config_file(&dir);
+        preserved.save_to_file(&path).unwrap();
+        let loaded = AiConfig::load_from_file(&path);
+        assert!(loaded.allow_auto_file_write);
+        assert!(loaded.to_public().allow_auto_file_write);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Context notes & fingerprints reflect allow_auto_file_write
+        let mcp = ZeroClawMcpBridgeConfig {
+            url: "http://127.0.0.1:50002/mcp".into(),
+            bearer_token: "tok-file-write-test".into(),
+            exposed_tool_names: vec!["win_find_files".into(), "win_write_file".into()],
+            workspace_dir: PathBuf::from(r"C:\Teza\ai_workspace"),
+            teza_data_root: PathBuf::from(r"C:\Teza"),
+        };
+        let mut s1_off = def.clone();
+        s1_off.system_access_level = SystemAccessLevel::Supervised;
+        let zc_off = build_zeroclaw_mcp_system_context_note(&s1_off, &mcp);
+        let zc_on = build_zeroclaw_mcp_system_context_note(&enabled_cfg, &mcp);
+        assert!(zc_off.contains("win_find_files"));
+        assert!(zc_on.contains("auto file read/write/create"));
+
+        let agy_off = build_antigravity_mcp_system_context_note(&s1_off, &mcp);
+        let agy_on = build_antigravity_mcp_system_context_note(&enabled_cfg, &mcp);
+        assert!(agy_off.contains("win_find_files"));
+        assert!(agy_on.contains("auto file read/write/create"));
+
+        let fp_off = compute_acp_fingerprint(
+            Path::new("zeroclaw.exe"),
+            Path::new(r"C:\Teza"),
+            &s1_off,
             "default",
             "sys",
             Some(&mcp),

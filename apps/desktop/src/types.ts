@@ -1047,6 +1047,7 @@ export interface AiConfigDto extends Omit<AutomationAiConfigDto, "backend"> {
   antigravity_path?: string;
   antigravity_effort?: string;
   allow_miniapp_builder?: boolean;
+  allow_auto_file_write?: boolean;
 }
 
 export interface AiConfigUpdateDto extends Omit<AutomationAiConfigUpdateDto, "backend"> {
@@ -1054,6 +1055,7 @@ export interface AiConfigUpdateDto extends Omit<AutomationAiConfigUpdateDto, "ba
   antigravity_path?: string;
   antigravity_effort?: string;
   allow_miniapp_builder?: boolean;
+  allow_auto_file_write?: boolean;
 }
 
 export interface AiInstallZeroClawResponseDto {
@@ -1542,6 +1544,11 @@ export interface ZInstantButtonPayload {
   action?: string;
 }
 
+export interface ZInstantRowPayload {
+  label: string;
+  value: string;
+}
+
 export interface ZInstantPayload {
   title: string;
   message: string;
@@ -1550,6 +1557,21 @@ export interface ZInstantPayload {
   icon: string;
   thumb: string;
   buttons: ZInstantButtonPayload[];
+  data_url?: string;
+  checksum?: string;
+  template_id?: string;
+  blocks?: string[];
+  rows?: ZInstantRowPayload[];
+  bundle_data?: Record<string, unknown> | null;
+}
+
+export interface ZInstantHydratedContentDto {
+  title: string;
+  blocks: string[];
+  rows: ZInstantRowPayload[];
+  images: string[];
+  buttons: ZInstantButtonPayload[];
+  full_text: string;
 }
 
 export interface LocationCardPayload {

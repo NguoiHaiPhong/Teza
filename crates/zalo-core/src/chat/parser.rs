@@ -407,6 +407,12 @@ pub struct ZInstantButtonPayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZInstantRowPayload {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZInstantPayload {
     pub title: String,
     pub message: String,
@@ -415,6 +421,29 @@ pub struct ZInstantPayload {
     pub icon: String,
     pub thumb: String,
     pub buttons: Vec<ZInstantButtonPayload>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub data_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub checksum: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub template_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<ZInstantRowPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_data: Option<Value>,
+}
+
+/// Safe, script-free hydrated content parsed from a ZInstant remote `data_url` bundle (HTML or JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ZInstantHydratedContent {
+    pub title: String,
+    pub blocks: Vec<String>,
+    pub rows: Vec<ZInstantRowPayload>,
+    pub images: Vec<String>,
+    pub buttons: Vec<ZInstantButtonPayload>,
+    pub full_text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -491,17 +520,83 @@ fn strip_html_blocks_case_insensitive(input: &str, tag: &str) -> String {
     out
 }
 
+fn strip_html_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        if let Some(end) = after.find("-->") {
+            rest = &after[end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_html_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';').filter(|&idx| idx > 0 && idx <= 12) {
+            let entity = &after[..semi];
+            let decoded_char = match entity {
+                "nbsp" => Some(' '),
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "ndash" => Some('–'),
+                "mdash" => Some('—'),
+                "hellip" => Some('…'),
+                "bull" => Some('•'),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn strip_html_to_plain_text(raw: &str) -> String {
     if raw.trim().is_empty() {
         return String::new();
     }
-    let no_script = strip_html_blocks_case_insensitive(raw, "script");
+    let no_comments = strip_html_comments(raw);
+    let no_script = strip_html_blocks_case_insensitive(&no_comments, "script");
     let no_style = strip_html_blocks_case_insensitive(&no_script, "style");
+    let no_theme = strip_html_blocks_case_insensitive(&no_style, "zinstant-attr-theme");
+    let no_noscript = strip_html_blocks_case_insensitive(&no_theme, "noscript");
+    let no_svg = strip_html_blocks_case_insensitive(&no_noscript, "svg");
+    let no_tpl = strip_html_blocks_case_insensitive(&no_svg, "template");
 
-    let mut plain = String::with_capacity(no_style.len());
+    let mut plain = String::with_capacity(no_tpl.len());
     let mut in_tag = false;
     let mut tag_buf = String::new();
-    for ch in no_style.chars() {
+    for ch in no_tpl.chars() {
         if in_tag {
             if ch == '>' {
                 in_tag = false;
@@ -511,8 +606,16 @@ pub fn strip_html_to_plain_text(raw: &str) -> String {
                     || tag_low.starts_with("/div")
                     || tag_low.starts_with("/li")
                     || tag_low.starts_with("/tr")
+                    || tag_low.starts_with("/h1")
+                    || tag_low.starts_with("/h2")
+                    || tag_low.starts_with("/h3")
+                    || tag_low.starts_with("/h4")
+                    || tag_low.starts_with("/section")
+                    || tag_low.starts_with("hr")
                 {
                     plain.push('\n');
+                } else if tag_low.starts_with("/td") || tag_low.starts_with("/th") {
+                    plain.push(' ');
                 }
                 tag_buf.clear();
             } else if tag_buf.len() < 64 {
@@ -526,14 +629,7 @@ pub fn strip_html_to_plain_text(raw: &str) -> String {
         }
     }
 
-    let decoded = plain
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'");
+    let decoded = decode_html_entities(&plain);
 
     let mut lines: Vec<String> = Vec::new();
     for line in decoded.lines() {
@@ -905,6 +1001,179 @@ fn push_json_obj_if_present(dest: &mut Vec<Value>, v: Option<&Value>) {
     }
 }
 
+/// Validates and canonicalizes a ZInstant `data_url` strictly against official Zalo CDN hosts.
+pub fn sanitize_zinstant_data_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    crate::session::normalize_allowed_media_url(trimmed)
+        .map(|u| u.to_string())
+        .unwrap_or_default()
+}
+
+fn push_unique_block(dest: &mut Vec<String>, text: &str, skip_title: &str) {
+    if dest.len() >= 60 {
+        return;
+    }
+    let clean = truncate_chars(text.trim(), 1600);
+    if clean.is_empty() {
+        return;
+    }
+    if !skip_title.is_empty() && clean.eq_ignore_ascii_case(skip_title.trim()) {
+        return;
+    }
+    if dest.iter().any(|existing| existing == &clean) {
+        return;
+    }
+    dest.push(clean);
+}
+
+fn push_unique_row(dest: &mut Vec<ZInstantRowPayload>, label: &str, value: &str) {
+    if dest.len() >= 32 {
+        return;
+    }
+    let l = truncate_chars(label.trim(), 120);
+    let v = truncate_chars(value.trim(), 600);
+    if l.is_empty() || v.is_empty() {
+        return;
+    }
+    if dest.iter().any(|r| r.label == l && r.value == v) {
+        return;
+    }
+    dest.push(ZInstantRowPayload { label: l, value: v });
+}
+
+fn collect_zinstant_structured_from_value(
+    val: &Value,
+    depth: u8,
+    skip_title: &str,
+    blocks: &mut Vec<String>,
+    rows: &mut Vec<ZInstantRowPayload>,
+) {
+    if depth == 0 || (blocks.len() >= 60 && rows.len() >= 32) {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    collect_zinstant_structured_from_value(
+                        &parsed,
+                        depth - 1,
+                        skip_title,
+                        blocks,
+                        rows,
+                    );
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for el in arr.iter().take(64) {
+                if let Value::String(s) = el {
+                    let clean = strip_html_to_plain_text(s);
+                    push_unique_block(blocks, &clean, skip_title);
+                } else {
+                    collect_zinstant_structured_from_value(el, depth - 1, skip_title, blocks, rows);
+                }
+            }
+        }
+        Value::Object(map) => {
+            // Table / key-value entry (`{ key/label, value/val }` or `{ title, value }`)
+            let kv_label = ["key", "label", "field", "fieldName", "name", "leftText"]
+                .iter()
+                .find_map(|k| map.get(*k).and_then(pick_localized_plain_text))
+                .or_else(|| {
+                    if map.get("value").is_some() || map.get("val").is_some() || map.get("rightText").is_some() {
+                        map.get("title").and_then(pick_localized_plain_text)
+                    } else {
+                        None
+                    }
+                });
+            let kv_value = ["value", "val", "rightText", "fieldValue"]
+                .iter()
+                .find_map(|k| map.get(*k).and_then(pick_localized_plain_text));
+            if let (Some(l), Some(v)) = (kv_label, kv_value) {
+                push_unique_row(rows, &l, &v);
+            } else {
+                for text_key in [
+                    "headerSubTitle",
+                    "subTitle",
+                    "subtitle",
+                    "message",
+                    "body",
+                    "description",
+                    "desc",
+                    "content",
+                    "detail",
+                    "note",
+                    "footer",
+                    "text",
+                    "msg",
+                ] {
+                    if let Some(child) = map.get(text_key) {
+                        if let Some(t) = pick_localized_plain_text(child) {
+                            push_unique_block(blocks, &t, skip_title);
+                        }
+                    }
+                }
+            }
+
+            for container_key in [
+                "elements",
+                "items",
+                "rows",
+                "table",
+                "tables",
+                "fields",
+                "sections",
+                "paragraphs",
+                "contents",
+                "list",
+                "details",
+                "info",
+                "header",
+                "footer",
+                "body",
+                "components",
+                "data",
+            ] {
+                if let Some(child) = map.get(container_key) {
+                    if !child.is_string() || child.as_str().is_some_and(|s| s.trim_start().starts_with('{') || s.trim_start().starts_with('[')) {
+                        collect_zinstant_structured_from_value(
+                            child,
+                            depth - 1,
+                            skip_title,
+                            blocks,
+                            rows,
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn pick_first_plain_str(nodes: &[Value], keys: &[&str]) -> String {
+    for node in nodes {
+        if let Some(obj) = node.as_object() {
+            for key in keys {
+                if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+                    let clean = strip_control_chars(s);
+                    if !clean.is_empty() {
+                        return clean;
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 fn extract_zinstant_meta(
     raw: Option<&Value>,
     msg_type: &str,
@@ -912,10 +1181,15 @@ fn extract_zinstant_meta(
     let mt_low = msg_type.trim().to_ascii_lowercase();
     let is_webcontent = mt_low == "chat.webcontent"
         || mt_low == "chat.webcontent.v2"
-        || mt_low.starts_with("chat.webcontent.");
+        || mt_low.starts_with("chat.webcontent.")
+        || mt_low == "chat.zns"
+        || mt_low.starts_with("chat.zns.");
     let content_obj = raw.and_then(unwrap_json_object);
     let has_zinstant_keys = content_obj.as_ref().is_some_and(|o| {
-        o.get("zinstant_data").is_some() || o.get("zinstant_msg").is_some()
+        o.get("zinstant_data").is_some()
+            || o.get("zinstant_msg").is_some()
+            || o.get("zinstantdata_id").is_some()
+            || (o.get("data_url").is_some() && o.get("bundle_data").is_some())
     });
     if !is_webcontent && !has_zinstant_keys {
         return None;
@@ -923,18 +1197,32 @@ fn extract_zinstant_meta(
 
     let mut nodes: Vec<Value> = Vec::new();
     let mut fallback_plain_text = String::new();
+    let mut captured_bundle_data: Option<Value> = None;
+
+    let mut maybe_capture_bundle = |v: Option<&Value>| {
+        if captured_bundle_data.is_some() {
+            return;
+        }
+        if let Some(obj) = v.and_then(unwrap_json_object) {
+            if serde_json::to_vec(&obj).is_ok_and(|b| b.len() <= 16_384) {
+                captured_bundle_data = Some(obj);
+            }
+        }
+    };
 
     if let Some(ref c) = content_obj {
         // v2: `zinstant_data.data` (base64 + zlib/deflate, strict 256 KiB cap)
         if let Some(zd_obj) = c.get("zinstant_data").and_then(unwrap_json_object) {
             if let Some(data_val) = zd_obj.get("data") {
                 if let Some(obj) = unwrap_json_object(data_val) {
+                    maybe_capture_bundle(obj.get("bundle_data"));
                     nodes.push(obj);
                 } else if let Some(raw_str) = data_val.as_str() {
                     if let Ok(decoded) = decode_zinstant_compressed_data(raw_str) {
                         let trimmed = decoded.trim();
                         if trimmed.starts_with('{') && trimmed.ends_with('}') {
                             if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                                maybe_capture_bundle(parsed.get("bundle_data"));
                                 push_json_obj_if_present(&mut nodes, parsed.get("bundle_data"));
                                 push_json_obj_if_present(&mut nodes, parsed.get("data"));
                                 push_json_obj_if_present(&mut nodes, parsed.get("content"));
@@ -951,6 +1239,7 @@ fn extract_zinstant_meta(
                     }
                 }
             }
+            maybe_capture_bundle(zd_obj.get("bundle_data"));
             push_json_obj_if_present(&mut nodes, zd_obj.get("bundle_data"));
             nodes.push(zd_obj);
         } else if let Some(zd_str) = c.get("zinstant_data").and_then(Value::as_str) {
@@ -958,6 +1247,7 @@ fn extract_zinstant_meta(
                 let trimmed = decoded.trim();
                 if trimmed.starts_with('{') && trimmed.ends_with('}') {
                     if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                        maybe_capture_bundle(parsed.get("bundle_data"));
                         if parsed.is_object() {
                             nodes.push(parsed);
                         }
@@ -986,13 +1276,16 @@ fn extract_zinstant_meta(
         // v1: `content.params` (`bundle_data`, `pcItem`, `item`, `customMsg`)
         if let Some(params_obj) = c.get("params").and_then(unwrap_json_object) {
             if let Some(pc_item) = params_obj.get("pcItem").and_then(unwrap_json_object) {
+                maybe_capture_bundle(pc_item.get("bundle_data"));
                 push_json_obj_if_present(&mut nodes, pc_item.get("bundle_data"));
                 nodes.push(pc_item);
             }
             if let Some(item_obj) = params_obj.get("item").and_then(unwrap_json_object) {
+                maybe_capture_bundle(item_obj.get("bundle_data"));
                 push_json_obj_if_present(&mut nodes, item_obj.get("bundle_data"));
                 nodes.push(item_obj);
             }
+            maybe_capture_bundle(params_obj.get("bundle_data"));
             push_json_obj_if_present(&mut nodes, params_obj.get("bundle_data"));
             if let Some(custom_msg) = params_obj.get("customMsg").and_then(unwrap_json_object) {
                 push_json_obj_if_present(&mut nodes, custom_msg.get("msg"));
@@ -1001,6 +1294,7 @@ fn extract_zinstant_meta(
             nodes.push(params_obj);
         }
 
+        maybe_capture_bundle(c.get("bundle_data"));
         push_json_obj_if_present(&mut nodes, c.get("bundle_data"));
         nodes.push(c.clone());
     } else if let Some(Value::String(s)) = raw {
@@ -1014,6 +1308,13 @@ fn extract_zinstant_meta(
         &pick_field_localized_text(&nodes, &["title", "headerTitle", "header_title", "heading"]),
         300,
     );
+
+    let mut blocks: Vec<String> = Vec::new();
+    let mut rows: Vec<ZInstantRowPayload> = Vec::new();
+    for node in &nodes {
+        collect_zinstant_structured_from_value(node, 4, &title, &mut blocks, &mut rows);
+    }
+
     let mut message = truncate_chars(
         &pick_field_localized_text(
             &nodes,
@@ -1030,11 +1331,22 @@ fn extract_zinstant_meta(
                 "text",
             ],
         ),
-        2000,
+        8000,
     );
-    if message.is_empty() && !fallback_plain_text.is_empty() {
-        message = truncate_chars(&fallback_plain_text, 2000);
+    if !blocks.is_empty() {
+        let joined = truncate_chars(&blocks.join("\n\n"), 8000);
+        if joined.len() > message.len() {
+            message = joined;
+        }
     }
+    if message.is_empty() && !fallback_plain_text.is_empty() {
+        message = truncate_chars(&fallback_plain_text, 8000);
+    }
+    // Avoid duplicating single-block message in both `message` and `blocks`
+    if blocks.len() == 1 && blocks[0] == message {
+        blocks.clear();
+    }
+
     let cta = truncate_chars(
         &pick_field_localized_text(
             &nodes,
@@ -1061,10 +1373,30 @@ fn extract_zinstant_meta(
     );
     let buttons = collect_zinstant_buttons(&nodes);
 
+    let raw_data_url = pick_first_plain_str(
+        &nodes,
+        &["data_url", "dataUrl", "template_url", "templateUrl"],
+    );
+    let data_url = sanitize_zinstant_data_url(&raw_data_url);
+    let checksum = truncate_chars(
+        &pick_first_plain_str(&nodes, &["checksum", "data_checksum", "md5"]),
+        128,
+    );
+    let template_id = truncate_chars(
+        &pick_first_plain_str(&nodes, &["zinstantdata_id", "template_id", "templateId"]),
+        128,
+    );
+    // Keep compact `bundle_data` only when `data_url` exists so remote HTML hydration can substitute placeholders
+    let bundle_data = if !data_url.is_empty() {
+        captured_bundle_data
+    } else {
+        None
+    };
+
     let summary_text = if !title.is_empty() {
         title.clone()
     } else if !message.is_empty() {
-        message.clone()
+        truncate_chars(&message, 320)
     } else {
         "[Tin nhắn OA]".to_string()
     };
@@ -1085,8 +1417,316 @@ fn extract_zinstant_meta(
         icon,
         thumb,
         buttons,
+        data_url,
+        checksum,
+        template_id,
+        blocks,
+        rows,
+        bundle_data,
     };
     Some((payload, summary_text, thumb_url))
+}
+
+fn interpolate_bundle_placeholders(input: &str, bundle_data: Option<&Value>) -> String {
+    let Some(obj) = bundle_data.and_then(Value::as_object) else {
+        return input.to_string();
+    };
+    if !input.contains("{{") && !input.contains("${") {
+        return input.to_string();
+    }
+    let mut out = input.to_string();
+    for (k, v) in obj {
+        if let Some(val_str) = pick_localized_plain_text(v).or_else(|| {
+            if v.is_number() || v.is_boolean() {
+                Some(v.to_string())
+            } else {
+                None
+            }
+        }) {
+            let pat1 = format!("{{{{{k}}}}}");
+            if out.contains(&pat1) {
+                out = out.replace(&pat1, &val_str);
+            }
+            let pat2 = format!("${{{k}}}");
+            if out.contains(&pat2) {
+                out = out.replace(&pat2, &val_str);
+            }
+        }
+    }
+    out
+}
+
+fn extract_html_attr_ci(tag_attrs: &str, attr_name: &str) -> Option<String> {
+    let lower = tag_attrs.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let mut offset = 0usize;
+    while let Some(pos) = lower[offset..].find(&needle) {
+        let abs = offset + pos;
+        let boundary_ok = abs == 0
+            || !tag_attrs.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                && tag_attrs.as_bytes()[abs - 1] != b'-'
+                && tag_attrs.as_bytes()[abs - 1] != b'_';
+        let after_eq = abs + needle.len();
+        if boundary_ok && after_eq < tag_attrs.len() {
+            let rest = tag_attrs[after_eq..].trim_start();
+            if let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+                let inner = &rest[1..];
+                if let Some(end_q) = inner.find(quote) {
+                    return Some(decode_html_entities(&inner[..end_q]));
+                }
+            } else {
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                    .unwrap_or(rest.len());
+                if end > 0 {
+                    return Some(decode_html_entities(&rest[..end]));
+                }
+            }
+        }
+        offset = after_eq;
+    }
+    None
+}
+
+fn extract_html_tag_inner_ranges<'a>(html: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
+    let lower = html.to_ascii_lowercase();
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < lower.len() && out.len() < 80 {
+        let Some(rel_open) = lower[cursor..].find(&open_pat) else {
+            break;
+        };
+        let open_idx = cursor + rel_open;
+        let after_name = open_idx + open_pat.len();
+        let next_b = lower.as_bytes().get(after_name).copied().unwrap_or(0);
+        if next_b != b'>' && !next_b.is_ascii_whitespace() {
+            cursor = after_name;
+            continue;
+        }
+        let Some(rel_gt) = lower[after_name..].find('>') else {
+            break;
+        };
+        let attrs = &html[after_name..after_name + rel_gt];
+        let body_start = after_name + rel_gt + 1;
+        let Some(rel_close) = lower[body_start..].find(&close_pat) else {
+            break;
+        };
+        let body_end = body_start + rel_close;
+        out.push((attrs, &html[body_start..body_end]));
+        cursor = body_end + close_pat.len();
+    }
+    out
+}
+
+/// Safely decodes and extracts structured readable content from a remote ZInstant `data_url`
+/// template (HTML, JSON, or zlib/gzip/deflate-compressed). Never executes scripts or active content.
+pub fn parse_zinstant_remote_document(
+    raw_bytes: &[u8],
+    bundle_data: Option<&Value>,
+) -> Result<ZInstantHydratedContent, String> {
+    if raw_bytes.is_empty() {
+        return Err("Tài liệu ZInstant rỗng".to_string());
+    }
+    let decoded_bytes: Vec<u8> = if raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b {
+        try_read_bounded_decompress(GzDecoder::new(raw_bytes))?
+    } else if raw_bytes.len() >= 2 && raw_bytes[0] == 0x78 && matches!(raw_bytes[1], 0x01 | 0x5e | 0x9c | 0xda) {
+        try_read_bounded_decompress(ZlibDecoder::new(raw_bytes))?
+    } else {
+        let cap = MAX_ZINSTANT_DECOMPRESSED_BYTES.min(raw_bytes.len());
+        raw_bytes[..cap].to_vec()
+    };
+
+    let raw_text = String::from_utf8_lossy(&decoded_bytes).into_owned();
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Err("Nội dung ZInstant sau giải mã rỗng".to_string());
+    }
+
+    // Branch A: Structured JSON document
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            let mut nodes = Vec::new();
+            if let Some(bd) = bundle_data.filter(|v| v.is_object()) {
+                nodes.push(bd.clone());
+            }
+            if parsed.is_object() {
+                push_json_obj_if_present(&mut nodes, parsed.get("bundle_data"));
+                push_json_obj_if_present(&mut nodes, parsed.get("data"));
+                nodes.push(parsed.clone());
+            }
+            let title = truncate_chars(
+                &pick_field_localized_text(&nodes, &["title", "headerTitle", "header_title", "heading"]),
+                300,
+            );
+            let mut blocks = Vec::new();
+            let mut rows = Vec::new();
+            collect_zinstant_structured_from_value(&parsed, 5, &title, &mut blocks, &mut rows);
+            if let Some(bd) = bundle_data {
+                collect_zinstant_structured_from_value(bd, 4, &title, &mut blocks, &mut rows);
+            }
+            let mut images = Vec::new();
+            for url_key in ["thumb", "banner", "bannerUrl", "image", "imageUrl", "cover", "logo"] {
+                let u = pick_field_media_url(&nodes, &[url_key]);
+                if !u.is_empty() && !images.contains(&u) && images.len() < 8 {
+                    images.push(u);
+                }
+            }
+            let buttons = collect_zinstant_buttons(&nodes);
+            let full_text = truncate_chars(&blocks.join("\n\n"), 10_000);
+            return Ok(ZInstantHydratedContent {
+                title,
+                blocks,
+                rows,
+                images,
+                buttons,
+                full_text,
+            });
+        }
+    }
+
+    // Branch B: HTML ZInstant template (`<z-instant>` bundle) — strictly script-free extraction
+    let no_comments = strip_html_comments(trimmed);
+    let no_script = strip_html_blocks_case_insensitive(&no_comments, "script");
+    let no_style = strip_html_blocks_case_insensitive(&no_script, "style");
+    let no_theme = strip_html_blocks_case_insensitive(&no_style, "zinstant-attr-theme");
+    let no_head = strip_html_blocks_case_insensitive(&no_theme, "head");
+    let no_noscript = strip_html_blocks_case_insensitive(&no_head, "noscript");
+    let no_svg = strip_html_blocks_case_insensitive(&no_noscript, "svg");
+    let no_tpl = strip_html_blocks_case_insensitive(&no_svg, "template");
+    let html_clean = interpolate_bundle_placeholders(&no_tpl, bundle_data);
+
+    // 1. Title from <h1> / <h2> (fallback to bundle_data.title)
+    let mut title = extract_html_tag_inner_ranges(&html_clean, "h1")
+        .into_iter()
+        .chain(extract_html_tag_inner_ranges(&html_clean, "h2"))
+        .map(|(_, inner)| strip_html_to_plain_text(inner))
+        .find(|t| !t.is_empty())
+        .map(|t| truncate_chars(&t, 300))
+        .unwrap_or_default();
+    if title.is_empty() {
+        if let Some(bd) = bundle_data {
+            title = truncate_chars(
+                &pick_field_localized_text(std::slice::from_ref(bd), &["title", "headerTitle", "heading"]),
+                300,
+            );
+        }
+    }
+
+    // 2. Images (<img src/data-src="https://...">)
+    let mut images: Vec<String> = Vec::new();
+    {
+        let lower = html_clean.to_ascii_lowercase();
+        let mut cursor = 0usize;
+        while cursor < lower.len() && images.len() < 8 {
+            let Some(rel) = lower[cursor..].find("<img") else {
+                break;
+            };
+            let start = cursor + rel + 4;
+            let Some(rel_gt) = lower[start..].find('>') else {
+                break;
+            };
+            let attrs = &html_clean[start..start + rel_gt];
+            let raw_src = extract_html_attr_ci(attrs, "src")
+                .or_else(|| extract_html_attr_ci(attrs, "data-src"))
+                .unwrap_or_default();
+            let norm = normalize_media_url(&raw_src);
+            if !norm.is_empty()
+                && norm.starts_with("https://")
+                && !norm.to_ascii_lowercase().contains("pixel")
+                && !images.contains(&norm)
+            {
+                images.push(norm);
+            }
+            cursor = start + rel_gt + 1;
+        }
+    }
+
+    // 3. CTA links (<a href="...">Label</a>)
+    let mut buttons: Vec<ZInstantButtonPayload> = Vec::new();
+    for (attrs, inner) in extract_html_tag_inner_ranges(&html_clean, "a") {
+        if buttons.len() >= 10 {
+            break;
+        }
+        let raw_href = extract_html_attr_ci(attrs, "href")
+            .or_else(|| extract_html_attr_ci(attrs, "data-href"))
+            .or_else(|| extract_html_attr_ci(attrs, "data-url"))
+            .unwrap_or_default();
+        let safe_href = sanitize_safe_external_href(&raw_href);
+        if safe_href.is_empty() {
+            continue;
+        }
+        let label = truncate_chars(&strip_html_to_plain_text(inner), 120);
+        if label.is_empty() {
+            continue;
+        }
+        if !buttons
+            .iter()
+            .any(|b| b.title == label && b.href == safe_href)
+        {
+            buttons.push(ZInstantButtonPayload {
+                title: label,
+                href: safe_href,
+                action: String::new(),
+            });
+        }
+    }
+
+    // 4. Structured <tr><td>Label</td><td>Value</td></tr> rows
+    let mut rows: Vec<ZInstantRowPayload> = Vec::new();
+    let mut row_strings: Vec<String> = Vec::new();
+    for (_, tr_inner) in extract_html_tag_inner_ranges(&html_clean, "tr") {
+        let mut cells: Vec<String> = Vec::new();
+        for (_, td) in extract_html_tag_inner_ranges(tr_inner, "th")
+            .into_iter()
+            .chain(extract_html_tag_inner_ranges(tr_inner, "td"))
+        {
+            let txt = strip_html_to_plain_text(td);
+            if !txt.is_empty() {
+                cells.push(txt);
+            }
+        }
+        if cells.len() == 2 && cells[0].chars().count() <= 80 {
+            row_strings.push(format!("{} {}", cells[0], cells[1]));
+            row_strings.push(cells[0].clone());
+            row_strings.push(cells[1].clone());
+            push_unique_row(&mut rows, &cells[0], &cells[1]);
+        }
+    }
+
+    // 5. Ordered readable text lines / paragraphs
+    let plain_full = strip_html_to_plain_text(&html_clean);
+    let mut blocks: Vec<String> = Vec::new();
+    for line in plain_full.lines() {
+        let trimmed_line = line.trim();
+        if trimmed_line.is_empty() {
+            continue;
+        }
+        // Skip exact CTA button duplicates or table lines already shown in structured rows
+        if buttons.iter().any(|b| b.title == trimmed_line) {
+            continue;
+        }
+        if !rows.is_empty() && row_strings.iter().any(|r| r == trimmed_line) {
+            continue;
+        }
+        push_unique_block(&mut blocks, trimmed_line, &title);
+    }
+
+    // Merge any extra inline bundle_data text if HTML had placeholders that didn't match
+    if let Some(bd) = bundle_data {
+        collect_zinstant_structured_from_value(bd, 3, &title, &mut blocks, &mut rows);
+    }
+
+    let full_text = truncate_chars(&blocks.join("\n"), 10_000);
+    Ok(ZInstantHydratedContent {
+        title,
+        blocks,
+        rows,
+        images,
+        buttons,
+        full_text,
+    })
 }
 
 fn parse_json_finite_f64(v: &Value) -> Option<f64> {
@@ -12430,5 +13070,94 @@ mod tests {
             WsParsedAction::StickerSync { version, sticker_cates }
                 if *version == 17 && sticker_cates == &vec![10123, 10456]
         )));
+    }
+
+    #[test]
+    fn zinstant_extracts_data_url_structured_blocks_rows_and_hydrates_remote_html_safely() {
+        // 1. ZInstant v2 message carrying remote `data_url`, `checksum`, `bundle_data`, and structured rows
+        let raw_msg = json!({
+            "msgId": "zi-full-1",
+            "uidFrom": "4689157360974152792",
+            "idTo": "999",
+            "msgType": "chat.webcontent.v2",
+            "ts": 1_765_100_050_000_i64,
+            "content": {
+                "zinstant_msg": "Thông báo giao dịch mới",
+                "zinstant_data": {
+                    "zinstantdata_id": "templateId=17123",
+                    "checksum": "5789963fe67ed30f5d2481b4c3901a83",
+                    "data_url": "https://zinst-stc.zadn.vn/static/tmp/17123/sample.html",
+                    "bundle_data": {
+                        "title": { "vi": "Biến động số dư tài khoản" },
+                        "message": { "vi": "Tài khoản của Quý khách vừa phát sinh giao dịch thành công." },
+                        "rows": [
+                            { "key": "Số tiền", "value": "+12.500.000 VND" },
+                            { "key": "Mã giao dịch", "value": "FT261207001928" }
+                        ],
+                        "footer": "Cảm ơn Quý khách đã sử dụng dịch vụ."
+                    }
+                }
+            }
+        });
+        let parsed = parse_chat_message(&raw_msg, None, "999", "", false).unwrap();
+        let zi: ZInstantPayload = serde_json::from_str(
+            parsed
+                .attachment_name
+                .as_deref()
+                .unwrap()
+                .strip_prefix("teza-zinstant:")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(zi.data_url, "https://zinst-stc.zadn.vn/static/tmp/17123/sample.html");
+        assert_eq!(zi.checksum, "5789963fe67ed30f5d2481b4c3901a83");
+        assert_eq!(zi.template_id, "templateId=17123");
+        assert_eq!(zi.rows.len(), 2);
+        assert_eq!(zi.rows[0].label, "Số tiền");
+        assert_eq!(zi.rows[0].value, "+12.500.000 VND");
+        assert!(zi.message.contains("Cảm ơn Quý khách"));
+        assert!(zi.bundle_data.is_some());
+
+        // Non-Zalo host in `data_url` MUST be stripped for SSRF protection
+        assert_eq!(sanitize_zinstant_data_url("https://evil.example.com/x.html"), "");
+        assert_eq!(sanitize_zinstant_data_url("http://127.0.0.1/internal"), "");
+
+        // 2. Remote HTML template hydration strips <script>/<style>/<zinstant-attr-theme>, interpolates bundle_data,
+        //    and extracts title, paragraphs, table rows, banner image, and CTA links cleanly
+        let sample_html = r##"<!doctype html>
+<html>
+<head>
+  <style>.x{color:red}</style>
+  <script>alert('xss')</script>
+</head>
+<body>
+  <zinstant-attr-theme>{"light":"#fff"}</zinstant-attr-theme>
+  <!-- hidden comment -->
+  <img src="https://res-zalo.zadn.vn/upload/banner-demo.png" />
+  <h1>Thông báo lịch bảo trì hệ thống</h1>
+  <p>Kính gửi {{customer}}, hệ thống sẽ bảo trì từ 00:00 đến 02:00 ngày 08/12/2026.</p>
+  <p>Trong thời gian này, một số dịch vụ trực tuyến có thể tạm gián đoạn &amp; tự động khôi phục sau đó.</p>
+  <table>
+    <tr><td>Thời gian</td><td>00:00 - 02:00 (08/12/2026)</td></tr>
+    <tr><td>Phạm vi</td><td>Chuyển khoản nhanh 24/7</td></tr>
+  </table>
+  <a href="https://zalo.me/support">Xem chi tiết hướng dẫn</a>
+  <a href="javascript:alert(1)">Link nguy hiểm</a>
+</body>
+</html>"##;
+        let bundle = json!({ "customer": "Anh Nam" });
+        let hydrated = parse_zinstant_remote_document(sample_html.as_bytes(), Some(&bundle)).unwrap();
+        assert_eq!(hydrated.title, "Thông báo lịch bảo trì hệ thống");
+        assert!(hydrated.full_text.contains("Kính gửi Anh Nam"));
+        assert!(hydrated.full_text.contains("tạm gián đoạn & tự động khôi phục"));
+        assert!(!hydrated.full_text.contains("alert("));
+        assert!(!hydrated.full_text.contains("hidden comment"));
+        assert_eq!(hydrated.rows.len(), 2);
+        assert_eq!(hydrated.rows[0].label, "Thời gian");
+        assert_eq!(hydrated.rows[1].value, "Chuyển khoản nhanh 24/7");
+        assert_eq!(hydrated.images, vec!["https://res-zalo.zadn.vn/upload/banner-demo.png"]);
+        assert_eq!(hydrated.buttons.len(), 1);
+        assert_eq!(hydrated.buttons[0].title, "Xem chi tiết hướng dẫn");
+        assert_eq!(hydrated.buttons[0].href, "https://zalo.me/support");
     }
 }

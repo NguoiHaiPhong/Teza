@@ -62,6 +62,7 @@ export interface AiConfigPermissionsFields {
   zeroclaw_allowed_thread_ids?: string[];
   obsidian_vault_path?: string;
   allow_miniapp_builder?: boolean;
+  allow_auto_file_write?: boolean;
 }
 
 export type AiConfigWithPermissions = AiConfigDto & AiConfigPermissionsFields;
@@ -420,6 +421,11 @@ const TOOL_LABELS: Readonly<Record<string, Record<UiLanguage, string>>> = {
     vi: "Liệt kê thư mục Windows",
     en: "List Windows folder",
     ko: "Windows 폴더 목록 보기",
+  },
+  win_find_files: {
+    vi: "Tìm kiếm tệp Windows",
+    en: "Find Windows files",
+    ko: "Windows 파일 검색",
   },
   win_read_file: {
     vi: "Đọc tệp Windows",

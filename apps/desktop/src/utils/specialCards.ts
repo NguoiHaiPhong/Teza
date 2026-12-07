@@ -3,7 +3,9 @@ import type {
   OaListActionItemPayload,
   OaListActionPayload,
   ZInstantButtonPayload,
+  ZInstantHydratedContentDto,
   ZInstantPayload,
+  ZInstantRowPayload,
 } from "../types.ts";
 
 export const OA_LIST_PREFIX = "teza-oa:";
@@ -134,7 +136,42 @@ export function parseZInstantPayload(
       }
     }
 
-    if (!title && !message && !thumb && !cta && buttons.length === 0) {
+    const data_url = sanitizeSafeExternalHttpUrl(raw.data_url);
+    const checksum = cleanString(raw.checksum);
+    const template_id = cleanString(raw.template_id);
+    const blocks: string[] = [];
+    if (Array.isArray(raw.blocks)) {
+      for (const blk of raw.blocks) {
+        const s = cleanString(blk);
+        if (s && !blocks.includes(s)) blocks.push(s);
+      }
+    }
+    const rows: ZInstantRowPayload[] = [];
+    if (Array.isArray(raw.rows)) {
+      for (const row of raw.rows) {
+        if (!row || typeof row !== "object") continue;
+        const r = row as Record<string, unknown>;
+        const label = cleanString(r.label);
+        const value = cleanString(r.value);
+        if (!label || !value) continue;
+        rows.push({ label, value });
+      }
+    }
+    const bundle_data =
+      raw.bundle_data && typeof raw.bundle_data === "object" && !Array.isArray(raw.bundle_data)
+        ? (raw.bundle_data as Record<string, unknown>)
+        : null;
+
+    if (
+      !title &&
+      !message &&
+      !thumb &&
+      !cta &&
+      !data_url &&
+      buttons.length === 0 &&
+      blocks.length === 0 &&
+      rows.length === 0
+    ) {
       return null;
     }
 
@@ -146,10 +183,119 @@ export function parseZInstantPayload(
       icon,
       thumb,
       buttons,
+      ...(data_url ? { data_url } : {}),
+      ...(checksum ? { checksum } : {}),
+      ...(template_id ? { template_id } : {}),
+      ...(blocks.length > 0 ? { blocks } : {}),
+      ...(rows.length > 0 ? { rows } : {}),
+      ...(bundle_data ? { bundle_data } : {}),
     };
   } catch {
     return null;
   }
+}
+
+export interface MergedZInstantView {
+  title: string;
+  paragraphs: string[];
+  rows: ZInstantRowPayload[];
+  bannerImages: string[];
+  actions: Array<{ title: string; href: string }>;
+  copyText: string;
+}
+
+/**
+ * Merges inline `ZInstantPayload` metadata with remotely hydrated `data_url` content
+ * so long OA / Bot / ZNS messages render completely without duplicating fields.
+ */
+export function mergeZInstantHydratedContent(
+  base: ZInstantPayload,
+  hydrated: ZInstantHydratedContentDto | null | undefined,
+  defaultCtaLabel: string,
+): MergedZInstantView {
+  const title = base.title || hydrated?.title || "";
+
+  const bannerImages: string[] = [];
+  const pushImg = (raw: string | undefined) => {
+    const safe = sanitizeSafeExternalHttpUrl(raw);
+    if (!safe || safe === base.icon || bannerImages.includes(safe)) return;
+    bannerImages.push(safe);
+  };
+  pushImg(base.thumb);
+  if (hydrated?.images) {
+    for (const img of hydrated.images) pushImg(img);
+  }
+
+  const rows: ZInstantRowPayload[] = [];
+  const pushRow = (r: ZInstantRowPayload) => {
+    const label = cleanString(r.label);
+    const value = cleanString(r.value);
+    if (!label || !value) return;
+    if (rows.some((x) => x.label === label && x.value === value)) return;
+    rows.push({ label, value });
+  };
+  if (base.rows) {
+    for (const r of base.rows) pushRow(r);
+  }
+  if (hydrated?.rows) {
+    for (const r of hydrated.rows) pushRow(r);
+  }
+
+  const paragraphs: string[] = [];
+  const pushPara = (raw: string | undefined) => {
+    const text = cleanString(raw);
+    if (!text) return;
+    if (title && text.toLowerCase() === title.toLowerCase()) return;
+    if (paragraphs.some((p) => p === text || p.includes(text))) return;
+    // If the new paragraph strictly supersedes a shorter 1-line stub, replace the stub
+    const replacedIdx = paragraphs.findIndex((p) => text.includes(p) && text.length > p.length + 12);
+    if (replacedIdx >= 0) {
+      paragraphs[replacedIdx] = text;
+      return;
+    }
+    paragraphs.push(text);
+  };
+
+  // Prefer richer hydrated blocks first when available, then supplement with inline blocks/message
+  if (hydrated?.blocks && hydrated.blocks.length > 0) {
+    for (const blk of hydrated.blocks) pushPara(blk);
+  } else if (hydrated?.full_text) {
+    pushPara(hydrated.full_text);
+  }
+  if (base.blocks && base.blocks.length > 0) {
+    for (const blk of base.blocks) pushPara(blk);
+  }
+  pushPara(base.message);
+
+  const actions: Array<{ title: string; href: string }> = [];
+  const pushAction = (actTitle: string, rawHref: string) => {
+    const t = cleanString(actTitle);
+    const h = sanitizeSafeExternalHttpUrl(rawHref);
+    if (!t) return;
+    if (actions.some((a) => (h && a.href === h) || (a.title === t && a.href === h))) return;
+    actions.push({ title: t, href: h });
+  };
+  if (base.href) {
+    pushAction(base.cta || defaultCtaLabel, base.href);
+  }
+  for (const b of base.buttons) pushAction(b.title, b.href);
+  if (hydrated?.buttons) {
+    for (const b of hydrated.buttons) pushAction(b.title, b.href);
+  }
+
+  const copyLines: string[] = [];
+  if (title) copyLines.push(title);
+  for (const p of paragraphs) copyLines.push(p);
+  for (const r of rows) copyLines.push(`${r.label}: ${r.value}`);
+
+  return {
+    title,
+    paragraphs,
+    rows,
+    bannerImages,
+    actions,
+    copyText: copyLines.join("\n"),
+  };
 }
 
 /**

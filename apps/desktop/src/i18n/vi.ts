@@ -1175,6 +1175,9 @@ export const vi = {
   aiPermHighRiskBody:
     "Khi AI vừa đọc nội dung hội thoại Teza vừa có toàn quyền Windows (S2) hoặc chế độ tự động (T3), tin nhắn chứa lệnh ẩn từ người khác có thể kích hoạt gửi tin hoặc chạy lệnh máy tính ngoài ý muốn. Hãy giới hạn phạm vi bên dưới và dùng nút đỏ E-Stop trong khung chat AI để dừng khẩn cấp bất cứ lúc nào.",
   aiPermAllowedRootsTitle: "Thư mục Windows được phép truy cập",
+  aiPermAutoFileWriteTitle: "Tự động đọc / ghi / tạo mới tệp trong Thư mục được phép (không hỏi duyệt)",
+  aiPermAutoFileWriteDesc:
+    "Cho phép AI tự do tạo mới, sửa hoặc nối tệp bên trong các thư mục được phép & ai_workspace mà không dừng chờ bấm duyệt (rất tiện cho tác vụ hẹn giờ tự động). Lệnh PowerShell và mở ứng dụng ở mức S1 vẫn hỏi duyệt.",
   aiPermAllowedRootsEmpty:
     "Để trống để dùng mặc định an toàn (Desktop, Documents, Downloads và thư mục làm việc AI).",
   aiPermAllowedRootsPlaceholder:
