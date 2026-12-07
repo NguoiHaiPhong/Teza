@@ -129,16 +129,33 @@ pub struct GroupAdminRoleSet {
     pub admin_ids: Vec<String>,
 }
 
+fn normalize_group_member_uid(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((head, tail)) = trimmed.rsplit_once('_') {
+        if !head.is_empty()
+            && head.bytes().all(|b| b.is_ascii_digit())
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            return head;
+        }
+    }
+    trimmed
+}
+
 impl GroupAdminRoleSet {
     pub fn is_admin(&self, actor_uid: &str) -> bool {
-        let uid = actor_uid.trim();
+        let uid = normalize_group_member_uid(actor_uid);
         if uid.is_empty() {
             return false;
         }
-        if !self.creator_id.trim().is_empty() && self.creator_id.trim() == uid {
+        let creator = normalize_group_member_uid(&self.creator_id);
+        if !creator.is_empty() && creator == uid {
             return true;
         }
-        self.admin_ids.iter().any(|id| id.trim() == uid)
+        self.admin_ids
+            .iter()
+            .any(|id| normalize_group_member_uid(id) == uid)
     }
 }
 
@@ -1334,6 +1351,16 @@ mod tests {
         .unwrap();
         assert!(msg.contains("Đã duyệt Mini App nhóm: Đăng ký tăng ca (v1.0.0)"));
         assert!(msg.contains(&format!("[TezaApp-Approve|{BUILTIN_ID_OVERTIME_REGISTER}|1.0.0|{sha}]")));
+
+        // GroupAdminRoleSet::is_admin normalizes Zalo numeric `_device` suffixes (e.g. `10001_0` == `10001`)
+        let suffixed_admins = GroupAdminRoleSet {
+            creator_id: "10001_0".into(),
+            admin_ids: vec!["20002_1".into()],
+        };
+        assert!(suffixed_admins.is_admin("10001"));
+        assert!(suffixed_admins.is_admin("10001_2"));
+        assert!(suffixed_admins.is_admin("20002"));
+        assert!(!suffixed_admins.is_admin("30003"));
 
         let admins = GroupAdminRoleSet {
             creator_id: "u_owner".into(),

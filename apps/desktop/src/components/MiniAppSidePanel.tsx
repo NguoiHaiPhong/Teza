@@ -27,6 +27,7 @@ import {
   MINIAPP_SIDEPANEL_DEFAULT_WIDTH,
   MINIAPP_SIDEPANEL_WIDTH_KEY,
   clampMiniAppSidePanelWidth,
+  filterPersonalMiniAppsForPanel,
   groupPermissionsByCategory,
   hasNetworkAccess,
   isSensitiveMiniAppPermission,
@@ -112,8 +113,8 @@ export function MiniAppSidePanel({
   const dragStartRef = useRef<{ startX: number; startWidth: number } | null>(null);
 
   const enabledPersonalApps = useMemo(
-    () => personalApps.filter((a) => a.enabled && a.scope !== "group"),
-    [personalApps],
+    () => filterPersonalMiniAppsForPanel(personalApps, groupActiveApps),
+    [personalApps, groupActiveApps],
   );
 
   // Close permission popover on outside click or session switch

@@ -2,6 +2,7 @@ import type {
   MiniAppForwardedMessagePayload,
   MiniAppGroupBindingDto,
   MiniAppGroupBindingStatus,
+  MiniAppInstallDto,
   MiniAppManifestDto,
   MiniAppPermissionDto,
   MiniAppRpcResponseDto,
@@ -938,4 +939,35 @@ export function buildMiniAppDemoSrcDoc(session: MiniAppSessionDto): string {
 </script>
 </body>
 </html>`;
+}
+
+/**
+ * Returns `true` when an active Mini App session is bound to a specific group (`session.group_id`)
+ * and the user switches to a different group, a 1-on-1 conversation, or no active thread.
+ * Ensures group-scoped Mini Apps are strictly isolated to the group they belong to.
+ */
+export function shouldCloseMiniAppSessionOnThreadChange(
+  session: Pick<MiniAppSessionDto, "group_id"> | null | undefined,
+  nextThread: { id: string; kind: ThreadKind } | null | undefined,
+): boolean {
+  const boundGroupId = (session?.group_id ?? "").trim();
+  if (!boundGroupId) return false;
+  const activeGroupId = nextThread && nextThread.kind === "group" ? nextThread.id.trim() : "";
+  return boundGroupId !== activeGroupId;
+}
+
+/**
+ * Filters installed personal Mini Apps for the side-panel switcher/picker:
+ * - Only enabled apps
+ * - Excludes `scope === "group"` apps (those are shown strictly inside groups that approved them)
+ * - Excludes any app already active in `groupActiveApps` to prevent duplicate entries
+ */
+export function filterPersonalMiniAppsForPanel(
+  personalApps: readonly MiniAppInstallDto[],
+  groupActiveApps: readonly MiniAppGroupBindingDto[],
+): MiniAppInstallDto[] {
+  const activeGroupIds = new Set(groupActiveApps.map((b) => b.app_id));
+  return personalApps.filter(
+    (app) => app.enabled && app.scope !== "group" && !activeGroupIds.has(app.app_id),
+  );
 }

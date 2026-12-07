@@ -57,6 +57,7 @@ interface Props {
   activeMiniAppId?: string | null;
   activeGroupId?: string | null;
   activeGroupTitle?: string | null;
+  activeGroupApprovedAppIds?: string[];
   groupTargets?: MiniAppStoreGroupTarget[];
   canBuildWithAi?: boolean;
   onChangeConfig: (next: WebAppsConfig) => void;
@@ -65,6 +66,7 @@ interface Props {
   onCloseToChat: () => void;
   onRefreshMiniApps?: () => void;
   onLaunchMiniApp?: (appId: string, mode: "side-panel" | "full") => void;
+  onActivateGroupBuiltinMiniApp?: (groupId: string, appId: string) => Promise<void>;
   onToggleMiniAppEnabled?: (appId: string, enabled: boolean) => Promise<void> | void;
   onUninstallMiniApp?: (appId: string) => Promise<void> | void;
   onInstallLocalMiniApp?: () => Promise<void> | void;
@@ -90,6 +92,7 @@ export function WebAppHub({
   miniAppsLoading = false,
   activeMiniAppId = null,
   activeGroupId = null,
+  activeGroupApprovedAppIds = [],
   groupTargets = [],
   canBuildWithAi = false,
   onChangeConfig,
@@ -98,6 +101,7 @@ export function WebAppHub({
   onCloseToChat,
   onRefreshMiniApps,
   onLaunchMiniApp,
+  onActivateGroupBuiltinMiniApp,
   onToggleMiniAppEnabled,
   onUninstallMiniApp,
   onInstallLocalMiniApp,
@@ -117,6 +121,8 @@ export function WebAppHub({
   const [busyMiniAppId, setBusyMiniAppId] = useState<string | null>(null);
   const [installingLocal, setInstallingLocal] = useState(false);
   const [exportingSkill, setExportingSkill] = useState(false);
+  const [groupPickerAppId, setGroupPickerAppId] = useState<string | null>(null);
+  const [groupPickerTargetId, setGroupPickerTargetId] = useState<string>("");
 
   // Store tab badge count (updated live once Store catalog fetches)
   const [storeCatalogCount, setStoreCatalogCount] = useState<number | null>(null);
@@ -694,38 +700,130 @@ export function WebAppHub({
                           </div>
 
                           <div className="flex items-center gap-1.5">
-                            {onLaunchMiniApp && (
-                              <>
+                            {app.scope === "group" &&
+                            !(activeGroupId && activeGroupApprovedAppIds.includes(app.app_id)) ? (
+                              isBuiltin && onActivateGroupBuiltinMiniApp && groupTargets.length > 0 ? (
                                 <button
                                   type="button"
-                                  disabled={!app.enabled}
-                                  onClick={() => onLaunchMiniApp(app.app_id, "side-panel")}
+                                  disabled={!app.enabled || isBusy}
+                                  onClick={() => {
+                                    if (groupPickerAppId === app.app_id) {
+                                      setGroupPickerAppId(null);
+                                    } else {
+                                      setGroupPickerAppId(app.app_id);
+                                      const defaultGid =
+                                        (activeGroupId &&
+                                        groupTargets.some((g) => g.id === activeGroupId)
+                                          ? activeGroupId
+                                          : groupTargets[0]?.id) || "";
+                                      setGroupPickerTargetId(defaultGid);
+                                    }
+                                  }}
                                   className="hover-menu inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11.5px] font-semibold disabled:opacity-40"
                                   style={{
                                     background: "var(--accent-soft)",
                                     color: "var(--accent)",
                                   }}
                                 >
-                                  <PanelRightOpen className="h-3.5 w-3.5" />
-                                  <span>{t("miniAppLaunchSidePanelBtn")}</span>
+                                  {isBusy ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <Users className="h-3.5 w-3.5" />
+                                  )}
+                                  <span>{t("miniAppActivateForGroupBtn")}</span>
                                 </button>
-                                <button
-                                  type="button"
-                                  disabled={!app.enabled}
-                                  onClick={() => onLaunchMiniApp(app.app_id, "full")}
-                                  title={t("miniAppLaunchFullBtn")}
-                                  className="hover-menu inline-flex items-center justify-center rounded-lg p-1.5 disabled:opacity-40"
-                                  style={{
-                                    background: "var(--bg-surface)",
-                                    color: "var(--text-secondary)",
-                                  }}
+                              ) : (
+                                <span
+                                  className="text-[11px]"
+                                  style={{ color: "var(--text-secondary)" }}
                                 >
-                                  <Maximize2 className="h-3.5 w-3.5" />
-                                </button>
-                              </>
+                                  {t("miniAppOnlyInGroupAdminHint")}
+                                </span>
+                              )
+                            ) : (
+                              onLaunchMiniApp && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={!app.enabled}
+                                    onClick={() => onLaunchMiniApp(app.app_id, "side-panel")}
+                                    className="hover-menu inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11.5px] font-semibold disabled:opacity-40"
+                                    style={{
+                                      background: "var(--accent-soft)",
+                                      color: "var(--accent)",
+                                    }}
+                                  >
+                                    <PanelRightOpen className="h-3.5 w-3.5" />
+                                    <span>{t("miniAppLaunchSidePanelBtn")}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={!app.enabled}
+                                    onClick={() => onLaunchMiniApp(app.app_id, "full")}
+                                    title={t("miniAppLaunchFullBtn")}
+                                    className="hover-menu inline-flex items-center justify-center rounded-lg p-1.5 disabled:opacity-40"
+                                    style={{
+                                      background: "var(--bg-surface)",
+                                      color: "var(--text-secondary)",
+                                    }}
+                                  >
+                                    <Maximize2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </>
+                              )
                             )}
                           </div>
                         </div>
+
+                        {groupPickerAppId === app.app_id &&
+                          onActivateGroupBuiltinMiniApp &&
+                          groupTargets.length > 0 && (
+                            <div
+                              className="flex items-center gap-1.5 rounded-xl p-2"
+                              style={{
+                                background: "var(--bg-surface)",
+                                border: "1px solid var(--border-subtle)",
+                              }}
+                            >
+                              <select
+                                aria-label={t("miniAppSelectGroupToActivate")}
+                                value={groupPickerTargetId}
+                                onChange={(e) => setGroupPickerTargetId(e.target.value)}
+                                className="min-w-0 flex-1 rounded-lg px-2 py-1 text-xs outline-none"
+                                style={{
+                                  background: "var(--bg-input)",
+                                  color: "var(--text-primary)",
+                                  border: "1px solid var(--border-subtle)",
+                                }}
+                              >
+                                {groupTargets.map((g) => (
+                                  <option key={g.id} value={g.id}>
+                                    {g.title}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                disabled={!groupPickerTargetId || isBusy}
+                                onClick={async () => {
+                                  if (!groupPickerTargetId) return;
+                                  setBusyMiniAppId(app.app_id);
+                                  try {
+                                    await onActivateGroupBuiltinMiniApp(
+                                      groupPickerTargetId,
+                                      app.app_id,
+                                    );
+                                    setGroupPickerAppId(null);
+                                  } finally {
+                                    setBusyMiniAppId(null);
+                                  }
+                                }}
+                                className="tf-btn shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold disabled:opacity-50"
+                              >
+                                {t("miniAppActivateForGroupBtn")}
+                              </button>
+                            </div>
+                          )}
                       </div>
                     );
                   })}

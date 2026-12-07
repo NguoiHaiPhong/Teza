@@ -22,6 +22,7 @@ import {
   detectPermissionEscalation,
   escapeCsvCell,
   escapeInlineScriptJson,
+  filterPersonalMiniAppsForPanel,
   formatHubChallengeMessage,
   generateUtf8BomCsv,
   getGroupBindingStatusTone,
@@ -41,6 +42,7 @@ import {
   partitionGroupBindings,
   sanitizeCsvFilename,
   sanitizeXlsxFilename,
+  shouldCloseMiniAppSessionOnThreadChange,
   validateMiniAppRpcRequest,
 } from "../src/utils/miniAppBridge.ts";
 import type { MiniAppGroupBindingDto, MiniAppManifestDto } from "../src/types.ts";
@@ -653,4 +655,48 @@ test("Store source URL, Minisign public key, and Hub challenge validators enforc
 
   assert.equal(formatHubChallengeMessage("  TEZA-VERIFY-9912  "), "TEZA-VERIFY-9912");
   assert.equal(formatHubChallengeMessage("   "), "");
+});
+
+test("Plan A group isolation: shouldCloseMiniAppSessionOnThreadChange and filterPersonalMiniAppsForPanel", () => {
+  // Group-bound session stays open only in the same group and closes on switching group, DM, or null
+  const groupSession = { group_id: "g-alpha" };
+  assert.equal(
+    shouldCloseMiniAppSessionOnThreadChange(groupSession, { id: "g-alpha", kind: "group" }),
+    false,
+  );
+  assert.equal(
+    shouldCloseMiniAppSessionOnThreadChange(groupSession, { id: "g-beta", kind: "group" }),
+    true,
+  );
+  assert.equal(
+    shouldCloseMiniAppSessionOnThreadChange(groupSession, { id: "g-alpha", kind: "direct" }),
+    true,
+  );
+  assert.equal(shouldCloseMiniAppSessionOnThreadChange(groupSession, null), true);
+
+  // Personal session (no group_id) stays open across thread switches
+  assert.equal(
+    shouldCloseMiniAppSessionOnThreadChange({ group_id: null }, { id: "u-1", kind: "direct" }),
+    false,
+  );
+  assert.equal(shouldCloseMiniAppSessionOnThreadChange(null, { id: "g-beta", kind: "group" }), false);
+
+  // filterPersonalMiniAppsForPanel excludes disabled, scope="group", and apps already in groupActiveApps
+  const personalApps = [
+    { app_id: "vn.teza.thread-notes", scope: "personal", enabled: true },
+    { app_id: "vn.teza.quick-quote", scope: "personal", enabled: false },
+    { app_id: "vn.teza.overtime-register", scope: "group", enabled: true },
+    { app_id: "vn.teza.bulletin-board", scope: "group", enabled: true },
+    { app_id: "vn.custom.hybrid", scope: "both", enabled: true },
+  ] as Parameters<typeof filterPersonalMiniAppsForPanel>[0];
+  const groupActive = [
+    { app_id: "vn.custom.hybrid" },
+    { app_id: "vn.teza.bulletin-board" },
+  ] as Parameters<typeof filterPersonalMiniAppsForPanel>[1];
+
+  const filtered = filterPersonalMiniAppsForPanel(personalApps, groupActive);
+  assert.deepEqual(
+    filtered.map((a) => a.app_id),
+    ["vn.teza.thread-notes"],
+  );
 });

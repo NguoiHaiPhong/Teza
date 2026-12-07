@@ -559,6 +559,7 @@ import {
   isMiniAppPermissionDeclared,
   mergeComposerInsertText,
   partitionGroupBindings,
+  shouldCloseMiniAppSessionOnThreadChange,
 } from "./utils/miniAppBridge";
 import { formatTezaAppPreview, parseTezaAppMessage } from "./utils/tezaAppMessage";
 import type { MiniAppForwardedEvent, MiniAppGroupDbPushEvent } from "./components/MiniAppFrame";
@@ -716,7 +717,7 @@ export default function App() {
     index: number;
   } | null>(null);
   const [floatingMediaVideo, setFloatingMediaVideo] = useState<FloatingMediaVideoState | null>(null);
-  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerStack, setDrawerStack] = useState<DrawerStackFrame[]>([]);
   const activeDrawerFrame = topDrawerFrame(drawerStack);
   const [quickSearchOpen, setQuickSearchOpen] = useState(false);
@@ -8195,6 +8196,14 @@ export default function App() {
     setMiniAppSidePanelOpen(false);
   }, []);
 
+  // Strictly isolate group-scoped Mini Apps to the group they belong to:
+  // switching to another group or a 1-1 chat automatically closes the previous group's session.
+  useEffect(() => {
+    if (shouldCloseMiniAppSessionOnThreadChange(activeMiniAppSessionRef.current, activeThread)) {
+      handleCloseMiniAppSidePanel();
+    }
+  }, [activeThread?.id, activeThread?.kind, handleCloseMiniAppSidePanel]);
+
   const handleReloadMiniAppSession = useCallback(() => {
     const cur = activeMiniAppSessionRef.current;
     if (!cur) return;
@@ -8457,10 +8466,51 @@ export default function App() {
 
   const handleInstallGroupBuiltinMiniApp = useCallback(
     async (groupId: string, appId = "vn.teza.overtime-register") => {
-      await bridge.miniappGroupInstallBuiltin(groupId, appId);
+      const binding = await bridge.miniappGroupInstallBuiltin(groupId, appId);
       await refreshGroupMiniApps(groupId);
+      return binding;
     },
     [refreshGroupMiniApps],
+  );
+
+  const handleActivateGroupBuiltinFromHub = useCallback(
+    async (groupId: string, appId: string) => {
+      try {
+        const binding = await handleInstallGroupBuiltinMiniApp(groupId, appId);
+        const targetGroup = threadsRef.current.find((th) => th.id === groupId);
+        const appName =
+          binding.manifest?.name ||
+          miniAppsRef.current.find((m) => m.app_id === appId)?.manifest.name ||
+          appId;
+        if (binding.status === "approved") {
+          setSelectedId(groupId);
+          setWebAppHubOpen(false);
+          setActiveWebAppId(null);
+          showSocialNotice(
+            tRef.current("miniAppGroupActivatedToast", {
+              name: appName,
+              group: targetGroup?.title || groupId,
+            }),
+            "info",
+          );
+          await openMiniAppWithPermissionCheck({
+            appId: binding.app_id,
+            mode: "side-panel",
+            groupId: binding.group_id,
+            manifestHint: binding.manifest,
+            sha256Hint: binding.sha256,
+          });
+        } else {
+          showSocialNotice(
+            tRef.current("miniAppGroupPendingSubmittedNotice", { name: appName }),
+            "info",
+          );
+        }
+      } catch (err) {
+        showError(err);
+      }
+    },
+    [handleInstallGroupBuiltinMiniApp, openMiniAppWithPermissionCheck, showError, showSocialNotice],
   );
 
   const handleReviewGroupMiniApp = useCallback(
@@ -14046,6 +14096,7 @@ export default function App() {
             activeMiniAppId={activeMiniAppSession?.app_id ?? null}
             activeGroupId={activeThread?.kind === "group" ? activeThread.id : null}
             activeGroupTitle={activeThread?.kind === "group" ? activeThread.title : null}
+            activeGroupApprovedAppIds={activeGroupApprovedMiniApps.map((b) => b.app_id)}
             groupTargets={miniAppGroupTargets}
             canBuildWithAi={Boolean(aiConfig?.enabled)}
             onChangeConfig={handleWebAppsCfgChange}
@@ -14063,6 +14114,7 @@ export default function App() {
                     : null,
               })
             }
+            onActivateGroupBuiltinMiniApp={handleActivateGroupBuiltinFromHub}
             onToggleMiniAppEnabled={handleToggleMiniAppEnabled}
             onUninstallMiniApp={handleUninstallMiniApp}
             onInstallLocalMiniApp={handleInstallLocalMiniApp}
@@ -15871,7 +15923,16 @@ export default function App() {
                     } else {
                       setMiniAppFullMode(false);
                       if (layout.autoCompactDrawer) setDrawerOpen(false);
-                      if (!activeMiniAppSessionRef.current) {
+                      const curSess = activeMiniAppSessionRef.current;
+                      const staleGroupSession = shouldCloseMiniAppSessionOnThreadChange(
+                        curSess,
+                        activeThread,
+                      );
+                      if (staleGroupSession && curSess) {
+                        void bridge.miniappCloseSession(curSess.session_id).catch(() => undefined);
+                        setActiveMiniAppSession(null);
+                      }
+                      if (!curSess || staleGroupSession) {
                         const groupFirst = activeGroupApprovedMiniApps[0];
                         if (groupFirst) {
                           void openMiniAppWithPermissionCheck({
@@ -17667,6 +17728,9 @@ export default function App() {
                           onSubmitGroupMiniAppLocal={handleSubmitGroupMiniAppLocal}
                           onInstallBuiltinOvertime={(gid) =>
                             handleInstallGroupBuiltinMiniApp(gid, "vn.teza.overtime-register")
+                          }
+                          onInstallBuiltinBulletin={(gid) =>
+                            handleInstallGroupBuiltinMiniApp(gid, "vn.teza.bulletin-board")
                           }
                           onReviewGroupMiniApp={handleReviewGroupMiniApp}
                           onRemoveGroupMiniApp={handleRemoveGroupMiniApp}

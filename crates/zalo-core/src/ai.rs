@@ -76,11 +76,94 @@ const CLI_UTILITY_TIMEOUT: Duration = Duration::from_secs(20);
 const ACP_INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const ACP_PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
 const ACP_MCP_PROMPT_TIMEOUT: Duration = Duration::from_secs(300);
+const ACP_PROMPT_MAX_DURATION: Duration = Duration::from_secs(600);
+const ACP_MCP_PROMPT_MAX_DURATION: Duration = Duration::from_secs(1800);
 const ACP_CANCEL_GRACE_TIMEOUT: Duration = Duration::from_secs(5);
 const ACP_SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_millis(800);
 const ACP_TERMINATE_LOCK_TIMEOUT: Duration = Duration::from_secs(8);
 const ACP_STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACP_CANCEL_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Two-tier activity-aware turn deadline for long-running ACP sessions (ZeroClaw & Antigravity).
+///
+/// Resets `idle_deadline` whenever the child process emits new stdout bytes/events (streaming tokens,
+/// thoughts, tool calls, MCP results) while still enforcing a bounded total turn ceiling (`max_deadline`)
+/// and excluding interactive user permission approval wait-time from both budgets.
+#[derive(Debug, Clone)]
+pub(crate) struct AcpTurnDeadline {
+    idle_timeout: Duration,
+    max_turn_timeout: Duration,
+    idle_deadline: tokio::time::Instant,
+    max_deadline: tokio::time::Instant,
+    cancel_deadline: Option<tokio::time::Instant>,
+}
+
+impl AcpTurnDeadline {
+    pub(crate) fn new(
+        now: tokio::time::Instant,
+        idle_timeout: Duration,
+        max_turn_timeout: Duration,
+    ) -> Self {
+        let effective_max = max_turn_timeout.max(idle_timeout);
+        Self {
+            idle_timeout,
+            max_turn_timeout: effective_max,
+            idle_deadline: now + idle_timeout,
+            max_deadline: now + effective_max,
+            cancel_deadline: None,
+        }
+    }
+
+    pub(crate) fn record_activity(&mut self, now: tokio::time::Instant) {
+        if self.cancel_deadline.is_none() {
+            self.idle_deadline = now + self.idle_timeout;
+        }
+    }
+
+    pub(crate) fn pause_for_approval(&mut self, now: tokio::time::Instant, waited: Duration) {
+        if self.cancel_deadline.is_none() {
+            self.max_deadline += waited;
+            self.idle_deadline = now + self.idle_timeout;
+        }
+    }
+
+    pub(crate) fn clamp_for_cancel(&mut self, grace_deadline: tokio::time::Instant) {
+        self.cancel_deadline = Some(match self.cancel_deadline {
+            Some(prev) => prev.min(grace_deadline),
+            None => self.effective_deadline().min(grace_deadline),
+        });
+    }
+
+    pub(crate) fn effective_deadline(&self) -> tokio::time::Instant {
+        if let Some(c) = self.cancel_deadline {
+            return c;
+        }
+        self.idle_deadline.min(self.max_deadline)
+    }
+
+    pub(crate) fn is_expired(&self, now: tokio::time::Instant) -> bool {
+        now >= self.effective_deadline()
+    }
+
+    pub(crate) fn timeout_error_message(
+        &self,
+        now: tokio::time::Instant,
+        provider_label: &str,
+        hint: &str,
+    ) -> String {
+        if now >= self.max_deadline {
+            let mins = (self.max_turn_timeout.as_secs() / 60).max(1);
+            format!(
+                "Phiên thực thi {provider_label} đã vượt quá giới hạn tối đa {mins} phút. Hãy chia nhỏ yêu cầu thành từng bước và thử lại."
+            )
+        } else {
+            format!(
+                "{provider_label} không có phản hồi mới sau {} giây liên tiếp. {hint}",
+                self.idle_timeout.as_secs()
+            )
+        }
+    }
+}
 
 pub const MAX_ZEROCLAW_ALLOWED_ROOTS: usize = 32;
 pub const MAX_ZEROCLAW_ALLOWED_ROOT_LEN: usize = 512;
@@ -6554,10 +6637,10 @@ impl ZeroClawAcpManager {
             system_prompt,
             mcp_bridge,
         );
-        let prompt_timeout = if mcp_bridge.is_some() {
-            ACP_MCP_PROMPT_TIMEOUT
+        let (prompt_idle_timeout, prompt_max_duration) = if mcp_bridge.is_some() {
+            (ACP_MCP_PROMPT_TIMEOUT, ACP_MCP_PROMPT_MAX_DURATION)
         } else {
-            ACP_PROMPT_TIMEOUT
+            (ACP_PROMPT_TIMEOUT, ACP_PROMPT_MAX_DURATION)
         };
 
         for attempt in 0..2 {
@@ -6726,14 +6809,19 @@ impl ZeroClawAcpManager {
             let mut cancel_sent = false;
             let mut shutdown_seen = false;
             let mut was_cancelled = false;
-            let mut deadline = tokio::time::Instant::now() + prompt_timeout;
+            let mut turn_deadline = AcpTurnDeadline::new(
+                tokio::time::Instant::now(),
+                prompt_idle_timeout,
+                prompt_max_duration,
+            );
 
             loop {
                 if !cancel_sent && cancel.is_cancelled() {
                     cancel_sent = true;
                     was_cancelled = true;
                     let _ = send_acp_cancel_line(&slot.stdin, &slot.acp_session_id).await;
-                    deadline = deadline.min(tokio::time::Instant::now() + ACP_CANCEL_GRACE_TIMEOUT);
+                    turn_deadline
+                        .clamp_for_cancel(tokio::time::Instant::now() + ACP_CANCEL_GRACE_TIMEOUT);
                 }
                 if !shutdown_seen && slot.shutdown.is_cancelled() {
                     shutdown_seen = true;
@@ -6742,14 +6830,20 @@ impl ZeroClawAcpManager {
                         cancel_sent = true;
                         let _ = send_acp_cancel_line(&slot.stdin, &slot.acp_session_id).await;
                     }
-                    deadline =
-                        deadline.min(tokio::time::Instant::now() + ACP_SHUTDOWN_GRACE_TIMEOUT);
+                    turn_deadline.clamp_for_cancel(
+                        tokio::time::Instant::now() + ACP_SHUTDOWN_GRACE_TIMEOUT,
+                    );
                 }
-                if tokio::time::Instant::now() >= deadline {
+                let now_check = tokio::time::Instant::now();
+                if turn_deadline.is_expired(now_check) {
                     if !was_cancelled {
                         turn.io_or_timeout_err = Some(anyhow::anyhow!(
-                            "ZeroClaw không phản hồi sau {} giây. Hãy thử hỏi ngắn hơn hoặc kiểm tra cấu hình ZeroClaw.",
-                            prompt_timeout.as_secs()
+                            "{}",
+                            turn_deadline.timeout_error_message(
+                                now_check,
+                                "ZeroClaw",
+                                "Hãy thử hỏi ngắn hơn hoặc kiểm tra cấu hình ZeroClaw."
+                            )
                         ));
                     }
                     break;
@@ -6758,6 +6852,7 @@ impl ZeroClawAcpManager {
                 // Drain any complete `\n`-terminated lines already buffered before awaiting more I/O.
                 match state.stdout_reader.pop_complete_line() {
                     Ok(Some(line)) => {
+                        turn_deadline.record_activity(tokio::time::Instant::now());
                         if turn.handle_line(
                             &line,
                             &slot.acp_session_id,
@@ -6777,13 +6872,14 @@ impl ZeroClawAcpManager {
                     Ok(None) => {}
                 }
 
+                let sleep_target = turn_deadline.effective_deadline();
                 tokio::select! {
                     biased;
                     _ = cancel.notified(), if !cancel_sent => {
                         cancel_sent = true;
                         was_cancelled = true;
                         let _ = send_acp_cancel_line(&slot.stdin, &slot.acp_session_id).await;
-                        deadline = deadline.min(tokio::time::Instant::now() + ACP_CANCEL_GRACE_TIMEOUT);
+                        turn_deadline.clamp_for_cancel(tokio::time::Instant::now() + ACP_CANCEL_GRACE_TIMEOUT);
                     }
                     _ = slot.shutdown.notified(), if !shutdown_seen => {
                         shutdown_seen = true;
@@ -6792,13 +6888,18 @@ impl ZeroClawAcpManager {
                             cancel_sent = true;
                             let _ = send_acp_cancel_line(&slot.stdin, &slot.acp_session_id).await;
                         }
-                        deadline = deadline.min(tokio::time::Instant::now() + ACP_SHUTDOWN_GRACE_TIMEOUT);
+                        turn_deadline.clamp_for_cancel(tokio::time::Instant::now() + ACP_SHUTDOWN_GRACE_TIMEOUT);
                     }
-                    _ = tokio::time::sleep_until(deadline) => {
+                    _ = tokio::time::sleep_until(sleep_target) => {
                         if !was_cancelled {
+                            let now_expired = tokio::time::Instant::now();
                             turn.io_or_timeout_err = Some(anyhow::anyhow!(
-                                "ZeroClaw không phản hồi sau {} giây. Hãy thử hỏi ngắn hơn hoặc kiểm tra cấu hình ZeroClaw.",
-                                prompt_timeout.as_secs()
+                                "{}",
+                                turn_deadline.timeout_error_message(
+                                    now_expired,
+                                    "ZeroClaw",
+                                    "Hãy thử hỏi ngắn hơn hoặc kiểm tra cấu hình ZeroClaw."
+                                )
                             ));
                         }
                         break;
@@ -6837,7 +6938,9 @@ impl ZeroClawAcpManager {
                                 turn.io_or_timeout_err = Some(anyhow::anyhow!("Lỗi đọc phản hồi ZeroClaw ACP: {err}"));
                                 break;
                             }
-                            Ok(_) => {}
+                            Ok(_) => {
+                                turn_deadline.record_activity(tokio::time::Instant::now());
+                            }
                         }
                     }
                 }
@@ -11006,5 +11109,44 @@ model_provider = "openrouter.default"
             Some(&mcp),
         );
         assert_ne!(fp_off, fp_on);
+    }
+
+    #[test]
+    fn acp_turn_deadline_resets_idle_on_activity_pauses_for_approval_and_caps_total() {
+        let t0 = tokio::time::Instant::now();
+        let mut d = AcpTurnDeadline::new(t0, Duration::from_secs(300), Duration::from_secs(1800));
+        assert_eq!(d.effective_deadline(), t0 + Duration::from_secs(300));
+        assert!(!d.is_expired(t0 + Duration::from_secs(299)));
+        assert!(d.is_expired(t0 + Duration::from_secs(300)));
+
+        // Streaming / tool activity at t=250s pushes idle deadline past 300s to 550s
+        d.record_activity(t0 + Duration::from_secs(250));
+        assert_eq!(d.effective_deadline(), t0 + Duration::from_secs(550));
+        assert!(!d.is_expired(t0 + Duration::from_secs(350)));
+        let idle_msg = d.timeout_error_message(
+            t0 + Duration::from_secs(550),
+            "Antigravity CLI",
+            "Hãy thử lại.",
+        );
+        assert!(idle_msg.contains("300 giây liên tiếp"));
+
+        // User approval think-time pauses both idle and max budgets
+        d.pause_for_approval(t0 + Duration::from_secs(500), Duration::from_secs(120));
+        assert_eq!(d.effective_deadline(), t0 + Duration::from_secs(800));
+
+        // Continuous activity near max ceiling is still bounded by max_deadline (1800 + 120 = 1920s)
+        d.record_activity(t0 + Duration::from_secs(1850));
+        assert_eq!(d.effective_deadline(), t0 + Duration::from_secs(1920));
+        let max_msg = d.timeout_error_message(
+            t0 + Duration::from_secs(1920),
+            "Antigravity CLI",
+            "Hãy thử lại.",
+        );
+        assert!(max_msg.contains("30 phút"));
+
+        // Cancel grace clamps effective deadline and is never pushed back by subsequent activity
+        d.clamp_for_cancel(t0 + Duration::from_secs(1855));
+        d.record_activity(t0 + Duration::from_secs(1852));
+        assert_eq!(d.effective_deadline(), t0 + Duration::from_secs(1855));
     }
 }

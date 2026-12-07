@@ -40,9 +40,10 @@ use crate::ai::{
     is_placeholder_none, kill_and_reap_acp_child, managed_ai_workspace_dir,
     parse_ai_summary_output, sanitize_ai_session_slug, sanitize_obsidian_vault_path,
     sanitize_zeroclaw_allowed_roots, scrub_secret, strip_ansi_escapes, truncate_chars,
-    truncate_preserving_closing_fence, AiBackend, AiCancelToken, AiChatTurn, AiConfig, AiOperation,
-    AiReplyDto, AiStreamEvent, ParsedSummaryOutput, SystemAccessLevel, TezaAccessLevel,
-    ZeroClawMcpBridgeConfig, DEFAULT_ZEROCLAW_MODEL, MAX_CLI_PROMPT_CHARS, MAX_ERROR_EXCERPT_CHARS,
+    truncate_preserving_closing_fence, AcpTurnDeadline, AiBackend, AiCancelToken, AiChatTurn,
+    AiConfig, AiOperation, AiReplyDto, AiStreamEvent, ParsedSummaryOutput, SystemAccessLevel,
+    TezaAccessLevel, ZeroClawMcpBridgeConfig, DEFAULT_ZEROCLAW_MODEL, MAX_CLI_PROMPT_CHARS,
+    MAX_ERROR_EXCERPT_CHARS,
     MAX_STREAM_OUTPUT_BYTES,
 };
 use crate::relay::RelayConfig;
@@ -82,6 +83,8 @@ const AGY_INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const AGY_SET_CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 const AGY_PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
 const AGY_MCP_PROMPT_TIMEOUT: Duration = Duration::from_secs(300);
+const AGY_PROMPT_MAX_DURATION: Duration = Duration::from_secs(600);
+const AGY_MCP_PROMPT_MAX_DURATION: Duration = Duration::from_secs(1800);
 const AGY_PERMISSION_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 const AGY_CANCEL_GRACE_TIMEOUT: Duration = Duration::from_secs(5);
 const AGY_SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_millis(800);
@@ -3226,10 +3229,10 @@ impl AntigravityAcpManager {
             system_prompt,
             mcp_bridge,
         );
-        let prompt_timeout = if mcp_bridge.is_some() {
-            AGY_MCP_PROMPT_TIMEOUT
+        let (prompt_idle_timeout, prompt_max_duration) = if mcp_bridge.is_some() {
+            (AGY_MCP_PROMPT_TIMEOUT, AGY_MCP_PROMPT_MAX_DURATION)
         } else {
-            AGY_PROMPT_TIMEOUT
+            (AGY_PROMPT_TIMEOUT, AGY_PROMPT_MAX_DURATION)
         };
 
         for attempt in 0..2 {
@@ -3383,14 +3386,19 @@ impl AntigravityAcpManager {
             let mut cancel_sent = false;
             let mut shutdown_seen = false;
             let mut was_cancelled = false;
-            let mut deadline = tokio::time::Instant::now() + prompt_timeout;
+            let mut turn_deadline = AcpTurnDeadline::new(
+                tokio::time::Instant::now(),
+                prompt_idle_timeout,
+                prompt_max_duration,
+            );
 
             loop {
                 if !cancel_sent && (cancel.is_cancelled() || turn_cancel.is_cancelled()) {
                     cancel_sent = true;
                     was_cancelled = true;
                     let _ = send_agy_cancel_line(&slot.stdin, &slot.acp_session_id).await;
-                    deadline = deadline.min(tokio::time::Instant::now() + AGY_CANCEL_GRACE_TIMEOUT);
+                    turn_deadline
+                        .clamp_for_cancel(tokio::time::Instant::now() + AGY_CANCEL_GRACE_TIMEOUT);
                 }
                 if !shutdown_seen && slot.shutdown.is_cancelled() {
                     shutdown_seen = true;
@@ -3399,14 +3407,20 @@ impl AntigravityAcpManager {
                         cancel_sent = true;
                         let _ = send_agy_cancel_line(&slot.stdin, &slot.acp_session_id).await;
                     }
-                    deadline =
-                        deadline.min(tokio::time::Instant::now() + AGY_SHUTDOWN_GRACE_TIMEOUT);
+                    turn_deadline.clamp_for_cancel(
+                        tokio::time::Instant::now() + AGY_SHUTDOWN_GRACE_TIMEOUT,
+                    );
                 }
-                if tokio::time::Instant::now() >= deadline {
+                let now_check = tokio::time::Instant::now();
+                if turn_deadline.is_expired(now_check) {
                     if !was_cancelled {
                         turn.io_or_timeout_err = Some(anyhow!(
-                            "Antigravity CLI không phản hồi sau {} giây. Hãy thử hỏi ngắn hơn hoặc kiểm tra kết nối.",
-                            prompt_timeout.as_secs()
+                            "{}",
+                            turn_deadline.timeout_error_message(
+                                now_check,
+                                "Antigravity CLI",
+                                "Hãy thử hỏi ngắn hơn hoặc kiểm tra kết nối."
+                            )
                         ));
                     }
                     break;
@@ -3414,6 +3428,7 @@ impl AntigravityAcpManager {
 
                 match state.stdout_reader.pop_complete_line() {
                     Ok(Some(line)) => {
+                        turn_deadline.record_activity(tokio::time::Instant::now());
                         if let Some(msg) = parse_agy_inbound_line(&line) {
                             match msg {
                                 AgyInboundMessage::PermissionRequest {
@@ -3461,12 +3476,15 @@ impl AntigravityAcpManager {
                                             )
                                             .await;
                                         }
-                                        deadline = deadline.min(
+                                        turn_deadline.clamp_for_cancel(
                                             tokio::time::Instant::now() + AGY_CANCEL_GRACE_TIMEOUT,
                                         );
                                     } else {
-                                        // Do not charge user approval think-time against the model turn deadline.
-                                        deadline += wait_started.elapsed();
+                                        // Do not charge user approval think-time against either idle or total turn budgets.
+                                        turn_deadline.pause_for_approval(
+                                            tokio::time::Instant::now(),
+                                            wait_started.elapsed(),
+                                        );
                                     }
 
                                     if let Err(err) = write_res {
@@ -3510,19 +3528,20 @@ impl AntigravityAcpManager {
                     Ok(None) => {}
                 }
 
+                let sleep_target = turn_deadline.effective_deadline();
                 tokio::select! {
                     biased;
                     _ = cancel.notified(), if !cancel_sent => {
                         cancel_sent = true;
                         was_cancelled = true;
                         let _ = send_agy_cancel_line(&slot.stdin, &slot.acp_session_id).await;
-                        deadline = deadline.min(tokio::time::Instant::now() + AGY_CANCEL_GRACE_TIMEOUT);
+                        turn_deadline.clamp_for_cancel(tokio::time::Instant::now() + AGY_CANCEL_GRACE_TIMEOUT);
                     }
                     _ = turn_cancel.notified(), if !cancel_sent => {
                         cancel_sent = true;
                         was_cancelled = true;
                         let _ = send_agy_cancel_line(&slot.stdin, &slot.acp_session_id).await;
-                        deadline = deadline.min(tokio::time::Instant::now() + AGY_CANCEL_GRACE_TIMEOUT);
+                        turn_deadline.clamp_for_cancel(tokio::time::Instant::now() + AGY_CANCEL_GRACE_TIMEOUT);
                     }
                     _ = slot.shutdown.notified(), if !shutdown_seen => {
                         shutdown_seen = true;
@@ -3531,13 +3550,18 @@ impl AntigravityAcpManager {
                             cancel_sent = true;
                             let _ = send_agy_cancel_line(&slot.stdin, &slot.acp_session_id).await;
                         }
-                        deadline = deadline.min(tokio::time::Instant::now() + AGY_SHUTDOWN_GRACE_TIMEOUT);
+                        turn_deadline.clamp_for_cancel(tokio::time::Instant::now() + AGY_SHUTDOWN_GRACE_TIMEOUT);
                     }
-                    _ = tokio::time::sleep_until(deadline) => {
+                    _ = tokio::time::sleep_until(sleep_target) => {
                         if !was_cancelled {
+                            let now_expired = tokio::time::Instant::now();
                             turn.io_or_timeout_err = Some(anyhow!(
-                                "Antigravity CLI không phản hồi sau {} giây. Hãy thử hỏi ngắn hơn hoặc kiểm tra kết nối.",
-                                prompt_timeout.as_secs()
+                                "{}",
+                                turn_deadline.timeout_error_message(
+                                    now_expired,
+                                    "Antigravity CLI",
+                                    "Hãy thử hỏi ngắn hơn hoặc kiểm tra kết nối."
+                                )
                             ));
                         }
                         break;
@@ -3575,7 +3599,9 @@ impl AntigravityAcpManager {
                                 turn.io_or_timeout_err = Some(anyhow!("Lỗi đọc phản hồi Antigravity ACP: {err}"));
                                 break;
                             }
-                            Ok(_) => {}
+                            Ok(_) => {
+                                turn_deadline.record_activity(tokio::time::Instant::now());
+                            }
                         }
                     }
                 }

@@ -276,7 +276,8 @@ export interface GroupAdminPanelProps {
   ) => Promise<void>;
   onPickSharedFolder?: () => Promise<string | null>;
   onSubmitGroupMiniAppLocal?: (groupId: string) => Promise<void>;
-  onInstallBuiltinOvertime?: (groupId: string) => Promise<void>;
+  onInstallBuiltinOvertime?: (groupId: string) => Promise<MiniAppGroupBindingDto | void>;
+  onInstallBuiltinBulletin?: (groupId: string) => Promise<MiniAppGroupBindingDto | void>;
   onReviewGroupMiniApp?: (
     groupId: string,
     appId: string,
@@ -645,6 +646,7 @@ export function GroupAdminPanel({
   onPickSharedFolder,
   onSubmitGroupMiniAppLocal,
   onInstallBuiltinOvertime,
+  onInstallBuiltinBulletin,
   onReviewGroupMiniApp,
   onRemoveGroupMiniApp,
   onQuickBuildMiniAppWithAi,
@@ -756,6 +758,7 @@ export function GroupAdminPanel({
       onRefreshMiniApps ||
       onSubmitGroupMiniAppLocal ||
       onInstallBuiltinOvertime ||
+      onInstallBuiltinBulletin ||
       onSetMiniAppDriver,
   );
   const hasAdminControls = canEditInfo || isLeaderOrDeputy;
@@ -1883,8 +1886,43 @@ export function GroupAdminPanel({
     setMiniAppBusyKey("install-overtime");
     setMiniAppNotice(null);
     try {
-      await onInstallBuiltinOvertime(groupId);
-      setMiniAppNotice({ tone: "success", text: t("groupMiniAppOvertimeInstalledNotice") });
+      const binding = await onInstallBuiltinOvertime(groupId);
+      if (binding && binding.status === "pending") {
+        setMiniAppNotice({
+          tone: "success",
+          text: t("miniAppGroupPendingSubmittedNotice", {
+            name: binding.manifest?.name || "Đăng ký tăng ca",
+          }),
+        });
+      } else {
+        setMiniAppNotice({ tone: "success", text: t("groupMiniAppOvertimeInstalledNotice") });
+      }
+    } catch (err) {
+      setMiniAppNotice({
+        tone: "error",
+        text: formatErrorMessage(err, l, t("groupMiniAppActionError")),
+      });
+    } finally {
+      setMiniAppBusyKey(null);
+    }
+  };
+
+  const handleInstallBulletin = async () => {
+    if (!onInstallBuiltinBulletin || isLocked || miniAppBusyKey) return;
+    setMiniAppBusyKey("install-bulletin");
+    setMiniAppNotice(null);
+    try {
+      const binding = await onInstallBuiltinBulletin(groupId);
+      if (binding && binding.status === "pending") {
+        setMiniAppNotice({
+          tone: "success",
+          text: t("miniAppGroupPendingSubmittedNotice", {
+            name: binding.manifest?.name || "Bảng tin Ghim",
+          }),
+        });
+      } else {
+        setMiniAppNotice({ tone: "success", text: t("groupMiniAppBulletinInstalledNotice") });
+      }
     } catch (err) {
       setMiniAppNotice({
         tone: "error",
@@ -2120,6 +2158,27 @@ export function GroupAdminPanel({
                       <Blocks className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
                     )}
                     <span className="truncate">{t("groupMiniAppInstallOvertimeBtn")}</span>
+                  </button>
+                )}
+                {onInstallBuiltinBulletin && (
+                  <button
+                    type="button"
+                    data-testid="group-miniapps-install-bulletin-btn"
+                    disabled={isLocked || Boolean(miniAppBusyKey)}
+                    onClick={() => void handleInstallBulletin()}
+                    className="hover-menu flex w-full items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11.5px] font-semibold disabled:opacity-50"
+                    style={{
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    {miniAppBusyKey === "install-bulletin" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Blocks className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                    )}
+                    <span className="truncate">{t("groupMiniAppInstallBulletinBtn")}</span>
                   </button>
                 )}
                 {onQuickBuildMiniAppFromTemplate && (

@@ -37,7 +37,7 @@ use crate::miniapps::drivers::{
     encode_zalo_approval_message, encode_zalo_event_message,
     parse_and_verify_zalo_approval_message, reduce_group_db_events, GroupAdminRoleSet,
     GroupDbEvent, GroupDbFilter, GroupDbOperation, GroupDbRecord, GroupStorageDriver,
-    SharedFolderDriver, ZaloNativeDriver,
+    SharedFolderDriver, ZaloNativeDriver, ZALO_APPROVE_PREFIX,
 };
 use crate::miniapps::hub_driver::{
     has_hub_token, load_all_hub_tokens_by_origin, load_hub_token, save_hub_token,
@@ -46,6 +46,7 @@ use crate::miniapps::hub_driver::{
 };
 use crate::miniapps::manifest::{
     validate_app_id, validate_relative_asset_path, MiniAppManifest, MiniAppPermission,
+    MiniAppScope,
 };
 use crate::miniapps::net_proxy::{
     validate_net_fetch_request, validate_resolved_ip_for_net_fetch, validate_url_against_manifest,
@@ -1640,6 +1641,12 @@ pub(crate) async fn miniapp_open_session(
     };
     if !has_non_builtin_override {
         if let Some((manifest, _, _)) = find_builtin_seed(&clean_app_id) {
+            if manifest.scope == MiniAppScope::Group && !want_sandbox {
+                return Err(format!(
+                    "Mini App '{}' chỉ hoạt động trong nhóm chat. Hãy mở một nhóm rồi kích hoạt trong Quản lý nhóm → Mini App (hoặc chọn nhóm từ Mini Apps Hub).",
+                    manifest.name
+                ));
+            }
             if !want_sandbox {
                 let store = state.store.lock().await;
                 if let Some(row) = store
@@ -2732,6 +2739,80 @@ pub(crate) async fn miniapp_group_list(
                 }
             }
         }
+    } else if driver.driver_kind == MINIAPP_DRIVER_ZALO_NATIVE {
+        // Hydrate verified Admin `[TezaApp-Approve|...]` messages for built-in group Mini Apps
+        // so teammates (and the Admin on another device) automatically see approved group apps.
+        let approve_candidates: Vec<MessageDto> = {
+            let store = state.store.lock().await;
+            store
+                .load_messages(&gid, None, ZALO_NATIVE_SCAN_LIMIT)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| !m.is_recalled && m.text.contains(ZALO_APPROVE_PREFIX))
+                .collect()
+        };
+        if !approve_candidates.is_empty() {
+            let (_, _, _, admins, _) = resolve_group_context(&state, &gid).await;
+            let mut latest_by_app: HashMap<String, crate::miniapps::drivers::GroupApprovalRecord> =
+                HashMap::new();
+            for msg in &approve_candidates {
+                if let Ok(Some(rec)) = parse_and_verify_zalo_approval_message(
+                    &msg.text,
+                    &gid,
+                    &msg.sender_id,
+                    &admins,
+                    msg.ts,
+                ) {
+                    let replace = latest_by_app
+                        .get(&rec.app_id)
+                        .is_none_or(|prev| rec.approved_at_ms >= prev.approved_at_ms);
+                    if replace {
+                        latest_by_app.insert(rec.app_id.clone(), rec);
+                    }
+                }
+            }
+            if !latest_by_app.is_empty() {
+                let store = state.store.lock().await;
+                let existing_rows = store
+                    .list_miniapp_group_bindings(&gid, None)
+                    .unwrap_or_default();
+                for (aid, approval) in latest_by_app {
+                    if existing_rows
+                        .iter()
+                        .any(|r| r.app_id == aid && r.status == MINIAPP_BINDING_APPROVED)
+                    {
+                        continue;
+                    }
+                    let revoked_ts = store
+                        .get_miniapp_kv("__sys_zalo_revoked__", Some(&gid), &aid)
+                        .ok()
+                        .flatten()
+                        .and_then(|e| e.value_json.trim().parse::<i64>().ok())
+                        .unwrap_or(0);
+                    if revoked_ts > 0 && approval.approved_at_ms <= revoked_ts {
+                        continue;
+                    }
+                    if let Some((manifest, builtin_sha, _)) = find_builtin_seed(&aid) {
+                        if let Ok(manifest_json) = serde_json::to_string(&manifest) {
+                            let _ = store.upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+                                group_id: gid.clone(),
+                                app_id: manifest.id.clone(),
+                                version: manifest.version.clone(),
+                                sha256: builtin_sha,
+                                status: MINIAPP_BINDING_APPROVED.to_string(),
+                                submitted_by: approval.approved_by_uid.clone(),
+                                approved_by: approval.approved_by_uid,
+                                reject_reason: String::new(),
+                                manifest_json,
+                                package_path: String::new(),
+                                created_at: approval.approved_at_ms,
+                                updated_at: approval.approved_at_ms,
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let mut records = {
@@ -2977,6 +3058,9 @@ pub(crate) async fn miniapp_group_submit_local(
 
     let saved = {
         let store = state.store.lock().await;
+        if effective_status == MINIAPP_BINDING_APPROVED {
+            let _ = store.delete_miniapp_kv("__sys_zalo_revoked__", Some(&gid), &packed.manifest.id);
+        }
         store
             .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
                 group_id: gid.clone(),
@@ -3127,6 +3211,9 @@ pub(crate) async fn miniapp_group_install_builtin(
 
     let saved = {
         let store = state.store.lock().await;
+        if status == MINIAPP_BINDING_APPROVED {
+            let _ = store.delete_miniapp_kv("__sys_zalo_revoked__", Some(&gid), &packed.manifest.id);
+        }
         store
             .upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
                 group_id: gid.clone(),
@@ -3376,6 +3463,14 @@ pub(crate) async fn miniapp_group_remove(
 
     state.miniapps.close_sessions_for_group_app(&gid, &aid);
     let store = state.store.lock().await;
+    if driver.driver_kind == MINIAPP_DRIVER_ZALO_NATIVE {
+        let _ = store.set_miniapp_kv(
+            "__sys_zalo_revoked__",
+            Some(&gid),
+            &aid,
+            &chrono_now_ms().to_string(),
+        );
+    }
     match version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(v) => store
             .delete_miniapp_group_binding(&gid, &aid, v)
