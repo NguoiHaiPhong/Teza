@@ -63,9 +63,10 @@ use crate::miniapps::protocol::{
 };
 use crate::miniapps::sdk_assets::SKILL_MD_CONTENT;
 use crate::miniapps::store_client::{
-    download_and_verify_store_package, evaluate_permission_escalation, fetch_store_catalog,
-    load_store_sources, save_store_sources, MiniAppStoreCatalogDto, MiniAppStoreSourceDto,
-    MiniAppStoreSourceInput, StoreFetchOptions,
+    compare_semver, download_and_verify_store_package, evaluate_permission_escalation,
+    fetch_store_catalog, find_and_download_store_package_by_sha, load_store_sources,
+    save_store_sources, MiniAppStoreCatalogDto, MiniAppStoreSourceDto, MiniAppStoreSourceInput,
+    StoreFetchOptions,
 };
 use crate::miniapps::xlsx_export::{build_xlsx_from_rpc_params, sanitize_xlsx_filename};
 use crate::runtime::{chrono_now_ms, clear_expired_session, expired_code, main_window_hwnd, AppState};
@@ -1422,17 +1423,26 @@ pub(crate) async fn miniapp_open_session(
             .into_iter()
             .filter(|b| b.app_id == clean_app_id)
             .collect();
+        let best_approved = matching
+            .iter()
+            .filter(|b| b.status == MINIAPP_BINDING_APPROVED)
+            .max_by(|a, b| {
+                compare_semver(&a.version, &b.version).then_with(|| a.updated_at.cmp(&b.updated_at))
+            })
+            .cloned();
         let binding = if want_sandbox {
             matching
                 .iter()
-                .find(|b| b.status == MINIAPP_BINDING_PENDING)
-                .or_else(|| matching.iter().find(|b| b.status == MINIAPP_BINDING_APPROVED))
-                .or_else(|| matching.first())
+                .filter(|b| b.status == MINIAPP_BINDING_PENDING)
+                .max_by(|a, b| {
+                    compare_semver(&a.version, &b.version)
+                        .then_with(|| a.updated_at.cmp(&b.updated_at))
+                })
                 .cloned()
+                .or(best_approved)
+                .or_else(|| matching.into_iter().next())
         } else {
-            matching
-                .into_iter()
-                .find(|b| b.status == MINIAPP_BINDING_APPROVED)
+            best_approved
         }
         .ok_or_else(|| {
             if want_sandbox {
@@ -1444,8 +1454,36 @@ pub(crate) async fn miniapp_open_session(
             }
         })?;
 
-        let (manifest, route_kind, package_files, entry_url) = if !binding.package_path.trim().is_empty() {
-            let pkg_path = PathBuf::from(&binding.package_path);
+        let explicit_pkg_path = (!binding.package_path.trim().is_empty())
+            .then(|| PathBuf::from(&binding.package_path))
+            .filter(|p| p.is_file());
+        let cached_group_pkg_path = state
+            .miniapps
+            .group_package_path(&gid, &binding.app_id, &binding.version)
+            .ok()
+            .filter(|p| p.is_file());
+        let matching_personal_pkg_path = {
+            let store = state.store.lock().await;
+            store
+                .get_miniapp_install(&clean_app_id)
+                .ok()
+                .flatten()
+                .filter(|inst| {
+                    inst.source != "builtin" && verify_sha256_hex(&inst.sha256, &binding.sha256)
+                })
+                .and_then(|_| state.miniapps.personal_package_path(&clean_app_id).ok())
+                .filter(|p| p.is_file())
+        };
+        let local_pkg_path = explicit_pkg_path
+            .or(cached_group_pkg_path)
+            .or(matching_personal_pkg_path);
+
+        let builtin_seed = find_builtin_seed(&clean_app_id);
+        let exact_builtin_match = builtin_seed
+            .as_ref()
+            .is_some_and(|(_, builtin_sha, _)| verify_sha256_hex(builtin_sha, &binding.sha256));
+
+        let (manifest, route_kind, package_files, entry_url) = if let Some(pkg_path) = local_pkg_path {
             let expected_sha = binding.sha256.clone();
             let expected_id = binding.app_id.clone();
             let expected_ver = binding.version.clone();
@@ -1489,42 +1527,8 @@ pub(crate) async fn miniapp_open_session(
                 Some(Arc::new(files)),
                 url,
             )
-        } else if let Some((manifest, builtin_sha, _)) = find_builtin_seed(&clean_app_id)
-            .filter(|(_, builtin_sha, _)| {
-                verify_sha256_hex(builtin_sha, &binding.sha256)
-                    || binding.package_path.trim().is_empty()
-            })
-        {
-            // When Teza upgrades a built-in group Mini App (e.g. `vn.teza.overtime-register`
-            // v1.0.0 -> v2.0.0), existing groups whose approved binding was installed from the
-            // embedded built-in (`package_path == ""`) transparently upgrade to the new built-in
-            // seed instead of failing with "Không tìm thấy gói tệp". External uploaded/Store/Hub
-            // packages always carry a non-empty `package_path` or non-builtin `app_id` and keep
-            // strict SHA-256 pinning.
-            if !verify_sha256_hex(&builtin_sha, &binding.sha256)
-                || binding.version != manifest.version
-            {
-                if let Ok(manifest_json) = serde_json::to_string(&manifest) {
-                    let old_version = binding.version.clone();
-                    let now_ms = chrono_now_ms();
-                    let upgraded = MiniAppGroupBindingRecord {
-                        version: manifest.version.clone(),
-                        sha256: builtin_sha.clone(),
-                        manifest_json,
-                        updated_at: now_ms,
-                        ..binding.clone()
-                    };
-                    let store = state.store.lock().await;
-                    let _ = store.upsert_miniapp_group_binding(&upgraded);
-                    if old_version != upgraded.version {
-                        let _ = store.delete_miniapp_group_binding(
-                            &upgraded.group_id,
-                            &upgraded.app_id,
-                            &old_version,
-                        );
-                    }
-                }
-            }
+        } else if exact_builtin_match {
+            let (manifest, _, _) = builtin_seed.unwrap();
             let url = format!(
                 "{origin}/builtin/{}/{}?sid={session_id}",
                 manifest.id, manifest.entry
@@ -1588,9 +1592,111 @@ pub(crate) async fn miniapp_open_session(
                 url,
             )
         } else {
-            return Err(format!(
-                "Không tìm thấy gói tệp cho Mini App nhóm '{clean_app_id}'."
-            ));
+            // Auto-fetch the exact approved `(app_id, version, sha256)` package from enabled
+            // Store sources (e.g. Official GitHub Store `NguoiHaiPhong/teza-miniapps`), verifying
+            // SHA-256 + Minisign Ed25519 + static linter, then cache locally for offline launches.
+            let root = state.paths.root.clone();
+            let (sources, tokens_by_origin) = tokio::task::spawn_blocking(move || {
+                (
+                    load_store_sources(&root),
+                    load_all_hub_tokens_by_origin(&root),
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            let relay = state.relay_cfg.lock().await.clone();
+            let store_download = find_and_download_store_package_by_sha(
+                &sources,
+                &binding.app_id,
+                Some(&binding.version),
+                &binding.sha256,
+                &relay,
+                &tokens_by_origin,
+                StoreFetchOptions::default(),
+            )
+            .await;
+
+            if let Ok((packed, archive_bytes)) = store_download {
+                let mut cached_path_str = String::new();
+                if let Ok(cache_path) =
+                    state
+                        .miniapps
+                        .group_package_path(&gid, &binding.app_id, &binding.version)
+                {
+                    let cache_clone = cache_path.clone();
+                    let write_res = tokio::task::spawn_blocking(move || {
+                        write_bytes_atomic(&cache_clone, &archive_bytes)
+                    })
+                    .await;
+                    if matches!(write_res, Ok(Ok(()))) {
+                        cached_path_str = cache_path.to_string_lossy().into_owned();
+                    }
+                }
+                if let Ok(manifest_json) = serde_json::to_string(&packed.manifest) {
+                    let updated = MiniAppGroupBindingRecord {
+                        manifest_json,
+                        package_path: cached_path_str,
+                        updated_at: chrono_now_ms(),
+                        ..binding.clone()
+                    };
+                    let store = state.store.lock().await;
+                    let _ = store.upsert_miniapp_group_binding(&updated);
+                }
+                let url = format!(
+                    "{origin}/app/{}/{}?sid={session_id}",
+                    packed.manifest.id, packed.manifest.entry
+                );
+                (
+                    packed.manifest,
+                    MiniAppSessionRouteKind::GroupPackage,
+                    Some(Arc::new(packed.files)),
+                    url,
+                )
+            } else if let Some((manifest, builtin_sha, _)) = builtin_seed.filter(|(m, _, _)| {
+                binding.package_path.trim().is_empty()
+                    && compare_semver(&m.version, &binding.version) != std::cmp::Ordering::Less
+            }) {
+                // Safe offline fallback / transparent upgrade ONLY when embedded built-in is >=
+                // the approved version (never silently downgrades a newer GitHub Store version).
+                if !verify_sha256_hex(&builtin_sha, &binding.sha256)
+                    || binding.version != manifest.version
+                {
+                    if let Ok(manifest_json) = serde_json::to_string(&manifest) {
+                        let old_version = binding.version.clone();
+                        let now_ms = chrono_now_ms();
+                        let upgraded = MiniAppGroupBindingRecord {
+                            version: manifest.version.clone(),
+                            sha256: builtin_sha.clone(),
+                            manifest_json,
+                            updated_at: now_ms,
+                            ..binding.clone()
+                        };
+                        let store = state.store.lock().await;
+                        let _ = store.upsert_miniapp_group_binding(&upgraded);
+                        if old_version != upgraded.version {
+                            let _ = store.delete_miniapp_group_binding(
+                                &upgraded.group_id,
+                                &upgraded.app_id,
+                                &old_version,
+                            );
+                        }
+                    }
+                }
+                let url = format!(
+                    "{origin}/builtin/{}/{}?sid={session_id}",
+                    manifest.id, manifest.entry
+                );
+                (manifest, MiniAppSessionRouteKind::Builtin, None, url)
+            } else {
+                let err_detail = store_download
+                    .err()
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "Không tải được gói Mini App nhóm '{}@{}' từ Kho Mini App{err_detail}.",
+                    binding.app_id, binding.version
+                ));
+            }
         };
 
         if driver_cfg.driver_kind == MINIAPP_DRIVER_HUB && !driver_cfg.hub_url.trim().is_empty() {
@@ -2777,10 +2883,20 @@ pub(crate) async fn miniapp_group_list(
                     .list_miniapp_group_bindings(&gid, None)
                     .unwrap_or_default();
                 for (aid, approval) in latest_by_app {
-                    if existing_rows
-                        .iter()
-                        .any(|r| r.app_id == aid && r.status == MINIAPP_BINDING_APPROVED)
-                    {
+                    let already_at_or_newer = existing_rows.iter().any(|r| {
+                        if r.app_id != aid || r.status != MINIAPP_BINDING_APPROVED {
+                            return false;
+                        }
+                        match compare_semver(&r.version, &approval.version) {
+                            std::cmp::Ordering::Greater => true,
+                            std::cmp::Ordering::Equal => {
+                                verify_sha256_hex(&r.sha256, &approval.sha256)
+                                    || r.package_path.trim().is_empty()
+                            }
+                            std::cmp::Ordering::Less => false,
+                        }
+                    });
+                    if already_at_or_newer {
                         continue;
                     }
                     let revoked_ts = store
@@ -2792,23 +2908,46 @@ pub(crate) async fn miniapp_group_list(
                     if revoked_ts > 0 && approval.approved_at_ms <= revoked_ts {
                         continue;
                     }
-                    if let Some((manifest, builtin_sha, _)) = find_builtin_seed(&aid) {
-                        if let Ok(manifest_json) = serde_json::to_string(&manifest) {
-                            let _ = store.upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
-                                group_id: gid.clone(),
-                                app_id: manifest.id.clone(),
-                                version: manifest.version.clone(),
-                                sha256: builtin_sha,
-                                status: MINIAPP_BINDING_APPROVED.to_string(),
-                                submitted_by: approval.approved_by_uid.clone(),
-                                approved_by: approval.approved_by_uid,
-                                reject_reason: String::new(),
-                                manifest_json,
-                                package_path: String::new(),
-                                created_at: approval.approved_at_ms,
-                                updated_at: approval.approved_at_ms,
-                            });
-                        }
+                    let manifest_json = if let Some((mut manifest, _, _)) = find_builtin_seed(&aid)
+                    {
+                        manifest.version = approval.version.clone();
+                        serde_json::to_string(&manifest).ok()
+                    } else {
+                        // Brand-new Store / GitHub group Mini App not embedded in `builtins.rs`:
+                        // hydrate a minimal valid stub so teammates see it in the group list;
+                        // `miniapp_open_session` auto-fetches & verifies the signed `.teza-app`
+                        // from the Store on first open and replaces this stub with the real manifest.
+                        let stub = serde_json::json!({
+                            "schemaVersion": 1,
+                            "id": aid,
+                            "name": aid,
+                            "version": approval.version,
+                            "author": "Teza Store",
+                            "description": "Mini App nhóm được duyệt từ Kho Mini App (tự động tải khi mở).",
+                            "scope": "group",
+                            "placements": ["side-panel", "full"],
+                            "entry": "index.html",
+                            "icon": "icon.svg",
+                            "permissions": [],
+                            "networkAllowlist": []
+                        });
+                        serde_json::to_string(&stub).ok()
+                    };
+                    if let Some(manifest_json) = manifest_json {
+                        let _ = store.upsert_miniapp_group_binding(&MiniAppGroupBindingRecord {
+                            group_id: gid.clone(),
+                            app_id: aid.clone(),
+                            version: approval.version.clone(),
+                            sha256: approval.sha256.clone(),
+                            status: MINIAPP_BINDING_APPROVED.to_string(),
+                            submitted_by: approval.approved_by_uid.clone(),
+                            approved_by: approval.approved_by_uid,
+                            reject_reason: String::new(),
+                            manifest_json,
+                            package_path: String::new(),
+                            created_at: approval.approved_at_ms,
+                            updated_at: approval.approved_at_ms,
+                        });
                     }
                 }
             }

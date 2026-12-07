@@ -1302,15 +1302,16 @@ const OVERTIME_MANIFEST: &str = r#"{
   "schemaVersion": 1,
   "id": "vn.teza.overtime-register",
   "name": "Đăng ký tăng ca (Manpower Daily)",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "author": "Teza Official",
-  "description": "Lưu sẵn Manpower chuẩn (N Working) cho nhóm; hằng ngày chỉ cần nhập số OT & chọn/lưu lý do gợi ý sẵn, xuất đúng mẫu Excel Manpower control daily (.xlsx).",
+  "description": "Lưu sẵn Manpower chuẩn (N Working) & lý do OT gợi ý; điền xong bấm 1 nút Cập nhật để gửi duy nhất 1 tin đồng bộ nhóm, xuất đúng mẫu Excel Manpower control daily (.xlsx).",
   "scope": "group",
   "placements": ["side-panel", "full"],
   "entry": "index.html",
   "icon": "icon.svg",
   "permissions": [
     "theme:read",
+    "storage:local",
     "group:info",
     "group:db",
     "composer:insert",
@@ -1793,6 +1794,56 @@ const OVERTIME_CSS: &str = r#"/* Manpower Control Daily — Excel-faithful offli
   font-size: 11px;
   color: var(--text-muted);
 }
+
+.mp-commit-bar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--tz-radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.mp-commit-bar.is-dirty {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.mp-commit-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.mp-commit-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+
+.mp-commit-bar.is-dirty .mp-commit-dot {
+  background: var(--accent);
+}
+
+.mp-row-dirty td {
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.mp-row-dirty td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
 "#;
 
 const OVERTIME_HTML: &str = r#"<!doctype html>
@@ -1825,9 +1876,20 @@ const OVERTIME_HTML: &str = r#"<!doctype html>
         <span id="dateDisplayBadge" class="tz-badge tz-badge-info">--</span>
       </div>
       <div class="mp-actions">
-        <button id="exportXlsxBtn" class="tz-btn tz-btn-primary" type="button">Xuất Excel (.xlsx)</button>
+        <button id="exportXlsxBtn" class="tz-btn" type="button">Xuất Excel (.xlsx)</button>
         <button id="exportCsvBtn" class="tz-btn" type="button">Xuất CSV</button>
         <button id="postSummaryBtn" class="tz-btn" type="button">Gửi tóm tắt vào nhóm</button>
+      </div>
+    </section>
+
+    <section id="commitBar" class="mp-commit-bar" aria-live="polite">
+      <div class="mp-commit-info">
+        <span class="mp-commit-dot" aria-hidden="true"></span>
+        <span id="commitBarText">Đã đồng bộ với nhóm. Sửa xong các ô rồi bấm "Cập nhật lên nhóm" để gửi 1 tin duy nhất.</span>
+      </div>
+      <div class="tz-row">
+        <button id="discardDraftBtn" class="tz-btn tz-btn-sm" type="button" hidden>Hủy nháp</button>
+        <button id="commitUpdateBtn" class="tz-btn tz-btn-primary tz-btn-sm" type="button" disabled>Cập nhật lên nhóm</button>
       </div>
     </section>
 
@@ -2001,7 +2063,8 @@ const OVERTIME_HTML: &str = r#"<!doctype html>
         </div>
 
         <div class="tz-row">
-          <button id="quickSaveBtn" class="tz-btn tz-btn-primary tz-grow" type="button">Lưu OT &amp; Lý do</button>
+          <button id="quickStageBtn" class="tz-btn" type="button">Thêm vào nháp</button>
+          <button id="quickSaveBtn" class="tz-btn tz-btn-primary tz-grow" type="button">Cập nhật lên nhóm ngay</button>
           <button id="quickResetBtn" class="tz-btn" type="button">Xóa ô nhập</button>
         </div>
       </div>
@@ -2092,6 +2155,8 @@ const OVERTIME_JS: &str = r#"(function () {
   var BASELINE_RECORD_ID = 'baseline_manpower';
   var REASON_PRESETS_RECORD_ID = 'reason_presets';
   var MAX_REASON_PRESETS = 40;
+  var MAX_BATCH_PAYLOAD_CHARS = 16000;
+  var LOCAL_STORAGE_OPTS = { perThread: true };
   var MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   var WEEKDAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
@@ -2124,6 +2189,11 @@ const OVERTIME_JS: &str = r#"(function () {
     { key: 'night_support_op', section: 'Night', position: 'Support OP', excelRow: 25 },
     { key: 'night_os', section: 'Night', position: 'OS', excelRow: 26 }
   ];
+
+  var VALID_ROW_KEYS = {};
+  for (var vIdx = 0; vIdx < ROW_DEFS.length; vIdx += 1) {
+    VALID_ROW_KEYS[ROW_DEFS[vIdx].key] = true;
+  }
 
   var SECTIONS = ['Direct', 'Day', 'Night'];
 
@@ -2235,6 +2305,51 @@ const OVERTIME_JS: &str = r#"(function () {
     return out;
   }
 
+  function mergeReasonLinesIntoList(baseList, lines, timestamp) {
+    var list = Array.isArray(baseList) ? baseList.slice() : defaultReasonPresetObjects();
+    var changed = false;
+    var ts = Number(timestamp || Date.now()) || Date.now();
+    for (var i = 0; i < lines.length; i += 1) {
+      var clean = String(lines[i] || '').trim().slice(0, 160);
+      if (clean.length < 2) continue;
+      var lower = clean.toLowerCase();
+      var foundIdx = -1;
+      for (var j = 0; j < list.length; j += 1) {
+        if (list[j].text.toLowerCase() === lower) {
+          foundIdx = j;
+          break;
+        }
+      }
+      if (foundIdx >= 0) {
+        list[foundIdx] = {
+          text: list[foundIdx].text,
+          count: (list[foundIdx].count || 1) + 1,
+          lastUsedAt: Math.max(list[foundIdx].lastUsedAt || 0, ts)
+        };
+        changed = true;
+      } else {
+        list.unshift({ text: clean, count: 1, lastUsedAt: ts });
+        changed = true;
+      }
+    }
+    return { list: normalizeReasonPresets(list), changed: changed };
+  }
+
+  function extractCleanReasonLines(rawText) {
+    var lines = String(rawText || '').split(/\r?\n/);
+    var out = [];
+    var seen = {};
+    for (var i = 0; i < lines.length; i += 1) {
+      var clean = lines[i].trim().slice(0, 160);
+      if (clean.length < 2) continue;
+      var lower = clean.toLowerCase();
+      if (seen[lower]) continue;
+      seen[lower] = true;
+      out.push(clean);
+    }
+    return out;
+  }
+
   function emptyRowState(baselineNw) {
     var nw = toNonNegInt(baselineNw || 0);
     return {
@@ -2245,6 +2360,37 @@ const OVERTIME_JS: &str = r#"(function () {
       updatedAt: 0,
       contributors: [],
       fromBaseline: nw > 0
+    };
+  }
+
+  function cloneRow(r) {
+    if (!r) return emptyRowState(0);
+    return {
+      nWorking: toNonNegInt(r.nWorking),
+      ot: toNonNegInt(r.ot),
+      remark: typeof r.remark === 'string' ? r.remark : '',
+      updatedBy: typeof r.updatedBy === 'string' ? r.updatedBy : '',
+      updatedAt: Number(r.updatedAt || 0) || 0,
+      contributors: Array.isArray(r.contributors) ? r.contributors.slice(-30) : [],
+      fromBaseline: Boolean(r.fromBaseline)
+    };
+  }
+
+  function cloneRows(rowsMap) {
+    var out = {};
+    for (var i = 0; i < ROW_DEFS.length; i += 1) {
+      var rk = ROW_DEFS[i].key;
+      out[rk] = cloneRow(rowsMap && rowsMap[rk]);
+    }
+    return out;
+  }
+
+  function cloneMeta(meta) {
+    return {
+      dept: (meta && typeof meta.dept === 'string' && meta.dept.trim()) ? meta.dept.trim() : 'WH',
+      dayShiftCode: (meta && typeof meta.dayShiftCode === 'string') ? meta.dayShiftCode : 'B',
+      nightShiftCode: (meta && typeof meta.nightShiftCode === 'string') ? meta.nightShiftCode : 'A',
+      vpNightOt: toNonNegInt(meta ? meta.vpNightOt : 0)
     };
   }
 
@@ -2285,8 +2431,16 @@ const OVERTIME_JS: &str = r#"(function () {
     return 'meta_' + dateIso;
   }
 
-  function rowRecordId(dateIso, rowKey) {
-    return 'row_' + dateIso + '_' + rowKey;
+  function batchRecordId(dateIso, partIdx) {
+    var compactDate = String(dateIso || '').replace(/[^0-9]/g, '') || 'day';
+    var ts = Date.now().toString(36);
+    var rnd = Math.random().toString(36).slice(2, 6);
+    var suffix = partIdx > 0 ? ('_' + partIdx) : '';
+    return 'b_' + compactDate + '_' + ts + '_' + rnd + suffix;
+  }
+
+  function draftStorageKey(dateIso) {
+    return 'draft_' + String(dateIso || '').replace(/[^0-9-]/g, '');
   }
 
   function sumWorkingMap(workingByRow) {
@@ -2324,10 +2478,17 @@ const OVERTIME_JS: &str = r#"(function () {
     hasSavedReasonPresets: false,
     meta: defaultMetaFromBaseline(null),
     rows: createRowsFromBaseline(null),
+    syncedMeta: defaultMetaFromBaseline(null),
+    syncedRows: createRowsFromBaseline(null),
+    dirtyMeta: false,
+    dirtyRows: {},
+    pendingReasons: [],
+    draftHydratedDates: {},
+    localDraftTimer: null,
+    lastSyncTime: 0,
+    committing: false,
+    pendingReloadAfterCommit: false,
     focusedSheetRowKey: null,
-    saveTimers: {},
-    writingKeys: {},
-    pendingWrites: 0,
     loadSeq: 0,
     switchSeq: 0,
     quickSaving: false
@@ -2342,6 +2503,10 @@ const OVERTIME_JS: &str = r#"(function () {
     exportXlsxBtn: document.getElementById('exportXlsxBtn'),
     exportCsvBtn: document.getElementById('exportCsvBtn'),
     postSummaryBtn: document.getElementById('postSummaryBtn'),
+    commitBar: document.getElementById('commitBar'),
+    commitBarText: document.getElementById('commitBarText'),
+    discardDraftBtn: document.getElementById('discardDraftBtn'),
+    commitUpdateBtn: document.getElementById('commitUpdateBtn'),
     tabSheetBtn: document.getElementById('tabSheetBtn'),
     tabQuickBtn: document.getElementById('tabQuickBtn'),
     tabSetupBtn: document.getElementById('tabSetupBtn'),
@@ -2384,6 +2549,7 @@ const OVERTIME_JS: &str = r#"(function () {
     quickRemark: document.getElementById('quickRemark'),
     quickReasonCount: document.getElementById('quickReasonCount'),
     quickReasonChips: document.getElementById('quickReasonChips'),
+    quickStageBtn: document.getElementById('quickStageBtn'),
     quickSaveBtn: document.getElementById('quickSaveBtn'),
     quickResetBtn: document.getElementById('quickResetBtn'),
     activityCountBadge: document.getElementById('activityCountBadge'),
@@ -2419,6 +2585,184 @@ const OVERTIME_JS: &str = r#"(function () {
 
   function setSaveStatus(text) {
     el.saveStatus.textContent = text;
+  }
+
+  function getDirtyRowKeys() {
+    var keys = Object.keys(state.dirtyRows);
+    var out = [];
+    for (var i = 0; i < keys.length; i += 1) {
+      if (state.dirtyRows[keys[i]] && VALID_ROW_KEYS[keys[i]]) {
+        out.push(keys[i]);
+      }
+    }
+    return out;
+  }
+
+  function hasPendingChanges() {
+    return Boolean(state.dirtyMeta || getDirtyRowKeys().length > 0);
+  }
+
+  function updateCommitBar() {
+    var dirtyRows = getDirtyRowKeys();
+    var dirtyRowCount = dirtyRows.length;
+    var totalChanges = dirtyRowCount + (state.dirtyMeta ? 1 : 0);
+
+    if (state.committing) {
+      el.commitBar.className = 'mp-commit-bar is-dirty';
+      el.commitBarText.textContent = 'Đang gửi cập nhật lên nhóm (1 tin nhắn gộp)...';
+      el.commitUpdateBtn.disabled = true;
+      el.commitUpdateBtn.textContent = 'Đang cập nhật...';
+      el.discardDraftBtn.hidden = true;
+      setSaveStatus('Đang cập nhật lên nhóm...');
+      return;
+    }
+
+    if (totalChanges > 0) {
+      el.commitBar.className = 'mp-commit-bar is-dirty';
+      if (dirtyRowCount > 0 && state.dirtyMeta) {
+        el.commitBarText.textContent =
+          'Có ' + dirtyRowCount + ' dòng & thông tin ca đang sửa nháp (chưa gửi lên nhóm) — điền xong bấm "Cập nhật lên nhóm" để gửi 1 tin duy nhất.';
+      } else if (dirtyRowCount > 0) {
+        el.commitBarText.textContent =
+          'Có ' + dirtyRowCount + ' dòng đang sửa nháp (chưa gửi lên nhóm) — điền xong bấm "Cập nhật lên nhóm" để gửi 1 tin duy nhất.';
+      } else {
+        el.commitBarText.textContent =
+          'Thông tin bộ phận / ca đã thay đổi (chưa gửi lên nhóm) — bấm "Cập nhật lên nhóm" để đồng bộ.';
+      }
+      el.commitUpdateBtn.disabled = false;
+      el.commitUpdateBtn.textContent = 'Cập nhật lên nhóm (' + totalChanges + ')';
+      el.discardDraftBtn.hidden = false;
+      el.discardDraftBtn.disabled = false;
+      setSaveStatus('Chưa gửi (' + totalChanges + ' thay đổi)');
+      return;
+    }
+
+    el.commitBar.className = 'mp-commit-bar';
+    el.commitBarText.textContent =
+      'Đã đồng bộ với nhóm. Sửa xong các ô rồi bấm "Cập nhật lên nhóm" để gửi 1 tin duy nhất.';
+    el.commitUpdateBtn.disabled = true;
+    el.commitUpdateBtn.textContent = 'Cập nhật lên nhóm';
+    el.discardDraftBtn.hidden = true;
+    setSaveStatus(state.lastSyncTime ? ('Đã đồng bộ lúc ' + formatTimeShort(state.lastSyncTime)) : 'Đã đồng bộ');
+  }
+
+  function updateRowVisualState(rowKey) {
+    var ui = rowUi[rowKey];
+    if (!ui) return;
+    var r = state.rows[rowKey] || emptyRowState(0);
+    var isDirty = Boolean(state.dirtyRows[rowKey]);
+    ui.tr.className = isDirty ? 'mp-row-dirty' : '';
+    if (isDirty) {
+      ui.editorHint.textContent = 'Nháp chưa gửi lên nhóm';
+      ui.editorHint.hidden = false;
+    } else if (r.updatedBy) {
+      var tStr = formatTimeShort(r.updatedAt);
+      ui.editorHint.textContent = 'Cập nhật: ' + r.updatedBy + (tStr ? ' • ' + tStr : '');
+      ui.editorHint.hidden = false;
+    } else if (r.fromBaseline) {
+      ui.editorHint.textContent = 'N Working từ Manpower chuẩn';
+      ui.editorHint.hidden = false;
+    } else {
+      ui.editorHint.textContent = '';
+      ui.editorHint.hidden = true;
+    }
+  }
+
+  async function readLocalDraft(dateIso) {
+    if (!window.Teza || !Teza.local || typeof Teza.local.get !== 'function') return null;
+    try {
+      var saved = await Teza.local.get(draftStorageKey(dateIso), LOCAL_STORAGE_OPTS);
+      if (saved && typeof saved === 'object' && saved.date === dateIso) {
+        return saved;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  async function saveLocalDraftNow(targetDate) {
+    var dateIso = targetDate || state.date;
+    if (state.localDraftTimer) {
+      clearTimeout(state.localDraftTimer);
+      state.localDraftTimer = null;
+    }
+    if (!window.Teza || !Teza.local || typeof Teza.local.set !== 'function') return;
+    if (!hasPendingChanges()) {
+      await deleteLocalDraft(dateIso);
+      return;
+    }
+    var dirtyKeys = getDirtyRowKeys();
+    var draftRows = {};
+    for (var i = 0; i < dirtyKeys.length; i += 1) {
+      var rk = dirtyKeys[i];
+      draftRows[rk] = cloneRow(state.rows[rk]);
+    }
+    var payload = {
+      v: 2,
+      date: dateIso,
+      savedAt: Date.now(),
+      dirtyMeta: Boolean(state.dirtyMeta),
+      meta: state.dirtyMeta ? cloneMeta(state.meta) : null,
+      dirtyRows: draftRows,
+      pendingReasons: state.pendingReasons.slice(0, MAX_REASON_PRESETS)
+    };
+    try {
+      await Teza.local.set(draftStorageKey(dateIso), payload, LOCAL_STORAGE_OPTS);
+    } catch (_) {}
+  }
+
+  async function deleteLocalDraft(dateIso) {
+    if (!window.Teza || !Teza.local || typeof Teza.local.delete !== 'function') return;
+    try {
+      await Teza.local.delete(draftStorageKey(dateIso), LOCAL_STORAGE_OPTS);
+    } catch (_) {}
+  }
+
+  function scheduleSaveLocalDraft() {
+    if (state.localDraftTimer) clearTimeout(state.localDraftTimer);
+    var targetDate = state.date;
+    state.localDraftTimer = setTimeout(function () {
+      state.localDraftTimer = null;
+      if (targetDate === state.date) {
+        void saveLocalDraftNow(targetDate);
+      }
+    }, 250);
+  }
+
+  function markMetaDirty() {
+    state.dirtyMeta = true;
+    updateCommitBar();
+    scheduleSaveLocalDraft();
+  }
+
+  function markRowDirty(rowKey) {
+    if (!VALID_ROW_KEYS[rowKey]) return;
+    state.dirtyRows[rowKey] = true;
+    updateRowVisualState(rowKey);
+    updateCommitBar();
+    renderActivityList();
+    scheduleSaveLocalDraft();
+  }
+
+  function rememberReasonsLocally(rawText) {
+    var lines = extractCleanReasonLines(rawText);
+    if (lines.length === 0) return false;
+    var merged = mergeReasonLinesIntoList(state.reasonPresets, lines, Date.now());
+    for (var i = 0; i < lines.length; i += 1) {
+      var lower = lines[i].toLowerCase();
+      var exists = state.pendingReasons.some(function (r) {
+        return r.toLowerCase() === lower;
+      });
+      if (!exists && state.pendingReasons.length < MAX_REASON_PRESETS) {
+        state.pendingReasons.push(lines[i]);
+      }
+    }
+    if (merged.changed) {
+      state.reasonPresets = merged.list;
+      renderPresetList();
+      renderQuickReasonChips();
+      renderSheetReasonBar();
+    }
+    return merged.changed;
   }
 
   function autoResizeTextarea(ta) {
@@ -2482,7 +2826,7 @@ const OVERTIME_JS: &str = r#"(function () {
     if (items.length === 0) {
       var empty = document.createElement('span');
       empty.className = 'mp-preset-meta';
-      empty.textContent = 'Chưa có lý do mẫu. Khi bạn nhập lý do mới và lưu, hệ thống sẽ tự lưu để gợi ý lần sau.';
+      empty.textContent = 'Chưa có lý do mẫu. Khi bạn nhập lý do mới và cập nhật lên nhóm, hệ thống sẽ tự lưu để gợi ý lần sau.';
       el.quickReasonChips.appendChild(empty);
       return;
     }
@@ -2511,7 +2855,7 @@ const OVERTIME_JS: &str = r#"(function () {
     }
     var def = ROW_DEFS.find(function (d) { return d.key === key; });
     el.sheetReasonTarget.textContent =
-      'Gợi ý lý do OT cho ' + (def ? (def.section + ' — ' + def.position) : key) + ' (bấm để chèn):';
+      'Gợi ý lý do OT cho ' + (def ? (def.section + ' — ' + def.position) : key) + ' (bấm để chèn vào nháp):';
     el.sheetReasonChips.textContent = '';
     var items = filterReasonPresets(rowUi[key].remTa.value);
     if (items.length === 0) {
@@ -2543,8 +2887,8 @@ const OVERTIME_JS: &str = r#"(function () {
           applyBalStyle(ui.balTd, cur.ot - cur.nWorking);
           updateComputedCells();
           updateQuickPreview();
-          scheduleSaveRow(key);
-          rememberReasonsFromText(preset.text);
+          rememberReasonsLocally(preset.text);
+          markRowDirty(key);
           ui.remTa.focus();
         });
         el.sheetReasonChips.appendChild(chip);
@@ -2558,7 +2902,7 @@ const OVERTIME_JS: &str = r#"(function () {
     if (state.baseline.hasSaved || totalMp > 0) {
       var who = state.baseline.updatedBy ? (' • Cập nhật bởi ' + state.baseline.updatedBy) : '';
       el.baselineStatusText.textContent =
-        'Manpower chuẩn đã lưu: ' + totalMp + ' người (tự điền sẵn N Working mỗi ngày mới' + who + '). Hằng ngày chỉ cần điền OT & Lý do.';
+        'Manpower chuẩn đã lưu: ' + totalMp + ' người (tự điền sẵn N Working mỗi ngày mới' + who + '). Điền xong OT & Lý do rồi bấm "Cập nhật lên nhóm".';
       el.openSetupFromBannerBtn.textContent = 'Sửa Manpower chuẩn';
     } else {
       el.baselineStatusText.textContent =
@@ -2595,10 +2939,7 @@ const OVERTIME_JS: &str = r#"(function () {
               } else {
                 el.metaNightShift.value = shiftInp.value;
               }
-              scheduleSaveMeta();
-            });
-            shiftInp.addEventListener('blur', function () {
-              if (state.saveTimers._meta) saveMetaNow();
+              markMetaDirty();
             });
             tdSec.appendChild(shiftInp);
             if (def.shiftField === 'dayShiftCode') {
@@ -2667,7 +3008,7 @@ const OVERTIME_JS: &str = r#"(function () {
             applyBalStyle(tdBal, cur.ot - cur.nWorking);
             updateComputedCells();
             updateQuickPreview();
-            scheduleSaveRow(def.key);
+            markRowDirty(def.key);
             if (state.focusedSheetRowKey === def.key) {
               renderSheetReasonBar();
             }
@@ -2682,16 +3023,16 @@ const OVERTIME_JS: &str = r#"(function () {
           });
           nwInp.addEventListener('blur', function () {
             nwInp.value = String(toNonNegInt(nwInp.value));
-            if (state.saveTimers[def.key]) saveRowNow(def.key);
           });
           otInp.addEventListener('blur', function () {
             otInp.value = String(toNonNegInt(otInp.value));
-            if (state.saveTimers[def.key]) saveRowNow(def.key);
           });
           remTa.addEventListener('blur', function () {
-            if (state.saveTimers[def.key]) saveRowNow(def.key);
             if (remTa.value && remTa.value.trim()) {
-              rememberReasonsFromText(remTa.value);
+              rememberReasonsLocally(remTa.value);
+              if (state.dirtyRows[def.key]) {
+                scheduleSaveLocalDraft();
+              }
             }
           });
 
@@ -2704,6 +3045,7 @@ const OVERTIME_JS: &str = r#"(function () {
           el.excelTableBody.appendChild(tr);
 
           rowUi[def.key] = {
+            tr: tr,
             nwInp: nwInp,
             otInp: otInp,
             balTd: tdBal,
@@ -3052,22 +3394,12 @@ const OVERTIME_JS: &str = r#"(function () {
         autoResizeTextarea(ui.remTa);
       }
       applyBalStyle(ui.balTd, toNonNegInt(r.ot) - toNonNegInt(r.nWorking));
-
-      if (r.updatedBy) {
-        var tStr = formatTimeShort(r.updatedAt);
-        ui.editorHint.textContent = 'Cập nhật: ' + r.updatedBy + (tStr ? ' • ' + tStr : '');
-        ui.editorHint.hidden = false;
-      } else if (r.fromBaseline) {
-        ui.editorHint.textContent = 'N Working từ Manpower chuẩn';
-        ui.editorHint.hidden = false;
-      } else {
-        ui.editorHint.textContent = '';
-        ui.editorHint.hidden = true;
-      }
+      updateRowVisualState(def.key);
     }
 
     renderBaselineBanner();
     updateComputedCells();
+    updateCommitBar();
     updateQuickPreview();
     renderActivityList();
     syncSetupInputsFromBaseline();
@@ -3115,7 +3447,12 @@ const OVERTIME_JS: &str = r#"(function () {
     leftSpan.appendChild(balSpan);
     el.quickCurrentPreview.appendChild(leftSpan);
 
-    if (r.updatedBy) {
+    if (state.dirtyRows[key]) {
+      var draftSpan = document.createElement('span');
+      draftSpan.className = 'tz-badge';
+      draftSpan.textContent = 'Đang có nháp chưa gửi';
+      el.quickCurrentPreview.appendChild(draftSpan);
+    } else if (r.updatedBy) {
       var rightSpan = document.createElement('span');
       rightSpan.className = 'tz-muted';
       var t = formatTimeShort(r.updatedAt);
@@ -3141,11 +3478,13 @@ const OVERTIME_JS: &str = r#"(function () {
     for (var i = 0; i < ROW_DEFS.length; i += 1) {
       var def = ROW_DEFS[i];
       var r = state.rows[def.key] || emptyRowState(0);
-      if (toNonNegInt(r.ot) > 0 || (r.remark && r.remark.trim()) || (!r.fromBaseline && toNonNegInt(r.nWorking) > 0)) {
-        activeRows.push({ def: def, row: r });
+      var isDirty = Boolean(state.dirtyRows[def.key]);
+      if (isDirty || toNonNegInt(r.ot) > 0 || (r.remark && r.remark.trim()) || (!r.fromBaseline && toNonNegInt(r.nWorking) > 0)) {
+        activeRows.push({ def: def, row: r, isDirty: isDirty });
       }
     }
     activeRows.sort(function (a, b) {
+      if (a.isDirty !== b.isDirty) return a.isDirty ? -1 : 1;
       return (b.row.updatedAt || 0) - (a.row.updatedAt || 0);
     });
 
@@ -3162,7 +3501,8 @@ const OVERTIME_JS: &str = r#"(function () {
 
         var title = document.createElement('div');
         title.style.fontWeight = '700';
-        title.textContent = item.def.section + ' — ' + item.def.position;
+        title.textContent =
+          item.def.section + ' — ' + item.def.position + (item.isDirty ? ' (Nháp chưa gửi)' : '');
 
         var meta = document.createElement('div');
         meta.className = 'mp-activity-meta';
@@ -3208,86 +3548,248 @@ const OVERTIME_JS: &str = r#"(function () {
     }
   }
 
-  function isSlotDirty(slotKey) {
-    return Boolean(
-      state.saveTimers[slotKey] ||
-      (state.writingKeys[slotKey] && state.writingKeys[slotKey] > 0)
-    );
-  }
-
-  function buildMetaPayload(targetDate) {
+  function buildMetaSnapshot(now, myName) {
     return {
-      kind: 'meta',
-      date: targetDate,
       dept: (state.meta.dept || '').trim() || 'WH',
       dayShiftCode: (state.meta.dayShiftCode || '').trim(),
       nightShiftCode: (state.meta.nightShiftCode || '').trim(),
       vpNightOt: toNonNegInt(state.meta.vpNightOt),
-      updatedBy: state.groupInfo.myName || state.groupInfo.myUid,
-      updatedAt: Date.now()
+      updatedBy: myName,
+      updatedAt: now
     };
   }
 
-  function buildRowPayload(targetDate, rowKey) {
+  function buildRowSnapshot(rowKey, now, myName) {
     var r = state.rows[rowKey] || emptyRowState(0);
+    var rowTs = Math.max(now, Number(r.updatedAt || 0) || 0);
     return {
-      kind: 'row',
-      date: targetDate,
-      rowKey: rowKey,
       nWorking: toNonNegInt(r.nWorking),
       ot: toNonNegInt(r.ot),
       remark: String(r.remark || '').slice(0, 1500),
-      updatedBy: state.groupInfo.myName || state.groupInfo.myUid,
-      updatedAt: Date.now(),
+      updatedBy: myName,
+      updatedAt: rowTs,
       contributors: Array.isArray(r.contributors) ? r.contributors.slice(-30) : []
     };
   }
 
-  async function commitMetaPayload(targetDate, payload) {
-    state.writingKeys._meta = (state.writingKeys._meta || 0) + 1;
-    state.pendingWrites += 1;
-    setSaveStatus('Đang lưu...');
-    try {
-      await Teza.groupDb.put(COLLECTION, metaRecordId(targetDate), payload, {
-        summary: 'Cập nhật thông tin Manpower ngày ' + formatExcelDate(targetDate) + ' (' + payload.dept + ')'
-      });
-      setSaveStatus('Đã lưu lúc ' + formatTimeShort(Date.now()));
-    } catch (err) {
-      setSaveStatus('Lỗi lưu dữ liệu');
-      await Teza.ui.toast('Không lưu được thông tin chung: ' + (err && err.message ? err.message : String(err)), 'error');
-    } finally {
-      state.writingKeys._meta = Math.max(0, (state.writingKeys._meta || 1) - 1);
-      if (state.writingKeys._meta === 0) delete state.writingKeys._meta;
-      state.pendingWrites = Math.max(0, state.pendingWrites - 1);
+  function collectBatchReasons(dirtyRowKeys) {
+    var out = [];
+    var seen = {};
+    function pushLine(line) {
+      var clean = String(line || '').trim().slice(0, 160);
+      if (clean.length < 2) return;
+      var lower = clean.toLowerCase();
+      if (seen[lower]) return;
+      seen[lower] = true;
+      if (out.length < 20) out.push(clean);
     }
+    for (var i = 0; i < state.pendingReasons.length; i += 1) {
+      pushLine(state.pendingReasons[i]);
+    }
+    for (var j = 0; j < dirtyRowKeys.length; j += 1) {
+      var r = state.rows[dirtyRowKeys[j]];
+      if (r && r.remark) {
+        var lines = extractCleanReasonLines(r.remark);
+        for (var k = 0; k < lines.length; k += 1) {
+          pushLine(lines[k]);
+        }
+      }
+    }
+    return out;
   }
 
-  async function commitRowPayload(targetDate, rowKey, payload) {
-    state.writingKeys[rowKey] = (state.writingKeys[rowKey] || 0) + 1;
-    state.pendingWrites += 1;
-    setSaveStatus('Đang lưu...');
-    try {
-      var def = ROW_DEFS.find(function (d) { return d.key === rowKey; });
-      var label = def ? (def.section + ' - ' + def.position) : rowKey;
-      var summary =
-        'OT ' + formatExcelDate(targetDate) + ' • ' + label +
-        ': OT=' + payload.ot + ' / MP=' + payload.nWorking +
-        (payload.remark ? (' — ' + payload.remark.replace(/\s+/g, ' ').slice(0, 80)) : '');
-      await Teza.groupDb.put(COLLECTION, rowRecordId(targetDate, rowKey), payload, {
-        summary: summary
-      });
-      setSaveStatus('Đã lưu lúc ' + formatTimeShort(Date.now()));
-      if (targetDate === state.date) {
-        renderActivityList();
-      }
-    } catch (err) {
-      setSaveStatus('Lỗi lưu dữ liệu');
-      await Teza.ui.toast('Không lưu được dòng ' + rowKey + ': ' + (err && err.message ? err.message : String(err)), 'error');
-    } finally {
-      state.writingKeys[rowKey] = Math.max(0, (state.writingKeys[rowKey] || 1) - 1);
-      if (state.writingKeys[rowKey] === 0) delete state.writingKeys[rowKey];
-      state.pendingWrites = Math.max(0, state.pendingWrites - 1);
+  function buildBatchSummary(targetDate, includeMeta, dirtyRowKeys, rowsMap) {
+    var dateStr = formatExcelDate(targetDate);
+    var totals = computeAllTotals();
+    if (dirtyRowKeys.length === 1 && !includeMeta) {
+      var rk = dirtyRowKeys[0];
+      var row = rowsMap[rk];
+      var def = ROW_DEFS.find(function (d) { return d.key === rk; });
+      var label = def ? (def.section + ' - ' + def.position) : rk;
+      var shortRem = row && row.remark
+        ? (' — ' + row.remark.replace(/\s+/g, ' ').trim().slice(0, 80))
+        : '';
+      return 'OT ' + dateStr + ' • ' + label + ': OT=' + row.ot + ' / MP=' + row.nWorking + shortRem;
     }
+    if (dirtyRowKeys.length > 0) {
+      return (
+        'Cập nhật OT ' + dateStr + ' • ' + dirtyRowKeys.length + ' dòng ' +
+        '(Day OT=' + totals.Day.ot + ', Night OT=' + totals.Night.ot +
+        ' | Tổng OT=' + totals.totalOt + ' / MP=' + totals.totalNw + ')'
+      );
+    }
+    var dept = (state.meta.dept || '').trim() || 'WH';
+    return 'Cập nhật thông tin Manpower ' + dateStr + ' (' + dept + ')';
+  }
+
+  function buildBatchChunks(targetDate, includeMeta, metaSnap, dirtyRowKeys, rowsMap, reasons, now, myName) {
+    var fullPayload = {
+      kind: 'batch',
+      v: 2,
+      date: targetDate,
+      rows: rowsMap,
+      updatedBy: myName,
+      updatedAt: now
+    };
+    if (includeMeta && metaSnap) fullPayload.meta = metaSnap;
+    if (reasons.length > 0) fullPayload.reasons = reasons;
+
+    if (JSON.stringify(fullPayload).length <= MAX_BATCH_PAYLOAD_CHARS || dirtyRowKeys.length <= 1) {
+      return [{ payload: fullPayload, keys: dirtyRowKeys.slice(), hasMeta: includeMeta }];
+    }
+
+    var chunks = [];
+    var curRows = {};
+    var curKeys = [];
+    for (var i = 0; i < dirtyRowKeys.length; i += 1) {
+      var rk = dirtyRowKeys[i];
+      curRows[rk] = rowsMap[rk];
+      curKeys.push(rk);
+      var probe = {
+        kind: 'batch',
+        v: 2,
+        date: targetDate,
+        rows: curRows,
+        updatedBy: myName,
+        updatedAt: now
+      };
+      if (chunks.length === 0 && includeMeta && metaSnap) probe.meta = metaSnap;
+      if (chunks.length === 0 && reasons.length > 0) probe.reasons = reasons;
+      if (JSON.stringify(probe).length > MAX_BATCH_PAYLOAD_CHARS && curKeys.length > 1) {
+        delete curRows[rk];
+        curKeys.pop();
+        var finalized = {
+          kind: 'batch',
+          v: 2,
+          date: targetDate,
+          rows: curRows,
+          updatedBy: myName,
+          updatedAt: now
+        };
+        if (chunks.length === 0 && includeMeta && metaSnap) finalized.meta = metaSnap;
+        if (chunks.length === 0 && reasons.length > 0) finalized.reasons = reasons;
+        chunks.push({ payload: finalized, keys: curKeys, hasMeta: chunks.length === 0 && includeMeta });
+        curRows = {};
+        curRows[rk] = rowsMap[rk];
+        curKeys = [rk];
+      }
+    }
+    if (curKeys.length > 0 || (chunks.length === 0 && includeMeta)) {
+      var tail = {
+        kind: 'batch',
+        v: 2,
+        date: targetDate,
+        rows: curRows,
+        updatedBy: myName,
+        updatedAt: now
+      };
+      if (chunks.length === 0 && includeMeta && metaSnap) tail.meta = metaSnap;
+      if (chunks.length === 0 && reasons.length > 0) tail.reasons = reasons;
+      chunks.push({ payload: tail, keys: curKeys, hasMeta: chunks.length === 0 && includeMeta });
+    }
+    return chunks;
+  }
+
+  async function commitPendingUpdates(customSuccessToast) {
+    if (state.committing) return false;
+    if (!hasPendingChanges()) return true;
+
+    var targetDate = state.date;
+    var includeMeta = Boolean(state.dirtyMeta);
+    var dirtyRowKeys = getDirtyRowKeys();
+    var now = Date.now();
+    var myName = state.groupInfo.myName || state.groupInfo.myUid;
+
+    var metaSnap = includeMeta ? buildMetaSnapshot(now, myName) : null;
+    var rowsMap = {};
+    for (var i = 0; i < dirtyRowKeys.length; i += 1) {
+      var rk = dirtyRowKeys[i];
+      var snap = buildRowSnapshot(rk, now, myName);
+      rowsMap[rk] = snap;
+      if (state.rows[rk]) {
+        state.rows[rk].updatedBy = snap.updatedBy;
+        state.rows[rk].updatedAt = snap.updatedAt;
+      }
+    }
+    var batchReasons = collectBatchReasons(dirtyRowKeys);
+    if (batchReasons.length > 0) {
+      var merged = mergeReasonLinesIntoList(state.reasonPresets, batchReasons, now);
+      if (merged.changed) {
+        state.reasonPresets = merged.list;
+      }
+    }
+
+    var chunks = buildBatchChunks(
+      targetDate,
+      includeMeta,
+      metaSnap,
+      dirtyRowKeys,
+      rowsMap,
+      batchReasons,
+      now,
+      myName
+    );
+    var baseSummary = buildBatchSummary(targetDate, includeMeta, dirtyRowKeys, rowsMap);
+
+    state.committing = true;
+    updateCommitBar();
+    var allOk = true;
+    try {
+      for (var c = 0; c < chunks.length; c += 1) {
+        var chunk = chunks[c];
+        var chunkSummary = chunks.length > 1
+          ? (baseSummary + ' [' + (c + 1) + '/' + chunks.length + ']')
+          : baseSummary;
+        await Teza.groupDb.put(COLLECTION, batchRecordId(targetDate, c), chunk.payload, {
+          summary: chunkSummary
+        });
+        if (chunk.hasMeta && targetDate === state.date) {
+          state.dirtyMeta = false;
+          state.syncedMeta = cloneMeta(state.meta);
+        }
+        for (var k = 0; k < chunk.keys.length; k += 1) {
+          var committedKey = chunk.keys[k];
+          if (targetDate === state.date) {
+            delete state.dirtyRows[committedKey];
+            state.syncedRows[committedKey] = cloneRow(state.rows[committedKey]);
+          }
+        }
+      }
+      if (targetDate === state.date) {
+        state.pendingReasons = [];
+      }
+      if (state.localDraftTimer) {
+        clearTimeout(state.localDraftTimer);
+        state.localDraftTimer = null;
+      }
+      await deleteLocalDraft(targetDate);
+      state.lastSyncTime = Date.now();
+    } catch (err) {
+      allOk = false;
+      setSaveStatus('Lỗi gửi lên nhóm');
+      await Teza.ui.toast(
+        'Chưa cập nhật được lên nhóm: ' + (err && err.message ? err.message : String(err)),
+        'error'
+      );
+      await saveLocalDraftNow(targetDate);
+    } finally {
+      state.committing = false;
+      syncInputsFromState();
+      if (state.pendingReloadAfterCommit) {
+        state.pendingReloadAfterCommit = false;
+        void loadDateData(state.date);
+      }
+    }
+
+    if (allOk) {
+      var msg = customSuccessToast || (
+        chunks.length > 1
+          ? ('Đã cập nhật lên nhóm ngày ' + formatExcelDate(targetDate) + ' (' + chunks.length + ' gói dữ liệu)')
+          : ('Đã cập nhật lên nhóm ngày ' + formatExcelDate(targetDate) + ' (1 tin nhắn gộp)')
+      );
+      await Teza.ui.toast(msg, 'success');
+    }
+    return allOk;
   }
 
   async function commitBaselinePayload(workingByRow, dept, dayShiftCode, nightShiftCode) {
@@ -3314,15 +3816,17 @@ const OVERTIME_JS: &str = r#"(function () {
       updatedBy: payload.updatedBy,
       updatedAt: payload.updatedAt
     };
-    // Update untouched rows of the currently viewed date immediately
+    // Update untouched non-dirty rows of the currently viewed date immediately
     for (var i = 0; i < ROW_DEFS.length; i += 1) {
       var rk = ROW_DEFS[i].key;
+      if (state.dirtyRows[rk]) continue;
       var cur = state.rows[rk];
       if (!cur || (cur.fromBaseline && toNonNegInt(cur.ot) === 0 && !cur.remark)) {
         state.rows[rk] = emptyRowState(workingByRow[rk] || 0);
+        state.syncedRows[rk] = cloneRow(state.rows[rk]);
       }
     }
-    setSaveStatus('Đã lưu Manpower chuẩn lúc ' + formatTimeShort(Date.now()));
+    state.lastSyncTime = Date.now();
     syncInputsFromState();
   }
 
@@ -3341,37 +3845,11 @@ const OVERTIME_JS: &str = r#"(function () {
   }
 
   async function rememberReasonsFromText(rawText) {
-    var lines = String(rawText || '').split(/\r?\n/);
-    var now = Date.now();
-    var list = state.reasonPresets.slice();
-    var changed = false;
-
-    for (var i = 0; i < lines.length; i += 1) {
-      var clean = lines[i].trim().slice(0, 160);
-      if (clean.length < 2) continue;
-      var lower = clean.toLowerCase();
-      var foundIdx = -1;
-      for (var j = 0; j < list.length; j += 1) {
-        if (list[j].text.toLowerCase() === lower) {
-          foundIdx = j;
-          break;
-        }
-      }
-      if (foundIdx >= 0) {
-        list[foundIdx] = {
-          text: list[foundIdx].text,
-          count: (list[foundIdx].count || 1) + 1,
-          lastUsedAt: now
-        };
-        changed = true;
-      } else {
-        list.unshift({ text: clean, count: 1, lastUsedAt: now });
-        changed = true;
-      }
-    }
-
-    if (!changed) return;
-    state.reasonPresets = normalizeReasonPresets(list);
+    var lines = extractCleanReasonLines(rawText);
+    if (lines.length === 0) return;
+    var merged = mergeReasonLinesIntoList(state.reasonPresets, lines, Date.now());
+    if (!merged.changed) return;
+    state.reasonPresets = merged.list;
     state.hasSavedReasonPresets = true;
     renderPresetList();
     renderQuickReasonChips();
@@ -3379,97 +3857,42 @@ const OVERTIME_JS: &str = r#"(function () {
     await commitReasonPresets();
   }
 
-  function scheduleSaveMeta() {
-    if (state.saveTimers._meta) clearTimeout(state.saveTimers._meta.timerId);
-    var targetDate = state.date;
-    var snapshot = buildMetaPayload(targetDate);
-    setSaveStatus('Đang lưu...');
-    var timerId = setTimeout(function () {
-      var entry = state.saveTimers._meta;
-      if (!entry || entry.timerId !== timerId) return;
-      delete state.saveTimers._meta;
-      commitMetaPayload(entry.date, entry.payload);
-    }, 450);
-    state.saveTimers._meta = {
-      timerId: timerId,
-      kind: 'meta',
-      date: targetDate,
-      payload: snapshot
-    };
-  }
-
-  async function saveMetaNow() {
-    var entry = state.saveTimers._meta;
-    var targetDate = entry ? entry.date : state.date;
-    var payload = entry && entry.date !== state.date
-      ? entry.payload
-      : buildMetaPayload(targetDate);
-    if (entry) {
-      clearTimeout(entry.timerId);
-      delete state.saveTimers._meta;
-    }
-    await commitMetaPayload(targetDate, payload);
-  }
-
-  function scheduleSaveRow(rowKey) {
-    if (state.saveTimers[rowKey]) clearTimeout(state.saveTimers[rowKey].timerId);
-    var targetDate = state.date;
-    var snapshot = buildRowPayload(targetDate, rowKey);
-    setSaveStatus('Đang lưu...');
-    var timerId = setTimeout(function () {
-      var entry = state.saveTimers[rowKey];
-      if (!entry || entry.timerId !== timerId) return;
-      delete state.saveTimers[rowKey];
-      commitRowPayload(entry.date, rowKey, entry.payload);
-    }, 500);
-    state.saveTimers[rowKey] = {
-      timerId: timerId,
-      kind: 'row',
-      rowKey: rowKey,
-      date: targetDate,
-      payload: snapshot
-    };
-  }
-
-  async function saveRowNow(rowKey) {
-    var entry = state.saveTimers[rowKey];
-    var targetDate = entry ? entry.date : state.date;
-    var payload = entry && entry.date !== state.date
-      ? entry.payload
-      : buildRowPayload(targetDate, rowKey);
-    if (entry) {
-      clearTimeout(entry.timerId);
-      delete state.saveTimers[rowKey];
-    }
-    await commitRowPayload(targetDate, rowKey, payload);
-  }
-
-  async function flushPendingSaves() {
-    var keys = Object.keys(state.saveTimers);
-    if (keys.length === 0) return;
-    var tasks = [];
-    for (var i = 0; i < keys.length; i += 1) {
-      var slot = keys[i];
-      var entry = state.saveTimers[slot];
-      if (!entry) continue;
-      clearTimeout(entry.timerId);
-      delete state.saveTimers[slot];
-      if (entry.kind === 'meta') {
-        tasks.push(commitMetaPayload(entry.date, entry.payload));
-      } else {
-        tasks.push(commitRowPayload(entry.date, entry.rowKey, entry.payload));
+  function isBaselineUnchanged(working, dept, dayShift, nightShift) {
+    if (!state.baseline.hasSaved) return false;
+    if ((dept || '').trim() !== (state.baseline.dept || 'WH').trim()) return false;
+    if (String(dayShift || '').trim() !== String(state.baseline.dayShiftCode || '').trim()) return false;
+    if (String(nightShift || '').trim() !== String(state.baseline.nightShiftCode || '').trim()) return false;
+    for (var i = 0; i < ROW_DEFS.length; i += 1) {
+      var rk = ROW_DEFS[i].key;
+      if (toNonNegInt(working[rk]) !== toNonNegInt(state.baseline.workingByRow[rk])) {
+        return false;
       }
     }
-    if (tasks.length > 0) {
-      await Promise.all(tasks);
-    }
+    return true;
   }
 
   async function switchDate(nextDate) {
     if (!nextDate) return;
     var seq = ++state.switchSeq;
-    if (nextDate !== state.date) {
-      await flushPendingSaves();
+    var prevDate = state.date;
+    if (nextDate !== prevDate) {
+      var hadDraft = hasPendingChanges();
+      if (hadDraft) {
+        await saveLocalDraftNow(prevDate);
+      } else {
+        await deleteLocalDraft(prevDate);
+      }
+      if (seq !== state.switchSeq) return;
+      state.dirtyMeta = false;
+      state.dirtyRows = {};
+      state.pendingReasons = [];
+      delete state.draftHydratedDates[nextDate];
+      if (hadDraft) {
+        await Teza.ui.toast(
+          'Đã giữ tạm nháp ngày ' + formatExcelDate(prevDate) + ' trên máy (chưa gửi lên nhóm)',
+          'info'
+        );
+      }
     }
     if (seq !== state.switchSeq) return;
     await loadDateData(nextDate);
@@ -3483,10 +3906,43 @@ const OVERTIME_JS: &str = r#"(function () {
     el.quickDate.value = dateIso;
 
     var nextBaseline = defaultBaseline();
+    var bestBaselineTs = -1;
     var nextReasons = defaultReasonPresetObjects();
     var foundSavedReasons = false;
-    var dayMetaRecord = null;
+    var reasonPresetsUpdatedAt = 0;
+    var batchReasonEntries = [];
+    var bestMeta = null;
+    var bestMetaTs = -1;
     var dayRowRecords = {};
+
+    function considerRow(rKey, rawRow, fallbackBy, fallbackTs) {
+      if (!rKey || !VALID_ROW_KEYS[rKey] || !rawRow || typeof rawRow !== 'object') return;
+      var ts = Number(rawRow.updatedAt || fallbackTs || 0) || 0;
+      var existing = dayRowRecords[rKey];
+      if (existing && existing.updatedAt > ts) return;
+      dayRowRecords[rKey] = {
+        nWorking: toNonNegInt(rawRow.nWorking),
+        ot: toNonNegInt(rawRow.ot),
+        remark: typeof rawRow.remark === 'string' ? rawRow.remark : '',
+        updatedBy: rawRow.updatedBy || fallbackBy || '',
+        updatedAt: ts,
+        contributors: Array.isArray(rawRow.contributors) ? rawRow.contributors : [],
+        fromBaseline: false
+      };
+    }
+
+    function considerMeta(rawMeta, fallbackTs) {
+      if (!rawMeta || typeof rawMeta !== 'object') return;
+      var ts = Number(rawMeta.updatedAt || fallbackTs || 0) || 0;
+      if (bestMeta && bestMetaTs > ts) return;
+      bestMetaTs = ts;
+      bestMeta = {
+        dept: typeof rawMeta.dept === 'string' && rawMeta.dept.trim() ? rawMeta.dept.trim() : 'WH',
+        dayShiftCode: typeof rawMeta.dayShiftCode === 'string' ? rawMeta.dayShiftCode : 'B',
+        nightShiftCode: typeof rawMeta.nightShiftCode === 'string' ? rawMeta.nightShiftCode : 'A',
+        vpNightOt: toNonNegInt(rawMeta.vpNightOt)
+      };
+    }
 
     try {
       var records = await Teza.groupDb.list(COLLECTION);
@@ -3500,45 +3956,55 @@ const OVERTIME_JS: &str = r#"(function () {
           var rec = extractRecord(records[i]);
           if (!rec) continue;
           var p = rec.payload || {};
+          var recTs = Number(p.updatedAt || rec.updatedAtMs || 0) || 0;
+
           if (rec.recordId === BASELINE_RECORD_ID || p.kind === 'baseline') {
-            var workingMap = createEmptyWorkingMap();
-            var rawMap = (p.workingByRow && typeof p.workingByRow === 'object') ? p.workingByRow : {};
-            for (var k = 0; k < ROW_DEFS.length; k += 1) {
-              var key = ROW_DEFS[k].key;
-              workingMap[key] = toNonNegInt(rawMap[key] || 0);
+            if (recTs >= bestBaselineTs) {
+              bestBaselineTs = recTs;
+              var workingMap = createEmptyWorkingMap();
+              var rawMap = (p.workingByRow && typeof p.workingByRow === 'object') ? p.workingByRow : {};
+              for (var k = 0; k < ROW_DEFS.length; k += 1) {
+                var key = ROW_DEFS[k].key;
+                workingMap[key] = toNonNegInt(rawMap[key] || 0);
+              }
+              nextBaseline = {
+                hasSaved: true,
+                dept: typeof p.dept === 'string' && p.dept.trim() ? p.dept.trim() : 'WH',
+                dayShiftCode: typeof p.dayShiftCode === 'string' ? p.dayShiftCode : 'B',
+                nightShiftCode: typeof p.nightShiftCode === 'string' ? p.nightShiftCode : 'A',
+                workingByRow: workingMap,
+                updatedBy: p.updatedBy || rec.updatedByName || '',
+                updatedAt: recTs
+              };
             }
-            nextBaseline = {
-              hasSaved: true,
-              dept: typeof p.dept === 'string' && p.dept.trim() ? p.dept.trim() : 'WH',
-              dayShiftCode: typeof p.dayShiftCode === 'string' ? p.dayShiftCode : 'B',
-              nightShiftCode: typeof p.nightShiftCode === 'string' ? p.nightShiftCode : 'A',
-              workingByRow: workingMap,
-              updatedBy: p.updatedBy || rec.updatedByName || '',
-              updatedAt: Number(p.updatedAt || rec.updatedAtMs || 0) || 0
-            };
           } else if (rec.recordId === REASON_PRESETS_RECORD_ID || p.kind === 'reason_presets') {
-            nextReasons = normalizeReasonPresets(p.items);
-            foundSavedReasons = true;
+            if (recTs >= reasonPresetsUpdatedAt) {
+              nextReasons = normalizeReasonPresets(p.items);
+              foundSavedReasons = true;
+              reasonPresetsUpdatedAt = recTs;
+            }
+          } else if (p.kind === 'batch') {
+            if (Array.isArray(p.reasons) && p.reasons.length > 0) {
+              batchReasonEntries.push({ ts: recTs, reasons: p.reasons });
+            }
+            if (p.date === dateIso) {
+              if (p.meta && typeof p.meta === 'object') {
+                considerMeta(p.meta, recTs);
+              }
+              if (p.rows && typeof p.rows === 'object') {
+                var rKeys = Object.keys(p.rows);
+                for (var b = 0; b < rKeys.length; b += 1) {
+                  considerRow(rKeys[b], p.rows[rKeys[b]], p.updatedBy || rec.updatedByName, recTs);
+                }
+              }
+            }
           } else if (rec.recordId === metaId || (p.kind === 'meta' && p.date === dateIso)) {
-            dayMetaRecord = {
-              dept: typeof p.dept === 'string' && p.dept.trim() ? p.dept.trim() : 'WH',
-              dayShiftCode: typeof p.dayShiftCode === 'string' ? p.dayShiftCode : 'B',
-              nightShiftCode: typeof p.nightShiftCode === 'string' ? p.nightShiftCode : 'A',
-              vpNightOt: toNonNegInt(p.vpNightOt)
-            };
+            considerMeta(p, recTs);
           } else if (rec.recordId.indexOf(rowPrefix) === 0 || (p.kind === 'row' && p.date === dateIso)) {
             var rKey = typeof p.rowKey === 'string' && p.rowKey
               ? p.rowKey
               : rec.recordId.slice(rowPrefix.length);
-            dayRowRecords[rKey] = {
-              nWorking: toNonNegInt(p.nWorking),
-              ot: toNonNegInt(p.ot),
-              remark: typeof p.remark === 'string' ? p.remark : '',
-              updatedBy: p.updatedBy || rec.updatedByName || '',
-              updatedAt: Number(p.updatedAt || rec.updatedAtMs || 0) || 0,
-              contributors: Array.isArray(p.contributors) ? p.contributors : [],
-              fromBaseline: false
-            };
+            considerRow(rKey, p, rec.updatedByName, recTs);
           }
         }
       }
@@ -3552,11 +4018,24 @@ const OVERTIME_JS: &str = r#"(function () {
       return;
     }
 
+    batchReasonEntries.sort(function (a, b) { return a.ts - b.ts; });
+    for (var br = 0; br < batchReasonEntries.length; br += 1) {
+      var entry = batchReasonEntries[br];
+      if (entry.ts > reasonPresetsUpdatedAt) {
+        var mergedBatchReasons = mergeReasonLinesIntoList(nextReasons, entry.reasons, entry.ts);
+        nextReasons = mergedBatchReasons.list;
+      }
+    }
+
+    if (state.pendingReasons.length > 0) {
+      nextReasons = mergeReasonLinesIntoList(nextReasons, state.pendingReasons, Date.now()).list;
+    }
+
     state.baseline = nextBaseline;
     state.reasonPresets = nextReasons;
     state.hasSavedReasonPresets = foundSavedReasons;
 
-    var nextMeta = dayMetaRecord || defaultMetaFromBaseline(nextBaseline);
+    var nextMeta = bestMeta || defaultMetaFromBaseline(nextBaseline);
     var nextRows = createRowsFromBaseline(nextBaseline);
     for (var j = 0; j < ROW_DEFS.length; j += 1) {
       var rk = ROW_DEFS[j].key;
@@ -3565,15 +4044,52 @@ const OVERTIME_JS: &str = r#"(function () {
       }
     }
 
-    if (!(isSameDate && isSlotDirty('_meta'))) {
-      state.meta = nextMeta;
+    state.syncedMeta = cloneMeta(nextMeta);
+    state.syncedRows = cloneRows(nextRows);
+
+    if (!(isSameDate && state.dirtyMeta)) {
+      state.meta = cloneMeta(nextMeta);
     }
     for (var m = 0; m < ROW_DEFS.length; m += 1) {
       var rowKey = ROW_DEFS[m].key;
-      if (!(isSameDate && isSlotDirty(rowKey))) {
-        state.rows[rowKey] = nextRows[rowKey];
+      if (!(isSameDate && state.dirtyRows[rowKey])) {
+        state.rows[rowKey] = cloneRow(nextRows[rowKey]);
       }
     }
+
+    if (!state.draftHydratedDates[dateIso]) {
+      state.draftHydratedDates[dateIso] = true;
+      var savedDraft = await readLocalDraft(dateIso);
+      if (seq !== state.loadSeq || dateIso !== state.date) {
+        return;
+      }
+      if (savedDraft) {
+        if (savedDraft.dirtyMeta && savedDraft.meta) {
+          state.meta = cloneMeta(savedDraft.meta);
+          state.dirtyMeta = true;
+        }
+        if (savedDraft.dirtyRows && typeof savedDraft.dirtyRows === 'object') {
+          var draftKeys = Object.keys(savedDraft.dirtyRows);
+          for (var dk = 0; dk < draftKeys.length; dk += 1) {
+            var drk = draftKeys[dk];
+            if (!VALID_ROW_KEYS[drk]) continue;
+            state.rows[drk] = cloneRow(savedDraft.dirtyRows[drk]);
+            state.rows[drk].fromBaseline = false;
+            state.dirtyRows[drk] = true;
+          }
+        }
+        if (Array.isArray(savedDraft.pendingReasons) && savedDraft.pendingReasons.length > 0) {
+          state.pendingReasons = savedDraft.pendingReasons.slice(0, MAX_REASON_PRESETS);
+          state.reasonPresets = mergeReasonLinesIntoList(
+            state.reasonPresets,
+            state.pendingReasons,
+            savedDraft.savedAt || Date.now()
+          ).list;
+        }
+      }
+    }
+
+    state.lastSyncTime = Date.now();
     syncInputsFromState();
   }
 
@@ -3623,6 +4139,85 @@ const OVERTIME_JS: &str = r#"(function () {
     };
   }
 
+  function applyQuickEntryToDraft() {
+    var rowKey = el.quickPosition.value;
+    var mode = el.quickMode.value;
+    var adjustNw = Boolean(el.quickAdjustNwToggle.checked);
+    var inputNw = toNonNegInt(el.quickNWorking.value);
+    var inputOt = toNonNegInt(el.quickOt.value);
+    var inputRemark = String(el.quickRemark.value || '').trim();
+
+    var baseNw = toNonNegInt((state.baseline.workingByRow && state.baseline.workingByRow[rowKey]) || 0);
+    var current = state.rows[rowKey] || emptyRowState(baseNw);
+    var nextNw = adjustNw ? inputNw : toNonNegInt(current.nWorking || baseNw);
+    var nextOt = mode === 'add' ? (toNonNegInt(current.ot) + inputOt) : inputOt;
+    var nextRemark = mode === 'add'
+      ? appendReasonToText(current.remark, inputRemark)
+      : inputRemark;
+
+    var myName = state.groupInfo.myName || state.groupInfo.myUid;
+    var now = Date.now();
+    var contributors = Array.isArray(current.contributors) ? current.contributors.slice(-29) : [];
+    contributors.push({
+      uid: state.groupInfo.myUid,
+      name: myName,
+      mode: mode,
+      nWorking: nextNw,
+      ot: inputOt,
+      remark: inputRemark,
+      at: now
+    });
+
+    state.rows[rowKey] = {
+      nWorking: nextNw,
+      ot: nextOt,
+      remark: nextRemark,
+      updatedBy: myName,
+      updatedAt: now,
+      contributors: contributors,
+      fromBaseline: false
+    };
+
+    if (inputRemark) {
+      rememberReasonsLocally(inputRemark);
+    }
+    state.dirtyRows[rowKey] = true;
+    syncInputsFromState();
+    scheduleSaveLocalDraft();
+
+    var def = ROW_DEFS.find(function (d) { return d.key === rowKey; });
+    var rowLabel = def ? (def.section + ' - ' + def.position) : rowKey;
+    if (mode === 'add') {
+      el.quickRemark.value = '';
+    }
+    el.quickAdjustNwToggle.checked = false;
+    el.quickNwFieldWrap.hidden = true;
+    renderQuickReasonChips();
+    return { rowKey: rowKey, rowLabel: rowLabel, mode: mode };
+  }
+
+  // Commit bar actions
+  el.commitUpdateBtn.addEventListener('click', function () {
+    void commitPendingUpdates();
+  });
+
+  el.discardDraftBtn.addEventListener('click', async function () {
+    if (state.committing) return;
+    if (state.localDraftTimer) {
+      clearTimeout(state.localDraftTimer);
+      state.localDraftTimer = null;
+    }
+    state.dirtyMeta = false;
+    state.dirtyRows = {};
+    state.pendingReasons = [];
+    state.draftHydratedDates[state.date] = true;
+    await deleteLocalDraft(state.date);
+    state.meta = cloneMeta(state.syncedMeta);
+    state.rows = cloneRows(state.syncedRows);
+    await loadDateData(state.date);
+    await Teza.ui.toast('Đã hủy thay đổi nháp và khôi phục dữ liệu nhóm', 'info');
+  });
+
   // Tab navigation
   el.tabSheetBtn.addEventListener('click', function () { setActiveTab('sheet'); });
   el.tabQuickBtn.addEventListener('click', function () { setActiveTab('quick'); });
@@ -3634,24 +4229,29 @@ const OVERTIME_JS: &str = r#"(function () {
   });
 
   el.sheetDate.addEventListener('change', function () {
-    if (el.sheetDate.value) switchDate(el.sheetDate.value);
+    if (el.sheetDate.value) void switchDate(el.sheetDate.value);
   });
   el.quickDate.addEventListener('change', function () {
-    if (el.quickDate.value) switchDate(el.quickDate.value);
+    if (el.quickDate.value) void switchDate(el.quickDate.value);
   });
   el.todayBtn.addEventListener('click', function () {
-    switchDate(todayIso());
+    void switchDate(todayIso());
   });
   el.refreshBtn.addEventListener('click', async function () {
-    await flushPendingSaves();
     await loadDateData(state.date);
-    await Teza.ui.toast('Đã làm mới bảng ngày ' + formatExcelDate(state.date), 'info');
+    if (hasPendingChanges()) {
+      await Teza.ui.toast(
+        'Đã làm mới từ nhóm (vẫn giữ nguyên các ô bạn đang sửa nháp)',
+        'info'
+      );
+    } else {
+      await Teza.ui.toast('Đã làm mới bảng ngày ' + formatExcelDate(state.date), 'info');
+    }
   });
 
   el.saveBaselineFromSheetBtn.addEventListener('click', async function () {
     el.saveBaselineFromSheetBtn.disabled = true;
     try {
-      await flushPendingSaves();
       var working = createEmptyWorkingMap();
       for (var i = 0; i < ROW_DEFS.length; i += 1) {
         var rk = ROW_DEFS[i].key;
@@ -3699,27 +4299,52 @@ const OVERTIME_JS: &str = r#"(function () {
   el.applyBaselineToDateBtn.addEventListener('click', async function () {
     el.applyBaselineToDateBtn.disabled = true;
     try {
-      await flushPendingSaves();
       var working = createEmptyWorkingMap();
       for (var i = 0; i < ROW_DEFS.length; i += 1) {
         var rk = ROW_DEFS[i].key;
         working[rk] = toNonNegInt(setupInputs[rk] ? setupInputs[rk].value : 0);
       }
-      await commitBaselinePayload(working, el.setupDept.value, el.setupDayShift.value, el.setupNightShift.value);
-      var saveTasks = [];
+      var deptVal = el.setupDept.value;
+      var dayVal = el.setupDayShift.value;
+      var nightVal = el.setupNightShift.value;
+      if (!isBaselineUnchanged(working, deptVal, dayVal, nightVal)) {
+        await commitBaselinePayload(working, deptVal, dayVal, nightVal);
+      }
+      var now = Date.now();
+      var myName = state.groupInfo.myName || state.groupInfo.myUid;
+      var stagedCount = 0;
       for (var j = 0; j < ROW_DEFS.length; j += 1) {
         var key = ROW_DEFS[j].key;
         var cur = state.rows[key] || emptyRowState(working[key]);
-        cur.nWorking = working[key];
-        cur.fromBaseline = false;
-        cur.updatedBy = state.groupInfo.myName || state.groupInfo.myUid;
-        cur.updatedAt = Date.now();
-        state.rows[key] = cur;
-        saveTasks.push(saveRowNow(key));
+        if (toNonNegInt(cur.nWorking) !== working[key] || cur.fromBaseline) {
+          cur.nWorking = working[key];
+          cur.fromBaseline = false;
+          cur.updatedBy = myName;
+          cur.updatedAt = now;
+          state.rows[key] = cur;
+          state.dirtyRows[key] = true;
+          stagedCount += 1;
+        }
       }
-      await Promise.all(saveTasks);
+      if (stagedCount === 0) {
+        for (var a = 0; a < ROW_DEFS.length; a += 1) {
+          var rkAll = ROW_DEFS[a].key;
+          var curAll = state.rows[rkAll] || emptyRowState(working[rkAll]);
+          curAll.nWorking = working[rkAll];
+          curAll.fromBaseline = false;
+          curAll.updatedBy = myName;
+          curAll.updatedAt = now;
+          state.rows[rkAll] = curAll;
+          state.dirtyRows[rkAll] = true;
+        }
+      }
       syncInputsFromState();
-      await Teza.ui.toast('Đã áp dụng Manpower chuẩn vào ngày ' + formatExcelDate(state.date), 'success');
+      await saveLocalDraftNow(state.date);
+      setActiveTab('sheet');
+      await Teza.ui.toast(
+        'Đã áp dụng Manpower chuẩn vào nháp ngày ' + formatExcelDate(state.date) + ' — bấm "Cập nhật lên nhóm" để gửi 1 tin duy nhất',
+        'success'
+      );
     } catch (err) {
       await Teza.ui.toast('Lỗi áp dụng Manpower chuẩn: ' + (err && err.message ? err.message : String(err)), 'error');
     } finally {
@@ -3742,45 +4367,35 @@ const OVERTIME_JS: &str = r#"(function () {
   el.newReasonInput.addEventListener('keydown', function (ev) {
     if (ev.key === 'Enter') {
       ev.preventDefault();
-      handleAddReasonPreset();
+      void handleAddReasonPreset();
     }
   });
 
   el.metaDept.addEventListener('input', function () {
     state.meta.dept = el.metaDept.value;
     updateComputedCells();
-    scheduleSaveMeta();
-  });
-  el.metaDept.addEventListener('blur', function () {
-    if (state.saveTimers._meta) saveMetaNow();
+    markMetaDirty();
   });
 
   el.metaDayShift.addEventListener('input', function () {
     state.meta.dayShiftCode = el.metaDayShift.value;
     if (summaryUi.dayShiftInput) summaryUi.dayShiftInput.value = state.meta.dayShiftCode;
-    scheduleSaveMeta();
-  });
-  el.metaDayShift.addEventListener('blur', function () {
-    if (state.saveTimers._meta) saveMetaNow();
+    markMetaDirty();
   });
 
   el.metaNightShift.addEventListener('input', function () {
     state.meta.nightShiftCode = el.metaNightShift.value;
     if (summaryUi.nightShiftInput) summaryUi.nightShiftInput.value = state.meta.nightShiftCode;
-    scheduleSaveMeta();
-  });
-  el.metaNightShift.addEventListener('blur', function () {
-    if (state.saveTimers._meta) saveMetaNow();
+    markMetaDirty();
   });
 
   el.metaVpNightOt.addEventListener('input', function () {
     state.meta.vpNightOt = toNonNegInt(el.metaVpNightOt.value);
     updateComputedCells();
-    scheduleSaveMeta();
+    markMetaDirty();
   });
   el.metaVpNightOt.addEventListener('blur', function () {
     el.metaVpNightOt.value = String(toNonNegInt(el.metaVpNightOt.value));
-    if (state.saveTimers._meta) saveMetaNow();
   });
 
   el.quickAdjustNwToggle.addEventListener('change', function () {
@@ -3824,101 +4439,45 @@ const OVERTIME_JS: &str = r#"(function () {
     renderQuickReasonChips();
   });
 
+  el.quickStageBtn.addEventListener('click', async function () {
+    if (state.quickSaving || state.committing) return;
+    var dateIso = el.quickDate.value || state.date;
+    if (dateIso !== state.date) {
+      await switchDate(dateIso);
+    }
+    var staged = applyQuickEntryToDraft();
+    await saveLocalDraftNow(state.date);
+    await Teza.ui.toast(
+      'Đã thêm ' + staged.rowLabel + ' vào nháp — bấm "Cập nhật lên nhóm" khi điền xong',
+      'info'
+    );
+  });
+
   el.quickSaveBtn.addEventListener('click', async function () {
-    if (state.quickSaving) return;
+    if (state.quickSaving || state.committing) return;
     state.quickSaving = true;
     el.quickSaveBtn.disabled = true;
+    el.quickStageBtn.disabled = true;
     try {
       var dateIso = el.quickDate.value || state.date;
       if (dateIso !== state.date) {
         await switchDate(dateIso);
+      } else {
+        await loadDateData(state.date);
       }
-      var rowKey = el.quickPosition.value;
-      var mode = el.quickMode.value;
-      var adjustNw = Boolean(el.quickAdjustNwToggle.checked);
-      var inputNw = toNonNegInt(el.quickNWorking.value);
-      var inputOt = toNonNegInt(el.quickOt.value);
-      var inputRemark = String(el.quickRemark.value || '').trim();
-      var recId = rowRecordId(state.date, rowKey);
-
-      if (state.saveTimers[rowKey]) {
-        await saveRowNow(rowKey);
-      }
-
-      var baseNw = toNonNegInt((state.baseline.workingByRow && state.baseline.workingByRow[rowKey]) || 0);
-      var current = state.rows[rowKey] || emptyRowState(baseNw);
-      try {
-        var latestRaw = await Teza.groupDb.get(COLLECTION, recId);
-        var latest = extractRecord(latestRaw);
-        if (latest && latest.payload) {
-          current = {
-            nWorking: toNonNegInt(latest.payload.nWorking),
-            ot: toNonNegInt(latest.payload.ot),
-            remark: typeof latest.payload.remark === 'string' ? latest.payload.remark : '',
-            updatedBy: latest.payload.updatedBy || latest.updatedByName || '',
-            updatedAt: Number(latest.payload.updatedAt || latest.updatedAtMs || 0) || 0,
-            contributors: Array.isArray(latest.payload.contributors) ? latest.payload.contributors : [],
-            fromBaseline: false
-          };
-        }
-      } catch (_) {}
-
-      var nextNw = adjustNw ? inputNw : toNonNegInt(current.nWorking || baseNw);
-      var nextOt = mode === 'add' ? (current.ot + inputOt) : inputOt;
-      var nextRemark = mode === 'add'
-        ? appendReasonToText(current.remark, inputRemark)
-        : inputRemark;
-
-      var myName = state.groupInfo.myName || state.groupInfo.myUid;
-      var contributors = Array.isArray(current.contributors) ? current.contributors.slice(-29) : [];
-      contributors.push({
-        uid: state.groupInfo.myUid,
-        name: myName,
-        mode: mode,
-        nWorking: nextNw,
-        ot: inputOt,
-        remark: inputRemark,
-        at: Date.now()
-      });
-
-      state.rows[rowKey] = {
-        nWorking: nextNw,
-        ot: nextOt,
-        remark: nextRemark,
-        updatedBy: myName,
-        updatedAt: Date.now(),
-        contributors: contributors,
-        fromBaseline: false
-      };
-
-      await saveRowNow(rowKey);
-      if (inputRemark) {
-        await rememberReasonsFromText(inputRemark);
-      }
-      syncInputsFromState();
-
-      var def = ROW_DEFS.find(function (d) { return d.key === rowKey; });
-      var rowLabel = def ? (def.section + ' - ' + def.position) : rowKey;
-      if (mode === 'add') {
-        el.quickRemark.value = '';
-      }
-      el.quickAdjustNwToggle.checked = false;
-      el.quickNwFieldWrap.hidden = true;
-      renderQuickReasonChips();
-      await Teza.ui.toast(
-        (mode === 'add' ? 'Đã cộng dồn OT vào ' : 'Đã cập nhật OT cho ') + rowLabel,
-        'success'
-      );
+      var res = applyQuickEntryToDraft();
+      var toastMsg = (res.mode === 'add' ? 'Đã cộng dồn & cập nhật lên nhóm: ' : 'Đã cập nhật lên nhóm: ') + res.rowLabel;
+      await commitPendingUpdates(toastMsg);
     } finally {
       state.quickSaving = false;
       el.quickSaveBtn.disabled = false;
+      el.quickStageBtn.disabled = false;
     }
   });
 
   el.exportXlsxBtn.addEventListener('click', async function () {
     el.exportXlsxBtn.disabled = true;
     try {
-      await flushPendingSaves();
       var filename = 'Manpower_control_daily_' + state.date + '.xlsx';
       var res = await Teza.ui.exportXlsx(filename, buildExportPayload());
       if (res && res.cancelled) {
@@ -3942,7 +4501,6 @@ const OVERTIME_JS: &str = r#"(function () {
   });
 
   el.exportCsvBtn.addEventListener('click', async function () {
-    await flushPendingSaves();
     var dept = (state.meta.dept || '').trim() || 'WH';
     var totals = computeAllTotals();
     var headers = ['Dept', 'Section', 'Shift', 'Position', 'N Working', 'OT', 'Bal', 'Remark'];
@@ -3977,7 +4535,6 @@ const OVERTIME_JS: &str = r#"(function () {
   });
 
   el.postSummaryBtn.addEventListener('click', async function () {
-    await flushPendingSaves();
     var dept = (state.meta.dept || '').trim() || 'WH';
     var totals = computeAllTotals();
     var vpNight = toNonNegInt(state.meta.vpNightOt);
@@ -4008,7 +4565,11 @@ const OVERTIME_JS: &str = r#"(function () {
   });
 
   Teza.groupDb.onChange(function () {
-    loadDateData(state.date);
+    if (state.committing) {
+      state.pendingReloadAfterCommit = true;
+      return;
+    }
+    void loadDateData(state.date);
   });
 
   async function init() {
@@ -4016,6 +4577,7 @@ const OVERTIME_JS: &str = r#"(function () {
     buildSetupBaselineSkeleton();
     populateQuickPositions();
     renderQuickReasonChips();
+    updateCommitBar();
     try {
       var info = await Teza.group.getInfo();
       if (info && typeof info === 'object') {
@@ -6647,18 +7209,21 @@ mod tests {
             assert!(!bytes.is_empty());
         }
 
-        // Overtime / Manpower Daily app declares group:info, group:db, chat:post_summary, ui:export_csv
+        // Overtime / Manpower Daily app declares storage:local, group:info, group:db, chat:post_summary, ui:export_csv
         // (ui:export_csv grants both CSV and native .xlsx export while staying 100% compatible with Teza Hub v1)
         let ot = get_builtin_miniapp(BUILTIN_ID_OVERTIME_REGISTER)
             .unwrap()
             .manifest()
             .unwrap();
+        assert_eq!(ot.version, "2.2.0");
+        assert!(ot.has_permission(MiniAppPermission::StorageLocal));
         assert!(ot.has_permission(MiniAppPermission::GroupInfo));
         assert!(ot.has_permission(MiniAppPermission::GroupDb));
         assert!(ot.has_permission(MiniAppPermission::ChatPostSummary));
         assert!(ot.has_permission(MiniAppPermission::UiExportCsv));
 
-        // Verify zero innerHTML usage, native xlsx export, saved Manpower baseline, and OT reason presets
+        // Verify zero innerHTML usage, native xlsx export, saved Manpower baseline, OT reason presets,
+        // and v2.2.0 manual commit button + single-message batch sync with local draft persistence.
         let ot_html = std::str::from_utf8(
             get_builtin_asset(BUILTIN_ID_OVERTIME_REGISTER, "index.html").unwrap(),
         )
@@ -6668,17 +7233,28 @@ mod tests {
         assert!(ot_html.contains("id=\"quickAdjustNwToggle\""));
         assert!(ot_html.contains("id=\"quickReasonChips\""));
         assert!(ot_html.contains("id=\"sheetReasonChips\""));
+        assert!(ot_html.contains("id=\"commitBar\""));
+        assert!(ot_html.contains("id=\"commitUpdateBtn\""));
+        assert!(ot_html.contains("id=\"discardDraftBtn\""));
+        assert!(ot_html.contains("id=\"quickStageBtn\""));
 
         let ot_js = std::str::from_utf8(
             get_builtin_asset(BUILTIN_ID_OVERTIME_REGISTER, "app.js").unwrap(),
         )
         .unwrap();
         assert!(!ot_js.contains("innerHTML"));
+        assert!(!ot_js.contains("scheduleSaveRow"));
+        assert!(!ot_js.contains("scheduleSaveMeta"));
         assert!(ot_js.contains("Teza.ui.exportXlsx("));
         assert!(ot_js.contains("manpower_daily"));
         assert!(ot_js.contains("baseline_manpower"));
         assert!(ot_js.contains("reason_presets"));
         assert!(ot_js.contains("rememberReasonsFromText"));
+        assert!(ot_js.contains("commitPendingUpdates"));
+        assert!(ot_js.contains("kind: 'batch'"));
+        assert!(ot_js.contains("Teza.local.get("));
+        assert!(ot_js.contains("Teza.local.set("));
+        assert!(ot_js.contains("Teza.local.delete("));
 
         // Standalone Bulletin Board app is strictly group-scoped (Plan A) so it only shows in enabled groups
         let bb = get_builtin_miniapp(BUILTIN_ID_BULLETIN_BOARD)

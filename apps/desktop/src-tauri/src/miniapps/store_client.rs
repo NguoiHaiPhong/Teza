@@ -45,10 +45,10 @@ pub const STORE_SOURCES_FILENAME: &str = "miniapp_store_sources.json";
 pub const OFFICIAL_STORE_SOURCE_ID: &str = "official-teza-store";
 pub const OFFICIAL_STORE_SOURCE_NAME: &str = "Teza Official Store";
 pub const OFFICIAL_STORE_URL: &str =
-    "https://github.com/teza-chat/teza-miniapps-store/releases/latest/download/registry.json";
+    "https://github.com/NguoiHaiPhong/teza-miniapps/releases/latest/download/registry.json";
 /// Official Teza Store Minisign Ed25519 public key (base64, locked against tampering).
 pub const OFFICIAL_STORE_MINISIGN_PUBLIC_KEY: &str =
-    "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+    "RWSrK+bDeaXowYDLqm2em4Zg3wzrym/TyiLZzCU2AgUyoDP5QeHN4vLM";
 
 pub const MAX_STORE_SOURCES: usize = 32;
 pub const MAX_REGISTRY_JSON_BYTES: usize = 2 * 1024 * 1024;
@@ -895,6 +895,20 @@ pub async fn fetch_store_catalog(
             Ok(bytes) => match parse_remote_registry_items(source, &bytes, installed_manifests, opts) {
                 Ok(remote_items) => {
                     for remote in remote_items {
+                        if let Some(builtin_idx) = source_items
+                            .iter()
+                            .position(|i| i.is_builtin && i.app_id == remote.app_id)
+                        {
+                            // Remote signed official entry with version >= embedded built-in supersedes
+                            // the offline fallback so the Store shows a single canonical GitHub entry.
+                            if remote.signed
+                                && compare_semver(&remote.version, &source_items[builtin_idx].version)
+                                    != Ordering::Less
+                            {
+                                source_items[builtin_idx] = remote;
+                                continue;
+                            }
+                        }
                         if let Some(existing_idx) = source_items
                             .iter()
                             .position(|i| i.app_id == remote.app_id && i.version == remote.version)
@@ -1050,6 +1064,80 @@ pub async fn download_and_verify_store_package(
     }
 
     Ok((packed, archive_bytes))
+}
+
+/// Searches enabled Store sources for a signed/verified remote package matching `(app_id, expected_sha256)`
+/// (and optional `expected_version`), then downloads and cryptographically verifies it.
+///
+/// Used to auto-sync group-approved Mini Apps published on GitHub (`NguoiHaiPhong/teza-miniapps`)
+/// or custom enterprise Stores to group members when they open a newly approved/upgraded app.
+pub async fn find_and_download_store_package_by_sha(
+    sources: &[MiniAppStoreSourceDto],
+    app_id: &str,
+    expected_version: Option<&str>,
+    expected_sha256: &str,
+    relay: &RelayConfig,
+    bearer_tokens_by_origin: &HashMap<String, String>,
+    opts: StoreFetchOptions,
+) -> Result<(PackedMiniApp, Vec<u8>)> {
+    let clean_app_id = app_id.trim();
+    let clean_sha = expected_sha256.trim().to_ascii_lowercase();
+    let clean_ver = expected_version.map(str::trim).filter(|s| !s.is_empty());
+    let empty_installed = HashMap::new();
+    let mut last_err: Option<String> = None;
+
+    for source in sources {
+        if !source.enabled {
+            continue;
+        }
+        let token = parse_http_url(&source.url)
+            .ok()
+            .and_then(|p| bearer_tokens_by_origin.get(&origin_key(&p)))
+            .map(String::as_str);
+
+        let bytes = match fetch_store_bytes_hardened(
+            &source.url,
+            source.official,
+            relay,
+            token,
+            MAX_REGISTRY_JSON_BYTES,
+            STORE_HTTP_TIMEOUT_SECS,
+            opts,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                last_err = Some(format!("{}: {e}", source.name));
+                continue;
+            }
+        };
+
+        let remote_items = match parse_remote_registry_items(source, &bytes, &empty_installed, opts) {
+            Ok(items) => items,
+            Err(e) => {
+                last_err = Some(format!("{}: {e}", source.name));
+                continue;
+            }
+        };
+
+        let matched = remote_items.into_iter().find(|item| {
+            item.app_id == clean_app_id
+                && verify_sha256_hex(&item.sha256, &clean_sha)
+                && clean_ver.map(|v| item.version == v).unwrap_or(true)
+        });
+
+        if let Some(item) = matched {
+            return download_and_verify_store_package(source, &item, relay, token, opts).await;
+        }
+    }
+
+    match last_err {
+        Some(err) => bail!(
+            "Không tìm thấy gói '{clean_app_id}' khớp SHA-256 trên các nguồn Store (lỗi gần nhất: {err})"
+        ),
+        None => bail!("Không tìm thấy gói '{clean_app_id}' khớp SHA-256 trên các nguồn Store đã bật"),
+    }
 }
 
 #[cfg(test)]
@@ -1597,5 +1685,141 @@ mod tests {
 
         task_a.abort();
         task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn find_and_download_store_package_by_sha_matches_and_verifies_signed_package() {
+        let (manifest, pkg_bytes, sha) = build_sample_app_zip(
+            "vn.teza.remote-group-app",
+            "2.3.0",
+            &["theme:read", "group:db"],
+            &[],
+        );
+        let (pk_b64, sig_text) = create_test_minisign_pair_and_sign(&pkg_bytes);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let registry_json = serde_json::json!({
+            "schemaVersion": 1,
+            "apps": [{
+                "id": manifest.id,
+                "version": manifest.version,
+                "sha256": sha,
+                "minisignSig": sig_text,
+                "downloadUrl": format!("http://127.0.0.1:{}/pkgs/remote-group-app.teza-app", addr.port()),
+                "publishedAt": 1_700_000_000_000_i64,
+                "manifest": manifest,
+            }]
+        })
+        .to_string();
+        let reg_bytes = registry_json.into_bytes();
+        let pkg_clone = pkg_bytes.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (ct, body) = if req.starts_with("GET /registry.json") {
+                    ("application/json", reg_bytes.as_slice())
+                } else {
+                    ("application/zip", pkg_clone.as_slice())
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            }
+        });
+
+        let source = MiniAppStoreSourceDto {
+            id: "test-gh-store".into(),
+            name: "Test GitHub Store".into(),
+            url: format!("http://127.0.0.1:{}/registry.json", addr.port()),
+            public_key: pk_b64,
+            official: false,
+            enabled: true,
+        };
+        let opts = StoreFetchOptions {
+            allow_loopback_for_tests: true,
+        };
+
+        let (packed, raw) = find_and_download_store_package_by_sha(
+            std::slice::from_ref(&source),
+            "vn.teza.remote-group-app",
+            Some("2.3.0"),
+            &sha,
+            &RelayConfig::default(),
+            &HashMap::new(),
+            opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(packed.manifest.id, "vn.teza.remote-group-app");
+        assert_eq!(packed.manifest.version, "2.3.0");
+        assert_eq!(raw, pkg_bytes);
+
+        // Wrong SHA must fail cleanly
+        let bad = find_and_download_store_package_by_sha(
+            &[source],
+            "vn.teza.remote-group-app",
+            Some("2.3.0"),
+            &"0".repeat(64),
+            &RelayConfig::default(),
+            &HashMap::new(),
+            opts,
+        )
+        .await;
+        assert!(bad.is_err());
+
+        server.abort();
+    }
+
+    /// Live smoke test against the real GitHub Official Store (`NguoiHaiPhong/teza-miniapps`).
+    /// Run manually with: `cargo test -p litechat-desktop --lib live_official_github_store -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_official_github_store_fetches_and_verifies_all_five_signed_packages() {
+        let official = default_official_store_source();
+        let catalog = fetch_store_catalog(
+            std::slice::from_ref(&official),
+            None,
+            &HashMap::new(),
+            &RelayConfig::default(),
+            &HashMap::new(),
+            StoreFetchOptions::default(),
+        )
+        .await;
+        assert!(
+            catalog.errors.is_empty(),
+            "Official Store fetch returned errors: {:?}",
+            catalog.errors
+        );
+        assert_eq!(catalog.items.len(), 5, "Expected 5 deduplicated official apps");
+        for item in &catalog.items {
+            assert!(
+                !item.is_builtin,
+                "Expected signed GitHub Store entry to supersede built-in for {}",
+                item.app_id
+            );
+            assert!(item.signed, "Expected Minisign signature for {}", item.app_id);
+            let (packed, bytes) = download_and_verify_store_package(
+                &official,
+                item,
+                &RelayConfig::default(),
+                None,
+                StoreFetchOptions::default(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("Failed verifying {}@{}: {e}", item.app_id, item.version));
+            assert_eq!(packed.manifest.id, item.app_id);
+            assert_eq!(packed.manifest.version, item.version);
+            assert!(!bytes.is_empty());
+        }
     }
 }
