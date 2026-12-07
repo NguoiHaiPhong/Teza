@@ -13,8 +13,10 @@ use crate::chat::StickerCategoryDto;
 const STICKER_PERSONALIZED_META_KEY: &str = "sticker_personalized_state_v1";
 const STICKER_STORE_CATEGORIES_META_KEY: &str = "sticker_store_categories_v1";
 const STICKER_SUGGEST_INDEX_META_KEY: &str = "sticker_suggest_index_v1";
-const MAX_CACHED_SUGGEST_KEYWORDS: usize = 64;
-const MAX_CACHED_SUGGEST_ITEMS_PER_KEYWORD: usize = 12;
+const STICKER_SUGGEST_KEYWORDS_META_KEY: &str = "sticker_suggest_keywords_v1";
+const MAX_CACHED_SUGGEST_KEYWORDS: usize = 80;
+const MAX_CACHED_SUGGEST_ITEMS_PER_KEYWORD: usize = 24;
+const MAX_CACHED_DICTIONARY_KEYWORDS: usize = 4096;
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct StoredPersonalizedMeta {
@@ -26,6 +28,12 @@ struct StoredPersonalizedMeta {
 struct StoredSuggestBucket {
     updated_ts: i64,
     items: Vec<StickerItem>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+struct StoredSuggestKeywords {
+    fetched_ts: i64,
+    keywords: Vec<String>,
 }
 
 fn row_to_sticker_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<StickerItem> {
@@ -310,6 +318,49 @@ impl MessageStore {
         self.conn.execute(
             "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES (?1, ?2)",
             params![STICKER_SUGGEST_INDEX_META_KEY, json_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_cached_sticker_keywords(&self) -> Result<(i64, Vec<String>)> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT v FROM main.store_meta WHERE k = ?1 LIMIT 1",
+                params![STICKER_SUGGEST_KEYWORDS_META_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let parsed = raw
+            .and_then(|s| serde_json::from_str::<StoredSuggestKeywords>(&s).ok())
+            .unwrap_or_default();
+        Ok((parsed.fetched_ts, parsed.keywords))
+    }
+
+    pub fn set_cached_sticker_keywords(&self, fetched_ts: i64, keywords: &[String]) -> Result<()> {
+        let mut deduped: Vec<String> =
+            Vec::with_capacity(keywords.len().min(MAX_CACHED_DICTIONARY_KEYWORDS));
+        let mut seen = std::collections::HashSet::new();
+        for kw in keywords {
+            let clean = normalize_sticker_suggest_key(kw);
+            if clean.is_empty() || clean.chars().count() > 40 {
+                continue;
+            }
+            if seen.insert(clean.clone()) {
+                deduped.push(clean);
+                if deduped.len() >= MAX_CACHED_DICTIONARY_KEYWORDS {
+                    break;
+                }
+            }
+        }
+        let payload = StoredSuggestKeywords {
+            fetched_ts: fetched_ts.max(0),
+            keywords: deduped,
+        };
+        let json_str = serde_json::to_string(&payload)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO main.store_meta (k, v) VALUES (?1, ?2)",
+            params![STICKER_SUGGEST_KEYWORDS_META_KEY, json_str],
         )?;
         Ok(())
     }

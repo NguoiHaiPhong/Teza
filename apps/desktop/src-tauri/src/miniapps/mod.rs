@@ -20,8 +20,9 @@ pub mod xlsx_export;
 #[allow(unused_imports)]
 pub use builtins::{
     get_builtin_asset, get_builtin_miniapp, list_builtin_miniapps, pack_builtin_miniapp,
-    BuiltinMiniApp, BUILTIN_ID_BILL_SPLIT, BUILTIN_ID_OVERTIME_REGISTER, BUILTIN_ID_QUICK_QUOTE,
-    BUILTIN_ID_THREAD_NOTES, BUILTIN_MINIAPPS,
+    BuiltinMiniApp, BUILTIN_ID_BILL_SPLIT, BUILTIN_ID_BULLETIN_BOARD,
+    BUILTIN_ID_OVERTIME_REGISTER, BUILTIN_ID_QUICK_QUOTE, BUILTIN_ID_THREAD_NOTES,
+    BUILTIN_MINIAPPS,
 };
 #[allow(unused_imports)]
 pub use drafts::{

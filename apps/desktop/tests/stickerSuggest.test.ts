@@ -47,8 +47,15 @@ test("extractStickerSuggestQuery suppresses noise, long text, commands, URLs, nu
   assert.equal(extractStickerSuggestQuery("https://example.com"), null);
   assert.equal(extractStickerSuggestQuery("user@company.com"), null);
   assert.equal(extractStickerSuggestQuery("line1\nline2"), null);
-  assert.equal(extractStickerSuggestQuery("one two three four five"), null);
-  assert.equal(extractStickerSuggestQuery("tin nhắn dài quá hai mươi bốn ký tự"), null);
+  assert.equal(extractStickerSuggestQuery("one two three four five six seven eight nine"), null);
+  assert.equal(
+    extractStickerSuggestQuery(
+      "tin nhắn này rất dài vượt quá giới hạn bốn mươi tám ký tự của gợi ý",
+    ),
+    null,
+  );
+  // Natural multi-word sentences up to 8 words / 48 chars are accepted for dictionary matching
+  assert.equal(extractStickerSuggestQuery("ok anh cảm ơn anh nhiều nhé"), "ok anh cảm ơn anh nhiều nhé");
 
   assert.equal(extractStickerSuggestQuery("ok", { enabled: false }), null);
   assert.equal(extractStickerSuggestQuery("ok", { hasPendingAttachment: true }), null);

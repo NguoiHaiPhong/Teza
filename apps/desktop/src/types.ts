@@ -380,6 +380,8 @@ export interface StickerPersonalizedStateDto {
 
 export interface StickerSuggestResult {
   items: StickerItem[];
+  gifs?: GifItem[];
+  matched_keyword?: string | null;
   source: "remote" | "local_fallback" | "remote_error";
   degraded: boolean;
 }
@@ -1300,6 +1302,12 @@ export interface MiniAppComposerInsertEvent {
   thread_id?: string | null;
   text: string;
   mode?: "append" | "replace";
+}
+
+export interface MiniAppJumpToMessageEvent {
+  app_id: string;
+  thread_id?: string | null;
+  msg_id: string;
 }
 
 export interface MiniAppChatPostSummaryEvent {

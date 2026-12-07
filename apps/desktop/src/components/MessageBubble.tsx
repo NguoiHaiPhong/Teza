@@ -70,6 +70,12 @@ import type {
   ThreadKind,
 } from "../types";
 import { validateZaloGroupInviteUrl } from "../utils/qrSvg";
+import {
+  BULLETIN_BOARD_APP_ID,
+  extractBulletinCardView,
+  formatTezaAppPreview,
+  parseTezaAppMessage,
+} from "../utils/tezaAppMessage";
 import { formatTtlLabel, formatTtlRemaining } from "../utils/ttl";
 import { useI18n } from "../i18n";
 import {
@@ -229,6 +235,12 @@ interface Props {
   mentionMembers?: MentionCandidate[];
   onForward?: (msg: MessageDto) => void;
   onSendToMiniApp?: (msg: MessageDto) => void;
+  onOpenMiniAppCard?: (req: {
+    appId: string;
+    threadId: string;
+    focusRecordId?: string;
+    openComments?: boolean;
+  }) => void;
   onTranslate?: (msg: MessageDto) => void;
   onHideTranslation?: (msgId: string) => void;
   onOpenThread?: (msg: MessageDto) => void;
@@ -1351,6 +1363,7 @@ export const MessageBubble = memo(function MessageBubble({
   mentionMembers = [],
   onForward,
   onSendToMiniApp,
+  onOpenMiniAppCard,
   onTranslate,
   onHideTranslation,
   onOpenThread,
@@ -1595,6 +1608,35 @@ export const MessageBubble = memo(function MessageBubble({
     !zInstantData
       ? parseLocationCardPayload(msg.attachment_name)
       : null;
+  const tezaAppData = useMemo(() => {
+    if (
+      isRecalledTombstoneOnly ||
+      reminderData ||
+      pollData ||
+      callData ||
+      contactCardData ||
+      oaListData ||
+      zInstantData ||
+      locationCardData
+    ) {
+      return null;
+    }
+    return parseTezaAppMessage(msg.text);
+  }, [
+    isRecalledTombstoneOnly,
+    reminderData,
+    pollData,
+    callData,
+    contactCardData,
+    oaListData,
+    zInstantData,
+    locationCardData,
+    msg.text,
+  ]);
+  const bulletinCardView = useMemo(
+    () => (tezaAppData ? extractBulletinCardView(tezaAppData) : null),
+    [tezaAppData],
+  );
   const isRichCard = Boolean(
     reminderData ||
       pollData ||
@@ -1602,7 +1644,8 @@ export const MessageBubble = memo(function MessageBubble({
       contactCardData ||
       oaListData ||
       zInstantData ||
-      locationCardData,
+      locationCardData ||
+      tezaAppData,
   );
   const isBuzz = !isRichCard && isBuzzMessage(msg);
   const isStickerKind =
@@ -2075,7 +2118,21 @@ export const MessageBubble = memo(function MessageBubble({
   );
 
   const handleCopy = () => {
-    const textToCopy = isReplaced && translation?.text ? translation.text : msg.text;
+    let textToCopy = isReplaced && translation?.text ? translation.text : msg.text;
+    if (tezaAppData) {
+      if (bulletinCardView?.variant === "bulletin") {
+        textToCopy =
+          bulletinCardView.title &&
+          bulletinCardView.content &&
+          bulletinCardView.title !== bulletinCardView.content
+            ? `${bulletinCardView.title}\n${bulletinCardView.content}`
+            : bulletinCardView.content || bulletinCardView.title;
+      } else if (bulletinCardView?.variant === "comment") {
+        textToCopy = bulletinCardView.text;
+      } else {
+        textToCopy = formatTezaAppPreview(msg.text);
+      }
+    }
     void copyTextReliable(textToCopy).catch((err) => onCopyError?.(err));
     setMenuPos(null);
   };
@@ -3127,7 +3184,7 @@ export const MessageBubble = memo(function MessageBubble({
               {msg.quote.sender_name || t("originalMessageFallback")}
             </div>
             <div className="truncate" style={{ color: "var(--text-secondary)" }}>
-              {msg.quote.snippet}
+              {formatTezaAppPreview(msg.quote.snippet)}
             </div>
           </button>
         )}
@@ -4818,6 +4875,273 @@ export const MessageBubble = memo(function MessageBubble({
                   )}
                 </button>
               </div>
+            )}
+          </div>
+        ) : tezaAppData ? (
+          <div
+            data-testid="teza-app-rich-card"
+            className="my-0.5 w-full min-w-[232px] max-w-[360px] overflow-hidden rounded-xl border"
+            style={{
+              background: "var(--bg-surface)",
+              borderColor: "var(--border-subtle)",
+              color: "var(--text-primary)",
+            }}
+          >
+            {bulletinCardView?.variant === "bulletin" ? (
+              <>
+                <div
+                  className="flex items-center justify-between gap-2 border-b px-3 py-1.5"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <Pin className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                    <span className="truncate text-[11.5px] font-bold">Bảng tin Ghim</span>
+                    <span
+                      className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                        bulletinCardView.category === "important"
+                          ? "bg-rose-500/15 text-rose-500"
+                          : bulletinCardView.category === "policy"
+                            ? "bg-violet-500/15 text-violet-500"
+                            : bulletinCardView.category === "doc"
+                              ? "bg-teal-500/15 text-teal-500"
+                              : bulletinCardView.category === "plan"
+                                ? "bg-emerald-500/15 text-emerald-500"
+                                : "bg-blue-500/15 text-blue-500"
+                      }`}
+                    >
+                      {bulletinCardView.categoryLabel}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {bulletinCardView.pinnedTop && (
+                      <span
+                        title="Nổi bật trên đầu bảng tin"
+                        className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-500"
+                      >
+                        ★
+                      </span>
+                    )}
+                    {bulletinCardView.archived && (
+                      <span
+                        className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                        style={{
+                          background: "var(--chip-bg)",
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        Lưu trữ
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="px-3 py-2.5">
+                  {bulletinCardView.title &&
+                    bulletinCardView.title !== bulletinCardView.content && (
+                      <div className="mb-1 text-[13.5px] font-bold leading-snug wrap-anywhere">
+                        {bulletinCardView.title}
+                      </div>
+                    )}
+                  <div className="whitespace-pre-wrap text-[13px] leading-[1.45] wrap-anywhere">
+                    {bulletinCardView.content}
+                  </div>
+                  {(bulletinCardView.dueDate || bulletinCardView.note) && (
+                    <div
+                      className="mt-2 flex flex-col gap-1 rounded-lg px-2.5 py-1.5 text-[11.5px]"
+                      style={{
+                        background: "var(--quote-bg)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      {bulletinCardView.dueDate && (
+                        <div className="flex items-center gap-1.5 font-medium">
+                          <CalendarClock className="h-3 w-3 shrink-0" />
+                          <span>Hạn: {bulletinCardView.dueDate}</span>
+                        </div>
+                      )}
+                      {bulletinCardView.note && (
+                        <div className="whitespace-pre-wrap wrap-anywhere">
+                          {bulletinCardView.note}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+                {!selectMode && onOpenMiniAppCard && (
+                  <div
+                    className="grid grid-cols-2 divide-x border-t text-xs font-semibold"
+                    style={{ borderColor: "var(--border-subtle)" }}
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenMiniAppCard({
+                          appId: BULLETIN_BOARD_APP_ID,
+                          threadId: msg.thread_id,
+                          focusRecordId: bulletinCardView.bulletinId,
+                          openComments: false,
+                        });
+                      }}
+                      className="hover-menu flex items-center justify-center gap-1.5 px-2 py-2 transition"
+                      style={{
+                        color: "var(--accent)",
+                        borderColor: "var(--border-subtle)",
+                      }}
+                    >
+                      <Pin className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">Mở Bảng tin</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenMiniAppCard({
+                          appId: BULLETIN_BOARD_APP_ID,
+                          threadId: msg.thread_id,
+                          focusRecordId: bulletinCardView.bulletinId,
+                          openComments: true,
+                        });
+                      }}
+                      className="hover-menu flex items-center justify-center gap-1.5 px-2 py-2 transition"
+                      style={{
+                        color: "var(--accent)",
+                        borderColor: "var(--border-subtle)",
+                      }}
+                    >
+                      <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">Bình luận</span>
+                    </button>
+                  </div>
+                )}
+              </>
+            ) : bulletinCardView?.variant === "comment" ? (
+              <>
+                <div className="px-3 py-2">
+                  <div
+                    className="mb-1.5 flex items-center gap-1.5 rounded-md border-l-2 px-2 py-1 text-[11.5px]"
+                    style={{
+                      borderColor: "var(--accent)",
+                      background: "var(--quote-bg)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    <MessageSquare className="h-3 w-3 shrink-0" style={{ color: "var(--accent)" }} />
+                    <span className="truncate font-semibold">
+                      {bulletinCardView.bulletinTitle || "Bình luận trên Bảng tin Ghim"}
+                    </span>
+                  </div>
+                  <div className="whitespace-pre-wrap text-[13px] leading-[1.42] wrap-anywhere">
+                    {bulletinCardView.text}
+                  </div>
+                </div>
+                {!selectMode && onOpenMiniAppCard && bulletinCardView.bulletinId && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenMiniAppCard({
+                        appId: BULLETIN_BOARD_APP_ID,
+                        threadId: msg.thread_id,
+                        focusRecordId: bulletinCardView.bulletinId,
+                        openComments: true,
+                      });
+                    }}
+                    className="hover-menu flex w-full items-center justify-between border-t px-3 py-1.5 text-[11.5px] font-semibold transition"
+                    style={{
+                      borderColor: "var(--border-subtle)",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                      Xem luồng bình luận
+                    </span>
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                  </button>
+                )}
+              </>
+            ) : bulletinCardView?.variant === "settings" || bulletinCardView?.variant === "delete" ? (
+              <div className="flex items-center justify-between gap-2 px-3 py-2 text-[12px]">
+                <div className="flex min-w-0 items-center gap-2">
+                  {bulletinCardView.variant === "settings" ? (
+                    <Lock className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                  ) : (
+                    <Pin className="h-3.5 w-3.5 shrink-0 opacity-70" />
+                  )}
+                  <span className="wrap-anywhere" style={{ color: "var(--text-secondary)" }}>
+                    {bulletinCardView.summaryText}
+                  </span>
+                </div>
+                {!selectMode && onOpenMiniAppCard && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenMiniAppCard({
+                        appId: BULLETIN_BOARD_APP_ID,
+                        threadId: msg.thread_id,
+                      });
+                    }}
+                    className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-semibold transition hover:opacity-80"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    Mở
+                  </button>
+                )}
+              </div>
+            ) : tezaAppData.kind === "approve" ? (
+              <div className="px-3 py-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5 text-[12px] font-bold text-emerald-500">
+                    <Blocks className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">Đã duyệt Mini App nhóm</span>
+                  </div>
+                  <span
+                    className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                    style={{
+                      background: "var(--chip-bg)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    v{tezaAppData.version}
+                  </span>
+                </div>
+                <div className="mt-1 text-[12.5px] leading-snug wrap-anywhere">
+                  {tezaAppData.readableLine || tezaAppData.appId}
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="px-3 py-2">
+                  <div className="flex items-center gap-1.5 text-[11.5px] font-semibold" style={{ color: "var(--text-secondary)" }}>
+                    <Blocks className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                    <span className="truncate">{tezaAppData.appId}</span>
+                  </div>
+                  <div className="mt-1 whitespace-pre-wrap text-[13px] leading-snug wrap-anywhere">
+                    {formatTezaAppPreview(msg.text)}
+                  </div>
+                </div>
+                {!selectMode && onOpenMiniAppCard && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenMiniAppCard({
+                        appId: tezaAppData.appId,
+                        threadId: msg.thread_id,
+                      });
+                    }}
+                    className="hover-menu flex w-full items-center justify-between border-t px-3 py-1.5 text-[11.5px] font-semibold transition"
+                    style={{
+                      borderColor: "var(--border-subtle)",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    <span>Mở Mini App</span>
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                  </button>
+                )}
+              </>
             )}
           </div>
         ) : isBuzz ? (

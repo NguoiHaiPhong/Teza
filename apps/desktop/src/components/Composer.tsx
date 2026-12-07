@@ -31,6 +31,7 @@ import {
   MAX_QUICK_MESSAGES,
 } from "../utils/quickMessages";
 import { shouldFocusComposerOnReply } from "../utils/downloadState";
+import { formatTezaAppPreview } from "../utils/tezaAppMessage";
 import {
   buildBilingualDraftWithMentions,
   collectDraftMentionSpans,
@@ -569,6 +570,7 @@ export function Composer({
   const [gifsSearching, setGifsSearching] = useState(false);
   const gifFileInputRef = useRef<HTMLInputElement | null>(null);
   const [suggestedStickers, setSuggestedStickers] = useState<StickerItem[]>([]);
+  const [suggestedGifs, setSuggestedGifs] = useState<GifItem[]>([]);
   const [suggestedForQuery, setSuggestedForQuery] = useState<string | null>(null);
   const [suggestDismissedFor, setSuggestDismissedFor] = useState<string | null>(null);
   const suggestStripRef = useRef<HTMLDivElement | null>(null);
@@ -1888,12 +1890,14 @@ export function Composer({
   useEffect(() => {
     if (!activeSuggestQuery || activeSuggestQuery === suggestDismissedFor || !onSendSticker) {
       setSuggestedStickers([]);
+      setSuggestedGifs([]);
       setSuggestedForQuery(null);
       return;
     }
-    const cached = sharedStickerSuggestCache.get(activeSuggestQuery);
+    const cached = sharedStickerSuggestCache.getBundle(activeSuggestQuery);
     if (cached !== undefined) {
-      setSuggestedStickers(cached);
+      setSuggestedStickers(cached.items);
+      setSuggestedGifs(cached.gifs);
       setSuggestedForQuery(activeSuggestQuery);
       return;
     }
@@ -1903,6 +1907,7 @@ export function Composer({
         .suggestStickers(activeSuggestQuery, STICKER_SUGGEST_LIMIT)
         .then((res) => {
           let finalItems = res.items;
+          const finalGifs = Array.isArray(res.gifs) ? res.gifs : [];
           const degraded = res.degraded;
           if (degraded && finalItems.length === 0) {
             const { installedStickerPacks: packs, stickers: known } =
@@ -1919,10 +1924,16 @@ export function Composer({
           }
           sharedStickerSuggestCache.set(activeSuggestQuery, finalItems, Date.now(), {
             degraded,
+            gifs: finalGifs,
           });
           if (!cancelled) {
             setSuggestedStickers(finalItems);
-            setSuggestedForQuery(finalItems.length > 0 || !degraded ? activeSuggestQuery : null);
+            setSuggestedGifs(finalGifs);
+            setSuggestedForQuery(
+              finalItems.length > 0 || finalGifs.length > 0 || !degraded
+                ? activeSuggestQuery
+                : null,
+            );
           }
         })
         .catch(() => {
@@ -1938,10 +1949,12 @@ export function Composer({
             seedStickerDetailCache(fallbackItems);
             sharedStickerSuggestCache.set(activeSuggestQuery, fallbackItems, Date.now(), {
               degraded: true,
+              gifs: [],
             });
           }
           if (!cancelled) {
             setSuggestedStickers(fallbackItems);
+            setSuggestedGifs([]);
             setSuggestedForQuery(fallbackItems.length > 0 ? activeSuggestQuery : null);
           }
         });
@@ -1974,6 +1987,30 @@ export function Composer({
     suggestedStickers,
   ]);
 
+  const visibleSuggestedGifs = useMemo(() => {
+    if (
+      !onSendGif ||
+      draftTranslateOpen ||
+      !activeSuggestQuery ||
+      activeSuggestQuery === suggestDismissedFor ||
+      suggestedForQuery !== activeSuggestQuery ||
+      mentionOpen ||
+      emojiOpen
+    ) {
+      return [];
+    }
+    return suggestedGifs;
+  }, [
+    onSendGif,
+    draftTranslateOpen,
+    activeSuggestQuery,
+    suggestDismissedFor,
+    suggestedForQuery,
+    mentionOpen,
+    emojiOpen,
+    suggestedGifs,
+  ]);
+
   const handleSendSuggestedSticker = (sticker: StickerItem) => {
     setStickers((prev) =>
       prev
@@ -1990,9 +2027,35 @@ export function Composer({
     setQuickMsgDismissedAt(null);
     setCompletedMentions([]);
     setSuggestedStickers([]);
+    setSuggestedGifs([]);
     setSuggestedForQuery(null);
     setSuggestDismissedFor(null);
     void onSendSticker?.(sticker);
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+  };
+
+  const handleSendSuggestedGif = (gif: GifItem) => {
+    setGifs((prev) =>
+      prev
+        ? [
+            { ...gif, category: "Gần đây", source: "recent" },
+            ...prev.filter((item) => item.url !== gif.url),
+          ]
+        : prev,
+    );
+    setDraft("");
+    setCursorPos(0);
+    setMentionDismissedAt(null);
+    setQuickMsgManualOpen(false);
+    setQuickMsgDismissedAt(null);
+    setCompletedMentions([]);
+    setSuggestedStickers([]);
+    setSuggestedGifs([]);
+    setSuggestedForQuery(null);
+    setSuggestDismissedFor(null);
+    void onSendGif?.(gif);
     requestAnimationFrame(() => {
       textareaRef.current?.focus();
     });
@@ -3538,7 +3601,7 @@ export function Composer({
                 {t("replyingTo")} {replyTo.sender_name}
               </div>
               <div className="truncate" style={{ color: "var(--text-secondary)" }}>
-                {replyTo.text}
+                {formatTezaAppPreview(replyTo.text)}
               </div>
             </div>
           </div>
@@ -3910,7 +3973,7 @@ export function Composer({
                       >
                         <CornerUpLeft className="h-3 w-3 shrink-0" style={{ color: "var(--accent)" }} />
                         <span className="truncate">
-                          {t("replyingTo")} {replyTo.sender_name}: {replyTo.text}
+                          {t("replyingTo")} {replyTo.sender_name}: {formatTezaAppPreview(replyTo.text)}
                         </span>
                       </div>
                     )}
@@ -4682,7 +4745,7 @@ export function Composer({
           </div>
         )}
 
-        {visibleSuggestedStickers.length > 0 && (
+        {(visibleSuggestedStickers.length > 0 || visibleSuggestedGifs.length > 0) && (
           <div
             data-teza-floating-popup="true"
             role="region"
@@ -4728,6 +4791,56 @@ export function Composer({
                   />
                 </button>
               ))}
+              {visibleSuggestedStickers.length > 0 && visibleSuggestedGifs.length > 0 && (
+                <span
+                  aria-hidden="true"
+                  className="mx-0.5 h-8 w-px shrink-0"
+                  style={{ background: "var(--border-subtle)" }}
+                />
+              )}
+              {visibleSuggestedGifs.map((g, idx) => {
+                const previewUrl = g.preview_url || g.url;
+                const isExternal = isExternalGifCdnUrl(previewUrl);
+                return (
+                  <button
+                    key={`sugg-gif-${g.id}-${idx}`}
+                    type="button"
+                    title={g.title || "GIF"}
+                    onMouseDown={(e) => {
+                      if (e.button === 0) e.preventDefault();
+                    }}
+                    onClick={() => handleSendSuggestedGif(g)}
+                    className="relative h-14 w-16 shrink-0 overflow-hidden rounded-xl transition hover:scale-105"
+                    style={{
+                      background: "var(--bg-input)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    {isExternal ? (
+                      <img
+                        src={previewUrl}
+                        alt={g.title || "GIF"}
+                        loading="lazy"
+                        decoding="async"
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <RelayImage
+                        src={previewUrl}
+                        alt={g.title || "GIF"}
+                        loading="lazy"
+                        decoding="async"
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover"
+                      />
+                    )}
+                    <span className="pointer-events-none absolute bottom-0.5 right-0.5 rounded bg-black/70 px-1 py-px text-[8.5px] font-bold tracking-wider text-white">
+                      GIF
+                    </span>
+                  </button>
+                );
+              })}
             </div>
             <button
               type="button"

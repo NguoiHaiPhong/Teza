@@ -4,6 +4,7 @@
 //! 2. `vn.teza.quick-quote` (Personal): Mẫu trả lời nhanh & Tính báo giá
 //! 3. `vn.teza.bill-split` (Personal): Chia tiền nhóm & Tính nhanh
 //! 4. `vn.teza.overtime-register` (Group): Đăng ký tăng ca
+//! 5. `vn.teza.bulletin-board` (Both): Bảng tin Ghim không giới hạn
 
 use std::collections::BTreeMap;
 
@@ -16,6 +17,7 @@ pub const BUILTIN_ID_THREAD_NOTES: &str = "vn.teza.thread-notes";
 pub const BUILTIN_ID_QUICK_QUOTE: &str = "vn.teza.quick-quote";
 pub const BUILTIN_ID_BILL_SPLIT: &str = "vn.teza.bill-split";
 pub const BUILTIN_ID_OVERTIME_REGISTER: &str = "vn.teza.overtime-register";
+pub const BUILTIN_ID_BULLETIN_BOARD: &str = "vn.teza.bulletin-board";
 
 /// Static descriptor for an embedded built-in Mini App.
 #[derive(Debug, Clone, Copy)]
@@ -87,6 +89,16 @@ pub static BUILTIN_MINIAPPS: &[BuiltinMiniApp] = &[
             ("index.html", OVERTIME_HTML),
             ("style.css", OVERTIME_CSS),
             ("app.js", OVERTIME_JS),
+        ],
+    },
+    BuiltinMiniApp {
+        id: BUILTIN_ID_BULLETIN_BOARD,
+        manifest_json: BULLETIN_BOARD_MANIFEST,
+        files: &[
+            ("icon.svg", BULLETIN_BOARD_ICON),
+            ("index.html", BULLETIN_BOARD_HTML),
+            ("style.css", BULLETIN_BOARD_CSS),
+            ("app.js", BULLETIN_BOARD_JS),
         ],
     },
 ];
@@ -3115,21 +3127,2601 @@ const OVERTIME_JS: &str = r#"(function () {
 })();
 "#;
 
+// ============================================================================
+// 5. vn.teza.bulletin-board — Bảng tin Ghim không giới hạn (Độc lập với Zalo)
+// ============================================================================
+
+const BULLETIN_BOARD_MANIFEST: &str = r#"{
+  "schemaVersion": 1,
+  "id": "vn.teza.bulletin-board",
+  "name": "Bảng tin Ghim",
+  "version": "1.1.0",
+  "author": "Teza Official",
+  "description": "Bảng tin kiểu kênh thông báo không giới hạn (độc lập trần 3 ghim Zalo) kèm luồng bình luận con riêng cho từng tin ghim, phân quyền Admin đăng bài và nhảy về tin gốc.",
+  "scope": "both",
+  "placements": ["side-panel", "full"],
+  "entry": "index.html",
+  "icon": "icon.svg",
+  "permissions": [
+    "theme:read",
+    "storage:local",
+    "thread:context",
+    "messages:selection",
+    "messages:read_recent",
+    "group:info",
+    "group:db",
+    "composer:insert",
+    "chat:post_summary",
+    "ui:toast",
+    "ui:export_csv"
+  ],
+  "networkAllowlist": []
+}"#;
+
+const BULLETIN_BOARD_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="16" fill="#D97706"/>
+  <rect x="11" y="14" width="42" height="38" rx="7" fill="#FFFFFF" fill-opacity="0.18" stroke="#FFFFFF" stroke-width="2.5"/>
+  <circle cx="32" cy="14" r="5" fill="#FEF08A" stroke="#FFFFFF" stroke-width="2"/>
+  <rect x="18" y="24" width="28" height="4.5" rx="2.25" fill="#FFFFFF"/>
+  <rect x="18" y="33" width="22" height="3.5" rx="1.75" fill="#FEF3C7"/>
+  <rect x="18" y="40.5" width="16" height="3.5" rx="1.75" fill="#FEF3C7"/>
+  <circle cx="44" cy="40" r="4" fill="#FDE047"/>
+</svg>"##;
+
+const BULLETIN_BOARD_HTML: &str = r#"<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Bảng tin Ghim</title>
+  <link rel="stylesheet" href="teza-app://_sdk/teza-ui.css" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="tz-app bb-app">
+    <div id="feedView" class="bb-view">
+      <header class="bb-topbar">
+        <div class="bb-topbar-title">
+          <span id="storageDot" class="bb-dot" title="Đang đồng bộ..."></span>
+          <h1 id="threadSubtitle" class="bb-heading">Bảng tin Ghim</h1>
+          <span id="lockBadge" class="bb-lock-badge is-hidden" title="Chỉ Trưởng/Phó nhóm được đăng tin ghim; thành viên tự do bình luận">🔒 Chỉ Admin</span>
+        </div>
+        <div class="bb-topbar-actions">
+          <button id="toggleComposeBtn" class="tz-btn tz-btn-primary tz-btn-sm" type="button">+ Đăng</button>
+          <button id="toggleRecentBtn" class="tz-btn tz-btn-sm" type="button">Từ chat</button>
+          <button id="toolbarMoreBtn" class="bb-icon-btn" type="button" aria-haspopup="menu" aria-expanded="false" title="Thêm thao tác">⋯</button>
+        </div>
+      </header>
+
+      <section id="composeDrawer" class="tz-card bb-drawer is-hidden" aria-label="Biểu mẫu đăng bảng tin">
+        <div class="bb-drawer-head">
+          <h2 id="composeHeading" class="bb-drawer-title">Đăng tin lên bảng</h2>
+          <button id="closeComposeBtn" class="tz-btn tz-btn-sm" type="button">Đóng</button>
+        </div>
+        <div class="tz-stack">
+          <div class="bb-form-grid">
+            <div class="tz-field">
+              <label class="tz-label" for="formTitle">Tiêu đề (tùy chọn)</label>
+              <input id="formTitle" class="tz-input" type="text" maxlength="120" placeholder="Ví dụ: Lịch họp giao ban tuần 12..." />
+            </div>
+            <div class="tz-field">
+              <label class="tz-label" for="formCategory">Phân loại</label>
+              <select id="formCategory" class="tz-select">
+                <option value="notice">Thông báo</option>
+                <option value="important">Quan trọng</option>
+                <option value="policy">Quy định</option>
+                <option value="doc">Tài liệu</option>
+                <option value="plan">Kế hoạch</option>
+              </select>
+            </div>
+          </div>
+          <div class="tz-field">
+            <label class="tz-label" for="formContent">Nội dung tin ghim</label>
+            <textarea id="formContent" class="tz-textarea" rows="3" maxlength="4000" placeholder="Nhập nội dung cần ghim trên bảng tin..."></textarea>
+          </div>
+          <div class="bb-form-grid">
+            <div class="tz-field">
+              <label class="tz-label" for="formNote">Ghi chú thêm</label>
+              <input id="formNote" class="tz-input" type="text" maxlength="240" placeholder="Tùy chọn..." />
+            </div>
+            <div class="tz-field">
+              <label class="tz-label" for="formDueDate">Hạn / Ngày hiệu lực</label>
+              <input id="formDueDate" class="tz-input" type="date" />
+            </div>
+          </div>
+          <label class="bb-checkbox-row">
+            <input id="formPinnedTop" type="checkbox" checked />
+            <span>Ghim nổi bật lên đầu bảng tin</span>
+          </label>
+          <div class="bb-drawer-foot">
+            <button id="saveBulletinBtn" class="tz-btn tz-btn-primary tz-btn-sm" type="button">Lưu</button>
+            <button id="cancelComposeBtn" class="tz-btn tz-btn-sm" type="button">Hủy</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="recentDrawer" class="tz-card bb-drawer is-hidden" aria-label="Chọn tin nhắn gần đây để ghim">
+        <div class="bb-drawer-head">
+          <h2 class="bb-drawer-title">Ghim từ tin nhắn gần đây</h2>
+          <button id="closeRecentBtn" class="tz-btn tz-btn-sm" type="button">Đóng</button>
+        </div>
+        <div class="bb-recent-controls">
+          <input id="recentSearchInput" class="tz-input" type="search" placeholder="Tìm trong 50 tin gần nhất..." />
+          <select id="recentCategorySelect" class="tz-select bb-recent-cat">
+            <option value="notice">Thông báo</option>
+            <option value="important">Quan trọng</option>
+            <option value="policy">Quy định</option>
+            <option value="doc">Tài liệu</option>
+            <option value="plan">Kế hoạch</option>
+          </select>
+          <button id="reloadRecentBtn" class="tz-btn tz-btn-sm" type="button">Tải lại</button>
+        </div>
+        <div id="recentMsgList" class="bb-recent-list"></div>
+      </section>
+
+      <section class="bb-filter-bar" aria-label="Tìm kiếm và lọc bảng tin">
+        <div id="scopeTabs" class="bb-scope-tabs" role="tablist" aria-label="Chế độ xem bảng tin"></div>
+        <div class="bb-search-row">
+          <input id="searchInput" class="tz-input bb-search-input" type="search" placeholder="Tìm tin ghim..." />
+          <select id="categoryFilter" class="tz-select bb-cat-select" aria-label="Lọc theo phân loại">
+            <option value="all">Tất cả mục</option>
+            <option value="notice">Thông báo</option>
+            <option value="important">Quan trọng</option>
+            <option value="policy">Quy định</option>
+            <option value="doc">Tài liệu</option>
+            <option value="plan">Kế hoạch</option>
+          </select>
+        </div>
+      </section>
+
+      <section id="bulletinFeed" class="bb-feed" aria-live="polite"></section>
+    </div>
+
+    <div id="threadView" class="bb-view bb-thread-view is-hidden" aria-label="Luồng bình luận con">
+      <header class="bb-topbar bb-thread-topbar">
+        <button id="backToFeedBtn" class="tz-btn tz-btn-sm bb-back-btn" type="button">← Bảng tin</button>
+        <div class="bb-thread-title-wrap">
+          <h2 id="threadCommentHeading" class="bb-thread-heading">Bình luận</h2>
+        </div>
+        <div class="bb-topbar-actions">
+          <button id="threadJumpBtn" class="bb-icon-btn is-hidden" type="button" title="Đi tới tin gốc">↗</button>
+          <button id="threadMoreBtn" class="bb-icon-btn" type="button" aria-haspopup="menu" aria-expanded="false" title="Thao tác tin ghim">⋯</button>
+        </div>
+      </header>
+
+      <section id="threadOriginCard" class="bb-thread-origin"></section>
+      <section id="commentList" class="bb-comment-list" aria-live="polite"></section>
+
+      <footer class="bb-comment-composer">
+        <textarea id="commentInput" class="tz-textarea bb-comment-input" rows="1" maxlength="2000" placeholder="Viết bình luận... (Enter gửi, Shift+Enter xuống dòng)"></textarea>
+        <button id="sendCommentBtn" class="tz-btn tz-btn-primary tz-btn-sm bb-send-btn" type="button">Gửi</button>
+      </footer>
+    </div>
+
+    <div id="toolbarMenu" class="bb-menu is-hidden" role="menu" aria-label="Thao tác bảng tin"></div>
+    <div id="itemMenu" class="bb-menu is-hidden" role="menu" aria-label="Thao tác tin ghim"></div>
+  </main>
+  <script src="app.js" defer></script>
+</body>
+</html>
+"#;
+
+const BULLETIN_BOARD_CSS: &str = r##"
+html, body {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+.is-hidden {
+  display: none !important;
+}
+
+.bb-app {
+  max-width: 680px;
+  height: 100vh;
+  margin: 0 auto;
+  padding: 10px 12px 12px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.bb-view {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  flex: 1;
+}
+
+.bb-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  flex-shrink: 0;
+}
+
+.bb-topbar-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.bb-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: #94a3b8;
+}
+
+.bb-dot.is-group {
+  background: #16a34a;
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.18);
+}
+
+.bb-dot.is-local {
+  background: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
+}
+
+.bb-heading {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bb-lock-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(217, 119, 6, 0.16);
+  color: #d97706;
+}
+
+[data-color-mode="dark"] .bb-lock-badge {
+  color: #fcd34d;
+}
+
+.bb-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.bb-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary, #64748b);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.bb-icon-btn:hover,
+.bb-icon-btn[aria-expanded="true"] {
+  background: var(--bg-input, rgba(127, 127, 127, 0.14));
+  border-color: var(--border-subtle, rgba(127, 127, 127, 0.22));
+  color: var(--text-primary, inherit);
+}
+
+.bb-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-left: 3px solid var(--accent, #2563eb);
+  flex-shrink: 0;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+.bb-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bb-drawer-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.bb-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.bb-checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.bb-drawer-foot {
+  display: flex;
+  gap: 6px;
+}
+
+.bb-recent-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.bb-recent-controls .tz-input {
+  flex: 1 1 140px;
+}
+
+.bb-recent-cat {
+  width: auto;
+  min-width: 108px;
+}
+
+.bb-recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.bb-recent-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle, rgba(127, 127, 127, 0.2));
+  background: var(--bg-input, rgba(127, 127, 127, 0.05));
+}
+
+.bb-recent-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.bb-recent-sender {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.bb-recent-time {
+  margin-left: 6px;
+  font-size: 10.5px;
+  color: var(--text-secondary, #64748b);
+}
+
+.bb-recent-text {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.38;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.bb-filter-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.bb-scope-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-input, rgba(127, 127, 127, 0.1));
+}
+
+.bb-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary, #64748b);
+  border-radius: 7px;
+  padding: 4px 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.bb-tab:hover {
+  color: var(--text-primary, inherit);
+}
+
+.bb-tab.is-active {
+  background: var(--bg-panel-solid, var(--bg-panel, #ffffff));
+  color: var(--accent, #2563eb);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+.bb-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bb-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+  font-size: 12.5px;
+}
+
+.bb-cat-select {
+  width: auto;
+  min-width: 106px;
+  max-width: 128px;
+  height: 30px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+  font-size: 12px;
+}
+
+.bb-feed {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 2px 2px 10px;
+}
+
+.bb-date-sep {
+  align-self: center;
+  margin: 4px 0 1px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary, #64748b);
+  background: var(--bg-input, rgba(127, 127, 127, 0.12));
+}
+
+.bb-post {
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  background: var(--bg-panel, rgba(127, 127, 127, 0.08));
+  border: 1px solid var(--border-subtle, rgba(127, 127, 127, 0.2));
+  overflow: hidden;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.bb-post:hover {
+  border-color: var(--border-strong, rgba(127, 127, 127, 0.34));
+}
+
+.bb-post.is-archived {
+  opacity: 0.72;
+  border-style: dashed;
+}
+
+.bb-post.is-focused {
+  border-color: var(--accent, #2563eb);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.22);
+}
+
+.bb-post-main {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px 8px;
+}
+
+.bb-post-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.bb-post-author-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.bb-post-author {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent, #2563eb);
+  max-width: 165px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bb-row-controls {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.bb-row-controls .bb-icon-btn {
+  width: 24px;
+  height: 24px;
+  font-size: 13px;
+}
+
+.bb-tag {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 0 6px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.6;
+}
+
+.bb-tag-notice { background: rgba(37, 99, 235, 0.13); color: #2563eb; }
+.bb-tag-important { background: rgba(220, 38, 38, 0.14); color: #dc2626; }
+.bb-tag-policy { background: rgba(124, 58, 237, 0.14); color: #7c3aed; }
+.bb-tag-doc { background: rgba(13, 148, 136, 0.14); color: #0d9488; }
+.bb-tag-plan { background: rgba(22, 163, 74, 0.14); color: #16a34a; }
+.bb-tag-due { background: rgba(100, 116, 139, 0.14); color: var(--text-secondary, #64748b); }
+
+[data-color-mode="dark"] .bb-tag-notice { color: #93c5fd; }
+[data-color-mode="dark"] .bb-tag-important { color: #fca5a5; }
+[data-color-mode="dark"] .bb-tag-policy { color: #c4b5fd; }
+[data-color-mode="dark"] .bb-tag-doc { color: #5eead4; }
+[data-color-mode="dark"] .bb-tag-plan { color: #86efac; }
+
+.bb-post-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.bb-post-body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.48;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.bb-expand-btn {
+  align-self: flex-start;
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent, #2563eb);
+  cursor: pointer;
+}
+
+.bb-post-note {
+  font-size: 11.5px;
+  line-height: 1.38;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--bg-input, rgba(127, 127, 127, 0.08));
+  color: var(--text-secondary, #64748b);
+  word-break: break-word;
+}
+
+.bb-post-stamp {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-secondary, #64748b);
+  margin-top: 1px;
+}
+
+.bb-star-mark {
+  color: #d97706;
+  font-weight: 700;
+}
+
+[data-color-mode="dark"] .bb-star-mark {
+  color: #fcd34d;
+}
+
+.bb-post-comments-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border: none;
+  border-top: 1px solid var(--border-subtle, rgba(127, 127, 127, 0.18));
+  background: transparent;
+  color: var(--accent, #2563eb);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+
+.bb-post-comments-bar:hover {
+  background: var(--bg-input, rgba(127, 127, 127, 0.1));
+}
+
+.bb-post-comments-bar.is-empty {
+  color: var(--text-secondary, #64748b);
+  font-weight: 500;
+}
+
+.bb-post-comments-bar.is-empty:hover {
+  color: var(--accent, #2563eb);
+}
+
+.bb-comments-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.bb-comments-bar-latest {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-secondary, #64748b);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bb-comments-chevron {
+  font-size: 15px;
+  line-height: 1;
+  opacity: 0.75;
+  flex-shrink: 0;
+}
+
+/* ---- View 2: Comment Sub-thread (Telegram Discussion style) ---- */
+
+.bb-thread-topbar {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle, rgba(127, 127, 127, 0.18));
+}
+
+.bb-back-btn {
+  flex-shrink: 0;
+}
+
+.bb-thread-title-wrap {
+  min-width: 0;
+  flex: 1;
+}
+
+.bb-thread-heading {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bb-thread-origin {
+  flex-shrink: 0;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--bg-panel, rgba(127, 127, 127, 0.08));
+  border: 1px solid var(--border-subtle, rgba(127, 127, 127, 0.2));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 36vh;
+  overflow-y: auto;
+}
+
+.bb-thread-origin-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary, #64748b);
+}
+
+.bb-thread-origin-body {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.44;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.bb-comment-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 2px 6px;
+}
+
+.bb-comment {
+  max-width: 88%;
+  align-self: flex-start;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 10px;
+  border-radius: 12px 12px 12px 4px;
+  background: var(--bg-panel, rgba(127, 127, 127, 0.1));
+  border: 1px solid var(--border-subtle, rgba(127, 127, 127, 0.18));
+}
+
+.bb-comment.is-mine {
+  align-self: flex-end;
+  border-radius: 12px 12px 4px 12px;
+  background: rgba(37, 99, 235, 0.12);
+  border-color: rgba(37, 99, 235, 0.25);
+}
+
+.bb-comment-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bb-comment-author {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent, #2563eb);
+}
+
+.bb-comment-del {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary, #64748b);
+  font-size: 12px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  opacity: 0.65;
+}
+
+.bb-comment-del:hover {
+  opacity: 1;
+  color: #dc2626;
+}
+
+.bb-comment-text {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.42;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.bb-comment-time {
+  align-self: flex-end;
+  font-size: 10px;
+  color: var(--text-secondary, #64748b);
+}
+
+.bb-comment-composer {
+  flex-shrink: 0;
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle, rgba(127, 127, 127, 0.2));
+}
+
+.bb-comment-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 34px;
+  max-height: 96px;
+  resize: none;
+  padding: 7px 9px;
+  font-size: 12.5px;
+  line-height: 1.38;
+}
+
+.bb-send-btn {
+  height: 34px;
+  padding: 0 12px;
+  flex-shrink: 0;
+}
+
+.bb-empty {
+  text-align: center;
+  padding: 24px 14px;
+  border-radius: 12px;
+  border: 1px dashed var(--border-subtle, rgba(127, 127, 127, 0.28));
+  color: var(--text-secondary, #64748b);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.bb-menu {
+  position: fixed;
+  z-index: 90;
+  min-width: 196px;
+  max-width: 256px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--bg-panel-solid, var(--bg-panel, #ffffff));
+  border: 1px solid var(--border-subtle, rgba(127, 127, 127, 0.28));
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bb-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary, inherit);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  padding: 6px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.bb-menu-item:hover {
+  background: var(--bg-input, rgba(127, 127, 127, 0.14));
+}
+
+.bb-menu-item.is-danger {
+  color: #dc2626;
+}
+
+[data-color-mode="dark"] .bb-menu-item.is-danger {
+  color: #f87171;
+}
+
+.bb-menu-sep {
+  height: 1px;
+  margin: 2px 6px;
+  background: var(--border-subtle, rgba(127, 127, 127, 0.2));
+}
+"##;
+
+const BULLETIN_BOARD_JS: &str = r#"
+(function () {
+  'use strict';
+
+  var COLLECTION_POSTS = 'bulletins';
+  var COLLECTION_COMMENTS = 'bulletin_comments';
+  var COLLECTION_SETTINGS = 'board_settings';
+  var SETTINGS_RECORD_ID = 'config';
+
+  var LOCAL_POSTS_KEY = 'bulletins_v1';
+  var LOCAL_COMMENTS_KEY = 'bulletin_comments_v1';
+  var LOCAL_SETTINGS_KEY = 'board_settings_v1';
+
+  var SCOPE_TABS = [
+    { id: 'feed', label: 'Bảng tin' },
+    { id: 'starred', label: 'Nổi bật' },
+    { id: 'archived', label: 'Lưu trữ' }
+  ];
+
+  var CATEGORY_LABELS = {
+    notice: 'Thông báo',
+    important: 'Quan trọng',
+    policy: 'Quy định',
+    doc: 'Tài liệu',
+    plan: 'Kế hoạch'
+  };
+
+  var state = {
+    thread: null,
+    groupInfo: null,
+    storageMode: 'local',
+    booted: false,
+    items: [],
+    comments: [],
+    adminOnlyPost: false,
+    recentMessages: [],
+    scopeTab: 'feed',
+    categoryFilter: 'all',
+    searchQuery: '',
+    recentQuery: '',
+    editingId: null,
+    activeThreadId: null,
+    originExpanded: false,
+    focusedPostId: null,
+    expandedIds: {},
+    openMenuItemId: null,
+    menuAnchorBtn: null,
+    confirmDeleteId: null,
+    sendingComment: false,
+    pendingDeepLink: null
+  };
+
+  var el = {
+    feedView: document.getElementById('feedView'),
+    threadView: document.getElementById('threadView'),
+    storageDot: document.getElementById('storageDot'),
+    threadSubtitle: document.getElementById('threadSubtitle'),
+    lockBadge: document.getElementById('lockBadge'),
+    toggleComposeBtn: document.getElementById('toggleComposeBtn'),
+    toggleRecentBtn: document.getElementById('toggleRecentBtn'),
+    toolbarMoreBtn: document.getElementById('toolbarMoreBtn'),
+    composeDrawer: document.getElementById('composeDrawer'),
+    composeHeading: document.getElementById('composeHeading'),
+    closeComposeBtn: document.getElementById('closeComposeBtn'),
+    cancelComposeBtn: document.getElementById('cancelComposeBtn'),
+    saveBulletinBtn: document.getElementById('saveBulletinBtn'),
+    formTitle: document.getElementById('formTitle'),
+    formCategory: document.getElementById('formCategory'),
+    formContent: document.getElementById('formContent'),
+    formNote: document.getElementById('formNote'),
+    formDueDate: document.getElementById('formDueDate'),
+    formPinnedTop: document.getElementById('formPinnedTop'),
+    recentDrawer: document.getElementById('recentDrawer'),
+    closeRecentBtn: document.getElementById('closeRecentBtn'),
+    recentSearchInput: document.getElementById('recentSearchInput'),
+    recentCategorySelect: document.getElementById('recentCategorySelect'),
+    reloadRecentBtn: document.getElementById('reloadRecentBtn'),
+    recentMsgList: document.getElementById('recentMsgList'),
+    scopeTabs: document.getElementById('scopeTabs'),
+    searchInput: document.getElementById('searchInput'),
+    categoryFilter: document.getElementById('categoryFilter'),
+    bulletinFeed: document.getElementById('bulletinFeed'),
+    backToFeedBtn: document.getElementById('backToFeedBtn'),
+    threadCommentHeading: document.getElementById('threadCommentHeading'),
+    threadJumpBtn: document.getElementById('threadJumpBtn'),
+    threadMoreBtn: document.getElementById('threadMoreBtn'),
+    threadOriginCard: document.getElementById('threadOriginCard'),
+    commentList: document.getElementById('commentList'),
+    commentInput: document.getElementById('commentInput'),
+    sendCommentBtn: document.getElementById('sendCommentBtn'),
+    toolbarMenu: document.getElementById('toolbarMenu'),
+    itemMenu: document.getElementById('itemMenu')
+  };
+
+  function foldVi(input) {
+    return String(input || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd')
+      .trim();
+  }
+
+  function clearNode(node) {
+    while (node && node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function pad2(n) {
+    return n < 10 ? '0' + n : String(n);
+  }
+
+  function formatClock(ts) {
+    if (!ts || !Number.isFinite(Number(ts))) return '';
+    var d = new Date(Number(ts));
+    if (isNaN(d.getTime())) return '';
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+
+  function formatTsShort(ts) {
+    if (!ts || !Number.isFinite(Number(ts))) return '';
+    var d = new Date(Number(ts));
+    if (isNaN(d.getTime())) return '';
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ' ' + pad2(d.getDate()) + '/' + pad2(d.getMonth() + 1);
+  }
+
+  function formatTsFull(ts) {
+    if (!ts || !Number.isFinite(Number(ts))) return '';
+    var d = new Date(Number(ts));
+    if (isNaN(d.getTime())) return '';
+    return pad2(d.getDate()) + '/' + pad2(d.getMonth() + 1) + '/' + d.getFullYear()
+      + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+
+  function formatDateGroupKey(ts) {
+    if (!ts || !Number.isFinite(Number(ts))) return '';
+    var d = new Date(Number(ts));
+    if (isNaN(d.getTime())) return '';
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+  }
+
+  function formatDateSeparatorLabel(ts) {
+    if (!ts || !Number.isFinite(Number(ts))) return '';
+    var d = new Date(Number(ts));
+    if (isNaN(d.getTime())) return '';
+    var now = new Date();
+    var todayKey = formatDateGroupKey(now.getTime());
+    var yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    var yestKey = formatDateGroupKey(yest.getTime());
+    var key = formatDateGroupKey(d.getTime());
+    if (key === todayKey) return 'Hôm nay';
+    if (key === yestKey) return 'Hôm qua';
+    return pad2(d.getDate()) + '/' + pad2(d.getMonth() + 1) + '/' + d.getFullYear();
+  }
+
+  function truncateSummary(text, maxLen) {
+    var clean = String(text || '').replace(/\s+/g, ' ').trim();
+    if (clean.length <= maxLen) return clean;
+    return clean.slice(0, Math.max(1, maxLen - 1)).trim() + '…';
+  }
+
+  function deriveTitleFromText(text) {
+    var clean = String(text || '').trim().replace(/\s+/g, ' ');
+    if (!clean) return 'Tin nhắn đã ghim';
+    var firstLine = String(text || '').split(/\r?\n/)[0].trim();
+    var base = firstLine || clean;
+    return base.length > 72 ? base.slice(0, 72) + '...' : base;
+  }
+
+  function normalizeCategory(cat) {
+    return CATEGORY_LABELS[cat] ? cat : 'notice';
+  }
+
+  function normalizeItem(raw, fallbackId) {
+    if (!raw || typeof raw !== 'object') return null;
+    var content = String(raw.content || '').trim();
+    var title = String(raw.title || '').trim();
+    if (!content && !title) return null;
+    var now = Date.now();
+    return {
+      id: String(raw.id || fallbackId || ('blt_' + now + '_' + Math.random().toString(36).slice(2, 7))),
+      title: title,
+      content: content || title,
+      category: normalizeCategory(raw.category),
+      pinnedTop: Boolean(raw.pinnedTop),
+      archived: Boolean(raw.archived),
+      source: raw.source === 'message' ? 'message' : 'manual',
+      sourceMsgId: String(raw.sourceMsgId || ''),
+      sourceSender: String(raw.sourceSender || ''),
+      sourceTs: Number(raw.sourceTs || 0),
+      authorName: String(raw.authorName || ''),
+      note: String(raw.note || ''),
+      dueDate: String(raw.dueDate || ''),
+      createdAt: Number(raw.createdAt || now),
+      updatedAt: Number(raw.updatedAt || now)
+    };
+  }
+
+  function normalizeComment(raw, fallbackId, fallbackUid, fallbackName, fallbackTs) {
+    if (!raw || typeof raw !== 'object') return null;
+    var text = String(raw.text || raw.content || '').trim();
+    var bulletinId = String(raw.bulletinId || '').trim();
+    if (!text || !bulletinId) return null;
+    var now = Date.now();
+    return {
+      id: String(raw.id || fallbackId || ('cmt_' + now + '_' + Math.random().toString(36).slice(2, 7))),
+      bulletinId: bulletinId,
+      bulletinTitle: String(raw.bulletinTitle || ''),
+      text: text,
+      authorUid: String(raw.authorUid || fallbackUid || ''),
+      authorName: String(raw.authorName || fallbackName || 'Thành viên'),
+      createdAt: Number(raw.createdAt || fallbackTs || now)
+    };
+  }
+
+  function hasDistinctTitle(item) {
+    var t = String(item.title || '').trim();
+    var c = String(item.content || '').trim();
+    if (!t || !c) return false;
+    if (t === c) return false;
+    if (item.source === 'message' && t === deriveTitleFromText(c)) return false;
+    return true;
+  }
+
+  function postDisplayTitle(item) {
+    if (!item) return 'Tin ghim';
+    if (hasDistinctTitle(item)) return item.title;
+    return deriveTitleFromText(item.content);
+  }
+
+  function postTimeValue(item) {
+    return item.source === 'message' && item.sourceTs ? item.sourceTs : (item.createdAt || item.updatedAt || 0);
+  }
+
+  function sortItems(list) {
+    return list.slice().sort(function (a, b) {
+      if (a.archived !== b.archived) return a.archived ? 1 : -1;
+      if (a.pinnedTop !== b.pinnedTop) return a.pinnedTop ? -1 : 1;
+      return (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0);
+    });
+  }
+
+  function sortCommentsAsc(list) {
+    return list.slice().sort(function (a, b) {
+      if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+      return String(a.id).localeCompare(String(b.id));
+    });
+  }
+
+  function currentAuthorUid() {
+    if (state.groupInfo && state.groupInfo.myUid) return String(state.groupInfo.myUid);
+    return 'me';
+  }
+
+  function currentAuthorName() {
+    if (state.groupInfo && state.groupInfo.myName) return String(state.groupInfo.myName);
+    return 'Bạn';
+  }
+
+  function isGroupAdmin() {
+    if (!state.groupInfo) return false;
+    var role = String(state.groupInfo.myRole || '').toLowerCase();
+    return role === 'owner' || role === 'admin';
+  }
+
+  function canManagePosts() {
+    if (state.storageMode !== 'groupDb') return true;
+    if (!state.adminOnlyPost) return true;
+    return isGroupAdmin();
+  }
+
+  function findItemById(id) {
+    if (!id) return null;
+    for (var i = 0; i < state.items.length; i++) {
+      if (state.items[i].id === id) return state.items[i];
+    }
+    return null;
+  }
+
+  function commentsForPost(bulletinId) {
+    var list = [];
+    for (var i = 0; i < state.comments.length; i++) {
+      if (state.comments[i].bulletinId === bulletinId) {
+        list.push(state.comments[i]);
+      }
+    }
+    return sortCommentsAsc(list);
+  }
+
+  function buildPostSummary(item) {
+    var cat = CATEGORY_LABELS[item.category] || 'Thông báo';
+    var headline = hasDistinctTitle(item)
+      ? (item.title + ' — ' + item.content)
+      : item.content;
+    return '📌 [Bảng tin · ' + cat + '] ' + truncateSummary(headline, 210);
+  }
+
+  function buildCommentSummary(comment, item) {
+    var title = item ? truncateSummary(postDisplayTitle(item), 48) : truncateSummary(comment.bulletinTitle || 'Tin ghim', 48);
+    return '💬 [Bảng tin · ' + title + '] ' + truncateSummary(comment.text, 170);
+  }
+
+  function closeAllMenus() {
+    el.toolbarMenu.classList.add('is-hidden');
+    el.toolbarMoreBtn.setAttribute('aria-expanded', 'false');
+    el.itemMenu.classList.add('is-hidden');
+    if (state.menuAnchorBtn) {
+      state.menuAnchorBtn.setAttribute('aria-expanded', 'false');
+      state.menuAnchorBtn = null;
+    }
+    state.openMenuItemId = null;
+    state.confirmDeleteId = null;
+  }
+
+  function positionFloatingMenu(menuEl, x, y) {
+    menuEl.classList.remove('is-hidden');
+    menuEl.style.left = '0px';
+    menuEl.style.top = '0px';
+    var rect = menuEl.getBoundingClientRect();
+    var vw = window.innerWidth || document.documentElement.clientWidth || 360;
+    var vh = window.innerHeight || document.documentElement.clientHeight || 600;
+    var left = Math.min(Math.max(8, x), Math.max(8, vw - rect.width - 8));
+    var top = y;
+    if (top + rect.height > vh - 8) {
+      top = Math.max(8, y - rect.height);
+    }
+    menuEl.style.left = Math.round(left) + 'px';
+    menuEl.style.top = Math.round(top) + 'px';
+  }
+
+  function appendMenuButton(menuEl, label, onClick, opts) {
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.setAttribute('role', 'menuitem');
+    btn.className = 'bb-menu-item' + (opts && opts.danger ? ' is-danger' : '');
+    btn.textContent = label;
+    btn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      void onClick();
+    });
+    menuEl.appendChild(btn);
+  }
+
+  function appendMenuSep(menuEl) {
+    var sep = document.createElement('div');
+    sep.className = 'bb-menu-sep';
+    sep.setAttribute('role', 'separator');
+    menuEl.appendChild(sep);
+  }
+
+  async function toggleAdminOnlyPost() {
+    if (!isGroupAdmin() || state.storageMode !== 'groupDb') {
+      await Teza.ui.toast('Chỉ Trưởng/Phó nhóm mới thay đổi được quyền đăng bảng tin.', 'warn');
+      return;
+    }
+    var nextVal = !state.adminOnlyPost;
+    var payload = {
+      adminOnlyPost: nextVal,
+      updatedAt: Date.now()
+    };
+    var summary = nextVal
+      ? '🔒 [Bảng tin] Đã bật chế độ: Chỉ Trưởng/Phó nhóm đăng tin ghim'
+      : '🔓 [Bảng tin] Đã tắt khóa đăng tin: Mọi thành viên đều có thể đăng tin ghim';
+    try {
+      await Teza.groupDb.put(COLLECTION_SETTINGS, SETTINGS_RECORD_ID, payload, { summary: summary });
+      state.adminOnlyPost = nextVal;
+      renderAll();
+      await Teza.ui.toast(
+        nextVal ? 'Đã bật: Chỉ Trưởng/Phó nhóm đăng bài (thành viên vẫn bình luận tự do).' : 'Đã mở quyền đăng tin cho mọi thành viên.',
+        'info'
+      );
+    } catch (err) {
+      await Teza.ui.toast('Không lưu được cài đặt quyền: ' + (err && err.message ? err.message : String(err)), 'error');
+    }
+  }
+
+  function openToolbarMenu() {
+    var wasOpen = !el.toolbarMenu.classList.contains('is-hidden');
+    closeAllMenus();
+    if (wasOpen) return;
+    clearNode(el.toolbarMenu);
+    if (state.storageMode === 'groupDb' && isGroupAdmin()) {
+      appendMenuButton(
+        el.toolbarMenu,
+        state.adminOnlyPost ? '🔓 Cho phép mọi thành viên đăng tin' : '🔒 Chỉ Trưởng/Phó nhóm đăng tin',
+        async function () {
+          closeAllMenus();
+          await toggleAdminOnlyPost();
+        }
+      );
+      appendMenuSep(el.toolbarMenu);
+    }
+    appendMenuButton(el.toolbarMenu, 'Gửi tóm tắt vào chat', async function () {
+      closeAllMenus();
+      var summary = buildSummaryText();
+      if (!summary) {
+        await Teza.ui.toast('Chưa có tin ghim đang hiển thị để gửi tóm tắt.', 'warn');
+        return;
+      }
+      try {
+        await Teza.chat.postSummary(summary);
+      } catch (err) {
+        await Teza.ui.toast('Không thể gửi tóm tắt: ' + (err && err.message ? err.message : String(err)), 'error');
+      }
+    });
+    appendMenuButton(el.toolbarMenu, 'Xuất CSV', async function () {
+      closeAllMenus();
+      await exportCsvNow();
+    });
+    appendMenuSep(el.toolbarMenu);
+    appendMenuButton(el.toolbarMenu, 'Làm mới bảng tin', async function () {
+      closeAllMenus();
+      await loadAll();
+      await Teza.ui.toast('Đã làm mới bảng tin.', 'info');
+    });
+    el.toolbarMoreBtn.setAttribute('aria-expanded', 'true');
+    var rect = el.toolbarMoreBtn.getBoundingClientRect();
+    positionFloatingMenu(el.toolbarMenu, rect.right - 208, rect.bottom + 4);
+  }
+
+  function openItemMenu(item, x, y, anchorBtn) {
+    var sameToggle = anchorBtn && state.openMenuItemId === item.id && !el.itemMenu.classList.contains('is-hidden');
+    closeAllMenus();
+    if (sameToggle) return;
+    state.openMenuItemId = item.id;
+    state.menuAnchorBtn = anchorBtn || null;
+    if (anchorBtn) anchorBtn.setAttribute('aria-expanded', 'true');
+
+    var editable = canManagePosts();
+
+    function rebuildItemMenu() {
+      clearNode(el.itemMenu);
+      if (state.activeThreadId !== item.id) {
+        var cCount = commentsForPost(item.id).length;
+        appendMenuButton(
+          el.itemMenu,
+          cCount > 0 ? ('💬 Mở bình luận (' + cCount + ')') : '💬 Viết bình luận',
+          function () {
+            closeAllMenus();
+            openCommentThread(item.id, true);
+          }
+        );
+      }
+      if (item.sourceMsgId) {
+        appendMenuButton(el.itemMenu, '↗ Đi tới tin gốc', async function () {
+          closeAllMenus();
+          try {
+            await Teza.messages.jumpTo(item.sourceMsgId);
+          } catch (err) {
+            await Teza.ui.toast('Không nhảy được tới tin gốc: ' + (err && err.message ? err.message : String(err)), 'warn');
+          }
+        });
+      }
+      appendMenuButton(el.itemMenu, '↳ Chèn vào khung chat', async function () {
+        closeAllMenus();
+        var snippet = hasDistinctTitle(item)
+          ? ('[' + (CATEGORY_LABELS[item.category] || 'Bảng tin') + '] ' + item.title + '\n' + item.content)
+          : item.content;
+        try {
+          await Teza.composer.insertText(snippet, { mode: 'append' });
+        } catch (err) {
+          await Teza.ui.toast('Không chèn được vào khung chat: ' + (err && err.message ? err.message : String(err)), 'warn');
+        }
+      });
+
+      if (editable) {
+        appendMenuSep(el.itemMenu);
+        if (!item.archived) {
+          appendMenuButton(el.itemMenu, item.pinnedTop ? '☆ Bỏ ghim nổi bật' : '★ Ghim nổi bật đầu bảng', async function () {
+            closeAllMenus();
+            await saveItem(Object.assign({}, item, { pinnedTop: !item.pinnedTop }));
+          });
+        }
+        appendMenuButton(el.itemMenu, '✎ Sửa / đổi phân loại', function () {
+          closeAllMenus();
+          closeCommentThread();
+          openComposeDrawer(item);
+        });
+        appendMenuButton(el.itemMenu, item.archived ? '↩ Khôi phục lên bảng' : '⤓ Lưu trữ tin này', async function () {
+          closeAllMenus();
+          var next = Object.assign({}, item, { archived: !item.archived });
+          await saveItem(next);
+          await Teza.ui.toast(next.archived ? 'Đã chuyển sang Lưu trữ.' : 'Đã khôi phục lên bảng tin.', 'info');
+        });
+        var confirming = state.confirmDeleteId === item.id;
+        appendMenuButton(
+          el.itemMenu,
+          confirming ? '✕ Bấm lại để xác nhận xóa' : '✕ Xóa khỏi bảng tin',
+          async function () {
+            if (state.confirmDeleteId !== item.id) {
+              state.confirmDeleteId = item.id;
+              rebuildItemMenu();
+              return;
+            }
+            closeAllMenus();
+            if (state.activeThreadId === item.id) {
+              closeCommentThread();
+            }
+            await removeItem(item);
+            await Teza.ui.toast('Đã xóa khỏi bảng tin.', 'info');
+          },
+          { danger: true }
+        );
+      }
+    }
+
+    rebuildItemMenu();
+    positionFloatingMenu(el.itemMenu, x, y);
+  }
+
+  async function loadAll() {
+    var loadedPosts = [];
+    var loadedComments = [];
+    var adminOnly = false;
+
+    if (state.storageMode === 'groupDb') {
+      try {
+        var results = await Promise.all([
+          Teza.groupDb.list(COLLECTION_POSTS),
+          Teza.groupDb.list(COLLECTION_COMMENTS).catch(function () { return []; }),
+          Teza.groupDb.get(COLLECTION_SETTINGS, SETTINGS_RECORD_ID).catch(function () { return null; })
+        ]);
+        var postRows = results[0];
+        var cmtRows = results[1];
+        var cfgRec = results[2];
+
+        if (Array.isArray(postRows)) {
+          for (var i = 0; i < postRows.length; i++) {
+            var r = postRows[i];
+            if (!r || r.deleted) continue;
+            var item = normalizeItem(r.payload || r, r.recordId || r.record_id);
+            if (item) loadedPosts.push(item);
+          }
+        }
+        if (Array.isArray(cmtRows)) {
+          for (var c = 0; c < cmtRows.length; c++) {
+            var cr = cmtRows[c];
+            if (!cr || cr.deleted) continue;
+            var cmt = normalizeComment(
+              cr.payload || cr,
+              cr.recordId || cr.record_id,
+              cr.updatedByUid || cr.updated_by_uid,
+              cr.updatedByName || cr.updated_by_name,
+              cr.updatedAtMs || cr.updated_at_ms
+            );
+            if (cmt) loadedComments.push(cmt);
+          }
+        }
+        if (cfgRec && cfgRec.payload && typeof cfgRec.payload === 'object') {
+          adminOnly = Boolean(cfgRec.payload.adminOnlyPost);
+        }
+      } catch (_) {
+        state.storageMode = 'local';
+      }
+    }
+
+    if (state.storageMode === 'local') {
+      try {
+        var rawPosts = await Teza.local.get(LOCAL_POSTS_KEY, { perThread: true });
+        if (Array.isArray(rawPosts)) {
+          for (var j = 0; j < rawPosts.length; j++) {
+            var normP = normalizeItem(rawPosts[j]);
+            if (normP) loadedPosts.push(normP);
+          }
+        }
+      } catch (_) {}
+      try {
+        var rawCmts = await Teza.local.get(LOCAL_COMMENTS_KEY, { perThread: true });
+        if (Array.isArray(rawCmts)) {
+          for (var k = 0; k < rawCmts.length; k++) {
+            var normC = normalizeComment(rawCmts[k]);
+            if (normC) loadedComments.push(normC);
+          }
+        }
+      } catch (_) {}
+      try {
+        var rawCfg = await Teza.local.get(LOCAL_SETTINGS_KEY, { perThread: true });
+        if (rawCfg && typeof rawCfg === 'object') {
+          adminOnly = Boolean(rawCfg.adminOnlyPost);
+        }
+      } catch (_) {}
+    }
+
+    state.items = sortItems(loadedPosts);
+    state.comments = sortCommentsAsc(loadedComments);
+    state.adminOnlyPost = adminOnly;
+    state.booted = true;
+
+    if (state.activeThreadId && !findItemById(state.activeThreadId)) {
+      state.activeThreadId = null;
+    }
+
+    renderAll();
+
+    if (state.pendingDeepLink) {
+      var dl = state.pendingDeepLink;
+      state.pendingDeepLink = null;
+      applyDeepLink(dl.id, dl.openComments);
+    }
+  }
+
+  function applyDeepLink(bulletinId, openComments) {
+    var target = findItemById(bulletinId);
+    if (!target) {
+      return;
+    }
+    if (openComments) {
+      openCommentThread(target.id, true);
+      return;
+    }
+    closeCommentThread();
+    state.scopeTab = target.archived ? 'archived' : 'feed';
+    state.categoryFilter = 'all';
+    state.searchQuery = '';
+    el.categoryFilter.value = 'all';
+    el.searchInput.value = '';
+    state.focusedPostId = target.id;
+    renderAll();
+    var node = el.bulletinFeed.querySelector('[data-post-id="' + target.id.replace(/"/g, '') + '"]');
+    if (node && typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    window.setTimeout(function () {
+      if (state.focusedPostId === target.id) {
+        state.focusedPostId = null;
+        renderFeed();
+      }
+    }, 2400);
+  }
+
+  async function saveItem(item) {
+    var next = normalizeItem(item, item && item.id);
+    if (!next) return;
+    next.updatedAt = Date.now();
+    if (state.storageMode === 'groupDb') {
+      await Teza.groupDb.put(COLLECTION_POSTS, next.id, next, {
+        summary: buildPostSummary(next)
+      });
+      await loadAll();
+      return;
+    }
+    var list = state.items.filter(function (x) { return x.id !== next.id; });
+    list.unshift(next);
+    state.items = sortItems(list);
+    await Teza.local.set(LOCAL_POSTS_KEY, state.items, { perThread: true });
+    renderAll();
+  }
+
+  async function removeItem(item) {
+    var id = typeof item === 'string' ? item : item.id;
+    var label = typeof item === 'object' && item ? truncateSummary(postDisplayTitle(item), 80) : id;
+    if (state.storageMode === 'groupDb') {
+      await Teza.groupDb.delete(COLLECTION_POSTS, id, {
+        summary: '📌 [Bảng tin] Đã xóa tin: ' + label
+      });
+      await loadAll();
+      return;
+    }
+    state.items = state.items.filter(function (x) { return x.id !== id; });
+    state.comments = state.comments.filter(function (c) { return c.bulletinId !== id; });
+    await Teza.local.set(LOCAL_POSTS_KEY, state.items, { perThread: true });
+    await Teza.local.set(LOCAL_COMMENTS_KEY, state.comments, { perThread: true });
+    renderAll();
+  }
+
+  async function addComment(bulletinId, rawText) {
+    var text = String(rawText || '').trim();
+    if (!text) return;
+    var post = findItemById(bulletinId);
+    if (!post) return;
+    var now = Date.now();
+    var cmt = {
+      id: 'cmt_' + now + '_' + Math.random().toString(36).slice(2, 7),
+      bulletinId: post.id,
+      bulletinTitle: truncateSummary(postDisplayTitle(post), 80),
+      text: text,
+      authorUid: currentAuthorUid(),
+      authorName: currentAuthorName(),
+      createdAt: now
+    };
+    if (state.storageMode === 'groupDb') {
+      await Teza.groupDb.put(COLLECTION_COMMENTS, cmt.id, cmt, {
+        summary: buildCommentSummary(cmt, post)
+      });
+      await loadAll();
+      scrollCommentsToBottom();
+      return;
+    }
+    state.comments.push(cmt);
+    state.comments = sortCommentsAsc(state.comments);
+    await Teza.local.set(LOCAL_COMMENTS_KEY, state.comments, { perThread: true });
+    renderAll();
+    scrollCommentsToBottom();
+  }
+
+  async function removeComment(comment) {
+    if (!comment || !comment.id) return;
+    if (state.storageMode === 'groupDb') {
+      await Teza.groupDb.delete(COLLECTION_COMMENTS, comment.id, {
+        summary: '💬 [Bảng tin] Đã xóa một bình luận'
+      });
+      await loadAll();
+      return;
+    }
+    state.comments = state.comments.filter(function (c) { return c.id !== comment.id; });
+    await Teza.local.set(LOCAL_COMMENTS_KEY, state.comments, { perThread: true });
+    renderAll();
+  }
+
+  function scrollCommentsToBottom() {
+    window.requestAnimationFrame(function () {
+      if (el.commentList) {
+        el.commentList.scrollTop = el.commentList.scrollHeight;
+      }
+    });
+  }
+
+  function openCommentThread(bulletinId, focusComposer) {
+    var post = findItemById(bulletinId);
+    if (!post) return;
+    closeAllMenus();
+    closeComposeDrawer();
+    el.recentDrawer.classList.add('is-hidden');
+    state.activeThreadId = post.id;
+    state.originExpanded = false;
+    renderAll();
+    scrollCommentsToBottom();
+    if (focusComposer && el.commentInput) {
+      el.commentInput.focus();
+    }
+  }
+
+  function closeCommentThread() {
+    closeAllMenus();
+    state.activeThreadId = null;
+    state.originExpanded = false;
+    renderAll();
+  }
+
+  function hasPinnedMessageId(msgId) {
+    if (!msgId) return false;
+    var clean = String(msgId);
+    for (var i = 0; i < state.items.length; i++) {
+      if (state.items[i].sourceMsgId === clean) return true;
+    }
+    return false;
+  }
+
+  async function pinMessageToBoard(msg, categoryOverride) {
+    if (!canManagePosts()) {
+      await Teza.ui.toast('Bảng tin đang bật chế độ chỉ Trưởng/Phó nhóm đăng tin.', 'warn');
+      return;
+    }
+    var text = String((msg && msg.text) || '').trim();
+    var msgId = String((msg && (msg.msgId || msg.msg_id)) || '').trim();
+    if (!text) {
+      await Teza.ui.toast('Tin nhắn không có nội dung văn bản để đưa lên bảng tin.', 'warn');
+      return;
+    }
+    if (text.indexOf('[TezaApp|v1|') !== -1 || text.indexOf('[TezaApp-Approve|') !== -1) {
+      await Teza.ui.toast('Tin nhắn này là sự kiện đồng bộ Mini App, không cần ghim lại.', 'info');
+      return;
+    }
+    var existing = null;
+    if (msgId) {
+      for (var i = 0; i < state.items.length; i++) {
+        if (state.items[i].sourceMsgId === msgId) {
+          existing = state.items[i];
+          break;
+        }
+      }
+    }
+    var now = Date.now();
+    var sender = String((msg && (msg.senderName || msg.sender_name)) || '');
+    var sourceTs = Number((msg && msg.ts) || now);
+    if (existing) {
+      existing.archived = false;
+      existing.pinnedTop = true;
+      existing.updatedAt = now;
+      await saveItem(existing);
+      await Teza.ui.toast('Tin nhắn này đã có trên bảng tin và vừa được đưa lên đầu.', 'info');
+      return;
+    }
+    var id = msgId ? ('msg_' + msgId.replace(/[^a-zA-Z0-9_-]/g, '_')) : ('blt_' + now);
+    var item = {
+      id: id,
+      title: '',
+      content: text,
+      category: normalizeCategory(categoryOverride || 'notice'),
+      pinnedTop: true,
+      archived: false,
+      source: 'message',
+      sourceMsgId: msgId,
+      sourceSender: sender,
+      sourceTs: sourceTs,
+      authorName: currentAuthorName(),
+      note: '',
+      dueDate: '',
+      createdAt: now,
+      updatedAt: now
+    };
+    await saveItem(item);
+    await Teza.ui.toast('Đã ghim tin nhắn lên bảng tin.', 'success');
+  }
+
+  function openComposeDrawer(editItem) {
+    if (!canManagePosts()) {
+      void Teza.ui.toast('Bảng tin đang bật chế độ chỉ Trưởng/Phó nhóm đăng tin.', 'warn');
+      return;
+    }
+    closeAllMenus();
+    el.recentDrawer.classList.add('is-hidden');
+    el.composeDrawer.classList.remove('is-hidden');
+    if (editItem) {
+      state.editingId = editItem.id;
+      el.composeHeading.textContent = 'Chỉnh sửa tin ghim';
+      el.formTitle.value = hasDistinctTitle(editItem) ? editItem.title : '';
+      el.formCategory.value = normalizeCategory(editItem.category);
+      el.formContent.value = editItem.content || '';
+      el.formNote.value = editItem.note || '';
+      el.formDueDate.value = editItem.dueDate || '';
+      el.formPinnedTop.checked = Boolean(editItem.pinnedTop);
+    } else {
+      state.editingId = null;
+      el.composeHeading.textContent = 'Đăng tin lên bảng';
+      el.formTitle.value = '';
+      el.formCategory.value = 'notice';
+      el.formContent.value = '';
+      el.formNote.value = '';
+      el.formDueDate.value = '';
+      el.formPinnedTop.checked = true;
+    }
+    el.formContent.focus();
+  }
+
+  function closeComposeDrawer() {
+    state.editingId = null;
+    el.composeDrawer.classList.add('is-hidden');
+  }
+
+  async function loadRecentMessages() {
+    clearNode(el.recentMsgList);
+    var loadingDiv = document.createElement('div');
+    loadingDiv.className = 'bb-empty';
+    loadingDiv.textContent = 'Đang tải 50 tin nhắn gần đây...';
+    el.recentMsgList.appendChild(loadingDiv);
+    try {
+      var list = await Teza.messages.getRecent(50);
+      state.recentMessages = Array.isArray(list) ? list.slice().reverse() : [];
+      renderRecentMessages();
+    } catch (err) {
+      clearNode(el.recentMsgList);
+      var errDiv = document.createElement('div');
+      errDiv.className = 'bb-empty';
+      errDiv.textContent = 'Không thể đọc tin nhắn gần đây (' + (err && err.message ? err.message : 'cần cấp quyền messages:read_recent') + ').';
+      el.recentMsgList.appendChild(errDiv);
+    }
+  }
+
+  function renderRecentMessages() {
+    clearNode(el.recentMsgList);
+    var q = foldVi(state.recentQuery);
+    var filtered = state.recentMessages.filter(function (m) {
+      var txt = String((m && m.text) || '').trim();
+      if (!txt) return false;
+      if (txt.indexOf('[TezaApp|v1|') !== -1 || txt.indexOf('[TezaApp-Approve|') !== -1) return false;
+      if (!q) return true;
+      var sender = String((m && (m.senderName || m.sender_name)) || '');
+      return foldVi(txt + ' ' + sender).indexOf(q) !== -1;
+    });
+
+    if (filtered.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'bb-empty';
+      empty.textContent = state.recentMessages.length === 0
+        ? 'Chưa có tin nhắn gần đây trong hội thoại này.'
+        : 'Không tìm thấy tin nhắn nào khớp bộ lọc.';
+      el.recentMsgList.appendChild(empty);
+      return;
+    }
+
+    for (var i = 0; i < filtered.length; i++) {
+      (function (msg) {
+        var msgId = String(msg.msgId || msg.msg_id || '');
+        var sender = String(msg.senderName || msg.sender_name || 'Thành viên');
+        var text = String(msg.text || '').trim();
+        var already = hasPinnedMessageId(msgId);
+
+        var row = document.createElement('div');
+        row.className = 'bb-recent-row';
+
+        var meta = document.createElement('div');
+        meta.className = 'bb-recent-meta';
+
+        var header = document.createElement('div');
+        var senderSpan = document.createElement('span');
+        senderSpan.className = 'bb-recent-sender';
+        senderSpan.textContent = sender;
+        header.appendChild(senderSpan);
+
+        var timeSpan = document.createElement('span');
+        timeSpan.className = 'bb-recent-time';
+        timeSpan.textContent = formatTsShort(msg.ts);
+        header.appendChild(timeSpan);
+        meta.appendChild(header);
+
+        var body = document.createElement('div');
+        body.className = 'bb-recent-text';
+        body.textContent = text.length > 200 ? text.slice(0, 200) + '...' : text;
+        meta.appendChild(body);
+
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = already ? 'tz-btn tz-btn-sm' : 'tz-btn tz-btn-primary tz-btn-sm';
+        btn.textContent = already ? 'Đã ghim' : 'Ghim';
+        btn.disabled = already;
+        btn.addEventListener('click', async function () {
+          btn.disabled = true;
+          try {
+            await pinMessageToBoard(msg, el.recentCategorySelect.value);
+            renderRecentMessages();
+          } catch (err) {
+            btn.disabled = false;
+            await Teza.ui.toast('Không lưu được: ' + (err && err.message ? err.message : String(err)), 'error');
+          }
+        });
+
+        row.appendChild(meta);
+        row.appendChild(btn);
+        el.recentMsgList.appendChild(row);
+      })(filtered[i]);
+    }
+  }
+
+  function renderHeader() {
+    var name = (state.groupInfo && state.groupInfo.name)
+      || (state.thread && state.thread.name)
+      || 'Bảng tin Ghim';
+    el.threadSubtitle.textContent = name;
+    if (state.storageMode === 'groupDb') {
+      el.storageDot.className = 'bb-dot is-group';
+      el.storageDot.title = 'Bảng tin dùng chung nhóm · Lưu không giới hạn';
+    } else {
+      el.storageDot.className = 'bb-dot is-local';
+      el.storageDot.title = 'Bảng tin cục bộ theo hội thoại · Lưu không giới hạn';
+    }
+
+    var locked = state.storageMode === 'groupDb' && state.adminOnlyPost;
+    el.lockBadge.classList.toggle('is-hidden', !locked);
+
+    var editable = canManagePosts();
+    el.toggleComposeBtn.classList.toggle('is-hidden', !editable);
+    el.toggleRecentBtn.classList.toggle('is-hidden', !editable);
+    if (!editable) {
+      closeComposeDrawer();
+      el.recentDrawer.classList.add('is-hidden');
+    }
+  }
+
+  function countForScope(scopeId) {
+    var count = 0;
+    for (var i = 0; i < state.items.length; i++) {
+      var it = state.items[i];
+      if (scopeId === 'archived') {
+        if (it.archived) count++;
+      } else if (!it.archived) {
+        if (scopeId === 'feed') count++;
+        else if (scopeId === 'starred' && it.pinnedTop) count++;
+      }
+    }
+    return count;
+  }
+
+  function renderScopeTabs() {
+    clearNode(el.scopeTabs);
+    for (var i = 0; i < SCOPE_TABS.length; i++) {
+      (function (tab) {
+        var count = countForScope(tab.id);
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'bb-tab' + (state.scopeTab === tab.id ? ' is-active' : '');
+        btn.setAttribute('role', 'tab');
+        btn.setAttribute('aria-selected', state.scopeTab === tab.id ? 'true' : 'false');
+        btn.textContent = tab.label + ' (' + count + ')';
+        btn.addEventListener('click', function () {
+          closeAllMenus();
+          state.scopeTab = tab.id;
+          renderScopeTabs();
+          renderFeed();
+        });
+        el.scopeTabs.appendChild(btn);
+      })(SCOPE_TABS[i]);
+    }
+  }
+
+  function getFilteredItems() {
+    var q = foldVi(state.searchQuery);
+    return state.items.filter(function (it) {
+      if (state.scopeTab === 'archived') {
+        if (!it.archived) return false;
+      } else {
+        if (it.archived) return false;
+        if (state.scopeTab === 'starred' && !it.pinnedTop) return false;
+      }
+      if (state.categoryFilter !== 'all' && it.category !== state.categoryFilter) {
+        return false;
+      }
+      if (!q) return true;
+      var hay = foldVi(it.title + ' ' + it.content + ' ' + it.note + ' ' + it.sourceSender + ' ' + it.authorName);
+      return hay.indexOf(q) !== -1;
+    });
+  }
+
+  function renderFeed() {
+    clearNode(el.bulletinFeed);
+    var visible = getFilteredItems();
+
+    if (visible.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'bb-empty';
+      if (state.items.length === 0) {
+        empty.textContent = canManagePosts()
+          ? 'Chưa có tin ghim nào. Bấm "+ Đăng", "Từ chat" hoặc chuột phải tin nhắn -> "Gửi sang Mini App" để tạo bảng tin.'
+          : 'Chưa có tin ghim nào trên bảng tin nhóm.';
+      } else {
+        empty.textContent = 'Không có tin ghim nào khớp bộ lọc hiện tại.';
+      }
+      el.bulletinFeed.appendChild(empty);
+      return;
+    }
+
+    var lastSectionKey = '';
+
+    for (var i = 0; i < visible.length; i++) {
+      (function (item) {
+        var tsVal = postTimeValue(item);
+        var sectionKey = (state.scopeTab === 'feed' && item.pinnedTop && !item.archived)
+          ? '__pinned__'
+          : formatDateGroupKey(tsVal);
+        if (sectionKey && sectionKey !== lastSectionKey) {
+          lastSectionKey = sectionKey;
+          var sep = document.createElement('div');
+          sep.className = 'bb-date-sep';
+          sep.textContent = sectionKey === '__pinned__' ? '★ Tin nổi bật' : formatDateSeparatorLabel(tsVal);
+          el.bulletinFeed.appendChild(sep);
+        }
+
+        var post = document.createElement('article');
+        post.className = 'bb-post'
+          + (item.archived ? ' is-archived' : '')
+          + (state.focusedPostId === item.id ? ' is-focused' : '');
+        post.setAttribute('data-post-id', item.id);
+        post.addEventListener('contextmenu', function (ev) {
+          ev.preventDefault();
+          openItemMenu(item, ev.clientX, ev.clientY, null);
+        });
+
+        var main = document.createElement('div');
+        main.className = 'bb-post-main';
+
+        var head = document.createElement('div');
+        head.className = 'bb-post-head';
+
+        var authorRow = document.createElement('div');
+        authorRow.className = 'bb-post-author-row';
+
+        var senderText = item.source === 'message' && item.sourceSender
+          ? item.sourceSender
+          : (item.authorName || 'Bạn');
+        var authorEl = document.createElement('span');
+        authorEl.className = 'bb-post-author';
+        authorEl.textContent = senderText;
+        authorEl.title = senderText;
+        authorRow.appendChild(authorEl);
+
+        var catTag = document.createElement('span');
+        catTag.className = 'bb-tag bb-tag-' + item.category;
+        catTag.textContent = CATEGORY_LABELS[item.category] || 'Thông báo';
+        authorRow.appendChild(catTag);
+
+        if (item.dueDate) {
+          var dueTag = document.createElement('span');
+          dueTag.className = 'bb-tag bb-tag-due';
+          dueTag.textContent = 'Hạn ' + item.dueDate;
+          authorRow.appendChild(dueTag);
+        }
+
+        head.appendChild(authorRow);
+
+        var controls = document.createElement('div');
+        controls.className = 'bb-row-controls';
+
+        if (item.sourceMsgId) {
+          var jumpBtn = document.createElement('button');
+          jumpBtn.type = 'button';
+          jumpBtn.className = 'bb-icon-btn';
+          jumpBtn.textContent = '↗';
+          jumpBtn.title = 'Đi tới tin gốc';
+          jumpBtn.setAttribute('aria-label', 'Đi tới tin gốc');
+          jumpBtn.addEventListener('click', async function (ev) {
+            ev.stopPropagation();
+            closeAllMenus();
+            try {
+              await Teza.messages.jumpTo(item.sourceMsgId);
+            } catch (err) {
+              await Teza.ui.toast('Không nhảy được tới tin gốc: ' + (err && err.message ? err.message : String(err)), 'warn');
+            }
+          });
+          controls.appendChild(jumpBtn);
+        }
+
+        var moreBtn = document.createElement('button');
+        moreBtn.type = 'button';
+        moreBtn.className = 'bb-icon-btn';
+        moreBtn.textContent = '⋯';
+        moreBtn.title = 'Thao tác (hoặc chuột phải vào bài)';
+        moreBtn.setAttribute('aria-label', 'Thao tác tin ghim');
+        moreBtn.setAttribute('aria-haspopup', 'menu');
+        moreBtn.setAttribute('aria-expanded', 'false');
+        moreBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          var rect = moreBtn.getBoundingClientRect();
+          openItemMenu(item, rect.right - 200, rect.bottom + 4, moreBtn);
+        });
+        controls.appendChild(moreBtn);
+
+        head.appendChild(controls);
+        main.appendChild(head);
+
+        if (hasDistinctTitle(item)) {
+          var titleEl = document.createElement('h3');
+          titleEl.className = 'bb-post-title';
+          titleEl.textContent = item.title;
+          main.appendChild(titleEl);
+        }
+
+        var body = document.createElement('p');
+        body.className = 'bb-post-body';
+        var isLong = item.content.length > 320;
+        var expanded = Boolean(state.expandedIds[item.id]);
+        body.textContent = isLong && !expanded ? item.content.slice(0, 320) + '…' : item.content;
+        main.appendChild(body);
+
+        if (isLong) {
+          var expBtn = document.createElement('button');
+          expBtn.type = 'button';
+          expBtn.className = 'bb-expand-btn';
+          expBtn.textContent = expanded ? 'Thu gọn' : 'Xem thêm';
+          expBtn.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            state.expandedIds[item.id] = !expanded;
+            renderFeed();
+          });
+          main.appendChild(expBtn);
+        }
+
+        if (item.note) {
+          var noteBox = document.createElement('div');
+          noteBox.className = 'bb-post-note';
+          noteBox.textContent = 'Ghi chú: ' + item.note;
+          main.appendChild(noteBox);
+        }
+
+        var stamp = document.createElement('div');
+        stamp.className = 'bb-post-stamp';
+        if (item.pinnedTop && !item.archived) {
+          var starSpan = document.createElement('span');
+          starSpan.className = 'bb-star-mark';
+          starSpan.textContent = '★';
+          starSpan.title = 'Ghim nổi bật đầu bảng';
+          stamp.appendChild(starSpan);
+        }
+        var clockSpan = document.createElement('span');
+        clockSpan.textContent = sectionKey === '__pinned__' ? formatTsShort(tsVal) : formatClock(tsVal);
+        clockSpan.title = formatTsFull(tsVal);
+        stamp.appendChild(clockSpan);
+        main.appendChild(stamp);
+
+        post.appendChild(main);
+
+        // Telegram-style per-post comments bar
+        var postComments = commentsForPost(item.id);
+        var cBar = document.createElement('button');
+        cBar.type = 'button';
+        cBar.className = 'bb-post-comments-bar' + (postComments.length === 0 ? ' is-empty' : '');
+        cBar.addEventListener('click', function () {
+          openCommentThread(item.id, postComments.length === 0);
+        });
+
+        var cLeft = document.createElement('span');
+        cLeft.className = 'bb-comments-bar-left';
+
+        var cLabel = document.createElement('span');
+        cLabel.textContent = postComments.length > 0
+          ? ('💬 ' + postComments.length + ' bình luận')
+          : '💬 Bình luận';
+        cLeft.appendChild(cLabel);
+
+        if (postComments.length > 0) {
+          var lastC = postComments[postComments.length - 1];
+          var latestSpan = document.createElement('span');
+          latestSpan.className = 'bb-comments-bar-latest';
+          latestSpan.textContent = '· ' + lastC.authorName + ': ' + truncateSummary(lastC.text, 44);
+          cLeft.appendChild(latestSpan);
+        }
+
+        var chevron = document.createElement('span');
+        chevron.className = 'bb-comments-chevron';
+        chevron.textContent = '›';
+
+        cBar.appendChild(cLeft);
+        cBar.appendChild(chevron);
+        post.appendChild(cBar);
+
+        el.bulletinFeed.appendChild(post);
+      })(visible[i]);
+    }
+  }
+
+  function renderThreadView() {
+    var post = findItemById(state.activeThreadId);
+    if (!post) {
+      el.threadView.classList.add('is-hidden');
+      el.feedView.classList.remove('is-hidden');
+      return;
+    }
+
+    el.feedView.classList.add('is-hidden');
+    el.threadView.classList.remove('is-hidden');
+
+    var list = commentsForPost(post.id);
+    el.threadCommentHeading.textContent = 'Bình luận (' + list.length + ')';
+    el.threadJumpBtn.classList.toggle('is-hidden', !post.sourceMsgId);
+
+    clearNode(el.threadOriginCard);
+    var originMeta = document.createElement('div');
+    originMeta.className = 'bb-thread-origin-meta';
+
+    var metaLeft = document.createElement('div');
+    metaLeft.className = 'bb-post-author-row';
+
+    var senderText = post.source === 'message' && post.sourceSender
+      ? post.sourceSender
+      : (post.authorName || 'Bạn');
+    var authorEl = document.createElement('span');
+    authorEl.className = 'bb-post-author';
+    authorEl.textContent = senderText;
+    metaLeft.appendChild(authorEl);
+
+    var catTag = document.createElement('span');
+    catTag.className = 'bb-tag bb-tag-' + post.category;
+    catTag.textContent = CATEGORY_LABELS[post.category] || 'Thông báo';
+    metaLeft.appendChild(catTag);
+
+    var timeEl = document.createElement('span');
+    timeEl.textContent = formatTsShort(postTimeValue(post));
+    originMeta.appendChild(metaLeft);
+    originMeta.appendChild(timeEl);
+    el.threadOriginCard.appendChild(originMeta);
+
+    if (hasDistinctTitle(post)) {
+      var originTitle = document.createElement('h3');
+      originTitle.className = 'bb-post-title';
+      originTitle.textContent = post.title;
+      el.threadOriginCard.appendChild(originTitle);
+    }
+
+    var originBody = document.createElement('p');
+    originBody.className = 'bb-thread-origin-body';
+    var longOrigin = post.content.length > 220;
+    originBody.textContent = longOrigin && !state.originExpanded
+      ? post.content.slice(0, 220) + '…'
+      : post.content;
+    el.threadOriginCard.appendChild(originBody);
+
+    if (longOrigin) {
+      var toggleOriginBtn = document.createElement('button');
+      toggleOriginBtn.type = 'button';
+      toggleOriginBtn.className = 'bb-expand-btn';
+      toggleOriginBtn.textContent = state.originExpanded ? 'Thu gọn bài gốc' : 'Xem đủ bài gốc';
+      toggleOriginBtn.addEventListener('click', function () {
+        state.originExpanded = !state.originExpanded;
+        renderThreadView();
+      });
+      el.threadOriginCard.appendChild(toggleOriginBtn);
+    }
+
+    clearNode(el.commentList);
+    if (list.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'bb-empty';
+      empty.textContent = 'Chưa có bình luận nào. Viết bên dưới để trao đổi riêng về tin ghim này mà không làm trôi khung chat chính.';
+      el.commentList.appendChild(empty);
+      return;
+    }
+
+    var myUid = currentAuthorUid();
+    var lastDay = '';
+    for (var i = 0; i < list.length; i++) {
+      (function (cmt) {
+        var dayKey = formatDateGroupKey(cmt.createdAt);
+        if (dayKey && dayKey !== lastDay) {
+          lastDay = dayKey;
+          var dSep = document.createElement('div');
+          dSep.className = 'bb-date-sep';
+          dSep.textContent = formatDateSeparatorLabel(cmt.createdAt);
+          el.commentList.appendChild(dSep);
+        }
+
+        var isMine = Boolean(cmt.authorUid && cmt.authorUid === myUid);
+        var canDel = isMine || isGroupAdmin() || state.storageMode === 'local';
+
+        var bubble = document.createElement('div');
+        bubble.className = 'bb-comment' + (isMine ? ' is-mine' : '');
+
+        var head = document.createElement('div');
+        head.className = 'bb-comment-head';
+
+        var aName = document.createElement('span');
+        aName.className = 'bb-comment-author';
+        aName.textContent = isMine ? 'Bạn' : (cmt.authorName || 'Thành viên');
+        head.appendChild(aName);
+
+        if (canDel) {
+          var delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'bb-comment-del';
+          delBtn.textContent = '×';
+          delBtn.title = 'Xóa bình luận';
+          delBtn.setAttribute('aria-label', 'Xóa bình luận');
+          delBtn.addEventListener('click', async function () {
+            try {
+              await removeComment(cmt);
+            } catch (err) {
+              await Teza.ui.toast('Không xóa được bình luận: ' + (err && err.message ? err.message : String(err)), 'error');
+            }
+          });
+          head.appendChild(delBtn);
+        }
+        bubble.appendChild(head);
+
+        var textEl = document.createElement('p');
+        textEl.className = 'bb-comment-text';
+        textEl.textContent = cmt.text;
+        bubble.appendChild(textEl);
+
+        var tEl = document.createElement('span');
+        tEl.className = 'bb-comment-time';
+        tEl.textContent = formatClock(cmt.createdAt);
+        tEl.title = formatTsFull(cmt.createdAt);
+        bubble.appendChild(tEl);
+
+        el.commentList.appendChild(bubble);
+      })(list[i]);
+    }
+  }
+
+  function renderAll() {
+    renderHeader();
+    renderScopeTabs();
+    if (state.activeThreadId) {
+      renderThreadView();
+    } else {
+      el.threadView.classList.add('is-hidden');
+      el.feedView.classList.remove('is-hidden');
+      renderFeed();
+    }
+  }
+
+  function buildSummaryText() {
+    var active = state.items.filter(function (it) { return !it.archived; });
+    if (active.length === 0) return '';
+    var title = (state.groupInfo && state.groupInfo.name)
+      || (state.thread && state.thread.name)
+      || 'Hội thoại';
+    var lines = ['📌 BẢNG TIN GHIM — ' + title + ' (' + active.length + ' tin)', ''];
+    var limit = Math.min(active.length, 15);
+    for (var i = 0; i < limit; i++) {
+      var it = active[i];
+      var prefix = (it.pinnedTop ? '★ ' : '• ') + '[' + (CATEGORY_LABELS[it.category] || 'Thông báo') + '] ';
+      var body = it.content.replace(/\s+/g, ' ').trim();
+      if (body.length > 140) body = body.slice(0, 140) + '...';
+      var line = hasDistinctTitle(it) ? (prefix + it.title + ' — ' + body) : (prefix + body);
+      if (it.dueDate) line += ' (Hạn: ' + it.dueDate + ')';
+      var cCount = commentsForPost(it.id).length;
+      if (cCount > 0) line += ' [💬 ' + cCount + ']';
+      lines.push(line);
+    }
+    if (active.length > limit) {
+      lines.push('... và còn ' + (active.length - limit) + ' tin khác trên Bảng tin Ghim.');
+    }
+    return lines.join('\n');
+  }
+
+  async function exportCsvNow() {
+    if (state.items.length === 0) {
+      await Teza.ui.toast('Chưa có dữ liệu bảng tin để xuất CSV.', 'warn');
+      return;
+    }
+    var headers = ['Tiêu đề', 'Danh mục', 'Nội dung', 'Ghi chú', 'Hạn', 'Nổi bật', 'Bình luận', 'Trạng thái', 'Nguồn', 'Người gửi / Đăng', 'Cập nhật'];
+    var rows = state.items.map(function (it) {
+      return [
+        hasDistinctTitle(it) ? it.title : deriveTitleFromText(it.content),
+        CATEGORY_LABELS[it.category] || 'Thông báo',
+        it.content,
+        it.note,
+        it.dueDate,
+        it.pinnedTop ? 'Có' : 'Không',
+        String(commentsForPost(it.id).length),
+        it.archived ? 'Lưu trữ' : 'Đang hiển thị',
+        it.source === 'message' ? 'Tin nhắn chat' : 'Đăng trực tiếp',
+        it.sourceSender || it.authorName,
+        formatTsFull(it.updatedAt)
+      ];
+    });
+    try {
+      await Teza.ui.exportCsv('bang-tin-ghim.csv', headers, rows);
+    } catch (err) {
+      await Teza.ui.toast('Không xuất được CSV: ' + (err && err.message ? err.message : String(err)), 'error');
+    }
+  }
+
+  async function syncContextAndStorage() {
+    closeAllMenus();
+    state.thread = null;
+    state.groupInfo = null;
+    state.storageMode = 'local';
+    state.activeThreadId = null;
+    state.booted = false;
+
+    try {
+      state.thread = await Teza.context.getActiveThread();
+    } catch (_) {}
+
+    var maybeGroup = !state.thread || state.thread.isGroup || state.thread.kind === 'group';
+    if (maybeGroup) {
+      try {
+        var info = await Teza.group.getInfo();
+        if (info && info.groupId) {
+          state.groupInfo = info;
+          await Teza.groupDb.list(COLLECTION_POSTS);
+          state.storageMode = 'groupDb';
+        }
+      } catch (_) {
+        state.storageMode = 'local';
+      }
+    }
+    await loadAll();
+  }
+
+  async function submitCommentFromInput() {
+    if (state.sendingComment || !state.activeThreadId) return;
+    var val = String(el.commentInput.value || '').trim();
+    if (!val) return;
+    state.sendingComment = true;
+    el.sendCommentBtn.disabled = true;
+    try {
+      await addComment(state.activeThreadId, val);
+      el.commentInput.value = '';
+      el.commentInput.style.height = 'auto';
+    } catch (err) {
+      await Teza.ui.toast('Không gửi được bình luận: ' + (err && err.message ? err.message : String(err)), 'error');
+    } finally {
+      state.sendingComment = false;
+      el.sendCommentBtn.disabled = false;
+      el.commentInput.focus();
+    }
+  }
+
+  el.toggleComposeBtn.addEventListener('click', function () {
+    closeAllMenus();
+    if (!el.composeDrawer.classList.contains('is-hidden') && !state.editingId) {
+      closeComposeDrawer();
+    } else {
+      openComposeDrawer(null);
+    }
+  });
+
+  el.toolbarMoreBtn.addEventListener('click', function (ev) {
+    ev.stopPropagation();
+    openToolbarMenu();
+  });
+
+  el.closeComposeBtn.addEventListener('click', closeComposeDrawer);
+  el.cancelComposeBtn.addEventListener('click', closeComposeDrawer);
+
+  el.saveBulletinBtn.addEventListener('click', async function () {
+    if (!canManagePosts()) {
+      await Teza.ui.toast('Bảng tin đang bật chế độ chỉ Trưởng/Phó nhóm đăng tin.', 'warn');
+      return;
+    }
+    var title = String(el.formTitle.value || '').trim();
+    var content = String(el.formContent.value || '').trim();
+    if (!title && !content) {
+      await Teza.ui.toast('Vui lòng nhập nội dung hoặc tiêu đề tin ghim.', 'warn');
+      return;
+    }
+    var existing = state.editingId ? findItemById(state.editingId) : null;
+    var now = Date.now();
+    var next = existing
+      ? Object.assign({}, existing, {
+          title: title,
+          content: content || title,
+          category: normalizeCategory(el.formCategory.value),
+          note: String(el.formNote.value || '').trim(),
+          dueDate: String(el.formDueDate.value || '').trim(),
+          pinnedTop: Boolean(el.formPinnedTop.checked),
+          updatedAt: now
+        })
+      : {
+          id: 'blt_' + now + '_' + Math.random().toString(36).slice(2, 7),
+          title: title,
+          content: content || title,
+          category: normalizeCategory(el.formCategory.value),
+          pinnedTop: Boolean(el.formPinnedTop.checked),
+          archived: false,
+          source: 'manual',
+          sourceMsgId: '',
+          sourceSender: '',
+          sourceTs: 0,
+          authorName: currentAuthorName(),
+          note: String(el.formNote.value || '').trim(),
+          dueDate: String(el.formDueDate.value || '').trim(),
+          createdAt: now,
+          updatedAt: now
+        };
+    try {
+      await saveItem(next);
+      closeComposeDrawer();
+      await Teza.ui.toast(existing ? 'Đã cập nhật tin ghim.' : 'Đã đăng lên Bảng tin Ghim.', 'success');
+    } catch (err) {
+      await Teza.ui.toast('Không lưu được bảng tin: ' + (err && err.message ? err.message : String(err)), 'error');
+    }
+  });
+
+  el.toggleRecentBtn.addEventListener('click', function () {
+    if (!canManagePosts()) {
+      void Teza.ui.toast('Bảng tin đang bật chế độ chỉ Trưởng/Phó nhóm đăng tin.', 'warn');
+      return;
+    }
+    closeAllMenus();
+    el.composeDrawer.classList.add('is-hidden');
+    var willOpen = el.recentDrawer.classList.contains('is-hidden');
+    el.recentDrawer.classList.toggle('is-hidden', !willOpen);
+    if (willOpen) {
+      void loadRecentMessages();
+    }
+  });
+
+  el.closeRecentBtn.addEventListener('click', function () {
+    el.recentDrawer.classList.add('is-hidden');
+  });
+
+  el.reloadRecentBtn.addEventListener('click', function () {
+    void loadRecentMessages();
+  });
+
+  el.recentSearchInput.addEventListener('input', function () {
+    state.recentQuery = el.recentSearchInput.value || '';
+    renderRecentMessages();
+  });
+
+  el.searchInput.addEventListener('input', function () {
+    closeAllMenus();
+    state.searchQuery = el.searchInput.value || '';
+    renderFeed();
+  });
+
+  el.categoryFilter.addEventListener('change', function () {
+    closeAllMenus();
+    state.categoryFilter = el.categoryFilter.value || 'all';
+    renderFeed();
+  });
+
+  el.backToFeedBtn.addEventListener('click', closeCommentThread);
+
+  el.threadJumpBtn.addEventListener('click', async function () {
+    var post = findItemById(state.activeThreadId);
+    if (!post || !post.sourceMsgId) return;
+    try {
+      await Teza.messages.jumpTo(post.sourceMsgId);
+    } catch (err) {
+      await Teza.ui.toast('Không nhảy được tới tin gốc: ' + (err && err.message ? err.message : String(err)), 'warn');
+    }
+  });
+
+  el.threadMoreBtn.addEventListener('click', function (ev) {
+    ev.stopPropagation();
+    var post = findItemById(state.activeThreadId);
+    if (!post) return;
+    var rect = el.threadMoreBtn.getBoundingClientRect();
+    openItemMenu(post, rect.right - 200, rect.bottom + 4, el.threadMoreBtn);
+  });
+
+  el.sendCommentBtn.addEventListener('click', function () {
+    void submitCommentFromInput();
+  });
+
+  el.commentInput.addEventListener('input', function () {
+    el.commentInput.style.height = 'auto';
+    el.commentInput.style.height = Math.min(96, el.commentInput.scrollHeight) + 'px';
+  });
+
+  el.commentInput.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+      ev.preventDefault();
+      void submitCommentFromInput();
+    }
+  });
+
+  document.addEventListener('click', function () {
+    closeAllMenus();
+  });
+
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape') {
+      var hadMenu = !el.toolbarMenu.classList.contains('is-hidden')
+        || !el.itemMenu.classList.contains('is-hidden');
+      closeAllMenus();
+      if (!hadMenu && state.activeThreadId) {
+        closeCommentThread();
+      }
+    }
+  });
+
+  window.addEventListener('scroll', closeAllMenus, true);
+  window.addEventListener('resize', closeAllMenus);
+
+  try {
+    Teza.theme.get().catch(function () {});
+    Teza.theme.onChange(function () {});
+  } catch (_) {}
+
+  try {
+    Teza.context.onThreadChange(function () {
+      void syncContextAndStorage();
+    });
+  } catch (_) {}
+
+  try {
+    Teza.groupDb.onChange(function () {
+      if (state.storageMode === 'groupDb') {
+        void loadAll();
+      }
+    });
+  } catch (_) {}
+
+  try {
+    Teza.messages.onForwarded(function (msg) {
+      if (!msg) return;
+      var mType = String(msg.msgType || msg.msg_type || '');
+      if (mType === 'teza_bulletin_open') {
+        var targetId = String(msg.msgId || msg.msg_id || '').trim();
+        var wantComments = String(msg.text || '') === 'comments';
+        if (targetId) {
+          if (state.booted) {
+            applyDeepLink(targetId, wantComments);
+          } else {
+            state.pendingDeepLink = { id: targetId, openComments: wantComments };
+          }
+        }
+        return;
+      }
+      void pinMessageToBoard(msg, 'notice');
+    });
+  } catch (_) {}
+
+  void syncContextAndStorage();
+})();
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::miniapps::manifest::{MiniAppPermission, MiniAppScope};
 
     #[test]
-    fn all_four_builtin_miniapps_have_valid_manifests_and_pack_cleanly() {
+    fn all_five_builtin_miniapps_have_valid_manifests_and_pack_cleanly() {
         let list = list_builtin_miniapps();
-        assert_eq!(list.len(), 4);
+        assert_eq!(list.len(), 5);
 
         let expected = [
             (BUILTIN_ID_THREAD_NOTES, MiniAppScope::Personal),
             (BUILTIN_ID_QUICK_QUOTE, MiniAppScope::Personal),
             (BUILTIN_ID_BILL_SPLIT, MiniAppScope::Personal),
             (BUILTIN_ID_OVERTIME_REGISTER, MiniAppScope::Group),
+            (BUILTIN_ID_BULLETIN_BOARD, MiniAppScope::Both),
         ];
 
         for (id, scope) in expected {
@@ -3171,5 +5763,43 @@ mod tests {
         assert!(!ot_js.contains("innerHTML"));
         assert!(ot_js.contains("Teza.ui.exportXlsx("));
         assert!(ot_js.contains("manpower_daily"));
+
+        // Standalone Bulletin Board app supports both personal and group threads with unlimited storage
+        let bb = get_builtin_miniapp(BUILTIN_ID_BULLETIN_BOARD)
+            .unwrap()
+            .manifest()
+            .unwrap();
+        assert_eq!(bb.scope, MiniAppScope::Both);
+        assert!(bb.has_permission(MiniAppPermission::StorageLocal));
+        assert!(bb.has_permission(MiniAppPermission::GroupDb));
+        assert!(bb.has_permission(MiniAppPermission::MessagesReadRecent));
+        assert!(bb.has_permission(MiniAppPermission::MessagesSelection));
+        assert!(bb.has_permission(MiniAppPermission::ThreadContext));
+        let bb_html = std::str::from_utf8(
+            get_builtin_asset(BUILTIN_ID_BULLETIN_BOARD, "index.html").unwrap(),
+        )
+        .unwrap();
+        assert!(!bb_html.contains("bb-kpi"));
+        assert!(bb_html.contains("id=\"itemMenu\""));
+        assert!(bb_html.contains("id=\"toolbarMenu\""));
+        assert!(bb_html.contains("id=\"threadView\""));
+        assert!(bb_html.contains("id=\"commentInput\""));
+        assert!(bb_html.contains("id=\"scopeTabs\""));
+
+        let bb_js = std::str::from_utf8(
+            get_builtin_asset(BUILTIN_ID_BULLETIN_BOARD, "app.js").unwrap(),
+        )
+        .unwrap();
+        assert!(!bb_js.contains("innerHTML"));
+        assert!(bb_js.contains("contextmenu"));
+        assert!(bb_js.contains("openItemMenu("));
+        assert!(bb_js.contains("bulletin_comments"));
+        assert!(bb_js.contains("board_settings"));
+        assert!(bb_js.contains("teza_bulletin_open"));
+        assert!(bb_js.contains("summary:"));
+        assert!(bb_js.contains("Teza.messages.jumpTo("));
+        assert!(bb_js.contains("Teza.messages.getRecent("));
+        assert!(bb_js.contains("Teza.groupDb."));
+        assert!(bb_js.contains("Teza.local."));
     }
 }

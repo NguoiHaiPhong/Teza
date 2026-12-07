@@ -5,6 +5,7 @@ import { useI18n, type UiLanguage } from "../i18n";
 import type { ThreadDto, UserProfileDto } from "../types";
 import { buildThreadSearchHaystack, formatDisplayNameWithOriginal } from "../utils/contactsHelpers";
 import { isImeComposingEvent, scoreSearchMatch } from "../utils/searchNormalize";
+import { formatTezaAppPreview } from "../utils/tezaAppMessage";
 import { looksLikePhoneQuery } from "../utils/threadState";
 import { ThreadAvatar } from "./ThreadAvatar";
 
@@ -411,7 +412,7 @@ export function FindUserModal({
                               : lang === "ko"
                                 ? "그룹"
                                 : "Nhóm"
-                            : th.last_preview || th.id}
+                            : formatTezaAppPreview(th.last_preview) || th.id}
                       </div>
                     </div>
                   </button>

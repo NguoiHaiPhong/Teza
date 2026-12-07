@@ -1,9 +1,9 @@
-import type { StickerItem, StickerPackDetailDto } from "../types";
+import type { GifItem, StickerItem, StickerPackDetailDto } from "../types";
 
-export const STICKER_SUGGEST_MAX_CHARS = 24;
-export const STICKER_SUGGEST_MAX_WORDS = 4;
+export const STICKER_SUGGEST_MAX_CHARS = 48;
+export const STICKER_SUGGEST_MAX_WORDS = 8;
 export const STICKER_SUGGEST_DEBOUNCE_MS = 260;
-export const STICKER_SUGGEST_LIMIT = 16;
+export const STICKER_SUGGEST_LIMIT = 32;
 
 const SINGLE_CHAR_TRIGGERS = new Set(["네", "응"]);
 
@@ -106,12 +106,19 @@ export function extractStickerSuggestQuery(
 
 interface CacheEntry {
   items: StickerItem[];
+  gifs: GifItem[];
   expiresAt: number;
   degraded: boolean;
 }
 
+export interface StickerSuggestCacheBundle {
+  items: StickerItem[];
+  gifs: GifItem[];
+}
+
 export interface StickerSuggestCacheSetOptions {
   degraded?: boolean;
+  gifs?: GifItem[];
 }
 
 const DEFAULT_HIT_TTL_MS = 10 * 60 * 1000;
@@ -142,7 +149,7 @@ export class StickerSuggestCache {
     return query.trim().replace(/\s+/g, " ").toLowerCase();
   }
 
-  get(query: string, now = Date.now()): StickerItem[] | undefined {
+  getBundle(query: string, now = Date.now()): StickerSuggestCacheBundle | undefined {
     const key = this.normalizeKey(query);
     if (!key) return undefined;
     const entry = this.store.get(key);
@@ -154,7 +161,11 @@ export class StickerSuggestCache {
     // Refresh LRU order.
     this.store.delete(key);
     this.store.set(key, entry);
-    return entry.items;
+    return { items: entry.items, gifs: entry.gifs };
+  }
+
+  get(query: string, now = Date.now()): StickerItem[] | undefined {
+    return this.getBundle(query, now)?.items;
   }
 
   set(
@@ -166,8 +177,10 @@ export class StickerSuggestCache {
     const key = this.normalizeKey(query);
     if (!key) return;
     const degraded = Boolean(opts?.degraded);
+    const gifs = Array.isArray(opts?.gifs) ? opts.gifs : [];
+    const hasAny = items.length > 0 || gifs.length > 0;
     // NEVER poison the negative cache when the network / Relay failed.
-    if (degraded && items.length === 0) {
+    if (degraded && !hasAny) {
       const existing = this.store.get(key);
       if (existing && existing.expiresAt <= now) {
         this.store.delete(key);
@@ -184,11 +197,12 @@ export class StickerSuggestCache {
     }
     const ttl = degraded
       ? this.degradedTtlMs
-      : items.length > 0
+      : hasAny
         ? this.hitTtlMs
         : this.emptyTtlMs;
     this.store.set(key, {
       items,
+      gifs,
       expiresAt: now + ttl,
       degraded,
     });

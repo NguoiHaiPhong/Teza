@@ -5419,11 +5419,106 @@ pub(crate) async fn thread_fetch_media_store(
     .map_err(|e| e.to_string())
 }
 
+const STICKER_KEYWORDS_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct StickerSuggestResultDto {
     pub items: Vec<messaging::StickerItem>,
+    pub gifs: Vec<messaging::GifItem>,
+    pub matched_keyword: Option<String>,
     pub source: String,
     pub degraded: bool,
+}
+
+async fn load_or_refresh_sticker_keywords(
+    state: &AppState,
+    epoch: u64,
+    sess_snapshot: &Session,
+) -> Option<Arc<HashSet<String>>> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let (cached_opt, should_spawn) = {
+        let mut cache = state.account.sticker_cache.lock().await;
+        cache.ensure_epoch(epoch);
+        if let Some((fetched_ts, cloned)) = cache
+            .suggest_keywords
+            .as_ref()
+            .map(|(ts, set)| (*ts, Arc::clone(set)))
+        {
+            let stale =
+                now_ms.saturating_sub(fetched_ts) >= STICKER_KEYWORDS_TTL_MS || cloned.is_empty();
+            let spawn =
+                stale && !cache.suggest_keywords_refreshing && sess_snapshot.is_authenticated();
+            if spawn {
+                cache.suggest_keywords_refreshing = true;
+            }
+            (Some(cloned), spawn)
+        } else {
+            (None, false)
+        }
+    };
+
+    let (dict_opt, spawn_bg) = match cached_opt {
+        Some(set) => (Some(set), should_spawn),
+        None => {
+            let (fetched_ts, list) = {
+                let store = state.store.lock().await;
+                store.get_cached_sticker_keywords().unwrap_or_default()
+            };
+            let set: Arc<HashSet<String>> = Arc::new(list.into_iter().collect());
+            let stale = now_ms.saturating_sub(fetched_ts) >= STICKER_KEYWORDS_TTL_MS || set.is_empty();
+            let mut cache = state.account.sticker_cache.lock().await;
+            cache.ensure_epoch(epoch);
+            let spawn = stale && !cache.suggest_keywords_refreshing && sess_snapshot.is_authenticated();
+            if spawn {
+                cache.suggest_keywords_refreshing = true;
+            }
+            cache.suggest_keywords = Some((fetched_ts, Arc::clone(&set)));
+            (Some(set), spawn)
+        }
+    };
+
+    if spawn_bg {
+        let sess_bg = sess_snapshot.clone_shallow();
+        let store_arc = Arc::clone(&state.store);
+        let cache_arc = Arc::clone(&state.account.sticker_cache);
+        let account_epoch = Arc::clone(&state.account.account_epoch);
+        tokio::spawn(async move {
+            let fetched = messaging::fetch_sticker_suggest_keywords(&sess_bg).await;
+            let current_epoch = account_epoch.load(std::sync::atomic::Ordering::Acquire);
+            if current_epoch != epoch {
+                return;
+            }
+            match fetched {
+                Ok(keywords) if !keywords.is_empty() => {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    {
+                        let store = store_arc.lock().await;
+                        let _ = store.set_cached_sticker_keywords(ts, &keywords);
+                    }
+                    let set: Arc<HashSet<String>> = Arc::new(keywords.into_iter().collect());
+                    let mut cache = cache_arc.lock().await;
+                    if cache.epoch == epoch {
+                        cache.suggest_keywords = Some((ts, set));
+                        cache.suggest_keywords_refreshing = false;
+                    }
+                }
+                _ => {
+                    let mut cache = cache_arc.lock().await;
+                    if cache.epoch == epoch {
+                        cache.suggest_keywords_refreshing = false;
+                    }
+                }
+            }
+        });
+    }
+
+    dict_opt.filter(|s| !s.is_empty())
 }
 
 async fn persist_sticker_suggest_entries(
@@ -5466,7 +5561,7 @@ async fn persist_sticker_suggest_entries(
             for (raw_key, items) in entries {
                 let key = messaging::normalize_sticker_suggest_key(raw_key);
                 if !key.is_empty() && !items.is_empty() {
-                    index.insert(key, items.iter().take(12).cloned().collect());
+                    index.insert(key, items.iter().take(24).cloned().collect());
                 }
             }
         }
@@ -5614,10 +5709,10 @@ async fn resolve_local_sticker_suggest_fallback(
     // 3. Last-resort offline fallback for recognized common emotion triggers ONLY:
     // surface the user's own recently used stickers so normal non-emotion messages never spam unrelated stickers.
     if out.is_empty() && bucket.is_some() {
-        let recent_cap = limit.min(8);
+        let recent_cap = limit.min(12);
         let store = state.store.lock().await;
         for (id, cate_id, sticker_type, url) in
-            store.list_recent_stickers_with_types(16).unwrap_or_default()
+            store.list_recent_stickers_with_types(24).unwrap_or_default()
         {
             if id == 0 || !seen.insert(id) {
                 continue;
@@ -6234,29 +6329,46 @@ pub(crate) async fn stickers_suggest(
     keyword: String,
     limit: Option<usize>,
 ) -> Result<StickerSuggestResultDto, String> {
-    let max_items = limit.unwrap_or(16).clamp(1, 24);
+    let max_items = limit.unwrap_or(32).clamp(1, 40);
     let epoch = state.account.current_epoch();
     let sess_snapshot = {
         let sess = state.session.lock().await;
         sess.clone_shallow()
     };
-    match messaging::suggest_stickers(&sess_snapshot, &keyword, max_items).await {
-        Ok(items) => {
-            if !items.is_empty() {
+    let dict_arc = load_or_refresh_sticker_keywords(&state, epoch, &sess_snapshot).await;
+    match messaging::suggest_stickers_rich(
+        &sess_snapshot,
+        &keyword,
+        max_items,
+        dict_arc.as_deref(),
+    )
+    .await
+    {
+        Ok(bundle) => {
+            if !bundle.stickers.is_empty() {
                 let mut entries: Vec<(String, Vec<messaging::StickerItem>)> = Vec::new();
                 let norm = messaging::normalize_sticker_suggest_key(&keyword);
                 if !norm.is_empty() {
-                    entries.push((norm.clone(), items.clone()));
+                    entries.push((norm.clone(), bundle.stickers.clone()));
                 }
-                if let Some(bucket) = messaging::canonical_emotion_bucket(&keyword) {
-                    if bucket != norm {
-                        entries.push((bucket.to_string(), items.clone()));
+                if let Some(ref matched) = bundle.matched_keyword {
+                    let matched_norm = messaging::normalize_sticker_suggest_key(matched);
+                    if !matched_norm.is_empty() && matched_norm != norm {
+                        entries.push((matched_norm, bundle.stickers.clone()));
+                    }
+                }
+                let bucket_src = bundle.matched_keyword.as_deref().unwrap_or(&keyword);
+                if let Some(bucket) = messaging::canonical_emotion_bucket(bucket_src) {
+                    if !entries.iter().any(|(k, _)| k == bucket) {
+                        entries.push((bucket.to_string(), bundle.stickers.clone()));
                     }
                 }
                 persist_sticker_suggest_entries(&state, epoch, &entries).await;
             }
             Ok(StickerSuggestResultDto {
-                items,
+                items: bundle.stickers,
+                gifs: bundle.gifs,
+                matched_keyword: bundle.matched_keyword,
                 source: "remote".into(),
                 degraded: false,
             })
@@ -6265,8 +6377,11 @@ pub(crate) async fn stickers_suggest(
             if let Some(reason) = handle_sticker_session_expired(&app, &state, &err).await {
                 return Err(reason);
             }
+            let matched =
+                messaging::extract_matched_suggest_keyword(&keyword, dict_arc.as_deref());
+            let fallback_kw = matched.as_deref().unwrap_or(&keyword);
             let fallback =
-                resolve_local_sticker_suggest_fallback(&state, epoch, &keyword, max_items).await;
+                resolve_local_sticker_suggest_fallback(&state, epoch, fallback_kw, max_items).await;
             let source = if fallback.is_empty() {
                 "remote_error"
             } else {
@@ -6274,6 +6389,8 @@ pub(crate) async fn stickers_suggest(
             };
             Ok(StickerSuggestResultDto {
                 items: fallback,
+                gifs: Vec::new(),
+                matched_keyword: matched,
                 source: source.into(),
                 degraded: true,
             })

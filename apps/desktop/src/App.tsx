@@ -560,6 +560,7 @@ import {
   mergeComposerInsertText,
   partitionGroupBindings,
 } from "./utils/miniAppBridge";
+import { formatTezaAppPreview, parseTezaAppMessage } from "./utils/tezaAppMessage";
 import type { MiniAppForwardedEvent, MiniAppGroupDbPushEvent } from "./components/MiniAppFrame";
 const MiniAppSidePanel = lazy(() =>
   import("./components/MiniAppSidePanel").then((m) => ({ default: m.MiniAppSidePanel })),
@@ -3720,6 +3721,15 @@ export default function App() {
     );
 
     register(
+      bridge.onMiniAppJumpToMessage((ev) => {
+        if (disposed || !ev || !ev.msg_id || effectiveLockedRef.current) return;
+        const tid = (ev.thread_id || selectedIdRef.current || "").trim();
+        if (!tid) return;
+        handleJumpToPipMessageRef.current(tid, ev.msg_id);
+      }),
+    );
+
+    register(
       bridge.onMiniAppChatPostSummaryRequest((ev) => {
         if (disposed || !ev || !ev.text || effectiveLockedRef.current) return;
         setMiniAppPostSummaryReq(ev);
@@ -5344,6 +5354,26 @@ export default function App() {
           const report = chatStore.applyCoreDelta(envelope);
           if (!report.accepted) return;
           threadsRef.current = chatStore.getThreads();
+          for (const op of envelope.ops) {
+            if (op.op === "message_upsert" && op.thread_id === selectedIdRef.current) {
+              const parsedApp = parseTezaAppMessage(op.message?.text);
+              if (parsedApp && parsedApp.kind === "event") {
+                groupDbUpdateSeqRef.current += 1;
+                setGroupDbUpdateForMiniApp({
+                  seq: groupDbUpdateSeqRef.current,
+                  event: {
+                    group_id: op.thread_id,
+                    event: "group_db_updated",
+                    app_id: parsedApp.appId,
+                    collection: parsedApp.collection,
+                    record_id: parsedApp.recordId,
+                    op: parsedApp.op,
+                    updated_at: parsedApp.tsMs || op.message.ts || Date.now(),
+                  },
+                });
+              }
+            }
+          }
           for (const deletedId of report.deletedThreadIds) {
             removeThreadLocallyRef.current(deletedId);
           }
@@ -8288,6 +8318,61 @@ export default function App() {
     [miniAppSidePanelOpen, openMiniAppWithPermissionCheck, showSocialNotice],
   );
 
+  const handleOpenMiniAppFromCard = useCallback(
+    (req: {
+      appId: string;
+      threadId: string;
+      focusRecordId?: string;
+      openComments?: boolean;
+    }) => {
+      const targetThread =
+        threadsRef.current.find((th) => th.id === req.threadId) ??
+        (selectedIdRef.current
+          ? threadsRef.current.find((th) => th.id === selectedIdRef.current)
+          : null);
+      const groupId = targetThread?.kind === "group" ? targetThread.id : null;
+      const curSession = activeMiniAppSessionRef.current;
+      const alreadyOpenSameApp = Boolean(
+        miniAppSidePanelOpen &&
+          curSession &&
+          curSession.app_id === req.appId &&
+          (curSession.group_id ?? null) === groupId,
+      );
+
+      if (!alreadyOpenSameApp) {
+        const installed = miniAppsRef.current.find((a) => a.app_id === req.appId);
+        const groupBinding = groupMiniAppOverviewRef.current?.bindings.find(
+          (b) => b.app_id === req.appId,
+        );
+        void openMiniAppWithPermissionCheck({
+          appId: req.appId,
+          mode: "side-panel",
+          groupId,
+          manifestHint: groupBinding?.manifest ?? installed?.manifest,
+          sha256Hint: groupBinding?.sha256 ?? installed?.sha256,
+        });
+      }
+
+      if (req.focusRecordId) {
+        const seq = ++forwardedMiniAppSeqRef.current;
+        setForwardedToMiniApp({
+          seq,
+          message: {
+            msg_id: req.focusRecordId,
+            thread_id: req.threadId,
+            sender_id: "",
+            sender_name: "",
+            text: req.openComments ? "comments" : "post",
+            ts: Date.now(),
+            msg_type: "teza_bulletin_open",
+            attachment_name: null,
+          },
+        });
+      }
+    },
+    [miniAppSidePanelOpen, openMiniAppWithPermissionCheck],
+  );
+
   const handleInstallLocalMiniApp = useCallback(async () => {
     try {
       const installed = await bridge.miniappInstallLocal(null);
@@ -9645,6 +9730,8 @@ export default function App() {
     },
     [jumpToMsg],
   );
+  const handleJumpToPipMessageRef = useRef(handleJumpToPipMessage);
+  handleJumpToPipMessageRef.current = handleJumpToPipMessage;
 
   const handleReactMessage = useCallback(
     (target: MessageDto, emoji: string) => {
@@ -12743,6 +12830,7 @@ export default function App() {
             mentionMembers={messageMentionCandidates}
             onForward={handleForwardSingle}
             onSendToMiniApp={handleForwardMessageToMiniApp}
+            onOpenMiniAppCard={handleOpenMiniAppFromCard}
             onTranslate={handleTranslateSingle}
             onHideTranslation={handleHideTranslation}
             onOpenThread={handleOpenReplyThread}
@@ -12801,6 +12889,7 @@ export default function App() {
       openLightboxForUrl,
       handleOpenProfileModal,
       handleForwardSingle,
+      handleOpenMiniAppFromCard,
       handleSaveRemoteFile,
       showError,
       showSocialNotice,
@@ -14821,7 +14910,7 @@ export default function App() {
                         : hasFailedOutbox
                           ? ` — ${t("sendFailedPrefix")} ${failedPreviewText}`
                           : thread.last_preview
-                            ? ` — ${thread.last_preview}`
+                            ? ` — ${formatTezaAppPreview(thread.last_preview)}`
                             : ""
                     }`}
                     onClick={openRowThread}
@@ -15091,7 +15180,7 @@ export default function App() {
                                 >
                                   {t("sendFailedPrefix")}{" "}
                                 </span>
-                                {failedPreviewText || thread.last_preview || fallbackPreview}
+                                {failedPreviewText || formatTezaAppPreview(thread.last_preview) || fallbackPreview}
                               </>
                             ) : draftText && !active ? (
                               <>
@@ -15101,7 +15190,7 @@ export default function App() {
                                 {draftText}
                               </>
                             ) : (
-                              thread.last_preview || fallbackPreview
+                              formatTezaAppPreview(thread.last_preview) || fallbackPreview
                             )}
                           </span>
                         );

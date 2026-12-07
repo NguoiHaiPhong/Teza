@@ -99,6 +99,7 @@ import type {
   MiniAppHubTokenStatusDto,
   MiniAppHubVerifyResultDto,
   MiniAppInstallDto,
+  MiniAppJumpToMessageEvent,
   MiniAppManifestDto,
   MiniAppOpenSessionInput,
   MiniAppPermissionDecision,
@@ -507,6 +508,33 @@ const DEMO_BUILTIN_MINIAPP_MANIFESTS: MiniAppManifestDto[] = [
     ],
     networkAllowlist: [],
   },
+  {
+    schemaVersion: 1,
+    id: "vn.teza.bulletin-board",
+    name: "Bảng tin Ghim",
+    version: "1.1.0",
+    author: "Teza Official",
+    description:
+      "Bảng tin kiểu kênh thông báo không giới hạn (độc lập trần 3 ghim Zalo) kèm luồng bình luận con riêng cho từng tin ghim, phân quyền Admin đăng bài và nhảy về tin gốc.",
+    scope: "both",
+    placements: ["side-panel", "full"],
+    entry: "index.html",
+    icon: "icon.svg",
+    permissions: [
+      "theme:read",
+      "storage:local",
+      "thread:context",
+      "messages:selection",
+      "messages:read_recent",
+      "group:info",
+      "group:db",
+      "composer:insert",
+      "chat:post_summary",
+      "ui:toast",
+      "ui:export_csv",
+    ],
+    networkAllowlist: [],
+  },
 ];
 
 let DEMO_MINIAPP_INSTALLS: MiniAppInstallDto[] = DEMO_BUILTIN_MINIAPP_MANIFESTS.map((manifest, idx) => ({
@@ -904,6 +932,16 @@ const DEMO_MINIAPP_STORE_SEEDS: DemoStoreSeedEntry[] = [
     is_builtin: true,
     published_at: DEMO_MINIAPP_INIT_TS - 86_400_000 * 7,
     manifest: DEMO_BUILTIN_MINIAPP_MANIFESTS[3],
+  },
+  {
+    source_id: "teza-official",
+    category: "group",
+    sha256: DEMO_MINIAPP_INSTALLS[4].sha256,
+    download_url: "builtin://vn.teza.bulletin-board",
+    signed: true,
+    is_builtin: true,
+    published_at: DEMO_MINIAPP_INIT_TS - 86_400_000 * 6,
+    manifest: DEMO_BUILTIN_MINIAPP_MANIFESTS[4],
   },
   {
     source_id: "teza-official",
@@ -3006,15 +3044,17 @@ export const bridge = {
     }
     return invoke<StickerItem[]>("stickers_search", { keyword });
   },
-  async suggestStickers(keyword: string, limit = 16): Promise<StickerSuggestResult> {
+  async suggestStickers(keyword: string, limit = 32): Promise<StickerSuggestResult> {
     const trimmed = keyword.trim();
     if (!trimmed) {
-      return { items: [], source: "remote", degraded: false };
+      return { items: [], gifs: [], matched_keyword: null, source: "remote", degraded: false };
     }
     if (!isTauri()) {
       const all = await this.listStickers();
       return {
-        items: all.slice(0, Math.max(1, Math.min(limit, 8))),
+        items: all.slice(0, Math.max(1, Math.min(limit, 16))),
+        gifs: [],
+        matched_keyword: trimmed,
         source: "remote",
         degraded: false,
       };
@@ -3024,10 +3064,12 @@ export const bridge = {
       limit,
     });
     if (Array.isArray(res)) {
-      return { items: res, source: "remote", degraded: false };
+      return { items: res, gifs: [], matched_keyword: null, source: "remote", degraded: false };
     }
     return {
       items: Array.isArray(res?.items) ? res.items : [],
+      gifs: Array.isArray(res?.gifs) ? res.gifs : [],
+      matched_keyword: res?.matched_keyword ?? null,
       source: res?.source ?? "remote",
       degraded: Boolean(res?.degraded),
     };
@@ -7175,6 +7217,16 @@ export const bridge = {
       };
     }
     return listen<MiniAppComposerInsertEvent>("miniapp://composer-insert", (event) => {
+      handler(event.payload);
+    });
+  },
+  async onMiniAppJumpToMessage(
+    handler: (ev: MiniAppJumpToMessageEvent) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      return () => {};
+    }
+    return listen<MiniAppJumpToMessageEvent>("miniapp://jump-to-message", (event) => {
       handler(event.payload);
     });
   },

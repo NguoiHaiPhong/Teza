@@ -256,6 +256,11 @@ pub const TEZA_SDK_JS: &str = r#"(function () {
           ? Math.max(1, Math.min(50, Math.floor(limit)))
           : 20;
         return rpcCall('messages.getRecent', { limit: n });
+      },
+      jumpTo: function (msgId) {
+        return rpcCall('messages.jumpTo', {
+          msgId: String(msgId == null ? '' : msgId)
+        });
       }
     }),
 
@@ -266,12 +271,16 @@ pub const TEZA_SDK_JS: &str = r#"(function () {
     }),
 
     groupDb: Object.freeze({
-      put: function (collection, recordId, payload) {
-        return rpcCall('groupDb.put', {
+      put: function (collection, recordId, payload, opts) {
+        var params = {
           collection: String(collection),
           recordId: String(recordId),
           payload: payload
-        });
+        };
+        if (opts && typeof opts === 'object' && typeof opts.summary === 'string' && opts.summary.trim()) {
+          params.summary = opts.summary.trim();
+        }
+        return rpcCall('groupDb.put', params);
       },
       get: function (collection, recordId) {
         return rpcCall('groupDb.get', {
@@ -285,11 +294,15 @@ pub const TEZA_SDK_JS: &str = r#"(function () {
           filter: filter && typeof filter === 'object' ? filter : null
         });
       },
-      delete: function (collection, recordId) {
-        return rpcCall('groupDb.delete', {
+      delete: function (collection, recordId, opts) {
+        var params = {
           collection: String(collection),
           recordId: String(recordId)
-        });
+        };
+        if (opts && typeof opts === 'object' && typeof opts.summary === 'string' && opts.summary.trim()) {
+          params.summary = opts.summary.trim();
+        }
+        return rpcCall('groupDb.delete', params);
       },
       onChange: function (cb) {
         return subscribe('groupDb:changed', cb);
@@ -870,11 +883,12 @@ pub const SDK_SPEC_MARKDOWN: &str = r#"# Teza Mini Apps SDK v1 Specification
 - `Teza.composer.insertText(text, { mode?: "append" | "replace" }) -> Promise<void>`
 - `Teza.messages.onForwarded(cb) -> unsubscribe` (`{ msgId, senderName, text, ts }`)
 - `Teza.messages.getRecent(limit?) -> Promise<Array<Message>>` (max 50, requires `messages:read_recent`)
+- `Teza.messages.jumpTo(msgId) -> Promise<{ jumped: boolean }>` (scroll chat to original message, requires `thread:context`)
 - `Teza.group.getInfo() -> Promise<{ groupId, name, myUid, myName, myRole: "owner"|"admin"|"member", members }>`
-- `Teza.groupDb.put(collection, recordId, payload) -> Promise<Record>`
+- `Teza.groupDb.put(collection, recordId, payload, { summary?: string }?) -> Promise<Record>`
 - `Teza.groupDb.get(collection, recordId) -> Promise<Record | null>`
 - `Teza.groupDb.list(collection, filter?) -> Promise<Array<Record>>`
-- `Teza.groupDb.delete(collection, recordId) -> Promise<void>`
+- `Teza.groupDb.delete(collection, recordId, { summary?: string }?) -> Promise<void>`
 - `Teza.groupDb.onChange(cb) -> unsubscribe`
 - `Teza.chat.postSummary(text) -> Promise<{ posted: boolean }>` (always shows user confirmation popup)
 - `Teza.net.fetch(url, { method?, headers?, body?, timeoutMs? }) -> Promise<{ status, headers, body }>` (strictly gated by `networkAllowlist`)
@@ -1067,6 +1081,7 @@ mod tests {
             "local.list",
             "composer.insertText",
             "messages.getRecent",
+            "messages.jumpTo",
             "group.getInfo",
             "groupDb.put",
             "groupDb.get",

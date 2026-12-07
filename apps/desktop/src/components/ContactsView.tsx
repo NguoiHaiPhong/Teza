@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { bridge } from "../bridge";
 import { useI18n, type UiLanguage } from "../i18n";
+import { formatTezaAppPreview } from "../utils/tezaAppMessage";
 import type {
   BlockedUserDto,
   ContactFriendDto,
@@ -1738,7 +1739,7 @@ export function ContactsView({
                               className="mt-0.5 truncate text-xs"
                               style={{ color: "var(--text-secondary)" }}
                             >
-                              {group.last_preview}
+                              {formatTezaAppPreview(group.last_preview)}
                             </p>
                           )}
                         </div>

@@ -5,6 +5,7 @@ import { useI18n } from "../i18n";
 import type { MessageDto, ThreadDto } from "../types";
 import { buildThreadSearchHaystack, formatDisplayNameWithOriginal } from "../utils/contactsHelpers";
 import { isImeComposingEvent, scoreSearchMatch } from "../utils/searchNormalize";
+import { formatTezaAppPreview } from "../utils/tezaAppMessage";
 import { looksLikePhoneQuery } from "../utils/threadState";
 import { ThreadAvatar } from "./ThreadAvatar";
 
@@ -495,7 +496,7 @@ export function QuickSearchModal({
                             className="truncate text-[12px]"
                             style={{ color: "var(--text-secondary)" }}
                           >
-                            {th.last_preview}
+                            {formatTezaAppPreview(th.last_preview)}
                           </div>
                         )
                       )}
@@ -650,7 +651,7 @@ export function QuickSearchModal({
                         {formatResultTime(m.ts, locale)}
                       </span>
                     </div>
-                    <span className="truncate text-[15px]">{m.text}</span>
+                    <span className="truncate text-[15px]">{formatTezaAppPreview(m.text)}</span>
                   </button>
                 );
               })}

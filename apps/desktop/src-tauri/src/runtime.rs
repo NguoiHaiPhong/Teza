@@ -65,6 +65,8 @@ pub struct StickerRuntimeCache {
     pub sticker_details: HashMap<i64, StickerItem>,
     pub personalized: Option<(std::time::Instant, i64, Vec<i64>)>,
     pub suggest_index: Option<HashMap<String, Vec<StickerItem>>>,
+    pub suggest_keywords: Option<(i64, Arc<std::collections::HashSet<String>>)>,
+    pub suggest_keywords_refreshing: bool,
 }
 
 impl StickerRuntimeCache {
@@ -77,6 +79,8 @@ impl StickerRuntimeCache {
             self.sticker_details.clear();
             self.personalized = None;
             self.suggest_index = None;
+            self.suggest_keywords = None;
+            self.suggest_keywords_refreshing = false;
         }
     }
 

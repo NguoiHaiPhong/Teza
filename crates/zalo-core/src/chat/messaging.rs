@@ -217,6 +217,9 @@ pub fn parse_sticker_response_items(dec: &Value, category: &str) -> Vec<StickerI
             "sugg_sticker_v2",
             "suggSticker",
             "suggStickers",
+            "sugg_list",
+            "searchData",
+            "search_data",
             "stickers",
             "stickerList",
             "items",
@@ -740,12 +743,357 @@ pub fn canonical_sticker_fallback_keywords(keyword: &str) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct StickerSuggestBundle {
+    pub stickers: Vec<StickerItem>,
+    #[serde(default)]
+    pub gifs: Vec<GifItem>,
+    #[serde(default)]
+    pub matched_keyword: Option<String>,
+}
+
+const BUILTIN_SENTENCE_SUGGEST_TRIGGERS: &[&str] = &[
+    "cảm ơn",
+    "cam on",
+    "thank you",
+    "thanks",
+    "tks",
+    "thx",
+    "xin lỗi",
+    "xin loi",
+    "sorry",
+    "ngủ ngon",
+    "ngu ngon",
+    "good night",
+    "chúc mừng",
+    "chuc mung",
+    "sinh nhật",
+    "sinh nhat",
+    "happy birthday",
+    "tạm biệt",
+    "tam biet",
+    "goodbye",
+    "bye",
+    "xin chào",
+    "xin chao",
+    "chào buổi sáng",
+    "chao buoi sang",
+    "good morning",
+    "hello",
+    "chào",
+    "chao",
+    "dễ thương",
+    "de thuong",
+    "cute",
+    "cố lên",
+    "co len",
+    "fighting",
+    "buồn cười",
+    "buon cuoi",
+    "haha",
+    "hahaha",
+    "hihi",
+    "hehe",
+    "huhu",
+    "buồn",
+    "buon",
+    "khóc",
+    "khoc",
+    "tức giận",
+    "tuc gian",
+    "giận",
+    "gian",
+    "đói bụng",
+    "doi bung",
+    "ăn cơm",
+    "an com",
+    "mệt quá",
+    "met qua",
+    "mệt",
+    "met",
+    "chán",
+    "chan",
+    "yêu",
+    "yeu",
+    "thương",
+    "thuong",
+    "love",
+    "okie",
+    "okela",
+    "oke",
+    "ok",
+    "được",
+    "duoc",
+    "tuyệt vời",
+    "tuyet voi",
+    "xuất sắc",
+    "xuat sac",
+    "chờ chút",
+    "cho chut",
+    "đợi chút",
+    "doi chut",
+    "nhớ",
+    "nho",
+    "uống cà phê",
+    "ca phe",
+    "cafe",
+    "trà sữa",
+    "tra sua",
+    "nhậu",
+    "nhau",
+    "cuối tuần",
+    "cuoi tuan",
+    "감사합니다",
+    "감사해요",
+    "고마워",
+    "고마워요",
+    "안녕하세요",
+    "안녕",
+    "죄송합니다",
+    "미안해",
+    "미안",
+    "사랑해",
+    "좋아요",
+    "알겠습니다",
+    "알겠어",
+    "수고했어요",
+    "수고",
+    "화이팅",
+    "파이팅",
+    "잘자",
+    "굿나잇",
+    "축하해",
+    "축하",
+    "배고파",
+    "피곤해",
+    "ㅋㅋㅋ",
+    "ㅋㅋ",
+    "ㅎㅎㅎ",
+    "ㅎㅎ",
+    "ㅠㅠ",
+    "ㅜㅜ",
+];
+
+fn collect_keyword_strings_from_value(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('[') || trimmed.starts_with('{') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    collect_keyword_strings_from_value(&parsed, out);
+                    return;
+                }
+            }
+            for part in trimmed.split([',', ';', '\n']) {
+                let norm = normalize_sticker_suggest_key(part);
+                if !norm.is_empty() && norm.chars().count() <= 40 {
+                    out.push(norm);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_keyword_strings_from_value(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "keywords" | "word_search" | "wordSearch" | "list" | "items" | "data"
+                ) {
+                    collect_keyword_strings_from_value(v, out);
+                } else {
+                    let norm = normalize_sticker_suggest_key(k);
+                    if !norm.is_empty() && norm.chars().count() <= 40 {
+                        out.push(norm);
+                    }
+                    if v.is_string() || v.is_array() {
+                        collect_keyword_strings_from_value(v, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parse Zalo PC `/api/message/sticker/suggest/keywords` (`11740`) response payload
+/// (`data.keywords` and `data.word_search`) into a normalized, deduplicated keyword list.
+pub fn parse_sticker_suggest_keywords(dec: &Value) -> Vec<String> {
+    let data_node: Value = match dec.get("data") {
+        Some(Value::String(s)) => {
+            serde_json::from_str::<Value>(s.trim()).unwrap_or_else(|_| Value::String(s.clone()))
+        }
+        Some(v) => v.clone(),
+        None => dec.clone(),
+    };
+    let mut raw = Vec::new();
+    if let Some(obj) = data_node.as_object() {
+        for key in ["keywords", "word_search", "wordSearch", "list", "items"] {
+            if let Some(v) = obj.get(key) {
+                collect_keyword_strings_from_value(v, &mut raw);
+            }
+        }
+        if raw.is_empty() {
+            collect_keyword_strings_from_value(&data_node, &mut raw);
+        }
+    } else {
+        collect_keyword_strings_from_value(&data_node, &mut raw);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(raw.len().min(4096));
+    for kw in raw {
+        if seen.insert(kw.clone()) {
+            out.push(kw);
+            if out.len() >= 4096 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Fetch Zalo PC's official suggestion keyword dictionary via
+/// `GET /api/message/sticker/suggest/keywords` (`11740`).
+pub async fn fetch_sticker_suggest_keywords(session: &Session) -> Result<Vec<String>> {
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+    let hosts = sticker_suggest_hosts(session);
+    if hosts.is_empty() {
+        anyhow::bail!("Chưa có địa chỉ máy chủ sticker");
+    }
+    let body = obj(&[("imei", json!(session.imei))]);
+    let params = session.encoded_params(&body)?;
+    let common = session.common_params();
+    let (timeout, _, _, _) = sticker_suggest_timeouts(session.relay.enabled);
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for host in &hosts {
+        let base = host.trim_end_matches('/');
+        let url = format!("{base}/api/message/sticker/suggest/keywords?{common}&params={params}");
+        match session.get_json_with_timeout(&url, timeout).await {
+            Ok(raw) => {
+                let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                ensure_not_expired(&dec)?;
+                let err_code = dec.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+                if err_code != 0 {
+                    last_err = Some(
+                        SessionError::Protocol {
+                            code: err_code,
+                            message: dec
+                                .get("error_message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Sticker keywords API error")
+                                .to_string(),
+                        }
+                        .into(),
+                    );
+                    continue;
+                }
+                record_healthy_sticker_host(base);
+                return Ok(parse_sticker_suggest_keywords(&dec));
+            }
+            Err(err) => {
+                if is_expired_err(&err) {
+                    return Err(err);
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Không tải được danh sách từ khóa sticker")))
+}
+
+/// Match a natural typed phrase (e.g. `"ok cảm ơn anh nhé"`, `"chúc ngủ ngon nha"`) against
+/// Zalo's keyword dictionary (and built-in Vietnamese/Korean/English triggers) using a
+/// Zalo PC-style sliding window over the trailing words (longest match wins, checking both
+/// Vietnamese accented and diacritic-stripped forms).
+pub fn extract_matched_suggest_keyword(
+    input: &str,
+    known_keywords: Option<&std::collections::HashSet<String>>,
+) -> Option<String> {
+    let norm = normalize_sticker_suggest_key(input);
+    if norm.is_empty() {
+        return None;
+    }
+    let is_known = |cand: &str| -> bool {
+        if let Some(dict) = known_keywords {
+            if dict.contains(cand) {
+                return true;
+            }
+        }
+        BUILTIN_SENTENCE_SUGGEST_TRIGGERS.contains(&cand) || canonical_emotion_bucket(cand).is_some()
+    };
+
+    let words_raw: Vec<&str> = norm.split_whitespace().collect();
+    if words_raw.is_empty() {
+        return None;
+    }
+    // Keep up to the last 6 words (Zalo PC checks trailing window on sentences).
+    let tail_raw: Vec<String> = words_raw
+        .iter()
+        .rev()
+        .take(6)
+        .rev()
+        .map(|w| {
+            w.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '.' | ',' | '!' | '?' | ';' | ':' | '"' | '\'' | '(' | ')' | '[' | ']' | '~'
+                )
+            })
+            .to_string()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if tail_raw.is_empty() {
+        return None;
+    }
+    let tail_folded: Vec<String> = tail_raw
+        .iter()
+        .map(|w| strip_vietnamese_diacritics(w))
+        .collect();
+
+    let n = tail_raw.len();
+    // 1. Prefer trailing suffix matches (longest first, matching Zalo PC's `getSuggestionFromSentences`).
+    for start in 0..n {
+        let accented = tail_raw[start..n].join(" ");
+        if is_known(&accented) {
+            return Some(accented);
+        }
+        let folded = tail_folded[start..n].join(" ");
+        if is_known(&folded) {
+            return Some(folded);
+        }
+    }
+    // 2. If trailing words are politeness particles ("nhé", "nha", "ạ", "anh", "em", "ơi"),
+    // scan longest interior sub-phrases from right to left (e.g., "cảm ơn anh nhé" -> "cảm ơn").
+    if n >= 2 {
+        for win in (1..n).rev() {
+            for start in (0..=(n - win)).rev() {
+                let accented = tail_raw[start..start + win].join(" ");
+                if is_known(&accented) {
+                    return Some(accented);
+                }
+                let folded = tail_folded[start..start + win].join(" ");
+                if is_known(&folded) {
+                    return Some(folded);
+                }
+            }
+        }
+    }
+    None
+}
+
 struct SuggestEndpointRequest<'a> {
     endpoint_path: &'a str,
     endpoint_label: &'a str,
     timeout: Duration,
     category: &'a str,
     kw_len: usize,
+    parse_gifs: bool,
 }
 
 async fn call_sticker_suggest_endpoint(
@@ -753,7 +1101,7 @@ async fn call_sticker_suggest_endpoint(
     hosts: &[String],
     params: &str,
     req: SuggestEndpointRequest<'_>,
-) -> Result<Vec<StickerItem>> {
+) -> Result<(Vec<StickerItem>, Vec<GifItem>)> {
     let common = session.common_params();
     let clean_path = req.endpoint_path.trim_start_matches('/');
     let mut last_err: Option<anyhow::Error> = None;
@@ -792,7 +1140,12 @@ async fn call_sticker_suggest_endpoint(
                     }
                     record_healthy_sticker_host(base);
                     let items = parse_sticker_response_items(&dec, req.category);
-                    return Ok(items);
+                    let gifs = if req.parse_gifs {
+                        parse_gif_response_items(&dec, req.category)
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok((items, gifs));
                 }
                 Err(err) => {
                     if is_expired_err(&err) {
@@ -822,9 +1175,12 @@ async fn call_sticker_suggest_endpoint(
     }))
 }
 
-async fn fetch_sticker_suggest_result(
+/// Full-catalog sticker search (`GET /api/message/sticker/search`, `11747`) matching Zalo PC 26.11.12
+/// `searchSticker(keyword, limit = 40, srcType = 0)` — returns up to 40 diverse stickers across packs.
+async fn fetch_sticker_search_result(
     session: &Session,
     keyword: &str,
+    limit: usize,
     category: &str,
     hydrate_limit: usize,
 ) -> Result<Vec<StickerItem>> {
@@ -833,9 +1189,46 @@ async fn fetch_sticker_suggest_result(
         anyhow::bail!("Chưa có địa chỉ máy chủ sticker");
     }
     let kw_len = keyword.chars().count();
+    let (primary_timeout, _, _, _) = sticker_suggest_timeouts(session.relay.enabled);
+    let safe_limit = limit.clamp(10, 40);
+    let body = obj(&[
+        ("keyword", json!(keyword)),
+        ("limit", json!(safe_limit)),
+        ("srcType", json!(0)),
+        ("imei", json!(session.imei)),
+    ]);
+    let params = session.encoded_params(&body)?;
+    let (items, _) = call_sticker_suggest_endpoint(
+        session,
+        &hosts,
+        &params,
+        SuggestEndpointRequest {
+            endpoint_path: "api/message/sticker/search",
+            endpoint_label: "search",
+            timeout: primary_timeout,
+            category,
+            kw_len,
+            parse_gifs: false,
+        },
+    )
+    .await?;
+    Ok(hydrate_missing_sticker_details(session, items, hydrate_limit).await)
+}
+
+async fn fetch_sticker_suggest_bundle(
+    session: &Session,
+    keyword: &str,
+    category: &str,
+    hydrate_limit: usize,
+) -> Result<(Vec<StickerItem>, Vec<GifItem>)> {
+    let hosts = sticker_suggest_hosts(session);
+    if hosts.is_empty() {
+        anyhow::bail!("Chưa có địa chỉ máy chủ sticker");
+    }
+    let kw_len = keyword.chars().count();
     let (primary_timeout, legacy_timeout, _, _) = sticker_suggest_timeouts(session.relay.enabled);
 
-    // Primary endpoint: modern Zalo Web/PC sticker suggest endpoint (`/suggest/stickers`)
+    // Primary endpoint: modern Zalo Web/PC sticker suggest endpoint (`/suggest/stickers`, `11741`)
     let primary_body = obj(&[
         ("keyword", json!(keyword)),
         ("gif", json!(1)),
@@ -853,17 +1246,18 @@ async fn fetch_sticker_suggest_result(
             timeout: primary_timeout,
             category,
             kw_len,
+            parse_gifs: true,
         },
     )
     .await
     {
-        Ok(items) if !items.is_empty() => {
-            return Ok(hydrate_missing_sticker_details(session, items, hydrate_limit).await);
+        Ok((items, gifs)) if !items.is_empty() => {
+            let hydrated = hydrate_missing_sticker_details(session, items, hydrate_limit).await;
+            Ok((hydrated, gifs))
         }
-        Ok(_empty) => {
-            // Primary answered cleanly (`error_code == 0`) with 0 items — try legacy `/suggest`
-            // on the now-preferred healthy host, but treat a transient legacy failure as empty
-            // since primary already proved connectivity and clean empty response.
+        Ok((_empty, gifs)) => {
+            // Primary answered cleanly (`error_code == 0`) with 0 stickers — try legacy `/suggest`
+            // on the now-preferred healthy host, preserving any `sugg_gif` returned by primary.
             let legacy_body = obj(&[("keyword", json!(keyword)), ("imei", json!(session.imei))]);
             if let Ok(legacy_params) = session.encoded_params(&legacy_body) {
                 let ordered_hosts = sticker_suggest_hosts(session);
@@ -877,20 +1271,21 @@ async fn fetch_sticker_suggest_result(
                         timeout: legacy_timeout,
                         category,
                         kw_len,
+                        parse_gifs: false,
                     },
                 )
                 .await
                 {
-                    Ok(items) if !items.is_empty() => {
-                        return Ok(
-                            hydrate_missing_sticker_details(session, items, hydrate_limit).await,
-                        );
+                    Ok((items, _)) if !items.is_empty() => {
+                        let hydrated =
+                            hydrate_missing_sticker_details(session, items, hydrate_limit).await;
+                        return Ok((hydrated, gifs));
                     }
                     Err(e) if is_expired_err(&e) => return Err(e),
                     _ => {}
                 }
             }
-            Ok(Vec::new())
+            Ok((Vec::new(), gifs))
         }
         Err(err) => {
             if is_expired_err(&err) || !should_try_legacy_after_primary_failure(&err) {
@@ -898,7 +1293,7 @@ async fn fetch_sticker_suggest_result(
             }
             let legacy_body = obj(&[("keyword", json!(keyword)), ("imei", json!(session.imei))]);
             let legacy_params = session.encoded_params(&legacy_body)?;
-            let items = call_sticker_suggest_endpoint(
+            let (items, _) = call_sticker_suggest_endpoint(
                 session,
                 &hosts,
                 &legacy_params,
@@ -908,10 +1303,56 @@ async fn fetch_sticker_suggest_result(
                     timeout: legacy_timeout,
                     category,
                     kw_len,
+                    parse_gifs: false,
                 },
             )
             .await?;
-            Ok(hydrate_missing_sticker_details(session, items, hydrate_limit).await)
+            let hydrated = hydrate_missing_sticker_details(session, items, hydrate_limit).await;
+            Ok((hydrated, Vec::new()))
+        }
+    }
+}
+
+async fn fetch_sticker_suggest_result(
+    session: &Session,
+    keyword: &str,
+    category: &str,
+    hydrate_limit: usize,
+) -> Result<Vec<StickerItem>> {
+    let (items, _) =
+        fetch_sticker_suggest_bundle(session, keyword, category, hydrate_limit).await?;
+    Ok(items)
+}
+
+fn merge_unique_stickers(
+    dest: &mut Vec<StickerItem>,
+    seen: &mut std::collections::HashSet<u64>,
+    incoming: Vec<StickerItem>,
+    cap: usize,
+) {
+    for item in incoming {
+        if dest.len() >= cap {
+            break;
+        }
+        if item.id > 0 && seen.insert(item.id) {
+            dest.push(item);
+        }
+    }
+}
+
+fn merge_unique_gifs(
+    dest: &mut Vec<GifItem>,
+    seen: &mut std::collections::HashSet<String>,
+    incoming: Vec<GifItem>,
+    cap: usize,
+) {
+    for g in incoming {
+        if dest.len() >= cap {
+            break;
+        }
+        let key = g.url.to_ascii_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            dest.push(g);
         }
     }
 }
@@ -946,7 +1387,7 @@ pub async fn list_stickers_with_buckets(
             let sem_c = Arc::clone(&sem);
             set.spawn(async move {
                 let _permit = sem_c.acquire_owned().await.ok();
-                let res = fetch_sticker_suggest_result(&sess_c, &kw_s, "Gợi ý", 4).await;
+                let res = fetch_sticker_suggest_result(&sess_c, &kw_s, "Gợi ý", 6).await;
                 (kw_s, res)
             });
         }
@@ -985,50 +1426,195 @@ pub async fn search_stickers(session: &Session, keyword: &str) -> Result<Vec<Sti
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
-    let primary = fetch_sticker_suggest_result(session, trimmed, "Tìm kiếm", 12).await?;
-    if !primary.is_empty() {
-        return Ok(primary);
-    }
-    for fallback in canonical_sticker_fallback_keywords(trimmed).into_iter().take(2) {
-        let items = fetch_sticker_suggest_result(session, &fallback, "Tìm kiếm", 12).await?;
-        if !items.is_empty() {
-            return Ok(items);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // 1. Primary full-catalog search (`/api/message/sticker/search`, `11747`, limit 40)
+    match fetch_sticker_search_result(session, trimmed, 40, "Tìm kiếm", 24).await {
+        Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, 40),
+        Err(err) if is_expired_err(&err) => return Err(err),
+        Err(search_err) => {
+            // Fall back to `/suggest/stickers` if `/sticker/search` is rejected/fails
+            match fetch_sticker_suggest_result(session, trimmed, "Tìm kiếm", 20).await {
+                Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, 40),
+                Err(_) => return Err(search_err),
+            }
         }
     }
-    Ok(Vec::new())
+
+    // 2. Supplement with `/suggest/stickers` when search returned fewer than 16 stickers
+    if out.len() < 16 {
+        if let Ok(items) = fetch_sticker_suggest_result(session, trimmed, "Tìm kiếm", 16).await {
+            merge_unique_stickers(&mut out, &mut seen, items, 40);
+        }
+    }
+
+    // 3. Merge canonical synonym results when still thin (< 12)
+    if out.len() < 12 {
+        for fallback in canonical_sticker_fallback_keywords(trimmed).into_iter().take(2) {
+            if let Ok(items) =
+                fetch_sticker_search_result(session, &fallback, 32, "Tìm kiếm", 16).await
+            {
+                merge_unique_stickers(&mut out, &mut seen, items, 40);
+            }
+            if out.len() < 12 {
+                if let Ok(items) =
+                    fetch_sticker_suggest_result(session, &fallback, "Tìm kiếm", 12).await
+                {
+                    merge_unique_stickers(&mut out, &mut seen, items, 40);
+                }
+            }
+            if out.len() >= 18 {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Rich real-time sticker + GIF suggestion query while typing in the composer.
+///
+/// Combines:
+/// 1. Zalo PC sliding-window keyword extraction (`suggest/keywords` dictionary + built-in triggers)
+/// 2. `/api/message/sticker/suggest/stickers` (`11741`) returning both `sugg_sticker` and `sugg_gif`
+/// 3. `/api/message/sticker/search` (`11747`, limit 40) supplementation when `/suggest/stickers` is sparse
+/// 4. Canonical synonym merging when results remain thin (< 10)
+///
+/// Still distinguishes genuine empty server responses (`Ok(empty)`) from network/timeout/Relay
+/// failures (`Err(...)`) so callers never poison negative caches.
+pub async fn suggest_stickers_rich(
+    session: &Session,
+    keyword: &str,
+    limit: usize,
+    known_keywords: Option<&std::collections::HashSet<String>>,
+) -> Result<StickerSuggestBundle> {
+    let trimmed = keyword.trim();
+    let max_items = limit.clamp(1, 40);
+    let max_gifs = 8usize;
+    if trimmed.is_empty() || trimmed.chars().count() > 64 {
+        return Ok(StickerSuggestBundle::default());
+    }
+    if !session.is_authenticated() {
+        anyhow::bail!("Chưa đăng nhập");
+    }
+
+    let matched_kw = extract_matched_suggest_keyword(trimmed, known_keywords);
+    let word_count = trimmed.split_whitespace().count();
+    let effective_kw: String = match matched_kw.as_deref() {
+        Some(m) if word_count >= 3 || trimmed.chars().count() > 24 => m.to_string(),
+        _ => trimmed.to_string(),
+    };
+    let hydrate_limit = max_items.min(24);
+
+    let mut stickers: Vec<StickerItem> = Vec::new();
+    let mut seen_stickers: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut gifs: Vec<GifItem> = Vec::new();
+    let mut seen_gifs: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1. Primary `/suggest/stickers` (propagates network/timeout/expired errors immediately)
+    let (primary_stks, primary_gifs) =
+        fetch_sticker_suggest_bundle(session, &effective_kw, "Gợi ý", hydrate_limit).await?;
+    merge_unique_stickers(&mut stickers, &mut seen_stickers, primary_stks, max_items);
+    merge_unique_gifs(&mut gifs, &mut seen_gifs, primary_gifs, max_gifs);
+
+    // 2. If literal phrase had <= 2 words and returned sparse results, also try matched dictionary trigger
+    if stickers.len() < max_items.min(12) {
+        if let Some(ref m) = matched_kw {
+            if !m.eq_ignore_ascii_case(&effective_kw) {
+                match fetch_sticker_suggest_bundle(session, m, "Gợi ý", hydrate_limit).await {
+                    Ok((stks, gf)) => {
+                        merge_unique_stickers(&mut stickers, &mut seen_stickers, stks, max_items);
+                        merge_unique_gifs(&mut gifs, &mut seen_gifs, gf, max_gifs);
+                    }
+                    Err(e) if is_expired_err(&e) => return Err(e),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    // 3. Supplement with full-catalog `/api/message/sticker/search` (`11747`) whenever sparse
+    let search_target = max_items.min(18);
+    if stickers.len() < search_target {
+        let search_kw = matched_kw.as_deref().unwrap_or(&effective_kw);
+        let remaining_hydrate = hydrate_limit.saturating_sub(stickers.len()).max(8);
+        match fetch_sticker_search_result(
+            session,
+            search_kw,
+            max_items.clamp(24, 40),
+            "Gợi ý",
+            remaining_hydrate,
+        )
+        .await
+        {
+            Ok(extra) => merge_unique_stickers(&mut stickers, &mut seen_stickers, extra, max_items),
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(_) => {}
+        }
+    }
+
+    // 4. Merge canonical synonyms when results are still thin (< 10) instead of only when == 0
+    if stickers.len() < max_items.min(10) {
+        let fallback_source = matched_kw.as_deref().unwrap_or(&effective_kw);
+        for fallback in canonical_sticker_fallback_keywords(fallback_source)
+            .into_iter()
+            .take(2)
+        {
+            if fallback.eq_ignore_ascii_case(&effective_kw) {
+                continue;
+            }
+            let remaining_hydrate = hydrate_limit.saturating_sub(stickers.len()).max(6);
+            match fetch_sticker_suggest_bundle(session, &fallback, "Gợi ý", remaining_hydrate).await
+            {
+                Ok((stks, gf)) => {
+                    merge_unique_stickers(&mut stickers, &mut seen_stickers, stks, max_items);
+                    merge_unique_gifs(&mut gifs, &mut seen_gifs, gf, max_gifs);
+                }
+                Err(e) if is_expired_err(&e) => return Err(e),
+                Err(e) if stickers.is_empty() && gifs.is_empty() => return Err(e),
+                Err(_) => {}
+            }
+            if stickers.len() < max_items.min(14) {
+                match fetch_sticker_search_result(
+                    session,
+                    &fallback,
+                    max_items.clamp(24, 40),
+                    "Gợi ý",
+                    8,
+                )
+                .await
+                {
+                    Ok(extra) => {
+                        merge_unique_stickers(&mut stickers, &mut seen_stickers, extra, max_items)
+                    }
+                    Err(e) if is_expired_err(&e) => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            if stickers.len() >= max_items.min(16) {
+                break;
+            }
+        }
+    }
+
+    stickers.truncate(max_items);
+    gifs.truncate(max_gifs);
+    Ok(StickerSuggestBundle {
+        stickers,
+        gifs,
+        matched_keyword: matched_kw,
+    })
 }
 
 /// Fast real-time sticker suggestion query while typing in the composer.
-///
-/// Distinguishes genuine empty server responses (`Ok(vec![])`) from transient
-/// network/timeout/Relay/protocol failures (`Err(...)`) so callers never poison
-/// negative caches when the user's network hiccups.
 pub async fn suggest_stickers(
     session: &Session,
     keyword: &str,
     limit: usize,
 ) -> Result<Vec<StickerItem>> {
-    let trimmed = keyword.trim();
-    let max_items = limit.clamp(1, 24);
-    if trimmed.is_empty() || trimmed.chars().count() > 32 {
-        return Ok(Vec::new());
-    }
-    if !session.is_authenticated() {
-        anyhow::bail!("Chưa đăng nhập");
-    }
-    let mut items =
-        fetch_sticker_suggest_result(session, trimmed, "Gợi ý", max_items.min(12)).await?;
-    if items.is_empty() {
-        for fallback in canonical_sticker_fallback_keywords(trimmed).into_iter().take(2) {
-            items =
-                fetch_sticker_suggest_result(session, &fallback, "Gợi ý", max_items.min(12)).await?;
-            if !items.is_empty() {
-                break;
-            }
-        }
-    }
-    items.truncate(max_items);
-    Ok(items)
+    Ok(suggest_stickers_rich(session, keyword, limit, None)
+        .await?
+        .stickers)
 }
 
 pub async fn send_sticker(
@@ -8450,6 +9036,68 @@ mod tests {
         assert_eq!(hit.cate_id, 4201);
         assert_eq!(hit.total_frames, 6);
         assert_eq!(hit.sticker_sprite_url, sample.sticker_sprite_url);
+    }
+
+    #[test]
+    fn sticker_keywords_parser_and_sentence_extractor_match_zalo_pc() {
+        let payload = json!({
+            "error_code": 0,
+            "data": {
+                "keywords": ["chúc ngủ ngon", "đi nhậu", "Cảm Ơn", "cảm ơn"],
+                "word_search": {
+                    "trà sữa": 1,
+                    "tăng ca": 1
+                }
+            }
+        });
+        let parsed = parse_sticker_suggest_keywords(&payload);
+        assert!(parsed.contains(&"chúc ngủ ngon".to_string()));
+        assert!(parsed.contains(&"đi nhậu".to_string()));
+        assert!(parsed.contains(&"cảm ơn".to_string()));
+        assert!(parsed.contains(&"trà sữa".to_string()));
+        assert!(parsed.contains(&"tăng ca".to_string()));
+
+        let dict: std::collections::HashSet<String> = parsed.into_iter().collect();
+        // Trailing sentence match with Vietnamese particles
+        assert_eq!(
+            extract_matched_suggest_keyword("ok anh nhé cảm ơn nhiều ạ", Some(&dict)).as_deref(),
+            Some("cảm ơn")
+        );
+        // Multi-word dictionary phrase beats shorter word
+        assert_eq!(
+            extract_matched_suggest_keyword("tối nay chúc ngủ ngon", Some(&dict)).as_deref(),
+            Some("chúc ngủ ngon")
+        );
+        // Custom dictionary word
+        assert_eq!(
+            extract_matched_suggest_keyword("chiều nay uống trà sữa nha", Some(&dict)).as_deref(),
+            Some("trà sữa")
+        );
+        // Built-in Korean trigger without dictionary
+        assert_eq!(
+            extract_matched_suggest_keyword("오늘 정말 감사합니다!", None).as_deref(),
+            Some("감사합니다")
+        );
+        // Ordinary business text returns None
+        assert_eq!(
+            extract_matched_suggest_keyword("gửi anh file báo cáo quý 3", Some(&dict)),
+            None
+        );
+
+        // searchData wrapper from /api/message/sticker/search (11747)
+        let search_resp = json!({
+            "error_code": 0,
+            "data": {
+                "searchData": [
+                    { "sticker_id": 50001, "cate_id": 990 },
+                    { "sticker_id": 50002, "cate_id": 991 }
+                ]
+            }
+        });
+        let items = parse_sticker_response_items(&search_resp, "Tìm kiếm");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, 50001);
+        assert_eq!(items[1].cate_id, 991);
     }
 
     #[test]

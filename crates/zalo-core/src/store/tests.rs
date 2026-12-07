@@ -13206,23 +13206,34 @@ fn sticker_suggest_index_persists_dedups_and_evicts_lru() {
     store
         .upsert_cached_sticker_suggest_entries(&[
             ("  Cảm   Ơn ".into(), vec![make_stk(10), make_stk(10), make_stk(11)]),
-            ("thanks".into(), (1..=20).map(make_stk).collect()),
+            ("thanks".into(), (1..=30).map(make_stk).collect()),
         ])
         .unwrap();
 
     let loaded = store.get_cached_sticker_suggest_index().unwrap();
     assert_eq!(loaded.get("cảm ơn").map(|v| v.len()), Some(2));
-    assert_eq!(loaded.get("thanks").map(|v| v.len()), Some(12));
+    assert_eq!(loaded.get("thanks").map(|v| v.len()), Some(24));
 
-    // Insert 70 distinct keys to verify cap at 64 keywords (LRU eviction).
-    let bulk: Vec<(String, Vec<crate::chat::messaging::StickerItem>)> = (0..70)
+    // Insert 85 distinct keys to verify cap at 80 keywords (LRU eviction).
+    let bulk: Vec<(String, Vec<crate::chat::messaging::StickerItem>)> = (0..85)
         .map(|i| (format!("kw_{i:02}"), vec![make_stk(500 + i)]))
         .collect();
     store.upsert_cached_sticker_suggest_entries(&bulk).unwrap();
     let after_bulk = store.get_cached_sticker_suggest_index().unwrap();
-    assert_eq!(after_bulk.len(), 64);
-    assert!(after_bulk.contains_key("kw_69"));
+    assert_eq!(after_bulk.len(), 80);
+    assert!(after_bulk.contains_key("kw_84"));
     assert!(!after_bulk.contains_key("cảm ơn"));
+
+    // Persisted suggest keyword dictionary roundtrip
+    store
+        .set_cached_sticker_keywords(
+            1_780_000_000_000,
+            &["  Cảm  Ơn ".into(), "cảm ơn".into(), "trà sữa".into()],
+        )
+        .unwrap();
+    let (ts, kws) = store.get_cached_sticker_keywords().unwrap();
+    assert_eq!(ts, 1_780_000_000_000);
+    assert_eq!(kws, vec!["cảm ơn".to_string(), "trà sữa".to_string()]);
 
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);

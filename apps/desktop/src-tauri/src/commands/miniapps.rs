@@ -247,6 +247,13 @@ pub struct MiniAppComposerInsertEvent {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct MiniAppJumpToMessageEvent {
+    pub app_id: String,
+    pub thread_id: Option<String>,
+    pub msg_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct MiniAppChatPostSummaryEvent {
     pub request_id: String,
     pub app_id: String,
@@ -2171,6 +2178,47 @@ pub(crate) async fn miniapp_rpc(
             Ok(MiniAppRpcResponseDto::ok(Value::Array(out)))
         }
 
+        "messages.jumpTo" | "messages:jumpTo" => {
+            if let Err(resp) = check_rpc_permission(
+                &session,
+                MiniAppPermission::ThreadContext,
+                &state.store,
+                active_tid.as_deref(),
+            )
+            .await
+            {
+                return Ok(resp);
+            }
+            let msg_id = params_val
+                .get("msgId")
+                .or_else(|| params_val.get("msg_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if msg_id.is_empty() || msg_id.len() > 128 {
+                return Ok(MiniAppRpcResponseDto::err(
+                    "INVALID_PARAMS",
+                    "Mã tin nhắn không hợp lệ.",
+                ));
+            }
+            if session.is_sandbox_preview {
+                return Ok(MiniAppRpcResponseDto::ok(json!({
+                    "jumped": false,
+                    "sandbox": true,
+                })));
+            }
+            let target_tid = session.group_id.clone().or(active_tid);
+            let _ = app.emit(
+                "miniapp://jump-to-message",
+                MiniAppJumpToMessageEvent {
+                    app_id: session.app_id.clone(),
+                    thread_id: target_tid,
+                    msg_id: msg_id.to_string(),
+                },
+            );
+            Ok(MiniAppRpcResponseDto::ok(json!({ "jumped": true })))
+        }
+
         "group.getInfo" | "group:getInfo" => {
             if let Err(resp) = check_rpc_permission(
                 &session,
@@ -3399,6 +3447,78 @@ async fn check_rpc_permission(
     }
 }
 
+fn sanitize_zalo_event_summary(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw
+        .replace(['\r', '\n', '\t'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("[TezaApp|", "(TezaApp|")
+        .replace("[TezaApp-Approve|", "(TezaApp-Approve|");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn build_auto_zalo_event_summary(
+    app_name: &str,
+    actor_name: &str,
+    op: GroupDbOperation,
+    payload: Option<&Value>,
+) -> Option<String> {
+    if op != GroupDbOperation::Put {
+        return None;
+    }
+    let obj = payload?.as_object()?;
+    let app_label = app_name.trim();
+    let prefix = if app_label.is_empty() {
+        "Mini App".to_string()
+    } else {
+        app_label.to_string()
+    };
+    let title = obj
+        .get("title")
+        .or_else(|| obj.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let body = obj
+        .get("content")
+        .or_else(|| obj.get("text"))
+        .or_else(|| obj.get("body"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let snippet = match (title, body) {
+        (Some(t), Some(b)) if b != t => format!("{t} — {b}"),
+        (Some(t), _) => t.to_string(),
+        (None, Some(b)) => b.to_string(),
+        (None, None) => return None,
+    };
+    let actor = actor_name.trim();
+    let composed = if actor.is_empty() {
+        format!("[{prefix}] {snippet}")
+    } else {
+        format!("[{prefix}] {actor}: {snippet}")
+    };
+    let clean = sanitize_zalo_event_summary(&composed, 240);
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
 async fn handle_group_db_rpc(
     app: &AppHandle,
     state: &State<'_, AppState>,
@@ -3704,10 +3824,26 @@ async fn handle_group_db_rpc(
                         payload: payload.clone(),
                     };
 
+                    let custom_summary = params
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| sanitize_zalo_event_summary(s, 280))
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            build_auto_zalo_event_summary(
+                                &session.manifest.name,
+                                &my_name,
+                                ev.op,
+                                payload.as_ref(),
+                            )
+                        });
+
                     let encoded = match encode_zalo_event_message(
                         &ev,
                         Some(&session.manifest.name),
-                        None,
+                        custom_summary.as_deref(),
                     ) {
                         Ok(m) => m,
                         Err(e) => {
@@ -5461,12 +5597,12 @@ mod tests {
     }
 
     #[test]
-    fn build_install_list_seeds_all_four_builtins_and_respects_enabled_override() {
+    fn build_install_list_seeds_all_five_builtins_and_respects_enabled_override() {
         let root = temp_dir("seed-builtins");
         let store = MessageStore::open(&root.join("history.db")).unwrap();
 
         let initial = build_install_list(&store).unwrap();
-        assert_eq!(initial.len(), 4);
+        assert_eq!(initial.len(), 5);
         assert!(initial.iter().all(|a| a.is_builtin && a.enabled));
 
         let (manifest, sha, raw_json) = find_builtin_seed(BUILTIN_ID_THREAD_NOTES).unwrap();
@@ -5485,7 +5621,7 @@ mod tests {
             .unwrap();
 
         let after = build_install_list(&store).unwrap();
-        assert_eq!(after.len(), 4);
+        assert_eq!(after.len(), 5);
         let tn = after
             .iter()
             .find(|a| a.app_id == BUILTIN_ID_THREAD_NOTES)
@@ -5973,5 +6109,37 @@ mod tests {
         assert!(!uninstall_miniapp_record_in_store(&store, BUILTIN_ID_THREAD_NOTES).unwrap());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_and_auto_zalo_event_summary_work_cleanly() {
+        let s = sanitize_zalo_event_summary("  Lịch   họp\ntuần 12 [TezaApp|v1|spoof]  ", 64);
+        assert_eq!(s, "Lịch họp tuần 12 (TezaApp|v1|spoof]");
+
+        let truncated = sanitize_zalo_event_summary("abcdefghij", 6);
+        assert_eq!(truncated, "abcde…");
+
+        let payload = json!({
+            "title": "Lịch họp tuần 12",
+            "content": "Thứ 2 lúc 8h30 tại phòng A"
+        });
+        let auto = build_auto_zalo_event_summary(
+            "Bảng tin Ghim",
+            "An",
+            GroupDbOperation::Put,
+            Some(&payload),
+        )
+        .expect("expected auto summary");
+        assert!(auto.contains("Bảng tin Ghim"));
+        assert!(auto.contains("Lịch họp tuần 12"));
+        assert!(auto.contains("Thứ 2 lúc 8h30"));
+
+        assert!(build_auto_zalo_event_summary(
+            "Bảng tin Ghim",
+            "An",
+            GroupDbOperation::Delete,
+            Some(&payload),
+        )
+        .is_none());
     }
 }
