@@ -4669,16 +4669,27 @@ impl MessageStore {
                 continue;
             }
 
-            let exists: bool = tx
+            // Two separate point-lookups so SQLite uses `PRIMARY KEY (thread_id, msg_id)`
+            // and `idx_messages_thread_cli_msg_id` directly instead of an `OR` scan.
+            let exists_by_msg_id: bool = tx
                 .prepare_cached(
-                    "SELECT 1 FROM messages
-                     WHERE thread_id = ?1
-                       AND (msg_id = ?2 OR (?3 != '' AND cli_msg_id = ?3))
-                     LIMIT 1",
+                    "SELECT 1 FROM messages WHERE thread_id = ?1 AND msg_id = ?2 LIMIT 1",
                 )?
-                .query_row(params![tid, mid, cli_msg_id], |_| Ok(true))
+                .query_row(params![tid, mid], |_| Ok(true))
                 .optional()?
                 .unwrap_or(false);
+            let exists = if exists_by_msg_id {
+                true
+            } else if !cli_msg_id.is_empty() {
+                tx.prepare_cached(
+                    "SELECT 1 FROM messages WHERE thread_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
+                )?
+                .query_row(params![tid, cli_msg_id], |_| Ok(true))
+                .optional()?
+                .unwrap_or(false)
+            } else {
+                false
+            };
             if exists {
                 stats.skipped_messages += 1;
                 continue;

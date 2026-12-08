@@ -1737,6 +1737,8 @@ export interface PhoneSyncStatusDto {
   error_message: string | null;
   has_temp_key: boolean;
   last_sync_ts: number | null;
+  started_at_ms?: number | null;
+  elapsed_ms?: number | null;
 }
 
 export interface PhoneSyncStartOptionsDto {

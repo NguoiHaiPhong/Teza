@@ -996,6 +996,19 @@ fn unwrap_data_str(mut v: Value) -> Value {
             }
         }
     }
+    // Also unwrap one nested level (`data.data` stringified JSON, e.g. encrypt=0 inner envelopes).
+    if let Some(inner_obj) = v.get_mut("data").and_then(Value::as_object_mut) {
+        if let Some(nested_str) = inner_obj.get("data").and_then(Value::as_str) {
+            let trimmed = nested_str.trim();
+            if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    inner_obj.insert("data".to_string(), parsed);
+                }
+            }
+        }
+    }
     v
 }
 
@@ -1049,7 +1062,14 @@ fn is_sync2_ack_cmd(cmd: u16) -> bool {
 }
 
 fn extract_ws_req_id(v: &Value) -> Option<String> {
-    for ptr in ["/reqId", "/data/reqId", "/req_id", "/data/req_id"] {
+    for ptr in [
+        "/reqId",
+        "/data/reqId",
+        "/data/data/reqId",
+        "/req_id",
+        "/data/req_id",
+        "/data/data/req_id",
+    ] {
         match v.pointer(ptr) {
             Some(Value::String(s)) if !s.trim().is_empty() => return Some(s.trim().to_string()),
             Some(Value::Number(n)) => return Some(n.to_string()),
@@ -1059,21 +1079,59 @@ fn extract_ws_req_id(v: &Value) -> Option<String> {
     None
 }
 
+/// For `encrypt == 0` Sync2 ACKs, Zalo wraps the inner JSON envelope `{ error_code, error_message, data: { reqId } }`
+/// inside the outer `{ error_code: 0, encrypt: 0, data: "<inner>" }`. Promote the inner envelope so callers
+/// always see the real inner `error_code` and `reqId` (matching Zalo PC `0/DH._onRawData`).
+fn normalize_sync2_ack_payload(payload: &Value) -> Value {
+    let outer_ok = payload
+        .get("error_code")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+        .unwrap_or(0)
+        == 0;
+    if outer_ok {
+        if let Some(inner) = payload.get("data").filter(|v| v.is_object()) {
+            let has_inner_envelope = inner.get("error_code").is_some()
+                || inner.get("errorCode").is_some()
+                || inner.get("err").is_some()
+                || inner.pointer("/data/reqId").is_some();
+            if has_inner_envelope {
+                return inner.clone();
+            }
+        }
+    }
+    payload.clone()
+}
+
+fn frame_cmd_from_bytes(frame: &[u8]) -> u16 {
+    if frame.len() >= 3 {
+        u16::from_le_bytes([frame[1], frame[2]])
+    } else {
+        0
+    }
+}
+
 fn deliver_pending_ack(
-    pending_acks: &mut HashMap<String, tokio::sync::oneshot::Sender<Result<Value>>>,
+    pending_acks: &mut HashMap<String, (u16, tokio::sync::oneshot::Sender<Result<Value>>)>,
+    cmd: u16,
     payload: &Value,
 ) {
-    if let Some(rid) = extract_ws_req_id(payload) {
-        if let Some(ack_tx) = pending_acks.remove(&rid) {
-            let _ = ack_tx.send(Ok(payload.clone()));
+    let normalized = normalize_sync2_ack_payload(payload);
+    if let Some(rid) = extract_ws_req_id(&normalized).or_else(|| extract_ws_req_id(payload)) {
+        if let Some((_, ack_tx)) = pending_acks.remove(&rid) {
+            let _ = ack_tx.send(Ok(normalized));
             return;
         }
     }
-    if pending_acks.len() == 1 {
-        if let Some(only_key) = pending_acks.keys().next().cloned() {
-            if let Some(ack_tx) = pending_acks.remove(&only_key) {
-                let _ = ack_tx.send(Ok(payload.clone()));
-            }
+    // Only fall back to single-waiter delivery when exactly one waiter is registered for the SAME `cmd`
+    // (prevents a fire-and-forget `cmd 591` dispose ACK from resolving a pending `cmd 590` request).
+    let matching_keys: Vec<String> = pending_acks
+        .iter()
+        .filter(|(_, (pending_cmd, _))| *pending_cmd == cmd)
+        .map(|(k, _)| k.clone())
+        .collect();
+    if matching_keys.len() == 1 {
+        if let Some((_, ack_tx)) = pending_acks.remove(&matching_keys[0]) {
+            let _ = ack_tx.send(Ok(normalized));
         }
     }
 }
@@ -1108,7 +1166,7 @@ where
     let mut req_id = 0u64;
     let mut pull_pages: std::collections::HashMap<(u16, u8), (String, usize)> =
         std::collections::HashMap::new();
-    let mut pending_acks: HashMap<String, tokio::sync::oneshot::Sender<Result<Value>>> =
+    let mut pending_acks: HashMap<String, (u16, tokio::sync::oneshot::Sender<Result<Value>>)> =
         HashMap::new();
     let connected_at = tokio::time::Instant::now();
     let mut last_rx_at = connected_at;
@@ -1129,8 +1187,9 @@ where
             maybe_cmd = cmd_rx.recv(), if authed && cmd_rx_open => {
                 match maybe_cmd {
                     Some(outbound) => {
+                        let out_cmd = frame_cmd_from_bytes(&outbound.frame);
                         if let (Some(rid), Some(ack_tx)) = (outbound.req_id, outbound.ack_tx) {
-                            pending_acks.insert(rid, ack_tx);
+                            pending_acks.insert(rid, (out_cmd, ack_tx));
                         }
                         if let Err(err) = send_ws_with_timeout(
                             &mut ws,
@@ -1139,7 +1198,7 @@ where
                         )
                         .await
                         {
-                            for (_, ack_tx) in pending_acks.drain() {
+                            for (_, (_, ack_tx)) in pending_acks.drain() {
                                 let _ = ack_tx.send(Err(anyhow!("Lỗi gửi khung WebSocket: {err}")));
                             }
                             return Err(err);
@@ -1342,13 +1401,12 @@ where
                             unwrap_data_str(envelope.clone())
                         };
                         if let Some(obj) = ack_val.as_object_mut() {
-                            obj.entry("error_code".to_string())
-                                .or_insert_with(|| Value::from(outer_code));
+                            obj.insert("error_code".to_string(), Value::from(outer_code));
                             if let Some(msg) = envelope.get("error_message").cloned() {
                                 obj.entry("error_message".to_string()).or_insert(msg);
                             }
                         }
-                        deliver_pending_ack(&mut pending_acks, &ack_val);
+                        deliver_pending_ack(&mut pending_acks, cmd, &ack_val);
                         continue;
                     }
                     eprintln!(
@@ -1388,7 +1446,7 @@ where
                 let payload = unwrap_data_str(raw_payload);
 
                 if is_sync2_ack_cmd(cmd) {
-                    deliver_pending_ack(&mut pending_acks, &payload);
+                    deliver_pending_ack(&mut pending_acks, cmd, &payload);
                 }
 
                 if tx.is_closed() {
@@ -2598,5 +2656,42 @@ mod tests {
         assert!(overflow2);
         assert_eq!(updates2.len(), 1);
         assert_eq!(cursors["511_0"].last_id, json!(5200));
+    }
+
+    #[test]
+    fn sync2_ack_normalization_and_cmd_scoped_delivery_preserve_inner_errors() {
+        // 1. Two-level stringified JSON `data` unwraps cleanly (encrypt=0 inner envelope)
+        let raw = json!({
+            "error_code": 0,
+            "encrypt": 0,
+            "data": "{\"error_code\":211,\"error_message\":\"Mobile not support\",\"data\":\"{\\\"reqId\\\":\\\"req_100001\\\"}\"}"
+        });
+        let unwrapped = unwrap_data_str(raw);
+        let normalized = normalize_sync2_ack_payload(&unwrapped);
+        assert_eq!(normalized.get("error_code").and_then(Value::as_i64), Some(211));
+        assert_eq!(
+            extract_ws_req_id(&normalized).as_deref(),
+            Some("req_100001")
+        );
+
+        // 2. A fire-and-forget cmd 591 (dispose) ACK must NEVER resolve a pending cmd 590 (request)
+        let mut pending: HashMap<String, (u16, tokio::sync::oneshot::Sender<Result<Value>>)> =
+            HashMap::new();
+        let (tx_req, mut rx_req) = tokio::sync::oneshot::channel();
+        pending.insert("req_100001".to_string(), (CMD_SYNC2_REQUEST, tx_req));
+
+        let dispose_ack = json!({ "error_code": 0, "data": { "reqId": "req_999999" } });
+        deliver_pending_ack(&mut pending, CMD_SYNC2_ACK_DELETE, &dispose_ack);
+        assert!(
+            pending.contains_key("req_100001"),
+            "cmd 591 ACK must not consume pending cmd 590 waiter"
+        );
+        assert!(rx_req.try_recv().is_err());
+
+        // 3. Matching cmd 590 ACK with inner 211 resolves the waiter with real error_code=211
+        deliver_pending_ack(&mut pending, CMD_SYNC2_REQUEST, &unwrapped);
+        assert!(pending.is_empty());
+        let delivered = rx_req.try_recv().unwrap().unwrap();
+        assert_eq!(delivered.get("error_code").and_then(Value::as_i64), Some(211));
     }
 }

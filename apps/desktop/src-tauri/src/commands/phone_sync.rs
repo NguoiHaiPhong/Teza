@@ -3,13 +3,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex, Semaphore};
 use tokio::task::JoinHandle;
 
 use zalo_core::chat::parser::normalize_ts_ms;
@@ -40,14 +40,33 @@ const TEMP_KEY_TTL_MS: i64 = 10 * 60 * 1000;
 const SYNC2_MESSAGE_PARTITIONS_PER_SESSION: usize = 30;
 /// First high-priority batch size so recent chats appear rapidly.
 const SYNC2_FIRST_PRIORITY_PARTITIONS: usize = 10;
-/// Maximum messages persisted per SQLite transaction chunk so live chat locks stay tiny.
-const SYNC2_SQLITE_CHUNK_SIZE: usize = 500;
-/// Maximum wait for phone user confirmation (`WaitingConfirm`) in seconds.
-const SYNC2_CONFIRM_TIMEOUT_SECS: u64 = 180;
-/// Idle threshold before sending `cmd 592` mobile wake-up ping.
+/// Maximum messages persisted per SQLite transaction chunk (matches 1 full Sync V2 batch of 2,000 msgs).
+const SYNC2_SQLITE_CHUNK_SIZE: usize = 2000;
+/// Maximum concurrent HTTPS batch downloads per Sync V2 session (Zalo PC uses 2; 4 keeps pipe saturated).
+const SYNC2_MAX_CONCURRENT_DOWNLOADS: usize = 4;
+/// Bounded channel capacity between download/decrypt stage and background SQLite/UID import worker.
+const SYNC2_IMPORT_CHANNEL_CAPACITY: usize = 8;
+/// Maximum wait for phone user confirmation in seconds (10 minutes, matching Zalo PC `confirmTimeout = 600_000` ms).
+const SYNC2_CONFIRM_TIMEOUT_SECS: u64 = 600;
+/// Schedule (seconds from session start) to send `cmd 592` wake-up nudges if mobile hasn't answered yet.
+const SYNC2_CONFIRM_WAKEUP_SCHEDULE_SECS: &[u64] = &[20, 60, 120];
+/// Idle threshold before sending `cmd 592` mobile wake-up ping during transfer.
 const SYNC2_IDLE_WAKEUP_SECS: u64 = 30;
 /// Hard inactivity timeout during active batch transfer.
 const SYNC2_TRANSFER_IDLE_TIMEOUT_SECS: u64 = 120;
+
+/// Monotonic `reqId` sequence matching Zalo PC `XS0q.genNextReqId()` (`"req_<n>"`),
+/// offset well above offline-queue pull IDs (`req_0..req_100`).
+static SYNC2_REQ_SEQ: AtomicU64 = AtomicU64::new(100_000);
+
+fn next_sync2_req_id() -> String {
+    format!("req_{}", SYNC2_REQ_SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+fn short_sync_id(sync_id: &str) -> &str {
+    let end = sync_id.len().min(8);
+    &sync_id[..end]
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum Sync2WsEvent {
@@ -84,6 +103,10 @@ pub struct PhoneSyncStatusDto {
     pub error_message: Option<String>,
     pub has_temp_key: bool,
     pub last_sync_ts: Option<i64>,
+    #[serde(default)]
+    pub started_at_ms: Option<i64>,
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
 }
 
 impl Default for PhoneSyncStatusDto {
@@ -99,6 +122,8 @@ impl Default for PhoneSyncStatusDto {
             error_message: None,
             has_temp_key: false,
             last_sync_ts: None,
+            started_at_ms: None,
+            elapsed_ms: None,
         }
     }
 }
@@ -182,7 +207,7 @@ impl PhoneSyncRuntime {
         }
         if let Some(sync_id) = self.active_sync_id.lock().await.take() {
             if let Some(cmd_tx) = ws_cmd {
-                let req_id = format!("s2_cancel_{}", chrono_now_ms());
+                let req_id = next_sync2_req_id();
                 let frame =
                     build_sync2_dispose_frame(&req_id, &sync_id, SYNC2_REASON_USER_CANCEL);
                 let _ = cmd_tx.send_fire_and_forget(frame);
@@ -238,20 +263,69 @@ where
 }
 
 fn send_dispose_best_effort(ws_cmd: &WsCommandSender, sync_id: &str, reason: i64) {
-    let req_id = format!("s2_disp_{}", chrono_now_ms());
+    let req_id = next_sync2_req_id();
     let frame = build_sync2_dispose_frame(&req_id, sync_id, reason);
     let _ = ws_cmd.send_fire_and_forget(frame);
 }
 
 fn extract_ack_error_code(ack: &serde_json::Value) -> i64 {
-    ack.get("error_code")
-        .or_else(|| ack.pointer("/data/error_code"))
-        .or_else(|| ack.pointer("/data/errorCode"))
-        .and_then(|v| {
+    // Check ALL candidate locations and return the FIRST non-zero code so an outer
+    // `"error_code": 0` envelope NEVER masks an inner non-zero error (e.g. `211`).
+    for ptr in [
+        "/error_code",
+        "/data/error_code",
+        "/data/errorCode",
+        "/data/err",
+        "/err",
+        "/code",
+        "/data/code",
+    ] {
+        if let Some(code) = ack.pointer(ptr).and_then(|v| {
             v.as_i64()
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-        })
-        .unwrap_or(0)
+        }) {
+            if code != 0 {
+                return code;
+            }
+        }
+    }
+    0
+}
+
+fn extract_ack_error_message(ack: &serde_json::Value) -> Option<String> {
+    for ptr in [
+        "/data/error_message",
+        "/data/errorMessage",
+        "/error_message",
+        "/errorMessage",
+        "/data/message",
+        "/message",
+    ] {
+        if let Some(msg) = ack.pointer(ptr).and_then(|v| v.as_str()) {
+            let trimmed = msg.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("successful.")
+                && !trimmed.eq_ignore_ascii_case("successful")
+                && !trimmed.eq_ignore_ascii_case("success")
+                && !trimmed.eq_ignore_ascii_case("ok")
+            {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn format_sync2_ack_error(code: i64, msg: Option<&str>) -> String {
+    if code == 211 {
+        return "Phiên bản Zalo trên điện thoại chưa hỗ trợ đồng bộ lịch sử mới (mã 211). Vui lòng cập nhật Zalo trên điện thoại."
+            .to_string();
+    }
+    if let Some(detail) = msg.filter(|s| !s.trim().is_empty()) {
+        format!("Máy chủ Zalo từ chối yêu cầu đồng bộ (mã {code}: {detail})")
+    } else {
+        format!("Máy chủ Zalo từ chối yêu cầu đồng bộ (mã {code})")
+    }
 }
 
 type BoxSync2PayloadFut =
@@ -271,6 +345,7 @@ async fn run_sync2_session<F>(
     priority: i32,
     queries: &[Sync2PartitionQuery],
     ussidx: u32,
+    already_confirmed: bool,
     expected_epoch: u64,
     mut on_payloads: F,
 ) -> Result<(), String>
@@ -292,7 +367,7 @@ where
     let sync_id = generate_sync_id().map_err(|e| format!("Lỗi tạo mã phiên đồng bộ: {e}"))?;
     *rt.active_sync_id.lock().await = Some(sync_id.clone());
 
-    let req_id = format!("s2_{ussidx}_{}", chrono_now_ms());
+    let req_id = next_sync2_req_id();
     let frame = build_sync2_request_frame(
         &req_id,
         &sync_id,
@@ -308,21 +383,37 @@ where
         ussidx,
     );
 
+    eprintln!(
+        "[teza][sync2] send cmd=590 req_id={req_id} sid={}.. ussidx={ussidx} type={req_type} priority={priority} queries={} has_temp_key={}",
+        short_sync_id(&sync_id),
+        queries.len(),
+        !temp_key.is_empty()
+    );
+
     let ack = ws_cmd
-        .send_request(frame, req_id, Duration::from_secs(20))
+        .send_request(frame, req_id.clone(), Duration::from_secs(20))
         .await
         .map_err(|e| format!("Không gửi được yêu cầu đồng bộ tới Zalo: {e}"))?;
 
     let ack_code = extract_ack_error_code(&ack);
+    let ack_msg = extract_ack_error_message(&ack);
+    eprintln!(
+        "[teza][sync2] ack cmd=590 req_id={req_id} sid={}.. ussidx={ussidx} code={ack_code} msg={}",
+        short_sync_id(&sync_id),
+        ack_msg.as_deref().unwrap_or("")
+    );
+    if crate::diag::enabled() {
+        crate::diag::log_line(
+            "sync2-ack",
+            &format!(
+                "cmd=590 ussidx={ussidx} type={req_type} code={ack_code} shape={}",
+                crate::diag::redact_json_structure(&ack)
+            ),
+        );
+    }
     if ack_code != 0 {
         *rt.active_sync_id.lock().await = None;
-        if ack_code == 211 {
-            return Err(
-                "Phiên bản Zalo trên điện thoại chưa hỗ trợ đồng bộ lịch sử mới (mã 211). Vui lòng cập nhật Zalo trên điện thoại."
-                    .to_string(),
-            );
-        }
-        return Err(format!("Máy chủ Zalo từ chối yêu cầu đồng bộ (mã {ack_code})"));
+        return Err(format_sync2_ack_error(ack_code, ack_msg.as_deref()));
     }
 
     let active_phase = if req_type == "conversation" {
@@ -331,243 +422,452 @@ where
         "syncing_messages"
     };
 
+    // Match Zalo PC `AS+M` state machine: on manual sync (`temp_key` empty and not yet confirmed),
+    // immediately surface the "open Zalo on phone & tap Sync now" banner right after cmd 590 ACK,
+    // without waiting for mobile to wake up and emit `WaitingConfirm (3)` first.
+    if !already_confirmed && temp_key.is_empty() {
+        update_and_emit_status(app, rt, |st| {
+            st.phase = "waiting_confirm".to_string();
+        })
+        .await;
+    }
+
+    struct DownloadedSync2Batch {
+        idx: i64,
+        batch_type: i64,
+        result: Result<Vec<u8>, String>,
+    }
+
+    async fn decode_batch_offloaded(
+        raw_bytes: Vec<u8>,
+        batch_type: i64,
+        ik: Sync2KeyPair,
+        ek: Sync2KeyPair,
+        mut crypto_session: Option<Sync2Session>,
+        idx: i64,
+    ) -> Result<(Option<Sync2Session>, Vec<Vec<u8>>), String> {
+        tokio::task::spawn_blocking(move || {
+            let payloads = decode_sync2_batch_payloads(
+                &raw_bytes,
+                batch_type,
+                &ik,
+                &ek,
+                &mut crypto_session,
+            )
+            .map_err(|e| format!("Giải mã gói đồng bộ #{idx} thất bại: {e}"))?;
+            Ok((crypto_session, payloads))
+        })
+        .await
+        .map_err(|e| format!("Lỗi luồng giải mã gói đồng bộ #{idx}: {e}"))?
+    }
+
     let mut crypto_session: Option<Sync2Session> = None;
     let mut pending_msg_batches: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
     let mut received_indices: HashSet<i64> = HashSet::new();
+    let mut processed_indices: HashSet<i64> = HashSet::new();
     let mut expected_total_batches: Option<usize> = None;
-    let mut confirmed_or_transferring = false;
+    let mut in_flight_downloads: usize = 0;
+    let mut confirmed_or_transferring = already_confirmed;
+    let mut saw_waiting_confirm = false;
+    let mut confirm_wakeups_sent: usize = 0;
     let mut wakeups_sent: u8 = 0;
-    let mut last_activity = tokio::time::Instant::now();
-    let mut last_wakeup_at = tokio::time::Instant::now();
+    let session_started = tokio::time::Instant::now();
+    let mut last_activity = session_started;
+    let mut last_wakeup_at = session_started;
+
+    let dl_sem = Arc::new(Semaphore::new(SYNC2_MAX_CONCURRENT_DOWNLOADS));
+    let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<DownloadedSync2Batch>();
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        if !is_still_valid() {
-            send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_USER_CANCEL);
-            *rt.active_sync_id.lock().await = None;
-            return Err("CANCELLED".to_string());
-        }
+        tokio::select! {
+            biased;
+            _ = tick.tick() => {
+                if !is_still_valid() {
+                    send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_USER_CANCEL);
+                    *rt.active_sync_id.lock().await = None;
+                    return Err("CANCELLED".to_string());
+                }
 
-        let elapsed = last_activity.elapsed().as_secs();
-        if !confirmed_or_transferring && elapsed >= SYNC2_CONFIRM_TIMEOUT_SECS {
-            send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_USER_CANCEL);
-            *rt.active_sync_id.lock().await = None;
-            return Err(
-                "Quá thời gian chờ xác nhận trên điện thoại. Hãy mở Zalo trên điện thoại và thử lại."
-                    .to_string(),
-            );
-        }
-        if confirmed_or_transferring && elapsed >= SYNC2_TRANSFER_IDLE_TIMEOUT_SECS {
-            send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_ERROR);
-            *rt.active_sync_id.lock().await = None;
-            return Err(
-                "Điện thoại tạm dừng truyền dữ liệu quá lâu. Hãy mở sáng màn hình Zalo trên điện thoại rồi thử lại."
-                    .to_string(),
-            );
-        }
-        if confirmed_or_transferring
-            && last_wakeup_at.elapsed().as_secs() >= SYNC2_IDLE_WAKEUP_SECS
-            && elapsed >= SYNC2_IDLE_WAKEUP_SECS
-            && wakeups_sent < 3
-        {
-            wakeups_sent += 1;
-            last_wakeup_at = tokio::time::Instant::now();
-            let wake_req = format!("s2_wake_{}_{}", wakeups_sent, chrono_now_ms());
-            let _ = ws_cmd.send_fire_and_forget(build_sync2_wakeup_frame(&wake_req, &sync_id));
-        }
-
-        let recv_res = tokio::time::timeout(Duration::from_millis(500), ws_rx.recv()).await;
-        let ev = match recv_res {
-            Err(_) => continue,
-            Ok(Ok(ev)) => ev,
-            Ok(Err(broadcast::error::RecvError::Lagged(n))) => {
-                eprintln!("[teza][sync2] ws_events lagged by {n} messages");
-                continue;
-            }
-            Ok(Err(broadcast::error::RecvError::Closed)) => {
-                *rt.active_sync_id.lock().await = None;
-                return Err("Kênh sự kiện WebSocket đã đóng".to_string());
-            }
-        };
-
-        match ev {
-            Sync2WsEvent::Status {
-                sync_id: ev_sid,
-                status,
-                from_device,
-            } if ev_sid == sync_id => {
-                let _ = from_device;
-                last_activity = tokio::time::Instant::now();
-                match Sync2MobileStatus::from_i64(status) {
-                    Some(Sync2MobileStatus::WaitingConfirm) => {
-                        update_and_emit_status(app, rt, |st| {
-                            st.phase = "waiting_confirm".to_string();
-                        })
-                        .await;
+                let elapsed = last_activity.elapsed().as_secs();
+                if !confirmed_or_transferring {
+                    if !saw_waiting_confirm {
+                        if let Some(&sched_secs) =
+                            SYNC2_CONFIRM_WAKEUP_SCHEDULE_SECS.get(confirm_wakeups_sent)
+                        {
+                            if session_started.elapsed().as_secs() >= sched_secs {
+                                confirm_wakeups_sent += 1;
+                                let wake_req = next_sync2_req_id();
+                                eprintln!(
+                                    "[teza][sync2] send confirm wake-up #{confirm_wakeups_sent} cmd=592 sid={}..",
+                                    short_sync_id(&sync_id)
+                                );
+                                let _ = ws_cmd
+                                    .send_fire_and_forget(build_sync2_wakeup_frame(&wake_req, &sync_id));
+                            }
+                        }
                     }
-                    Some(Sync2MobileStatus::Idle) => {
-                        update_and_emit_status(app, rt, |st| {
-                            st.phase = "paused_mobile_idle".to_string();
-                        })
-                        .await;
-                        let wake_req = format!("s2_idle_wake_{}", chrono_now_ms());
-                        let _ = ws_cmd
-                            .send_fire_and_forget(build_sync2_wakeup_frame(&wake_req, &sync_id));
+                    if elapsed >= SYNC2_CONFIRM_TIMEOUT_SECS {
+                        send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_USER_CANCEL);
+                        *rt.active_sync_id.lock().await = None;
+                        return Err(if saw_waiting_confirm {
+                            "Quá thời gian chờ bạn nhấn \"Đồng bộ ngay\" trên điện thoại. Hãy mở Zalo trên điện thoại và thử lại."
+                                .to_string()
+                        } else {
+                            "Máy chủ Zalo đã nhận yêu cầu nhưng điện thoại chưa phản hồi. Hãy mở sẵn Zalo trên điện thoại (đảm bảo có mạng và đã cập nhật bản mới) rồi thử lại."
+                                .to_string()
+                        });
                     }
-                    Some(
-                        Sync2MobileStatus::Active
-                        | Sync2MobileStatus::Confirmed
-                        | Sync2MobileStatus::BypassConfirmed,
-                    ) => {
+                }
+                if confirmed_or_transferring
+                    && in_flight_downloads == 0
+                    && elapsed >= SYNC2_TRANSFER_IDLE_TIMEOUT_SECS
+                {
+                    send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_ERROR);
+                    *rt.active_sync_id.lock().await = None;
+                    return Err(
+                        "Điện thoại tạm dừng truyền dữ liệu quá lâu. Hãy mở sáng màn hình Zalo trên điện thoại rồi thử lại."
+                            .to_string(),
+                    );
+                }
+                if confirmed_or_transferring
+                    && in_flight_downloads == 0
+                    && last_wakeup_at.elapsed().as_secs() >= SYNC2_IDLE_WAKEUP_SECS
+                    && elapsed >= SYNC2_IDLE_WAKEUP_SECS
+                    && wakeups_sent < 3
+                {
+                    wakeups_sent += 1;
+                    last_wakeup_at = tokio::time::Instant::now();
+                    let wake_req = next_sync2_req_id();
+                    eprintln!(
+                        "[teza][sync2] send transfer idle wake-up #{wakeups_sent} cmd=592 sid={}..",
+                        short_sync_id(&sync_id)
+                    );
+                    let _ = ws_cmd.send_fire_and_forget(build_sync2_wakeup_frame(&wake_req, &sync_id));
+                }
+            }
+            ws_res = ws_rx.recv() => {
+                let ev = match ws_res {
+                    Ok(ev) => ev,
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        eprintln!("[teza][sync2] ws_events lagged by {n} messages");
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        *rt.active_sync_id.lock().await = None;
+                        return Err("Kênh sự kiện WebSocket đã đóng".to_string());
+                    }
+                };
+
+                match ev {
+                    Sync2WsEvent::Status {
+                        sync_id: ev_sid,
+                        status,
+                        from_device,
+                    } => {
+                        let matched = ev_sid == sync_id;
+                        eprintln!(
+                            "[teza][sync2] recv transfer_status sid={}.. status={status} from_device={from_device} matched={matched}",
+                            short_sync_id(&ev_sid)
+                        );
+                        if !matched || from_device != 0 {
+                            continue;
+                        }
+                        last_activity = tokio::time::Instant::now();
+                        match Sync2MobileStatus::from_i64(status) {
+                            Some(Sync2MobileStatus::WaitingConfirm) => {
+                                saw_waiting_confirm = true;
+                                update_and_emit_status(app, rt, |st| {
+                                    st.phase = "waiting_confirm".to_string();
+                                })
+                                .await;
+                            }
+                            Some(Sync2MobileStatus::Idle) => {
+                                update_and_emit_status(app, rt, |st| {
+                                    st.phase = "paused_mobile_idle".to_string();
+                                })
+                                .await;
+                                let wake_req = next_sync2_req_id();
+                                let _ = ws_cmd
+                                    .send_fire_and_forget(build_sync2_wakeup_frame(&wake_req, &sync_id));
+                            }
+                            Some(
+                                Sync2MobileStatus::Active
+                                | Sync2MobileStatus::Confirmed
+                                | Sync2MobileStatus::BypassConfirmed,
+                            ) => {
+                                let newly_confirmed = !confirmed_or_transferring;
+                                confirmed_or_transferring = true;
+                                update_and_emit_status(app, rt, |st| {
+                                    st.phase = active_phase.to_string();
+                                    if newly_confirmed && !already_confirmed {
+                                        st.started_at_ms = Some(chrono_now_ms());
+                                    }
+                                })
+                                .await;
+                            }
+                            Some(Sync2MobileStatus::UserReject) => {
+                                *rt.active_sync_id.lock().await = None;
+                                return Err("Bạn đã từ chối đồng bộ trên điện thoại.".to_string());
+                            }
+                            Some(Sync2MobileStatus::UserCancel) => {
+                                *rt.active_sync_id.lock().await = None;
+                                return Err("Quá trình đồng bộ đã bị hủy trên điện thoại.".to_string());
+                            }
+                            Some(Sync2MobileStatus::MasterDeviceBusy) => {
+                                *rt.active_sync_id.lock().await = None;
+                                return Err(
+                                    "Zalo trên điện thoại đang bận đồng bộ với thiết bị khác. Hãy thử lại sau."
+                                        .to_string(),
+                                );
+                            }
+                            Some(Sync2MobileStatus::MasterDeviceLowStorage) => {
+                                *rt.active_sync_id.lock().await = None;
+                                return Err(
+                                    "Điện thoại không đủ dung lượng trống để đóng gói lịch sử đồng bộ."
+                                        .to_string(),
+                                );
+                            }
+                            Some(Sync2MobileStatus::MasterDeviceLogout) => {
+                                *rt.active_sync_id.lock().await = None;
+                                return Err("Tài khoản Zalo trên điện thoại đã đăng xuất.".to_string());
+                            }
+                            None => {}
+                        }
+                    }
+                    Sync2WsEvent::Error {
+                        sync_id: ev_sid,
+                        idx,
+                        error_code,
+                    } => {
+                        let matched = ev_sid == sync_id;
+                        eprintln!(
+                            "[teza][sync2] recv transfer_error sid={}.. idx={idx} code={error_code} matched={matched}",
+                            short_sync_id(&ev_sid)
+                        );
+                        if !matched {
+                            continue;
+                        }
+                        send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_ERROR);
+                        *rt.active_sync_id.lock().await = None;
+                        return Err(format!(
+                            "Lỗi đồng bộ từ điện thoại (mã {error_code})"
+                        ));
+                    }
+                    Sync2WsEvent::UploadBatch {
+                        sync_id: ev_sid,
+                        idx,
+                        is_last,
+                        err,
+                        error_code,
+                        msg_url,
+                        batch_type,
+                    } => {
+                        let matched = ev_sid == sync_id;
+                        eprintln!(
+                            "[teza][sync2] recv upload_batch sid={}.. idx={idx} is_last={is_last} batch_type={batch_type} err={err} code={error_code} has_url={} matched={matched}",
+                            short_sync_id(&ev_sid),
+                            !msg_url.trim().is_empty()
+                        );
+                        if !matched {
+                            continue;
+                        }
+                        last_activity = tokio::time::Instant::now();
+                        let newly_confirmed = !confirmed_or_transferring;
                         confirmed_or_transferring = true;
                         update_and_emit_status(app, rt, |st| {
                             st.phase = active_phase.to_string();
+                            if newly_confirmed && !already_confirmed {
+                                st.started_at_ms = Some(chrono_now_ms());
+                            }
                         })
                         .await;
+
+                        if err != 0 || error_code != 0 {
+                            send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_ERROR);
+                            *rt.active_sync_id.lock().await = None;
+                            return Err(format!(
+                                "Gói đồng bộ #{idx} báo lỗi từ điện thoại (err={err}, code={error_code})"
+                            ));
+                        }
+
+                        if is_last {
+                            let expected = (idx.max(0) as usize).saturating_add(1);
+                            expected_total_batches = Some(expected);
+                        }
+
+                        if !received_indices.insert(idx) {
+                            if expected_total_batches.is_some_and(|tot| processed_indices.len() >= tot) {
+                                send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_SYNC_SUCCESS);
+                                *rt.active_sync_id.lock().await = None;
+                                return Ok(());
+                            }
+                            continue;
+                        }
+
+                        if msg_url.trim().is_empty() {
+                            processed_indices.insert(idx);
+                            update_and_emit_status(app, rt, |st| {
+                                st.batches_done = st.batches_done.saturating_add(1);
+                            })
+                            .await;
+                            if expected_total_batches.is_some_and(|tot| processed_indices.len() >= tot) {
+                                send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_SYNC_SUCCESS);
+                                *rt.active_sync_id.lock().await = None;
+                                return Ok(());
+                            }
+                            continue;
+                        }
+
+                        // Spawn parallel prefetch download (bounded by `SYNC2_MAX_CONCURRENT_DOWNLOADS`)
+                        // so WS loop never stalls waiting for HTTP CDN downloads or SQLite commits.
+                        in_flight_downloads = in_flight_downloads.saturating_add(1);
+                        let sem_dl = dl_sem.clone();
+                        let tx_dl = dl_tx.clone();
+                        let sess_dl = sess.clone_shallow();
+                        let cancel_dl = rt.cancel_flag.clone();
+                        tokio::spawn(async move {
+                            let Ok(_permit) = sem_dl.acquire_owned().await else {
+                                return;
+                            };
+                            if cancel_dl.load(Ordering::Acquire) {
+                                let _ = tx_dl.send(DownloadedSync2Batch {
+                                    idx,
+                                    batch_type,
+                                    result: Err("CANCELLED".to_string()),
+                                });
+                                return;
+                            }
+                            let result = download_sync2_batch_bytes(&sess_dl, &msg_url)
+                                .await
+                                .map_err(|e| format!("Tải gói đồng bộ #{idx} thất bại: {e}"));
+                            let _ = tx_dl.send(DownloadedSync2Batch {
+                                idx,
+                                batch_type,
+                                result,
+                            });
+                        });
                     }
-                    Some(Sync2MobileStatus::UserReject) => {
-                        *rt.active_sync_id.lock().await = None;
-                        return Err("Bạn đã từ chối đồng bộ trên điện thoại.".to_string());
-                    }
-                    Some(Sync2MobileStatus::UserCancel) => {
-                        *rt.active_sync_id.lock().await = None;
-                        return Err("Quá trình đồng bộ đã bị hủy trên điện thoại.".to_string());
-                    }
-                    Some(Sync2MobileStatus::MasterDeviceBusy) => {
-                        *rt.active_sync_id.lock().await = None;
-                        return Err(
-                            "Zalo trên điện thoại đang bận đồng bộ với thiết bị khác. Hãy thử lại sau."
-                                .to_string(),
-                        );
-                    }
-                    Some(Sync2MobileStatus::MasterDeviceLowStorage) => {
-                        *rt.active_sync_id.lock().await = None;
-                        return Err(
-                            "Điện thoại không đủ dung lượng trống để đóng gói lịch sử đồng bộ."
-                                .to_string(),
-                        );
-                    }
-                    Some(Sync2MobileStatus::MasterDeviceLogout) => {
-                        *rt.active_sync_id.lock().await = None;
-                        return Err("Tài khoản Zalo trên điện thoại đã đăng xuất.".to_string());
-                    }
-                    None => {}
                 }
             }
-            Sync2WsEvent::Error {
-                sync_id: ev_sid,
-                idx,
-                error_code,
-            } if ev_sid == sync_id => {
-                eprintln!("[teza][sync2] transfer_error idx={idx} code={error_code}");
-                send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_ERROR);
-                *rt.active_sync_id.lock().await = None;
-                return Err(format!(
-                    "Lỗi đồng bộ từ điện thoại (mã {error_code})"
-                ));
-            }
-            Sync2WsEvent::UploadBatch {
-                sync_id: ev_sid,
-                idx,
-                is_last,
-                err,
-                error_code,
-                msg_url,
-                batch_type,
-            } if ev_sid == sync_id => {
+            Some(dl) = dl_rx.recv() => {
+                in_flight_downloads = in_flight_downloads.saturating_sub(1);
                 last_activity = tokio::time::Instant::now();
-                confirmed_or_transferring = true;
-                update_and_emit_status(app, rt, |st| {
-                    st.phase = active_phase.to_string();
-                })
-                .await;
 
-                if err != 0 || error_code != 0 {
-                    send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_ERROR);
+                if !is_still_valid() {
+                    send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_USER_CANCEL);
                     *rt.active_sync_id.lock().await = None;
-                    return Err(format!(
-                        "Gói đồng bộ #{idx} báo lỗi từ điện thoại (err={err}, code={error_code})"
-                    ));
+                    return Err("CANCELLED".to_string());
                 }
 
-                if is_last {
-                    let expected = (idx.max(0) as usize).saturating_add(1);
-                    expected_total_batches = Some(expected);
-                }
-
-                if !received_indices.insert(idx) {
-                    // Duplicate batch notification
-                    if expected_total_batches.is_some_and(|tot| received_indices.len() >= tot) {
-                        send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_SYNC_SUCCESS);
+                let raw_bytes = match dl.result {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        let reason = if err == "CANCELLED" {
+                            SYNC2_REASON_USER_CANCEL
+                        } else {
+                            SYNC2_REASON_ERROR
+                        };
+                        send_dispose_best_effort(ws_cmd, &sync_id, reason);
                         *rt.active_sync_id.lock().await = None;
-                        return Ok(());
+                        return Err(err);
                     }
-                    continue;
-                }
+                };
 
-                if !msg_url.trim().is_empty() {
-                    let raw_bytes = download_sync2_batch_bytes(sess, &msg_url)
-                        .await
-                        .map_err(|e| format!("Tải gói đồng bộ #{idx} thất bại: {e}"))?;
+                let batch_process_res: Result<usize, String> = async {
+                    let mut newly_processed = 0usize;
+                    if raw_bytes.is_empty() {
+                        if processed_indices.insert(dl.idx) {
+                            newly_processed += 1;
+                        }
+                    } else if dl.batch_type == SYNC2_BATCH_TYPE_METADATA_EMBEDDED
+                        || (crypto_session.is_none() && dl.idx == 0)
+                    {
+                        let (next_sess, payloads) = decode_batch_offloaded(
+                            raw_bytes,
+                            SYNC2_BATCH_TYPE_METADATA_EMBEDDED,
+                            ik.clone(),
+                            ek.clone(),
+                            crypto_session.take(),
+                            dl.idx,
+                        )
+                        .await?;
+                        crypto_session = next_sess;
+                        on_payloads(payloads).await?;
+                        if processed_indices.insert(dl.idx) {
+                            newly_processed += 1;
+                        }
 
-                    if !raw_bytes.is_empty() {
-                        if batch_type == SYNC2_BATCH_TYPE_METADATA_EMBEDDED
-                            || (crypto_session.is_none() && idx == 0)
-                        {
-                            let payloads = decode_sync2_batch_payloads(
-                                &raw_bytes,
-                                SYNC2_BATCH_TYPE_METADATA_EMBEDDED,
-                                ik,
-                                &ek,
-                                &mut crypto_session,
-                            )
-                            .map_err(|e| format!("Giải mã gói đồng bộ #{idx} thất bại: {e}"))?;
-                            on_payloads(payloads).await?;
-
-                            // Drain any out-of-order message batches that arrived ahead of idx=0.
-                            if crypto_session.is_some() && !pending_msg_batches.is_empty() {
-                                let queued = std::mem::take(&mut pending_msg_batches);
-                                for (q_idx, q_bytes) in queued {
-                                    let q_payloads = decode_sync2_batch_payloads(
-                                        &q_bytes,
-                                        1,
-                                        ik,
-                                        &ek,
-                                        &mut crypto_session,
-                                    )
-                                    .map_err(|e| {
-                                        format!("Giải mã gói đồng bộ #{q_idx} thất bại: {e}")
-                                    })?;
-                                    on_payloads(q_payloads).await?;
+                        // Drain any out-of-order message batches that downloaded ahead of idx=0.
+                        if crypto_session.is_some() && !pending_msg_batches.is_empty() {
+                            let queued = std::mem::take(&mut pending_msg_batches);
+                            for (q_idx, q_bytes) in queued {
+                                let (next_sess_q, q_payloads) = decode_batch_offloaded(
+                                    q_bytes,
+                                    1,
+                                    ik.clone(),
+                                    ek.clone(),
+                                    crypto_session.take(),
+                                    q_idx,
+                                )
+                                .await?;
+                                crypto_session = next_sess_q;
+                                on_payloads(q_payloads).await?;
+                                if processed_indices.insert(q_idx) {
+                                    newly_processed += 1;
                                 }
                             }
-                        } else if crypto_session.is_some() {
-                            let payloads = decode_sync2_batch_payloads(
-                                &raw_bytes,
-                                batch_type,
-                                ik,
-                                &ek,
-                                &mut crypto_session,
-                            )
-                            .map_err(|e| format!("Giải mã gói đồng bộ #{idx} thất bại: {e}"))?;
-                            on_payloads(payloads).await?;
-                        } else {
-                            pending_msg_batches.insert(idx, raw_bytes);
                         }
+                    } else if crypto_session.is_some() {
+                        let (next_sess, payloads) = decode_batch_offloaded(
+                            raw_bytes,
+                            dl.batch_type,
+                            ik.clone(),
+                            ek.clone(),
+                            crypto_session.take(),
+                            dl.idx,
+                        )
+                        .await?;
+                        crypto_session = next_sess;
+                        on_payloads(payloads).await?;
+                        if processed_indices.insert(dl.idx) {
+                            newly_processed += 1;
+                        }
+                    } else {
+                        pending_msg_batches.insert(dl.idx, raw_bytes);
                     }
+                    Ok(newly_processed)
                 }
-
-                update_and_emit_status(app, rt, |st| {
-                    st.batches_done = st.batches_done.saturating_add(1);
-                })
                 .await;
 
-                if expected_total_batches.is_some_and(|tot| received_indices.len() >= tot) {
+                let newly_processed = match batch_process_res {
+                    Ok(n) => n,
+                    Err(err) => {
+                        let reason = if err == "CANCELLED" {
+                            SYNC2_REASON_USER_CANCEL
+                        } else {
+                            SYNC2_REASON_ERROR
+                        };
+                        send_dispose_best_effort(ws_cmd, &sync_id, reason);
+                        *rt.active_sync_id.lock().await = None;
+                        return Err(err);
+                    }
+                };
+
+                if newly_processed > 0 {
+                    update_and_emit_status(app, rt, |st| {
+                        st.batches_done = st.batches_done.saturating_add(newly_processed);
+                    })
+                    .await;
+                }
+
+                if expected_total_batches.is_some_and(|tot| processed_indices.len() >= tot) {
                     send_dispose_best_effort(ws_cmd, &sync_id, SYNC2_REASON_SYNC_SUCCESS);
                     *rt.active_sync_id.lock().await = None;
                     return Ok(());
                 }
             }
-            _ => {}
         }
     }
 }
@@ -591,11 +891,10 @@ async fn resolve_missing_global_uids(
     if to_fetch.is_empty() {
         return;
     }
-    for chunk in to_fetch.chunks(50) {
-        if let Ok(resolved) = fetch_noise_uids_from_global(sess, chunk).await {
-            for (g, u) in resolved {
-                global_to_uid.insert(g, u);
-            }
+    // `fetch_noise_uids_from_global` chunks at 100 UIDs and executes up to 4 chunks concurrently.
+    if let Ok(resolved) = fetch_noise_uids_from_global(sess, &to_fetch).await {
+        for (g, u) in resolved {
+            global_to_uid.insert(g, u);
         }
     }
 }
@@ -641,21 +940,10 @@ async fn execute_phone_sync_v2(
         let mut ws_rx = rt.ws_events.subscribe();
         let ik = Sync2KeyPair::generate().map_err(|e| format!("Lỗi tạo khóa danh tính Sync2: {e}"))?;
         let temp_key = rt.valid_temp_key(chrono_now_ms()).await.unwrap_or_default();
+        let t_sync_start = tokio::time::Instant::now();
 
-        // Pre-fetch self globalId, group globalId -> (clean_gid, name, avatar), and known names.
-        let self_global_id = fetch_global_uids_from_noise(&sess, std::slice::from_ref(&my_uid))
-            .await
-            .ok()
-            .and_then(|m| m.get(&my_uid).cloned());
-        let group_global_map = fetch_group_global_id_map(&sess).await.unwrap_or_default();
-        let known_names = {
-            let reader = state.store_reader.read().await.clone();
-            tokio::task::spawn_blocking(move || reader.resolve_known_titles().unwrap_or_default())
-                .await
-                .unwrap_or_default()
-        };
-
-        // Phase 1: Request conversation list from mobile.
+        // Phase 1: Request conversation list from mobile IMMEDIATELY (before group/UID HTTP calls)
+        // with `ussidx = 0` matching Zalo PC `26.11.12` / `27.12.31` `class xo.nextIndex`.
         let collected_convs = Arc::new(Mutex::new(Vec::<Sync2Conversation>::new()));
         let convs_sink = collected_convs.clone();
         let conv_queries = vec![Sync2PartitionQuery {
@@ -664,7 +952,7 @@ async fn execute_phone_sync_v2(
             to: 9_007_199_254_740_991,
             limit: 2_147_483_647,
         }];
-        let mut ussidx: u32 = 1;
+        let mut ussidx: u32 = 0;
         run_sync2_session(
             &app,
             &rt,
@@ -678,6 +966,7 @@ async fn execute_phone_sync_v2(
             0,
             &conv_queries,
             ussidx,
+            false,
             expected_epoch,
             move |payloads| {
                 let sink = convs_sink.clone();
@@ -696,6 +985,8 @@ async fn execute_phone_sync_v2(
             },
         )
         .await?;
+        let phase1_ms = t_sync_start.elapsed().as_millis();
+        let t_meta_start = tokio::time::Instant::now();
 
         // Deduplicate & sort conversations newest-first.
         let mut dedup_convs: HashMap<(i32, String), Sync2Conversation> = HashMap::new();
@@ -730,19 +1021,49 @@ async fn execute_phone_sync_v2(
             return Ok(());
         }
 
-        // Resolve direct globalIds -> local NoiseIDs.
-        let global_to_uid = Arc::new(Mutex::new(HashMap::<String, String>::new()));
-        let attempted_gids = Arc::new(Mutex::new(HashSet::<String>::new()));
-        let direct_gids: Vec<String> = convs
-            .iter()
-            .filter(|c| c.conv_type != 2)
-            .map(|c| c.conv_id.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        {
-            let mut g2u = global_to_uid.lock().await;
-            let mut att = attempted_gids.lock().await;
-            resolve_missing_global_uids(&sess, &direct_gids, &mut g2u, &mut att).await;
+        // Resolve self globalId, group globalId -> (clean_gid, name, avatar), known names,
+        // and direct-chat globalIds concurrently after Phase 1 returns so initial phone
+        // confirmation is never delayed and Phase 2 starts as fast as possible.
+        let direct_gids: Vec<String> = {
+            let mut seen = HashSet::<String>::new();
+            convs
+                .iter()
+                .filter(|c| c.conv_type != 2)
+                .map(|c| c.conv_id.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "0" && s != "-1" && seen.insert(s.clone()))
+                .collect()
+        };
+        let reader_for_titles = state.store_reader.read().await.clone();
+        let (self_gid_res, group_global_res, known_names_res, direct_uids_res) = tokio::join!(
+            fetch_global_uids_from_noise(&sess, std::slice::from_ref(&my_uid)),
+            fetch_group_global_id_map(&sess),
+            tokio::task::spawn_blocking(move || reader_for_titles
+                .resolve_known_titles()
+                .unwrap_or_default()),
+            async {
+                if direct_gids.is_empty() {
+                    Ok(HashMap::new())
+                } else {
+                    fetch_noise_uids_from_global(&sess, &direct_gids).await
+                }
+            }
+        );
+
+        let self_global_id = self_gid_res
+            .ok()
+            .and_then(|m| m.get(&my_uid).cloned());
+        let group_global_map = group_global_res.unwrap_or_default();
+        let known_names = known_names_res.unwrap_or_default();
+
+        // Populate globalId -> local NoiseID cache; pre-seed self_global_id -> my_uid
+        // so Phase 2 never queries `/api/gid/decrypt` for the current user's own globalId.
+        let mut global_to_uid: HashMap<String, String> = direct_uids_res.unwrap_or_default();
+        let mut attempted_gids: HashSet<String> = direct_gids.into_iter().collect();
+        if let Some(ref sgid) = self_global_id {
+            if !sgid.trim().is_empty() {
+                global_to_uid.insert(sgid.clone(), my_uid.clone());
+                attempted_gids.insert(sgid.clone());
+            }
         }
 
         // Map each Sync2Conversation to `(partition, local_thread_id)` and upsert stub threads.
@@ -750,7 +1071,6 @@ async fn execute_phone_sync_v2(
         let mut stub_threads: Vec<ThreadDto> = Vec::new();
         let mut partition_items: Vec<(String, String)> = Vec::new();
         {
-            let g2u = global_to_uid.lock().await;
             let store_guard = state.store.lock().await;
             for c in &convs {
                 let cid = c.conv_id.trim();
@@ -787,7 +1107,7 @@ async fn execute_phone_sync_v2(
                         ..Default::default()
                     });
                 } else {
-                    let local_tid = g2u
+                    let local_tid = global_to_uid
                         .get(cid)
                         .cloned()
                         .unwrap_or_else(|| cid.to_string());
@@ -821,116 +1141,91 @@ async fn execute_phone_sync_v2(
             let mut store = state.store.lock().await;
             let _ = store.import_sync2_messages_chunk(&stub_threads, &[]);
         }
+        let meta_ms = t_meta_start.elapsed().as_millis();
+        let t_phase2_start = tokio::time::Instant::now();
 
-        // Phase 2: Request historical messages in partition groups.
-        let conv_map_arc = Arc::new(conv_id_to_thread_id);
-        let known_names_arc = Arc::new(known_names);
-        let msg_limit = options
-            .max_messages_per_conv
-            .filter(|&n| n > 0)
-            .map(|n| n as i64)
-            .unwrap_or(2_147_483_647);
+        // Phase 2: Request historical messages in partition groups while a dedicated background
+        // import worker overlaps protobuf decoding, `/api/gid/decrypt`, and SQLite batch writes
+        // with the next session's WebSocket requests and HTTPS CDN downloads.
+        enum Sync2ImportJob {
+            Batch(Vec<Vec<u8>>),
+            SessionDone {
+                conversations_done: usize,
+                refresh_threads: bool,
+            },
+        }
 
-        let mut offset = 0usize;
-        let mut is_first_group = true;
-        while offset < partition_items.len() {
-            let batch_len = if is_first_group {
-                SYNC2_FIRST_PRIORITY_PARTITIONS
-            } else {
-                SYNC2_MESSAGE_PARTITIONS_PER_SESSION
-            };
-            let end = (offset + batch_len).min(partition_items.len());
-            let slice = &partition_items[offset..end];
-            let queries: Vec<Sync2PartitionQuery> = slice
-                .iter()
-                .map(|(part, _)| Sync2PartitionQuery {
-                    partition: part.clone(),
-                    from: 0,
-                    to: 9_007_199_254_740_991,
-                    limit: msg_limit,
-                })
-                .collect();
-            let priority = if is_first_group { 0 } else { 2 };
-            ussidx = ussidx.saturating_add(1);
+        let (import_tx, mut import_rx) =
+            mpsc::channel::<Sync2ImportJob>(SYNC2_IMPORT_CHANNEL_CAPACITY);
 
-            let app_cb = app.clone();
-            let rt_cb = rt.clone();
-            let sess_cb = sess.clone_shallow();
-            let my_uid_cb = my_uid.clone();
-            let self_gid_cb = self_global_id.clone();
-            let g2u_cb = global_to_uid.clone();
-            let att_cb = attempted_gids.clone();
-            let conv_map_cb = conv_map_arc.clone();
-            let names_cb = known_names_arc.clone();
-            let store_arc_cb = state.store.clone();
+        let app_w = app.clone();
+        let rt_w = rt.clone();
+        let sess_w = sess.clone_shallow();
+        let my_uid_w = my_uid.clone();
+        let self_gid_w = self_global_id.clone();
+        let conv_map_w = conv_id_to_thread_id;
+        let known_names_w = known_names;
+        let store_w = state.store.clone();
 
-            run_sync2_session(
-                &app,
-                &rt,
-                &sess,
-                &ws_cmd,
-                &mut ws_rx,
-                &ik,
-                &temp_key,
-                &device_name,
-                "message",
-                priority,
-                &queries,
-                ussidx,
-                expected_epoch,
-                move |payloads| {
-                    let app_i = app_cb.clone();
-                    let rt_i = rt_cb.clone();
-                    let sess_i = sess_cb.clone_shallow();
-                    let my_uid_i = my_uid_cb.clone();
-                    let self_gid_i = self_gid_cb.clone();
-                    let g2u_i = g2u_cb.clone();
-                    let att_i = att_cb.clone();
-                    let conv_map_i = conv_map_cb.clone();
-                    let names_i = names_cb.clone();
-                    let store_i = store_arc_cb.clone();
+        let import_handle: JoinHandle<Result<(), String>> = tokio::spawn(async move {
+            while let Some(job) = import_rx.recv().await {
+                if rt_w.cancel_flag.load(Ordering::Acquire) {
+                    return Err("CANCELLED".to_string());
+                }
+                if let Some(st_app) = app_w.try_state::<AppState>() {
+                    if st_app.account.current_epoch() != expected_epoch {
+                        return Err("CANCELLED".to_string());
+                    }
+                }
 
-                    Box::pin(async move {
-                        let mut decoded_chunks = Vec::new();
-                        let mut unknown_senders = Vec::new();
-                        for raw in payloads {
-                            if let Ok(chunk) = decode_sync2_message_chunk(&raw) {
-                                for part in &chunk.partitions {
-                                    for m in &part.messages {
-                                        if !m.sender_id.trim().is_empty() {
-                                            unknown_senders.push(m.sender_id.clone());
-                                        }
-                                        if let Some(ref md) = m.meta {
-                                            if let Some(ref q) = md.quote {
-                                                if !q.owner_id.trim().is_empty() {
-                                                    unknown_senders.push(q.owner_id.clone());
+                match job {
+                    Sync2ImportJob::Batch(payloads) => {
+                        let (decoded_chunks, candidate_senders) =
+                            tokio::task::spawn_blocking(move || {
+                                let mut decoded_chunks = Vec::with_capacity(payloads.len());
+                                let mut senders = HashSet::<String>::new();
+                                for raw in payloads {
+                                    if let Ok(chunk) = decode_sync2_message_chunk(&raw) {
+                                        for part in &chunk.partitions {
+                                            for m in &part.messages {
+                                                let sid = m.sender_id.trim();
+                                                if !sid.is_empty() {
+                                                    senders.insert(sid.to_string());
                                                 }
-                                            }
-                                            for mn in &md.mentions {
-                                                if !mn.uid.trim().is_empty() {
-                                                    unknown_senders.push(mn.uid.clone());
+                                                if let Some(ref md) = m.meta {
+                                                    if let Some(ref q) = md.quote {
+                                                        let qid = q.owner_id.trim();
+                                                        if !qid.is_empty() {
+                                                            senders.insert(qid.to_string());
+                                                        }
+                                                    }
+                                                    for mn in &md.mentions {
+                                                        let mid = mn.uid.trim();
+                                                        if !mid.is_empty() {
+                                                            senders.insert(mid.to_string());
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
+                                        decoded_chunks.push(chunk);
                                     }
                                 }
-                                decoded_chunks.push(chunk);
-                            }
-                        }
+                                (decoded_chunks, senders.into_iter().collect::<Vec<_>>())
+                            })
+                            .await
+                            .map_err(|e| format!("Lỗi tác vụ giải mã protobuf Sync2: {e}"))?;
 
-                        if !unknown_senders.is_empty() {
-                            let mut g2u_guard = g2u_i.lock().await;
-                            let mut att_guard = att_i.lock().await;
+                        if !candidate_senders.is_empty() {
                             resolve_missing_global_uids(
-                                &sess_i,
-                                &unknown_senders,
-                                &mut g2u_guard,
-                                &mut att_guard,
+                                &sess_w,
+                                &candidate_senders,
+                                &mut global_to_uid,
+                                &mut attempted_gids,
                             )
                             .await;
                         }
 
-                        let g2u_snap = g2u_i.lock().await.clone();
                         let mut dtos = Vec::new();
                         for chunk in &decoded_chunks {
                             for part in &chunk.partitions {
@@ -939,11 +1234,11 @@ async fn execute_phone_sync_v2(
                                     .strip_prefix("oneone/")
                                     .or_else(|| raw_pid.strip_prefix("group/"))
                                     .unwrap_or(raw_pid);
-                                let tid = conv_map_i
+                                let tid = conv_map_w
                                     .get(cid)
-                                    .or_else(|| conv_map_i.get(raw_pid))
+                                    .or_else(|| conv_map_w.get(raw_pid))
                                     .cloned()
-                                    .or_else(|| g2u_snap.get(cid).cloned())
+                                    .or_else(|| global_to_uid.get(cid).cloned())
                                     .unwrap_or_else(|| cid.to_string());
                                 if tid.is_empty() {
                                     continue;
@@ -952,10 +1247,10 @@ async fn execute_phone_sync_v2(
                                     if let Some(dto) = sync2_message_to_dto(
                                         m,
                                         &tid,
-                                        &my_uid_i,
-                                        self_gid_i.as_deref(),
-                                        &g2u_snap,
-                                        &names_i,
+                                        &my_uid_w,
+                                        self_gid_w.as_deref(),
+                                        &global_to_uid,
+                                        &known_names_w,
                                     ) {
                                         dtos.push(dto);
                                     }
@@ -966,11 +1261,11 @@ async fn execute_phone_sync_v2(
                         let mut total_ins = 0usize;
                         let mut total_skip = 0usize;
                         for msg_chunk in dtos.chunks(SYNC2_SQLITE_CHUNK_SIZE) {
-                            if rt_i.cancel_flag.load(Ordering::Acquire) {
+                            if rt_w.cancel_flag.load(Ordering::Acquire) {
                                 return Err("CANCELLED".to_string());
                             }
                             let stats = {
-                                let mut store = store_i.lock().await;
+                                let mut store = store_w.lock().await;
                                 store
                                     .import_sync2_messages_chunk(&[], msg_chunk)
                                     .map_err(|e| format!("Lỗi lưu lịch sử vào SQLite: {e}"))?
@@ -981,33 +1276,167 @@ async fn execute_phone_sync_v2(
                         }
 
                         if total_ins > 0 || total_skip > 0 {
-                            update_and_emit_status(&app_i, &rt_i, |st| {
-                                st.messages_imported = st.messages_imported.saturating_add(total_ins);
-                                st.messages_skipped = st.messages_skipped.saturating_add(total_skip);
+                            update_and_emit_status(&app_w, &rt_w, |st| {
+                                st.messages_imported =
+                                    st.messages_imported.saturating_add(total_ins);
+                                st.messages_skipped =
+                                    st.messages_skipped.saturating_add(total_skip);
                             })
                             .await;
                         }
-                        Ok(())
-                    })
-                },
-            )
-            .await?;
-
-            offset = end;
-            is_first_group = false;
-            update_and_emit_status(&app, &rt, |st| {
-                st.conversations_done = offset;
-            })
-            .await;
-
-            // Refresh thread list incrementally right after the first priority batch finishes!
-            if offset <= SYNC2_FIRST_PRIORITY_PARTITIONS {
-                if let Some(st_app) = app.try_state::<AppState>() {
-                    if st_app.account.current_epoch() == expected_epoch {
-                        emit_core_delta(&app, &st_app.account, vec![CoreDeltaOp::ThreadsInvalidate]);
-                        let _ = app.emit("core://threads-updated", ());
+                    }
+                    Sync2ImportJob::SessionDone {
+                        conversations_done,
+                        refresh_threads,
+                    } => {
+                        update_and_emit_status(&app_w, &rt_w, |st| {
+                            st.conversations_done = conversations_done;
+                        })
+                        .await;
+                        if refresh_threads {
+                            if let Some(st_app) = app_w.try_state::<AppState>() {
+                                if st_app.account.current_epoch() == expected_epoch {
+                                    emit_core_delta(
+                                        &app_w,
+                                        &st_app.account,
+                                        vec![CoreDeltaOp::ThreadsInvalidate],
+                                    );
+                                    let _ = app_w.emit("core://threads-updated", ());
+                                }
+                            }
+                        }
                     }
                 }
+            }
+            Ok(())
+        });
+
+        let msg_limit = options
+            .max_messages_per_conv
+            .filter(|&n| n > 0)
+            .map(|n| n as i64)
+            .unwrap_or(2_147_483_647);
+
+        let phase2_res: Result<(), String> = async {
+            let mut offset = 0usize;
+            let mut is_first_group = true;
+            while offset < partition_items.len() {
+                let batch_len = if is_first_group {
+                    SYNC2_FIRST_PRIORITY_PARTITIONS
+                } else {
+                    SYNC2_MESSAGE_PARTITIONS_PER_SESSION
+                };
+                let end = (offset + batch_len).min(partition_items.len());
+                let slice = &partition_items[offset..end];
+                let queries: Vec<Sync2PartitionQuery> = slice
+                    .iter()
+                    .map(|(part, _)| Sync2PartitionQuery {
+                        partition: part.clone(),
+                        from: 0,
+                        to: 9_007_199_254_740_991,
+                        limit: msg_limit,
+                    })
+                    .collect();
+                let priority = if is_first_group { 0 } else { 2 };
+                ussidx = ussidx.saturating_add(1);
+
+                let tx_cb = import_tx.clone();
+                let cancel_cb = rt.cancel_flag.clone();
+
+                // Zalo PC only passes one-time `tempKey` on the very first session (`ussidx == 0`);
+                // subsequent sessions pass `""` and inherit confirmation via the same `ik`.
+                run_sync2_session(
+                    &app,
+                    &rt,
+                    &sess,
+                    &ws_cmd,
+                    &mut ws_rx,
+                    &ik,
+                    "",
+                    &device_name,
+                    "message",
+                    priority,
+                    &queries,
+                    ussidx,
+                    true,
+                    expected_epoch,
+                    move |payloads| {
+                        let tx_i = tx_cb.clone();
+                        let cancel_i = cancel_cb.clone();
+                        Box::pin(async move {
+                            if cancel_i.load(Ordering::Acquire) {
+                                return Err("CANCELLED".to_string());
+                            }
+                            if payloads.is_empty() {
+                                return Ok(());
+                            }
+                            if tx_i.send(Sync2ImportJob::Batch(payloads)).await.is_err() {
+                                return Err(if cancel_i.load(Ordering::Acquire) {
+                                    "CANCELLED".to_string()
+                                } else {
+                                    "IMPORT_WORKER_STOPPED".to_string()
+                                });
+                            }
+                            Ok(())
+                        })
+                    },
+                )
+                .await?;
+
+                offset = end;
+                is_first_group = false;
+
+                if import_tx
+                    .send(Sync2ImportJob::SessionDone {
+                        conversations_done: offset,
+                        refresh_threads: offset <= SYNC2_FIRST_PRIORITY_PARTITIONS,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return Err(if rt.cancel_flag.load(Ordering::Acquire) {
+                        "CANCELLED".to_string()
+                    } else {
+                        "IMPORT_WORKER_STOPPED".to_string()
+                    });
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        let phase2_net_ms = t_phase2_start.elapsed().as_millis();
+        let t_drain_start = tokio::time::Instant::now();
+        drop(import_tx);
+        let worker_res = match import_handle.await {
+            Ok(r) => r,
+            Err(e) => Err(format!("Tác vụ lưu lịch sử Sync2 gặp sự cố: {e}")),
+        };
+        let import_drain_ms = t_drain_start.elapsed().as_millis();
+        match (phase2_res, worker_res) {
+            (Ok(()), Ok(())) => {
+                let snap = rt.status.lock().await.clone();
+                let total_ms = t_sync_start.elapsed().as_millis();
+                eprintln!(
+                    "[teza][sync2] timing convs={} phase1={}ms meta={}ms phase2_net={}ms import_drain={}ms total={}ms imported={} skipped={} batches={}",
+                    convs.len(),
+                    phase1_ms,
+                    meta_ms,
+                    phase2_net_ms,
+                    import_drain_ms,
+                    total_ms,
+                    snap.messages_imported,
+                    snap.messages_skipped,
+                    snap.batches_done,
+                );
+            }
+            (Err(e), Ok(())) => return Err(e),
+            (Ok(()), Err(e)) => return Err(e),
+            (Err(e), Err(we)) => {
+                if e == "IMPORT_WORKER_STOPPED" {
+                    return Err(we);
+                }
+                return Err(e);
             }
         }
 
@@ -1021,11 +1450,15 @@ async fn execute_phone_sync_v2(
         }
         match result {
             Ok(()) => {
+                let finished_at = chrono_now_ms();
                 update_and_emit_status(&app, &rt, |st| {
                     st.active = false;
                     st.phase = "done".to_string();
                     st.error_message = None;
-                    st.last_sync_ts = Some(chrono_now_ms());
+                    st.last_sync_ts = Some(finished_at);
+                    st.elapsed_ms = st
+                        .started_at_ms
+                        .map(|s| finished_at.saturating_sub(s).max(0) as u64);
                 })
                 .await;
                 emit_core_delta(&app, &st_app.account, vec![CoreDeltaOp::ThreadsInvalidate]);
@@ -1095,7 +1528,8 @@ pub(crate) async fn phone_sync_start(
     rt.cancel_flag.store(false, Ordering::SeqCst);
     *rt.active_sync_id.lock().await = None;
 
-    let has_tk = rt.valid_temp_key(chrono_now_ms()).await.is_some();
+    let now_ms = chrono_now_ms();
+    let has_tk = rt.valid_temp_key(now_ms).await.is_some();
     let initial = {
         let mut st = rt.status.lock().await;
         *st = PhoneSyncStatusDto {
@@ -1109,6 +1543,8 @@ pub(crate) async fn phone_sync_start(
             error_message: None,
             has_temp_key: has_tk,
             last_sync_ts: st.last_sync_ts,
+            started_at_ms: Some(now_ms),
+            elapsed_ms: None,
         };
         st.clone()
     };
@@ -1220,4 +1656,59 @@ pub(crate) async fn phone_sync_relink_local_media(
         state.gdrive.notify_sync();
     }
     Ok(final_prog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extract_ack_error_code_detects_inner_error_when_outer_is_zero() {
+        let nested_211 = json!({
+            "error_code": 0,
+            "error_message": "Successful.",
+            "data": {
+                "error_code": 211,
+                "error_message": "Mobile client not support sync2",
+                "reqId": "req_100001"
+            }
+        });
+        assert_eq!(extract_ack_error_code(&nested_211), 211);
+        assert_eq!(
+            extract_ack_error_message(&nested_211).as_deref(),
+            Some("Mobile client not support sync2")
+        );
+        assert!(format_sync2_ack_error(211, Some("ignored")).contains("mã 211"));
+
+        let nested_err = json!({
+            "error_code": 0,
+            "data": { "err": -5, "message": "Rate limited" }
+        });
+        assert_eq!(extract_ack_error_code(&nested_err), -5);
+        assert_eq!(
+            extract_ack_error_message(&nested_err).as_deref(),
+            Some("Rate limited")
+        );
+        assert!(format_sync2_ack_error(-5, Some("Rate limited")).contains("Rate limited"));
+
+        let ok_ack = json!({
+            "error_code": 0,
+            "error_message": "Successful.",
+            "data": { "reqId": "req_100002" }
+        });
+        assert_eq!(extract_ack_error_code(&ok_ack), 0);
+        assert_eq!(extract_ack_error_message(&ok_ack), None);
+    }
+
+    #[test]
+    fn sync2_req_ids_match_zalo_pc_req_format_and_increment() {
+        let a = next_sync2_req_id();
+        let b = next_sync2_req_id();
+        assert!(a.starts_with("req_"));
+        assert!(b.starts_with("req_"));
+        let na: u64 = a.strip_prefix("req_").unwrap().parse().unwrap();
+        let nb: u64 = b.strip_prefix("req_").unwrap().parse().unwrap();
+        assert_eq!(nb, na + 1);
+    }
 }

@@ -8372,20 +8372,97 @@ fn parse_transfer_msg_control_events(
     }
 }
 
+fn unwrap_control_container_cow(node: &Value) -> std::borrow::Cow<'_, Value> {
+    let mut current = std::borrow::Cow::Borrowed(node);
+    for _ in 0..4 {
+        let unwrapped_self = match current.as_ref() {
+            Value::String(_) => {
+                let parsed = unwrap_json_value(current.as_ref());
+                if parsed.is_object() || parsed.is_array() {
+                    Some(parsed)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(parsed) = unwrapped_self {
+            current = std::borrow::Cow::Owned(parsed);
+        }
+
+        let r = current.as_ref();
+        if has_controls_array(r)
+            || r.get("controls")
+                .is_some_and(|v| v.is_string() && unwrap_json_value(v).is_array())
+            || r.get("actions")
+                .is_some_and(|v| v.is_string() && unwrap_json_value(v).is_array())
+            || r.get("act_type").is_some()
+            || r.get("content").is_some()
+        {
+            break;
+        }
+        let data_wraps_controls = r.get("data").is_some_and(|d| {
+            let ud = unwrap_json_value(d);
+            value_wraps_controls(&ud)
+        });
+        let is_direct_typed_control = r
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            && !data_wraps_controls;
+        if is_direct_typed_control {
+            break;
+        }
+        match r.get("data") {
+            Some(inner) if inner.is_object() || inner.is_array() => {
+                let cloned = inner.clone();
+                current = std::borrow::Cow::Owned(cloned);
+            }
+            Some(Value::String(_)) => {
+                let parsed = unwrap_json_value(r.get("data").unwrap());
+                if parsed.is_object() || parsed.is_array() {
+                    current = std::borrow::Cow::Owned(parsed);
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    current
+}
+
 fn collect_controls_from_node(
     node: &Value,
     my_uid: &str,
     send2me_id: &str,
     out: &mut Vec<WsParsedAction>,
 ) {
-    let effective = unwrap_control_container(node);
+    let effective_cow = unwrap_control_container_cow(node);
+    let effective = effective_cow.as_ref();
+    let controls_owned = effective
+        .get("controls")
+        .filter(|v| v.is_string())
+        .map(unwrap_json_value);
+    let actions_owned = effective
+        .get("actions")
+        .filter(|v| v.is_string())
+        .map(unwrap_json_value);
     let mut items: Vec<&Value> = Vec::new();
     let mut matched_bucket = false;
-    if let Some(arr) = effective.get("controls").and_then(Value::as_array) {
+    if let Some(arr) = effective
+        .get("controls")
+        .and_then(Value::as_array)
+        .or_else(|| controls_owned.as_ref().and_then(Value::as_array))
+    {
         matched_bucket = true;
         items.extend(arr.iter());
     }
-    if let Some(arr) = effective.get("actions").and_then(Value::as_array) {
+    if let Some(arr) = effective
+        .get("actions")
+        .and_then(Value::as_array)
+        .or_else(|| actions_owned.as_ref().and_then(Value::as_array))
+    {
         matched_bucket = true;
         items.extend(arr.iter());
     }
@@ -13540,6 +13617,34 @@ mod tests {
                 assert_eq!(*error_code, -5);
             }
             other => panic!("expected Sync2Error, got {other:?}"),
+        }
+
+        // Also verify cmd 601 (CTRL_PUSH_CTRL) with stringified outer `data` and stringified `content`
+        let ev_push_nested = WsEvent {
+            cmd: CMD_CTRL_PUSH_CTRL,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "error_code": 0,
+                "data": {
+                    "error_code": 0,
+                    "data": "{\"controls\":[{\"controlId\":777,\"content\":\"{\\\"act_type\\\":\\\"transfer_sync2\\\",\\\"act\\\":\\\"transfer_status\\\",\\\"data\\\":\\\"{\\\\\\\"syncId\\\\\\\":\\\\\\\"NESTED_SID_32_CHARS_0123456789AB\\\\\\\",\\\\\\\"status\\\\\\\":4,\\\\\\\"fromDevice\\\\\\\":0}\\\"}\"}]}"
+                }
+            }),
+        };
+        let nested_actions = parse_ws_event(&ev_push_nested, "999", "");
+        assert_eq!(nested_actions.len(), 1);
+        match &nested_actions[0] {
+            WsParsedAction::Sync2Status {
+                sync_id,
+                status,
+                from_device,
+            } => {
+                assert_eq!(sync_id, "NESTED_SID_32_CHARS_0123456789AB");
+                assert_eq!(*status, 4);
+                assert_eq!(*from_device, 0);
+            }
+            other => panic!("expected nested Sync2Status, got {other:?}"),
         }
     }
 

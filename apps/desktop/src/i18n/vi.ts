@@ -2321,6 +2321,7 @@ export const vi = {
   phoneSyncScopeLabel: "Phạm vi đồng bộ",
   phoneSyncScopeAll: "Toàn bộ lịch sử",
   phoneSyncScopeRecent100: "100 hội thoại gần nhất",
+  phoneSyncScopeRecent10: "10 hội thoại gần nhất",
   phoneSyncStartBtn: "Đồng bộ từ điện thoại",
   phoneSyncStartingBtn: "Đang gửi yêu cầu...",
   phoneSyncCancelBtn: "Dừng đồng bộ",

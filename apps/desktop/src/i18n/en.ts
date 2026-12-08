@@ -2313,6 +2313,7 @@ export const en: Record<TranslationKey, string> = {
   phoneSyncScopeLabel: "Sync scope",
   phoneSyncScopeAll: "Full history",
   phoneSyncScopeRecent100: "Latest 100 conversations",
+  phoneSyncScopeRecent10: "Latest 10 conversations",
   phoneSyncStartBtn: "Sync from phone",
   phoneSyncStartingBtn: "Sending request...",
   phoneSyncCancelBtn: "Cancel sync",

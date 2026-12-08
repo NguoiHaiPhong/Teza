@@ -8389,6 +8389,8 @@ export const bridge = {
         error_message: null,
         has_temp_key: false,
         last_sync_ts: null,
+        started_at_ms: null,
+        elapsed_ms: null,
       };
     }
     return invoke<PhoneSyncStatusDto>("phone_sync_get_status");
@@ -8407,6 +8409,8 @@ export const bridge = {
         error_message: null,
         has_temp_key: false,
         last_sync_ts: Date.now(),
+        started_at_ms: Date.now(),
+        elapsed_ms: 120,
       };
     }
     return invoke<PhoneSyncStatusDto>("phone_sync_start", { options: options ?? null });
@@ -8425,6 +8429,8 @@ export const bridge = {
         error_message: null,
         has_temp_key: false,
         last_sync_ts: null,
+        started_at_ms: null,
+        elapsed_ms: null,
       };
     }
     return invoke<PhoneSyncStatusDto>("phone_sync_cancel");

@@ -1671,7 +1671,7 @@ pub(crate) async fn restart_ws_worker(
                 }
                 WsSignal::Event(ev) => {
                     if crate::diag::enabled()
-                        && matches!(ev.cmd, 601 | 611 | 612 | 613)
+                        && matches!(ev.cmd, 590 | 591 | 592 | 601 | 603 | 611 | 612 | 613)
                     {
                         crate::diag::log_line(
                             "ws-raw",
@@ -1689,7 +1689,7 @@ pub(crate) async fn restart_ws_worker(
                     let mut actions = parse_ws_event(&ev, &my_uid, &send2me_id);
                     if actions.is_empty() {
                         if crate::diag::enabled()
-                            && matches!(ev.cmd, 601 | 611 | 612 | 613)
+                            && matches!(ev.cmd, 601 | 603 | 611 | 612 | 613)
                         {
                             crate::diag::log_line(
                                 "ws-parsed-empty",

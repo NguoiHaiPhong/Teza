@@ -2314,6 +2314,7 @@ export const ko: Record<TranslationKey, string> = {
   phoneSyncScopeLabel: "동기화 범위",
   phoneSyncScopeAll: "전체 기록",
   phoneSyncScopeRecent100: "최근 대화 100개",
+  phoneSyncScopeRecent10: "최근 대화 10개",
   phoneSyncStartBtn: "휴대폰에서 동기화",
   phoneSyncStartingBtn: "요청 전송 중...",
   phoneSyncCancelBtn: "동기화 중지",

@@ -33,9 +33,10 @@ export default function PhoneHistorySyncPanel({ connStatus, onStorageStatsChange
 
   // Card 1: Phone-to-PC Message Sync V2 state
   const [syncStatus, setSyncStatus] = useState<PhoneSyncStatusDto | null>(null);
-  const [syncScope, setSyncScope] = useState<"all" | "recent100">("all");
+  const [syncScope, setSyncScope] = useState<"all" | "recent100" | "recent10">("all");
   const [syncStarting, setSyncStarting] = useState(false);
   const [syncLocalErr, setSyncLocalErr] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Card 2: Auto-detected Local Zalo PC Media Relinker state
   const [detectedDirs, setDetectedDirs] = useState<DetectedZaloMediaDirDto[]>([]);
@@ -135,9 +136,13 @@ export default function PhoneHistorySyncPanel({ connStatus, onStorageStatsChange
     setSyncStarting(true);
     setSyncLocalErr(null);
     try {
-      const st = await bridge.phoneSyncStart(
-        syncScope === "recent100" ? { max_conversations: 100 } : undefined,
-      );
+      const opts =
+        syncScope === "recent10"
+          ? { max_conversations: 10 }
+          : syncScope === "recent100"
+            ? { max_conversations: 100 }
+            : undefined;
+      const st = await bridge.phoneSyncStart(opts);
       if (mountedRef.current) {
         setSyncStatus(st);
       }
@@ -238,6 +243,37 @@ export default function PhoneHistorySyncPanel({ connStatus, onStorageStatsChange
   const isSyncActive = Boolean(syncStatus?.active);
   const phase = syncStatus?.phase ?? "idle";
   const isOnline = connStatus === "connected";
+
+  useEffect(() => {
+    if (!isSyncActive) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isSyncActive]);
+
+  const formatElapsed = (ms: number | null | undefined): string | null => {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return null;
+    if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+    const totalSec = Math.floor(ms / 1000);
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${mins}m ${secs}s`;
+  };
+
+  const liveElapsedMs =
+    isSyncActive && syncStatus?.started_at_ms
+      ? Math.max(0, nowMs - syncStatus.started_at_ms)
+      : null;
+  const doneElapsedMs = syncStatus?.elapsed_ms ?? null;
+  const doneTotalMsgs =
+    (syncStatus?.messages_imported ?? 0) + (syncStatus?.messages_skipped ?? 0);
+  const doneSpeedPerSec =
+    doneElapsedMs && doneElapsedMs >= 100 && doneTotalMsgs > 0
+      ? Math.round((doneTotalMsgs * 1000) / doneElapsedMs)
+      : null;
+
   const pct =
     syncStatus && syncStatus.conversations_total > 0
       ? Math.min(
@@ -306,7 +342,10 @@ export default function PhoneHistorySyncPanel({ connStatus, onStorageStatsChange
               id="teza-phone-sync-scope"
               value={syncScope}
               disabled={isSyncActive || syncStarting}
-              onChange={(e) => setSyncScope(e.target.value === "recent100" ? "recent100" : "all")}
+              onChange={(e) => {
+                const v = e.target.value;
+                setSyncScope(v === "recent10" || v === "recent100" ? v : "all");
+              }}
               className="rounded-lg px-2.5 py-1 text-xs font-medium outline-none disabled:opacity-50"
               style={{
                 background: "var(--bg-sidebar)",
@@ -316,6 +355,7 @@ export default function PhoneHistorySyncPanel({ connStatus, onStorageStatsChange
             >
               <option value="all">{t("phoneSyncScopeAll")}</option>
               <option value="recent100">{t("phoneSyncScopeRecent100")}</option>
+              <option value="recent10">{t("phoneSyncScopeRecent10")}</option>
             </select>
           </div>
 
@@ -460,6 +500,9 @@ export default function PhoneHistorySyncPanel({ connStatus, onStorageStatsChange
                     skipped: syncStatus.messages_skipped,
                     batches: syncStatus.batches_done,
                   })}
+                  {liveElapsedMs !== null && formatElapsed(liveElapsedMs)
+                    ? ` • ${formatElapsed(liveElapsedMs)}`
+                    : ""}
                 </div>
               )}
             </div>
@@ -483,6 +526,9 @@ export default function PhoneHistorySyncPanel({ connStatus, onStorageStatsChange
                   skipped: syncStatus.messages_skipped,
                   convsTotal: syncStatus.conversations_total,
                 })}
+                {formatElapsed(doneElapsedMs)
+                  ? ` • ${formatElapsed(doneElapsedMs)}${doneSpeedPerSec ? ` (~${doneSpeedPerSec} msg/s)` : ""}`
+                  : ""}
               </div>
             </div>
           </div>
