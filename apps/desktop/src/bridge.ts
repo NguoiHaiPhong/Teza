@@ -49,6 +49,7 @@ import type {
   CreateGroupResultDto,
   CreateScheduledMessageInput,
   CreatedApiClientDto,
+  DetectedZaloMediaDirDto,
   DraftTranslateTone,
   DraftTranslationResult,
   FolderFilter,
@@ -80,6 +81,7 @@ import type {
   LocalApiStatusDto,
   LocalHistoryExportResultDto,
   LocalHistoryImportResultDto,
+  LocalMediaRelinkProgressDto,
   MediaStorePageDto,
   MediaVaultConfigDto,
   MediaVaultStatsDto,
@@ -120,6 +122,8 @@ import type {
   PendingGroupMemberDto,
   PendingGroupMembersResultDto,
   PendingReviewItemResultDto,
+  PhoneSyncStartOptionsDto,
+  PhoneSyncStatusDto,
   PhotoAlbumBundle,
   PollDto,
   PreloadConversResultDto,
@@ -8268,5 +8272,112 @@ export const bridge = {
         cb(event.payload);
       },
     );
+  },
+
+  // ==================== Phone-to-PC Message Sync V2 & Local Zalo Media Relinker ====================
+
+  async phoneSyncGetStatus(): Promise<PhoneSyncStatusDto> {
+    if (!isTauri()) {
+      return {
+        active: false,
+        phase: "idle",
+        conversations_total: 0,
+        conversations_done: 0,
+        messages_imported: 0,
+        messages_skipped: 0,
+        batches_done: 0,
+        error_message: null,
+        has_temp_key: false,
+        last_sync_ts: null,
+      };
+    }
+    return invoke<PhoneSyncStatusDto>("phone_sync_get_status");
+  },
+
+  async phoneSyncStart(options?: PhoneSyncStartOptionsDto): Promise<PhoneSyncStatusDto> {
+    if (!isTauri()) {
+      return {
+        active: false,
+        phase: "done",
+        conversations_total: DEMO_THREADS.length,
+        conversations_done: DEMO_THREADS.length,
+        messages_imported: 0,
+        messages_skipped: 0,
+        batches_done: 1,
+        error_message: null,
+        has_temp_key: false,
+        last_sync_ts: Date.now(),
+      };
+    }
+    return invoke<PhoneSyncStatusDto>("phone_sync_start", { options: options ?? null });
+  },
+
+  async phoneSyncCancel(): Promise<PhoneSyncStatusDto> {
+    if (!isTauri()) {
+      return {
+        active: false,
+        phase: "cancelled",
+        conversations_total: 0,
+        conversations_done: 0,
+        messages_imported: 0,
+        messages_skipped: 0,
+        batches_done: 0,
+        error_message: null,
+        has_temp_key: false,
+        last_sync_ts: null,
+      };
+    }
+    return invoke<PhoneSyncStatusDto>("phone_sync_cancel");
+  },
+
+  async onPhoneSyncStatus(cb: (status: PhoneSyncStatusDto) => void): Promise<() => void> {
+    if (!isTauri()) {
+      return () => {};
+    }
+    return listen<PhoneSyncStatusDto>("core://phone-sync-status", (event) => {
+      cb(event.payload);
+    });
+  },
+
+  async phoneSyncDetectMediaDirs(): Promise<DetectedZaloMediaDirDto[]> {
+    if (!isTauri()) {
+      return [];
+    }
+    return invoke<DetectedZaloMediaDirDto[]>("phone_sync_detect_media_dirs");
+  },
+
+  async phoneSyncPickMediaDir(): Promise<string | null> {
+    if (!isTauri()) {
+      return null;
+    }
+    return invoke<string | null>("phone_sync_pick_media_dir");
+  },
+
+  async phoneSyncRelinkLocalMedia(dirs: string[]): Promise<LocalMediaRelinkProgressDto> {
+    if (!isTauri()) {
+      return {
+        phase: "done",
+        scanned_files: 0,
+        checked_messages: 0,
+        total_messages: 0,
+        already_cached: 0,
+        relinked: 0,
+        skipped_unmatched: 0,
+        errors: 0,
+        done: true,
+      };
+    }
+    return invoke<LocalMediaRelinkProgressDto>("phone_sync_relink_local_media", { dirs });
+  },
+
+  async onPhoneRelinkProgress(
+    cb: (progress: LocalMediaRelinkProgressDto) => void,
+  ): Promise<() => void> {
+    if (!isTauri()) {
+      return () => {};
+    }
+    return listen<LocalMediaRelinkProgressDto>("core://phone-relink-progress", (event) => {
+      cb(event.payload);
+    });
   },
 };

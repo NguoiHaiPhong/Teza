@@ -1117,6 +1117,12 @@ async fn call_sticker_suggest_endpoint(
                     ensure_not_expired(&dec)?;
                     let err_code = dec.get("error_code").and_then(Value::as_i64).unwrap_or(0);
                     if err_code != 0 {
+                        // Zalo returns error_code=212 ("Không tìm thấy") on `/sticker/search`
+                        // when no stickers match the typed keyword — treat it as an empty hit.
+                        if req.endpoint_label == "search" && err_code == 212 {
+                            record_healthy_sticker_host(base);
+                            return Ok((Vec::new(), Vec::new()));
+                        }
                         let msg = dec
                             .get("error_message")
                             .and_then(Value::as_str)
@@ -1256,35 +1262,9 @@ async fn fetch_sticker_suggest_bundle(
             Ok((hydrated, gifs))
         }
         Ok((_empty, gifs)) => {
-            // Primary answered cleanly (`error_code == 0`) with 0 stickers — try legacy `/suggest`
-            // on the now-preferred healthy host, preserving any `sugg_gif` returned by primary.
-            let legacy_body = obj(&[("keyword", json!(keyword)), ("imei", json!(session.imei))]);
-            if let Ok(legacy_params) = session.encoded_params(&legacy_body) {
-                let ordered_hosts = sticker_suggest_hosts(session);
-                match call_sticker_suggest_endpoint(
-                    session,
-                    &ordered_hosts,
-                    &legacy_params,
-                    SuggestEndpointRequest {
-                        endpoint_path: "api/message/sticker/suggest",
-                        endpoint_label: "legacy",
-                        timeout: legacy_timeout,
-                        category,
-                        kw_len,
-                        parse_gifs: false,
-                    },
-                )
-                .await
-                {
-                    Ok((items, _)) if !items.is_empty() => {
-                        let hydrated =
-                            hydrate_missing_sticker_details(session, items, hydrate_limit).await;
-                        return Ok((hydrated, gifs));
-                    }
-                    Err(e) if is_expired_err(&e) => return Err(e),
-                    _ => {}
-                }
-            }
+            // Primary `/suggest/stickers` answered cleanly (`error_code == 0`) with 0 stickers.
+            // Do not hammer the retired legacy `/api/message/sticker/suggest` (HTTP 404) endpoint
+            // on every unmatched keyword.
             Ok((Vec::new(), gifs))
         }
         Err(err) => {

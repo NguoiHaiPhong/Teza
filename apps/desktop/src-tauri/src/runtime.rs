@@ -41,6 +41,7 @@ use crate::commands::media::{
     classify_ws_auto_cache_kind, rebind_media_vault_unlocked, should_auto_cache_kind,
     validate_teza_media_remote_url,
 };
+use crate::commands::phone_sync::{PhoneSyncRuntime, Sync2WsEvent};
 use crate::commands::sync::GDriveRuntime;
 use crate::delta::{emit_core_delta_for_app, CoreDeltaOp, ThreadDeltaPatch};
 use crate::{call, local_api, mcp_bridge, notify_popup, scheduler, webapp_accounts};
@@ -108,7 +109,9 @@ pub struct AccountRuntime {
     pub store_reader: Arc<RwLock<Arc<MessageStoreReader>>>,
     pub media_vault: Arc<RwLock<Arc<MediaVault>>>,
     pub gdrive: Arc<GDriveRuntime>,
+    pub phone_sync: Arc<PhoneSyncRuntime>,
     pub ws_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    pub ws_cmd_tx: Arc<Mutex<Option<socket::WsCommandSender>>>,
     pub qr_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     pub qr_generation: Arc<AtomicU64>,
     pub active_thread_id: Arc<Mutex<Option<String>>>,
@@ -635,6 +638,11 @@ pub(crate) async fn clear_expired_session(
         }
     }
     if let Some(st) = app.try_state::<AppState>() {
+        let prev_ws_cmd = st.account.ws_cmd_tx.lock().await.take();
+        st.account
+            .phone_sync
+            .clear_for_logout(prev_ws_cmd.as_ref(), Some(app))
+            .await;
         *st.active_thread_id.lock().await = None;
         st.account.bump_epoch();
         bump_all_ai_session_epochs(&st.ai_session_epochs).await;
@@ -1562,7 +1570,12 @@ pub(crate) async fn restart_ws_worker(
             let store = store_arc.lock().await;
             store.load_ws_queue_cursors()
         };
-        let mut rx = socket::spawn_with_cursors(sess_clone.clone_shallow(), initial_cursors);
+        let ws_imei = sess_clone.imei.clone();
+        let (mut rx, cmd_tx) =
+            socket::spawn_with_cursors_and_commands(sess_clone.clone_shallow(), initial_cursors);
+        if let Some(st) = app.try_state::<AppState>() {
+            *st.account.ws_cmd_tx.lock().await = Some(cmd_tx);
+        }
         let initial_titles = if let Some(st) = app.try_state::<AppState>() {
             let reader = st.store_reader.read().await.clone();
             tokio::task::spawn_blocking(move || reader.resolve_known_titles().unwrap_or_default())
@@ -1671,6 +1684,67 @@ pub(crate) async fn restart_ws_worker(
                                     *is_unread,
                                     last_msg_id.as_deref(),
                                 );
+                            }
+                            WsParsedAction::Sync2TransferAfterLogin { temp_key, imei, .. } => {
+                                if imei.is_empty() || *imei == ws_imei {
+                                    if let Some(st) = app.try_state::<AppState>() {
+                                        st.account
+                                            .phone_sync
+                                            .record_temp_key(temp_key.clone(), chrono_now_ms())
+                                            .await;
+                                        let snap = st.account.phone_sync.status_snapshot().await;
+                                        let _ = app.emit("core://phone-sync-status", &snap);
+                                    }
+                                }
+                            }
+                            WsParsedAction::Sync2Status {
+                                sync_id,
+                                status,
+                                from_device,
+                            } => {
+                                if let Some(st) = app.try_state::<AppState>() {
+                                    st.account.phone_sync.push_ws_event(Sync2WsEvent::Status {
+                                        sync_id: sync_id.clone(),
+                                        status: *status,
+                                        from_device: *from_device,
+                                    });
+                                }
+                            }
+                            WsParsedAction::Sync2UploadBatch {
+                                sync_id,
+                                idx,
+                                is_last,
+                                err,
+                                error_code,
+                                msg_url,
+                                batch_type,
+                            } => {
+                                if let Some(st) = app.try_state::<AppState>() {
+                                    st.account
+                                        .phone_sync
+                                        .push_ws_event(Sync2WsEvent::UploadBatch {
+                                            sync_id: sync_id.clone(),
+                                            idx: *idx,
+                                            is_last: *is_last,
+                                            err: *err,
+                                            error_code: *error_code,
+                                            msg_url: msg_url.clone(),
+                                            batch_type: *batch_type,
+                                        });
+                                }
+                            }
+                            WsParsedAction::Sync2Error {
+                                sync_id,
+                                idx,
+                                error_code,
+                            } => {
+                                if let Some(st) = app.try_state::<AppState>() {
+                                    st.account.phone_sync.push_ws_event(Sync2WsEvent::Error {
+                                        sync_id: sync_id.clone(),
+                                        idx: *idx,
+                                        error_code: *error_code,
+                                    });
+                                }
                             }
                             _ => {}
                         }
@@ -2528,7 +2602,11 @@ pub(crate) async fn restart_ws_worker(
                                 }
                                 WsParsedAction::FileUploadDone { .. }
                                 | WsParsedAction::PhotoUploadDone(_)
-                                | WsParsedAction::VoiceUploadDone(_) => {}
+                                | WsParsedAction::VoiceUploadDone(_)
+                                | WsParsedAction::Sync2TransferAfterLogin { .. }
+                                | WsParsedAction::Sync2Status { .. }
+                                | WsParsedAction::Sync2UploadBatch { .. }
+                                | WsParsedAction::Sync2Error { .. } => {}
                             }
                         }
                     }
@@ -3082,6 +3160,12 @@ pub(crate) fn main_window_hwnd(app: &AppHandle) -> Option<usize> {
 /// Shared idempotent graceful shutdown routine invoked consistently on Tray Quit,
 /// `RunEvent::Exit`, and before Windows updater process termination.
 pub(crate) async fn graceful_shutdown_services(state: &AppState) {
+    let prev_ws_cmd = state.account.ws_cmd_tx.lock().await.take();
+    let _ = state
+        .account
+        .phone_sync
+        .cancel_active(prev_ws_cmd.as_ref(), None)
+        .await;
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
     cancel_all_upload_flags(&state.upload_cancel_flags).await;
     state.mcp_bridge.stop().await;

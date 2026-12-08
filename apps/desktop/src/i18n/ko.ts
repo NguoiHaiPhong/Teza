@@ -2305,4 +2305,46 @@ export const ko: Record<TranslationKey, string> = {
     "로컬 SQLite 대화 기록을 AES-256-GCM 암호화 .tezabak 파일로 내보내거나 다른 기기의 백업을 가져와 1:1 메시지를 즉시 복원하세요.",
   storageLocalBackupExportBtn: "암호화 기록 내보내기",
   storageLocalBackupImportBtn: "암호화 기록 가져오기",
+  phoneSyncSectionHeading: "이전 Zalo 기록 동기화 (휴대폰 & Zalo PC)",
+  phoneSyncTitle: "휴대폰에서 메시지 동기화 (Zalo Sync V2)",
+  phoneSyncDesc:
+    "순수 Rust 종단간 암호화 채널을 통해 휴대폰 Zalo의 전체 대화 기록을 가져옵니다 (일반 계정 지원, zCloud 불필요).",
+  phoneSyncE2eeBadge: "순수 Rust E2EE",
+  phoneSyncFastBadge: "즉시 동기화 (확인 불필요)",
+  phoneSyncScopeLabel: "동기화 범위",
+  phoneSyncScopeAll: "전체 기록",
+  phoneSyncScopeRecent100: "최근 대화 100개",
+  phoneSyncStartBtn: "휴대폰에서 동기화",
+  phoneSyncStartingBtn: "요청 전송 중...",
+  phoneSyncCancelBtn: "동기화 중지",
+  phoneSyncWaitingConfirmTitle: "휴대폰 확인 대기 중",
+  phoneSyncWaitingConfirmDesc:
+    "휴대폰에서 Zalo 앱을 열고 표시된 확인 알림에서 \"지금 동기화\"를 눌러 주세요.",
+  phoneSyncPausedIdleTitle: "휴대폰 동기화가 일시 중지됨",
+  phoneSyncPausedIdleDesc:
+    "Teza가 깨우기 신호를 보냈습니다. 완료될 때까지 휴대폰 Zalo 화면을 켜 두세요.",
+  phoneSyncPhaseConversations: "휴대폰에서 대화 목록을 받는 중...",
+  phoneSyncPhaseMessages: "이전 메시지를 복호화하여 저장하는 중...",
+  phoneSyncProgressStats: "대화 {convsDone}/{convsTotal}개 • +{imported}개 신규 • {skipped}개 기존 • {batches}배치",
+  phoneSyncDoneTitle: "휴대폰 기록 동기화가 완료되었습니다",
+  phoneSyncDoneSummary: "+{imported}개 신규 메시지 • {skipped}개 이미 존재 (대화 {convsTotal}개)",
+  phoneSyncCancelledInfo: "휴대폰 기록 동기화가 취소되었습니다.",
+  phoneSyncOfflineNote: "휴대폰에서 기록을 동기화하려면 Zalo가 온라인 상태여야 합니다.",
+  localMediaRelinkTitle: "Zalo PC의 이전 사진/파일 자동 연결",
+  localMediaRelinkDesc:
+    "14일이 지난 첨부 파일은 Zalo 서버에서 만료될 수 있습니다. Teza가 PC의 ZaloDownloads 및 Zalo Received Files 폴더를 자동 감지해 암호화 미디어 보관함으로 복원합니다.",
+  localMediaRelinkPrivacyNote:
+    "선택한 폴더의 일반 미디어/문서 파일만 읽으며 Zalo PC 암호화 DB나 키에는 절대 접근하지 않습니다.",
+  localMediaRelinkRescanBtn: "다시 검색",
+  localMediaRelinkAddFolderBtn: "폴더 추가...",
+  localMediaRelinkRunBtn: "Teza 미디어 보관함에 연결",
+  localMediaRelinkRunningBtn: "스캔 및 연결 중...",
+  localMediaRelinkNoneFound:
+    "이 PC에서 ZaloDownloads 또는 Zalo Received Files 폴더를 자동으로 찾지 못했습니다. \"폴더 추가...\"로 직접 선택하세요.",
+  localMediaRelinkFileCount: "약 {count}개 파일",
+  localMediaRelinkProgress:
+    "{scanned}개 스캔 • 미디어 {checked}/{total}개 확인 • +{relinked}개 연결 • {cached}개 이미 저장됨",
+  localMediaRelinkDoneTitle: "로컬 미디어 연결이 완료되었습니다",
+  localMediaRelinkDoneSummary:
+    "+{relinked}개 Teza 보관함에 복원됨 • {cached}개 이미 있음 • {unmatched}개 미일치",
 };

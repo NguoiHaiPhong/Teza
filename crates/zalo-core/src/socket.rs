@@ -51,6 +51,9 @@ pub const CMD_PUSH_MSG_E2EE_GROUP: u16 = 552;
 pub const CMD_E2EE_DELIVER_SEEN_1_1: u16 = 553;
 pub const CMD_E2EE_DELIVER_SEEN_GROUP: u16 = 554;
 pub const CMD_GET_MSG: u16 = 570;
+pub const CMD_SYNC2_REQUEST: u16 = 590;
+pub const CMD_SYNC2_ACK_DELETE: u16 = 591;
+pub const CMD_SYNC2_WAKE_UP: u16 = 592;
 
 pub const CMD_CTRL_PUSH_CTRL: u16 = 601;
 pub const CMD_CTRL_ACTION: u16 = 602;
@@ -567,6 +570,54 @@ fn compute_backoff_after_run(
     (sleep_secs, next_backoff)
 }
 
+/// Client-initiated outbound WebSocket frame command (e.g. Sync V2 `cmd 590/591/592`).
+#[derive(Debug)]
+pub struct WsOutboundCommand {
+    pub frame: Vec<u8>,
+    pub req_id: Option<String>,
+    pub ack_tx: Option<tokio::sync::oneshot::Sender<Result<Value>>>,
+}
+
+/// Sender handle for pushing client-initiated binary frames into the active `zpw_ws` connection.
+#[derive(Clone, Debug)]
+pub struct WsCommandSender {
+    tx: mpsc::UnboundedSender<WsOutboundCommand>,
+}
+
+impl WsCommandSender {
+    /// Send a raw binary WS frame and optionally wait for its `reqId`-correlated ACK response.
+    pub async fn send_request(
+        &self,
+        frame: Vec<u8>,
+        req_id: String,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(WsOutboundCommand {
+                frame,
+                req_id: Some(req_id),
+                ack_tx: Some(ack_tx),
+            })
+            .map_err(|_| anyhow!("Kết nối WebSocket Zalo chưa sẵn sàng"))?;
+        tokio::time::timeout(timeout, ack_rx)
+            .await
+            .map_err(|_| anyhow!("Quá thời gian chờ phản hồi WebSocket Zalo"))?
+            .map_err(|_| anyhow!("Kết nối WebSocket bị ngắt trong lúc chờ phản hồi"))?
+    }
+
+    /// Fire-and-forget binary WS frame (best effort, e.g. cancel/wakeup).
+    pub fn send_fire_and_forget(&self, frame: Vec<u8>) -> Result<()> {
+        self.tx
+            .send(WsOutboundCommand {
+                frame,
+                req_id: None,
+                ack_tx: None,
+            })
+            .map_err(|_| anyhow!("Kết nối WebSocket Zalo chưa sẵn sàng"))
+    }
+}
+
 /// Spawn background `zpw_ws` loop. Dropping the returned receiver terminates the loop.
 pub fn spawn(sess: Session) -> mpsc::UnboundedReceiver<WsSignal> {
     spawn_with_cursors(sess, HashMap::new())
@@ -579,7 +630,18 @@ pub fn spawn_with_cursors(
     sess: Session,
     initial_cursors: HashMap<String, WsQueueCursor>,
 ) -> mpsc::UnboundedReceiver<WsSignal> {
+    let (rx, _cmd_tx) = spawn_with_cursors_and_commands(sess, initial_cursors);
+    rx
+}
+
+/// Spawn background `zpw_ws` loop returning both the inbound [`WsSignal`] receiver AND an
+/// outbound [`WsCommandSender`] for bidirectional commands such as Sync V2 (`cmd 590/591/592`).
+pub fn spawn_with_cursors_and_commands(
+    sess: Session,
+    initial_cursors: HashMap<String, WsQueueCursor>,
+) -> (mpsc::UnboundedReceiver<WsSignal>, WsCommandSender) {
     let (tx, rx) = mpsc::unbounded_channel();
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WsOutboundCommand>();
     tokio::spawn(async move {
         let mut backoff = 2u64;
         let mut endpoint_idx = 0usize;
@@ -595,7 +657,14 @@ pub fn spawn_with_cursors(
             let run_res = tokio::select! {
                 biased;
                 _ = tx.closed() => break,
-                res = run_once(&sess, &tx, endpoint_idx, &mut reached_authed, &mut queue_cursors) => res,
+                res = run_once(
+                    &sess,
+                    &tx,
+                    &mut cmd_rx,
+                    endpoint_idx,
+                    &mut reached_authed,
+                    &mut queue_cursors,
+                ) => res,
             };
             let is_clean_disconnect = match run_res {
                 Ok(WsRunOutcome::Disconnected) => true,
@@ -635,12 +704,13 @@ pub fn spawn_with_cursors(
             }
         }
     });
-    rx
+    (rx, WsCommandSender { tx: cmd_tx })
 }
 
 async fn run_once(
     sess: &Session,
     tx: &mpsc::UnboundedSender<WsSignal>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<WsOutboundCommand>,
     endpoint_idx: usize,
     reached_authed: &mut bool,
     queue_cursors: &mut HashMap<String, WsQueueCursor>,
@@ -677,7 +747,7 @@ async fn run_once(
         )
         .await
         .map_err(|_| anyhow!("ws relay upgrade timeout"))??;
-        ws_loop_with_cursors(ws, tx, reached_authed, queue_cursors).await
+        ws_loop_with_cursors(ws, tx, cmd_rx, reached_authed, queue_cursors).await
     } else {
         let (ws, _resp) = tokio::time::timeout(
             Duration::from_secs(WS_HANDSHAKE_TIMEOUT_SECS),
@@ -685,7 +755,7 @@ async fn run_once(
         )
         .await
         .map_err(|_| anyhow!("ws connect timeout"))??;
-        ws_loop_with_cursors(ws, tx, reached_authed, queue_cursors).await
+        ws_loop_with_cursors(ws, tx, cmd_rx, reached_authed, queue_cursors).await
     }
 }
 
@@ -759,6 +829,43 @@ fn has_more_flag(payload: &Value) -> bool {
     }
 }
 
+fn is_sync2_ack_cmd(cmd: u16) -> bool {
+    matches!(
+        cmd,
+        CMD_SYNC2_REQUEST | CMD_SYNC2_ACK_DELETE | CMD_SYNC2_WAKE_UP
+    )
+}
+
+fn extract_ws_req_id(v: &Value) -> Option<String> {
+    for ptr in ["/reqId", "/data/reqId", "/req_id", "/data/req_id"] {
+        match v.pointer(ptr) {
+            Some(Value::String(s)) if !s.trim().is_empty() => return Some(s.trim().to_string()),
+            Some(Value::Number(n)) => return Some(n.to_string()),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn deliver_pending_ack(
+    pending_acks: &mut HashMap<String, tokio::sync::oneshot::Sender<Result<Value>>>,
+    payload: &Value,
+) {
+    if let Some(rid) = extract_ws_req_id(payload) {
+        if let Some(ack_tx) = pending_acks.remove(&rid) {
+            let _ = ack_tx.send(Ok(payload.clone()));
+            return;
+        }
+    }
+    if pending_acks.len() == 1 {
+        if let Some(only_key) = pending_acks.keys().next().cloned() {
+            if let Some(ack_tx) = pending_acks.remove(&only_key) {
+                let _ = ack_tx.send(Ok(payload.clone()));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 async fn ws_loop<S>(
     ws: WebSocketStream<S>,
@@ -769,12 +876,14 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut cursors = HashMap::new();
-    ws_loop_with_cursors(ws, tx, reached_authed, &mut cursors).await
+    let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    ws_loop_with_cursors(ws, tx, &mut cmd_rx, reached_authed, &mut cursors).await
 }
 
 async fn ws_loop_with_cursors<S>(
     mut ws: WebSocketStream<S>,
     tx: &mpsc::UnboundedSender<WsSignal>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<WsOutboundCommand>,
     reached_authed: &mut bool,
     queue_cursors: &mut HashMap<String, WsQueueCursor>,
 ) -> Result<WsRunOutcome>
@@ -783,9 +892,12 @@ where
 {
     let mut cipher_key: Option<Vec<u8>> = None;
     let mut authed = false;
+    let mut cmd_rx_open = true;
     let mut req_id = 0u64;
     let mut pull_pages: std::collections::HashMap<(u16, u8), (String, usize)> =
         std::collections::HashMap::new();
+    let mut pending_acks: HashMap<String, tokio::sync::oneshot::Sender<Result<Value>>> =
+        HashMap::new();
     let connected_at = tokio::time::Instant::now();
     let mut last_rx_at = connected_at;
 
@@ -798,6 +910,30 @@ where
             biased;
             _ = tx.closed() => {
                 return Ok(WsRunOutcome::Disconnected);
+            }
+            maybe_cmd = cmd_rx.recv(), if authed && cmd_rx_open => {
+                match maybe_cmd {
+                    Some(outbound) => {
+                        if let (Some(rid), Some(ack_tx)) = (outbound.req_id, outbound.ack_tx) {
+                            pending_acks.insert(rid, ack_tx);
+                        }
+                        if let Err(err) = send_ws_with_timeout(
+                            &mut ws,
+                            Message::Binary(outbound.frame),
+                            "outbound_cmd",
+                        )
+                        .await
+                        {
+                            for (_, ack_tx) in pending_acks.drain() {
+                                let _ = ack_tx.send(Err(anyhow!("Lỗi gửi khung WebSocket: {err}")));
+                            }
+                            return Err(err);
+                        }
+                    }
+                    None => {
+                        cmd_rx_open = false;
+                    }
+                }
             }
             _ = ping.tick() => {
                 if let Some(reason) = is_ws_liveness_expired(
@@ -952,9 +1088,6 @@ where
                 }
 
                 if outer_code != 0 {
-                    eprintln!(
-                        "[litechat][ws] skipping frame cmd={cmd} sub={sub_cmd} with outer error_code={outer_code}"
-                    );
                     if is_ws_auth_error_code(outer_code) {
                         let msg = envelope
                             .get("error_message")
@@ -967,6 +1100,31 @@ where
                             message: msg,
                         });
                     }
+                    if is_sync2_ack_cmd(cmd) {
+                        let mut ack_val = if encrypt != 0 {
+                            envelope
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .and_then(|d| decrypt_payload(cipher_key.as_deref(), encrypt, d).ok())
+                                .and_then(|plain| serde_json::from_slice::<Value>(&plain).ok())
+                                .map(unwrap_data_str)
+                                .unwrap_or_else(|| unwrap_data_str(envelope.clone()))
+                        } else {
+                            unwrap_data_str(envelope.clone())
+                        };
+                        if let Some(obj) = ack_val.as_object_mut() {
+                            obj.entry("error_code".to_string())
+                                .or_insert_with(|| Value::from(outer_code));
+                            if let Some(msg) = envelope.get("error_message").cloned() {
+                                obj.entry("error_message".to_string()).or_insert(msg);
+                            }
+                        }
+                        deliver_pending_ack(&mut pending_acks, &ack_val);
+                        continue;
+                    }
+                    eprintln!(
+                        "[litechat][ws] skipping frame cmd={cmd} sub={sub_cmd} with outer error_code={outer_code}"
+                    );
                     continue;
                 }
 
@@ -999,6 +1157,10 @@ where
                     }
                 };
                 let payload = unwrap_data_str(raw_payload);
+
+                if is_sync2_ack_cmd(cmd) {
+                    deliver_pending_ack(&mut pending_acks, &payload);
+                }
 
                 if tx.is_closed() {
                     return Ok(WsRunOutcome::Disconnected);
@@ -2106,9 +2268,10 @@ mod tests {
             },
         );
 
+        let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let _ = tokio::time::timeout(
             Duration::from_millis(300),
-            ws_loop_with_cursors(client_ws, &tx, &mut reached_authed, &mut cursors),
+            ws_loop_with_cursors(client_ws, &tx, &mut cmd_rx, &mut reached_authed, &mut cursors),
         )
         .await;
         let initial_pulls = srv.await.unwrap();

@@ -4516,7 +4516,411 @@ impl MessageStore {
             self.load_messages_around_with_meta(thread_id, target_ts, context_before, max_after)?;
         Ok(msgs)
     }
+}
 
+/// Summary counts returned by [`MessageStore::import_sync2_messages_chunk`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sync2ChunkImportStats {
+    pub inserted_threads: usize,
+    pub inserted_messages: usize,
+    pub skipped_messages: usize,
+}
+
+impl MessageStore {
+    /// Bulk-import a chunk of threads and messages from Phone-to-PC Sync V2 (`transfer_sync2`)
+    /// inside a single SQLite transaction.
+    ///
+    /// Guarantees:
+    /// - Inserts new rows with `updated_ts = 0` so Google Drive delta sync is never flooded.
+    /// - Deduplicates against existing rows on BOTH `(thread_id, msg_id)` AND `(thread_id, cli_msg_id)`
+    ///   without overwriting richer live Zalo rows.
+    /// - Upserts stub threads non-destructively (preserving existing real titles, aliases, and previews).
+    /// - Updates on-disk FTS5 index directly so imported history is immediately searchable.
+    pub fn import_sync2_messages_chunk(
+        &mut self,
+        threads: &[ThreadDto],
+        messages: &[MessageDto],
+    ) -> Result<Sync2ChunkImportStats> {
+        let tx = self.conn.transaction()?;
+        let mut stats = Sync2ChunkImportStats::default();
+        let mut seen_threads: HashSet<String> = HashSet::new();
+
+        for incoming in threads {
+            let tid = incoming.id.trim();
+            if tid.is_empty() || !seen_threads.insert(tid.to_string()) {
+                continue;
+            }
+            let existing: Option<(String, String, String)> = tx
+                .prepare_cached("SELECT title, avatar, last_preview FROM threads WHERE id = ?1 LIMIT 1")?
+                .query_row(params![tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+
+            let aad = thread_aad(tid);
+            let inc_last_ts = normalize_ts_ms(incoming.last_ts);
+            match existing {
+                None => {
+                    let kind_str = match incoming.kind {
+                        crate::chat::ThreadKind::Direct => "direct",
+                        crate::chat::ThreadKind::Group => "group",
+                        crate::chat::ThreadKind::Cloud => "cloud",
+                    };
+                    let clean_title = incoming.title.trim();
+                    let clean_orig = incoming.original_name.trim();
+                    let eff_orig = if !clean_orig.is_empty()
+                        && !is_placeholder_thread_title(clean_orig, tid)
+                    {
+                        clean_orig
+                    } else if !is_placeholder_thread_title(clean_title, tid) {
+                        clean_title
+                    } else {
+                        ""
+                    };
+                    let eff_title = if !clean_title.is_empty() {
+                        clean_title
+                    } else if !eff_orig.is_empty() {
+                        eff_orig
+                    } else {
+                        tid
+                    };
+                    let enc_title = self.cipher.encrypt_str(&aad, eff_title)?;
+                    let enc_orig = self.cipher.encrypt_str(&aad, eff_orig)?;
+                    let enc_alias = self.cipher.encrypt_str(&aad, incoming.alias.trim())?;
+                    let enc_avatar = self.cipher.encrypt_str(&aad, incoming.avatar.trim())?;
+                    let enc_preview = self.cipher.encrypt_str(&aad, &incoming.last_preview)?;
+                    tx.prepare_cached(
+                        "INSERT INTO threads (
+                             id, title, title_norm, original_name, alias, avatar, kind,
+                             last_preview, last_ts, unread_count, is_pinned, is_muted,
+                             last_read_in_ts, peer_read_ts, muted_until_ts,
+                             is_archived, is_hidden, is_low_priority, ttl_ms
+                         )
+                         VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, 0, 0, 0, ?11, ?12, 0, ?13)",
+                    )?
+                    .execute(params![
+                        tid,
+                        enc_title,
+                        enc_orig,
+                        enc_alias,
+                        enc_avatar,
+                        kind_str,
+                        enc_preview,
+                        inc_last_ts,
+                        incoming.is_pinned as i64,
+                        incoming.is_muted as i64,
+                        incoming.is_archived as i64,
+                        incoming.is_hidden as i64,
+                        incoming.ttl_ms.max(0),
+                    ])?;
+                    stats.inserted_threads += 1;
+                }
+                Some((enc_cur_title, enc_cur_avatar, _)) => {
+                    let cur_title = self
+                        .cipher
+                        .decrypt_str(&aad, &enc_cur_title)
+                        .unwrap_or_default();
+                    let cur_avatar = self
+                        .cipher
+                        .decrypt_str(&aad, &enc_cur_avatar)
+                        .unwrap_or_default();
+                    let inc_title = incoming.title.trim();
+                    let inc_avatar = incoming.avatar.trim();
+                    let upgrade_title = is_placeholder_thread_title(&cur_title, tid)
+                        && !inc_title.is_empty()
+                        && !is_placeholder_thread_title(inc_title, tid);
+                    let upgrade_avatar = cur_avatar.trim().is_empty() && !inc_avatar.is_empty();
+                    if upgrade_title || upgrade_avatar {
+                        let next_title = if upgrade_title { inc_title } else { &cur_title };
+                        let next_avatar = if upgrade_avatar { inc_avatar } else { &cur_avatar };
+                        let enc_title = self.cipher.encrypt_str(&aad, next_title)?;
+                        let enc_avatar = self.cipher.encrypt_str(&aad, next_avatar)?;
+                        tx.prepare_cached(
+                            "UPDATE threads SET title = ?2, avatar = ?3 WHERE id = ?1",
+                        )?
+                        .execute(params![tid, enc_title, enc_avatar])?;
+                    }
+                }
+            }
+        }
+
+        let mut seen_msg_ids: HashSet<(String, String)> = HashSet::with_capacity(messages.len());
+        let mut seen_cli_ids: HashSet<(String, String)> = HashSet::new();
+        let mut newest_by_thread: HashMap<String, (i64, String, bool, String)> = HashMap::new();
+
+        for m in messages {
+            let tid = m.thread_id.trim();
+            let mid = m.msg_id.trim();
+            if tid.is_empty() || mid.is_empty() {
+                continue;
+            }
+            if !seen_msg_ids.insert((tid.to_string(), mid.to_string())) {
+                stats.skipped_messages += 1;
+                continue;
+            }
+            let cli_msg_id = m
+                .cli_msg_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "0")
+                .unwrap_or("");
+            if !cli_msg_id.is_empty()
+                && !seen_cli_ids.insert((tid.to_string(), cli_msg_id.to_string()))
+            {
+                stats.skipped_messages += 1;
+                continue;
+            }
+
+            let exists: bool = tx
+                .prepare_cached(
+                    "SELECT 1 FROM messages
+                     WHERE thread_id = ?1
+                       AND (msg_id = ?2 OR (?3 != '' AND cli_msg_id = ?3))
+                     LIMIT 1",
+                )?
+                .query_row(params![tid, mid, cli_msg_id], |_| Ok(true))
+                .optional()?
+                .unwrap_or(false);
+            if exists {
+                stats.skipped_messages += 1;
+                continue;
+            }
+
+            let ts = normalize_ts_ms(m.ts);
+            let aad = msg_aad(tid, mid);
+            let quote_json = m.quote.as_ref().and_then(|q| serde_json::to_string(q).ok());
+            let reactions_json =
+                serde_json::to_string(&m.reactions).unwrap_or_else(|_| "[]".to_string());
+            let clean_styles = m
+                .text_styles
+                .as_deref()
+                .map(|s| sanitize_text_styles(s, m.text.encode_utf16().count()))
+                .filter(|v| !v.is_empty());
+            let styles_json = clean_styles
+                .as_ref()
+                .and_then(|v| serde_json::to_string(v).ok());
+            let group_layout_id = m
+                .group_layout_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "0")
+                .unwrap_or("");
+            let thumb_plain = m
+                .thumb_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
+            let index_mask = compute_message_index_mask(
+                mid,
+                &m.msg_type,
+                &m.text,
+                m.is_recalled,
+                m.is_pinned,
+                m.attachment_url.as_deref(),
+                m.attachment_name.as_deref(),
+            );
+
+            let enc_sender_id = self.cipher.encrypt_str(&aad, &m.sender_id)?;
+            let enc_sender_name = self.cipher.encrypt_str(&aad, &m.sender_name)?;
+            let enc_text = self.cipher.encrypt_str(&aad, &m.text)?;
+            let enc_quote = self.cipher.encrypt_opt(&aad, quote_json.as_deref())?;
+            let enc_reactions = self.cipher.encrypt_str(&aad, &reactions_json)?;
+            let enc_att_url = self.cipher.encrypt_opt(&aad, m.attachment_url.as_deref())?;
+            let enc_att_name = self.cipher.encrypt_opt(&aad, m.attachment_name.as_deref())?;
+            let enc_mentions = if m.mentions.is_empty() {
+                String::new()
+            } else {
+                let mj = serde_json::to_string(&m.mentions).unwrap_or_else(|_| "[]".to_string());
+                self.cipher.encrypt_str(&aad, &mj)?
+            };
+            let enc_thumb = if thumb_plain.is_empty() {
+                String::new()
+            } else {
+                self.cipher.encrypt_str(&aad, thumb_plain)?
+            };
+            let enc_styles = self.cipher.encrypt_opt(&aad, styles_json.as_deref())?;
+
+            tx.prepare_cached(
+                "INSERT INTO messages (
+                     msg_id, thread_id, sender_id, sender_name, text, text_norm,
+                     msg_type, ts, is_outgoing, is_recalled, is_pinned, quote_json,
+                     reactions_json, attachment_url, attachment_name, cli_msg_id,
+                     updated_ts, index_mask, mentions_json, group_layout_id, urgency,
+                     duration_ms, thumb_url, reaction_actors_json, text_styles_json, ttl_ms
+                 )
+                 VALUES (
+                     ?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                     0, ?16, ?17, ?18, ?19, ?20, ?21, '', ?22, ?23
+                 )",
+            )?
+            .execute(params![
+                mid,
+                tid,
+                enc_sender_id,
+                enc_sender_name,
+                enc_text,
+                m.msg_type,
+                ts,
+                m.is_outgoing as i64,
+                m.is_recalled as i64,
+                m.is_pinned as i64,
+                enc_quote,
+                enc_reactions,
+                enc_att_url,
+                enc_att_name,
+                cli_msg_id,
+                index_mask,
+                enc_mentions,
+                group_layout_id,
+                i64::from(m.urgency),
+                m.duration_ms.unwrap_or(0) as i64,
+                enc_thumb,
+                enc_styles,
+                m.ttl_ms.max(0),
+            ])?;
+
+            let fts_text_norm = if m.is_recalled {
+                String::new()
+            } else {
+                strip_vi_accents(&m.text)
+            };
+            fts_upsert_row_in_tx(
+                &tx,
+                tid,
+                mid,
+                ts,
+                &strip_vi_accents(&m.sender_name),
+                &fts_text_norm,
+            )?;
+            stats.inserted_messages += 1;
+
+            if ts > 0 && !m.text.trim().is_empty() {
+                newest_by_thread
+                    .entry(tid.to_string())
+                    .and_modify(|cur| {
+                        if ts > cur.0 {
+                            *cur = (ts, m.text.clone(), m.is_outgoing, m.sender_name.clone());
+                        }
+                    })
+                    .or_insert_with(|| (ts, m.text.clone(), m.is_outgoing, m.sender_name.clone()));
+            }
+        }
+
+        for (tid, (msg_ts, msg_text, is_out, sender_name)) in newest_by_thread {
+            let row: Option<(i64, String, String)> = tx
+                .prepare_cached("SELECT last_ts, kind, last_preview FROM threads WHERE id = ?1 LIMIT 1")?
+                .query_row(params![&tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+            if let Some((cur_last_ts, kind_str, enc_preview)) = row {
+                let aad = thread_aad(&tid);
+                let cur_preview = self
+                    .cipher
+                    .decrypt_str(&aad, &enc_preview)
+                    .unwrap_or_default();
+                if msg_ts > cur_last_ts
+                    || (msg_ts == cur_last_ts && cur_preview.trim().is_empty())
+                {
+                    let preview = format_thread_preview(
+                        &msg_text,
+                        is_out,
+                        &sender_name,
+                        kind_str == "group",
+                    );
+                    if !preview.is_empty() {
+                        let next_enc_preview = self.cipher.encrypt_str(&aad, &preview)?;
+                        tx.prepare_cached(
+                            "UPDATE threads
+                             SET last_preview = ?2, last_ts = MAX(last_ts, ?3)
+                             WHERE id = ?1",
+                        )?
+                        .execute(params![&tid, next_enc_preview, msg_ts])?;
+                    }
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(stats)
+    }
+
+    pub(super) fn list_media_messages_for_relink_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        limit: usize,
+    ) -> Result<Vec<crate::sync2_media::MediaRelinkCandidate>> {
+        let media_mask = MSG_INDEX_PHOTO | MSG_INDEX_VIDEO | MSG_INDEX_VOICE | MSG_INDEX_FILE;
+        let cap = limit.clamp(1, 250_000) as i64;
+        let mut stmt = conn.prepare_cached(
+            "SELECT thread_id, msg_id, cli_msg_id, msg_type, attachment_url, attachment_name, thumb_url
+             FROM messages
+             WHERE is_recalled = 0
+               AND attachment_url IS NOT NULL
+               AND attachment_url != ''
+               AND (index_mask & ?1) != 0
+             ORDER BY ts DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![media_mask, cap], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row_res in rows {
+            let (tid, mid, cli_raw, msg_type, enc_url, enc_name, enc_thumb) = row_res?;
+            let aad = msg_aad(&tid, &mid);
+            let url = match enc_url.as_deref() {
+                Some(raw) if !raw.is_empty() => cipher.decrypt_str(&aad, raw).unwrap_or_default(),
+                _ => String::new(),
+            };
+            let clean_url = url.trim();
+            if clean_url.is_empty() {
+                continue;
+            }
+            let name = enc_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|raw| cipher.decrypt_str(&aad, raw).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if name.as_deref().is_some_and(|n| {
+                n.starts_with("teza-") || n.starts_with("sticker:")
+            }) {
+                continue;
+            }
+            let thumb = enc_thumb
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|raw| cipher.decrypt_str(&aad, raw).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let cli_msg_id = cli_raw
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "0");
+            out.push(crate::sync2_media::MediaRelinkCandidate {
+                thread_id: tid,
+                msg_id: mid,
+                cli_msg_id,
+                msg_type,
+                attachment_url: clean_url.to_string(),
+                attachment_name: name,
+                thumb_url: thumb,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_media_messages_for_relink(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::sync2_media::MediaRelinkCandidate>> {
+        Self::list_media_messages_for_relink_with_conn(&self.conn, &self.cipher, limit)
+    }
 }
 
 #[cfg(test)]
@@ -4806,6 +5210,96 @@ mod tests {
 
         // Idempotent second run must do nothing.
         assert_eq!(store.heal_replayed_reaction_counts_in_db().unwrap(), 0);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_sync2_chunk_sets_updated_ts_zero_dedupes_cli_msg_id_and_lists_media_relink() {
+        let (dir, mut store) = make_temp_store("sync2_chunk_import");
+        store
+            .upsert_thread(&make_thread("t-1", "Anh Minh", 1_700_000_050_000))
+            .unwrap();
+        // Existing live message with both msg_id and cli_msg_id
+        let existing = make_msg(
+            "t-1",
+            "live-999",
+            Some("cli-dup-1"),
+            "Tin nhắn mới đã có sẵn",
+            1_700_000_050_000,
+        );
+        store.upsert_message(&existing).unwrap();
+
+        let stub_threads = vec![
+            make_thread("t-1", "t-1", 1_650_000_000_000),
+            make_thread("t-2", "Nhóm cũ", 1_650_000_000_000),
+        ];
+        let mut old_photo = make_msg(
+            "t-2",
+            "hist-photo-1",
+            Some("cli-hist-photo-1"),
+            "Ảnh báo cáo cũ 2022",
+            1_650_000_001_000,
+        );
+        old_photo.msg_type = "chat.photo".to_string();
+        old_photo.attachment_url = Some("https://f61-zpg-r.zdn.vn/old/z123_photo.jpg".to_string());
+        old_photo.attachment_name = Some("z123_photo.jpg".to_string());
+
+        let dup_by_cli = make_msg(
+            "t-1",
+            "other-id-999",
+            Some("cli-dup-1"),
+            "Bản trùng cli_msg_id phải bỏ qua",
+            1_700_000_050_000,
+        );
+        let old_text = make_msg(
+            "t-1",
+            "hist-text-1",
+            Some("cli-hist-text-1"),
+            "Lịch sử rất cũ năm 2021",
+            1_620_000_000_000,
+        );
+
+        let stats = store
+            .import_sync2_messages_chunk(&stub_threads, &[dup_by_cli, old_text, old_photo])
+            .unwrap();
+        assert_eq!(stats.inserted_threads, 1); // t-2 added, t-1 preserved
+        assert_eq!(stats.inserted_messages, 2);
+        assert_eq!(stats.skipped_messages, 1);
+
+        // Existing thread title must NOT be downgraded to placeholder "t-1"
+        assert_eq!(store.get_thread_by_id("t-1").unwrap().unwrap().title, "Anh Minh");
+        // Existing live message must NOT be overwritten
+        assert_eq!(
+            store.get_message("t-1", "live-999").unwrap().unwrap().text,
+            "Tin nhắn mới đã có sẵn"
+        );
+        // Imported rows MUST have updated_ts == 0 so GDrive delta sync is never flooded
+        let upd_ts: i64 = store
+            .conn
+            .query_row(
+                "SELECT updated_ts FROM messages WHERE thread_id = 't-1' AND msg_id = 'hist-text-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(upd_ts, 0);
+
+        // Imported messages must be immediately searchable via FTS5
+        let hits = store.search_messages("2021", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].msg_id, "hist-text-1");
+
+        // Media relink candidate query returns old_photo and excludes text messages
+        let relink = store.list_media_messages_for_relink(100).unwrap();
+        assert_eq!(relink.len(), 1);
+        assert_eq!(relink[0].thread_id, "t-2");
+        assert_eq!(relink[0].msg_id, "hist-photo-1");
+        assert_eq!(
+            relink[0].attachment_url,
+            "https://f61-zpg-r.zdn.vn/old/z123_photo.jpg"
+        );
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

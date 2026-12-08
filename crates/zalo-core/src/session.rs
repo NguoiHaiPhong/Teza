@@ -2190,6 +2190,34 @@ impl Session {
         Ok((media.bytes, media.mime))
     }
 
+    /// Download raw bytes from an allowed Zalo/VNG media CDN URL without cookies
+    /// (used by Phone-to-PC Sync V2 encrypted batch chunks).
+    pub async fn download_media_bytes_unauthenticated(
+        &self,
+        url: &str,
+        timeout: std::time::Duration,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let mut resp = tokio::time::timeout(timeout, self.send_media_get(url))
+            .await
+            .map_err(|_| anyhow::anyhow!("Tải gói đồng bộ quá thời gian chờ"))??;
+        let status = resp.status();
+        if !status.is_success() {
+            anyhow::bail!("Tải gói đồng bộ thất bại (HTTP {})", status.as_u16());
+        }
+        let mut out = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(timeout, resp.chunk())
+            .await
+            .map_err(|_| anyhow::anyhow!("Đọc gói đồng bộ quá thời gian chờ"))??
+        {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                anyhow::bail!("Gói đồng bộ vượt quá giới hạn an toàn ({max_bytes} byte)");
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
     pub async fn download_media_with_meta(
         &self,
         url: &str,

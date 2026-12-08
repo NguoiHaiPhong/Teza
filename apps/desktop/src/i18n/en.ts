@@ -2304,4 +2304,46 @@ export const en: Record<TranslationKey, string> = {
     "Export your local SQLite chat history into an AES-256-GCM encrypted .tezabak file, or import a package from another device to restore 1-1 messages immediately.",
   storageLocalBackupExportBtn: "Export encrypted history",
   storageLocalBackupImportBtn: "Import encrypted history",
+  phoneSyncSectionHeading: "Import Old Zalo History (Phone & Zalo PC)",
+  phoneSyncTitle: "Sync messages from phone (Zalo Sync V2)",
+  phoneSyncDesc:
+    "Pull your full historical chat archive directly from Zalo on your phone over end-to-end encryption in pure Rust (works with standard accounts, no zCloud required).",
+  phoneSyncE2eeBadge: "Pure-Rust E2EE",
+  phoneSyncFastBadge: "Instant sync (no prompt needed)",
+  phoneSyncScopeLabel: "Sync scope",
+  phoneSyncScopeAll: "Full history",
+  phoneSyncScopeRecent100: "Latest 100 conversations",
+  phoneSyncStartBtn: "Sync from phone",
+  phoneSyncStartingBtn: "Sending request...",
+  phoneSyncCancelBtn: "Cancel sync",
+  phoneSyncWaitingConfirmTitle: "Waiting for confirmation on your phone",
+  phoneSyncWaitingConfirmDesc:
+    "Open Zalo on your phone and tap \"Sync now\" on the confirmation prompt.",
+  phoneSyncPausedIdleTitle: "Phone paused background sync",
+  phoneSyncPausedIdleDesc:
+    "Teza sent a wake-up signal. Please keep Zalo open on your phone screen until sync finishes.",
+  phoneSyncPhaseConversations: "Receiving conversation list from phone...",
+  phoneSyncPhaseMessages: "Decrypting & importing historical messages...",
+  phoneSyncProgressStats: "{convsDone}/{convsTotal} chats • +{imported} new • {skipped} existing • {batches} batches",
+  phoneSyncDoneTitle: "Phone history sync completed",
+  phoneSyncDoneSummary: "+{imported} new messages • {skipped} already stored ({convsTotal} chats)",
+  phoneSyncCancelledInfo: "Phone history sync was cancelled.",
+  phoneSyncOfflineNote: "Zalo must be online to sync history from your phone.",
+  localMediaRelinkTitle: "Auto-relink old photos & files from Zalo PC",
+  localMediaRelinkDesc:
+    "Attachments older than 14 days often expire on Zalo's CDN. Teza automatically detects ZaloDownloads and Zalo Received Files on this PC to restore them into Teza's encrypted media vault.",
+  localMediaRelinkPrivacyNote:
+    "Reads only plain media and document files in the checked folders — never accesses Zalo PC encrypted databases or keys.",
+  localMediaRelinkRescanBtn: "Rescan",
+  localMediaRelinkAddFolderBtn: "Add folder...",
+  localMediaRelinkRunBtn: "Relink into Teza media vault",
+  localMediaRelinkRunningBtn: "Scanning & relinking...",
+  localMediaRelinkNoneFound:
+    "No ZaloDownloads or Zalo Received Files folders were auto-detected on this PC. Click \"Add folder...\" to choose one manually.",
+  localMediaRelinkFileCount: "~{count} files",
+  localMediaRelinkProgress:
+    "Scanned {scanned} files • Checked {checked}/{total} media messages • Relinked +{relinked} • Cached {cached}",
+  localMediaRelinkDoneTitle: "Local media relinking completed",
+  localMediaRelinkDoneSummary:
+    "Restored +{relinked} items into Teza vault • {cached} already cached • {unmatched} unmatched",
 };

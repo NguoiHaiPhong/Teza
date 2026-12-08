@@ -63,8 +63,8 @@ pub use media::{
     MEDIA_LOCAL_STATE_MISSING,
 };
 pub use messages::{
-    compute_message_index_mask, MSG_INDEX_FILE, MSG_INDEX_LINK, MSG_INDEX_PHOTO, MSG_INDEX_PINNED,
-    MSG_INDEX_POLL, MSG_INDEX_VIDEO, MSG_INDEX_VOICE,
+    compute_message_index_mask, Sync2ChunkImportStats, MSG_INDEX_FILE, MSG_INDEX_LINK,
+    MSG_INDEX_PHOTO, MSG_INDEX_PINNED, MSG_INDEX_POLL, MSG_INDEX_VIDEO, MSG_INDEX_VOICE,
 };
 pub use miniapps::{
     MiniAppGroupBindingRecord, MiniAppGroupDriverConfig, MiniAppInstallRecord, MiniAppKvEntry,
@@ -484,6 +484,15 @@ impl MessageStoreReader {
                 min_urgency,
                 limit,
             )
+        })
+    }
+
+    pub fn list_media_messages_for_relink(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::sync2_media::MediaRelinkCandidate>> {
+        self.with_conn(|conn| {
+            MessageStore::list_media_messages_for_relink_with_conn(conn, &self.cipher, limit)
         })
     }
 }

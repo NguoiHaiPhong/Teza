@@ -112,6 +112,7 @@ import { ThreadAvatar } from "./ThreadAvatar";
 import { WEBAPP_ICON_OPTIONS, renderWebAppIcon } from "./WebAppWorkspace";
 
 const CloudStoragePanel = lazy(() => import("./CloudStoragePanel"));
+const PhoneHistorySyncPanel = lazy(() => import("./PhoneHistorySyncPanel"));
 const AiSettingsSection = lazy(() => import("./AiSettingsSection"));
 const LocalApiPanel = lazy(() => import("./LocalApiPanel"));
 
@@ -3584,6 +3585,39 @@ export function SettingsModal({
                           onLockVault={async () => {
                             await bridge.gdriveLockVault();
                           }}
+                        />
+                      </Suspense>
+                    </section>
+
+                    {/* Phone-to-PC Message Sync V2 & Auto-Detected Local Zalo Media Relinker */}
+                    <section data-setting-id="storage-phone-sync" className="space-y-2">
+                      <h5
+                        className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <Phone className="h-3.5 w-3.5" />
+                        {t("phoneSyncSectionHeading")}
+                      </h5>
+                      <Suspense
+                        fallback={
+                          <div
+                            className="flex items-center justify-center gap-2 rounded-xl p-5 text-xs"
+                            style={{
+                              background: "var(--bg-surface)",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            <Loader2
+                              className="h-4 w-4 animate-spin"
+                              style={{ color: "var(--accent)" }}
+                            />
+                            <span>{t("storageLoading")}</span>
+                          </div>
+                        }
+                      >
+                        <PhoneHistorySyncPanel
+                          connStatus={connStatus}
+                          onStorageStatsChanged={() => void handleRefreshStorageStats()}
                         />
                       </Suspense>
                     </section>

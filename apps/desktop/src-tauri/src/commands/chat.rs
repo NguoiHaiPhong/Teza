@@ -479,6 +479,12 @@ pub(crate) async fn auth_logout(app: AppHandle, state: State<'_, AppState>) -> R
     if let Some(handle) = state.qr_task.lock().await.take() {
         handle.abort();
     }
+    let prev_ws_cmd = state.account.ws_cmd_tx.lock().await.take();
+    state
+        .account
+        .phone_sync
+        .clear_for_logout(prev_ws_cmd.as_ref(), Some(&app))
+        .await;
     if let Some(handle) = state.ws_task.lock().await.take() {
         handle.abort();
     }

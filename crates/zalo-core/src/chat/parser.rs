@@ -186,6 +186,30 @@ pub enum WsParsedAction {
         version: i64,
         sticker_cates: Vec<i64>,
     },
+    Sync2TransferAfterLogin {
+        temp_key: String,
+        imei: String,
+        ts: i64,
+    },
+    Sync2Status {
+        sync_id: String,
+        status: i64,
+        from_device: i64,
+    },
+    Sync2UploadBatch {
+        sync_id: String,
+        idx: i64,
+        is_last: bool,
+        err: i64,
+        error_code: i64,
+        msg_url: String,
+        batch_type: i64,
+    },
+    Sync2Error {
+        sync_id: String,
+        idx: i64,
+        error_code: i64,
+    },
 }
 
 pub fn pick_str(v: &Value, keys: &[&str]) -> Option<String> {
@@ -8092,6 +8116,165 @@ fn parse_sticker_control_events(
     }
 }
 
+fn parse_transfer_sync2_control_events(
+    sub_act: &str,
+    data_node: &Value,
+    outer_item: &Value,
+    out: &mut Vec<WsParsedAction>,
+) {
+    let entries: Vec<&Value> = if let Some(arr) = data_node.as_array() {
+        arr.iter().collect()
+    } else if let Some(arr) = outer_item.get("data").and_then(Value::as_array) {
+        arr.iter().collect()
+    } else {
+        vec![data_node]
+    };
+
+    for entry in entries {
+        let act = entry
+            .get("act")
+            .or_else(|| entry.get("action"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sub_act.trim().to_ascii_lowercase());
+        let nested = entry.get("data").map(unwrap_json_value);
+        let payload = nested
+            .as_ref()
+            .filter(|v| v.is_object())
+            .unwrap_or(entry);
+        let sync_id = pick_str(payload, &["syncId", "sync_id"])
+            .or_else(|| pick_str(entry, &["syncId", "sync_id"]))
+            .unwrap_or_default();
+        if sync_id.is_empty() {
+            continue;
+        }
+        match act.as_str() {
+            "transfer_status" => {
+                if let Some(status) = payload
+                    .get("status")
+                    .or_else(|| entry.get("status"))
+                    .and_then(parse_json_i64)
+                {
+                    let from_device = payload
+                        .get("fromDevice")
+                        .or_else(|| payload.get("from_device"))
+                        .and_then(parse_json_i64)
+                        .unwrap_or(0);
+                    out.push(WsParsedAction::Sync2Status {
+                        sync_id,
+                        status,
+                        from_device,
+                    });
+                }
+            }
+            "upload_batch" => {
+                let idx = payload
+                    .get("idx")
+                    .or_else(|| entry.get("idx"))
+                    .and_then(parse_json_i64)
+                    .unwrap_or(0);
+                let is_last = payload
+                    .get("isLast")
+                    .or_else(|| payload.get("is_last"))
+                    .or_else(|| entry.get("isLast"))
+                    .map(|v| v.as_bool() == Some(true) || parse_json_i64(v) == Some(1))
+                    .unwrap_or(false);
+                let err = payload
+                    .get("err")
+                    .or_else(|| entry.get("err"))
+                    .and_then(parse_json_i64)
+                    .unwrap_or(0);
+                let error_code = payload
+                    .get("errorCode")
+                    .or_else(|| payload.get("error_code"))
+                    .or_else(|| entry.get("errorCode"))
+                    .and_then(parse_json_i64)
+                    .unwrap_or(0);
+                let msg_url = pick_str(payload, &["msgUrl", "msg_url", "url"])
+                    .or_else(|| pick_str(entry, &["msgUrl", "msg_url", "url"]))
+                    .unwrap_or_default();
+                let batch_type = payload
+                    .get("batchType")
+                    .or_else(|| payload.get("batch_type"))
+                    .or_else(|| entry.get("batchType"))
+                    .and_then(parse_json_i64)
+                    .unwrap_or(0);
+                out.push(WsParsedAction::Sync2UploadBatch {
+                    sync_id,
+                    idx,
+                    is_last,
+                    err,
+                    error_code,
+                    msg_url,
+                    batch_type,
+                });
+            }
+            "transfer_error" => {
+                let idx = payload
+                    .get("idx")
+                    .or_else(|| entry.get("idx"))
+                    .and_then(parse_json_i64)
+                    .unwrap_or(-1);
+                let error_code = payload
+                    .get("errorCode")
+                    .or_else(|| payload.get("error_code"))
+                    .or_else(|| payload.get("err"))
+                    .and_then(parse_json_i64)
+                    .unwrap_or(-1);
+                out.push(WsParsedAction::Sync2Error {
+                    sync_id,
+                    idx,
+                    error_code,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_transfer_msg_control_events(
+    sub_act: &str,
+    data_node: &Value,
+    outer_item: &Value,
+    out: &mut Vec<WsParsedAction>,
+) {
+    let entries: Vec<&Value> = if let Some(arr) = data_node.as_array() {
+        arr.iter().collect()
+    } else if let Some(arr) = outer_item.get("data").and_then(Value::as_array) {
+        arr.iter().collect()
+    } else {
+        vec![data_node]
+    };
+
+    for entry in entries {
+        let act = entry
+            .get("act")
+            .or_else(|| entry.get("action"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sub_act.trim().to_ascii_lowercase());
+        let nested = entry.get("data").map(unwrap_json_value);
+        let payload = nested
+            .as_ref()
+            .filter(|v| v.is_object())
+            .unwrap_or(entry);
+        if act == "transfer_after_login" || (act.is_empty() && payload.get("temp_key").is_some()) {
+            if let Some(temp_key) = pick_str(payload, &["temp_key", "tempKey"]) {
+                let imei = pick_str(payload, &["imei"]).unwrap_or_default();
+                let ts = payload
+                    .get("ts")
+                    .or_else(|| entry.get("ts"))
+                    .or_else(|| outer_item.get("ts"))
+                    .and_then(parse_json_i64)
+                    .unwrap_or(0);
+                out.push(WsParsedAction::Sync2TransferAfterLogin { temp_key, imei, ts });
+            }
+        }
+    }
+}
+
 fn collect_controls_from_node(
     node: &Value,
     my_uid: &str,
@@ -8149,6 +8332,14 @@ fn collect_controls_from_node(
         }
         if act_type == "sticker" {
             parse_sticker_control_events(&sub_act, &data_node, item, out);
+            continue;
+        }
+        if act_type == "transfer_sync2" {
+            parse_transfer_sync2_control_events(&sub_act, &data_node, item, out);
+            continue;
+        }
+        if act_type == "transfer_msg" {
+            parse_transfer_msg_control_events(&sub_act, &data_node, item, out);
             continue;
         }
         if let Some(poll_action) =
@@ -13159,5 +13350,99 @@ mod tests {
         assert_eq!(hydrated.buttons.len(), 1);
         assert_eq!(hydrated.buttons[0].title, "Xem chi tiết hướng dẫn");
         assert_eq!(hydrated.buttons[0].href, "https://zalo.me/support");
+    }
+
+    #[test]
+    fn parses_transfer_sync2_and_transfer_after_login_controls() {
+        let ev = WsEvent {
+            cmd: CMD_CTRL_ACTION,
+            sub_cmd: 0,
+            version: 1,
+            payload: json!({
+                "data": {
+                    "controls": [
+                        {
+                            "content": {
+                                "act_type": "transfer_msg",
+                                "act": "transfer_after_login",
+                                "data": "{\"temp_key\":\"tk_abc123\",\"imei\":\"imei-1\",\"ts\":1700000001000}"
+                            }
+                        },
+                        {
+                            "content": {
+                                "act_type": "transfer_sync2",
+                                "act": "transfer_status",
+                                "data": "{\"syncId\":\"SYNCID_32_BYTES_0123456789ABCDEF\",\"status\":3,\"fromDevice\":0}"
+                            }
+                        },
+                        {
+                            "content": {
+                                "act_type": "transfer_sync2",
+                                "act": "upload_batch",
+                                "data": "{\"syncId\":\"SYNCID_32_BYTES_0123456789ABCDEF\",\"idx\":0,\"isLast\":true,\"err\":0,\"errorCode\":0,\"msgUrl\":\"https://zalo-sync-upload.zadn.vn/b0\",\"batchType\":2}"
+                            }
+                        },
+                        {
+                            "content": {
+                                "act_type": "transfer_sync2",
+                                "act": "transfer_error",
+                                "data": "{\"syncId\":\"SYNCID_32_BYTES_0123456789ABCDEF\",\"idx\":1,\"errorCode\":-5}"
+                            }
+                        }
+                    ]
+                }
+            }),
+        };
+        let actions = parse_ws_event(&ev, "999", "");
+        assert_eq!(actions.len(), 4);
+        match &actions[0] {
+            WsParsedAction::Sync2TransferAfterLogin { temp_key, imei, ts } => {
+                assert_eq!(temp_key, "tk_abc123");
+                assert_eq!(imei, "imei-1");
+                assert_eq!(*ts, 1700000001000);
+            }
+            other => panic!("expected Sync2TransferAfterLogin, got {other:?}"),
+        }
+        match &actions[1] {
+            WsParsedAction::Sync2Status {
+                sync_id,
+                status,
+                from_device,
+            } => {
+                assert_eq!(sync_id, "SYNCID_32_BYTES_0123456789ABCDEF");
+                assert_eq!(*status, 3);
+                assert_eq!(*from_device, 0);
+            }
+            other => panic!("expected Sync2Status, got {other:?}"),
+        }
+        match &actions[2] {
+            WsParsedAction::Sync2UploadBatch {
+                sync_id,
+                idx,
+                is_last,
+                msg_url,
+                batch_type,
+                ..
+            } => {
+                assert_eq!(sync_id, "SYNCID_32_BYTES_0123456789ABCDEF");
+                assert_eq!(*idx, 0);
+                assert!(*is_last);
+                assert_eq!(msg_url, "https://zalo-sync-upload.zadn.vn/b0");
+                assert_eq!(*batch_type, 2);
+            }
+            other => panic!("expected Sync2UploadBatch, got {other:?}"),
+        }
+        match &actions[3] {
+            WsParsedAction::Sync2Error {
+                sync_id,
+                idx,
+                error_code,
+            } => {
+                assert_eq!(sync_id, "SYNCID_32_BYTES_0123456789ABCDEF");
+                assert_eq!(*idx, 1);
+                assert_eq!(*error_code, -5);
+            }
+            other => panic!("expected Sync2Error, got {other:?}"),
+        }
     }
 }

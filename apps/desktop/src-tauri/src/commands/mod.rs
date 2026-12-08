@@ -5,6 +5,7 @@ pub(crate) mod call;
 pub(crate) mod chat;
 pub(crate) mod media;
 pub(crate) mod miniapps;
+pub(crate) mod phone_sync;
 pub(crate) mod settings;
 pub(crate) mod social;
 pub(crate) mod sync;

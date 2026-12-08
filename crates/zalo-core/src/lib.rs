@@ -19,4 +19,6 @@ pub mod relay;
 pub mod session;
 pub mod socket;
 pub mod store;
+pub mod sync2;
+pub mod sync2_media;
 pub mod translate;

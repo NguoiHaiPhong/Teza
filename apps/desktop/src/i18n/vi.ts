@@ -2312,6 +2312,48 @@ export const vi = {
     "Xuất toàn bộ lịch sử tin nhắn SQLite thành tệp .tezabak mã hóa AES-256-GCM hoặc nhập gói từ thiết bị cũ để khôi phục tin nhắn 1-1 ngay lập tức.",
   storageLocalBackupExportBtn: "Xuất lịch sử mã hóa",
   storageLocalBackupImportBtn: "Nhập lịch sử mã hóa",
+  phoneSyncSectionHeading: "Đồng bộ lịch sử Zalo cũ (Điện thoại & Zalo PC)",
+  phoneSyncTitle: "Đồng bộ tin nhắn từ điện thoại (Zalo Sync V2)",
+  phoneSyncDesc:
+    "Kéo toàn bộ lịch sử hội thoại cũ từ Zalo điện thoại qua kênh mã hóa đầu cuối thuần Rust (hoạt động với tài khoản thường, không cần gói zCloud).",
+  phoneSyncE2eeBadge: "E2EE thuần Rust",
+  phoneSyncFastBadge: "Đồng bộ ngay (không cần xác nhận)",
+  phoneSyncScopeLabel: "Phạm vi đồng bộ",
+  phoneSyncScopeAll: "Toàn bộ lịch sử",
+  phoneSyncScopeRecent100: "100 hội thoại gần nhất",
+  phoneSyncStartBtn: "Đồng bộ từ điện thoại",
+  phoneSyncStartingBtn: "Đang gửi yêu cầu...",
+  phoneSyncCancelBtn: "Dừng đồng bộ",
+  phoneSyncWaitingConfirmTitle: "Đang chờ xác nhận trên điện thoại",
+  phoneSyncWaitingConfirmDesc:
+    "Hãy mở ứng dụng Zalo trên điện thoại và bấm \"Đồng bộ ngay\" trong thông báo xác nhận vừa hiện lên.",
+  phoneSyncPausedIdleTitle: "Điện thoại đang tạm dừng đồng bộ",
+  phoneSyncPausedIdleDesc:
+    "Teza đã gửi tín hiệu đánh thức. Vui lòng giữ màn hình Zalo trên điện thoại sáng cho tới khi hoàn tất.",
+  phoneSyncPhaseConversations: "Đang nhận danh sách hội thoại từ điện thoại...",
+  phoneSyncPhaseMessages: "Đang giải mã & lưu tin nhắn lịch sử...",
+  phoneSyncProgressStats: "{convsDone}/{convsTotal} hội thoại • +{imported} tin nhắn mới • {skipped} tin đã có • {batches} gói",
+  phoneSyncDoneTitle: "Đã hoàn tất đồng bộ lịch sử từ điện thoại",
+  phoneSyncDoneSummary: "+{imported} tin nhắn mới • {skipped} tin đã có ({convsTotal} hội thoại)",
+  phoneSyncCancelledInfo: "Đã hủy quá trình đồng bộ từ điện thoại.",
+  phoneSyncOfflineNote: "Cần kết nối Zalo trực tuyến để đồng bộ tin nhắn từ điện thoại.",
+  localMediaRelinkTitle: "Tự động khớp ảnh & tệp cũ từ Zalo PC",
+  localMediaRelinkDesc:
+    "Ảnh và tệp đính kèm cũ trên 14 ngày thường đã hết hạn trên máy chủ Zalo. Teza tự tìm thư mục ZaloDownloads và Zalo Received Files trên máy để nạp lại vào kho media mã hóa.",
+  localMediaRelinkPrivacyNote:
+    "Chỉ đọc ảnh/tệp thường trong các thư mục đã chọn — tuyệt đối không truy cập CSDL mã hóa hay khóa bảo mật của Zalo PC.",
+  localMediaRelinkRescanBtn: "Quét lại",
+  localMediaRelinkAddFolderBtn: "Thêm thư mục...",
+  localMediaRelinkRunBtn: "Khớp vào kho media Teza",
+  localMediaRelinkRunningBtn: "Đang quét & khớp media...",
+  localMediaRelinkNoneFound:
+    "Không tự phát hiện thư mục ZaloDownloads hoặc Zalo Received Files trên máy này. Bạn có thể bấm \"Thêm thư mục...\" để chọn thủ công.",
+  localMediaRelinkFileCount: "~{count} tệp",
+  localMediaRelinkProgress:
+    "Đã quét {scanned} tệp • Kiểm tra {checked}/{total} tin media • Đã khớp +{relinked} • Đã có sẵn {cached}",
+  localMediaRelinkDoneTitle: "Đã hoàn tất khớp ảnh & tệp cục bộ",
+  localMediaRelinkDoneSummary:
+    "Đã nạp +{relinked} ảnh/tệp vào kho Teza • {cached} đã có sẵn • {unmatched} chưa tìm thấy bản cục bộ",
 } as const;
 
 export type TranslationKey = keyof typeof vi;

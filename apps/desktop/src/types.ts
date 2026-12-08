@@ -1622,3 +1622,53 @@ export interface LocalHistoryImportResultDto {
   imported_messages: number;
   skipped_messages: number;
 }
+
+// ==================== Phone-to-PC Message Sync V2 & Local Zalo Media Relinker ====================
+
+export type PhoneSyncPhase =
+  | "idle"
+  | "requesting"
+  | "waiting_confirm"
+  | "syncing_conversations"
+  | "syncing_messages"
+  | "paused_mobile_idle"
+  | "done"
+  | "cancelled"
+  | "error";
+
+export interface PhoneSyncStatusDto {
+  active: boolean;
+  phase: PhoneSyncPhase | string;
+  conversations_total: number;
+  conversations_done: number;
+  messages_imported: number;
+  messages_skipped: number;
+  batches_done: number;
+  error_message: string | null;
+  has_temp_key: boolean;
+  last_sync_ts: number | null;
+}
+
+export interface PhoneSyncStartOptionsDto {
+  max_conversations?: number | null;
+  max_messages_per_conv?: number | null;
+}
+
+export interface DetectedZaloMediaDirDto {
+  path: string;
+  kind: "zalo_downloads" | "zalo_received_files" | string;
+  label: string;
+  estimated_files: number;
+}
+
+export interface LocalMediaRelinkProgressDto {
+  phase: "scanning" | "matching" | "done" | string;
+  scanned_files: number;
+  checked_messages: number;
+  total_messages: number;
+  already_cached: number;
+  relinked: number;
+  skipped_unmatched: number;
+  errors: number;
+  done: boolean;
+}
