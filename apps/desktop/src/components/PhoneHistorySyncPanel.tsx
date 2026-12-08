@@ -24,15 +24,23 @@ import type {
 
 interface Props {
   connStatus: ConnectionStatus;
+  initialSyncStatus?: PhoneSyncStatusDto | null;
+  initialRelinkProgress?: LocalMediaRelinkProgressDto | null;
   onStorageStatsChanged?: () => void;
 }
 
-export default function PhoneHistorySyncPanel({ connStatus, onStorageStatsChanged }: Props) {
+export default function PhoneHistorySyncPanel({
+  connStatus,
+  initialSyncStatus = null,
+  initialRelinkProgress = null,
+  onStorageStatsChanged,
+}: Props) {
   const { t } = useI18n();
   const mountedRef = useRef(true);
+  const relinkCardRef = useRef<HTMLDivElement | null>(null);
 
   // Card 1: Phone-to-PC Message Sync V2 state
-  const [syncStatus, setSyncStatus] = useState<PhoneSyncStatusDto | null>(null);
+  const [syncStatus, setSyncStatus] = useState<PhoneSyncStatusDto | null>(initialSyncStatus);
   const [syncScope, setSyncScope] = useState<"all" | "recent100" | "recent10">("all");
   const [syncStarting, setSyncStarting] = useState(false);
   const [syncLocalErr, setSyncLocalErr] = useState<string | null>(null);
@@ -42,8 +50,12 @@ export default function PhoneHistorySyncPanel({ connStatus, onStorageStatsChange
   const [detectedDirs, setDetectedDirs] = useState<DetectedZaloMediaDirDto[]>([]);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
   const [scanningDirs, setScanningDirs] = useState(false);
-  const [relinking, setRelinking] = useState(false);
-  const [relinkProgress, setRelinkProgress] = useState<LocalMediaRelinkProgressDto | null>(null);
+  const [relinking, setRelinking] = useState(() =>
+    Boolean(initialRelinkProgress && !initialRelinkProgress.done),
+  );
+  const [relinkProgress, setRelinkProgress] = useState<LocalMediaRelinkProgressDto | null>(
+    initialRelinkProgress,
+  );
   const [relinkErr, setRelinkErr] = useState<string | null>(null);
 
   const loadDetectedDirs = useCallback(async () => {
@@ -112,6 +124,7 @@ export default function PhoneHistorySyncPanel({ connStatus, onStorageStatsChange
       .onPhoneRelinkProgress((prog) => {
         if (mountedRef.current) {
           setRelinkProgress(prog);
+          setRelinking(!prog.done);
         }
       })
       .then((unsub) => {
@@ -518,7 +531,7 @@ export default function PhoneHistorySyncPanel({ connStatus, onStorageStatsChange
             }}
           >
             <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-            <div className="space-y-0.5">
+            <div className="space-y-1">
               <div className="font-semibold">{t("phoneSyncDoneTitle")}</div>
               <div className="opacity-90">
                 {t("phoneSyncDoneSummary", {
@@ -530,6 +543,16 @@ export default function PhoneHistorySyncPanel({ connStatus, onStorageStatsChange
                   ? ` • ${formatElapsed(doneElapsedMs)}${doneSpeedPerSec ? ` (~${doneSpeedPerSec} msg/s)` : ""}`
                   : ""}
               </div>
+              <button
+                type="button"
+                onClick={() =>
+                  relinkCardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" })
+                }
+                className="text-left text-[11.5px] font-medium underline underline-offset-2 opacity-90 transition hover:opacity-100"
+                style={{ color: "var(--accent)" }}
+              >
+                {t("phoneSyncDoneRelinkCta")}
+              </button>
             </div>
           </div>
         )}
@@ -563,6 +586,7 @@ export default function PhoneHistorySyncPanel({ connStatus, onStorageStatsChange
 
       {/* Card 2: Auto-Detected Local Zalo PC Media Relinker */}
       <div
+        ref={relinkCardRef}
         className="space-y-3 rounded-xl p-3.5"
         style={{
           background: "var(--bg-surface)",

@@ -15,6 +15,7 @@ import {
   Moon,
   RefreshCw,
   Settings,
+  Smartphone,
   Sun,
   UserCheck,
   UserPlus,
@@ -64,6 +65,9 @@ export interface NavDrawerProps {
   onOpenFolders: () => void;
   syncing?: boolean;
   onSyncThreads?: () => void;
+  onOpenPhoneSync?: () => void;
+  phoneSyncActive?: boolean;
+  phoneSyncHasFastKey?: boolean;
   onLockApp: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
   onCycleTheme: () => void;
@@ -99,6 +103,9 @@ export function NavDrawer({
   onOpenFolders,
   syncing = false,
   onSyncThreads,
+  onOpenPhoneSync,
+  phoneSyncActive = false,
+  phoneSyncHasFastKey = false,
   onLockApp,
   onOpenSettings,
   onCycleTheme,
@@ -487,6 +494,42 @@ export function NavDrawer({
                 style={{ color: "var(--accent)" }}
               />
               <span>{t("syncThreadsTitle")}</span>
+            </button>
+          )}
+
+          {onOpenPhoneSync && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenPhoneSync();
+                onClose();
+              }}
+              className="hover-menu flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left font-medium transition"
+            >
+              <span className="flex min-w-0 items-center gap-3">
+                <Smartphone
+                  className={`h-4 w-4 shrink-0 ${phoneSyncActive ? "animate-pulse" : ""}`}
+                  style={{ color: "var(--accent)" }}
+                />
+                <span className="truncate">{t("navPhoneSyncMenu")}</span>
+              </span>
+              {phoneSyncActive ? (
+                <span
+                  className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                >
+                  {t("navPhoneSyncRunningBadge")}
+                </span>
+              ) : (
+                phoneSyncHasFastKey && (
+                  <span
+                    className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-semibold"
+                    style={{ color: "var(--status-success-text, #34d399)" }}
+                  >
+                    {t("navPhoneSyncFastBadge")}
+                  </span>
+                )
+              )}
             </button>
           )}
 

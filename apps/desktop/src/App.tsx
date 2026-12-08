@@ -412,6 +412,8 @@ import type {
   ShareFileLimitsDto,
   GifItem,
   StickerItem,
+  LocalMediaRelinkProgressDto,
+  PhoneSyncStatusDto,
   TextStyleSpanDto,
   ThemeMode,
   ThreadDetailsDto,
@@ -512,6 +514,8 @@ const MediaLightbox = lazy(() =>
   import("./components/MediaLightbox").then((m) => ({ default: m.MediaLightbox })),
 );
 const MediaHubModal = lazy(() => import("./components/MediaHubModal"));
+const PhoneSyncModal = lazy(() => import("./components/PhoneSyncModal"));
+import { PhoneSyncSidebarPill } from "./components/PhoneSyncSidebarPill";
 const MediaVideoPip = lazy(() =>
   import("./components/MediaVideoPip").then((m) => ({ default: m.MediaVideoPip })),
 );
@@ -759,6 +763,15 @@ export default function App() {
   const [threadCleanupBusy, setThreadCleanupBusy] = useState(false);
   const [mediaHubOpen, setMediaHubOpen] = useState(false);
   const [mediaHubInitialThreadId, setMediaHubInitialThreadId] = useState<string | null>(null);
+  const [phoneSyncModalOpen, setPhoneSyncModalOpen] = useState(false);
+  const [phoneSyncPostLoginBanner, setPhoneSyncPostLoginBanner] = useState(false);
+  const [phoneSyncStatus, setPhoneSyncStatus] = useState<PhoneSyncStatusDto | null>(null);
+  const [phoneRelinkProgress, setPhoneRelinkProgress] = useState<LocalMediaRelinkProgressDto | null>(
+    null,
+  );
+  const [phoneSyncSawActive, setPhoneSyncSawActive] = useState(false);
+  const [phoneSyncPillDismissedKey, setPhoneSyncPillDismissedKey] = useState<string | null>(null);
+  const phoneSyncTempKeyPromptedUidRef = useRef<string | null>(null);
   const [aliasEditing, setAliasEditing] = useState(false);
   const [aliasDraft, setAliasDraft] = useState("");
   const [aliasSaving, setAliasSaving] = useState(false);
@@ -1355,6 +1368,7 @@ export default function App() {
       miniAppQuickBuilderCtx.open ||
       settingsOpen ||
       mediaHubOpen ||
+      phoneSyncModalOpen ||
       localBackupModalState.open ||
       navDrawerOpen ||
       folderModalOpen ||
@@ -2797,6 +2811,13 @@ export default function App() {
     setDismissedRestoreBannerIds(new Set());
     setGdriveRestoreBusy(false);
     setLocalBackupModalState({ open: false, tab: "export" });
+    setPhoneSyncModalOpen(false);
+    setPhoneSyncPostLoginBanner(false);
+    setPhoneSyncStatus(null);
+    setPhoneRelinkProgress(null);
+    setPhoneSyncSawActive(false);
+    setPhoneSyncPillDismissedKey(null);
+    phoneSyncTempKeyPromptedUidRef.current = null;
     setPendingAiMiniAppBuild(null);
     setEnablingMiniAppBuilder(false);
     setLeaveGroupTarget(null);
@@ -7911,6 +7932,70 @@ export default function App() {
     };
   }, [chatStageVisible, selectedId, snapScrollToBottom]);
 
+  const phoneSyncLockedRef = useRef(effectiveLocked);
+  phoneSyncLockedRef.current = effectiveLocked;
+
+  useEffect(() => {
+    if (!authed) return;
+    let active = true;
+    let unlistenSync: (() => void) | null = null;
+    let unlistenRelink: (() => void) | null = null;
+
+    const applyStatus = (st: PhoneSyncStatusDto) => {
+      if (!active) return;
+      setPhoneSyncStatus(st);
+      if (st.active) {
+        setPhoneSyncSawActive(true);
+        setPhoneSyncPillDismissedKey(null);
+      } else if (
+        st.has_temp_key &&
+        phoneSyncTempKeyPromptedUidRef.current !== "prompted" &&
+        !phoneSyncLockedRef.current
+      ) {
+        phoneSyncTempKeyPromptedUidRef.current = "prompted";
+        setPhoneSyncPostLoginBanner(true);
+        setPhoneSyncModalOpen(true);
+      }
+    };
+
+    void bridge
+      .phoneSyncGetStatus()
+      .then((st) => applyStatus(st))
+      .catch(() => {});
+
+    void bridge
+      .onPhoneSyncStatus((st) => applyStatus(st))
+      .then((unsub) => {
+        if (active) {
+          unlistenSync = unsub;
+        } else {
+          unsub();
+        }
+      })
+      .catch(() => {});
+
+    void bridge
+      .onPhoneRelinkProgress((prog) => {
+        if (active) {
+          setPhoneRelinkProgress(prog);
+        }
+      })
+      .then((unsub) => {
+        if (active) {
+          unlistenRelink = unsub;
+        } else {
+          unsub();
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlistenSync?.();
+      unlistenRelink?.();
+    };
+  }, [authed]);
+
   const webappSuspended = Boolean(
     effectiveLocked ||
       rtfComposerModalOpen ||
@@ -7921,6 +8006,7 @@ export default function App() {
       miniAppQuickBuilderCtx.open ||
       settingsOpen ||
       mediaHubOpen ||
+      phoneSyncModalOpen ||
       folderModalOpen ||
       quickMessagesModalOpen ||
       stickerStoreOpen ||
@@ -13822,6 +13908,14 @@ export default function App() {
           }}
           syncing={syncing}
           onSyncThreads={() => void syncRemoteThreads(true)}
+          onOpenPhoneSync={() => {
+            setPhoneSyncPostLoginBanner(false);
+            setPhoneSyncModalOpen(true);
+          }}
+          phoneSyncActive={Boolean(
+            phoneSyncStatus?.active || (phoneRelinkProgress && !phoneRelinkProgress.done),
+          )}
+          phoneSyncHasFastKey={Boolean(phoneSyncStatus?.has_temp_key && !phoneSyncStatus?.active)}
           onLockApp={() => {
             if (passcodeCfg.enabled) setIsLocked(true);
           }}
@@ -15741,6 +15835,23 @@ export default function App() {
             </div>
           )}
         </div>
+        <PhoneSyncSidebarPill
+          syncStatus={phoneSyncStatus}
+          relinkProgress={phoneRelinkProgress}
+          sawActiveSync={phoneSyncSawActive}
+          dismissedKey={phoneSyncPillDismissedKey}
+          onDismiss={(key) => setPhoneSyncPillDismissedKey(key)}
+          onOpenModal={() => {
+            setPhoneSyncPostLoginBanner(false);
+            setPhoneSyncModalOpen(true);
+          }}
+          onCancelSync={() => {
+            void bridge
+              .phoneSyncCancel()
+              .then((st) => setPhoneSyncStatus(st))
+              .catch(showError);
+          }}
+        />
       </section>
 
       {layout.mode === "full" && (
@@ -19671,6 +19782,26 @@ export default function App() {
             onOpenExternalUrl={(url) => handleOpenExternalUrl(url)}
             onNotify={(msg) => showSocialNotice(msg, "info")}
             onStorageChanged={() => {
+              if (activeThread?.id) void refreshActiveThreadStorageUsage(activeThread.id);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {phoneSyncModalOpen && (
+        <Suspense fallback={null}>
+          <PhoneSyncModal
+            open={phoneSyncModalOpen}
+            isLocked={effectiveLocked}
+            connStatus={connStatus}
+            postLoginPrompt={phoneSyncPostLoginBanner}
+            initialSyncStatus={phoneSyncStatus}
+            initialRelinkProgress={phoneRelinkProgress}
+            onClose={() => {
+              setPhoneSyncModalOpen(false);
+              setPhoneSyncPostLoginBanner(false);
+            }}
+            onStorageStatsChanged={() => {
               if (activeThread?.id) void refreshActiveThreadStorageUsage(activeThread.id);
             }}
           />
