@@ -1892,27 +1892,31 @@ export const MessageBubble = memo(function MessageBubble({
   const canSaveMedia = Boolean(
     onSaveFile &&
       !isRecalledTombstoneOnly &&
-      (isImage || isVideo || isVoice || isSticker) &&
+      (isImage || isVideo || isVoice || isSticker || isFileAttachment) &&
       (isRemoteMediaUrl(normalizedAttachmentUrl) ||
         isDataUrl(normalizedAttachmentUrl) ||
         isBlobUrl(normalizedAttachmentUrl)),
   );
-  const saveMediaLabel = isVideo
-    ? t("saveVideoMenu")
-    : isVoice
-      ? t("saveVoiceMenu")
-      : isSticker
-        ? t("saveStickerMenu")
-        : t("saveImageMenu");
+  const saveMediaLabel = isFileAttachment
+    ? t("drawerCtxSaveFile")
+    : isVideo
+      ? t("saveVideoMenu")
+      : isVoice
+        ? t("saveVoiceMenu")
+        : isSticker
+          ? t("saveStickerMenu")
+          : t("saveImageMenu");
   const suggestedMediaName =
     msg.attachment_name?.trim() ||
-    (isVideo
-      ? "teza-video"
-      : isVoice
-        ? "teza-voice"
-        : isSticker
-          ? "teza-sticker"
-          : "teza-image");
+    (isFileAttachment
+      ? "download"
+      : isVideo
+        ? "teza-video"
+        : isVoice
+          ? "teza-voice"
+          : isSticker
+            ? "teza-sticker"
+            : "teza-image");
 
   useEffect(() => {
     if (!menuPos && !pickerPos && !reactionDetailPos) return;
@@ -3542,12 +3546,14 @@ export const MessageBubble = memo(function MessageBubble({
           (safeDownloadUrl && onSaveFile ? (
             <button
               type="button"
-              onClick={() =>
+              onClick={(e) => {
+                if (selectMode) return;
+                e.stopPropagation();
                 onSaveFile(safeDownloadUrl, msg.attachment_name || "download", {
                   threadId: msg.thread_id,
                   msgId: msg.msg_id,
-                })
-              }
+                });
+              }}
               title={t("clickToDownloadFile")}
               className="mb-1 flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition hover:brightness-95"
               style={{ background: "var(--card-bg)" }}

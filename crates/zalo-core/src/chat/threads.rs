@@ -7424,7 +7424,19 @@ pub fn parse_media_store_response(
             pick_str(&entry, &["client_msg_id", "clientMsgId", "cliMsgId"]).unwrap_or_default();
         let src_url = pick_str(
             &entry,
-            &["src_url", "srcUrl", "oriUrl", "hdUrl", "url", "href", "src"],
+            &[
+                "src_url",
+                "srcUrl",
+                "fileUrl",
+                "file_url",
+                "downloadUrl",
+                "download_url",
+                "oriUrl",
+                "hdUrl",
+                "url",
+                "href",
+                "src",
+            ],
         )
             .map(|u| normalize_media_url(&u))
             .unwrap_or_default();

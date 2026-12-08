@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  CornerUpLeft,
   Download,
   PictureInPicture2,
   Play,
@@ -93,6 +94,7 @@ interface Props {
   onClose: () => void;
   onNotify?: (msg: string) => void;
   onOpenVideoPip?: (item: LightboxItem, currentTime: number, autoPlay: boolean) => void;
+  onJumpToMessage?: (item: LightboxItem) => void;
 }
 
 export function MediaLightbox({
@@ -103,6 +105,7 @@ export function MediaLightbox({
   onClose,
   onNotify,
   onOpenVideoPip,
+  onJumpToMessage,
 }: Props) {
   const { t } = useI18n();
   const [zoom, setZoom] = useState(1);
@@ -473,6 +476,20 @@ export function MediaLightbox({
               </button>
             </>
           )}
+          {onJumpToMessage && current.msgId && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onJumpToMessage(current);
+              }}
+              title={t("drawerCtxJumpToMsg")}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-white/12 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-white/20"
+            >
+              <CornerUpLeft className="h-4 w-4" />
+              <span className="hidden sm:inline">{t("drawerCtxJumpToMsg")}</span>
+            </button>
+          )}
           {canCopyImage && (
             <button
               type="button"
@@ -656,6 +673,20 @@ export function MediaLightbox({
               <Copy className="h-3.5 w-3.5" />
               <span>{t("copyImage")}</span>
             </button>
+            {onJumpToMessage && current.msgId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null);
+                  onClose();
+                  onJumpToMessage(current);
+                }}
+                className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+              >
+                <CornerUpLeft className="h-3.5 w-3.5" />
+                <span>{t("drawerCtxJumpToMsg")}</span>
+              </button>
+            )}
           </div>
         )}
 

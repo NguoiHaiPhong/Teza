@@ -2242,8 +2242,8 @@ pub(crate) async fn gdrive_prune_cloud_older_than(
 }
 
 /// Cooldown window for the non-fatal background `preloadconvers` call triggered after `threads_sync`
-/// so initial sync hydrates last messages & seen timestamps once per session without spamming Zalo.
-pub(crate) const PRELOAD_CONVERS_POST_SYNC_COOLDOWN: Duration = Duration::from_secs(900);
+/// so reconnects & manual syncs catch up missed messages within seconds without spamming Zalo.
+pub(crate) const PRELOAD_CONVERS_POST_SYNC_COOLDOWN: Duration = Duration::from_secs(45);
 
 fn zeroize_passphrase_string(s: &mut String) {
     // SAFETY: Overwriting UTF-8 string bytes with NUL bytes keeps valid UTF-8 and clears RAM before drop.
@@ -2520,7 +2520,7 @@ pub(crate) async fn execute_preload_convers(
     Ok(dto)
 }
 
-const POST_SYNC_RECENT_GROUPS_LIMIT: usize = 12;
+const POST_SYNC_RECENT_GROUPS_LIMIT: usize = 25;
 const POST_SYNC_RECENT_GROUPS_CONCURRENCY: usize = 3;
 const POST_SYNC_RECENT_GROUPS_MSG_COUNT: u32 = 25;
 

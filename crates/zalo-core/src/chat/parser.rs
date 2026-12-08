@@ -3664,34 +3664,103 @@ fn extract_link_href(raw: Option<&Value>, outer_item: Option<&Value>) -> Option<
     None
 }
 
-fn extract_attachment(v: &Value, msg_type: &str) -> (Option<String>, Option<String>) {
-    let Some(o) = unwrap_json_object(v) else {
-        return (None, None);
+fn is_explicit_file_msg_type(msg_type: &str) -> bool {
+    let mt = msg_type.trim().to_ascii_lowercase();
+    matches!(
+        mt.as_str(),
+        "chat.file" | "share.file" | "group.file" | "file" | "19" | "22" | "46"
+    ) || mt.contains(".file")
+}
+
+fn append_file_ext_if_missing(name: String, ext_opt: Option<&str>) -> String {
+    let Some(raw_ext) = ext_opt.map(str::trim).map(|s| s.trim_start_matches('.')) else {
+        return name;
     };
-    let params_val = o.get("params").and_then(unwrap_json_object);
+    if raw_ext.is_empty()
+        || raw_ext.len() > 12
+        || !raw_ext.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return name;
+    }
+    let suffix = format!(".{}", raw_ext.to_ascii_lowercase());
+    if name.to_ascii_lowercase().ends_with(&suffix) {
+        name
+    } else {
+        format!("{name}.{raw_ext}")
+    }
+}
+
+fn extract_attachment(
+    v: &Value,
+    outer_it: Option<&Value>,
+    msg_type: &str,
+) -> (Option<String>, Option<String>) {
+    let o_opt = unwrap_json_object(v);
+    let params_val = o_opt
+        .as_ref()
+        .and_then(|o| o.get("params"))
+        .and_then(unwrap_json_object);
+    let outer_params = outer_it
+        .and_then(|it| it.get("params"))
+        .and_then(unwrap_json_object);
+    let pick_any = |key: &str| -> Option<String> {
+        o_opt
+            .as_ref()
+            .and_then(|o| pick_str(o, &[key]))
+            .or_else(|| params_val.as_ref().and_then(|p| pick_str(p, &[key])))
+            .or_else(|| outer_it.and_then(|it| pick_str(it, &[key])))
+            .or_else(|| outer_params.as_ref().and_then(|p| pick_str(p, &[key])))
+    };
+
     let is_link_or_card = is_link_or_card_msg_type(msg_type);
+    let is_explicit_file = is_explicit_file_msg_type(msg_type);
     let href = if is_link_or_card {
         // Never store external non-CDN hrefs in `attachment_url`; keep only verified CDN thumbnails.
         ["thumb", "thumbUrl"].iter().find_map(|key| {
-            pick_str(&o, &[*key])
-                .or_else(|| params_val.as_ref().and_then(|p| pick_str(p, &[*key])))
+            pick_any(key)
                 .and_then(|u| crate::session::normalize_allowed_media_url(&u).ok())
                 .map(|u| u.to_string())
+        })
+    } else if is_explicit_file {
+        // Explicit file attachments must NEVER fall back to `thumb` (which would download a JPEG thumbnail).
+        const FILE_URL_PRIORITY: &[&str] = &[
+            "fileUrl",
+            "file_url",
+            "downloadUrl",
+            "download_url",
+            "href",
+            "oriUrl",
+            "hdUrl",
+            "normalUrl",
+            "url",
+            "srcUrl",
+            "src_url",
+            "src",
+        ];
+        FILE_URL_PRIORITY.iter().find_map(|key| {
+            pick_any(key)
+                .map(|u| normalize_media_url(&u))
+                .filter(|u| !u.is_empty())
         })
     } else {
         const URL_PRIORITY: &[&str] = &[
             "oriUrl",
             "hdUrl",
             "fileUrl",
+            "file_url",
+            "downloadUrl",
+            "download_url",
             "href",
             "normalUrl",
             "url",
+            "srcUrl",
+            "src_url",
+            "src",
             "thumb",
             "stickerUrl",
         ];
         URL_PRIORITY.iter().find_map(|key| {
-            pick_str(&o, &[*key])
-                .or_else(|| params_val.as_ref().and_then(|p| pick_str(p, &[*key])))
+            pick_any(key)
                 .map(|u| normalize_media_url(&u))
                 .filter(|u| !u.is_empty())
         })
@@ -3701,12 +3770,42 @@ fn extract_attachment(v: &Value, msg_type: &str) -> (Option<String>, Option<Stri
         return (None, None);
     }
 
-    let mut title = pick_str(&o, &["fileName", "name", "title"]);
-    if title.is_none() {
-        if let Some(ref p) = params_val {
-            title = pick_str(p, &["fileName", "mediaTitle"]);
-        }
+    let mut title = o_opt
+        .as_ref()
+        .and_then(|o| pick_str(o, &["fileName", "name", "title"]))
+        .or_else(|| {
+            params_val
+                .as_ref()
+                .and_then(|p| pick_str(p, &["fileName", "name", "mediaTitle", "title"]))
+        })
+        .or_else(|| outer_it.and_then(|it| pick_str(it, &["fileName", "title"])))
+        .or_else(|| {
+            outer_params
+                .as_ref()
+                .and_then(|p| pick_str(p, &["fileName", "mediaTitle"]))
+        });
+
+    if let Some(t) = title.take() {
+        let file_ext = params_val
+            .as_ref()
+            .and_then(|p| pick_str(p, &["fileExt", "file_ext", "ext"]))
+            .or_else(|| {
+                o_opt
+                    .as_ref()
+                    .and_then(|o| pick_str(o, &["fileExt", "file_ext", "ext"]))
+            })
+            .or_else(|| {
+                outer_params
+                    .as_ref()
+                    .and_then(|p| pick_str(p, &["fileExt", "file_ext", "ext"]))
+            });
+        title = Some(if is_explicit_file {
+            append_file_ext_if_missing(t, file_ext.as_deref())
+        } else {
+            t
+        });
     }
+
     if title.is_none() && (msg_type.contains("photo") || msg_type == "2" || msg_type == "32") {
         title = Some("image.jpg".to_string());
     }
@@ -4704,6 +4803,7 @@ pub fn parse_chat_message(
 
     let is_detected_external_link = !is_tombstone
         && !is_rtf_content
+        && !is_explicit_file_msg_type(&msg_type)
         && reminder_meta.is_none()
         && poll_meta.is_none()
         && call_meta.is_none()
@@ -4732,8 +4832,8 @@ pub fn parse_chat_message(
         (None, None)
     } else {
         raw_content
-            .map(|rv| extract_attachment(rv, &msg_type))
-            .unwrap_or((None, None))
+            .map(|rv| extract_attachment(rv, Some(it), &msg_type))
+            .unwrap_or_else(|| extract_attachment(it, None, &msg_type))
     };
 
     let mut special_card_thumb_url: Option<String> = None;
@@ -4831,10 +4931,7 @@ pub fn parse_chat_message(
         };
     }
 
-    let is_file_type = matches!(
-        msg_type.trim().to_ascii_lowercase().as_str(),
-        "chat.file" | "file" | "19" | "46" | "share.file"
-    );
+    let is_file_type = is_explicit_file_msg_type(&msg_type);
     let mut text = if is_undo {
         "[Tin nhắn đã thu hồi]".to_string()
     } else if is_delete_everyone {
@@ -4956,7 +5053,7 @@ pub fn parse_chat_message(
             "chat.doodle" | "doodle" | "5" | "37" => "[Hình vẽ]".into(),
             "chat.voice" | "voice" | "3" | "31" => "[Tin nhắn thoại]".into(),
             "chat.video" | "video" | "chat.video.msg" | "18" | "44" => "[Video]".into(),
-            "chat.file" | "file" | "19" | "46" | "share.file" => {
+            "chat.file" | "file" | "19" | "22" | "46" | "share.file" | "group.file" => {
                 if let Some(ref name) = attachment_name {
                     format!("[Tập tin] {name}")
                 } else {
@@ -13444,5 +13541,48 @@ mod tests {
             }
             other => panic!("expected Sync2Error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn extract_file_attachment_preserves_file_url_appends_file_ext_and_never_falls_back_to_thumb() {
+        // Explicit share.file with downloadUrl + fileExt in params (no href) + link-ish outer action
+        let raw = json!({
+            "msgId": "50001",
+            "msgType": "share.file",
+            "action": "recommend.link",
+            "uidFrom": "u1",
+            "idTo": "me",
+            "dName": "An",
+            "ts": "1700000000000",
+            "content": {
+                "title": "Bang_Luong_T12",
+                "thumb": "https://b-f1-zpg-r.zdn.vn/thumb_preview.jpg",
+                "params": "{\"downloadUrl\":\"https://dlfl.vn/download/abc\",\"fileExt\":\"xlsx\"}"
+            }
+        });
+        let msg = parse_chat_message(&raw, None, "me", "", false).unwrap();
+        assert_eq!(msg.msg_type, "share.file");
+        assert_eq!(
+            msg.attachment_url.as_deref(),
+            Some("https://dlfl.vn/download/abc")
+        );
+        assert_eq!(msg.attachment_name.as_deref(), Some("Bang_Luong_T12.xlsx"));
+
+        // Explicit share.file with ONLY a thumb (missing real file URL) must NOT download the thumb!
+        let thumb_only = json!({
+            "msgId": "50002",
+            "msgType": "share.file",
+            "uidFrom": "u1",
+            "idTo": "me",
+            "dName": "An",
+            "ts": "1700000001000",
+            "content": {
+                "title": "missing.pdf",
+                "thumb": "https://b-f1-zpg-r.zdn.vn/thumb_preview.jpg"
+            }
+        });
+        let msg2 = parse_chat_message(&thumb_only, None, "me", "", false).unwrap();
+        assert_eq!(msg2.msg_type, "share.file");
+        assert_eq!(msg2.attachment_url, None);
     }
 }

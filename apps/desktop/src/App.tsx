@@ -35,6 +35,7 @@ import {
   Clock,
   Cloud,
   Copy,
+  CornerUpLeft,
   Download,
   ExternalLink,
   Eye,
@@ -45,6 +46,7 @@ import {
   Folder,
   FolderPlus,
   Forward,
+  HardDrive,
   Heart,
   Image as ImageIcon,
   Info,
@@ -381,6 +383,8 @@ import type {
   FolderFilter,
   FriendOnlineStatusDto,
   LinkPreviewDto,
+  LocalThreadStorageUsageDto,
+  MediaHubItemDto,
   MediaStoreItemDto,
   MessageDto,
   MiniAppChatPostSummaryEvent,
@@ -507,6 +511,7 @@ const IncomingCallModal = lazy(() =>
 const MediaLightbox = lazy(() =>
   import("./components/MediaLightbox").then((m) => ({ default: m.MediaLightbox })),
 );
+const MediaHubModal = lazy(() => import("./components/MediaHubModal"));
 const MediaVideoPip = lazy(() =>
   import("./components/MediaVideoPip").then((m) => ({ default: m.MediaVideoPip })),
 );
@@ -732,6 +737,28 @@ export default function App() {
   const [drawerLimits, setDrawerLimits] = useState({ media: 18, files: 20, links: 25 });
   const [drawerMemberQuery, setDrawerMemberQuery] = useState("");
   const [drawerMediaQuery, setDrawerMediaQuery] = useState("");
+  const [drawerSenderFilter, setDrawerSenderFilter] = useState("");
+  const [drawerFileSubFilter, setDrawerFileSubFilter] = useState<"all" | "doc" | "archive">("all");
+  const [drawerContextMenu, setDrawerContextMenu] = useState<{
+    x: number;
+    y: number;
+    item: MessageDto;
+    tab: "media" | "files" | "links";
+  } | null>(null);
+  const [activeThreadStorageUsage, setActiveThreadStorageUsage] =
+    useState<LocalThreadStorageUsageDto | null>(null);
+  const [threadCleanupOpen, setThreadCleanupOpen] = useState(false);
+  const [threadCleanupDeleteMsgs, setThreadCleanupDeleteMsgs] = useState(false);
+  const [threadCleanupIncludePinned, setThreadCleanupIncludePinned] = useState(false);
+  const [threadCleanupKinds, setThreadCleanupKinds] = useState({
+    photo: true,
+    video: true,
+    file: true,
+    voice: true,
+  });
+  const [threadCleanupBusy, setThreadCleanupBusy] = useState(false);
+  const [mediaHubOpen, setMediaHubOpen] = useState(false);
+  const [mediaHubInitialThreadId, setMediaHubInitialThreadId] = useState<string | null>(null);
   const [aliasEditing, setAliasEditing] = useState(false);
   const [aliasDraft, setAliasDraft] = useState("");
   const [aliasSaving, setAliasSaving] = useState(false);
@@ -1327,6 +1354,7 @@ export default function App() {
       Boolean(pendingAiMiniAppBuild) ||
       miniAppQuickBuilderCtx.open ||
       settingsOpen ||
+      mediaHubOpen ||
       localBackupModalState.open ||
       navDrawerOpen ||
       folderModalOpen ||
@@ -2819,6 +2847,12 @@ export default function App() {
     setAliasEditing(false);
     setAliasDraft("");
     setDrawerMediaQuery("");
+    setDrawerSenderFilter("");
+    setDrawerFileSubFilter("all");
+    setDrawerContextMenu(null);
+    setActiveThreadStorageUsage(null);
+    setThreadCleanupOpen(false);
+    setMediaHubOpen(false);
     setServerMediaStore({
       threadId: "",
       tab: "media",
@@ -4665,12 +4699,39 @@ export default function App() {
 
   useEffect(() => {
     let rafId = 0;
+    let lastWakeCatchupAt = Date.now();
+    const triggerWakeCatchup = (force: boolean) => {
+      if (!authedRef.current || isLockedRef.current) return;
+      const now = Date.now();
+      if (!force && now - lastWakeCatchupAt < 60_000) return;
+      lastWakeCatchupAt = now;
+      void syncRemoteThreads();
+      const curTid = selectedIdRef.current;
+      if (curTid && !hasNewerHistoryRef.current) {
+        void bridge
+          .loadMessages(curTid, undefined, true)
+          .then((page) => {
+            if (selectedIdRef.current !== curTid || hasNewerHistoryRef.current) return;
+            setMessages((prevMsgs) => {
+              let next = prevMsgs;
+              for (const m of page.messages) {
+                next = upsertMsg(next, m);
+              }
+              return mergeOutboxIntoMessages(curTid, next, outboxByThreadRef.current);
+            });
+          })
+          .catch(() => undefined);
+      }
+    };
     const onFocusOrVisibility = () => {
       if (rafId) {
         window.cancelAnimationFrame(rafId);
         rafId = 0;
       }
       const el = scrollContainerRef.current;
+      if (document.visibilityState === "visible") {
+        triggerWakeCatchup(false);
+      }
       if (
         document.visibilityState === "visible" &&
         document.hasFocus() &&
@@ -4684,16 +4745,21 @@ export default function App() {
       }
       tryAutoMarkReadActiveThread();
     };
+    const onOnline = () => {
+      triggerWakeCatchup(true);
+    };
     window.addEventListener("focus", onFocusOrVisibility);
     document.addEventListener("visibilitychange", onFocusOrVisibility);
+    window.addEventListener("online", onOnline);
     return () => {
       if (rafId) {
         window.cancelAnimationFrame(rafId);
       }
       window.removeEventListener("focus", onFocusOrVisibility);
       document.removeEventListener("visibilitychange", onFocusOrVisibility);
+      window.removeEventListener("online", onOnline);
     };
-  }, [tryAutoMarkReadActiveThread]);
+  }, [tryAutoMarkReadActiveThread, syncRemoteThreads]);
 
   const selectAndRevealThread = useCallback(
     (tid: string, opts?: { forceScroll?: boolean; listOverride?: ThreadDto[] }) => {
@@ -4906,7 +4972,10 @@ export default function App() {
               }
             }
           }
-          if (prev === "reconnecting" && ev.payload === "connected") {
+          if (
+            (prev === "reconnecting" || (prev === "connecting" && threadsRef.current.length > 0)) &&
+            ev.payload === "connected"
+          ) {
             void syncRemoteThreads();
             const curTid = selectedIdRef.current;
             if (curTid && !hasNewerHistoryRef.current) {
@@ -7351,6 +7420,10 @@ export default function App() {
     setAliasEditing(false);
     setAliasDraft("");
     setDrawerMediaQuery("");
+    setDrawerSenderFilter("");
+    setDrawerFileSubFilter("all");
+    setDrawerContextMenu(null);
+    setThreadCleanupOpen(false);
     setInChatSearchSender("");
     setInChatSearchFromDate("");
     setInChatSearchToDate("");
@@ -7847,6 +7920,7 @@ export default function App() {
       Boolean(pendingAiMiniAppBuild) ||
       miniAppQuickBuilderCtx.open ||
       settingsOpen ||
+      mediaHubOpen ||
       folderModalOpen ||
       quickMessagesModalOpen ||
       stickerStoreOpen ||
@@ -10483,6 +10557,190 @@ export default function App() {
       });
   }, [activeThread, detailsTab, serverMediaStore]);
 
+  const formatLocalBytes = useCallback((bytes: number): string => {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+    if (bytes < 1024) return `${Math.round(bytes)} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }, []);
+
+  const refreshActiveThreadStorageUsage = useCallback(
+    async (tid?: string | null) => {
+      const targetId = (tid ?? activeThread?.id ?? "").trim();
+      if (!targetId) {
+        setActiveThreadStorageUsage(null);
+        return;
+      }
+      try {
+        const usage = await bridge.mediaGetThreadStorageUsage(targetId);
+        if (selectedIdRef.current === targetId) {
+          setActiveThreadStorageUsage(usage);
+        }
+      } catch {
+        // Non-fatal storage badge load
+      }
+    },
+    [activeThread?.id],
+  );
+
+  useEffect(() => {
+    if (!drawerOpen || !activeThread?.id) return;
+    void refreshActiveThreadStorageUsage(activeThread.id);
+  }, [drawerOpen, activeThread?.id, refreshActiveThreadStorageUsage]);
+
+  useEffect(() => {
+    if (!drawerContextMenu) return;
+    const dismiss = () => setDrawerContextMenu(null);
+    window.addEventListener("click", dismiss);
+    window.addEventListener("resize", dismiss);
+    window.addEventListener("blur", dismiss);
+    return () => {
+      window.removeEventListener("click", dismiss);
+      window.removeEventListener("resize", dismiss);
+      window.removeEventListener("blur", dismiss);
+    };
+  }, [drawerContextMenu]);
+
+  const handleEvictDrawerItemLocal = useCallback(
+    async (item: MessageDto) => {
+      const tid = item.thread_id || selectedIdRef.current || "";
+      if (!tid || !item.msg_id) return;
+      try {
+        const res = await bridge.mediaEvictMessagesLocal([[tid, item.msg_id]], false);
+        if (res.removed_objects > 0) {
+          showSocialNotice(
+            t("drawerEvictDoneToast", { size: formatLocalBytes(res.freed_bytes) }),
+            "success",
+          );
+        } else if (res.skipped_pinned > 0) {
+          showSocialNotice(t("drawerEvictSkippedPinnedToast"), "info");
+        } else if (res.skipped_shared > 0) {
+          showSocialNotice(t("drawerEvictSkippedSharedToast"), "info");
+        } else {
+          showSocialNotice(t("drawerEvictNoneLocalToast"), "info");
+        }
+        void refreshActiveThreadStorageUsage(tid);
+      } catch (err) {
+        showError(err);
+      }
+    },
+    [formatLocalBytes, refreshActiveThreadStorageUsage, showError, showSocialNotice, t],
+  );
+
+  const handleRunThreadCleanup = useCallback(async () => {
+    const tid = activeThread?.id;
+    if (!tid || threadCleanupBusy) return;
+    const kinds: string[] = [];
+    if (threadCleanupKinds.photo) kinds.push("photo");
+    if (threadCleanupKinds.video) kinds.push("video");
+    if (threadCleanupKinds.file) kinds.push("file");
+    if (threadCleanupKinds.voice) kinds.push("voice");
+    if (kinds.length === 0) return;
+
+    setThreadCleanupBusy(true);
+    try {
+      const res = await bridge.mediaClearThreadLocal(tid, {
+        kinds: kinds.length === 4 ? null : kinds,
+        includePinned: threadCleanupIncludePinned,
+        deleteMessages: threadCleanupDeleteMsgs,
+      });
+      setThreadCleanupOpen(false);
+      if (res.removed_messages > 0) {
+        showSocialNotice(
+          t("threadCleanupDoneWithMsgsToast", {
+            msgs: res.removed_messages,
+            count: res.removed_objects,
+            size: formatLocalBytes(res.freed_bytes),
+          }),
+          "success",
+        );
+        // Reload current thread messages & details after deleting media messages
+        if (selectedIdRef.current === tid) {
+          void bridge
+            .loadMessages(tid, undefined, false)
+            .then((page) => {
+              if (selectedIdRef.current !== tid) return;
+              setMessages(
+                mergeOutboxIntoMessages(
+                  tid,
+                  dedupeOptimisticPollMessages(page.messages),
+                  outboxByThreadRef.current,
+                ),
+              );
+              setHasMoreHistory(Boolean(page.has_more));
+              setHasNewerHistory(false);
+            })
+            .catch(() => {});
+          void bridge
+            .getThreadDetails(tid)
+            .then((det) => {
+              if (selectedIdRef.current === tid) setThreadDetails(det);
+            })
+            .catch(() => {});
+        }
+      } else {
+        showSocialNotice(
+          t("threadCleanupDoneToast", {
+            count: res.removed_objects,
+            size: formatLocalBytes(res.freed_bytes),
+          }),
+          "success",
+        );
+      }
+      void refreshActiveThreadStorageUsage(tid);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setThreadCleanupBusy(false);
+    }
+  }, [
+    activeThread?.id,
+    formatLocalBytes,
+    refreshActiveThreadStorageUsage,
+    showError,
+    showSocialNotice,
+    t,
+    threadCleanupBusy,
+    threadCleanupDeleteMsgs,
+    threadCleanupIncludePinned,
+    threadCleanupKinds,
+  ]);
+
+  const drawerSenderOptions = useMemo(() => {
+    const map = new Map<string, { id: string; name: string; count: number }>();
+    const memberNames = new Map<string, string>();
+    for (const m of activeThreadDetails?.members ?? []) {
+      if (m.id && m.name) memberNames.set(m.id, m.name);
+    }
+    const sources: MessageDto[] = [
+      ...(activeThreadDetails?.media_items ?? []),
+      ...(activeThreadDetails?.file_items ?? []),
+      ...(activeThreadDetails?.link_items ?? []),
+    ];
+    for (const item of sources) {
+      const sid = (item.sender_id || "").trim();
+      if (!sid) continue;
+      const resolvedName =
+        (item.sender_name || "").trim() || memberNames.get(sid) || sid;
+      const prev = map.get(sid);
+      if (prev) {
+        prev.count += 1;
+        if (prev.name === sid && resolvedName !== sid) prev.name = resolvedName;
+      } else {
+        map.set(sid, { id: sid, name: resolvedName, count: 1 });
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => b.count - a.count || a.name.localeCompare(b.name),
+    );
+  }, [
+    activeThreadDetails?.members,
+    activeThreadDetails?.media_items,
+    activeThreadDetails?.file_items,
+    activeThreadDetails?.link_items,
+  ]);
+
   const drawerMediaItems = useMemo(() => {
     const local = activeThreadDetails?.media_items ?? [];
     const srv =
@@ -10524,11 +10782,21 @@ export default function App() {
       });
     }
     const q = drawerMediaQuery.trim();
-    if (!q) return out;
-    return out.filter((item) =>
-      matchesSearchQuery(`${item.attachment_name || ""}\n${item.text || ""}`, q),
-    );
-  }, [activeThread, activeThreadDetails?.media_items, serverMediaStore, drawerMediaQuery]);
+    const sender = drawerSenderFilter.trim();
+    return out.filter((item) => {
+      if (sender && (item.sender_id || "").trim() !== sender) return false;
+      if (q && !matchesSearchQuery(`${item.attachment_name || ""}\n${item.text || ""}`, q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    activeThread,
+    activeThreadDetails?.media_items,
+    serverMediaStore,
+    drawerMediaQuery,
+    drawerSenderFilter,
+  ]);
 
   const drawerFileItems = useMemo(() => {
     const local = activeThreadDetails?.file_items ?? [];
@@ -10566,11 +10834,56 @@ export default function App() {
       });
     }
     const q = drawerMediaQuery.trim();
-    if (!q) return out;
-    return out.filter((item) =>
-      matchesSearchQuery(`${item.attachment_name || ""}\n${item.text || ""}`, q),
-    );
-  }, [activeThread, activeThreadDetails?.file_items, serverMediaStore, drawerMediaQuery]);
+    const sender = drawerSenderFilter.trim();
+    return out.filter((item) => {
+      if (sender && (item.sender_id || "").trim() !== sender) return false;
+      if (drawerFileSubFilter !== "all") {
+        const ext = (item.attachment_name || item.text || "")
+          .trim()
+          .split(".")
+          .pop()
+          ?.toLowerCase() ?? "";
+        if (
+          drawerFileSubFilter === "doc" &&
+          ![
+            "pdf",
+            "doc",
+            "docx",
+            "docm",
+            "xls",
+            "xlsx",
+            "xlsm",
+            "xlsb",
+            "csv",
+            "ppt",
+            "pptx",
+            "txt",
+            "rtf",
+            "md",
+          ].includes(ext)
+        ) {
+          return false;
+        }
+        if (
+          drawerFileSubFilter === "archive" &&
+          !["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst"].includes(ext)
+        ) {
+          return false;
+        }
+      }
+      if (q && !matchesSearchQuery(`${item.attachment_name || ""}\n${item.text || ""}`, q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    activeThread,
+    activeThreadDetails?.file_items,
+    serverMediaStore,
+    drawerMediaQuery,
+    drawerSenderFilter,
+    drawerFileSubFilter,
+  ]);
 
   const drawerLinkItems = useMemo(() => {
     const local = activeThreadDetails?.link_items ?? [];
@@ -10609,11 +10922,27 @@ export default function App() {
       });
     }
     const q = drawerMediaQuery.trim();
-    if (!q) return out;
-    return out.filter((item) =>
-      matchesSearchQuery(`${item.attachment_name || ""}\n${item.text || ""}\n${item.attachment_url || ""}`, q),
-    );
-  }, [activeThread, activeThreadDetails?.link_items, serverMediaStore, drawerMediaQuery]);
+    const sender = drawerSenderFilter.trim();
+    return out.filter((item) => {
+      if (sender && (item.sender_id || "").trim() !== sender) return false;
+      if (
+        q &&
+        !matchesSearchQuery(
+          `${item.attachment_name || ""}\n${item.text || ""}\n${item.attachment_url || ""}`,
+          q,
+        )
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    activeThread,
+    activeThreadDetails?.link_items,
+    serverMediaStore,
+    drawerMediaQuery,
+    drawerSenderFilter,
+  ]);
 
   const formatTypingForThread = useCallback(
     (thread: ThreadDto): string | null => {
@@ -13246,6 +13575,10 @@ export default function App() {
             availableUpdate={availableUpdate}
             onOpenUpdateModal={() => setUpdateModalOpen(true)}
             onOpenLocalHistoryBackup={(tab) => setLocalBackupModalState({ open: true, tab })}
+            onOpenMediaHub={(tid) => {
+              setMediaHubInitialThreadId(tid ?? null);
+              setMediaHubOpen(true);
+            }}
             onClose={() => {
               setSettingsOpen(false);
               setFocusRelaySettings(false);
@@ -13460,6 +13793,10 @@ export default function App() {
           onOpenSavedMessages={() => {
             const cloudId = threads.find((t) => t.kind === "cloud")?.id || "cloud-me";
             openThreadById(cloudId);
+          }}
+          onOpenMediaHub={() => {
+            setMediaHubInitialThreadId(null);
+            setMediaHubOpen(true);
           }}
           onOpenContacts={handleOpenContacts}
           onOpenAiChat={handleOpenAiChat}
@@ -17822,6 +18159,179 @@ export default function App() {
             )}
 
             <div>
+              {/* Per-thread local PC storage bar + cleanup + Media Hub shortcut */}
+              <div
+                className="mb-2.5 rounded-xl p-2.5 text-xs"
+                style={{
+                  background: "var(--bg-surface)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <HardDrive className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                    <span className="truncate font-medium">
+                      {activeThreadStorageUsage && activeThreadStorageUsage.total_bytes > 0
+                        ? t("drawerThreadStorageSummary", {
+                            size: formatLocalBytes(activeThreadStorageUsage.total_bytes),
+                            count: activeThreadStorageUsage.object_count,
+                          })
+                        : t("drawerThreadStorageEmpty")}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMediaHubInitialThreadId(activeThread.id);
+                        setMediaHubOpen(true);
+                      }}
+                      title={t("mediaHubTitle")}
+                      className="hover-menu rounded-md px-1.5 py-1 text-[11px] font-medium"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      {t("drawerOpenMediaHubBtn")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setThreadCleanupOpen((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition hover:opacity-90"
+                      style={{
+                        background: "var(--danger-bg)",
+                        color: "var(--danger-text)",
+                      }}
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      <span>{t("drawerThreadCleanupBtn")}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {threadCleanupOpen && (
+                  <div
+                    className="mt-2.5 space-y-2 border-t pt-2.5"
+                    style={{ borderColor: "var(--border-subtle)" }}
+                  >
+                    <div className="space-y-1.5">
+                      <label className="flex cursor-pointer items-start gap-2">
+                        <input
+                          type="radio"
+                          name="teza-thread-cleanup-mode"
+                          checked={!threadCleanupDeleteMsgs}
+                          onChange={() => setThreadCleanupDeleteMsgs(false)}
+                          className="mt-0.5 accent-[var(--accent)]"
+                        />
+                        <div>
+                          <div className="text-[11.5px] font-semibold">
+                            {t("threadCleanupModeCacheOnly")}
+                          </div>
+                          <div className="text-[10.5px] opacity-75">
+                            {t("threadCleanupModeCacheOnlyDesc")}
+                          </div>
+                        </div>
+                      </label>
+                      <label className="flex cursor-pointer items-start gap-2">
+                        <input
+                          type="radio"
+                          name="teza-thread-cleanup-mode"
+                          checked={threadCleanupDeleteMsgs}
+                          onChange={() => setThreadCleanupDeleteMsgs(true)}
+                          className="mt-0.5 accent-[var(--accent)]"
+                        />
+                        <div>
+                          <div className="text-[11.5px] font-semibold" style={{ color: "var(--danger-text)" }}>
+                            {t("threadCleanupModeDeleteMsgs")}
+                          </div>
+                          <div className="text-[10.5px] opacity-75">
+                            {t("threadCleanupModeDeleteMsgsDesc")}
+                          </div>
+                        </div>
+                      </label>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="text-[10.5px] font-semibold opacity-75">
+                        {t("threadCleanupKindsLabel")}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(
+                          [
+                            ["photo", "threadCleanupKindPhoto"],
+                            ["video", "threadCleanupKindVideo"],
+                            ["file", "threadCleanupKindFile"],
+                            ["voice", "threadCleanupKindVoice"],
+                          ] as const
+                        ).map(([k, labelKey]) => (
+                          <label
+                            key={k}
+                            className="flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11px]"
+                            style={{ background: "var(--bg-sidebar)" }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={threadCleanupKinds[k]}
+                              onChange={(e) =>
+                                setThreadCleanupKinds((prev) => ({ ...prev, [k]: e.target.checked }))
+                              }
+                              className="h-3 w-3 accent-[var(--accent)]"
+                            />
+                            <span>{t(labelKey)}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    <label className="flex cursor-pointer items-center gap-1.5 text-[11px]">
+                      <input
+                        type="checkbox"
+                        checked={threadCleanupIncludePinned}
+                        onChange={(e) => setThreadCleanupIncludePinned(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-[var(--accent)]"
+                      />
+                      <span>{t("threadCleanupIncludePinned")}</span>
+                    </label>
+
+                    <div className="flex items-center justify-end gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        disabled={threadCleanupBusy}
+                        onClick={() => setThreadCleanupOpen(false)}
+                        className="hover-menu rounded-lg px-2.5 py-1 text-[11px] font-medium"
+                      >
+                        {t("cancel")}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          threadCleanupBusy ||
+                          (!threadCleanupKinds.photo &&
+                            !threadCleanupKinds.video &&
+                            !threadCleanupKinds.file &&
+                            !threadCleanupKinds.voice)
+                        }
+                        onClick={() => void handleRunThreadCleanup()}
+                        className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-90 disabled:opacity-45"
+                        style={{
+                          background: "var(--danger-bg)",
+                          color: "var(--danger-text)",
+                        }}
+                      >
+                        {threadCleanupBusy ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3 w-3" />
+                        )}
+                        <span>
+                          {threadCleanupBusy
+                            ? t("threadCleanupRunningBtn")
+                            : t("threadCleanupConfirmBtn")}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <div className="mb-2 flex gap-1 rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
                 <button
                   type="button"
@@ -17861,25 +18371,75 @@ export default function App() {
                 </button>
               </div>
 
-              <div
-                className="mb-2 flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs"
-                style={{ background: "var(--bg-surface)" }}
-              >
-                <Search className="h-3.5 w-3.5 shrink-0 opacity-60" />
-                <input
-                  value={drawerMediaQuery}
-                  onChange={(e) => setDrawerMediaQuery(e.target.value)}
-                  placeholder={t("mediaStoreSearchPlaceholder")}
-                  className="min-w-0 flex-1 bg-transparent text-xs outline-none"
-                />
-                {drawerMediaQuery && (
-                  <button
-                    type="button"
-                    onClick={() => setDrawerMediaQuery("")}
-                    className="rounded p-0.5 opacity-60 hover:opacity-100"
+              <div className="mb-2 space-y-1.5">
+                <div
+                  className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs"
+                  style={{ background: "var(--bg-surface)" }}
+                >
+                  <Search className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                  <input
+                    value={drawerMediaQuery}
+                    onChange={(e) => setDrawerMediaQuery(e.target.value)}
+                    placeholder={t("mediaStoreSearchPlaceholder")}
+                    className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+                  />
+                  {drawerMediaQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setDrawerMediaQuery("")}
+                      className="rounded p-0.5 opacity-60 hover:opacity-100"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+
+                {drawerSenderOptions.length > 1 && (
+                  <select
+                    value={drawerSenderFilter}
+                    onChange={(e) => setDrawerSenderFilter(e.target.value)}
+                    className="w-full rounded-lg px-2 py-1 text-[11.5px] outline-none"
+                    style={{
+                      background: "var(--bg-surface)",
+                      color: "var(--text-primary)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
                   >
-                    <X className="h-3 w-3" />
-                  </button>
+                    <option value="">{t("drawerSenderFilterAll")}</option>
+                    {drawerSenderOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.name} ({opt.count})
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {detailsTab === "files" && (
+                  <div className="flex items-center gap-1">
+                    {(
+                      [
+                        ["all", "drawerFileFilterAll"],
+                        ["doc", "drawerFileFilterDoc"],
+                        ["archive", "drawerFileFilterArchive"],
+                      ] as const
+                    ).map(([id, labelKey]) => {
+                      const active = drawerFileSubFilter === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => setDrawerFileSubFilter(id)}
+                          className="rounded-md px-2 py-0.5 text-[11px] font-medium transition"
+                          style={{
+                            background: active ? "var(--accent-soft)" : "var(--bg-surface)",
+                            color: active ? "var(--accent)" : "var(--text-secondary)",
+                          }}
+                        >
+                          {t(labelKey)}
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
 
@@ -17899,6 +18459,16 @@ export default function App() {
                         <button
                           key={item.msg_id}
                           type="button"
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setDrawerContextMenu({
+                              x: Math.max(8, Math.min(e.clientX, window.innerWidth - 220)),
+                              y: Math.max(8, Math.min(e.clientY, window.innerHeight - 230)),
+                              item,
+                              tab: "media",
+                            });
+                          }}
                           onClick={() => {
                             if (isVid && item.attachment_url) {
                               openLightboxForVideo(
@@ -17992,6 +18562,16 @@ export default function App() {
                       <button
                         key={item.msg_id}
                         type="button"
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDrawerContextMenu({
+                            x: Math.max(8, Math.min(e.clientX, window.innerWidth - 220)),
+                            y: Math.max(8, Math.min(e.clientY, window.innerHeight - 230)),
+                            item,
+                            tab: "files",
+                          });
+                        }}
                         onClick={() => {
                           if (drawerAction === "open_external" && normalizedUrl) {
                             handleOpenExternalUrl(normalizedUrl);
@@ -18059,6 +18639,16 @@ export default function App() {
                     return (
                       <div
                         key={item.msg_id}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDrawerContextMenu({
+                            x: Math.max(8, Math.min(e.clientX, window.innerWidth - 220)),
+                            y: Math.max(8, Math.min(e.clientY, window.innerHeight - 230)),
+                            item,
+                            tab: "links",
+                          });
+                        }}
                         className="flex items-start justify-between gap-1.5 rounded-lg px-2 py-1.5 text-xs"
                         style={{ background: "var(--bg-surface)" }}
                       >
@@ -18902,6 +19492,191 @@ export default function App() {
         </Suspense>
       )}
 
+      {drawerContextMenu && (
+        <div
+          data-teza-floating-popup="true"
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed z-[70] w-56 rounded-xl py-1 shadow-2xl"
+          style={{
+            left: `${drawerContextMenu.x}px`,
+            top: `${drawerContextMenu.y}px`,
+            background: "var(--bg-sidebar)",
+            border: "1px solid var(--border-subtle)",
+            color: "var(--text-primary)",
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const target = drawerContextMenu.item;
+              setDrawerContextMenu(null);
+              void jumpToMsg(target.msg_id);
+            }}
+            className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
+          >
+            <CornerUpLeft className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+            <span>{t("drawerCtxJumpToMsg")}</span>
+          </button>
+
+          {drawerContextMenu.tab === "links" ? (
+            (() => {
+              const it = drawerContextMenu.item;
+              const url =
+                extractFirstUrl(it.text) ||
+                extractFirstUrl(it.attachment_url || "") ||
+                extractFirstUrl(it.attachment_name || "");
+              return url ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerContextMenu(null);
+                    handleOpenExternalUrl(url);
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>{t("drawerCtxOpenLink")}</span>
+                </button>
+              ) : null;
+            })()
+          ) : (
+            (() => {
+              const it = drawerContextMenu.item;
+              const normalizedUrl = normalizeMediaRequestUrl(it.attachment_url);
+              const isExt =
+                drawerContextMenu.tab === "files" &&
+                classifyDrawerFileAction(it) === "open_external";
+              if (!normalizedUrl) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerContextMenu(null);
+                    if (isExt) {
+                      handleOpenExternalUrl(normalizedUrl);
+                    } else {
+                      handleSaveRemoteFile(
+                        normalizedUrl,
+                        it.attachment_name || "attachment",
+                        { threadId: it.thread_id, msgId: it.msg_id },
+                      );
+                    }
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
+                >
+                  {isExt ? (
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  <span>{isExt ? t("drawerCtxOpenLink") : t("drawerCtxSaveFile")}</span>
+                </button>
+              );
+            })()
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              const target = drawerContextMenu.item;
+              setDrawerContextMenu(null);
+              setForwardMessages([target]);
+            }}
+            className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
+          >
+            <Forward className="h-3.5 w-3.5" />
+            <span>{t("drawerCtxForward")}</span>
+          </button>
+
+          {drawerContextMenu.tab !== "links" && (
+            <button
+              type="button"
+              onClick={() => {
+                const target = drawerContextMenu.item;
+                setDrawerContextMenu(null);
+                void handleEvictDrawerItemLocal(target);
+              }}
+              className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
+            >
+              <HardDrive className="h-3.5 w-3.5 text-amber-400" />
+              <span>{t("drawerCtxEvictLocal")}</span>
+            </button>
+          )}
+
+          <div
+            className="my-1 border-t"
+            style={{ borderColor: "var(--border-subtle)" }}
+          />
+          <button
+            type="button"
+            onClick={() => {
+              const target = drawerContextMenu.item;
+              setDrawerContextMenu(null);
+              handleDeleteLocalMessage(target);
+              window.setTimeout(() => void refreshActiveThreadStorageUsage(target.thread_id), 250);
+            }}
+            className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
+            style={{ color: "var(--danger-text)" }}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>{t("drawerCtxDeleteForMe")}</span>
+          </button>
+        </div>
+      )}
+
+      {mediaHubOpen && (
+        <Suspense fallback={null}>
+          <MediaHubModal
+            open={mediaHubOpen}
+            isLocked={effectiveLocked}
+            initialThreadId={mediaHubInitialThreadId}
+            threads={threads}
+            onClose={() => setMediaHubOpen(false)}
+            onJumpToMessage={(tid, mid) => {
+              setContactsOpen(false);
+              handleJumpToPipMessage(tid, mid);
+            }}
+            onOpenLightbox={(item: MediaHubItemDto, allVisual: MediaHubItemDto[]) => {
+              const gallery: LightboxItem[] = allVisual
+                .filter((it) => Boolean(it.attachment_url))
+                .map((it) => ({
+                  url: normalizeMediaRequestUrl(it.attachment_url) || it.attachment_url || "",
+                  title: it.attachment_name || it.thread_title || "Media",
+                  kind: it.category === "video" ? "video" : "image",
+                  threadId: it.thread_id,
+                  msgId: it.msg_id,
+                }));
+              const idx = gallery.findIndex(
+                (g) => g.msgId === item.msg_id && g.threadId === item.thread_id,
+              );
+              if (idx >= 0) {
+                setLightboxState({ items: gallery, index: idx });
+              } else if (item.attachment_url) {
+                setLightboxState({
+                  items: [
+                    {
+                      url: normalizeMediaRequestUrl(item.attachment_url) || item.attachment_url,
+                      title: item.attachment_name || item.thread_title || "Media",
+                      kind: item.category === "video" ? "video" : "image",
+                      threadId: item.thread_id,
+                      msgId: item.msg_id,
+                    },
+                  ],
+                  index: 0,
+                });
+              }
+            }}
+            onSaveFile={(url, fileName, ref) => handleSaveRemoteFile(url, fileName, ref)}
+            onOpenExternalUrl={(url) => handleOpenExternalUrl(url)}
+            onNotify={(msg) => showSocialNotice(msg, "info")}
+            onStorageChanged={() => {
+              if (activeThread?.id) void refreshActiveThreadStorageUsage(activeThread.id);
+            }}
+          />
+        </Suspense>
+      )}
+
       {lightboxState && (
         <Suspense fallback={null}>
           <MediaLightbox
@@ -18913,6 +19688,12 @@ export default function App() {
             }
             onClose={() => setLightboxState(null)}
             onNotify={showError}
+            onJumpToMessage={(item) => {
+              if (!item.msgId) return;
+              setMediaHubOpen(false);
+              setContactsOpen(false);
+              handleJumpToPipMessage(item.threadId || selectedIdRef.current || "", item.msgId);
+            }}
             onOpenVideoPip={(item, currentTime, autoPlay) =>
               handleOpenMediaVideoPip({
                 url: item.url,

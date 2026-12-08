@@ -16,10 +16,15 @@ use zalo_core::chat::{MessageDto, ThreadKind};
 use zalo_core::data_dir::StoragePaths;
 use zalo_core::media_vault::{constant_time_eq, MediaVault, MediaVaultConfig};
 use zalo_core::session::{is_forbidden_svg_mime, MediaDownloadError, ShareFileLimits};
-use zalo_core::store::{MediaObjectRecord, MediaVaultStatsDto};
+use zalo_core::store::{
+    LocalThreadStorageUsageDto, MediaHubPageDto, MediaHubQueryDto, MediaHubSenderOptionDto,
+    MediaMessagesEvictResultDto, MediaObjectRecord, MediaVaultStatsDto,
+    ThreadMediaCleanupResultDto,
+};
 
 use crate::commands::chat::persist_and_emit_sent_message;
 use crate::commands::sync::resolve_media_with_tier2_gdrive;
+use crate::delta::{emit_core_delta, CoreDeltaOp};
 use crate::file_dialog;
 use crate::runtime::{
     chrono_now_ms, clear_expired_session, expired_code, extract_invoke_body_bytes,
@@ -3783,7 +3788,7 @@ pub(crate) fn classify_ws_auto_cache_kind(msg_type: &str) -> Option<&'static str
         | "36" => Some("image"),
         "chat.voice" | "voice" | "chat.audio" | "audio" | "3" | "31" => Some("audio"),
         "chat.video" | "video" | "chat.video.msg" | "18" | "44" => Some("video"),
-        "chat.file" | "file" | "19" | "46" | "share.file" => Some("file"),
+        "chat.file" | "file" | "19" | "22" | "46" | "share.file" | "group.file" => Some("file"),
         _ => None,
     }
 }
@@ -4974,6 +4979,124 @@ pub(crate) async fn media_open_vault_dir(state: State<'_, AppState>) -> Result<(
     tokio::task::spawn_blocking(move || file_dialog::open_directory(&dir))
         .await
         .map_err(|e| format!("Không thể mở thư mục kho media: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn media_list_storage_by_thread(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<LocalThreadStorageUsageDto>, String> {
+    let vault = state.media_vault.read().await.clone();
+    vault.flush_access_touches(&state.store).await;
+    let reader = state.store_reader.read().await.clone();
+    let lim = limit.unwrap_or(50).clamp(1, 500);
+    tokio::task::spawn_blocking(move || {
+        reader
+            .list_local_storage_by_thread(lim)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn media_get_thread_storage_usage(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<LocalThreadStorageUsageDto, String> {
+    let reader = state.store_reader.read().await.clone();
+    tokio::task::spawn_blocking(move || {
+        reader
+            .get_thread_local_storage_usage(&thread_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn media_clear_thread_local(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    kinds: Option<Vec<String>>,
+    include_pinned: Option<bool>,
+    delete_messages: Option<bool>,
+) -> Result<ThreadMediaCleanupResultDto, String> {
+    let clean_tid = thread_id.trim().to_string();
+    if clean_tid.is_empty() {
+        return Err("Thiếu mã hội thoại cần dọn bộ nhớ đệm".into());
+    }
+    let vault = state.media_vault.read().await.clone();
+    vault.flush_access_touches(&state.store).await;
+
+    let (result, paths_to_unlink) = {
+        let mut store = state.store.lock().await;
+        store
+            .clear_local_media_for_thread(
+                &clean_tid,
+                kinds.as_deref(),
+                include_pinned.unwrap_or(false),
+                delete_messages.unwrap_or(false),
+            )
+            .map_err(|e| format!("Không thể dọn media của hội thoại: {e}"))?
+    };
+
+    if !paths_to_unlink.is_empty() {
+        vault.unlink_rel_paths(&paths_to_unlink).await;
+    }
+    if result.removed_messages > 0 {
+        emit_core_delta(&app, &state.account, vec![CoreDeltaOp::ThreadsInvalidate]);
+        let _ = app.emit("core://threads-updated", ());
+        state.gdrive.notify_sync();
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub(crate) async fn media_evict_messages_local(
+    state: State<'_, AppState>,
+    items: Vec<(String, String)>,
+    include_pinned: Option<bool>,
+) -> Result<MediaMessagesEvictResultDto, String> {
+    let vault = state.media_vault.read().await.clone();
+    let (result, paths_to_unlink) = {
+        let mut store = state.store.lock().await;
+        store
+            .evict_local_media_for_messages(&items, include_pinned.unwrap_or(false))
+            .map_err(|e| format!("Không thể xóa bản lưu cục bộ của media: {e}"))?
+    };
+    if !paths_to_unlink.is_empty() {
+        vault.unlink_rel_paths(&paths_to_unlink).await;
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub(crate) async fn media_hub_query(
+    state: State<'_, AppState>,
+    filter: MediaHubQueryDto,
+) -> Result<MediaHubPageDto, String> {
+    let reader = state.store_reader.read().await.clone();
+    tokio::task::spawn_blocking(move || reader.query_media_hub(&filter).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn media_hub_list_senders(
+    state: State<'_, AppState>,
+    thread_id: Option<String>,
+    category: Option<String>,
+) -> Result<Vec<MediaHubSenderOptionDto>, String> {
+    let reader = state.store_reader.read().await.clone();
+    tokio::task::spawn_blocking(move || {
+        reader
+            .list_media_hub_senders(thread_id.as_deref(), category.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

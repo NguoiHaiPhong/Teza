@@ -75,6 +75,7 @@ import type {
   ConnectionStatus,
   LocalApiConfigDto,
   LocalApiStatusDto,
+  LocalThreadStorageUsageDto,
   MediaVaultConfigDto,
   MediaVaultStatsDto,
   NotificationPrefs,
@@ -214,6 +215,7 @@ interface Props {
   availableUpdate: AppUpdateInfo | null;
   onOpenUpdateModal: () => void;
   onOpenLocalHistoryBackup?: (tab: "export" | "import") => void;
+  onOpenMediaHub?: (threadId?: string | null) => void;
   onClose: () => void;
 }
 
@@ -387,6 +389,7 @@ export function SettingsModal({
   availableUpdate,
   onOpenUpdateModal,
   onOpenLocalHistoryBackup,
+  onOpenMediaHub,
   onClose,
 }: Props) {
   const { lang, setLang, translateCode, t } = useI18n();
@@ -427,6 +430,8 @@ export function SettingsModal({
   const [waError, setWaError] = useState<string | null>(null);
   const [storageConfig, setStorageConfig] = useState<MediaVaultConfigDto | null>(null);
   const [storageStats, setStorageStats] = useState<MediaVaultStatsDto | null>(null);
+  const [threadStorageList, setThreadStorageList] = useState<LocalThreadStorageUsageDto[]>([]);
+  const [clearingThreadId, setClearingThreadId] = useState<string | null>(null);
   const [storageLoading, setStorageLoading] = useState(false);
   const [storageSaving, setStorageSaving] = useState(false);
   const [storageClearing, setStorageClearing] = useState(false);
@@ -596,12 +601,14 @@ export function SettingsModal({
       bridge.mediaGetConfig(),
       bridge.mediaGetStats(),
       bridge.getKeepRecalledMessages().catch(() => true),
+      bridge.mediaListStorageByThread(30).catch(() => []),
     ])
-      .then(([cfg, stats, keepRecalled]) => {
+      .then(([cfg, stats, keepRecalled, byThread]) => {
         if (cancelled || !mountedRef.current || seq !== storageReqSeqRef.current) return;
         setStorageConfig(cfg);
         setStorageStats(stats);
         setKeepRecalledMessages(Boolean(keepRecalled));
+        setThreadStorageList(byThread);
       })
       .catch((err) => {
         if (cancelled || !mountedRef.current || seq !== storageReqSeqRef.current) return;
@@ -1031,10 +1038,15 @@ export function SettingsModal({
     setStorageLoading(true);
     setStorageFeedback(null);
     try {
-      const [cfg, stats] = await Promise.all([bridge.mediaGetConfig(), bridge.mediaGetStats()]);
+      const [cfg, stats, byThread] = await Promise.all([
+        bridge.mediaGetConfig(),
+        bridge.mediaGetStats(),
+        bridge.mediaListStorageByThread(30).catch(() => []),
+      ]);
       if (!mountedRef.current || seq !== storageReqSeqRef.current) return;
       setStorageConfig(cfg);
       setStorageStats(stats);
+      setThreadStorageList(byThread);
     } catch (err) {
       if (!mountedRef.current || seq !== storageReqSeqRef.current) return;
       setStorageFeedback({
@@ -1115,8 +1127,10 @@ export function SettingsModal({
     setStorageFeedback(null);
     try {
       const nextStats = await bridge.mediaClearCache(false);
+      const byThread = await bridge.mediaListStorageByThread(30).catch(() => []);
       if (!mountedRef.current || seq !== storageReqSeqRef.current) return;
       setStorageStats(nextStats);
+      setThreadStorageList(byThread);
       setStorageFeedback({ ok: true, text: t("storageClearedNotice") });
     } catch (err) {
       if (!mountedRef.current || seq !== storageReqSeqRef.current) return;
@@ -1127,6 +1141,42 @@ export function SettingsModal({
     } finally {
       if (mountedRef.current) {
         setStorageClearing(false);
+      }
+    }
+  };
+
+  const handleClearThreadLocalCache = async (row: LocalThreadStorageUsageDto) => {
+    if (clearingThreadId) return;
+    setClearingThreadId(row.thread_id);
+    setStorageFeedback(null);
+    try {
+      const res = await bridge.mediaClearThreadLocal(row.thread_id, {
+        includePinned: false,
+        deleteMessages: false,
+      });
+      const [stats, byThread] = await Promise.all([
+        bridge.mediaGetStats(),
+        bridge.mediaListStorageByThread(30).catch(() => []),
+      ]);
+      if (!mountedRef.current) return;
+      setStorageStats(stats);
+      setThreadStorageList(byThread);
+      setStorageFeedback({
+        ok: true,
+        text: t("threadCleanupDoneToast", {
+          count: res.removed_objects,
+          size: formatStorageBytes(res.freed_bytes),
+        }),
+      });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setStorageFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (mountedRef.current) {
+        setClearingThreadId(null);
       }
     }
   };
@@ -3350,6 +3400,136 @@ export function SettingsModal({
                             </div>
                           ))}
                         </div>
+                      </div>
+                    </section>
+
+                    {/* Per-thread Local Storage Ranking + Media Hub shortcut */}
+                    <section data-setting-id="storage-by-thread" className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h5
+                          className="text-xs font-semibold uppercase tracking-wider"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {t("storageByThreadHeading")}
+                        </h5>
+                        {onOpenMediaHub && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              onOpenMediaHub(null);
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition hover:opacity-90"
+                            style={{
+                              background: "var(--accent)",
+                              color: "var(--text-on-accent)",
+                            }}
+                          >
+                            <HardDrive className="h-3.5 w-3.5" />
+                            <span>{t("storageOpenMediaHubBtn")}</span>
+                          </button>
+                        )}
+                      </div>
+                      <div
+                        className="space-y-2 rounded-xl p-3.5"
+                        style={{ background: "var(--bg-surface)" }}
+                      >
+                        <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                          {t("storageByThreadDesc")}
+                        </p>
+                        {threadStorageList.length === 0 ? (
+                          <div
+                            className="rounded-lg py-4 text-center text-xs"
+                            style={{
+                              background: "var(--bg-sidebar)",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            {t("storageByThreadEmpty")}
+                          </div>
+                        ) : (
+                          <div className="max-h-64 space-y-1.5 overflow-y-auto pr-0.5">
+                            {threadStorageList.map((row) => {
+                              const isClearing = clearingThreadId === row.thread_id;
+                              const parts: string[] = [];
+                              if (row.image_bytes > 0) {
+                                parts.push(`${t("storageBreakdownImages")}: ${formatStorageBytes(row.image_bytes)}`);
+                              }
+                              if (row.video_bytes > 0) {
+                                parts.push(`${t("storageBreakdownVideos")}: ${formatStorageBytes(row.video_bytes)}`);
+                              }
+                              if (row.file_bytes > 0) {
+                                parts.push(`${t("storageBreakdownFiles")}: ${formatStorageBytes(row.file_bytes)}`);
+                              }
+                              if (row.voice_bytes > 0) {
+                                parts.push(`${t("storageBreakdownVoice")}: ${formatStorageBytes(row.voice_bytes)}`);
+                              }
+                              return (
+                                <div
+                                  key={row.thread_id}
+                                  className="flex items-center justify-between gap-2.5 rounded-lg px-2.5 py-2"
+                                  style={{
+                                    background: "var(--bg-sidebar)",
+                                    border: "1px solid var(--border-subtle)",
+                                  }}
+                                >
+                                  <button
+                                    type="button"
+                                    disabled={!onOpenMediaHub}
+                                    onClick={() => {
+                                      if (!onOpenMediaHub) return;
+                                      onClose();
+                                      onOpenMediaHub(row.thread_id);
+                                    }}
+                                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left disabled:cursor-default"
+                                  >
+                                    <ThreadAvatar
+                                      avatar={row.thread_avatar}
+                                      title={row.thread_title}
+                                      kind={row.thread_kind === "group" ? "group" : "direct"}
+                                      size="sm"
+                                    />
+                                    <div className="min-w-0 flex-1">
+                                      <div className="truncate text-xs font-semibold">
+                                        {row.thread_title}
+                                      </div>
+                                      <div
+                                        className="truncate text-[11px]"
+                                        style={{ color: "var(--text-secondary)" }}
+                                      >
+                                        {parts.length > 0
+                                          ? parts.join(" • ")
+                                          : `${row.object_count} tệp`}
+                                      </div>
+                                    </div>
+                                  </button>
+                                  <div className="flex shrink-0 items-center gap-2">
+                                    <span className="text-xs font-bold tabular-nums">
+                                      {formatStorageBytes(row.total_bytes)}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      disabled={storageBusy || Boolean(clearingThreadId)}
+                                      onClick={() => void handleClearThreadLocalCache(row)}
+                                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition hover:opacity-90 disabled:opacity-45"
+                                      style={{
+                                        background: "var(--danger-bg)",
+                                        color: "var(--danger-text)",
+                                      }}
+                                    >
+                                      {isClearing ? (
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                      ) : (
+                                        <Trash2 className="h-3 w-3" />
+                                      )}
+                                      <span>{t("storageByThreadClearBtn")}</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     </section>
 

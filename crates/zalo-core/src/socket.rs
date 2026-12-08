@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
 
 use aes::{Aes128, Aes256};
@@ -14,7 +15,7 @@ use generic_array::typenum::U16;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderValue, COOKIE, ORIGIN, USER_AGENT};
 use tokio_tungstenite::tungstenite::Message;
@@ -66,12 +67,15 @@ pub const CMD_CTRL_PUSH_CLEAR_REACT: u16 = 613;
 pub const CMD_MAX_CONNECTION: u16 = 3000;
 
 const PING_SECS: u64 = 15;
+const WS_LIVENESS_TICK_SECS: u64 = 5;
+const WS_PONG_TIMEOUT_SECS: u64 = 6;
+const WS_WALL_CLOCK_SLEEP_JUMP_MS: i64 = 45_000;
 const WS_WRITE_TIMEOUT_SECS: u64 = 10;
 const WS_HANDSHAKE_TIMEOUT_SECS: u64 = 15;
 const WS_AUTH_TIMEOUT_SECS: u64 = 20;
 const WS_IDLE_READ_TIMEOUT_SECS: u64 = 55;
 const MAX_WS_INFLATE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_WS_PULL_PAGES_PER_QUEUE: usize = 25;
+const MAX_WS_PULL_PAGES_PER_QUEUE: usize = 100;
 const MAX_GET_MSG_BATCH: usize = 20;
 const BROWSER_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.11.12 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36";
@@ -217,6 +221,7 @@ pub enum WsSignal {
         queue_key: String,
         cursor: WsQueueCursor,
     },
+    QueueOverflow,
     ResetQueueCursors,
     Expired { code: i64, message: String },
 }
@@ -450,11 +455,205 @@ fn is_offline_pull_cursor_cmd(cmd: u16) -> bool {
     )
 }
 
-fn has_reset_last_action_id(payload: &Value) -> bool {
+fn parse_cursor_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n
+            .as_i64()
+            .filter(|&i| i > 1)
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()).filter(|&i| i > 1)),
+        Value::String(s) => s.trim().parse::<i64>().ok().filter(|&i| i > 1),
+        _ => None,
+    }
+}
+
+fn normalize_cursor_value(v: &Value) -> Value {
+    match parse_cursor_i64(v) {
+        Some(n) => Value::from(n),
+        None => v.clone(),
+    }
+}
+
+fn normalize_queue_status_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('_') {
+        trimmed.to_string()
+    } else if trimmed.chars().all(|c| c.is_ascii_digit()) && !trimmed.is_empty() {
+        format!("{trimmed}_0")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn queue_key_cmd(qkey: &str) -> Option<u16> {
+    qkey.split('_').next()?.parse::<u16>().ok()
+}
+
+fn extract_reset_last_action_id(payload: &Value) -> Option<i64> {
     payload
         .pointer("/data/resetLastActionId")
         .or_else(|| payload.get("resetLastActionId"))
-        .is_some_and(is_valid_advancing_pull_cursor)
+        .and_then(parse_cursor_i64)
+}
+
+fn is_truthy_flag(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_i64().is_some_and(|i| i != 0),
+        Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"),
+        _ => false,
+    }
+}
+
+fn merge_cursor_monotonically(
+    existing: Option<&WsQueueCursor>,
+    incoming_last_id: &Value,
+    incoming_ids: Option<&[Value]>,
+) -> Option<WsQueueCursor> {
+    if !is_valid_advancing_pull_cursor(incoming_last_id) {
+        return None;
+    }
+    let norm_in = normalize_cursor_value(incoming_last_id);
+    let in_num = parse_cursor_i64(&norm_in);
+
+    let (next_last_id, regressed) = match existing {
+        Some(prev) => {
+            let prev_norm = normalize_cursor_value(&prev.last_id);
+            match (parse_cursor_i64(&prev_norm), in_num) {
+                (Some(old_n), Some(new_n)) => {
+                    if new_n < old_n {
+                        (prev_norm, true)
+                    } else {
+                        (Value::from(new_n), false)
+                    }
+                }
+                _ => (norm_in, false),
+            }
+        }
+        None => (norm_in, false),
+    };
+
+    let mut merged_ids: Vec<Value> = existing
+        .map(|prev| {
+            prev.pre_ids
+                .iter()
+                .map(normalize_cursor_value)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(ids) = incoming_ids {
+        for raw_id in ids {
+            if raw_id.is_null() {
+                continue;
+            }
+            let norm_id = normalize_cursor_value(raw_id);
+            if !merged_ids.contains(&norm_id) {
+                merged_ids.push(norm_id);
+            }
+        }
+    }
+    if merged_ids.len() > MAX_WS_QUEUE_PRE_IDS {
+        let drop_n = merged_ids.len() - MAX_WS_QUEUE_PRE_IDS;
+        merged_ids.drain(0..drop_n);
+    }
+
+    let next = WsQueueCursor {
+        last_id: next_last_id,
+        pre_ids: merged_ids,
+    };
+    if regressed && existing.is_some_and(|p| p.pre_ids == next.pre_ids) {
+        return None;
+    }
+    if existing == Some(&next) {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+/// Update persistent per-queue cursors from BOTH offline pull responses (`510..517, 603, 604, 610, 611`)
+/// AND live push frames (`501, 521, 502, 522, 504, 524, 534, 570, 601, 612, 613`), matching Zalo PC 26.11.12:
+/// - `resetLastActionId` anchors THAT queue's `last_id` to `+resetLastActionId` (NEVER clears all queues back to 1!).
+/// - Every `data.queueStatus[q]` entry advances `queue_cursors[q]` monotonically (`max(old, new)`) with rolling 10 `preIds`.
+/// - Detects `queueStatus[q].evict == 1` queue overflow so the runtime can trigger HTTP catch-up.
+fn update_queue_cursors_from_payload(
+    cmd: u16,
+    sub_cmd: u8,
+    payload: &Value,
+    queue_cursors: &mut HashMap<String, WsQueueCursor>,
+) -> (Vec<(String, WsQueueCursor)>, bool) {
+    let mut updates: Vec<(String, WsQueueCursor)> = Vec::new();
+    let mut updated_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut overflow = false;
+
+    let self_qkey = format!("{cmd}_{sub_cmd}");
+
+    // 1. Official Zalo PC `resetLastActionId`: anchor THIS queue at the server-assigned head ID.
+    if is_offline_pull_cursor_cmd(cmd) && !is_none_ids_queue(cmd) {
+        if let Some(reset_id) = extract_reset_last_action_id(payload) {
+            let anchored = WsQueueCursor {
+                last_id: Value::from(reset_id),
+                pre_ids: Vec::new(),
+            };
+            if queue_cursors.get(&self_qkey) != Some(&anchored) {
+                queue_cursors.insert(self_qkey.clone(), anchored.clone());
+                updates.push((self_qkey.clone(), anchored));
+            }
+            updated_keys.insert(self_qkey.clone());
+        }
+    }
+
+    // 2. Merge ALL entries in `data.queueStatus` (present on live pushes AND offline pulls).
+    if let Some(qs) = payload.pointer("/data/queueStatus").and_then(Value::as_object) {
+        for (raw_key, entry) in qs {
+            if entry.get("evict").is_some_and(is_truthy_flag) {
+                overflow = true;
+            }
+            let qkey = normalize_queue_status_key(raw_key);
+            if qkey.is_empty() {
+                continue;
+            }
+            if queue_key_cmd(&qkey).is_some_and(is_none_ids_queue) {
+                continue;
+            }
+            let Some(lid) = entry.get("lastId").filter(|v| is_valid_advancing_pull_cursor(v)) else {
+                continue;
+            };
+            let ids_slice = entry.get("ids").and_then(Value::as_array).map(Vec::as_slice);
+            if let Some(next_cursor) =
+                merge_cursor_monotonically(queue_cursors.get(&qkey), lid, ids_slice)
+            {
+                queue_cursors.insert(qkey.clone(), next_cursor.clone());
+                if let Some(existing_pos) = updates.iter().position(|(k, _)| k == &qkey) {
+                    updates[existing_pos].1 = next_cursor;
+                } else {
+                    updates.push((qkey.clone(), next_cursor));
+                }
+                updated_keys.insert(qkey);
+            }
+        }
+    }
+
+    // 3. Fallback top-level `lastActionId` / `lastId` / `lastMsgId` for offline pull responses.
+    if is_offline_pull_cursor_cmd(cmd)
+        && !is_none_ids_queue(cmd)
+        && !updated_keys.contains(&self_qkey)
+    {
+        if let Some(lid) = ["/data/lastActionId", "/data/lastId", "/data/lastMsgId"]
+            .into_iter()
+            .filter_map(|ptr| payload.pointer(ptr))
+            .find(|v| is_valid_advancing_pull_cursor(v))
+        {
+            if let Some(next_cursor) =
+                merge_cursor_monotonically(queue_cursors.get(&self_qkey), lid, None)
+            {
+                queue_cursors.insert(self_qkey.clone(), next_cursor.clone());
+                updates.push((self_qkey, next_cursor));
+            }
+        }
+    }
+
+    (updates, overflow)
 }
 
 fn pull_frame_with_cursor(
@@ -470,9 +669,9 @@ fn pull_frame_with_cursor(
                     .pre_ids
                     .iter()
                     .take(MAX_WS_QUEUE_PRE_IDS)
-                    .cloned()
+                    .map(normalize_cursor_value)
                     .collect();
-                (c.last_id.clone(), Value::Array(capped))
+                (normalize_cursor_value(&c.last_id), Value::Array(capped))
             }
             None => (json!(1), json!([])),
         }
@@ -533,15 +732,12 @@ fn extract_pull_next_cursor(cmd: u16, sub_cmd: u8, payload: &Value) -> Option<(V
     let mut fallback_ids: Option<Value> = None;
     if last_id.is_none() {
         if let Some(qs) = payload.pointer("/data/queueStatus").and_then(Value::as_object) {
-            let mut valid_entries = qs.values().filter_map(|entry| {
+            if let Some((first_lid, first_ids)) = qs.values().find_map(|entry| {
                 let lid = entry.get("lastId").filter(|v| is_valid_advancing_pull_cursor(v))?;
                 Some((lid, entry.get("ids")))
-            });
-            if let Some((first_lid, first_ids)) = valid_entries.next() {
-                if valid_entries.next().is_none() {
-                    last_id = Some(first_lid.clone());
-                    fallback_ids = first_ids.cloned();
-                }
+            }) {
+                last_id = Some(first_lid.clone());
+                fallback_ids = first_ids.cloned();
             }
         }
     }
@@ -640,6 +836,15 @@ pub fn spawn_with_cursors_and_commands(
     sess: Session,
     initial_cursors: HashMap<String, WsQueueCursor>,
 ) -> (mpsc::UnboundedReceiver<WsSignal>, WsCommandSender) {
+    spawn_with_session_and_cursors(Arc::new(Mutex::new(sess)), initial_cursors)
+}
+
+/// Spawn background `zpw_ws` loop backed by a shared live [`Session`] lock so every reconnect
+/// picks up freshly refreshed `domains.ws` and `zpw_sek` credentials.
+pub fn spawn_with_session_and_cursors(
+    sess_arc: Arc<Mutex<Session>>,
+    initial_cursors: HashMap<String, WsQueueCursor>,
+) -> (mpsc::UnboundedReceiver<WsSignal>, WsCommandSender) {
     let (tx, rx) = mpsc::unbounded_channel();
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WsOutboundCommand>();
     tokio::spawn(async move {
@@ -653,6 +858,13 @@ pub fn spawn_with_cursors_and_commands(
             if endpoint_idx == 0 && tx.send(WsSignal::Status(WsStatus::Connecting)).is_err() {
                 break;
             }
+            let sess = {
+                let guard = sess_arc.lock().await;
+                if !guard.is_authenticated() {
+                    break;
+                }
+                guard.clone_shallow()
+            };
             let mut reached_authed = false;
             let run_res = tokio::select! {
                 biased;
@@ -900,10 +1112,13 @@ where
         HashMap::new();
     let connected_at = tokio::time::Instant::now();
     let mut last_rx_at = connected_at;
+    let mut last_rx_wall_ms = now_ms();
+    let mut last_ping_sent_at = connected_at;
+    let mut pending_ping_since: Option<tokio::time::Instant> = None;
 
-    let mut ping = tokio::time::interval(Duration::from_secs(PING_SECS));
-    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ping.tick().await;
+    let mut liveness_tick = tokio::time::interval(Duration::from_secs(WS_LIVENESS_TICK_SECS));
+    liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    liveness_tick.tick().await;
 
     loop {
         tokio::select! {
@@ -935,7 +1150,10 @@ where
                     }
                 }
             }
-            _ = ping.tick() => {
+            _ = liveness_tick.tick() => {
+                if pending_ping_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(WS_PONG_TIMEOUT_SECS)) {
+                    bail!("ws ping pong timeout (zombie connection)");
+                }
                 if let Some(reason) = is_ws_liveness_expired(
                     authed,
                     connected_at.elapsed(),
@@ -943,10 +1161,19 @@ where
                 ) {
                     bail!("{reason}");
                 }
-                if authed {
+                let wall_gap_ms = now_ms().saturating_sub(last_rx_wall_ms);
+                let wake_probe_needed = wall_gap_ms >= WS_WALL_CLOCK_SLEEP_JUMP_MS;
+                if authed
+                    && pending_ping_since.is_none()
+                    && (last_ping_sent_at.elapsed() >= Duration::from_secs(PING_SECS)
+                        || wake_probe_needed)
+                {
                     let body = json!({ "eventId": now_ms() });
                     let f = encode_frame(CMD_PING, SUB_KEEP_CONNECTION, 1, Some(&body));
                     send_ws_with_timeout(&mut ws, Message::Binary(f), "ping").await?;
+                    let sent_now = tokio::time::Instant::now();
+                    last_ping_sent_at = sent_now;
+                    pending_ping_since = Some(sent_now);
                 }
             }
             incoming = ws.next() => {
@@ -955,6 +1182,8 @@ where
                 };
                 let incoming = incoming?;
                 last_rx_at = tokio::time::Instant::now();
+                last_rx_wall_ms = now_ms();
+                pending_ping_since = None;
                 let buf = match incoming {
                     Message::Binary(b) => b,
                     Message::Ping(p) => {
@@ -1188,10 +1417,20 @@ where
                             }
                             let id = format!("req_{req_id}");
                             req_id += 1;
+                            let qid_cursor_key = qid
+                                .as_str()
+                                .map(normalize_queue_status_key)
+                                .or_else(|| qid.as_i64().map(|n| format!("{n}_0")));
+                            let get_msg_last_id = qid_cursor_key
+                                .as_deref()
+                                .and_then(|k| queue_cursors.get(k))
+                                .filter(|c| is_valid_advancing_pull_cursor(&c.last_id))
+                                .map(|c| normalize_cursor_value(&c.last_id))
+                                .unwrap_or_else(|| json!(1));
                             let get_req = json!({
                                 "queueId": qid.clone(),
                                 "ids": batch,
-                                "lastId": "1",
+                                "lastId": get_msg_last_id,
                                 "reqId": id,
                             });
                             send_ws_with_timeout(
@@ -1204,28 +1443,16 @@ where
                     }
                 }
 
-                if is_offline_pull_cursor_cmd(cmd) {
-                    if has_reset_last_action_id(&payload) {
-                        queue_cursors.clear();
-                        let _ = tx.send(WsSignal::ResetQueueCursors);
-                    } else if let Some((last_id, pre_ids_val)) =
-                        extract_pull_next_cursor(cmd, sub_cmd, &payload)
-                    {
-                        let pre_ids: Vec<Value> = pre_ids_val
-                            .as_array()
-                            .map(|arr| arr.iter().take(MAX_WS_QUEUE_PRE_IDS).cloned().collect())
-                            .unwrap_or_default();
-                        let cursor = WsQueueCursor { last_id, pre_ids };
-                        let qkey = format!("{cmd}_{sub_cmd}");
-                        let changed = queue_cursors.get(&qkey) != Some(&cursor);
-                        if changed {
-                            queue_cursors.insert(qkey.clone(), cursor.clone());
-                            let _ = tx.send(WsSignal::QueueCursor {
-                                queue_key: qkey,
-                                cursor,
-                            });
-                        }
-                    }
+                let (cursor_updates, queue_overflow) =
+                    update_queue_cursors_from_payload(cmd, sub_cmd, &payload, queue_cursors);
+                for (qkey, cursor) in cursor_updates {
+                    let _ = tx.send(WsSignal::QueueCursor {
+                        queue_key: qkey,
+                        cursor,
+                    });
+                }
+                if queue_overflow {
+                    let _ = tx.send(WsSignal::QueueOverflow);
                 }
 
                 if has_more_flag(&payload) {
@@ -2277,7 +2504,7 @@ mod tests {
         let initial_pulls = srv.await.unwrap();
 
         let p510 = initial_pulls.iter().find(|(c, _, _)| *c == 510).unwrap();
-        assert_eq!(p510.2["lastId"], json!("880011"));
+        assert_eq!(p510.2["lastId"], json!(880011));
         assert_eq!(p510.2["preIds"], json!(["p1", "p2"]));
 
         // `519` is in `none_ids_queue`, so it MUST always send lastId=1, preIds=[]
@@ -2285,12 +2512,12 @@ mod tests {
         assert_eq!(p519.2["lastId"], json!(1));
         assert_eq!(p519.2["preIds"], json!([]));
 
-        let mut saw_cursor = None;
+        let mut cursor_events: Vec<(String, WsQueueCursor)> = Vec::new();
         let mut saw_reset = false;
         while let Ok(sig) = rx.try_recv() {
             match sig {
                 WsSignal::QueueCursor { queue_key, cursor } => {
-                    saw_cursor = Some((queue_key, cursor));
+                    cursor_events.push((queue_key, cursor));
                 }
                 WsSignal::ResetQueueCursors => {
                     saw_reset = true;
@@ -2298,11 +2525,78 @@ mod tests {
                 _ => {}
             }
         }
-        let (qkey, cur) = saw_cursor.expect("expected QueueCursor signal");
-        assert_eq!(qkey, "510_0");
-        assert_eq!(cur.last_id, json!("990022"));
-        assert_eq!(cur.pre_ids, vec![json!("a1"), json!("a2")]);
-        assert!(saw_reset);
-        assert!(cursors.is_empty());
+        // First pull advances 510_0 to 990022 with pre_ids merged, then resetLastActionId
+        // MUST anchor 510_0 at 999999 (matching Zalo PC `T.resetId(+r.resetLastActionId)`)
+        // instead of clearing all cursors back to empty / lastId=1!
+        assert!(!saw_reset, "resetLastActionId must NOT emit ResetQueueCursors wipe");
+        assert!(cursor_events.len() >= 2);
+        assert_eq!(cursor_events[0].0, "510_0");
+        assert_eq!(cursor_events[0].1.last_id, json!(990022));
+        assert!(cursor_events[0].1.pre_ids.contains(&json!("a1")));
+        assert!(cursor_events[0].1.pre_ids.contains(&json!("a2")));
+
+        let last_ev = cursor_events.last().unwrap();
+        assert_eq!(last_ev.0, "510_0");
+        assert_eq!(last_ev.1.last_id, json!(999999));
+        assert!(last_ev.1.pre_ids.is_empty());
+        assert_eq!(cursors.get("510_0").unwrap().last_id, json!(999999));
+        // Other queues must stay intact (never globally cleared)
+        assert!(cursors.contains_key("519_0"));
+    }
+
+    #[test]
+    fn live_push_queue_status_advances_cursors_monotonically_and_detects_overflow() {
+        let mut cursors: HashMap<String, WsQueueCursor> = HashMap::new();
+        cursors.insert(
+            "510_0".to_string(),
+            WsQueueCursor {
+                last_id: json!(1000),
+                pre_ids: vec![json!(999)],
+            },
+        );
+        cursors.insert(
+            "511_0".to_string(),
+            WsQueueCursor {
+                last_id: json!(5000),
+                pre_ids: vec![],
+            },
+        );
+
+        // Live push frame (CMD_PUSH_MSG_1_1 = 501) carrying multi-key queueStatus:
+        // - 510_0 advances to 1050 with new IDs
+        // - 511_0 has stale out-of-order 4900 (MUST NOT regress below 5000!)
+        let live_push = json!({
+            "data": {
+                "queueStatus": {
+                    "510_0": { "lastId": "1050", "ids": ["1049", "1050"] },
+                    "511_0": { "lastId": 4900, "ids": [] }
+                }
+            }
+        });
+        let (updates, overflow) =
+            update_queue_cursors_from_payload(CMD_PUSH_MSG_1_1, 0, &live_push, &mut cursors);
+        assert!(!overflow);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0, "510_0");
+        assert_eq!(updates[0].1.last_id, json!(1050));
+        assert_eq!(
+            updates[0].1.pre_ids,
+            vec![json!(999), json!(1049), json!(1050)]
+        );
+        assert_eq!(cursors["511_0"].last_id, json!(5000));
+
+        // Eviction flag (`evict: 1`) triggers QueueOverflow signal
+        let evict_push = json!({
+            "data": {
+                "queueStatus": {
+                    "511_0": { "lastId": 5200, "ids": [5200], "evict": 1 }
+                }
+            }
+        });
+        let (updates2, overflow2) =
+            update_queue_cursors_from_payload(CMD_PUSH_MSG_GROUP, 0, &evict_push, &mut cursors);
+        assert!(overflow2);
+        assert_eq!(updates2.len(), 1);
+        assert_eq!(cursors["511_0"].last_id, json!(5200));
     }
 }

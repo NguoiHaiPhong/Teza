@@ -717,6 +717,96 @@ export interface MediaVaultStatsDto {
   cloud_total_bytes: number;
 }
 
+export interface LocalThreadStorageUsageDto {
+  thread_id: string;
+  thread_title: string;
+  thread_avatar: string;
+  thread_kind: string;
+  total_bytes: number;
+  object_count: number;
+  image_bytes: number;
+  video_bytes: number;
+  voice_bytes: number;
+  file_bytes: number;
+  pinned_bytes: number;
+}
+
+export interface ThreadMediaCleanupResultDto {
+  thread_id: string;
+  freed_bytes: number;
+  removed_objects: number;
+  removed_messages: number;
+  skipped_shared: number;
+  skipped_pinned: number;
+}
+
+export interface MediaMessagesEvictResultDto {
+  freed_bytes: number;
+  removed_objects: number;
+  skipped_shared: number;
+  skipped_pinned: number;
+}
+
+export type MediaHubCategory =
+  | "all"
+  | "photo"
+  | "video"
+  | "media"
+  | "file"
+  | "doc"
+  | "archive"
+  | "voice"
+  | "link";
+
+export interface MediaHubQueryDto {
+  thread_id?: string | null;
+  category?: MediaHubCategory | string | null;
+  sender_id?: string | null;
+  query?: string | null;
+  local_only?: boolean | null;
+  min_size_bytes?: number | null;
+  before_ts?: number | null;
+  before_msg_id?: string | null;
+  limit?: number | null;
+}
+
+export interface MediaHubSenderOptionDto {
+  sender_id: string;
+  sender_name: string;
+  count: number;
+}
+
+export interface MediaHubItemDto {
+  thread_id: string;
+  thread_title: string;
+  thread_kind: string;
+  msg_id: string;
+  sender_id: string;
+  sender_name: string;
+  ts: number;
+  category: string;
+  msg_type: string;
+  text: string;
+  attachment_url: string | null;
+  attachment_name: string | null;
+  thumb_url: string | null;
+  duration_ms: number | null;
+  local_cached: boolean;
+  cloud_synced: boolean;
+  is_pinned_media: boolean;
+  size_bytes: number;
+  sha256: string | null;
+  mime: string | null;
+}
+
+export interface MediaHubPageDto {
+  items: MediaHubItemDto[];
+  has_more: boolean;
+  next_before_ts: number | null;
+  next_before_msg_id: string | null;
+  total_local_bytes_in_page: number;
+}
+
 export interface GDriveConfigDto {
   client_id: string;
   has_client_secret: boolean;

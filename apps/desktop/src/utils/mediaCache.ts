@@ -238,7 +238,7 @@ export function extractLinkHost(raw?: string | null): string {
 
 export function isExplicitFileMessageType(msgType?: string | null): boolean {
   const t = (msgType ?? "").trim().toLowerCase();
-  return t.includes("file") || t === "19" || t === "46" || t === "share.file";
+  return t.includes("file") || t === "19" || t === "22" || t === "46" || t === "share.file" || t === "group.file";
 }
 
 export function isExternalLinkMessageType(msgType?: string | null): boolean {
@@ -269,7 +269,7 @@ export function isExternalLinkMessageType(msgType?: string | null): boolean {
 }
 
 const ZALO_MEDIA_CDN_HOST_RE =
-  /(?:^|\.)(?:zdn\.vn|zadn\.vn|dlfl\.vn|zalo\.cloud|zbox\.vn|zaloapp\.com)$/i;
+  /(?:^|\.)(?:zalo\.me|zaloapp\.com|zdn\.vn|zadn\.vn|zalo\.vn|zalo\.com|zalo\.cloud|zbox\.vn|zalo\.video|zapps\.me|zaloplatforms\.com|zing\.vn|dlfl\.vn|dlfl\.me|flchat\.vn|flchat\.me|dlmd\.vn|dlmd\.me|mdchat\.vn|mdchat\.me)$/i;
 const DIRECT_MEDIA_EXT_RE =
   /\.(?:png|jpe?g|webp|gif|bmp|avif|mp4|mov|webm|mkv|aac|m4a|mp3|ogg|opus|wav|amr)$/i;
 

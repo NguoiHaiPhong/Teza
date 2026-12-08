@@ -1937,6 +1937,33 @@ mod win32 {
     const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
     const SW_SHOWNORMAL: i32 = 1;
 
+    /// RAII STA COM initializer for Win32 shell/common dialogs executed on `spawn_blocking`
+    /// worker threads (prevents silent `GetSaveFileNameW` / `GetOpenFileNameW` failures on
+    /// machines with COM shell extensions).
+    struct ComStaGuard(bool);
+
+    impl ComStaGuard {
+        fn enter() -> Self {
+            let hr = unsafe {
+                CoInitializeEx(
+                    null_mut(),
+                    COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                )
+            };
+            Self(hr >= 0)
+        }
+    }
+
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
     pub fn run_pick_directory(
         owner_hwnd: Option<usize>,
         title_str: &str,
@@ -2115,6 +2142,7 @@ mod win32 {
         suggested_name: &str,
         default_ext: Option<&str>,
     ) -> Result<Option<PathBuf>, String> {
+        let _com = ComStaGuard::enter();
         let save_cfg = save_mode.then(|| build_save_dialog_config(suggested_name, default_ext));
         let effective_ext = save_cfg.as_ref().and_then(|c| c.effective_ext.clone());
 
@@ -2233,6 +2261,7 @@ mod win32 {
         owner_hwnd: Option<usize>,
         title_override: Option<&str>,
     ) -> Result<Option<PathBuf>, String> {
+        let _com = ComStaGuard::enter();
         let filter_str =
             "Hình ảnh (*.png;*.jpg;*.jpeg;*.webp)\0*.png;*.jpg;*.jpeg;*.webp\0\0";
         let filter: Vec<u16> = filter_str.encode_utf16().collect();
@@ -2315,6 +2344,7 @@ mod win32 {
     }
 
     pub fn run_open_multi_dialog(owner_hwnd: Option<usize>) -> Result<Vec<PathBuf>, String> {
+        let _com = ComStaGuard::enter();
         let filter_str =
             "Tất cả tệp (*.*)\0*.*\0Hình ảnh (*.png;*.jpg;*.jpeg;*.webp;*.gif)\0*.png;*.jpg;*.jpeg;*.webp;*.gif\0\0";
         let filter: Vec<u16> = filter_str.encode_utf16().collect();
@@ -2368,6 +2398,7 @@ mod win32 {
         owner_hwnd: Option<usize>,
         default_name: &str,
     ) -> Result<Option<PathBuf>, String> {
+        let _com = ComStaGuard::enter();
         let filter_str = "Gói sao lưu lịch sử Teza (*.tezabak)\0*.tezabak\0\0";
         let filter: Vec<u16> = filter_str.encode_utf16().collect();
         // Win32 `lpstrDefExt` truncates extensions > 3 chars; pass empty string and enforce
@@ -2451,6 +2482,7 @@ mod win32 {
     }
 
     pub fn run_open_tezabak_dialog(owner_hwnd: Option<usize>) -> Result<Option<PathBuf>, String> {
+        let _com = ComStaGuard::enter();
         let filter_str = "Gói sao lưu lịch sử Teza (*.tezabak)\0*.tezabak\0\0";
         let filter: Vec<u16> = filter_str.encode_utf16().collect();
         let title: Vec<u16> = "Chọn gói sao lưu lịch sử mã hóa Teza (.tezabak)\0"

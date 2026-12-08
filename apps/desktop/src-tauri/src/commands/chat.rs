@@ -678,6 +678,7 @@ pub(crate) async fn threads_sync(
                 if let Err(e) =
                     crate::commands::sync::execute_preload_convers(&app_bg, &st).await
                 {
+                    st.account.clear_preload_convers_slot();
                     eprintln!("[teza][sync] post-sync preloadconvers non-fatal error: {e}");
                 }
             }

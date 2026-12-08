@@ -82,9 +82,15 @@ import type {
   LocalHistoryExportResultDto,
   LocalHistoryImportResultDto,
   LocalMediaRelinkProgressDto,
+  LocalThreadStorageUsageDto,
+  MediaHubPageDto,
+  MediaHubQueryDto,
+  MediaHubSenderOptionDto,
+  MediaMessagesEvictResultDto,
   MediaStorePageDto,
   MediaVaultConfigDto,
   MediaVaultStatsDto,
+  ThreadMediaCleanupResultDto,
   MessageDto,
   MessagesAroundResult,
   MiniAppChatPostSummaryEvent,
@@ -3937,6 +3943,100 @@ export const bridge = {
   async mediaOpenVaultDir(): Promise<void> {
     if (!isTauri()) return;
     return invoke<void>("media_open_vault_dir");
+  },
+  async mediaListStorageByThread(limit?: number): Promise<LocalThreadStorageUsageDto[]> {
+    if (!isTauri()) {
+      return [];
+    }
+    return invoke<LocalThreadStorageUsageDto[]>("media_list_storage_by_thread", {
+      limit: limit ?? 50,
+    });
+  },
+  async mediaGetThreadStorageUsage(threadId: string): Promise<LocalThreadStorageUsageDto> {
+    if (!isTauri()) {
+      return {
+        thread_id: threadId,
+        thread_title: threadId,
+        thread_avatar: "",
+        thread_kind: "direct",
+        total_bytes: 0,
+        object_count: 0,
+        image_bytes: 0,
+        video_bytes: 0,
+        voice_bytes: 0,
+        file_bytes: 0,
+        pinned_bytes: 0,
+      };
+    }
+    return invoke<LocalThreadStorageUsageDto>("media_get_thread_storage_usage", {
+      threadId,
+    });
+  },
+  async mediaClearThreadLocal(
+    threadId: string,
+    options?: {
+      kinds?: string[] | null;
+      includePinned?: boolean;
+      deleteMessages?: boolean;
+    },
+  ): Promise<ThreadMediaCleanupResultDto> {
+    if (!isTauri()) {
+      return {
+        thread_id: threadId,
+        freed_bytes: 0,
+        removed_objects: 0,
+        removed_messages: 0,
+        skipped_shared: 0,
+        skipped_pinned: 0,
+      };
+    }
+    return invoke<ThreadMediaCleanupResultDto>("media_clear_thread_local", {
+      threadId,
+      kinds: options?.kinds ?? null,
+      includePinned: options?.includePinned ?? false,
+      deleteMessages: options?.deleteMessages ?? false,
+    });
+  },
+  async mediaEvictMessagesLocal(
+    items: [string, string][],
+    includePinned?: boolean,
+  ): Promise<MediaMessagesEvictResultDto> {
+    if (!isTauri()) {
+      return {
+        freed_bytes: 0,
+        removed_objects: 0,
+        skipped_shared: 0,
+        skipped_pinned: 0,
+      };
+    }
+    return invoke<MediaMessagesEvictResultDto>("media_evict_messages_local", {
+      items,
+      includePinned: includePinned ?? false,
+    });
+  },
+  async mediaHubQuery(filter: MediaHubQueryDto): Promise<MediaHubPageDto> {
+    if (!isTauri()) {
+      return {
+        items: [],
+        has_more: false,
+        next_before_ts: null,
+        next_before_msg_id: null,
+        total_local_bytes_in_page: 0,
+      };
+    }
+    return invoke<MediaHubPageDto>("media_hub_query", { filter });
+  },
+  async mediaHubListSenders(
+    threadId?: string | null,
+    category?: string | null,
+  ): Promise<MediaHubSenderOptionDto[]> {
+    if (!isTauri()) {
+      return [];
+    }
+    return invoke<MediaHubSenderOptionDto[]>("media_hub_list_senders", {
+      threadId: threadId ?? null,
+      category: category ?? null,
+    });
   },
   async gdriveGetConfig(): Promise<GDriveConfigDto> {
     if (!isTauri()) {

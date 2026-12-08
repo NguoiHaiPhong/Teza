@@ -58,9 +58,10 @@ pub use local_api::{
 };
 pub use local_backup::LocalHistoryStoreImportStats;
 pub use media::{
-    MediaObjectRecord, MediaVaultStatsDto, MessageMediaRecord, MEDIA_CDN_STATUS_EXPIRED,
-    MEDIA_CDN_STATUS_OK, MEDIA_CDN_STATUS_UNKNOWN, MEDIA_LOCAL_STATE_LOCAL,
-    MEDIA_LOCAL_STATE_MISSING,
+    LocalThreadStorageUsageDto, MediaHubItemDto, MediaHubPageDto, MediaHubQueryDto,
+    MediaHubSenderOptionDto, MediaMessagesEvictResultDto, MediaObjectRecord, MediaVaultStatsDto,
+    MessageMediaRecord, ThreadMediaCleanupResultDto, MEDIA_CDN_STATUS_EXPIRED, MEDIA_CDN_STATUS_OK,
+    MEDIA_CDN_STATUS_UNKNOWN, MEDIA_LOCAL_STATE_LOCAL, MEDIA_LOCAL_STATE_MISSING,
 };
 pub use messages::{
     compute_message_index_mask, Sync2ChunkImportStats, MSG_INDEX_FILE, MSG_INDEX_LINK,
@@ -493,6 +494,38 @@ impl MessageStoreReader {
     ) -> Result<Vec<crate::sync2_media::MediaRelinkCandidate>> {
         self.with_conn(|conn| {
             MessageStore::list_media_messages_for_relink_with_conn(conn, &self.cipher, limit)
+        })
+    }
+
+    pub fn list_local_storage_by_thread(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<LocalThreadStorageUsageDto>> {
+        self.with_conn(|conn| {
+            MessageStore::list_local_storage_by_thread_with_conn(conn, &self.cipher, limit)
+        })
+    }
+
+    pub fn get_thread_local_storage_usage(
+        &self,
+        thread_id: &str,
+    ) -> Result<LocalThreadStorageUsageDto> {
+        self.with_conn(|conn| {
+            MessageStore::get_thread_local_storage_usage_with_conn(conn, &self.cipher, thread_id)
+        })
+    }
+
+    pub fn query_media_hub(&self, filter: &MediaHubQueryDto) -> Result<MediaHubPageDto> {
+        self.with_conn(|conn| MessageStore::query_media_hub_with_conn(conn, &self.cipher, filter))
+    }
+
+    pub fn list_media_hub_senders(
+        &self,
+        thread_id: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Vec<MediaHubSenderOptionDto>> {
+        self.with_conn(|conn| {
+            MessageStore::list_media_hub_senders_with_conn(conn, &self.cipher, thread_id, category)
         })
     }
 }

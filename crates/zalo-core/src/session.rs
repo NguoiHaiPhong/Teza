@@ -2292,7 +2292,13 @@ impl Session {
                     .media_http
                     .get(current_url.clone())
                     .header(REFERER, "https://chat.zalo.me/")
-                    .header(ORIGIN, "https://chat.zalo.me");
+                    .header(ORIGIN, "https://chat.zalo.me")
+                    .header(reqwest::header::ACCEPT, "*/*");
+                if Self::is_first_party_zalo_cookie_host(&current_url) {
+                    if let Some(sek) = self.effective_zpw_sek() {
+                        req = req.header(COOKIE, format!("zpw_sek={sek}; _zlang=vi"));
+                    }
+                }
                 if let Some(ref range_val) = range_header {
                     req = req.header(reqwest::header::RANGE, range_val.as_str());
                     if let Some(ir) = if_range_clean {
@@ -2321,13 +2327,13 @@ impl Session {
                 let Some(loc) = r
                     .headers()
                     .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
+                    .and_then(Self::decode_redirect_location_header)
                 else {
                     return Ok(r);
                 };
                 let resolved_raw = match r.url().join(loc.trim()) {
                     Ok(u) => u.to_string(),
-                    Err(_) => loc.to_string(),
+                    Err(_) => loc,
                 };
                 if hops >= MAX_MANUAL_REDIRECT_HOPS {
                     let target_origin = reqwest::Url::parse(&resolved_raw)
@@ -2354,6 +2360,42 @@ impl Session {
             }
             return Ok(r);
         }
+    }
+
+    fn is_first_party_zalo_cookie_host(url: &reqwest::Url) -> bool {
+        let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) else {
+            return false;
+        };
+        host == "zalo.me"
+            || host.ends_with(".zalo.me")
+            || host == "zaloapp.com"
+            || host.ends_with(".zaloapp.com")
+            || host == "zalo.cloud"
+            || host.ends_with(".zalo.cloud")
+    }
+
+    /// Decode an HTTP `Location` redirect header even when Zalo's file CDN emits raw UTF-8
+    /// Vietnamese filename bytes (`>= 0x80`), which `HeaderValue::to_str()` rejects.
+    pub(crate) fn decode_redirect_location_header(val: &HeaderValue) -> Option<String> {
+        if let Ok(ascii) = val.to_str() {
+            let trimmed = ascii.trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        let raw = val.as_bytes();
+        let utf8 = std::str::from_utf8(raw).ok()?.trim();
+        if utf8.is_empty() {
+            return None;
+        }
+        let mut encoded = String::with_capacity(utf8.len() + 16);
+        for &b in utf8.as_bytes() {
+            if b <= 0x20 || b >= 0x7F || matches!(b, b'"' | b'<' | b'>' | b'`' | b'{' | b'}') {
+                use std::fmt::Write as _;
+                let _ = write!(encoded, "%{b:02X}");
+            } else {
+                encoded.push(b as char);
+            }
+        }
+        Some(encoded)
     }
 
     pub async fn download_media_with_meta_progress<F>(
@@ -4828,5 +4870,26 @@ mod tests {
                 None
             )
             .is_err());
+    }
+
+    #[test]
+    fn decode_redirect_location_header_handles_raw_utf8_vietnamese_filenames() {
+        let ascii = HeaderValue::from_static("https://dlfl.vn/files/report.pdf");
+        assert_eq!(
+            Session::decode_redirect_location_header(&ascii).as_deref(),
+            Some("https://dlfl.vn/files/report.pdf")
+        );
+
+        let raw_utf8 = HeaderValue::from_bytes(
+            "https://dlfl.vn/files/Báo Cáo Tháng 12.xlsx".as_bytes(),
+        )
+        .unwrap();
+        // `to_str()` fails on raw UTF-8 >= 0x80, while our decoder percent-encodes safely!
+        assert!(raw_utf8.to_str().is_err());
+        let decoded = Session::decode_redirect_location_header(&raw_utf8).unwrap();
+        assert!(decoded.starts_with("https://dlfl.vn/files/B%C3%A1o%20C%C3%A1o"));
+        assert!(decoded.ends_with(".xlsx"));
+        let parsed = reqwest::Url::parse(&decoded).unwrap();
+        assert_eq!(parsed.host_str(), Some("dlfl.vn"));
     }
 }

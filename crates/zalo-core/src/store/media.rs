@@ -1,8 +1,14 @@
 use anyhow::Result;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
-use super::{message_media_aad, MessageStore};
+use super::{
+    fts_delete_row_in_tx, message_media_aad, msg_aad, thread_aad, DbCipher, MessageStore,
+    MSG_INDEX_FILE, MSG_INDEX_LINK, MSG_INDEX_PHOTO, MSG_INDEX_VIDEO, MSG_INDEX_VOICE,
+};
+use crate::chat::parser::format_thread_preview;
+use crate::chat::strip_vi_accents;
 
 pub const MEDIA_LOCAL_STATE_MISSING: i32 = 0;
 pub const MEDIA_LOCAL_STATE_LOCAL: i32 = 1;
@@ -60,6 +66,195 @@ pub struct MediaVaultStatsDto {
     pub thumb_bytes: u64,
     pub cloud_synced_count: u64,
     pub cloud_total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalThreadStorageUsageDto {
+    pub thread_id: String,
+    pub thread_title: String,
+    pub thread_avatar: String,
+    pub thread_kind: String,
+    pub total_bytes: u64,
+    pub object_count: u64,
+    pub image_bytes: u64,
+    pub video_bytes: u64,
+    pub voice_bytes: u64,
+    pub file_bytes: u64,
+    pub pinned_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadMediaCleanupResultDto {
+    pub thread_id: String,
+    pub freed_bytes: u64,
+    pub removed_objects: usize,
+    pub removed_messages: usize,
+    pub skipped_shared: usize,
+    pub skipped_pinned: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaMessagesEvictResultDto {
+    pub freed_bytes: u64,
+    pub removed_objects: usize,
+    pub skipped_shared: usize,
+    pub skipped_pinned: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaHubQueryDto {
+    pub thread_id: Option<String>,
+    pub category: Option<String>,
+    pub sender_id: Option<String>,
+    pub query: Option<String>,
+    pub local_only: Option<bool>,
+    pub min_size_bytes: Option<u64>,
+    pub before_ts: Option<i64>,
+    pub before_msg_id: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaHubSenderOptionDto {
+    pub sender_id: String,
+    pub sender_name: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaHubItemDto {
+    pub thread_id: String,
+    pub thread_title: String,
+    pub thread_kind: String,
+    pub msg_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub ts: i64,
+    pub category: String,
+    pub msg_type: String,
+    pub text: String,
+    pub attachment_url: Option<String>,
+    pub attachment_name: Option<String>,
+    pub thumb_url: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub local_cached: bool,
+    pub cloud_synced: bool,
+    pub is_pinned_media: bool,
+    pub size_bytes: u64,
+    pub sha256: Option<String>,
+    pub mime: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaHubPageDto {
+    pub items: Vec<MediaHubItemDto>,
+    pub has_more: bool,
+    pub next_before_ts: Option<i64>,
+    pub next_before_msg_id: Option<String>,
+    pub total_local_bytes_in_page: u64,
+}
+
+fn normalize_media_kind_bucket(kind: &str) -> &'static str {
+    let k = kind.trim().to_ascii_lowercase();
+    if matches!(k.as_str(), "image" | "photo" | "gif" | "sticker") {
+        "photo"
+    } else if k == "video" {
+        "video"
+    } else if matches!(k.as_str(), "voice" | "audio") {
+        "voice"
+    } else if k == "thumb" {
+        "thumb"
+    } else {
+        "file"
+    }
+}
+
+fn media_hub_category_mask(category: Option<&str>) -> i64 {
+    match category.map(str::trim).unwrap_or("all").to_ascii_lowercase().as_str() {
+        "photo" | "image" => MSG_INDEX_PHOTO,
+        "video" => MSG_INDEX_VIDEO,
+        "media" => MSG_INDEX_PHOTO | MSG_INDEX_VIDEO,
+        "voice" | "audio" => MSG_INDEX_VOICE,
+        "file" | "doc" | "archive" => MSG_INDEX_FILE,
+        "link" => MSG_INDEX_LINK,
+        _ => MSG_INDEX_PHOTO | MSG_INDEX_VIDEO | MSG_INDEX_VOICE | MSG_INDEX_FILE | MSG_INDEX_LINK,
+    }
+}
+
+fn classify_index_mask_category(mask: i64) -> &'static str {
+    if (mask & MSG_INDEX_VIDEO) != 0 {
+        "video"
+    } else if (mask & MSG_INDEX_PHOTO) != 0 {
+        "photo"
+    } else if (mask & MSG_INDEX_VOICE) != 0 {
+        "voice"
+    } else if (mask & MSG_INDEX_FILE) != 0 {
+        "file"
+    } else {
+        "link"
+    }
+}
+
+fn matches_file_subcategory(subcat: &str, name: Option<&str>, mime: Option<&str>) -> bool {
+    let ext = name
+        .and_then(|n| n.trim().rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let m = mime.unwrap_or("").to_ascii_lowercase();
+    match subcat {
+        "doc" => {
+            matches!(
+                ext.as_str(),
+                "pdf" | "doc" | "docx" | "docm" | "xls" | "xlsx" | "xlsm" | "xlsb" | "csv"
+                    | "ppt" | "pptx" | "txt" | "rtf" | "odt" | "ods" | "odp" | "md"
+            ) || m.contains("pdf")
+                || m.contains("word")
+                || m.contains("excel")
+                || m.contains("spreadsheet")
+                || m.contains("presentation")
+                || m.starts_with("text/")
+        }
+        "archive" => {
+            matches!(ext.as_str(), "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst")
+                || m.contains("zip")
+                || m.contains("rar")
+                || m.contains("7z")
+                || m.contains("gzip")
+        }
+        _ => true,
+    }
+}
+
+fn load_thread_meta_map_on_conn(
+    conn: &Connection,
+    cipher: &DbCipher,
+) -> HashMap<String, (String, String, String)> {
+    let mut out = HashMap::new();
+    let Ok(mut stmt) = conn.prepare("SELECT id, title, avatar, kind FROM threads") else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    }) else {
+        return out;
+    };
+    for row in rows.flatten() {
+        let (tid, enc_title, enc_avatar, kind) = row;
+        let aad = thread_aad(&tid);
+        let title = cipher
+            .decrypt_str(&aad, &enc_title)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| tid.clone());
+        let avatar = cipher.decrypt_str(&aad, &enc_avatar).unwrap_or_default();
+        out.insert(tid, (title, avatar, kind));
+    }
+    out
 }
 
 
@@ -830,4 +1025,1569 @@ impl MessageStore {
         Ok(affected)
     }
 
+    pub(super) fn list_local_storage_by_thread_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        limit: usize,
+    ) -> Result<Vec<LocalThreadStorageUsageDto>> {
+        let cap = limit.clamp(1, 500) as i64;
+        let thread_meta = load_thread_meta_map_on_conn(conn, cipher);
+        let mut stmt = conn.prepare_cached(
+            r#"
+            SELECT mm.thread_id,
+                   COALESCE(SUM(o.size_bytes), 0) AS total_bytes,
+                   COUNT(*) AS object_count,
+                   COALESCE(SUM(CASE WHEN LOWER(o.kind) IN ('image', 'photo', 'gif', 'sticker') THEN o.size_bytes ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN LOWER(o.kind) = 'video' THEN o.size_bytes ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN LOWER(o.kind) IN ('voice', 'audio') THEN o.size_bytes ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN LOWER(o.kind) NOT IN ('image', 'photo', 'gif', 'sticker', 'video', 'voice', 'audio', 'thumb') THEN o.size_bytes ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN o.pin_count > 0 THEN o.size_bytes ELSE 0 END), 0)
+            FROM (
+                SELECT DISTINCT thread_id, sha256
+                FROM message_media
+                WHERE thread_id != '__url__' AND sha256 IS NOT NULL AND sha256 != ''
+            ) mm
+            INNER JOIN media_objects o ON o.sha256 = mm.sha256
+            WHERE o.local_state = 1 AND LOWER(o.kind) != 'thumb'
+            GROUP BY mm.thread_id
+            ORDER BY total_bytes DESC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt.query_map(params![cap], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?.max(0) as u64,
+                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get::<_, i64>(3)?.max(0) as u64,
+                r.get::<_, i64>(4)?.max(0) as u64,
+                r.get::<_, i64>(5)?.max(0) as u64,
+                r.get::<_, i64>(6)?.max(0) as u64,
+                r.get::<_, i64>(7)?.max(0) as u64,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row_res in rows {
+            let (tid, total_bytes, object_count, image_bytes, video_bytes, voice_bytes, file_bytes, pinned_bytes) = row_res?;
+            let (thread_title, thread_avatar, thread_kind) = thread_meta
+                .get(&tid)
+                .cloned()
+                .unwrap_or_else(|| (tid.clone(), String::new(), "direct".to_string()));
+            out.push(LocalThreadStorageUsageDto {
+                thread_id: tid,
+                thread_title,
+                thread_avatar,
+                thread_kind,
+                total_bytes,
+                object_count,
+                image_bytes,
+                video_bytes,
+                voice_bytes,
+                file_bytes,
+                pinned_bytes,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_local_storage_by_thread(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<LocalThreadStorageUsageDto>> {
+        Self::list_local_storage_by_thread_with_conn(&self.conn, &self.cipher, limit)
+    }
+
+    pub(super) fn get_thread_local_storage_usage_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        thread_id: &str,
+    ) -> Result<LocalThreadStorageUsageDto> {
+        let tid = thread_id.trim();
+        let meta: Option<(String, String, String)> = conn
+            .prepare_cached("SELECT title, avatar, kind FROM threads WHERE id = ?1 LIMIT 1")?
+            .query_row(params![tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let (thread_title, thread_avatar, thread_kind) = match meta {
+            Some((enc_t, enc_a, k)) => {
+                let aad = thread_aad(tid);
+                let title = cipher
+                    .decrypt_str(&aad, &enc_t)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| tid.to_string());
+                let avatar = cipher.decrypt_str(&aad, &enc_a).unwrap_or_default();
+                (title, avatar, k)
+            }
+            None => (tid.to_string(), String::new(), "direct".to_string()),
+        };
+
+        let row = conn.query_row(
+            r#"
+            SELECT COALESCE(SUM(o.size_bytes), 0),
+                   COUNT(*),
+                   COALESCE(SUM(CASE WHEN LOWER(o.kind) IN ('image', 'photo', 'gif', 'sticker') THEN o.size_bytes ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN LOWER(o.kind) = 'video' THEN o.size_bytes ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN LOWER(o.kind) IN ('voice', 'audio') THEN o.size_bytes ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN LOWER(o.kind) NOT IN ('image', 'photo', 'gif', 'sticker', 'video', 'voice', 'audio', 'thumb') THEN o.size_bytes ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN o.pin_count > 0 THEN o.size_bytes ELSE 0 END), 0)
+            FROM (
+                SELECT DISTINCT sha256
+                FROM message_media
+                WHERE thread_id = ?1 AND sha256 IS NOT NULL AND sha256 != ''
+            ) mm
+            INNER JOIN media_objects o ON o.sha256 = mm.sha256
+            WHERE o.local_state = 1 AND LOWER(o.kind) != 'thumb'
+            "#,
+            params![tid],
+            |r| {
+                Ok(LocalThreadStorageUsageDto {
+                    thread_id: tid.to_string(),
+                    thread_title,
+                    thread_avatar,
+                    thread_kind,
+                    total_bytes: r.get::<_, i64>(0)?.max(0) as u64,
+                    object_count: r.get::<_, i64>(1)?.max(0) as u64,
+                    image_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                    video_bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                    voice_bytes: r.get::<_, i64>(4)?.max(0) as u64,
+                    file_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+                    pinned_bytes: r.get::<_, i64>(6)?.max(0) as u64,
+                })
+            },
+        )?;
+        Ok(row)
+    }
+
+    pub fn get_thread_local_storage_usage(
+        &self,
+        thread_id: &str,
+    ) -> Result<LocalThreadStorageUsageDto> {
+        Self::get_thread_local_storage_usage_with_conn(&self.conn, &self.cipher, thread_id)
+    }
+
+    /// Clear cached local media blobs (or delete media messages for me) scoped to a single `thread_id`.
+    ///
+    /// - When `delete_messages == false`: safely evicts local disk blobs belonging exclusively to
+    ///   `thread_id` (preserving blobs shared with other chats and keeping chat text/cloud links intact).
+    /// - When `delete_messages == true`: removes matching media messages from `messages` + FTS5,
+    ///   records deletion tombstones, unlinks orphaned local blobs, and queues cloud cleanup.
+    ///
+    /// Returns `(stats, local_rel_paths_to_unlink)` so caller unlinks files outside DB lock.
+    pub fn clear_local_media_for_thread(
+        &mut self,
+        thread_id: &str,
+        kinds: Option<&[String]>,
+        include_pinned: bool,
+        delete_messages: bool,
+    ) -> Result<(ThreadMediaCleanupResultDto, Vec<String>)> {
+        let tid = thread_id.trim();
+        let mut stats = ThreadMediaCleanupResultDto {
+            thread_id: tid.to_string(),
+            ..Default::default()
+        };
+        if tid.is_empty() {
+            return Ok((stats, Vec::new()));
+        }
+
+        let allowed_buckets: Option<HashSet<&'static str>> = kinds.and_then(|list| {
+            let set: HashSet<&'static str> = list
+                .iter()
+                .map(|s| normalize_media_kind_bucket(s))
+                .filter(|&b| b != "thumb")
+                .collect();
+            (!set.is_empty()).then_some(set)
+        });
+
+        let tx = self.conn.transaction()?;
+        let mut paths_to_unlink: Vec<String> = Vec::new();
+
+        if delete_messages {
+            let mut mask = 0i64;
+            match allowed_buckets {
+                None => mask = MSG_INDEX_PHOTO | MSG_INDEX_VIDEO | MSG_INDEX_VOICE | MSG_INDEX_FILE,
+                Some(ref set) => {
+                    if set.contains("photo") {
+                        mask |= MSG_INDEX_PHOTO;
+                    }
+                    if set.contains("video") {
+                        mask |= MSG_INDEX_VIDEO;
+                    }
+                    if set.contains("voice") {
+                        mask |= MSG_INDEX_VOICE;
+                    }
+                    if set.contains("file") {
+                        mask |= MSG_INDEX_FILE;
+                    }
+                }
+            }
+            if mask == 0 {
+                tx.commit()?;
+                return Ok((stats, paths_to_unlink));
+            }
+            let msg_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT msg_id FROM messages
+                     WHERE thread_id = ?1 AND is_recalled = 0 AND (index_mask & ?2) != 0",
+                )?;
+                let out = stmt
+                    .query_map(params![tid, mask], |r| r.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                out
+            };
+
+            let now_ms = chrono::Utc::now().timestamp_millis().max(1);
+            let mut_ts = Self::next_local_mutation_ts_in_tx(&tx)?;
+            let mut candidate_shas: Vec<String> = Vec::new();
+            let mut sha_sizes: HashMap<String, u64> = HashMap::new();
+
+            for mid in &msg_ids {
+                // Skip if pinned media protection applies
+                if !include_pinned {
+                    let has_pinned_media: bool = tx.query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM message_media mm
+                             INNER JOIN media_objects o ON o.sha256 = mm.sha256
+                             WHERE mm.thread_id = ?1 AND mm.msg_id = ?2 AND o.pin_count > 0
+                         )",
+                        params![tid, mid],
+                        |r| r.get(0),
+                    )?;
+                    if has_pinned_media {
+                        stats.skipped_pinned += 1;
+                        continue;
+                    }
+                }
+
+                // Collect sizes of local objects before cleanup
+                {
+                    let mut stmt = tx.prepare_cached(
+                        "SELECT DISTINCT o.sha256, o.size_bytes
+                         FROM message_media mm
+                         INNER JOIN media_objects o ON o.sha256 = mm.sha256
+                         WHERE mm.thread_id = ?1 AND mm.msg_id = ?2
+                           AND o.local_state = 1",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![tid, mid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    for (sha, sz) in rows {
+                        sha_sizes.insert(sha.clone(), sz);
+                        if !candidate_shas.contains(&sha) {
+                            candidate_shas.push(sha);
+                        }
+                    }
+                }
+
+                let orphans = Self::cleanup_orphaned_media_for_msg_in_tx(
+                    &tx,
+                    tid,
+                    mid,
+                    Some("thread_media_cleared"),
+                )?;
+                for rel in orphans {
+                    if !paths_to_unlink.contains(&rel) {
+                        paths_to_unlink.push(rel);
+                    }
+                }
+
+                tx.prepare_cached(
+                    "DELETE FROM messages WHERE thread_id = ?1 AND msg_id = ?2",
+                )?
+                .execute(params![tid, mid])?;
+                let _ = fts_delete_row_in_tx(&tx, tid, mid);
+                tx.prepare_cached(
+                    "INSERT INTO gdrive_deleted_messages (thread_id, msg_id, deleted_ts, local_mutation_ts)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(thread_id, msg_id) DO UPDATE SET
+                         deleted_ts = excluded.deleted_ts,
+                         local_mutation_ts = excluded.local_mutation_ts",
+                )?
+                .execute(params![tid, mid, now_ms, mut_ts])?;
+                stats.removed_messages += 1;
+            }
+
+            // Compute exact freed bytes for objects that were actually unreferenced/removed
+            for sha in candidate_shas {
+                let still_local: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM media_objects WHERE sha256 = ?1 AND local_state = 1)",
+                    params![&sha],
+                    |r| r.get(0),
+                )?;
+                if !still_local {
+                    stats.removed_objects += 1;
+                    stats.freed_bytes = stats
+                        .freed_bytes
+                        .saturating_add(sha_sizes.get(&sha).copied().unwrap_or(0));
+                } else {
+                    stats.skipped_shared += 1;
+                }
+            }
+
+            // Recompute thread preview cleanly after deleting media messages
+            if stats.removed_messages > 0 {
+                let latest: Option<(String, String, String, i64, i64)> = tx
+                    .query_row(
+                        "SELECT msg_id, sender_name, text, is_outgoing, ts
+                         FROM messages
+                         WHERE thread_id = ?1
+                         ORDER BY ts DESC, msg_id DESC
+                         LIMIT 1",
+                        params![tid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .optional()?;
+                let kind_str: String = tx
+                    .query_row("SELECT kind FROM threads WHERE id = ?1 LIMIT 1", params![tid], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or_else(|| "direct".to_string());
+                let t_aad = thread_aad(tid);
+                if let Some((mid, enc_sname, enc_text, is_out, ts)) = latest {
+                    let m_aad = msg_aad(tid, &mid);
+                    let sname = self.cipher.decrypt_str(&m_aad, &enc_sname).unwrap_or_default();
+                    let text = self.cipher.decrypt_str(&m_aad, &enc_text).unwrap_or_default();
+                    let preview = format_thread_preview(&text, is_out != 0, &sname, kind_str == "group");
+                    let enc_preview = self.cipher.encrypt_str(&t_aad, &preview)?;
+                    tx.execute(
+                        "UPDATE threads SET last_preview = ?2, last_ts = ?3 WHERE id = ?1",
+                        params![tid, enc_preview, ts],
+                    )?;
+                } else {
+                    let enc_empty = self.cipher.encrypt_str(&t_aad, "")?;
+                    tx.execute(
+                        "UPDATE threads SET last_preview = ?2 WHERE id = ?1",
+                        params![tid, enc_empty],
+                    )?;
+                }
+            }
+        } else {
+            // Safe local cache eviction only (messages & cloud backups stay intact!)
+            struct LocalCand {
+                sha256: String,
+                kind: String,
+                size_bytes: u64,
+                local_rel_path: Option<String>,
+                pin_count: u32,
+                thumb_sha256: Option<String>,
+            }
+            let cands: Vec<LocalCand> = {
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT o.sha256, o.kind, o.size_bytes, o.local_rel_path, o.pin_count, o.thumb_sha256
+                     FROM message_media mm
+                     INNER JOIN media_objects o ON o.sha256 = mm.sha256
+                     WHERE mm.thread_id = ?1
+                       AND mm.sha256 IS NOT NULL AND mm.sha256 != ''
+                       AND o.local_state = 1",
+                )?;
+                let rows = stmt
+                    .query_map(params![tid], |r| {
+                        Ok(LocalCand {
+                            sha256: r.get(0)?,
+                            kind: r.get(1)?,
+                            size_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                            local_rel_path: r.get(3)?,
+                            pin_count: r.get::<_, i64>(4)?.max(0) as u32,
+                            thumb_sha256: r.get(5)?,
+                        })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+
+            let mut thumb_candidates: Vec<String> = Vec::new();
+            let evicting_visuals = allowed_buckets
+                .as_ref()
+                .map(|set| set.contains("photo") || set.contains("video"))
+                .unwrap_or(true);
+            for c in cands {
+                let bucket = normalize_media_kind_bucket(&c.kind);
+                if bucket == "thumb" {
+                    if evicting_visuals && !thumb_candidates.contains(&c.sha256) {
+                        thumb_candidates.push(c.sha256);
+                    }
+                    continue;
+                }
+                if let Some(ref allowed) = allowed_buckets {
+                    if !allowed.contains(bucket) {
+                        continue;
+                    }
+                }
+                if !include_pinned && c.pin_count > 0 {
+                    stats.skipped_pinned += 1;
+                    continue;
+                }
+                let shared_elsewhere: bool = tx.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM message_media
+                         WHERE sha256 = ?1 AND thread_id != ?2 AND thread_id != '__url__'
+                     )",
+                    params![&c.sha256, tid],
+                    |r| r.get(0),
+                )?;
+                if shared_elsewhere {
+                    stats.skipped_shared += 1;
+                    continue;
+                }
+                tx.prepare_cached(
+                    "UPDATE media_objects
+                     SET local_state = ?2, local_rel_path = NULL
+                     WHERE sha256 = ?1",
+                )?
+                .execute(params![&c.sha256, MEDIA_LOCAL_STATE_MISSING])?;
+                if let Some(rel) = c.local_rel_path.filter(|s| !s.trim().is_empty()) {
+                    if !paths_to_unlink.contains(&rel) {
+                        paths_to_unlink.push(rel);
+                    }
+                }
+                stats.removed_objects += 1;
+                stats.freed_bytes = stats.freed_bytes.saturating_add(c.size_bytes);
+                if let Some(tsha) = c.thumb_sha256.filter(|s| !s.trim().is_empty()) {
+                    if !thumb_candidates.contains(&tsha) {
+                        thumb_candidates.push(tsha);
+                    }
+                }
+            }
+
+            // Evict thumbnails that are no longer referenced by any still-local media object
+            for tsha in thumb_candidates {
+                let still_used_locally: bool = tx.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM media_objects
+                         WHERE thumb_sha256 = ?1 AND local_state = 1
+                     ) OR EXISTS(
+                         SELECT 1 FROM message_media
+                         WHERE sha256 = ?1 AND thread_id != ?2 AND thread_id != '__url__'
+                     )",
+                    params![&tsha, tid],
+                    |r| r.get(0),
+                )?;
+                if !still_used_locally {
+                    let row: Option<(i64, Option<String>)> = tx
+                        .query_row(
+                            "SELECT size_bytes, local_rel_path FROM media_objects
+                             WHERE sha256 = ?1 AND local_state = 1 LIMIT 1",
+                            params![&tsha],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    if let Some((sz, rel_opt)) = row {
+                        tx.execute(
+                            "UPDATE media_objects SET local_state = ?2, local_rel_path = NULL WHERE sha256 = ?1",
+                            params![&tsha, MEDIA_LOCAL_STATE_MISSING],
+                        )?;
+                        if let Some(rel) = rel_opt.filter(|s| !s.trim().is_empty()) {
+                            if !paths_to_unlink.contains(&rel) {
+                                paths_to_unlink.push(rel);
+                            }
+                        }
+                        stats.freed_bytes = stats.freed_bytes.saturating_add(sz.max(0) as u64);
+                    }
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok((stats, paths_to_unlink))
+    }
+
+    /// Evict local disk blobs for a specific batch of `(thread_id, msg_id)` messages while keeping
+    /// the chat messages intact. Respects deduplication across un-selected messages and pin protection.
+    ///
+    /// Returns `(stats, local_rel_paths_to_unlink)`.
+    pub fn evict_local_media_for_messages(
+        &mut self,
+        items: &[(String, String)],
+        include_pinned: bool,
+    ) -> Result<(MediaMessagesEvictResultDto, Vec<String>)> {
+        if items.is_empty() {
+            return Ok((MediaMessagesEvictResultDto::default(), Vec::new()));
+        }
+        let selected: HashSet<(String, String)> = items
+            .iter()
+            .map(|(t, m)| (t.trim().to_string(), m.trim().to_string()))
+            .filter(|(t, m)| !t.is_empty() && !m.is_empty())
+            .collect();
+        if selected.is_empty() {
+            return Ok((MediaMessagesEvictResultDto::default(), Vec::new()));
+        }
+
+        let tx = self.conn.transaction()?;
+        let mut candidate_shas: HashSet<String> = HashSet::new();
+        for (tid, mid) in &selected {
+            let mut stmt = tx.prepare_cached(
+                "SELECT DISTINCT sha256 FROM message_media
+                 WHERE thread_id = ?1 AND msg_id = ?2 AND sha256 IS NOT NULL AND sha256 != ''",
+            )?;
+            let rows = stmt
+                .query_map(params![tid, mid], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for sha in rows {
+                candidate_shas.insert(sha);
+            }
+        }
+
+        let mut res = MediaMessagesEvictResultDto::default();
+        let mut paths_to_unlink: Vec<String> = Vec::new();
+
+        for sha in candidate_shas {
+            let row: Option<(i64, Option<String>, i64, Option<String>)> = tx
+                .query_row(
+                    "SELECT size_bytes, local_rel_path, pin_count, thumb_sha256
+                     FROM media_objects
+                     WHERE sha256 = ?1 AND local_state = 1
+                     LIMIT 1",
+                    params![&sha],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((sz, rel_opt, pin_count, thumb_opt)) = row else {
+                continue;
+            };
+            if !include_pinned && pin_count > 0 {
+                res.skipped_pinned += 1;
+                continue;
+            }
+            // Verify no un-selected message still references this SHA
+            let refs: Vec<(String, String)> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT DISTINCT thread_id, msg_id FROM message_media
+                     WHERE sha256 = ?1 AND thread_id != '__url__'",
+                )?;
+                let out = stmt
+                    .query_map(params![&sha], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                out
+            };
+            let referenced_outside = refs.iter().any(|pair| !selected.contains(pair));
+            if referenced_outside {
+                res.skipped_shared += 1;
+                continue;
+            }
+
+            tx.prepare_cached(
+                "UPDATE media_objects SET local_state = ?2, local_rel_path = NULL WHERE sha256 = ?1",
+            )?
+            .execute(params![&sha, MEDIA_LOCAL_STATE_MISSING])?;
+            if let Some(rel) = rel_opt.filter(|s| !s.trim().is_empty()) {
+                if !paths_to_unlink.contains(&rel) {
+                    paths_to_unlink.push(rel);
+                }
+            }
+            res.freed_bytes = res.freed_bytes.saturating_add(sz.max(0) as u64);
+            res.removed_objects += 1;
+
+            if let Some(tsha) = thumb_opt.filter(|s| !s.trim().is_empty()) {
+                let thumb_used: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM media_objects WHERE thumb_sha256 = ?1 AND local_state = 1)",
+                    params![&tsha],
+                    |r| r.get(0),
+                )?;
+                if !thumb_used {
+                    if let Some((tsz, trel_opt)) = tx
+                        .query_row(
+                            "SELECT size_bytes, local_rel_path FROM media_objects WHERE sha256 = ?1 AND local_state = 1 LIMIT 1",
+                            params![&tsha],
+                            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+                        )
+                        .optional()?
+                    {
+                        tx.execute(
+                            "UPDATE media_objects SET local_state = ?2, local_rel_path = NULL WHERE sha256 = ?1",
+                            params![&tsha, MEDIA_LOCAL_STATE_MISSING],
+                        )?;
+                        if let Some(trel) = trel_opt.filter(|s| !s.trim().is_empty()) {
+                            if !paths_to_unlink.contains(&trel) {
+                                paths_to_unlink.push(trel);
+                            }
+                        }
+                        res.freed_bytes = res.freed_bytes.saturating_add(tsz.max(0) as u64);
+                    }
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok((res, paths_to_unlink))
+    }
+
+    pub(super) fn query_media_hub_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        filter: &MediaHubQueryDto,
+    ) -> Result<MediaHubPageDto> {
+        let limit = filter.limit.unwrap_or(60).clamp(1, 200);
+        let mask = media_hub_category_mask(filter.category.as_deref());
+        let subcat = filter
+            .category
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "all".to_string());
+        let tid_filter = filter
+            .thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let sender_filter = filter
+            .sender_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let text_q = filter
+            .query
+            .as_deref()
+            .map(|s| strip_vi_accents(s.trim()).to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let local_only = filter.local_only.unwrap_or(false);
+        let min_size = filter.min_size_bytes.unwrap_or(0);
+        let has_cursor = filter.before_ts.is_some();
+        let cursor_ts = filter.before_ts.unwrap_or(i64::MAX);
+        let cursor_mid = filter.before_msg_id.as_deref().unwrap_or("");
+
+        // Bounded scan window so even filtered cross-thread queries complete in <30ms on WAL.
+        let sql_scan_limit = if sender_filter.is_some()
+            || text_q.is_some()
+            || subcat == "doc"
+            || subcat == "archive"
+        {
+            (limit * 20).clamp(400, 4000) as i64
+        } else {
+            (limit * 4).clamp(120, 1000) as i64
+        };
+
+        let thread_meta = load_thread_meta_map_on_conn(conn, cipher);
+
+        struct RawHubRow {
+            thread_id: String,
+            msg_id: String,
+            enc_sender_id: String,
+            enc_sender_name: String,
+            enc_text: String,
+            msg_type: String,
+            ts: i64,
+            index_mask: i64,
+            enc_att_url: Option<String>,
+            enc_att_name: Option<String>,
+            enc_thumb: String,
+            duration_ms: i64,
+            sha256: Option<String>,
+            mime: Option<String>,
+            size_bytes: u64,
+            local_cached: bool,
+            cloud_synced: bool,
+            is_pinned_media: bool,
+        }
+
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RawHubRow> {
+            Ok(RawHubRow {
+                thread_id: r.get(0)?,
+                msg_id: r.get(1)?,
+                enc_sender_id: r.get(2)?,
+                enc_sender_name: r.get(3)?,
+                enc_text: r.get(4)?,
+                msg_type: r.get(5)?,
+                ts: r.get(6)?,
+                index_mask: r.get(7)?,
+                enc_att_url: r.get(8)?,
+                enc_att_name: r.get(9)?,
+                enc_thumb: r.get::<_, String>(10).unwrap_or_default(),
+                duration_ms: r.get::<_, i64>(11).unwrap_or(0),
+                sha256: r.get(12)?,
+                mime: r.get(13)?,
+                size_bytes: r.get::<_, i64>(14)?.max(0) as u64,
+                local_cached: r.get::<_, i64>(15)? != 0,
+                cloud_synced: r.get::<_, i64>(16)? != 0,
+                is_pinned_media: r.get::<_, i64>(17)? > 0,
+            })
+        };
+
+        let raw_rows: Vec<RawHubRow> = if let Some(tid) = tid_filter {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT m.thread_id, m.msg_id, m.sender_id, m.sender_name, m.text, m.msg_type, m.ts,
+                       m.index_mask, m.attachment_url, m.attachment_name, m.thumb_url, m.duration_ms,
+                       o.sha256, o.mime, COALESCE(o.size_bytes, 0), COALESCE(o.local_state, 0),
+                       CASE WHEN o.cloud_file_id IS NOT NULL AND o.cloud_file_id != '' THEN 1 ELSE 0 END,
+                       COALESCE(o.pin_count, 0)
+                FROM messages m
+                LEFT JOIN message_media mm
+                  ON mm.thread_id = m.thread_id AND mm.msg_id = m.msg_id AND mm.variant = 'primary'
+                LEFT JOIN media_objects o ON o.sha256 = mm.sha256
+                WHERE m.thread_id = ?1
+                  AND m.is_recalled = 0
+                  AND (m.index_mask & ?2) != 0
+                  AND (?3 = 0 OR m.ts < ?4 OR (m.ts = ?4 AND m.msg_id < ?5))
+                  AND (?6 = 0 OR COALESCE(o.local_state, 0) = 1)
+                  AND (?7 = 0 OR COALESCE(o.size_bytes, 0) >= ?7)
+                ORDER BY m.ts DESC, m.msg_id DESC
+                LIMIT ?8
+                "#,
+            )?;
+            let out = stmt
+                .query_map(
+                    params![
+                        tid,
+                        mask,
+                        has_cursor as i64,
+                        cursor_ts,
+                        cursor_mid,
+                        local_only as i64,
+                        min_size as i64,
+                        sql_scan_limit,
+                    ],
+                    map_row,
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        } else {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT m.thread_id, m.msg_id, m.sender_id, m.sender_name, m.text, m.msg_type, m.ts,
+                       m.index_mask, m.attachment_url, m.attachment_name, m.thumb_url, m.duration_ms,
+                       o.sha256, o.mime, COALESCE(o.size_bytes, 0), COALESCE(o.local_state, 0),
+                       CASE WHEN o.cloud_file_id IS NOT NULL AND o.cloud_file_id != '' THEN 1 ELSE 0 END,
+                       COALESCE(o.pin_count, 0)
+                FROM messages m
+                LEFT JOIN message_media mm
+                  ON mm.thread_id = m.thread_id AND mm.msg_id = m.msg_id AND mm.variant = 'primary'
+                LEFT JOIN media_objects o ON o.sha256 = mm.sha256
+                WHERE m.is_recalled = 0
+                  AND (m.index_mask & ?1) != 0
+                  AND (?2 = 0 OR m.ts < ?3 OR (m.ts = ?3 AND m.msg_id < ?4))
+                  AND (?5 = 0 OR COALESCE(o.local_state, 0) = 1)
+                  AND (?6 = 0 OR COALESCE(o.size_bytes, 0) >= ?6)
+                ORDER BY m.ts DESC, m.msg_id DESC
+                LIMIT ?7
+                "#,
+            )?;
+            let out = stmt
+                .query_map(
+                    params![
+                        mask,
+                        has_cursor as i64,
+                        cursor_ts,
+                        cursor_mid,
+                        local_only as i64,
+                        min_size as i64,
+                        sql_scan_limit,
+                    ],
+                    map_row,
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
+
+        let mut items: Vec<MediaHubItemDto> = Vec::with_capacity(limit + 1);
+        let mut scanned_rows = 0i64;
+        let mut last_scanned_cursor: Option<(i64, String)> = None;
+
+        for r in raw_rows {
+            scanned_rows += 1;
+            last_scanned_cursor = Some((r.ts, r.msg_id.clone()));
+
+            let aad = msg_aad(&r.thread_id, &r.msg_id);
+            let sender_id = cipher.decrypt_str(&aad, &r.enc_sender_id).unwrap_or_default();
+            if let Some(want_sid) = sender_filter {
+                if sender_id.trim() != want_sid {
+                    continue;
+                }
+            }
+            let att_name = cipher
+                .decrypt_opt(&aad, r.enc_att_name)
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if att_name
+                .as_deref()
+                .is_some_and(|n| n.starts_with("teza-") || n.starts_with("sticker:"))
+            {
+                continue;
+            }
+            if matches!(subcat.as_str(), "doc" | "archive")
+                && !matches_file_subcategory(&subcat, att_name.as_deref(), r.mime.as_deref())
+            {
+                continue;
+            }
+
+            let sender_name = cipher
+                .decrypt_str(&aad, &r.enc_sender_name)
+                .unwrap_or_default();
+            let text = cipher.decrypt_str(&aad, &r.enc_text).unwrap_or_default();
+            let att_url = cipher
+                .decrypt_opt(&aad, r.enc_att_url)
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let thumb_url = if r.enc_thumb.is_empty() {
+                None
+            } else {
+                cipher
+                    .decrypt_str(&aad, &r.enc_thumb)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            let (thread_title, _avatar, thread_kind) = thread_meta
+                .get(&r.thread_id)
+                .cloned()
+                .unwrap_or_else(|| (r.thread_id.clone(), String::new(), "direct".to_string()));
+
+            if let Some(ref q) = text_q {
+                let hay = strip_vi_accents(&format!(
+                    "{} {} {} {}",
+                    att_name.as_deref().unwrap_or(""),
+                    text,
+                    sender_name,
+                    thread_title
+                ))
+                .to_ascii_lowercase();
+                if !hay.contains(q.as_str()) {
+                    continue;
+                }
+            }
+
+            let category = classify_index_mask_category(r.index_mask).to_string();
+            items.push(MediaHubItemDto {
+                thread_id: r.thread_id,
+                thread_title,
+                thread_kind,
+                msg_id: r.msg_id,
+                sender_id,
+                sender_name,
+                ts: r.ts,
+                category,
+                msg_type: r.msg_type,
+                text,
+                attachment_url: att_url,
+                attachment_name: att_name,
+                thumb_url,
+                duration_ms: (r.duration_ms > 0).then_some(r.duration_ms as u64),
+                local_cached: r.local_cached,
+                cloud_synced: r.cloud_synced,
+                is_pinned_media: r.is_pinned_media,
+                size_bytes: r.size_bytes,
+                sha256: r.sha256,
+                mime: r.mime,
+            });
+
+            if items.len() > limit {
+                break;
+            }
+        }
+
+        let has_more = items.len() > limit || scanned_rows >= sql_scan_limit;
+        if items.len() > limit {
+            items.truncate(limit);
+        }
+        let (next_before_ts, next_before_msg_id) = if let Some(last) = items.last() {
+            (Some(last.ts), Some(last.msg_id.clone()))
+        } else if let Some((ts, mid)) = last_scanned_cursor {
+            (Some(ts), Some(mid))
+        } else {
+            (None, None)
+        };
+        let total_local_bytes_in_page = items
+            .iter()
+            .filter(|it| it.local_cached)
+            .map(|it| it.size_bytes)
+            .sum();
+
+        Ok(MediaHubPageDto {
+            items,
+            has_more,
+            next_before_ts,
+            next_before_msg_id,
+            total_local_bytes_in_page,
+        })
+    }
+
+    pub fn query_media_hub(&self, filter: &MediaHubQueryDto) -> Result<MediaHubPageDto> {
+        Self::query_media_hub_with_conn(&self.conn, &self.cipher, filter)
+    }
+
+    pub(super) fn list_media_hub_senders_with_conn(
+        conn: &Connection,
+        cipher: &DbCipher,
+        thread_id: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Vec<MediaHubSenderOptionDto>> {
+        let mask = media_hub_category_mask(category);
+        let tid_filter = thread_id.map(str::trim).filter(|s| !s.is_empty());
+        let raw_rows: Vec<(String, String, String, String)> = if let Some(tid) = tid_filter {
+            let mut stmt = conn.prepare_cached(
+                "SELECT thread_id, msg_id, sender_id, sender_name
+                 FROM messages
+                 WHERE thread_id = ?1 AND is_recalled = 0 AND (index_mask & ?2) != 0
+                 ORDER BY ts DESC
+                 LIMIT 4000",
+            )?;
+            let out = stmt
+                .query_map(params![tid, mask], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT thread_id, msg_id, sender_id, sender_name
+                 FROM messages
+                 WHERE is_recalled = 0 AND (index_mask & ?1) != 0
+                 ORDER BY ts DESC
+                 LIMIT 4000",
+            )?;
+            let out = stmt
+                .query_map(params![mask], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
+        let mut counts: HashMap<String, (String, usize)> = HashMap::new();
+        for (tid, mid, enc_sid, enc_sname) in raw_rows {
+            let aad = msg_aad(&tid, &mid);
+            let sid = cipher.decrypt_str(&aad, &enc_sid).unwrap_or_default();
+            let clean_sid = sid.trim();
+            if clean_sid.is_empty() {
+                continue;
+            }
+            let sname = cipher.decrypt_str(&aad, &enc_sname).unwrap_or_default();
+            let clean_name = sname.trim();
+            counts
+                .entry(clean_sid.to_string())
+                .and_modify(|(cur_name, cnt)| {
+                    *cnt += 1;
+                    if (cur_name.is_empty() || cur_name == clean_sid) && !clean_name.is_empty() {
+                        *cur_name = clean_name.to_string();
+                    }
+                })
+                .or_insert_with(|| {
+                    (
+                        if clean_name.is_empty() {
+                            clean_sid.to_string()
+                        } else {
+                            clean_name.to_string()
+                        },
+                        1,
+                    )
+                });
+        }
+        let mut out: Vec<MediaHubSenderOptionDto> = counts
+            .into_iter()
+            .map(|(sender_id, (sender_name, count))| MediaHubSenderOptionDto {
+                sender_id,
+                sender_name,
+                count,
+            })
+            .collect();
+        out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.sender_name.cmp(&b.sender_name)));
+        out.truncate(150);
+        Ok(out)
+    }
+
+    pub fn list_media_hub_senders(
+        &self,
+        thread_id: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Vec<MediaHubSenderOptionDto>> {
+        Self::list_media_hub_senders_with_conn(&self.conn, &self.cipher, thread_id, category)
+    }
+}
+
+#[cfg(test)]
+mod media_management_tests {
+    use super::*;
+    use crate::chat::{MessageDto, ThreadDto, ThreadKind};
+    use std::path::Path;
+
+    fn mk_thread(id: &str, title: &str, kind: ThreadKind) -> ThreadDto {
+        ThreadDto {
+            id: id.into(),
+            title: title.into(),
+            avatar: String::new(),
+            kind,
+            last_preview: String::new(),
+            last_ts: 1000,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            last_read_in_ts: 0,
+            peer_read_ts: 0,
+            muted_until_ts: 0,
+            is_archived: false,
+            is_hidden: false,
+            is_low_priority: false,
+            ttl_ms: 0,
+            original_name: String::new(),
+            alias: String::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mk_msg(
+        thread_id: &str,
+        msg_id: &str,
+        sender_id: &str,
+        sender_name: &str,
+        msg_type: &str,
+        text: &str,
+        ts: i64,
+        url: Option<&str>,
+        name: Option<&str>,
+    ) -> MessageDto {
+        MessageDto {
+            msg_id: msg_id.into(),
+            cli_msg_id: None,
+            thread_id: thread_id.into(),
+            sender_id: sender_id.into(),
+            sender_name: sender_name.into(),
+            text: text.into(),
+            msg_type: msg_type.into(),
+            ts,
+            is_outgoing: sender_id == "me",
+            is_recalled: false,
+            is_pinned: false,
+            quote: None,
+            reactions: Vec::new(),
+            attachment_url: url.map(str::to_string),
+            attachment_name: name.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mk_obj(
+        sha: &str,
+        kind: &str,
+        mime: &str,
+        size_bytes: u64,
+        rel: Option<&str>,
+        pin_count: u32,
+        thumb_sha: Option<&str>,
+        cloud_id: Option<&str>,
+    ) -> MediaObjectRecord {
+        MediaObjectRecord {
+            sha256: sha.into(),
+            kind: kind.into(),
+            mime: mime.into(),
+            size_bytes,
+            thumb_sha256: thumb_sha.map(str::to_string),
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_state: if rel.is_some() {
+                MEDIA_LOCAL_STATE_LOCAL
+            } else {
+                MEDIA_LOCAL_STATE_MISSING
+            },
+            local_rel_path: rel.map(str::to_string),
+            is_encrypted: false,
+            pin_count,
+            created_ts: 1000,
+            last_accessed_ts: 1000,
+            cloud_provider: cloud_id.map(|_| "gdrive".to_string()),
+            cloud_file_id: cloud_id.map(str::to_string),
+            cloud_encrypted: false,
+            cloud_key_ver: 0,
+            cloud_synced_ts: cloud_id.map(|_| 1000),
+        }
+    }
+
+    fn link_msg(store: &MessageStore, tid: &str, mid: &str, sha: &str, name: Option<&str>) {
+        store
+            .link_message_media(&MessageMediaRecord {
+                thread_id: tid.into(),
+                msg_id: mid.into(),
+                variant: "primary".into(),
+                url_hash: format!("uh-{tid}-{mid}"),
+                sha256: Some(sha.into()),
+                original_name: name.map(str::to_string),
+                saved_user_path: None,
+                cdn_status: MEDIA_CDN_STATUS_OK,
+                updated_ts: 1000,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn thread_storage_usage_and_safe_cleanup_respect_shared_and_pinned_blobs() {
+        let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+        store
+            .upsert_thread(&mk_thread("t_heavy", "Nhóm Thiết Kế", ThreadKind::Group))
+            .unwrap();
+        store
+            .upsert_thread(&mk_thread("t_other", "Anh Minh", ThreadKind::Direct))
+            .unwrap();
+
+        // Messages in t_heavy
+        store
+            .upsert_message(&mk_msg(
+                "t_heavy",
+                "m1",
+                "u1",
+                "Lan",
+                "chat.photo",
+                "[Ảnh]",
+                1001,
+                Some("https://b-f1-zpg-r.zdn.vn/photo1.jpg"),
+                Some("banner.jpg"),
+            ))
+            .unwrap();
+        store
+            .upsert_message(&mk_msg(
+                "t_heavy",
+                "m2",
+                "u2",
+                "Minh",
+                "chat.video",
+                "[Video]",
+                1002,
+                Some("https://b-f1-zpg-r.zdn.vn/clip.mp4"),
+                Some("demo.mp4"),
+            ))
+            .unwrap();
+        store
+            .upsert_message(&mk_msg(
+                "t_heavy",
+                "m3",
+                "u1",
+                "Lan",
+                "share.file",
+                "[Tệp]",
+                1003,
+                Some("https://b-f1-zpg-r.zdn.vn/shared.pdf"),
+                Some("hop-dong.pdf"),
+            ))
+            .unwrap();
+        store
+            .upsert_message(&mk_msg(
+                "t_heavy",
+                "m4",
+                "me",
+                "Tôi",
+                "share.file",
+                "[Tệp]",
+                1004,
+                Some("https://b-f1-zpg-r.zdn.vn/pinned.zip"),
+                Some("backup.zip"),
+            ))
+            .unwrap();
+
+        // Shared file also referenced in t_other
+        store
+            .upsert_message(&mk_msg(
+                "t_other",
+                "o1",
+                "u2",
+                "Minh",
+                "share.file",
+                "[Tệp]",
+                1005,
+                Some("https://b-f1-zpg-r.zdn.vn/shared.pdf"),
+                Some("hop-dong.pdf"),
+            ))
+            .unwrap();
+
+        // Media objects
+        store
+            .upsert_media_object(&mk_obj(
+                "sha_thumb",
+                "thumb",
+                "image/jpeg",
+                500,
+                Some("blobs/th.bin"),
+                0,
+                None,
+                None,
+            ))
+            .unwrap();
+        store
+            .upsert_media_object(&mk_obj(
+                "sha_photo",
+                "image",
+                "image/jpeg",
+                2_000,
+                Some("blobs/p1.bin"),
+                0,
+                None,
+                Some("gd_p1"),
+            ))
+            .unwrap();
+        store
+            .upsert_media_object(&mk_obj(
+                "sha_video",
+                "video",
+                "video/mp4",
+                10_000,
+                Some("blobs/v1.bin"),
+                0,
+                Some("sha_thumb"),
+                None,
+            ))
+            .unwrap();
+        store
+            .upsert_media_object(&mk_obj(
+                "sha_shared",
+                "file",
+                "application/pdf",
+                4_000,
+                Some("blobs/shared.bin"),
+                0,
+                None,
+                None,
+            ))
+            .unwrap();
+        store
+            .upsert_media_object(&mk_obj(
+                "sha_pinned",
+                "file",
+                "application/zip",
+                3_000,
+                Some("blobs/pinned.bin"),
+                1,
+                None,
+                None,
+            ))
+            .unwrap();
+
+        link_msg(&store, "t_heavy", "m1", "sha_photo", Some("banner.jpg"));
+        link_msg(&store, "t_heavy", "m2", "sha_video", Some("demo.mp4"));
+        link_msg(&store, "t_heavy", "m3", "sha_shared", Some("hop-dong.pdf"));
+        link_msg(&store, "t_heavy", "m4", "sha_pinned", Some("backup.zip"));
+        link_msg(&store, "t_other", "o1", "sha_shared", Some("hop-dong.pdf"));
+
+        // 1. Storage ranking & per-thread usage
+        let ranking = store.list_local_storage_by_thread(10).unwrap();
+        assert_eq!(ranking.len(), 2);
+        assert_eq!(ranking[0].thread_id, "t_heavy");
+        assert_eq!(ranking[0].thread_title, "Nhóm Thiết Kế");
+        assert_eq!(ranking[0].total_bytes, 19_000);
+        assert_eq!(ranking[0].image_bytes, 2_000);
+        assert_eq!(ranking[0].video_bytes, 10_000);
+        assert_eq!(ranking[0].file_bytes, 7_000);
+        assert_eq!(ranking[0].pinned_bytes, 3_000);
+        assert_eq!(ranking[1].thread_id, "t_other");
+        assert_eq!(ranking[1].total_bytes, 4_000);
+
+        // 2. Kind-filtered safe cleanup: evict only video (+ orphaned thumb)
+        let video_only = vec!["video".to_string()];
+        let (res_vid, paths_vid) = store
+            .clear_local_media_for_thread("t_heavy", Some(&video_only), false, false)
+            .unwrap();
+        assert_eq!(res_vid.removed_objects, 1);
+        assert_eq!(res_vid.freed_bytes, 10_500);
+        assert!(paths_vid.contains(&"blobs/v1.bin".to_string()));
+        assert!(paths_vid.contains(&"blobs/th.bin".to_string()));
+        // Photo still local
+        assert_eq!(
+            store.get_media_object("sha_photo").unwrap().unwrap().local_state,
+            MEDIA_LOCAL_STATE_LOCAL
+        );
+        // Video message itself still exists
+        assert!(store.get_message("t_heavy", "m2").unwrap().is_some());
+
+        // 3. Full safe cleanup of t_heavy (include_pinned = false)
+        let (res_all, paths_all) = store
+            .clear_local_media_for_thread("t_heavy", None, false, false)
+            .unwrap();
+        assert_eq!(res_all.removed_objects, 1); // sha_photo
+        assert_eq!(res_all.freed_bytes, 2_000);
+        assert_eq!(res_all.skipped_shared, 1); // sha_shared
+        assert_eq!(res_all.skipped_pinned, 1); // sha_pinned
+        assert_eq!(paths_all, vec!["blobs/p1.bin".to_string()]);
+        // Cloud link on sha_photo is preserved after local cache eviction
+        let photo_after = store.get_media_object("sha_photo").unwrap().unwrap();
+        assert_eq!(photo_after.local_state, MEDIA_LOCAL_STATE_MISSING);
+        assert_eq!(photo_after.cloud_file_id.as_deref(), Some("gd_p1"));
+
+        // 4. Evicting specific messages respects shared & pinned guards
+        let (ev_res, ev_paths) = store
+            .evict_local_media_for_messages(
+                &[
+                    ("t_heavy".to_string(), "m3".to_string()),
+                    ("t_heavy".to_string(), "m4".to_string()),
+                ],
+                false,
+            )
+            .unwrap();
+        assert_eq!(ev_res.removed_objects, 0);
+        assert_eq!(ev_res.skipped_shared, 1);
+        assert_eq!(ev_res.skipped_pinned, 1);
+        assert!(ev_paths.is_empty());
+
+        // Selecting BOTH messages referencing sha_shared + include_pinned=true evicts both
+        let (ev_res2, ev_paths2) = store
+            .evict_local_media_for_messages(
+                &[
+                    ("t_heavy".to_string(), "m3".to_string()),
+                    ("t_other".to_string(), "o1".to_string()),
+                    ("t_heavy".to_string(), "m4".to_string()),
+                ],
+                true,
+            )
+            .unwrap();
+        assert_eq!(ev_res2.removed_objects, 2);
+        assert_eq!(ev_res2.freed_bytes, 7_000);
+        assert_eq!(ev_paths2.len(), 2);
+
+        let after_usage = store.get_thread_local_storage_usage("t_heavy").unwrap();
+        assert_eq!(after_usage.total_bytes, 0);
+        assert_eq!(after_usage.object_count, 0);
+    }
+
+    #[test]
+    fn clear_thread_media_with_delete_messages_updates_preview_and_tombstones() {
+        let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+        store
+            .upsert_thread(&mk_thread("t_del", "Phòng Họp", ThreadKind::Direct))
+            .unwrap();
+        store
+            .upsert_message(&mk_msg(
+                "t_del",
+                "m_txt",
+                "u1",
+                "An",
+                "chat.text",
+                "Nhớ giữ biên bản text này nhé",
+                1000,
+                None,
+                None,
+            ))
+            .unwrap();
+        store
+            .upsert_message(&mk_msg(
+                "t_del",
+                "m_img",
+                "u1",
+                "An",
+                "chat.photo",
+                "[Ảnh]",
+                2000,
+                Some("https://b-f1-zpg-r.zdn.vn/del1.jpg"),
+                Some("del1.jpg"),
+            ))
+            .unwrap();
+        store
+            .upsert_media_object(&mk_obj(
+                "sha_del_img",
+                "image",
+                "image/jpeg",
+                8_000,
+                Some("blobs/del1.bin"),
+                0,
+                None,
+                None,
+            ))
+            .unwrap();
+        link_msg(&store, "t_del", "m_img", "sha_del_img", Some("del1.jpg"));
+
+        let (res, paths) = store
+            .clear_local_media_for_thread("t_del", None, false, true)
+            .unwrap();
+        assert_eq!(res.removed_messages, 1);
+        assert_eq!(res.removed_objects, 1);
+        assert_eq!(res.freed_bytes, 8_000);
+        assert_eq!(paths, vec!["blobs/del1.bin".to_string()]);
+        assert!(store.get_message("t_del", "m_img").unwrap().is_none());
+        assert!(store.get_message("t_del", "m_txt").unwrap().is_some());
+
+        let threads = store.list_threads(crate::chat::FolderFilter::All).unwrap();
+        let t = threads.iter().find(|t| t.id == "t_del").unwrap();
+        assert_eq!(t.last_preview, "Nhớ giữ biên bản text này nhé");
+    }
+
+    #[test]
+    fn media_hub_query_filters_and_paginates_across_threads() {
+        let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+        store
+            .upsert_thread(&mk_thread("t1", "Dự Án Alpha", ThreadKind::Group))
+            .unwrap();
+        store
+            .upsert_thread(&mk_thread("t2", "Kế Toán", ThreadKind::Direct))
+            .unwrap();
+
+        store
+            .upsert_message(&mk_msg(
+                "t1",
+                "m1",
+                "u_an",
+                "Nguyễn An",
+                "chat.photo",
+                "Ảnh công trường",
+                1000,
+                Some("https://b-f1-zpg-r.zdn.vn/a.jpg"),
+                Some("cong-truong.jpg"),
+            ))
+            .unwrap();
+        store
+            .upsert_message(&mk_msg(
+                "t1",
+                "m2",
+                "u_binh",
+                "Trần Bình",
+                "share.file",
+                "[Tập tin]",
+                2000,
+                Some("https://b-f1-zpg-r.zdn.vn/b.pdf"),
+                Some("Báo Cáo Tháng 12.pdf"),
+            ))
+            .unwrap();
+        store
+            .upsert_message(&mk_msg(
+                "t2",
+                "m3",
+                "u_an",
+                "Nguyễn An",
+                "share.file",
+                "[Tập tin]",
+                3000,
+                Some("https://b-f1-zpg-r.zdn.vn/c.zip"),
+                Some("source-backup.zip"),
+            ))
+            .unwrap();
+        store
+            .upsert_message(&mk_msg(
+                "t2",
+                "m4",
+                "u_binh",
+                "Trần Bình",
+                "chat.text",
+                "Xem tài liệu tại https://docs.example.com/spec nhé",
+                4000,
+                None,
+                None,
+            ))
+            .unwrap();
+
+        store
+            .upsert_media_object(&mk_obj(
+                "s1",
+                "image",
+                "image/jpeg",
+                1_500_000,
+                Some("blobs/s1.bin"),
+                0,
+                None,
+                None,
+            ))
+            .unwrap();
+        store
+            .upsert_media_object(&mk_obj(
+                "s2",
+                "file",
+                "application/pdf",
+                6_000_000,
+                None,
+                0,
+                None,
+                Some("gd_s2"),
+            ))
+            .unwrap();
+        store
+            .upsert_media_object(&mk_obj(
+                "s3",
+                "file",
+                "application/zip",
+                25_000_000,
+                Some("blobs/s3.bin"),
+                1,
+                None,
+                None,
+            ))
+            .unwrap();
+
+        link_msg(&store, "t1", "m1", "s1", Some("cong-truong.jpg"));
+        link_msg(&store, "t1", "m2", "s2", Some("Báo Cáo Tháng 12.pdf"));
+        link_msg(&store, "t2", "m3", "s3", Some("source-backup.zip"));
+
+        // Subcategory doc + Vietnamese accent-insensitive search
+        let docs = store
+            .query_media_hub(&MediaHubQueryDto {
+                category: Some("doc".into()),
+                query: Some("bao cao".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(docs.items.len(), 1);
+        assert_eq!(docs.items[0].msg_id, "m2");
+        assert!(docs.items[0].cloud_synced);
+        assert!(!docs.items[0].local_cached);
+        assert_eq!(docs.items[0].size_bytes, 6_000_000);
+        assert_eq!(docs.total_local_bytes_in_page, 0);
+
+        // Archive + local_only + min_size >= 20MB
+        let archives = store
+            .query_media_hub(&MediaHubQueryDto {
+                category: Some("archive".into()),
+                local_only: Some(true),
+                min_size_bytes: Some(20_000_000),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(archives.items.len(), 1);
+        assert_eq!(archives.items[0].msg_id, "m3");
+        assert!(archives.items[0].is_pinned_media);
+        assert_eq!(archives.total_local_bytes_in_page, 25_000_000);
+
+        // Link category
+        let links = store
+            .query_media_hub(&MediaHubQueryDto {
+                category: Some("link".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(links.items.len(), 1);
+        assert_eq!(links.items[0].msg_id, "m4");
+
+        // Keyset pagination across all items (limit 2 -> page1 [m4, m3], page2 [m2, m1])
+        let p1 = store
+            .query_media_hub(&MediaHubQueryDto {
+                limit: Some(2),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(p1.items.len(), 2);
+        assert!(p1.has_more);
+        assert_eq!(p1.items[0].msg_id, "m4");
+        assert_eq!(p1.items[1].msg_id, "m3");
+
+        let p2 = store
+            .query_media_hub(&MediaHubQueryDto {
+                limit: Some(2),
+                before_ts: p1.next_before_ts,
+                before_msg_id: p1.next_before_msg_id.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(p2.items.len(), 2);
+        assert!(!p2.has_more);
+        assert_eq!(p2.items[0].msg_id, "m2");
+        assert_eq!(p2.items[1].msg_id, "m1");
+
+        // Sender filter + sender list
+        let senders = store.list_media_hub_senders(None, None).unwrap();
+        assert_eq!(senders.len(), 2);
+        assert_eq!(senders[0].count, 2);
+        assert_eq!(senders[1].count, 2);
+
+        let only_an = store
+            .query_media_hub(&MediaHubQueryDto {
+                sender_id: Some("u_an".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(only_an.items.len(), 2);
+        assert!(only_an.items.iter().all(|it| it.sender_id == "u_an"));
+    }
 }

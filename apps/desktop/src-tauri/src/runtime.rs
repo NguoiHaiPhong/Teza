@@ -166,6 +166,14 @@ impl AccountRuntime {
             .unwrap_or_else(|e| e.into_inner());
         *guard = Some((epoch, std::time::Instant::now()));
     }
+
+    pub fn clear_preload_convers_slot(&self) {
+        let mut guard = self
+            .preload_convers_last_run
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
 }
 
 pub type PendingOwnReactionEntry = (String, String, String, bool, std::time::Instant);
@@ -1572,7 +1580,7 @@ pub(crate) async fn restart_ws_worker(
         };
         let ws_imei = sess_clone.imei.clone();
         let (mut rx, cmd_tx) =
-            socket::spawn_with_cursors_and_commands(sess_clone.clone_shallow(), initial_cursors);
+            socket::spawn_with_session_and_cursors(sess_arc_for_ws.clone(), initial_cursors);
         if let Some(st) = app.try_state::<AppState>() {
             *st.account.ws_cmd_tx.lock().await = Some(cmd_tx);
         }
@@ -1594,15 +1602,53 @@ pub(crate) async fn restart_ws_worker(
             Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
         let mut cleared_up_to_msg_id: std::collections::HashMap<String, i64> =
             std::collections::HashMap::new();
+        let mut saw_reconnect = false;
 
         while let Some(sig) = rx.recv().await {
             match sig {
                 WsSignal::Status(status) => {
                     let _ = app.emit("core://connection-status", status);
+                    if status == socket::WsStatus::Reconnecting {
+                        saw_reconnect = true;
+                    } else if status == socket::WsStatus::Connected && saw_reconnect {
+                        saw_reconnect = false;
+                        // Rust-side reconnect catch-up works even when WebView is minimized to tray.
+                        let app_bg = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(st) = app_bg.try_state::<AppState>() {
+                                if st.account.try_claim_preload_convers_slot(
+                                    std::time::Duration::from_secs(15),
+                                ) {
+                                    if let Err(e) =
+                                        crate::commands::sync::execute_preload_convers(&app_bg, &st)
+                                            .await
+                                    {
+                                        st.account.clear_preload_convers_slot();
+                                        eprintln!(
+                                            "[teza][ws-reconnect] preloadconvers catch-up error: {e}"
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    }
                 }
                 WsSignal::QueueCursor { queue_key, cursor } => {
                     let store = store_arc.lock().await;
                     let _ = store.save_ws_queue_cursor(&queue_key, &cursor);
+                }
+                WsSignal::QueueOverflow => {
+                    eprintln!("[teza][ws] queue overflow (evict=1) detected — scheduling HTTP catch-up");
+                    let app_bg = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(st) = app_bg.try_state::<AppState>() {
+                            if let Err(e) =
+                                crate::commands::sync::execute_preload_convers(&app_bg, &st).await
+                            {
+                                eprintln!("[teza][ws-overflow] preloadconvers error: {e}");
+                            }
+                        }
+                    });
                 }
                 WsSignal::ResetQueueCursors => {
                     let store = store_arc.lock().await;

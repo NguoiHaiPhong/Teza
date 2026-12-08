@@ -8,6 +8,7 @@ import {
   Bot,
   CalendarClock,
   FolderKanban,
+  HardDrive,
   Languages,
   Lock,
   LogOut,
@@ -53,6 +54,7 @@ export interface NavDrawerProps {
   attentionScheduleCount?: number;
   onOpenMyProfile: () => void;
   onOpenSavedMessages: () => void;
+  onOpenMediaHub?: () => void;
   onOpenContacts?: () => void;
   onOpenAiChat?: () => void;
   onOpenScheduledMessages?: () => void;
@@ -87,6 +89,7 @@ export function NavDrawer({
   attentionScheduleCount = 0,
   onOpenMyProfile,
   onOpenSavedMessages,
+  onOpenMediaHub,
   onOpenContacts,
   onOpenAiChat,
   onOpenScheduledMessages,
@@ -292,6 +295,20 @@ export function NavDrawer({
             <Bookmark className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
             <span>{t("savedMessages")}</span>
           </button>
+
+          {onOpenMediaHub && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenMediaHub();
+                onClose();
+              }}
+              className="hover-menu flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left font-medium transition"
+            >
+              <HardDrive className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              <span>{t("navMediaHubMenu")}</span>
+            </button>
+          )}
 
           {onOpenContacts && (
             <button

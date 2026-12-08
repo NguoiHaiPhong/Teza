@@ -35,7 +35,7 @@ use crate::store::{
 };
 
 const DEFAULT_QUOTA_MB: u64 = 1024;
-const DOWNLOAD_CONCURRENCY_LIMIT: usize = 4;
+const DOWNLOAD_CONCURRENCY_LIMIT: usize = 8;
 const TOUCH_FLUSH_THRESHOLD: usize = 32;
 const IO_BUF_LEN: usize = 64 * 1024;
 const MIME_PROBE_WINDOW_BYTES: usize = 64 * 1024;
@@ -1429,7 +1429,8 @@ impl PartDownloadCheckpoint {
         self.etag
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            // RFC 9110 §13.1.5 forbids weak ETags (`W/"..."`) in `If-Range` headers.
+            .filter(|s| !s.is_empty() && !s.starts_with("W/") && !s.starts_with("w/"))
             .or_else(|| {
                 self.last_modified
                     .as_deref()
