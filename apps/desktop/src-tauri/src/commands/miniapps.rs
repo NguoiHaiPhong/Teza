@@ -4383,8 +4383,10 @@ async fn post_and_pin_zalo_approval(
     let sent = messaging::send_text(&sess_snapshot, group_id, ThreadKind::Group, &msg_text)
         .await
         .map_err(|e| e.to_string())?;
-    let saved = persist_and_emit_sent_message(app, state, sent).await?;
-    let _ = threads::pin_group_message(&sess_snapshot, group_id, &saved).await;
+    let _saved = persist_and_emit_sent_message(app, state, sent).await?;
+    // Do NOT auto-pin `[TezaApp-Approve|...]` onto Zalo's 3-slot native group pin bar:
+    // Teza already hydrates approval records directly from group message history, so we
+    // leave all native Zalo pin slots untouched for users' pinned messages.
     Ok(())
 }
 

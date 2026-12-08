@@ -7742,8 +7742,8 @@ async fn tool_miniapp_submit_to_group(
             {
                 let mut store = ctx.deps.store.lock().await;
                 let _ = store.upsert_message(&sent_msg);
-                drop(store);
-                let _ = threads::pin_group_message(&sess_snapshot, &group_id, &sent_msg).await;
+                // Keep Zalo's 3 native group pin slots free for users' real pinned messages;
+                // Teza hydrates `[TezaApp-Approve|...]` directly from group history.
             }
         }
     }

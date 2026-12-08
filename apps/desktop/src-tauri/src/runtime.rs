@@ -1105,6 +1105,7 @@ pub(crate) fn apply_ws_deleted_action(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WsThreadSyncOutcome {
     pub social_events: Vec<SocialWsEventDto>,
+    pub board_updated_events: Vec<zalo_core::chat::BoardUpdatedDto>,
     pub alias_updates: Vec<(String, String)>,
     pub threads_touched: bool,
     pub resync_archived: bool,
@@ -1252,6 +1253,22 @@ pub(crate) fn apply_ws_thread_sync_action(
         let group_avatar = pick_str(payload, &["fullAvt", "avt", "avatar"])
             .map(|u| normalize_avatar_url(&u))
             .unwrap_or_default();
+        let is_topic_pin_sync = matches!(
+            k,
+            "group_new_pin_topic"
+                | "group_unpin_topic"
+                | "group_update_topic"
+                | "group_remove_topic"
+        );
+        let topic_id = if is_topic_pin_sync {
+            payload
+                .get("topic")
+                .or_else(|| payload.get("groupTopic"))
+                .and_then(|t| pick_str(t, &["topicId", "id"]))
+                .or_else(|| pick_str(payload, &["topicId"]))
+        } else {
+            None
+        };
         for tid in thread_ids {
             let resolved = resolve_stored_thread_id(store, tid);
             if resolved.is_empty() {
@@ -1259,6 +1276,15 @@ pub(crate) fn apply_ws_thread_sync_action(
             }
             if !group_name.is_empty() || !group_avatar.is_empty() {
                 let _ = store.upsert_thread_profile_meta(&resolved, &group_name, &group_avatar);
+            }
+            if is_topic_pin_sync {
+                out.board_updated_events
+                    .push(zalo_core::chat::BoardUpdatedDto {
+                        thread_id: resolved.clone(),
+                        kind: "pin".to_string(),
+                        action: k.to_string(),
+                        topic_id: topic_id.clone(),
+                    });
             }
             out.social_events.push(SocialWsEventDto {
                 kind: "group_updated".to_string(),
@@ -2295,6 +2321,9 @@ pub(crate) async fn restart_ws_worker(
                                     }
                                     if !res.social_events.is_empty() {
                                         social_events.extend(res.social_events);
+                                    }
+                                    if !res.board_updated_events.is_empty() {
+                                        board_updated_events.extend(res.board_updated_events);
                                     }
                                     if !res.alias_updates.is_empty() {
                                         alias_cache_updates.extend(res.alias_updates);

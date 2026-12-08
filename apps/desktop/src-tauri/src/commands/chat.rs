@@ -3555,18 +3555,41 @@ pub(crate) async fn messages_list_pinned(
             None
         }
     };
+    let mut fallback_remote_pins: Vec<MessageDto> = Vec::new();
     if let Some(sess) = sess_snapshot {
-        if let Ok(remote_pins) =
-            threads::fetch_pinned_messages(&sess, &thread_id, kind, &known_titles).await
+        if let Ok((remote_pins, authoritative)) =
+            threads::fetch_pinned_messages_sync(&sess, &thread_id, kind, &known_titles).await
         {
-            if !remote_pins.is_empty() {
+            if !remote_pins.is_empty() || authoritative {
                 let mut store = state.store.lock().await;
+                let mut active_pinned_ids = std::collections::HashSet::<String>::new();
                 for mut pm in remote_pins {
-                    if store.get_message(&thread_id, &pm.msg_id).ok().flatten().is_some() {
-                        let _ = store.set_message_pinned(&thread_id, &pm.msg_id, true);
+                    if let Ok(Some(existing)) =
+                        store.get_message_by_ids(&thread_id, &pm.msg_id, pm.cli_msg_id.as_deref())
+                    {
+                        if existing.thread_id == thread_id {
+                            let _ = store.set_message_pinned(&thread_id, &existing.msg_id, true);
+                            active_pinned_ids.insert(existing.msg_id);
+                        } else if !pm.text.is_empty() || pm.attachment_url.is_some() {
+                            pm.is_pinned = true;
+                            let _ = upsert_incoming_message(&mut store, &mut pm);
+                            active_pinned_ids.insert(pm.msg_id.clone());
+                            fallback_remote_pins.push(pm);
+                        }
                     } else if !pm.text.is_empty() || pm.attachment_url.is_some() {
                         pm.is_pinned = true;
                         let _ = upsert_incoming_message(&mut store, &mut pm);
+                        active_pinned_ids.insert(pm.msg_id.clone());
+                        fallback_remote_pins.push(pm);
+                    }
+                }
+                if authoritative {
+                    if let Ok(local_pinned) = store.list_pinned_messages(&thread_id, 50) {
+                        for local in local_pinned {
+                            if !active_pinned_ids.contains(&local.msg_id) {
+                                let _ = store.set_message_pinned(&thread_id, &local.msg_id, false);
+                            }
+                        }
                     }
                 }
             }
@@ -3574,9 +3597,30 @@ pub(crate) async fn messages_list_pinned(
     }
     let tid = thread_id.clone();
     tokio::task::spawn_blocking(move || {
-        reader
+        let mut list = reader
             .list_pinned_messages(&tid, 50)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if !fallback_remote_pins.is_empty() {
+            let mut present: std::collections::HashSet<String> =
+                list.iter().map(|m| m.msg_id.clone()).collect();
+            for pm in fallback_remote_pins {
+                if present.contains(&pm.msg_id) {
+                    continue;
+                }
+                // Respect local recall/delete if row exists in SQLite; otherwise still display
+                // the active Zalo pinned banner even when older than local clear-history watermark.
+                let is_recalled_locally = reader
+                    .get_message(&tid, &pm.msg_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| m.is_recalled);
+                if !is_recalled_locally && present.insert(pm.msg_id.clone()) {
+                    list.push(pm);
+                }
+            }
+            list.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.msg_id.cmp(&b.msg_id)));
+        }
+        Ok(list)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -4859,13 +4903,36 @@ pub(crate) async fn message_toggle_pin(
             .ok_or_else(|| "Không tìm thấy tin nhắn để ghim".to_string())?;
         (updated, kind)
     };
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        if sess.is_authenticated() {
+            Some(sess.clone_shallow())
+        } else {
+            None
+        }
+    };
+    if let Some(sess) = sess_snapshot {
+        if let Err(e) = threads::sync_pin_message(&sess, &thread_id, kind, &updated, pinned).await {
+            if let Some(code) = expired_code(&e) {
+                let reason = format!(
+                    "Phiên đăng nhập đã hết hạn (mã {code}). Vui lòng quét lại mã QR."
+                );
+                clear_expired_session(
+                    &app,
+                    &state.session,
+                    Some(&state.ws_task),
+                    &state.paths,
+                    reason,
+                    true,
+                )
+                .await;
+            } else {
+                eprintln!("[teza][pin] sync_pin_message failed (pinned={pinned}): {e}");
+            }
+        }
+    }
     let _ = app.emit("core://message-updated", &updated);
     state.gdrive.notify_sync();
-    let tid = thread_id.clone();
-    let msg_clone = updated.clone();
-    spawn_best_effort_thread_sync(app, &state, move |sess| async move {
-        threads::sync_pin_message(&sess, &tid, kind, &msg_clone, pinned).await
-    });
     Ok(updated)
 }
 

@@ -4395,6 +4395,116 @@ pub fn parse_phone_profile_response(
     })
 }
 
+fn pick_non_zero_str(v: &Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(raw) = v.get(*k) {
+            let s = match raw {
+                Value::String(s) => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            if !s.is_empty() && s != "0" {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn extract_explicit_pin_flag(node: &Value, outer: &Value) -> Option<bool> {
+    for target in [node, outer] {
+        for key in ["isPin", "is_pin", "isPinned", "is_pinned", "needPin"] {
+            if let Some(v) = target.get(key) {
+                if let Some(b) = value_as_bool(v) {
+                    return Some(b);
+                }
+            }
+        }
+        if let Some(pin_act) = target.get("pinAct").and_then(value_as_i64) {
+            if pin_act == 1 {
+                return Some(true);
+            }
+            if pin_act == 2 {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+fn pinned_fallback_label_for_msg_type(msg_type: &str) -> Option<&'static str> {
+    match msg_type.trim().to_ascii_lowercase().as_str() {
+        "chat.photo" | "photo" | "2" => Some("[Hình ảnh]"),
+        "chat.video.msg" | "video" | "44" => Some("[Video]"),
+        "share.file" | "file" | "46" => Some("[Tệp đính kèm]"),
+        "chat.voice" | "voice" | "3" | "31" => Some("[Tin nhắn thoại]"),
+        "chat.sticker" | "sticker" | "36" => Some("[Sticker]"),
+        "chat.gif" | "gif" => Some("[GIF]"),
+        "chat.link" | "link" | "38" => Some("[Liên kết]"),
+        "chat.location" | "chat.location.new" | "location" => Some("[Vị trí]"),
+        "chat.recommended" | "chat.ecard" | "chat.card" => Some("[Danh thiếp]"),
+        "chat.poll" => Some("[Bình chọn]"),
+        _ => None,
+    }
+}
+
+fn collect_pinned_board_raw_items(container: &Value, raw_items: &mut Vec<Value>, depth: u8) {
+    if let Some(arr) = container.as_array() {
+        raw_items.extend(arr.iter().cloned());
+        return;
+    }
+    if !container.is_object() {
+        return;
+    }
+    for key in [
+        "items",
+        "list",
+        "msgs",
+        "boardItems",
+        "topics",
+        "topic",
+        "pinTopics",
+        "pinTopic",
+        "pinnedMsgs",
+        "pinnedMsg",
+        "data",
+    ] {
+        if let Some(raw_node) = container.get(key) {
+            let unwrapped = unwrap_json_field(raw_node);
+            let node = unwrapped.as_ref().unwrap_or(raw_node);
+            if let Some(arr) = node.as_array() {
+                raw_items.extend(arr.iter().cloned());
+            } else if node.is_object() {
+                raw_items.push(node.clone());
+            }
+        }
+    }
+    if depth == 0 {
+        for nested_key in ["extraInfo", "pinInfo", "boardInfo"] {
+            if let Some(nested_raw) = container.get(nested_key) {
+                if let Some(nested) = unwrap_json_field(nested_raw) {
+                    collect_pinned_board_raw_items(&nested, raw_items, 1);
+                }
+            }
+        }
+    }
+}
+
+fn count_raw_board_list_items(resp: &Value) -> usize {
+    let Some(data_node) = unwrap_history_data_node(resp) else {
+        return 0;
+    };
+    if let Some(arr) = data_node.as_array() {
+        return arr.len();
+    }
+    for key in ["items", "list", "boardItems", "data"] {
+        if let Some(arr) = data_node.get(key).and_then(Value::as_array) {
+            return arr.len();
+        }
+    }
+    0
+}
+
 pub fn parse_pinned_board_response(
     resp: &Value,
     thread_id: &str,
@@ -4407,67 +4517,137 @@ pub fn parse_pinned_board_response(
         return Vec::new();
     };
     let mut raw_items: Vec<Value> = Vec::new();
-    if let Some(arr) = data_node.as_array() {
-        raw_items.extend(arr.iter().cloned());
-    } else {
-        for key in ["items", "list", "msgs", "boardItems", "topics", "topic"] {
-            if let Some(node) = data_node.get(key) {
-                if let Some(arr) = node.as_array() {
-                    raw_items.extend(arr.iter().cloned());
-                } else if node.is_object() {
-                    raw_items.push(node.clone());
-                }
-            }
-        }
-    }
+    collect_pinned_board_raw_items(&data_node, &mut raw_items, 0);
     let mut out: Vec<MessageDto> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for item in raw_items {
+        let entry_board_type = item
+            .get("boardType")
+            .or_else(|| item.get("board_type"))
+            .and_then(value_as_i64);
+        let inner_owned = item
+            .get("data")
+            .or_else(|| item.get("groupTopic"))
+            .or_else(|| item.get("topic"))
+            .and_then(unwrap_json_field);
+        let node = inner_owned
+            .as_ref()
+            .filter(|v| v.is_object())
+            .unwrap_or(&item);
+
+        if node
+            .get("isDeleted")
+            .or_else(|| node.get("deleted"))
+            .or_else(|| item.get("isDeleted"))
+            .and_then(value_as_bool)
+            == Some(true)
+        {
+            continue;
+        }
+
+        let topic_type = node
+            .get("type")
+            .or_else(|| node.get("topicType"))
+            .or_else(|| node.get("topic_type"))
+            .and_then(value_as_i64);
+        let explicit_is_pin = extract_explicit_pin_flag(node, &item);
+        if explicit_is_pin == Some(false) {
+            continue;
+        }
+        let is_pin_type = entry_board_type == Some(2) || topic_type == Some(2);
+        let is_non_pin_board_item = is_group
+            && !is_pin_type
+            && (matches!(entry_board_type, Some(1 | 3))
+                || matches!(topic_type, Some(0 | 1 | 3))
+                || node.get("poll_id").is_some()
+                || node.get("pollId").is_some()
+                || node.get("question").is_some());
+        if is_non_pin_board_item && explicit_is_pin != Some(true) {
+            continue;
+        }
+
         let mut parsed_msg: Option<MessageDto> = None;
-        if let Some(inner) = item.get("msg").or_else(|| item.get("message")).filter(|v| v.is_object()) {
+        if let Some(inner) = node
+            .get("msg")
+            .or_else(|| node.get("message"))
+            .or_else(|| item.get("msg"))
+            .or_else(|| item.get("message"))
+            .filter(|v| v.is_object())
+        {
             parsed_msg = parse_chat_message(inner, Some(thread_id), self_uid, send2me, is_group);
         }
         if parsed_msg.is_none()
-            && item.get("content").is_some()
-            && (item.get("msgId").is_some() || item.get("cliMsgId").is_some())
+            && node.get("content").is_some()
+            && (node.get("msgId").is_some() || node.get("cliMsgId").is_some())
         {
-            parsed_msg = parse_chat_message(&item, Some(thread_id), self_uid, send2me, is_group);
+            parsed_msg = parse_chat_message(node, Some(thread_id), self_uid, send2me, is_group);
         }
         let mut dto = if let Some(mut m) = parsed_msg {
             m.is_pinned = true;
             m
         } else {
-            let params_obj = match item.get("params") {
-                Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
-                Some(v) if v.is_object() => v.clone(),
-                _ => Value::Null,
-            };
-            let msg_id = pick_str(
+            let params_obj = node
+                .get("params")
+                .or_else(|| item.get("params"))
+                .and_then(unwrap_json_field)
+                .filter(|v| v.is_object())
+                .unwrap_or(Value::Null);
+            let msg_id = pick_non_zero_str(
                 &params_obj,
                 &[
-                    "msgId",
-                    "globalMsgId",
                     "global_msg_id",
-                    "cliMsgId",
-                    "clientMsgId",
+                    "globalMsgId",
+                    "msgId",
                     "client_msg_id",
+                    "clientMsgId",
+                    "cliMsgId",
                     "id",
                 ],
             )
             .or_else(|| {
-                pick_str(
+                pick_non_zero_str(
+                    node,
+                    &[
+                        "global_msg_id",
+                        "globalMsgId",
+                        "msgId",
+                        "client_msg_id",
+                        "clientMsgId",
+                        "cliMsgId",
+                        "topicId",
+                        "id",
+                    ],
+                )
+            })
+            .or_else(|| {
+                pick_non_zero_str(
                     &item,
-                    &["msgId", "globalMsgId", "global_msg_id", "cliMsgId", "id", "topicId"],
+                    &[
+                        "global_msg_id",
+                        "globalMsgId",
+                        "msgId",
+                        "cliMsgId",
+                        "topicId",
+                        "id",
+                    ],
                 )
             })
             .unwrap_or_default();
             if msg_id.is_empty() {
                 continue;
             }
-            let sender_id = pick_str(&params_obj, &["senderUid", "uidFrom", "creatorId"])
+            let raw_sender_id = pick_str(&params_obj, &["senderUid", "uidFrom", "creatorId"])
+                .or_else(|| {
+                    pick_str(
+                        node,
+                        &["creatorId", "uidFrom", "senderId", "senderUid", "creator"],
+                    )
+                })
                 .or_else(|| pick_str(&item, &["creatorId", "uidFrom", "senderId", "senderUid"]))
                 .unwrap_or_default();
+            let sender_id = clean_uid(&raw_sender_id);
             let mut sender_name = pick_str(&params_obj, &["senderName", "dName"])
+                .or_else(|| pick_str(node, &["creatorName", "dName", "senderName"]))
                 .or_else(|| pick_str(&item, &["creatorName", "dName", "senderName"]))
                 .unwrap_or_default();
             if sender_name.is_empty() && !sender_id.is_empty() {
@@ -4477,13 +4657,37 @@ pub fn parse_pinned_board_response(
                     sender_name = name.clone();
                 }
             }
-            let text = pick_str(
+            let mut text = pick_str(
                 &params_obj,
-                &["title", "message", "msg", "text", "content", "description"],
+                &[
+                    "title",
+                    "linkTitle",
+                    "linkCaption",
+                    "message",
+                    "msg",
+                    "text",
+                    "content",
+                    "description",
+                    "question",
+                ],
             )
+            .or_else(|| {
+                pick_str(
+                    node,
+                    &[
+                        "title",
+                        "question",
+                        "content",
+                        "text",
+                        "message",
+                        "description",
+                    ],
+                )
+            })
             .or_else(|| pick_str(&item, &["title", "content", "text", "message", "description"]))
             .unwrap_or_default();
             let msg_type = pick_str(&params_obj, &["msgType", "msg_type"])
+                .or_else(|| pick_str(node, &["msgType", "msg_type"]))
                 .or_else(|| pick_str(&item, &["msgType", "msg_type"]))
                 .unwrap_or_else(|| "chat.text".to_string());
             let is_link_or_card = matches!(
@@ -4497,25 +4701,49 @@ pub fn parse_pinned_board_response(
             );
             let attachment_url = if is_link_or_card {
                 pick_str(&params_obj, &["thumb", "thumbUrl"])
+                    .or_else(|| pick_str(node, &["thumb", "thumbUrl"]))
                     .or_else(|| pick_str(&item, &["thumb", "thumbUrl"]))
                     .and_then(|u| crate::session::normalize_allowed_media_url(&u).ok())
                     .map(|u| u.to_string())
             } else {
                 pick_str(&params_obj, &["oriUrl", "hdUrl", "fileUrl", "href", "url", "thumb"])
                     .or_else(|| {
+                        pick_str(node, &["oriUrl", "hdUrl", "fileUrl", "href", "url", "thumb"])
+                    })
+                    .or_else(|| {
                         pick_str(&item, &["oriUrl", "hdUrl", "fileUrl", "href", "url", "thumb"])
                     })
                     .map(|u| normalize_media_url(&u))
                     .filter(|u| !u.is_empty())
             };
-            let attachment_name = pick_str(&params_obj, &["fileName", "title"])
-                .filter(|_| attachment_url.is_some());
+            let thumb_url = pick_str(&params_obj, &["thumb", "thumbUrl"])
+                .or_else(|| pick_str(node, &["thumb", "thumbUrl"]))
+                .map(|u| normalize_media_url(&u))
+                .filter(|u| !u.is_empty());
+            let explicit_file_name = pick_str(&params_obj, &["fileName"])
+                .or_else(|| pick_str(node, &["fileName"]));
+            let attachment_name = explicit_file_name
+                .clone()
+                .or_else(|| pick_str(&params_obj, &["title"]).filter(|_| attachment_url.is_some()));
+            if text.is_empty() {
+                if let Some(fname) = explicit_file_name {
+                    text = fname;
+                } else if let Some(label) = pinned_fallback_label_for_msg_type(&msg_type) {
+                    text = label.to_string();
+                }
+            }
             if text.is_empty() && attachment_url.is_none() {
                 continue;
             }
             let raw_ts = params_obj
                 .get("ts")
                 .or_else(|| params_obj.get("createTime"))
+                .or_else(|| node.get("createTime"))
+                .or_else(|| node.get("create_time"))
+                .or_else(|| node.get("editTime"))
+                .or_else(|| node.get("edit_time"))
+                .or_else(|| node.get("ts"))
+                .or_else(|| node.get("time"))
                 .or_else(|| item.get("createTime"))
                 .or_else(|| item.get("editTime"))
                 .or_else(|| item.get("ts"))
@@ -4524,9 +4752,14 @@ pub fn parse_pinned_board_response(
                 .unwrap_or(0);
             let ts = normalize_ts_ms(raw_ts);
             let is_outgoing = !self_uid.is_empty() && sender_id == self_uid;
-            let cli_msg_id = pick_str(&params_obj, &["cliMsgId", "clientMsgId", "client_msg_id"])
-                .or_else(|| pick_str(&item, &["cliMsgId", "clientMsgId", "client_msg_id"]))
-                .filter(|s| s != "0");
+            let cli_msg_id =
+                pick_non_zero_str(&params_obj, &["client_msg_id", "clientMsgId", "cliMsgId"])
+                    .or_else(|| {
+                        pick_non_zero_str(node, &["client_msg_id", "clientMsgId", "cliMsgId"])
+                    })
+                    .or_else(|| {
+                        pick_non_zero_str(&item, &["client_msg_id", "clientMsgId", "cliMsgId"])
+                    });
             MessageDto {
                 msg_id,
                 cli_msg_id,
@@ -4543,6 +4776,7 @@ pub fn parse_pinned_board_response(
                 reactions: Vec::new(),
                 attachment_url,
                 attachment_name,
+                thumb_url,
                 ..Default::default()
             }
         };
@@ -6017,10 +6251,10 @@ pub async fn find_user_by_phone_with_country(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Không tìm thấy người dùng với số điện thoại này")))
 }
 
-fn build_board_list_body(clean_gid: &str, imei: &str) -> Value {
+fn build_board_list_body_with_type(clean_gid: &str, board_type: i32, imei: &str) -> Value {
     obj(&[
         ("group_id", json!(clean_gid)),
-        ("board_type", json!(0)),
+        ("board_type", json!(board_type)),
         ("page", json!(1)),
         ("count", json!(20)),
         ("last_id", json!(0)),
@@ -6029,14 +6263,32 @@ fn build_board_list_body(clean_gid: &str, imei: &str) -> Value {
     ])
 }
 
-pub async fn fetch_pinned_messages(
+fn build_board_list_body(clean_gid: &str, imei: &str) -> Value {
+    build_board_list_body_with_type(clean_gid, 0, imei)
+}
+
+fn merge_unique_pinned_messages(
+    dest: &mut Vec<MessageDto>,
+    seen: &mut std::collections::HashSet<String>,
+    incoming: Vec<MessageDto>,
+) {
+    for pm in incoming {
+        if seen.insert(pm.msg_id.clone()) {
+            dest.push(pm);
+        }
+    }
+}
+
+/// Fetch pinned messages from Zalo along with whether the server returned an authoritative
+/// (`error_code == 0`) response that callers can use to unpin stale local pins.
+pub async fn fetch_pinned_messages_sync(
     session: &Session,
     thread_id: &str,
     kind: ThreadKind,
     friend_names: &HashMap<String, String>,
-) -> Result<Vec<MessageDto>> {
+) -> Result<(Vec<MessageDto>, bool)> {
     if !session.is_authenticated() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let my_uid = session.profile.uid.as_str();
     let send2me = session.profile.send2me_id.as_str();
@@ -6044,8 +6296,13 @@ pub async fn fetch_pinned_messages(
 
     if kind == ThreadKind::Group {
         let hosts = group_board_service_hosts(session);
-        let body = build_board_list_body(clean, &session.imei);
-        if let Ok(params) = session.encoded_params(&body) {
+        let mut merged: Vec<MessageDto> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut authoritative = false;
+        let mut first_page_raw_count = 0usize;
+
+        let body_all = build_board_list_body(clean, &session.imei);
+        if let Ok(params) = session.encoded_params(&body_all) {
             for host in &hosts {
                 let url = format!(
                     "{}/api/board/list?{}&params={params}",
@@ -6056,6 +6313,8 @@ pub async fn fetch_pinned_messages(
                     let resp =
                         unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
                     ensure_not_expired(&resp)?;
+                    let ok_code = resp.get("error_code").and_then(value_as_i64) == Some(0);
+                    let raw_count = count_raw_board_list_items(&resp);
                     let parsed = parse_pinned_board_response(
                         &resp,
                         thread_id,
@@ -6064,32 +6323,77 @@ pub async fn fetch_pinned_messages(
                         true,
                         friend_names,
                     );
-                    if !parsed.is_empty() {
-                        return Ok(parsed);
-                    }
-                    if resp.get("error_code").and_then(value_as_i64) == Some(0) {
+                    if !parsed.is_empty() || ok_code {
+                        if ok_code {
+                            authoritative = true;
+                        }
+                        first_page_raw_count = raw_count;
+                        merge_unique_pinned_messages(&mut merged, &mut seen, parsed);
                         break;
                     }
                 }
             }
         }
-        if let Ok((info_map, _)) = fetch_group_profiles(session, &[clean.to_string()]).await {
-            if let Some(info) = info_map.get(clean).or_else(|| info_map.get(thread_id)) {
-                let wrapped = json!({ "data": info });
-                let parsed = parse_pinned_board_response(
-                    &wrapped,
-                    thread_id,
-                    my_uid,
-                    send2me,
-                    true,
-                    friend_names,
-                );
-                if !parsed.is_empty() {
-                    return Ok(parsed);
+
+        // If `board_type: 0` returned no pins or hit a full 20-item page (e.g. many notes/reminders
+        // pushing older pinned messages off page 1), also query `board_type: 2` (pinned topics).
+        if merged.is_empty() || first_page_raw_count >= 20 {
+            let body_pins = build_board_list_body_with_type(clean, 2, &session.imei);
+            if let Ok(params) = session.encoded_params(&body_pins) {
+                for host in &hosts {
+                    let url = format!(
+                        "{}/api/board/list?{}&params={params}",
+                        host.trim_end_matches('/'),
+                        session.common_params()
+                    );
+                    if let Ok(raw) = session.get_json(&url).await {
+                        let resp = unwrap_data_str(
+                            session.maybe_decrypt(raw, session.session_key_bytes()),
+                        );
+                        ensure_not_expired(&resp)?;
+                        let ok_code = resp.get("error_code").and_then(value_as_i64) == Some(0);
+                        let parsed = parse_pinned_board_response(
+                            &resp,
+                            thread_id,
+                            my_uid,
+                            send2me,
+                            true,
+                            friend_names,
+                        );
+                        if !parsed.is_empty() || ok_code {
+                            if ok_code {
+                                authoritative = true;
+                            }
+                            merge_unique_pinned_messages(&mut merged, &mut seen, parsed);
+                            break;
+                        }
+                    }
                 }
             }
         }
-        return Ok(Vec::new());
+
+        if merged.is_empty() {
+            if let Ok((info_map, _)) = fetch_group_profiles(session, &[clean.to_string()]).await {
+                if let Some(info) = info_map.get(clean).or_else(|| info_map.get(thread_id)) {
+                    let wrapped = json!({ "data": info });
+                    let parsed = parse_pinned_board_response(
+                        &wrapped,
+                        thread_id,
+                        my_uid,
+                        send2me,
+                        true,
+                        friend_names,
+                    );
+                    if !parsed.is_empty() {
+                        merge_unique_pinned_messages(&mut merged, &mut seen, parsed);
+                        authoritative = true;
+                    }
+                }
+            }
+        }
+
+        merged.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.msg_id.cmp(&b.msg_id)));
+        return Ok((merged, authoritative));
     }
 
     let conv_id = if kind == ThreadKind::Cloud || thread_id == send2me {
@@ -6098,12 +6402,9 @@ pub async fn fetch_pinned_messages(
         thread_id
     };
     if conv_id.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
-    let mut hosts = session.domains.candidates("friendboard");
-    if !hosts.iter().any(|h| h == crate::endpoints::FRIEND_BOARD) {
-        hosts.push(crate::endpoints::FRIEND_BOARD.to_string());
-    }
+    let hosts = friend_board_service_hosts(session);
     let body = obj(&[
         ("conversationId", json!(conv_id)),
         ("version", json!(0)),
@@ -6120,6 +6421,7 @@ pub async fn fetch_pinned_messages(
                 let resp =
                     unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
                 ensure_not_expired(&resp)?;
+                let ok_code = resp.get("error_code").and_then(value_as_i64) == Some(0);
                 let parsed = parse_pinned_board_response(
                     &resp,
                     thread_id,
@@ -6128,13 +6430,24 @@ pub async fn fetch_pinned_messages(
                     false,
                     friend_names,
                 );
-                if !parsed.is_empty() || resp.get("error_code").and_then(value_as_i64) == Some(0) {
-                    return Ok(parsed);
+                if !parsed.is_empty() || ok_code {
+                    return Ok((parsed, ok_code));
                 }
             }
         }
     }
-    Ok(Vec::new())
+    Ok((Vec::new(), false))
+}
+
+pub async fn fetch_pinned_messages(
+    session: &Session,
+    thread_id: &str,
+    kind: ThreadKind,
+    friend_names: &HashMap<String, String>,
+) -> Result<Vec<MessageDto>> {
+    fetch_pinned_messages_sync(session, thread_id, kind, friend_names)
+        .await
+        .map(|(pins, _)| pins)
 }
 
 pub fn parse_remote_labels_response(resp: &Value) -> Vec<ChatFolderDto> {
@@ -6594,12 +6907,20 @@ fn find_matching_board_topic(resp: &Value, msg_id: &str, cli_msg_id: Option<&str
         items.extend(arr.iter());
     }
     for entry in items {
-        let node = entry.get("data").unwrap_or(entry);
-        let params_obj = match node.get("params") {
-            Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
-            Some(v) if v.is_object() => v.clone(),
-            _ => Value::Null,
-        };
+        let inner_owned = entry
+            .get("data")
+            .or_else(|| entry.get("groupTopic"))
+            .or_else(|| entry.get("topic"))
+            .and_then(unwrap_json_field);
+        let node = inner_owned
+            .as_ref()
+            .filter(|v| v.is_object())
+            .unwrap_or(entry);
+        let params_obj = node
+            .get("params")
+            .and_then(unwrap_json_field)
+            .filter(|v| v.is_object())
+            .unwrap_or(Value::Null);
         let topic_id = pick_str(node, &["id", "topicId"])
             .or_else(|| pick_str(entry, &["id", "topicId"]));
         let topic_type = node
@@ -6607,10 +6928,10 @@ fn find_matching_board_topic(resp: &Value, msg_id: &str, cli_msg_id: Option<&str
             .or_else(|| entry.get("boardType"))
             .and_then(value_as_i64)
             .unwrap_or(2);
-        let cand_global = pick_str(&params_obj, &["global_msg_id", "globalMsgId", "msgId"])
-            .or_else(|| pick_str(node, &["global_msg_id", "globalMsgId", "msgId"]));
-        let cand_cli = pick_str(&params_obj, &["client_msg_id", "clientMsgId", "cliMsgId"])
-            .or_else(|| pick_str(node, &["client_msg_id", "clientMsgId", "cliMsgId"]));
+        let cand_global = pick_non_zero_str(&params_obj, &["global_msg_id", "globalMsgId", "msgId"])
+            .or_else(|| pick_non_zero_str(node, &["global_msg_id", "globalMsgId", "msgId"]));
+        let cand_cli = pick_non_zero_str(&params_obj, &["client_msg_id", "clientMsgId", "cliMsgId"])
+            .or_else(|| pick_non_zero_str(node, &["client_msg_id", "clientMsgId", "cliMsgId"]));
         let matches_global = cand_global.as_deref() == Some(msg_id);
         let matches_cli = cand_cli.as_deref() == Some(msg_id)
             || cli_msg_id.is_some_and(|c| cand_cli.as_deref() == Some(c) || cand_global.as_deref() == Some(c));
@@ -6665,31 +6986,37 @@ pub async fn unpin_group_message(
     }
     let clean = clean_group_id(group_id);
     let hosts = group_board_service_hosts(session);
-    let list_body = build_board_list_body(clean, &session.imei);
     let mut board_version = 0_i64;
     let mut matched_topic: Option<(String, i64)> = None;
-    if let Ok(params) = session.encoded_params(&list_body) {
-        for host in &hosts {
-            let url = format!(
-                "{}/api/board/list?{}&params={params}",
-                host.trim_end_matches('/'),
-                session.common_params()
-            );
-            if let Ok(raw) = session.get_json(&url).await {
-                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-                ensure_not_expired(&resp)?;
-                let (ver, found) = find_matching_board_topic(&resp, msg_id, cli_msg_id);
-                if ver > 0 {
-                    board_version = ver;
-                }
-                if found.is_some() {
-                    matched_topic = found;
-                    break;
-                }
-                if resp.get("error_code").and_then(value_as_i64) == Some(0) {
-                    break;
+    for board_type in [0_i32, 2_i32] {
+        let list_body = build_board_list_body_with_type(clean, board_type, &session.imei);
+        if let Ok(params) = session.encoded_params(&list_body) {
+            for host in &hosts {
+                let url = format!(
+                    "{}/api/board/list?{}&params={params}",
+                    host.trim_end_matches('/'),
+                    session.common_params()
+                );
+                if let Ok(raw) = session.get_json(&url).await {
+                    let resp =
+                        unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                    ensure_not_expired(&resp)?;
+                    let (ver, found) = find_matching_board_topic(&resp, msg_id, cli_msg_id);
+                    if ver > 0 {
+                        board_version = ver;
+                    }
+                    if found.is_some() {
+                        matched_topic = found;
+                        break;
+                    }
+                    if resp.get("error_code").and_then(value_as_i64) == Some(0) {
+                        break;
+                    }
                 }
             }
+        }
+        if matched_topic.is_some() {
+            break;
         }
     }
     let (topic_id, topic_type) = matched_topic.unwrap_or_else(|| (msg_id.to_string(), 2));
@@ -10259,6 +10586,148 @@ mod tests {
         assert_eq!(pins.len(), 2);
         assert!(pins[0].attachment_url.is_none());
         assert!(pins[1].attachment_url.is_none());
+    }
+
+    #[test]
+    fn parse_pinned_board_response_unwraps_zalo_group_board_entries_and_filters_unpinned_items() {
+        let mut names = HashMap::new();
+        names.insert("100".to_string(), "Nguyễn Văn A".to_string());
+        names.insert("200".to_string(), "Trần Thị B".to_string());
+
+        let resp = json!({
+            "error_code": 0,
+            "data": {
+                "items": [
+                    {
+                        "boardType": 2,
+                        "data": {
+                            "id": "topic-pin-1",
+                            "type": 2,
+                            "creatorId": "100_0",
+                            "createTime": 1_760_000_100_i64,
+                            "params": "{\"global_msg_id\":\"777001\",\"client_msg_id\":\"1760000100123\",\"senderUid\":\"200_0\",\"senderName\":\"Trần Thị B\",\"title\":\"Thông báo họp sáng thứ Hai\",\"msg_type\":\"chat.text\"}"
+                        }
+                    },
+                    {
+                        "boardType": 2,
+                        "data": {
+                            "id": "topic-pin-photo",
+                            "type": 2,
+                            "creatorId": "100_0",
+                            "createTime": 1_760_000_110_i64,
+                            "params": "{\"global_msg_id\":\"0\",\"client_msg_id\":\"1760000110555\",\"senderUid\":\"100_0\",\"title\":\"\",\"msg_type\":\"chat.photo\"}"
+                        }
+                    },
+                    {
+                        "boardType": 1,
+                        "data": {
+                            "id": "note-pinned",
+                            "type": 0,
+                            "isPin": 1,
+                            "creatorId": "100_0",
+                            "createTime": 1_760_000_120_i64,
+                            "params": "{\"title\":\"Nội quy nhóm\"}"
+                        }
+                    },
+                    {
+                        "boardType": 1,
+                        "data": {
+                            "id": "rem-unpinned",
+                            "type": 0,
+                            "startTime": 1_800_000_000_i64,
+                            "creatorId": "100_0",
+                            "createTime": 1_760_000_130_i64,
+                            "params": "{\"title\":\"Nhắc hẹn không ghim\"}"
+                        }
+                    },
+                    {
+                        "boardType": 2,
+                        "data": {
+                            "id": "topic-unpinned-explicit",
+                            "type": 2,
+                            "isPin": 0,
+                            "creatorId": "100_0",
+                            "createTime": 1_760_000_140_i64,
+                            "params": "{\"global_msg_id\":\"777099\",\"title\":\"Đã bỏ ghim\"}"
+                        }
+                    },
+                    {
+                        "boardType": 3,
+                        "data": {
+                            "poll_id": 9988,
+                            "question": "Trưa nay ăn gì?",
+                            "creator": "200",
+                            "created_time": 1_760_000_150_i64
+                        }
+                    }
+                ]
+            }
+        });
+
+        let pins = parse_pinned_board_response(&resp, "g554433", "999", "", true, &names);
+        assert_eq!(pins.len(), 3);
+
+        assert_eq!(pins[0].msg_id, "777001");
+        assert_eq!(pins[0].cli_msg_id.as_deref(), Some("1760000100123"));
+        assert_eq!(pins[0].sender_id, "200");
+        assert_eq!(pins[0].sender_name, "Trần Thị B");
+        assert_eq!(pins[0].text, "Thông báo họp sáng thứ Hai");
+        assert_eq!(pins[0].ts, 1_760_000_100_000);
+        assert!(pins[0].is_pinned);
+
+        assert_eq!(pins[1].msg_id, "1760000110555");
+        assert_eq!(pins[1].sender_id, "100");
+        assert_eq!(pins[1].sender_name, "Nguyễn Văn A");
+        assert_eq!(pins[1].text, "[Hình ảnh]");
+
+        assert_eq!(pins[2].msg_id, "note-pinned");
+        assert_eq!(pins[2].sender_id, "100");
+        assert_eq!(pins[2].text, "Nội quy nhóm");
+    }
+
+    #[test]
+    fn parse_pinned_board_response_handles_friendboard_and_group_profile_pin_topics() {
+        let friendboard_resp = json!({
+            "error_code": 0,
+            "data": {
+                "version": 7,
+                "data": [
+                    {
+                        "id": "fb-1",
+                        "type": 2,
+                        "creatorId": "300_0",
+                        "createTime": 1_760_000_200_i64,
+                        "params": "{\"global_msg_id\":\"888111\",\"client_msg_id\":\"1760000200999\",\"senderUid\":\"300_0\",\"senderName\":\"Hải\",\"title\":\"Số tài khoản 123456\",\"msg_type\":\"chat.text\"}"
+                    }
+                ]
+            }
+        });
+        let direct_pins =
+            parse_pinned_board_response(&friendboard_resp, "300", "999", "999", false, &HashMap::new());
+        assert_eq!(direct_pins.len(), 1);
+        assert_eq!(direct_pins[0].msg_id, "888111");
+        assert_eq!(direct_pins[0].cli_msg_id.as_deref(), Some("1760000200999"));
+        assert_eq!(direct_pins[0].sender_id, "300");
+        assert_eq!(direct_pins[0].text, "Số tài khoản 123456");
+
+        let group_profile_resp = json!({
+            "data": {
+                "groupId": "554433",
+                "extraInfo": "{\"pinTopics\":[{\"id\":\"tp-profile-1\",\"type\":2,\"creatorId\":\"400_0\",\"createTime\":1760000300,\"params\":\"{\\\"global_msg_id\\\":\\\"999111\\\",\\\"title\\\":\\\"Ghim từ getmg-v2\\\"}\"}]}"
+            }
+        });
+        let profile_pins = parse_pinned_board_response(
+            &group_profile_resp,
+            "g554433",
+            "999",
+            "",
+            true,
+            &HashMap::new(),
+        );
+        assert_eq!(profile_pins.len(), 1);
+        assert_eq!(profile_pins[0].msg_id, "999111");
+        assert_eq!(profile_pins[0].sender_id, "400");
+        assert_eq!(profile_pins[0].text, "Ghim từ getmg-v2");
     }
 
     #[test]

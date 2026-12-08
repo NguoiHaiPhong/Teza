@@ -5351,6 +5351,24 @@ export default function App() {
             .then((updated) => setCustomFolders(updated))
             .catch(() => undefined);
         }),
+        bridge.onBoardUpdated((ev) => {
+          const curTid = selectedIdRef.current;
+          if (!curTid) return;
+          const evTid = (ev?.thread_id || "").trim();
+          const curClean = curTid.startsWith("group_")
+            ? curTid.slice(6)
+            : curTid.startsWith("g")
+              ? curTid.slice(1)
+              : curTid;
+          const evClean = evTid.startsWith("group_")
+            ? evTid.slice(6)
+            : evTid.startsWith("g")
+              ? evTid.slice(1)
+              : evTid;
+          if (!evTid || evTid === curTid || (curClean && evClean === curClean)) {
+            void refreshPinnedMessages(curTid);
+          }
+        }),
         bridge.onCoreDelta((envelope) => {
           const report = chatStore.applyCoreDelta(envelope);
           if (!report.accepted) return;
@@ -16061,7 +16079,9 @@ export default function App() {
                       </div>
                       <div className="truncate" style={{ color: "var(--text-primary)" }}>
                         {currentPinned.sender_name ? `${currentPinned.sender_name}: ` : ""}
-                        {currentPinned.text || currentPinned.attachment_name || t("attachmentFallbackLabel")}
+                        {formatTezaAppPreview(currentPinned.text) ||
+                          currentPinned.attachment_name ||
+                          t("attachmentFallbackLabel")}
                       </div>
                     </div>
                   </button>
@@ -16138,7 +16158,9 @@ export default function App() {
                               {pm.ts > 0 ? formatThreadTime(pm.ts, lang) : ""}
                             </div>
                             <div className="truncate text-[13px]" style={{ color: "var(--text-primary)" }}>
-                              {pm.text || pm.attachment_name || t("attachmentFallbackLabel")}
+                              {formatTezaAppPreview(pm.text) ||
+                                pm.attachment_name ||
+                                t("attachmentFallbackLabel")}
                             </div>
                           </button>
                           <button
