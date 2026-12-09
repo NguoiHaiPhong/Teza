@@ -2609,6 +2609,60 @@ impl MediaVault {
         msg_ref: Option<(&str, &str)>,
         original_name: Option<&str>,
     ) -> Result<MediaObjectRecord> {
+        self.ingest_local_file_with_options(
+            store,
+            src_path,
+            kind,
+            mime,
+            url_opt,
+            msg_ref,
+            original_name,
+            false,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ingest_relinked_local_file(
+        &self,
+        store: &Arc<AsyncMutex<MessageStore>>,
+        src_path: &Path,
+        kind: &str,
+        mime: &str,
+        url_opt: Option<&str>,
+        msg_ref: Option<(&str, &str)>,
+        original_name: Option<&str>,
+        cdn_expired: bool,
+        thumb_url: Option<&str>,
+    ) -> Result<MediaObjectRecord> {
+        self.ingest_local_file_with_options(
+            store,
+            src_path,
+            kind,
+            mime,
+            url_opt,
+            msg_ref,
+            original_name,
+            cdn_expired,
+            thumb_url,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ingest_local_file_with_options(
+        &self,
+        store: &Arc<AsyncMutex<MessageStore>>,
+        src_path: &Path,
+        kind: &str,
+        mime: &str,
+        url_opt: Option<&str>,
+        msg_ref: Option<(&str, &str)>,
+        original_name: Option<&str>,
+        cdn_expired: bool,
+        thumb_url: Option<&str>,
+    ) -> Result<MediaObjectRecord> {
         let src_owned = src_path.to_path_buf();
         let (sha256_hex, sha256_bytes, size_bytes) =
             tokio::task::spawn_blocking(move || hash_file_streaming(&src_owned))
@@ -2616,26 +2670,41 @@ impl MediaVault {
                 .context("Tác vụ tính SHA-256 bị hủy")??;
 
         let default_variant = Self::default_variant_for_kind(kind);
-        let cdn_status = if url_opt.is_some() {
+        let cdn_status = if cdn_expired {
+            MEDIA_CDN_STATUS_EXPIRED
+        } else if url_opt.is_some() {
             MEDIA_CDN_STATUS_OK
         } else {
             MEDIA_CDN_STATUS_UNKNOWN
         };
-        self.ingest_file_with_precomputed_hash(
-            store,
-            src_path,
-            sha256_hex,
-            sha256_bytes,
-            size_bytes,
-            kind,
-            mime,
-            url_opt,
-            msg_ref.map(|(t, m)| (t, m, default_variant)),
-            original_name,
-            cdn_status,
-            false,
-        )
-        .await
+        let obj = self
+            .ingest_file_with_precomputed_hash(
+                store,
+                src_path,
+                sha256_hex,
+                sha256_bytes,
+                size_bytes,
+                kind,
+                mime,
+                url_opt,
+                msg_ref.map(|(t, m)| (t, m, default_variant)),
+                original_name,
+                cdn_status,
+                false,
+            )
+            .await?;
+        if let (Some((tid, mid)), Some(turl)) = (msg_ref, thumb_url) {
+            let turl_clean = turl.trim();
+            if !turl_clean.is_empty()
+                && url_opt.map(str::trim) != Some(turl_clean)
+                && obj.mime.trim().to_ascii_lowercase().starts_with("image/")
+            {
+                let _ = self
+                    .link_existing_thumb_alias(store, &obj, tid, mid, turl_clean, cdn_expired)
+                    .await;
+            }
+        }
+        Ok(obj)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2648,6 +2717,60 @@ impl MediaVault {
         url_opt: Option<&str>,
         msg_ref: Option<(&str, &str)>,
         original_name: Option<&str>,
+    ) -> Result<MediaObjectRecord> {
+        self.ingest_bytes_with_options(
+            store,
+            bytes,
+            kind,
+            mime,
+            url_opt,
+            msg_ref,
+            original_name,
+            false,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ingest_relinked_bytes(
+        &self,
+        store: &Arc<AsyncMutex<MessageStore>>,
+        bytes: &[u8],
+        kind: &str,
+        mime: &str,
+        url_opt: Option<&str>,
+        msg_ref: Option<(&str, &str)>,
+        original_name: Option<&str>,
+        cdn_expired: bool,
+        thumb_url: Option<&str>,
+    ) -> Result<MediaObjectRecord> {
+        self.ingest_bytes_with_options(
+            store,
+            bytes,
+            kind,
+            mime,
+            url_opt,
+            msg_ref,
+            original_name,
+            cdn_expired,
+            thumb_url,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ingest_bytes_with_options(
+        &self,
+        store: &Arc<AsyncMutex<MessageStore>>,
+        bytes: &[u8],
+        kind: &str,
+        mime: &str,
+        url_opt: Option<&str>,
+        msg_ref: Option<(&str, &str)>,
+        original_name: Option<&str>,
+        cdn_expired: bool,
+        thumb_url: Option<&str>,
     ) -> Result<MediaObjectRecord> {
         let effective_mime = if is_generic_mime(mime) {
             let probe = slice_head_and_tail_probe(bytes);
@@ -2697,26 +2820,128 @@ impl MediaVault {
         };
 
         let default_variant = Self::default_variant_for_kind(kind);
-        let cdn_status = if url_opt.is_some() {
+        let cdn_status = if cdn_expired {
+            MEDIA_CDN_STATUS_EXPIRED
+        } else if url_opt.is_some() {
             MEDIA_CDN_STATUS_OK
         } else {
             MEDIA_CDN_STATUS_UNKNOWN
         };
-        self.commit_media_metadata(
-            store,
-            &sha256_hex,
-            kind,
-            &effective_mime,
-            size_bytes,
-            rel_path,
-            is_encrypted,
-            url_opt,
-            msg_ref.map(|(t, m)| (t, m, default_variant)),
-            original_name,
-            cdn_status,
-            false,
-        )
-        .await
+        let obj = self
+            .commit_media_metadata(
+                store,
+                &sha256_hex,
+                kind,
+                &effective_mime,
+                size_bytes,
+                rel_path,
+                is_encrypted,
+                url_opt,
+                msg_ref.map(|(t, m)| (t, m, default_variant)),
+                original_name,
+                cdn_status,
+                false,
+            )
+            .await?;
+        if let (Some((tid, mid)), Some(turl)) = (msg_ref, thumb_url) {
+            let turl_clean = turl.trim();
+            if !turl_clean.is_empty()
+                && url_opt.map(str::trim) != Some(turl_clean)
+                && obj.mime.trim().to_ascii_lowercase().starts_with("image/")
+            {
+                let _ = self
+                    .link_existing_thumb_alias(store, &obj, tid, mid, turl_clean, cdn_expired)
+                    .await;
+            }
+        }
+        Ok(obj)
+    }
+
+    /// Links a message's `thumb` variant URL hash directly to an already-ingested image object
+    /// without duplicating any encrypted bytes on disk.
+    pub async fn link_existing_thumb_alias(
+        &self,
+        store: &Arc<AsyncMutex<MessageStore>>,
+        obj: &MediaObjectRecord,
+        thread_id: &str,
+        msg_id: &str,
+        thumb_url: &str,
+        cdn_expired: bool,
+    ) -> Result<()> {
+        let thumb_hash = Self::sha256_url(thumb_url);
+        if thumb_hash.is_empty() {
+            return Ok(());
+        }
+        let guard = store.lock().await;
+        let existing = guard
+            .get_message_media_record(thread_id, msg_id, "thumb")
+            .ok()
+            .flatten();
+        if let Some(ref rec) = existing {
+            if rec.sha256.as_deref() == Some(obj.sha256.as_str())
+                && rec.url_hash == thumb_hash
+                && (!cdn_expired || rec.cdn_status == MEDIA_CDN_STATUS_EXPIRED)
+            {
+                return Ok(());
+            }
+        }
+        let mut_ts = guard
+            .next_local_mutation_ts()
+            .unwrap_or_else(|_| chrono::Utc::now().timestamp_millis().max(1));
+        guard.link_message_media(&MessageMediaRecord {
+            thread_id: thread_id.to_string(),
+            msg_id: msg_id.to_string(),
+            variant: "thumb".to_string(),
+            url_hash: thumb_hash,
+            sha256: Some(obj.sha256.clone()),
+            original_name: None,
+            saved_user_path: None,
+            cdn_status: if cdn_expired {
+                MEDIA_CDN_STATUS_EXPIRED
+            } else {
+                MEDIA_CDN_STATUS_OK
+            },
+            updated_ts: mut_ts,
+        })
+    }
+
+    /// Ensures a locally cached historical media link records `MEDIA_CDN_STATUS_EXPIRED` so
+    /// automatic LRU eviction will not discard media that can no longer be fetched from Zalo CDN.
+    pub async fn mark_relinked_cdn_expired_if_needed(
+        &self,
+        store: &Arc<AsyncMutex<MessageStore>>,
+        obj: &MediaObjectRecord,
+        thread_id: &str,
+        msg_id: &str,
+        url: &str,
+    ) -> Result<()> {
+        let url_hash = Self::sha256_url(url);
+        let guard = store.lock().await;
+        let existing = guard
+            .get_message_media_record(thread_id, msg_id, "primary")
+            .ok()
+            .flatten();
+        if existing.as_ref().is_some_and(|r| {
+            r.sha256.as_deref() == Some(obj.sha256.as_str())
+                && r.cdn_status == MEDIA_CDN_STATUS_EXPIRED
+                && !r.url_hash.is_empty()
+        }) {
+            return Ok(());
+        }
+        let mut_ts = guard
+            .next_local_mutation_ts()
+            .unwrap_or_else(|_| chrono::Utc::now().timestamp_millis().max(1));
+        guard.link_message_media(&MessageMediaRecord {
+            thread_id: thread_id.to_string(),
+            msg_id: msg_id.to_string(),
+            variant: "primary".to_string(),
+            url_hash,
+            sha256: Some(obj.sha256.clone()),
+            original_name: None,
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_EXPIRED,
+            updated_ts: mut_ts,
+        })
     }
 
     /// Sniffs the concrete MIME type of a cached local blob by inspecting its decrypted head & tail
@@ -2739,6 +2964,23 @@ impl MediaVault {
         sniff_mime_from_bytes(&probe)
     }
 
+    fn media_object_matches_requested_kind(obj: &MediaObjectRecord, kind: &str) -> bool {
+        let mime = obj.mime.trim().to_ascii_lowercase();
+        if is_generic_mime(&mime) {
+            return true;
+        }
+        if kind.eq_ignore_ascii_case("image") || kind.eq_ignore_ascii_case("thumb") {
+            return mime.starts_with("image/");
+        }
+        if kind.eq_ignore_ascii_case("video") {
+            return mime.starts_with("video/");
+        }
+        if kind.eq_ignore_ascii_case("audio") {
+            return mime.starts_with("audio/") || mime == "video/mp4";
+        }
+        true
+    }
+
     async fn try_hit_cache(
         &self,
         store: &Arc<AsyncMutex<MessageStore>>,
@@ -2746,9 +2988,33 @@ impl MediaVault {
         kind: &str,
         msg_ref: Option<(&str, &str)>,
     ) -> Result<Option<MediaObjectRecord>> {
-        let maybe_obj = {
+        let variant = Self::default_variant_for_kind(kind);
+        let (maybe_obj, hit_via_msg_fallback) = {
             let guard = store.lock().await;
-            guard.lookup_media_by_url_hash(url_hash)?
+            if let Some(obj) = guard.lookup_media_by_url_hash(url_hash)? {
+                (Some(obj), false)
+            } else if let Some((tid, mid)) = msg_ref {
+                let primary_hit = guard
+                    .lookup_media_by_msg(tid, mid, variant)?
+                    .filter(|o| Self::media_object_matches_requested_kind(o, kind));
+                let fallback_hit = if primary_hit.is_some() {
+                    primary_hit
+                } else if kind.eq_ignore_ascii_case("image") || kind.eq_ignore_ascii_case("thumb") {
+                    let alt_variant = if variant == "thumb" {
+                        "primary"
+                    } else {
+                        "thumb"
+                    };
+                    guard
+                        .lookup_media_by_msg(tid, mid, alt_variant)?
+                        .filter(|o| o.mime.trim().to_ascii_lowercase().starts_with("image/"))
+                } else {
+                    None
+                };
+                (fallback_hit, true)
+            } else {
+                (None, false)
+            }
         };
         let Some(mut obj) = maybe_obj else {
             return Ok(None);
@@ -2773,8 +3039,12 @@ impl MediaVault {
                 || kind.eq_ignore_ascii_case("video")
                 || kind.eq_ignore_ascii_case("audio")
                 || kind.eq_ignore_ascii_case("thumb");
+        let obj_kind_lower = obj.kind.trim().to_ascii_lowercase();
+        let obj_is_image_kind = matches!(obj_kind_lower.as_str(), "" | "image" | "photo" | "thumb");
         let poisoned_zero_byte = is_non_empty_media && obj.size_bytes == 0;
         let poisoned_non_image = !poisoned_zero_byte
+            && !hit_via_msg_fallback
+            && obj_is_image_kind
             && (kind.eq_ignore_ascii_case("image") || kind.eq_ignore_ascii_case("thumb"))
             && (obj.size_bytes < 64
                 || is_generic_mime(&obj.mime)
@@ -2784,12 +3054,14 @@ impl MediaVault {
                 .await
                 .is_some_and(|m| m.starts_with("image/"));
         if poisoned_zero_byte || poisoned_non_image {
-            let orphans = {
-                let guard = store.lock().await;
-                guard.invalidate_poisoned_media_url(url_hash).unwrap_or_default()
-            };
-            if !orphans.is_empty() {
-                self.unlink_rel_paths(&orphans).await;
+            if !hit_via_msg_fallback {
+                let orphans = {
+                    let guard = store.lock().await;
+                    guard.invalidate_poisoned_media_url(url_hash).unwrap_or_default()
+                };
+                if !orphans.is_empty() {
+                    self.unlink_rel_paths(&orphans).await;
+                }
             }
             return Ok(None);
         }
@@ -2807,35 +3079,36 @@ impl MediaVault {
         }
 
         let pending_count = self.record_access_touch(&obj.sha256);
-        if let Some((tid, mid)) = msg_ref {
-            let variant = Self::default_variant_for_kind(kind);
-            let guard = store.lock().await;
-            let existing_link = guard
-                .get_message_media_record(tid, mid, variant)
-                .ok()
-                .flatten();
-            let needs_link = match existing_link {
-                None => true,
-                Some(ref rec) => {
-                    rec.sha256.as_deref() != Some(obj.sha256.as_str())
-                        || (rec.url_hash.is_empty() && !url_hash.is_empty())
+        if !hit_via_msg_fallback {
+            if let Some((tid, mid)) = msg_ref {
+                let guard = store.lock().await;
+                let existing_link = guard
+                    .get_message_media_record(tid, mid, variant)
+                    .ok()
+                    .flatten();
+                let needs_link = match existing_link {
+                    None => true,
+                    Some(ref rec) => {
+                        rec.sha256.as_deref() != Some(obj.sha256.as_str())
+                            || (rec.url_hash.is_empty() && !url_hash.is_empty())
+                    }
+                };
+                if needs_link {
+                    let mut_ts = guard
+                        .next_local_mutation_ts()
+                        .unwrap_or_else(|_| chrono::Utc::now().timestamp_millis().max(1));
+                    let _ = guard.link_message_media(&MessageMediaRecord {
+                        thread_id: tid.to_string(),
+                        msg_id: mid.to_string(),
+                        variant: variant.to_string(),
+                        url_hash: url_hash.to_string(),
+                        sha256: Some(obj.sha256.clone()),
+                        original_name: None,
+                        saved_user_path: None,
+                        cdn_status: MEDIA_CDN_STATUS_UNKNOWN,
+                        updated_ts: mut_ts,
+                    });
                 }
-            };
-            if needs_link {
-                let mut_ts = guard
-                    .next_local_mutation_ts()
-                    .unwrap_or_else(|_| chrono::Utc::now().timestamp_millis().max(1));
-                let _ = guard.link_message_media(&MessageMediaRecord {
-                    thread_id: tid.to_string(),
-                    msg_id: mid.to_string(),
-                    variant: variant.to_string(),
-                    url_hash: url_hash.to_string(),
-                    sha256: Some(obj.sha256.clone()),
-                    original_name: None,
-                    saved_user_path: None,
-                    cdn_status: MEDIA_CDN_STATUS_UNKNOWN,
-                    updated_ts: mut_ts,
-                });
             }
         }
         if pending_count >= TOUCH_FLUSH_THRESHOLD {
@@ -4860,6 +5133,157 @@ mod tests {
             "poisoned URL mapping must be evicted from SQLite"
         );
         drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relinked_media_supports_msg_ref_cache_fallback_thumb_alias_and_lru_protection() {
+        let dir = test_temp_dir("relink-fallback-lru");
+        let paths = StoragePaths::from_dir(&dir).unwrap();
+        let store = Arc::new(AsyncMutex::new(
+            MessageStore::open(&paths.history_db(Some("u_relink"))).unwrap(),
+        ));
+        let vault = MediaVault::open(&paths, Some("u_relink"), MediaVaultConfig::default()).unwrap();
+
+        // Build a valid >=64-byte JPEG payload so raster validation passes cleanly
+        let mut fake_jpeg = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1];
+        fake_jpeg.extend_from_slice(&[0x42u8; 128]);
+        let mut fake_mp4 = b"\x00\x00\x00\x1cftypmp42\x00\x00\x00\x01".to_vec();
+        fake_mp4.extend_from_slice(&[0x11u8; 256]);
+        let mut fake_thumb = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1];
+        fake_thumb.extend_from_slice(&[0x55u8; 96]);
+
+        let photo_url = "https://f61-zpg-r.zdn.vn/pic/old_photo.jpg";
+        let photo_thumb_url = "https://f61-zpg-r.zdn.vn/thumb/old_photo_thumb.jpg";
+        let photo_obj = vault
+            .ingest_relinked_bytes(
+                &store,
+                &fake_jpeg,
+                "photo",
+                "image/jpeg",
+                Some(photo_url),
+                Some(("t1", "m_photo")),
+                Some("old_photo.jpg"),
+                true,
+                Some(photo_thumb_url),
+            )
+            .await
+            .unwrap();
+
+        // 1. Thumb URL alias hits the exact same sha256 without duplicating disk blobs
+        let thumb_hit = vault
+            .try_hit_cache(
+                &store,
+                &MediaVault::sha256_url(photo_thumb_url),
+                "image",
+                Some(("t1", "m_photo")),
+            )
+            .await
+            .unwrap()
+            .expect("thumb alias should hit");
+        assert_eq!(thumb_hit.sha256, photo_obj.sha256);
+
+        // 2. Different/mutated URL for the same photo message falls back cleanly via msg_ref
+        let mutated_url_hash = MediaVault::sha256_url("https://f61-zpg-r.zdn.vn/pic/old_photo.jpg?v=2");
+        let msg_fallback_hit = vault
+            .try_hit_cache(&store, &mutated_url_hash, "image", Some(("t1", "m_photo")))
+            .await
+            .unwrap()
+            .expect("msg_ref fallback should hit local photo");
+        assert_eq!(msg_fallback_hit.sha256, photo_obj.sha256);
+
+        // 3. Video message with a separate thumb: an image request for that video message must hit
+        //    its thumb (NOT poison/delete the primary mp4 video blob!).
+        let vid_url = "https://f61-zpg-r.zdn.vn/video/old_clip.mp4";
+        let vid_thumb_url = "https://f61-zpg-r.zdn.vn/thumb/old_clip.jpg";
+        let vid_obj = vault
+            .ingest_relinked_bytes(
+                &store,
+                &fake_mp4,
+                "video",
+                "video/mp4",
+                Some(vid_url),
+                Some(("t1", "m_vid")),
+                Some("old_clip.mp4"),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        let vid_thumb_obj = vault
+            .ingest_relinked_bytes(
+                &store,
+                &fake_thumb,
+                "thumb",
+                "image/jpeg",
+                Some(vid_thumb_url),
+                Some(("t1", "m_vid")),
+                None,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let alt_poster_hash = MediaVault::sha256_url("https://f61-zpg-r.zdn.vn/thumb/other_poster.jpg");
+        let poster_hit = vault
+            .try_hit_cache(&store, &alt_poster_hash, "image", Some(("t1", "m_vid")))
+            .await
+            .unwrap()
+            .expect("image lookup on video message should fall back to video thumb");
+        assert_eq!(poster_hit.sha256, vid_thumb_obj.sha256);
+
+        // Video primary blob MUST still be intact!
+        let vid_still_there = vault
+            .try_hit_cache(
+                &store,
+                &MediaVault::sha256_url(vid_url),
+                "video",
+                Some(("t1", "m_vid")),
+            )
+            .await
+            .unwrap()
+            .expect("primary video blob must remain intact");
+        assert_eq!(vid_still_there.sha256, vid_obj.sha256);
+
+        // 4. LRU eviction skips unbacked expired-CDN relinked blobs while still evicting fresh CDN blobs
+        let fresh_url = "https://f61-zpg-r.zdn.vn/pic/fresh_photo.jpg";
+        let mut fresh_jpeg = fake_jpeg.clone();
+        fresh_jpeg.push(0x99);
+        let fresh_obj = vault
+            .ingest_bytes(
+                &store,
+                &fresh_jpeg,
+                "photo",
+                "image/jpeg",
+                Some(fresh_url),
+                Some(("t1", "m_fresh")),
+                Some("fresh_photo.jpg"),
+            )
+            .await
+            .unwrap();
+
+        let guard = store.lock().await;
+        let lru_cands = guard.select_lru_eviction_candidates(10).unwrap();
+        let lru_shas: Vec<&str> = lru_cands.iter().map(|c| c.sha256.as_str()).collect();
+        assert!(
+            lru_shas.contains(&fresh_obj.sha256.as_str()),
+            "fresh CDN-backed blob should remain eligible for automatic LRU eviction"
+        );
+        assert!(
+            !lru_shas.contains(&photo_obj.sha256.as_str()),
+            "expired-CDN relinked photo without cloud backup must be protected from automatic LRU"
+        );
+        assert!(
+            !lru_shas.contains(&vid_obj.sha256.as_str()),
+            "expired-CDN relinked video without cloud backup must be protected from automatic LRU"
+        );
+        // Manual cache clear MUST still be able to reclaim unpinned relinked blobs when user asks!
+        let manual_blobs = guard.list_unpinned_local_blobs(false).unwrap();
+        let manual_shas: Vec<&str> = manual_blobs.iter().map(|(s, _)| s.as_str()).collect();
+        assert!(manual_shas.contains(&photo_obj.sha256.as_str()));
+        drop(guard);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

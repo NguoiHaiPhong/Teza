@@ -4861,7 +4861,7 @@ impl MessageStore {
         let media_mask = MSG_INDEX_PHOTO | MSG_INDEX_VIDEO | MSG_INDEX_VOICE | MSG_INDEX_FILE;
         let cap = limit.clamp(1, 250_000) as i64;
         let mut stmt = conn.prepare_cached(
-            "SELECT thread_id, msg_id, cli_msg_id, msg_type, attachment_url, attachment_name, thumb_url
+            "SELECT thread_id, msg_id, cli_msg_id, msg_type, attachment_url, attachment_name, thumb_url, ts
              FROM messages
              WHERE is_recalled = 0
                AND attachment_url IS NOT NULL
@@ -4879,11 +4879,12 @@ impl MessageStore {
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
+                r.get::<_, i64>(7).unwrap_or(0),
             ))
         })?;
         let mut out = Vec::new();
         for row_res in rows {
-            let (tid, mid, cli_raw, msg_type, enc_url, enc_name, enc_thumb) = row_res?;
+            let (tid, mid, cli_raw, msg_type, enc_url, enc_name, enc_thumb, ts) = row_res?;
             let aad = msg_aad(&tid, &mid);
             let url = match enc_url.as_deref() {
                 Some(raw) if !raw.is_empty() => cipher.decrypt_str(&aad, raw).unwrap_or_default(),
@@ -4921,6 +4922,7 @@ impl MessageStore {
                 attachment_url: clean_url.to_string(),
                 attachment_name: name,
                 thumb_url: thumb,
+                ts,
             });
         }
         Ok(out)

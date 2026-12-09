@@ -35,6 +35,9 @@ const MAX_JXL_DIMENSION: usize = 16_384;
 const MAX_JXL_PIXELS: u64 = 64_000_000;
 /// Maximum directory depth when scanning local media folders.
 const MAX_SCAN_DEPTH: usize = 6;
+/// Messages older than 14 days are treated as expired on Zalo CDN when relinked from local disk
+/// so automatic LRU cache eviction never silently deletes irreplaceable local history.
+const ZALO_CDN_LIKELY_EXPIRED_AGE_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 
 /// Extensions explicitly excluded from local media relinking (databases, keys, configs, logs).
 const EXCLUDED_EXTENSIONS: &[&str] = &[
@@ -44,19 +47,25 @@ const EXCLUDED_EXTENSIONS: &[&str] = &[
     "rescache",
 ];
 
-/// Internal Zalo PC cache/UI subdirectories skipped during scan & count so real user media
-/// isn't buried under tens of thousands of sticker/icon/template/obfuscated cache files.
+/// Internal Zalo PC UI/sticker/obfuscated subdirectories skipped during scan & count.
+/// Note: `resource`, `Cache`, `richThumb`, and `fileThumb` ARE scanned because Zalo PC stores
+/// tens of thousands of plain historical `.jxl`/`.jpg` chat photos inside `resource/<tid>/picture`
+/// and `resource/<tid>/Cache`, while `fileNoise` (XOR-obfuscated) stays strictly excluded.
 const EXCLUDED_SUBDIRS: &[&str] = &[
     "temp",
     "tmp",
     "cache_db",
-    "cache",
-    "resource",
     "zinstant",
     "filenoise",
-    "richthumb",
-    "filethumb",
     "sticker",
+    "stickers",
+    "emoticon",
+    "avatar",
+    "avatars",
+    "emoji",
+    "action",
+    "qos",
+    "update",
 ];
 
 const FOLDER_HINT_UNKNOWN: u8 = 0;
@@ -64,6 +73,12 @@ const FOLDER_HINT_PHOTO: u8 = 1;
 const FOLDER_HINT_VIDEO: u8 = 2;
 const FOLDER_HINT_VOICE: u8 = 3;
 const FOLDER_HINT_FILE: u8 = 4;
+
+const QUALITY_THUMB_CACHE: u8 = 10;
+const QUALITY_RICH_THUMB: u8 = 20;
+const QUALITY_NORMAL_CACHE: u8 = 30;
+const QUALITY_HD_CACHE: u8 = 40;
+const QUALITY_ORIGINAL: u8 = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetectedZaloMediaDirDto {
@@ -95,6 +110,7 @@ pub struct MediaRelinkCandidate {
     pub attachment_url: String,
     pub attachment_name: Option<String>,
     pub thumb_url: Option<String>,
+    pub ts: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -104,7 +120,9 @@ struct IndexedLocalFile {
     lower_name: String,
     lower_stem: String,
     parent_hint: String,
+    thread_hint: String,
     folder_kind_hint: u8,
+    quality_rank: u8,
 }
 
 #[derive(Default)]
@@ -129,7 +147,14 @@ impl LocalMediaIndex {
             if !dir.is_dir() {
                 continue;
             }
-            index.walk_dir(dir, 0, FOLDER_HINT_UNKNOWN, &mut seen_paths);
+            index.walk_dir(
+                dir,
+                0,
+                FOLDER_HINT_UNKNOWN,
+                QUALITY_ORIGINAL,
+                "",
+                &mut seen_paths,
+            );
             if index.files.len() >= MAX_INDEXED_FILES {
                 break;
             }
@@ -142,6 +167,8 @@ impl LocalMediaIndex {
         dir: &Path,
         depth: usize,
         inherited_hint: u8,
+        inherited_quality: u8,
+        inherited_thread: &str,
         seen_paths: &mut HashSet<String>,
     ) {
         if depth > MAX_SCAN_DEPTH || self.files.len() >= MAX_INDEXED_FILES {
@@ -167,14 +194,31 @@ impl LocalMediaIndex {
                 if dname.starts_with('.') || EXCLUDED_SUBDIRS.contains(&dname.as_str()) {
                     continue;
                 }
-                let next_hint = match dname.as_str() {
-                    "picture" | "photo" | "image" | "images" => FOLDER_HINT_PHOTO,
-                    "video" | "videos" => FOLDER_HINT_VIDEO,
-                    "voice" | "audio" => FOLDER_HINT_VOICE,
-                    "file" | "files" => FOLDER_HINT_FILE,
-                    _ => inherited_hint,
+                let (next_hint, next_quality) = match dname.as_str() {
+                    "picture" | "photo" | "image" | "images" => {
+                        (FOLDER_HINT_PHOTO, QUALITY_ORIGINAL)
+                    }
+                    "cache" => (FOLDER_HINT_PHOTO, QUALITY_NORMAL_CACHE),
+                    "richthumb" => (FOLDER_HINT_PHOTO, QUALITY_RICH_THUMB),
+                    "filethumb" => (FOLDER_HINT_UNKNOWN, QUALITY_RICH_THUMB),
+                    "video" | "videos" => (FOLDER_HINT_VIDEO, QUALITY_ORIGINAL),
+                    "voice" | "audio" => (FOLDER_HINT_VOICE, QUALITY_ORIGINAL),
+                    "file" | "files" => (FOLDER_HINT_FILE, QUALITY_ORIGINAL),
+                    _ => (inherited_hint, inherited_quality),
                 };
-                self.walk_dir(&path, depth + 1, next_hint, seen_paths);
+                let next_thread = if is_thread_dir_hint(&dname) {
+                    dname.as_str()
+                } else {
+                    inherited_thread
+                };
+                self.walk_dir(
+                    &path,
+                    depth + 1,
+                    next_hint,
+                    next_quality,
+                    next_thread,
+                    seen_paths,
+                );
                 continue;
             }
             if !ft.is_file() {
@@ -213,6 +257,53 @@ impl LocalMediaIndex {
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
+            let thread_hint = if !inherited_thread.is_empty() {
+                inherited_thread.to_string()
+            } else if is_thread_dir_hint(&parent_hint) {
+                parent_hint.clone()
+            } else {
+                String::new()
+            };
+
+            let mut file_quality = inherited_quality;
+            let mut extra_msg_ids: Vec<String> = Vec::new();
+            let mut extra_stems: Vec<String> = Vec::new();
+            let mut extra_basenames: Vec<String> = Vec::new();
+
+            // 1a. Zalo PC photo naming convention `z<msgId>_<rest>` (e.g. `z6760797864186_<md5>.jxl`)
+            if let Some((msg_id_key, rest)) = parse_zalo_pc_prefixed_filename(&lower_name) {
+                extra_msg_ids.push(msg_id_key);
+                if !rest.is_empty() {
+                    extra_basenames.push(rest.clone());
+                    let rest_stem = file_stem_lower(&rest);
+                    if is_strong_hash_or_unique_stem(&rest_stem) {
+                        extra_stems.push(rest_stem);
+                    }
+                }
+            }
+            // 1b. Zalo PC `Cache/<tid>/gen-{h,n,t}-<32hex>` JPEG cache
+            else if let Some((gen_q, hash_stem)) = parse_zalo_gen_cache_filename(&lower_stem) {
+                file_quality = gen_q;
+                if is_strong_hash_or_unique_stem(&hash_stem) {
+                    extra_stems.push(hash_stem);
+                }
+            }
+            // 1c. Zalo PC `resource/<tid>/picture/<num>_<id1>_<id2>_<32hex>.jxl`
+            //     and `resource/<tid>/Cache/<num>_<id1>_<id2>_{h,n,t}`
+            else if let Some(parsed) = parse_zalo_resource_filename(&lower_stem) {
+                if let Some(q) = parsed.quality_override {
+                    file_quality = q;
+                }
+                extra_msg_ids.push(parsed.msg_id_key);
+                extra_stems.extend(parsed.strong_hashes);
+            }
+            // 1d. Zalo PC extensionless numeric `video/<msgId>` (or `video/group/<msgId>`)
+            else if ext_lower.is_empty()
+                && lower_name.len() >= 8
+                && lower_name.chars().all(|c| c.is_ascii_digit())
+            {
+                extra_msg_ids.push(lower_name.clone());
+            }
 
             let idx = self.files.len();
             self.files.push(IndexedLocalFile {
@@ -221,29 +312,19 @@ impl LocalMediaIndex {
                 lower_name: lower_name.clone(),
                 lower_stem: lower_stem.clone(),
                 parent_hint,
+                thread_hint,
                 folder_kind_hint: inherited_hint,
+                quality_rank: file_quality,
             });
 
-            // 1a. Zalo PC photo naming convention `z<msgId>_<rest>` (e.g. `z6760797864186_<md5>.jxl`)
-            if let Some((msg_id_key, rest)) = parse_zalo_pc_prefixed_filename(&lower_name) {
-                self.by_msg_id.entry(msg_id_key).or_default().push(idx);
-                if !rest.is_empty() {
-                    self.by_basename.entry(rest.clone()).or_default().push(idx);
-                    let rest_stem = file_stem_lower(&rest);
-                    if is_strong_hash_or_unique_stem(&rest_stem) {
-                        self.by_stem.entry(rest_stem).or_default().push(idx);
-                    }
-                }
+            for mid_k in extra_msg_ids {
+                self.by_msg_id.entry(mid_k).or_default().push(idx);
             }
-            // 1b. Zalo PC extensionless numeric `video/<msgId>` (or `video/group/<msgId>`)
-            else if ext_lower.is_empty()
-                && lower_name.len() >= 8
-                && lower_name.chars().all(|c| c.is_ascii_digit())
-            {
-                self.by_msg_id
-                    .entry(lower_name.clone())
-                    .or_default()
-                    .push(idx);
+            for b in extra_basenames {
+                self.by_basename.entry(b).or_default().push(idx);
+            }
+            for st in extra_stems {
+                self.by_stem.entry(st).or_default().push(idx);
             }
 
             // 2. Plain filename, stem (cross-extension `.jpg` <-> `.jxl` / extensionless MD5), and `(filename, size)`
@@ -281,6 +362,56 @@ impl LocalMediaIndex {
         Some(hex)
     }
 
+    fn score_indexed_file(
+        f: &IndexedLocalFile,
+        clean_tid: &str,
+        group_folder_hint: &str,
+        cand_kind_hint: u8,
+        url_base: Option<&str>,
+        url_stem: Option<&str>,
+        expected_size: Option<u64>,
+    ) -> i32 {
+        let mut score = i32::from(f.quality_rank) * 4;
+        if !clean_tid.is_empty()
+            && (f.thread_hint == clean_tid
+                || f.thread_hint == group_folder_hint
+                || f.parent_hint == clean_tid
+                || f.parent_hint == group_folder_hint)
+        {
+            score += 30;
+        }
+        if cand_kind_hint != FOLDER_HINT_UNKNOWN && f.folder_kind_hint == cand_kind_hint {
+            score += 15;
+        }
+        if let Some(ub) = url_base {
+            if f.lower_name == ub || f.lower_name.ends_with(ub) {
+                score += 20;
+            }
+        }
+        if let Some(us) = url_stem {
+            if us.len() >= 12 && (f.lower_stem == us || f.lower_stem.ends_with(us)) {
+                score += 25;
+            }
+        }
+        if expected_size.is_some_and(|sz| f.size == sz) {
+            score += 10;
+        }
+        score
+    }
+
+    fn is_file_compatible_with_primary_kind(f: &IndexedLocalFile, cand_kind_hint: u8) -> bool {
+        if matches!(
+            cand_kind_hint,
+            FOLDER_HINT_VIDEO | FOLDER_HINT_VOICE | FOLDER_HINT_FILE
+        ) {
+            // Never return a JPEG photo/thumbnail cache entry as the primary blob of a video/voice/document.
+            if f.folder_kind_hint == FOLDER_HINT_PHOTO || f.quality_rank < QUALITY_ORIGINAL {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Resolve the best matching local file path for a media message candidate.
     pub fn find_match(
         &mut self,
@@ -292,9 +423,16 @@ impl LocalMediaIndex {
         let group_folder_hint = format!("{clean_tid}_group");
         let url_base = extract_url_basename_lower(&cand.attachment_url);
         let url_stem = url_base.as_deref().map(file_stem_lower);
+        let thumb_base = cand
+            .thumb_url
+            .as_deref()
+            .and_then(extract_url_basename_lower);
+        let thumb_stem = thumb_base.as_deref().map(file_stem_lower);
         let cand_kind_hint = candidate_folder_kind_hint(&cand.msg_type);
 
-        // Tier 1: Exact `z<msgId>_*` or extensionless `video/<msgId>` match (also checks `cli_msg_id`)
+        // Tier 1: Exact `z<msgId>_*`, `resource/<tid>/*/<msgId>_*`, or `video/<msgId>` match
+        // (checks both `msg_id` and `cli_msg_id`, picking the highest-quality compatible match).
+        let mut tier1_candidates: Vec<usize> = Vec::new();
         for id_key in [Some(cand.msg_id.as_str()), cand.cli_msg_id.as_deref()]
             .into_iter()
             .flatten()
@@ -304,37 +442,27 @@ impl LocalMediaIndex {
                 continue;
             }
             if let Some(indices) = self.by_msg_id.get(&clean_id) {
-                let best = indices.iter().copied().max_by_key(|&idx| {
-                    let f = &self.files[idx];
-                    let mut score = 0i32;
-                    if f.parent_hint == clean_tid || f.parent_hint == group_folder_hint {
-                        score += 4;
+                for &idx in indices {
+                    if Self::is_file_compatible_with_primary_kind(&self.files[idx], cand_kind_hint) {
+                        tier1_candidates.push(idx);
                     }
-                    if cand_kind_hint != FOLDER_HINT_UNKNOWN
-                        && f.folder_kind_hint == cand_kind_hint
-                    {
-                        score += 5;
-                    }
-                    if let Some(ref ub) = url_base {
-                        if f.lower_name.ends_with(ub.as_str()) {
-                            score += 8;
-                        }
-                    }
-                    if let Some(ref us) = url_stem {
-                        if us.len() >= 12
-                            && (f.lower_stem == *us || f.lower_stem.ends_with(us.as_str()))
-                        {
-                            score += 6;
-                        }
-                    }
-                    if expected_size.is_some_and(|sz| f.size == sz) {
-                        score += 2;
-                    }
-                    score
-                });
-                if let Some(idx) = best {
-                    return Some(self.files[idx].path.clone());
                 }
+            }
+        }
+        if !tier1_candidates.is_empty() {
+            let best = tier1_candidates.into_iter().max_by_key(|&idx| {
+                Self::score_indexed_file(
+                    &self.files[idx],
+                    &clean_tid,
+                    &group_folder_hint,
+                    cand_kind_hint,
+                    url_base.as_deref(),
+                    url_stem.as_deref(),
+                    expected_size,
+                )
+            });
+            if let Some(idx) = best {
+                return Some(self.files[idx].path.clone());
             }
         }
 
@@ -342,23 +470,49 @@ impl LocalMediaIndex {
         if let Some(ref ub) = url_base {
             if ub.len() >= 8 && !is_generic_basename(ub) {
                 if let Some(indices) = self.by_basename.get(ub).cloned() {
-                    if indices.len() == 1 {
-                        return Some(self.files[indices[0]].path.clone());
+                    let compat: Vec<usize> = indices
+                        .into_iter()
+                        .filter(|&idx| {
+                            Self::is_file_compatible_with_primary_kind(
+                                &self.files[idx],
+                                cand_kind_hint,
+                            )
+                        })
+                        .collect();
+                    if compat.len() == 1 {
+                        return Some(self.files[compat[0]].path.clone());
                     }
                     if let Some(md5) = expected_md5 {
-                        for idx in &indices {
+                        for idx in &compat {
                             if self.file_md5_hex(*idx).as_deref() == Some(md5) {
                                 return Some(self.files[*idx].path.clone());
                             }
                         }
                     }
                     if let Some(sz) = expected_size {
-                        let by_sz: Vec<usize> = indices
-                            .into_iter()
+                        let by_sz: Vec<usize> = compat
+                            .iter()
+                            .copied()
                             .filter(|&idx| self.files[idx].size == sz)
                             .collect();
                         if by_sz.len() == 1 {
                             return Some(self.files[by_sz[0]].path.clone());
+                        }
+                    }
+                    if !compat.is_empty() {
+                        let best = compat.into_iter().max_by_key(|&idx| {
+                            Self::score_indexed_file(
+                                &self.files[idx],
+                                &clean_tid,
+                                &group_folder_hint,
+                                cand_kind_hint,
+                                Some(ub.as_str()),
+                                url_stem.as_deref(),
+                                expected_size,
+                            )
+                        });
+                        if let Some(idx) = best {
+                            return Some(self.files[idx].path.clone());
                         }
                     }
                 }
@@ -366,25 +520,42 @@ impl LocalMediaIndex {
         }
 
         // Tier 2b: Cross-extension / extensionless strong stem match
-        // (e.g. CDN URL `.../<32-hex>.jpg` -> `picture/<tid>/z<id>_<32-hex>.jxl` or `file/<32-hex>`)
-        if let Some(ref us) = url_stem {
-            if is_strong_hash_or_unique_stem(us) {
-                if let Some(indices) = self.by_stem.get(us).cloned() {
-                    if indices.len() == 1 {
-                        return Some(self.files[indices[0]].path.clone());
-                    }
-                    let best = indices.iter().copied().max_by_key(|&idx| {
-                        let f = &self.files[idx];
-                        let mut score = 0i32;
-                        if f.parent_hint == clean_tid || f.parent_hint == group_folder_hint {
-                            score += 4;
-                        }
-                        if cand_kind_hint != FOLDER_HINT_UNKNOWN
-                            && f.folder_kind_hint == cand_kind_hint
-                        {
-                            score += 5;
-                        }
-                        score
+        // (e.g. CDN URL `.../<32-hex>.jpg` -> `picture/<tid>/z<id>_<32-hex>.jxl`,
+        // `resource/<tid>/picture/<num>_<id1>_<id2>_<32-hex>.jxl`, `Cache/<tid>/gen-h-<32-hex>`,
+        // or `file/<32-hex>`). For photos, also checks `thumb_url` stem if primary URL stem misses.
+        let stem_probes: Vec<&str> = if cand_kind_hint == FOLDER_HINT_PHOTO {
+            [url_stem.as_deref(), thumb_stem.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            url_stem.as_deref().into_iter().collect()
+        };
+        for us in stem_probes {
+            if !is_strong_hash_or_unique_stem(us) {
+                continue;
+            }
+            if let Some(indices) = self.by_stem.get(us).cloned() {
+                let compat: Vec<usize> = indices
+                    .into_iter()
+                    .filter(|&idx| {
+                        Self::is_file_compatible_with_primary_kind(&self.files[idx], cand_kind_hint)
+                    })
+                    .collect();
+                if compat.len() == 1 {
+                    return Some(self.files[compat[0]].path.clone());
+                }
+                if !compat.is_empty() {
+                    let best = compat.into_iter().max_by_key(|&idx| {
+                        Self::score_indexed_file(
+                            &self.files[idx],
+                            &clean_tid,
+                            &group_folder_hint,
+                            cand_kind_hint,
+                            url_base.as_deref(),
+                            Some(us),
+                            expected_size,
+                        )
                     });
                     if let Some(idx) = best {
                         return Some(self.files[idx].path.clone());
@@ -404,11 +575,20 @@ impl LocalMediaIndex {
             if let Some(sz) = expected_size {
                 if let Some(indices) = self.by_name_and_size.get(&(lower_att.clone(), sz)).cloned()
                 {
-                    if indices.len() == 1 {
-                        return Some(self.files[indices[0]].path.clone());
+                    let compat: Vec<usize> = indices
+                        .into_iter()
+                        .filter(|&idx| {
+                            Self::is_file_compatible_with_primary_kind(
+                                &self.files[idx],
+                                cand_kind_hint,
+                            )
+                        })
+                        .collect();
+                    if compat.len() == 1 {
+                        return Some(self.files[compat[0]].path.clone());
                     }
                     if let Some(md5) = expected_md5 {
-                        for idx in indices {
+                        for idx in compat {
                             if self.file_md5_hex(idx).as_deref() == Some(md5) {
                                 return Some(self.files[idx].path.clone());
                             }
@@ -418,16 +598,25 @@ impl LocalMediaIndex {
             }
             if !is_generic_basename(&lower_att) {
                 if let Some(indices) = self.by_basename.get(&lower_att).cloned() {
+                    let compat: Vec<usize> = indices
+                        .into_iter()
+                        .filter(|&idx| {
+                            Self::is_file_compatible_with_primary_kind(
+                                &self.files[idx],
+                                cand_kind_hint,
+                            )
+                        })
+                        .collect();
                     if let Some(md5) = expected_md5 {
-                        for idx in &indices {
+                        for idx in &compat {
                             if self.file_md5_hex(*idx).as_deref() == Some(md5) {
                                 return Some(self.files[*idx].path.clone());
                             }
                         }
                     }
                     // Safe unique filename match for user documents (`BaoCao_Q3_2024.xlsx`)
-                    if indices.len() == 1 && lower_att.len() >= 6 {
-                        return Some(self.files[indices[0]].path.clone());
+                    if compat.len() == 1 && lower_att.len() >= 6 {
+                        return Some(self.files[compat[0]].path.clone());
                     }
                 }
             }
@@ -435,6 +624,131 @@ impl LocalMediaIndex {
 
         None
     }
+
+    /// Resolve a local thumbnail/preview image file (e.g. from `richThumb`, `fileThumb`, or `Cache`)
+    /// for a video or media candidate's `thumb_url`.
+    pub fn find_thumb_match(&self, cand: &MediaRelinkCandidate) -> Option<PathBuf> {
+        let thumb_url = cand.thumb_url.as_deref()?.trim();
+        if thumb_url.is_empty() {
+            return None;
+        }
+        let clean_tid = clean_group_id(&cand.thread_id).to_ascii_lowercase();
+        let group_folder_hint = format!("{clean_tid}_group");
+        let thumb_base = extract_url_basename_lower(thumb_url);
+        let thumb_stem = thumb_base.as_deref().map(file_stem_lower);
+
+        let is_thumb_image = |f: &IndexedLocalFile| -> bool {
+            f.folder_kind_hint == FOLDER_HINT_PHOTO || f.quality_rank == QUALITY_RICH_THUMB
+        };
+
+        let mut hits: Vec<usize> = Vec::new();
+        if let Some(ref ts) = thumb_stem {
+            if is_strong_hash_or_unique_stem(ts) {
+                if let Some(indices) = self.by_stem.get(ts) {
+                    hits.extend(indices.iter().copied().filter(|&i| is_thumb_image(&self.files[i])));
+                }
+            }
+        }
+        if hits.is_empty() {
+            if let Some(ref tb) = thumb_base {
+                if tb.len() >= 8 && !is_generic_basename(tb) {
+                    if let Some(indices) = self.by_basename.get(tb) {
+                        hits.extend(
+                            indices
+                                .iter()
+                                .copied()
+                                .filter(|&i| is_thumb_image(&self.files[i])),
+                        );
+                    }
+                }
+            }
+        }
+        if hits.is_empty() {
+            for id_key in [Some(cand.msg_id.as_str()), cand.cli_msg_id.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                let clean_id = id_key.trim().to_ascii_lowercase();
+                if clean_id.is_empty() || clean_id == "0" {
+                    continue;
+                }
+                if let Some(indices) = self.by_msg_id.get(&clean_id) {
+                    hits.extend(indices.iter().copied().filter(|&i| {
+                        let f = &self.files[i];
+                        is_thumb_image(f) && f.quality_rank <= QUALITY_NORMAL_CACHE
+                    }));
+                }
+            }
+        }
+
+        hits.into_iter()
+            .max_by_key(|&idx| {
+                Self::score_indexed_file(
+                    &self.files[idx],
+                    &clean_tid,
+                    &group_folder_hint,
+                    FOLDER_HINT_PHOTO,
+                    thumb_base.as_deref(),
+                    thumb_stem.as_deref(),
+                    None,
+                )
+            })
+            .map(|idx| self.files[idx].path.clone())
+    }
+}
+
+fn is_thread_dir_hint(lower_dir_name: &str) -> bool {
+    let base = lower_dir_name
+        .strip_suffix("_group")
+        .unwrap_or(lower_dir_name);
+    base.len() >= 6 && base.chars().all(|c| c.is_ascii_digit())
+}
+
+fn parse_zalo_gen_cache_filename(lower_stem: &str) -> Option<(u8, String)> {
+    if let Some(rest) = lower_stem.strip_prefix("gen-h-") {
+        return Some((QUALITY_HD_CACHE, rest.to_string()));
+    }
+    if let Some(rest) = lower_stem.strip_prefix("gen-n-") {
+        return Some((QUALITY_NORMAL_CACHE, rest.to_string()));
+    }
+    if let Some(rest) = lower_stem.strip_prefix("gen-t-") {
+        return Some((QUALITY_THUMB_CACHE, rest.to_string()));
+    }
+    None
+}
+
+struct ParsedResourceFilename {
+    msg_id_key: String,
+    strong_hashes: Vec<String>,
+    quality_override: Option<u8>,
+}
+
+fn parse_zalo_resource_filename(lower_stem: &str) -> Option<ParsedResourceFilename> {
+    let parts: Vec<&str> = lower_stem.split('_').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let first = parts[0];
+    if first.len() < 8 || first.len() > 20 || !first.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let quality_override = match *parts.last()? {
+        "h" => Some(QUALITY_HD_CACHE),
+        "n" => Some(QUALITY_NORMAL_CACHE),
+        "t" => Some(QUALITY_THUMB_CACHE),
+        _ => None,
+    };
+    let mut strong_hashes = Vec::new();
+    for &p in &parts[1..] {
+        if p.len() >= 24 && p.chars().all(|c| c.is_ascii_hexdigit()) {
+            strong_hashes.push(p.to_string());
+        }
+    }
+    Some(ParsedResourceFilename {
+        msg_id_key: first.to_string(),
+        strong_hashes,
+        quality_override,
+    })
 }
 
 fn candidate_folder_kind_hint(msg_type: &str) -> u8 {
@@ -517,7 +831,7 @@ fn is_generic_basename(lower: &str) -> bool {
 }
 
 fn quick_count_media_files(dir: &Path, depth: usize, cap: usize) -> usize {
-    if depth > 4 {
+    if depth > 5 {
         return 0;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -576,7 +890,7 @@ pub fn detect_local_zalo_media_dirs() -> Vec<DetectedZaloMediaDirDto> {
         if !seen.insert(key) {
             return;
         }
-        let estimated_files = quick_count_media_files(&path, 0, 50_000);
+        let estimated_files = quick_count_media_files(&path, 0, 200_000);
         out.push(DetectedZaloMediaDirDto {
             path: path.to_string_lossy().into_owned(),
             label,
@@ -904,6 +1218,53 @@ fn rewrite_jxl_display_name(raw_name: Option<&str>, target_mime: &str) -> Option
     Some(name.to_string())
 }
 
+async fn ingest_matched_local_thumb(
+    store: &Arc<AsyncMutex<MessageStore>>,
+    vault: &Arc<MediaVault>,
+    cand: &MediaRelinkCandidate,
+    thumb_url: &str,
+    thumb_path: &Path,
+    cdn_expired: bool,
+) -> Result<()> {
+    let head = read_head_bytes(thumb_path);
+    let mime = detect_mime_for_local_file(thumb_path, &head);
+    if mime == "image/jxl" {
+        let jxl_path = thumb_path.to_path_buf();
+        let (img_bytes, out_mime) =
+            tokio::task::spawn_blocking(move || transcode_jxl_to_webview_image(&jxl_path))
+                .await
+                .map_err(|e| anyhow!("Tác vụ giải mã ảnh thu nhỏ JXL bị hủy: {e}"))??;
+        vault
+            .ingest_relinked_bytes(
+                store,
+                &img_bytes,
+                "thumb",
+                out_mime,
+                Some(thumb_url),
+                Some((cand.thread_id.as_str(), cand.msg_id.as_str())),
+                None,
+                cdn_expired,
+                None,
+            )
+            .await?;
+    } else if mime.starts_with("image/") {
+        vault
+            .ingest_relinked_local_file(
+                store,
+                thumb_path,
+                "thumb",
+                &mime,
+                Some(thumb_url),
+                Some((cand.thread_id.as_str(), cand.msg_id.as_str())),
+                None,
+                cdn_expired,
+                None,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 /// Scan `dirs`, match uncached media messages in `store`, and ingest matched local files into `vault`.
 pub async fn relink_local_media_into_vault<F>(
     store: &Arc<AsyncMutex<MessageStore>>,
@@ -937,6 +1298,8 @@ where
         return Ok(prog);
     }
 
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
     for (i, cand) in candidates.iter().enumerate() {
         prog.checked_messages = i + 1;
         let url = cand.attachment_url.trim();
@@ -944,14 +1307,75 @@ where
             prog.skipped_unmatched += 1;
             continue;
         }
-        // Skip messages already cached locally in Teza's MediaVault
-        if vault.lookup_local_by_url(store, url).await.ok().flatten().is_some() {
+        let cdn_expired =
+            cand.ts > 0 && now_ms.saturating_sub(cand.ts) >= ZALO_CDN_LIKELY_EXPIRED_AGE_MS;
+        let is_video_cand = candidate_folder_kind_hint(&cand.msg_type) == FOLDER_HINT_VIDEO;
+        let thumb_url_opt = cand
+            .thumb_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != url);
+
+        // Skip primary ingestion for messages already cached locally in Teza's MediaVault,
+        // while retroactively protecting >14d blobs from LRU eviction and linking missing thumbnails.
+        if let Some(existing_obj) = vault.lookup_local_by_url(store, url).await.ok().flatten() {
+            if cdn_expired {
+                let _ = vault
+                    .mark_relinked_cdn_expired_if_needed(
+                        store,
+                        &existing_obj,
+                        &cand.thread_id,
+                        &cand.msg_id,
+                        url,
+                    )
+                    .await;
+            }
+            if let Some(turl) = thumb_url_opt {
+                if !is_video_cand
+                    && existing_obj
+                        .mime
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("image/")
+                {
+                    let _ = vault
+                        .link_existing_thumb_alias(
+                            store,
+                            &existing_obj,
+                            &cand.thread_id,
+                            &cand.msg_id,
+                            turl,
+                            cdn_expired,
+                        )
+                        .await;
+                } else if is_video_cand
+                    && vault
+                        .lookup_local_by_url(store, turl)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_none()
+                {
+                    if let Some(thumb_path) = index.find_thumb_match(cand) {
+                        let _ = ingest_matched_local_thumb(
+                            store,
+                            vault,
+                            cand,
+                            turl,
+                            &thumb_path,
+                            cdn_expired,
+                        )
+                        .await;
+                    }
+                }
+            }
             prog.already_cached += 1;
             if i % 25 == 0 {
                 on_progress(&prog);
             }
             continue;
         }
+
         let matched = index.find_match(cand, None, None);
         if let Some(local_path) = matched {
             let head = read_head_bytes(&local_path);
@@ -961,6 +1385,7 @@ where
                 .attachment_name
                 .as_deref()
                 .or_else(|| local_path.file_name().and_then(|s| s.to_str()));
+            let photo_thumb_alias = if is_video_cand { None } else { thumb_url_opt };
 
             let ingest_res = if mime == "image/jxl" {
                 let jxl_path = local_path.clone();
@@ -974,7 +1399,7 @@ where
                     Ok((img_bytes, out_mime)) => {
                         let clean_name = rewrite_jxl_display_name(orig_name_raw, out_mime);
                         vault
-                            .ingest_bytes(
+                            .ingest_relinked_bytes(
                                 store,
                                 &img_bytes,
                                 "photo",
@@ -982,6 +1407,8 @@ where
                                 Some(url),
                                 Some((cand.thread_id.as_str(), cand.msg_id.as_str())),
                                 clean_name.as_deref(),
+                                cdn_expired,
+                                photo_thumb_alias,
                             )
                             .await
                     }
@@ -989,7 +1416,7 @@ where
                 }
             } else {
                 vault
-                    .ingest_local_file(
+                    .ingest_relinked_local_file(
                         store,
                         &local_path,
                         kind,
@@ -997,15 +1424,66 @@ where
                         Some(url),
                         Some((cand.thread_id.as_str(), cand.msg_id.as_str())),
                         orig_name_raw,
+                        cdn_expired,
+                        photo_thumb_alias,
                     )
                     .await
             };
 
             match ingest_res {
-                Ok(_) => prog.relinked += 1,
+                Ok(_) => {
+                    prog.relinked += 1;
+                    if is_video_cand {
+                        if let Some(turl) = thumb_url_opt {
+                            if vault
+                                .lookup_local_by_url(store, turl)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_none()
+                            {
+                                if let Some(thumb_path) = index.find_thumb_match(cand) {
+                                    let _ = ingest_matched_local_thumb(
+                                        store,
+                                        vault,
+                                        cand,
+                                        turl,
+                                        &thumb_path,
+                                        cdn_expired,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                }
                 Err(_) => prog.errors += 1,
             }
         } else {
+            // Even when a video file itself is not present locally, relink its poster thumbnail if found.
+            if is_video_cand {
+                if let Some(turl) = thumb_url_opt {
+                    if vault
+                        .lookup_local_by_url(store, turl)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        if let Some(thumb_path) = index.find_thumb_match(cand) {
+                            let _ = ingest_matched_local_thumb(
+                                store,
+                                vault,
+                                cand,
+                                turl,
+                                &thumb_path,
+                                cdn_expired,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
             prog.skipped_unmatched += 1;
         }
         if i % 15 == 0 {
@@ -1034,14 +1512,43 @@ mod tests {
         let vid_dir = tmp.join("ZaloDownloads").join("video").join("group");
         let file_dir = tmp.join("ZaloDownloads").join("file");
         let rec_dir = tmp.join("Zalo Received Files");
-        let res_dir = tmp.join("ZaloDownloads").join("resource");
+        let res_pic_dir = tmp
+            .join("ZaloDownloads")
+            .join("resource")
+            .join("1014401422666468184")
+            .join("picture");
+        let res_cache_dir = tmp
+            .join("ZaloDownloads")
+            .join("resource")
+            .join("1014401422666468184")
+            .join("Cache");
+        let res_noise_dir = tmp
+            .join("ZaloDownloads")
+            .join("resource")
+            .join("1014401422666468184")
+            .join("fileNoise");
+        let gen_cache_dir = tmp
+            .join("ZaloDownloads")
+            .join("Cache")
+            .join("2167762919749885278");
+        let rich_thumb_dir = tmp.join("ZaloDownloads").join("richThumb");
+        let sticker_dir = tmp.join("ZaloDownloads").join("sticker");
         let noise_dir = tmp.join("ZaloDownloads").join("fileNoise");
-        fs::create_dir_all(&pic_dir).unwrap();
-        fs::create_dir_all(&vid_dir).unwrap();
-        fs::create_dir_all(&file_dir).unwrap();
-        fs::create_dir_all(&rec_dir).unwrap();
-        fs::create_dir_all(&res_dir).unwrap();
-        fs::create_dir_all(&noise_dir).unwrap();
+        for d in [
+            &pic_dir,
+            &vid_dir,
+            &file_dir,
+            &rec_dir,
+            &res_pic_dir,
+            &res_cache_dir,
+            &res_noise_dir,
+            &gen_cache_dir,
+            &rich_thumb_dir,
+            &sticker_dir,
+            &noise_dir,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
 
         let photo_path = pic_dir.join("z777888999_67136e620162926e95e93dc4bc685889.jxl");
         fs::write(&photo_path, b"\xff\x0a\x1a\x49dummy-jxl-payload").unwrap();
@@ -1052,14 +1559,44 @@ mod tests {
         let doc_path = rec_dir.join("BaoCao_Q4_2024.xlsx");
         fs::write(&doc_path, b"PK\x03\x04fake-xlsx-content-123456").unwrap();
 
-        // Excluded DB, .rescache, UI resource/, and XOR-obfuscated fileNoise/ MUST all be ignored
+        // Modern Zalo PC `resource/<tid>/picture/<num>_<id1>_<id2>_<32hex>.jxl` & `resource/<tid>/Cache/*_{n,t}`
+        let res_pic_path = res_pic_dir
+            .join("1731111222333_1014401422666468184_1943001684283423421_aabbccddeeff00112233445566778899.jxl");
+        fs::write(&res_pic_path, b"\xff\x0a\x1a\x49resource-jxl-original").unwrap();
+        let res_cache_t = res_cache_dir
+            .join("1731111222333_1014401422666468184_1943001684283423421_t");
+        fs::write(&res_cache_t, b"\xff\xd8\xff\xe0thumb-jpeg").unwrap();
+        let res_cache_n = res_cache_dir
+            .join("1732222333444_1014401422666468184_1943001684283423421_n");
+        fs::write(&res_cache_n, b"\xff\xd8\xff\xe0normal-jpeg").unwrap();
+        let res_cache_n_thumb = res_cache_dir
+            .join("1732222333444_1014401422666468184_1943001684283423421_t");
+        fs::write(&res_cache_n_thumb, b"\xff\xd8\xff\xe0small-thumb").unwrap();
+
+        // Modern Zalo PC `Cache/<tid>/gen-{h,n,t}-<32hex>`
+        let gen_t_path = gen_cache_dir.join("gen-t-11223344556677889900aabbccddeeff");
+        fs::write(&gen_t_path, b"\xff\xd8\xff\xe0gen-t-jpeg").unwrap();
+        let gen_h_path = gen_cache_dir.join("gen-h-11223344556677889900aabbccddeeff");
+        fs::write(&gen_h_path, b"\xff\xd8\xff\xe0gen-h-jpeg").unwrap();
+
+        // Video poster in `richThumb`
+        let vid_thumb_path =
+            rich_thumb_dir.join("z6443429990142_99887766554433221100ffeeddccbbaa.jpg");
+        fs::write(&vid_thumb_path, b"\xff\xd8\xff\xe0video-poster-jpeg").unwrap();
+
+        // Excluded DB, .rescache, sticker/, and both root + nested XOR-obfuscated fileNoise/ MUST all be ignored
         fs::write(tmp.join("ZaloDownloads").join("secret.db"), b"SQLite format 3\0").unwrap();
         fs::write(pic_dir.join(".rescache"), b"cache").unwrap();
-        fs::write(res_dir.join("sticker_icon.png"), b"\x89PNG").unwrap();
+        fs::write(sticker_dir.join("sticker_icon.png"), b"\x89PNG").unwrap();
         fs::write(noise_dir.join("01af26b366cea3ec586499ade629c7a9"), b"\xc3\xd8\x90\x97").unwrap();
+        fs::write(
+            res_noise_dir.join("02af26b366cea3ec586499ade629c7a9"),
+            b"\xc3\xd8\x90\x97",
+        )
+        .unwrap();
 
         let mut idx = LocalMediaIndex::build(std::slice::from_ref(&tmp));
-        assert_eq!(idx.file_count(), 4);
+        assert_eq!(idx.file_count(), 11);
 
         // 1. Photo matched by msgId (z<msgId>_*.jxl)
         let photo_cand = MediaRelinkCandidate {
@@ -1071,6 +1608,7 @@ mod tests {
                 .to_string(),
             attachment_name: None,
             thumb_url: None,
+            ts: 0,
         };
         assert_eq!(idx.find_match(&photo_cand, None, None), Some(photo_path.clone()));
 
@@ -1084,10 +1622,11 @@ mod tests {
                 .to_string(),
             attachment_name: None,
             thumb_url: None,
+            ts: 0,
         };
         assert_eq!(idx.find_match(&photo_by_stem, None, None), Some(photo_path));
 
-        // 3. Extensionless numeric video/<msgId> match
+        // 3. Extensionless numeric video/<msgId> match + richThumb poster match (and never picks JPEG as video!)
         let vid_cand = MediaRelinkCandidate {
             thread_id: "g554433".to_string(),
             msg_id: "6443429990142".to_string(),
@@ -1095,15 +1634,73 @@ mod tests {
             msg_type: "chat.video.msg".to_string(),
             attachment_url: "https://f61-zpg-r.zdn.vn/video/expired.mp4".to_string(),
             attachment_name: None,
-            thumb_url: None,
+            thumb_url: Some(
+                "https://f61-zpg-r.zdn.vn/thumb/99887766554433221100ffeeddccbbaa.jpg".to_string(),
+            ),
+            ts: 0,
         };
         assert_eq!(idx.find_match(&vid_cand, None, None), Some(vid_path.clone()));
+        assert_eq!(idx.find_thumb_match(&vid_cand), Some(vid_thumb_path));
         assert_eq!(
             detect_mime_for_local_file(&vid_path, &read_head_bytes(&vid_path)),
             "video/mp4"
         );
 
-        // 4. Extensionless MD5-named file in ZaloDownloads/file matched by URL stem
+        // 4. `resource/<tid>/picture/<num>_<id1>_<id2>_<32hex>.jxl` preferred over `resource/<tid>/Cache/*_t`
+        let res_jxl_cand = MediaRelinkCandidate {
+            thread_id: "1014401422666468184".to_string(),
+            msg_id: "9000000001".to_string(),
+            cli_msg_id: Some("1731111222333".to_string()),
+            msg_type: "chat.photo".to_string(),
+            attachment_url:
+                "https://f61-zpg-r.zdn.vn/pic/aabbccddeeff00112233445566778899.jpg".to_string(),
+            attachment_name: None,
+            thumb_url: None,
+            ts: 0,
+        };
+        assert_eq!(idx.find_match(&res_jxl_cand, None, None), Some(res_pic_path));
+
+        // 5. `resource/<tid>/Cache/*_n` preferred over `*_t` when original `.jxl` is absent
+        let res_cache_cand = MediaRelinkCandidate {
+            thread_id: "1014401422666468184".to_string(),
+            msg_id: "9000000002".to_string(),
+            cli_msg_id: Some("1732222333444".to_string()),
+            msg_type: "chat.photo".to_string(),
+            attachment_url: "https://f61-zpg-r.zdn.vn/pic/expired_no_hash.jpg".to_string(),
+            attachment_name: None,
+            thumb_url: None,
+            ts: 0,
+        };
+        assert_eq!(idx.find_match(&res_cache_cand, None, None), Some(res_cache_n));
+
+        // 6. `Cache/<tid>/gen-h-<32hex>` preferred over `gen-t-<32hex>`
+        let gen_cache_cand = MediaRelinkCandidate {
+            thread_id: "2167762919749885278".to_string(),
+            msg_id: "9000000003".to_string(),
+            cli_msg_id: None,
+            msg_type: "chat.photo".to_string(),
+            attachment_url:
+                "https://f61-zpg-r.zdn.vn/pic/11223344556677889900aabbccddeeff.jpg".to_string(),
+            attachment_name: None,
+            thumb_url: None,
+            ts: 0,
+        };
+        assert_eq!(idx.find_match(&gen_cache_cand, None, None), Some(gen_h_path));
+
+        // 7. Video message must NEVER match a JPEG photo cache file in `resource/*/Cache`
+        let missing_vid_cand = MediaRelinkCandidate {
+            thread_id: "1014401422666468184".to_string(),
+            msg_id: "9000000004".to_string(),
+            cli_msg_id: Some("1732222333444".to_string()),
+            msg_type: "chat.video.msg".to_string(),
+            attachment_url: "https://f61-zpg-r.zdn.vn/video/missing.mp4".to_string(),
+            attachment_name: None,
+            thumb_url: None,
+            ts: 0,
+        };
+        assert_eq!(idx.find_match(&missing_vid_cand, None, None), None);
+
+        // 8. Extensionless MD5-named file in ZaloDownloads/file matched by URL stem
         let md5_cand = MediaRelinkCandidate {
             thread_id: "1001".to_string(),
             msg_id: "555555".to_string(),
@@ -1113,6 +1710,7 @@ mod tests {
                 .to_string(),
             attachment_name: None,
             thumb_url: None,
+            ts: 0,
         };
         assert_eq!(idx.find_match(&md5_cand, None, None), Some(md5_file_path.clone()));
         assert_eq!(
@@ -1120,7 +1718,7 @@ mod tests {
             "image/png"
         );
 
-        // 5. Document in Zalo Received Files matched by unique attachment filename
+        // 9. Document in Zalo Received Files matched by unique attachment filename
         let doc_cand = MediaRelinkCandidate {
             thread_id: "1001".to_string(),
             msg_id: "888111222".to_string(),
@@ -1129,6 +1727,7 @@ mod tests {
             attachment_url: "https://f61-zpg-r.zdn.vn/dl/expired_token".to_string(),
             attachment_name: Some("BaoCao_Q4_2024.xlsx".to_string()),
             thumb_url: None,
+            ts: 0,
         };
         assert_eq!(idx.find_match(&doc_cand, None, None), Some(doc_path));
 

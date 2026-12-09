@@ -801,16 +801,28 @@ impl MessageStore {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(
-            "SELECT sha256, kind, mime, size_bytes, thumb_sha256, width, height, duration_ms,
-                    local_state, local_rel_path, is_encrypted, pin_count, created_ts, last_accessed_ts,
-                    cloud_provider, cloud_file_id, cloud_encrypted, cloud_key_ver, cloud_synced_ts
-             FROM media_objects
-             WHERE local_state = 1 AND pin_count = 0 AND LOWER(kind) != 'thumb'
-             ORDER BY last_accessed_ts ASC, created_ts ASC
+            "SELECT o.sha256, o.kind, o.mime, o.size_bytes, o.thumb_sha256, o.width, o.height, o.duration_ms,
+                    o.local_state, o.local_rel_path, o.is_encrypted, o.pin_count, o.created_ts, o.last_accessed_ts,
+                    o.cloud_provider, o.cloud_file_id, o.cloud_encrypted, o.cloud_key_ver, o.cloud_synced_ts
+             FROM media_objects o
+             WHERE o.local_state = 1
+               AND o.pin_count = 0
+               AND LOWER(o.kind) != 'thumb'
+               AND NOT (
+                   (o.cloud_file_id IS NULL OR o.cloud_file_id = '')
+                   AND EXISTS (
+                       SELECT 1 FROM message_media mm
+                       WHERE mm.sha256 = o.sha256 AND mm.cdn_status = ?2
+                   )
+               )
+             ORDER BY o.last_accessed_ts ASC, o.created_ts ASC
              LIMIT ?1",
         )?;
         let rows = stmt
-            .query_map(params![limit as i64], Self::decode_media_object_row)?
+            .query_map(
+                params![limit as i64, MEDIA_CDN_STATUS_EXPIRED],
+                Self::decode_media_object_row,
+            )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
