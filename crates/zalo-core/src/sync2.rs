@@ -1226,6 +1226,82 @@ pub fn sync2_message_to_dto(
                             _ => String::new(),
                         };
                     }
+                } else if msg.msg_type == 26 {
+                    // Poll (`group.poll`): distinguish creation cards from vote/update/close
+                    // activity notices and extract structured `teza-poll:{json}` metadata whenever
+                    // `params` / `ext_info` carries a real `pollId`.
+                    let action_low = att.action.trim().to_ascii_lowercase();
+                    let is_explicit_create = matches!(
+                        action_low.as_str(),
+                        "create" | "new_poll" | "create_poll" | "poll_create" | "poll.create"
+                    );
+                    let is_activity_action = !is_explicit_create
+                        && (matches!(
+                            action_low.as_str(),
+                            "vote"
+                                | "update"
+                                | "close"
+                                | "end"
+                                | "lock"
+                                | "add_option"
+                                | "vote_poll"
+                                | "update_poll"
+                                | "end_poll"
+                                | "close_poll"
+                                | "lock_poll"
+                        ) || action_low.contains("vote")
+                            || action_low.contains("close")
+                            || action_low.contains("lock")
+                            || action_low.contains("end_poll"));
+                    let candidate_text = if !text.trim().is_empty() {
+                        text.trim().to_string()
+                    } else {
+                        att.title.trim().to_string()
+                    };
+                    if is_activity_action
+                        || (!is_explicit_create
+                            && crate::chat::parser::is_poll_update_activity_text(&candidate_text))
+                    {
+                        return None;
+                    }
+                    let parsed_poll = params_val
+                        .as_ref()
+                        .and_then(|pv| crate::chat::parser::parse_poll_value(pv, 0))
+                        .or_else(|| {
+                            parse_attach_params_json(&att.ext_info)
+                                .as_ref()
+                                .and_then(|ev| crate::chat::parser::parse_poll_value(ev, 0))
+                        })
+                        .or_else(|| {
+                            parse_attach_params_json(&att.remains)
+                                .as_ref()
+                                .and_then(|rv| crate::chat::parser::parse_poll_value(rv, 0))
+                        })
+                        .filter(|p| p.poll_id > 0);
+                    if let Some(poll) = parsed_poll {
+                        if let Ok(poll_json) = serde_json::to_string(&poll) {
+                            msg_type = "chat.poll".to_string();
+                            attachment_url = None;
+                            attachment_name = Some(format!("teza-poll:{poll_json}"));
+                            if !poll.question.trim().is_empty() && poll.question.trim() != "Bình chọn" {
+                                text = format!("Bình chọn: {}", poll.question.trim());
+                            } else if text.is_empty() {
+                                text = "Bình chọn".to_string();
+                            }
+                        } else {
+                            msg_type = "chat.info".to_string();
+                            if text.is_empty() && !candidate_text.is_empty() {
+                                text = candidate_text;
+                            }
+                        }
+                    } else {
+                        // Never persist an unstructured `chat.poll` without `teza-poll:{poll_id}`;
+                        // downgrade to readable info notice so it never triggers invalid `poll_id` fetches.
+                        msg_type = "chat.info".to_string();
+                        if text.is_empty() && !candidate_text.is_empty() {
+                            text = candidate_text;
+                        }
+                    }
                 } else if msg.msg_type == 18 {
                     if text.is_empty() {
                         text = if !att.title.trim().is_empty() {
@@ -1245,6 +1321,12 @@ pub fn sync2_message_to_dto(
                 } else if text.is_empty() && !att.title.trim().is_empty() {
                     text = att.title.trim().to_string();
                 }
+            } else if msg.msg_type == 26 {
+                // `msg_type == 26` with no `attachs` entry (plain localized phone DB text).
+                if crate::chat::parser::is_poll_update_activity_text(&text) {
+                    return None;
+                }
+                msg_type = "chat.info".to_string();
             }
 
             if let Some(ref q) = md.quote {
@@ -1301,6 +1383,19 @@ pub fn sync2_message_to_dto(
                 });
             }
         }
+    }
+
+    // Safety net: if `msg_type == 26` had `meta == None` (plain phone DB notice) or failed to
+    // yield a real `teza-poll:{poll_id}` payload, never persist an unstructured `chat.poll` row.
+    if msg.msg_type == 26
+        && !attachment_name
+            .as_deref()
+            .is_some_and(|s| s.starts_with("teza-poll:"))
+    {
+        if crate::chat::parser::is_poll_update_activity_text(&text) {
+            return None;
+        }
+        msg_type = "chat.info".to_string();
     }
 
     if text.is_empty() && attachment_url.is_none() && !is_recalled {
@@ -1934,5 +2029,98 @@ mod tests {
         let hints = extract_sync2_attach_match_hints(&msg).unwrap();
         assert_eq!(hints.0, Some(4096));
         assert_eq!(hints.1.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn sync2_poll_messages_extract_teza_poll_skip_vote_notices_and_downgrade_unstructured_rows() {
+        let g2u = HashMap::new();
+        let names = HashMap::new();
+
+        // 1. Poll creation with structured `params.pollId` -> `chat.poll` with `teza-poll:{...}`
+        let create_msg = Sync2Message {
+            sender_id: "1001".to_string(),
+            client_id: 1_796_824_717_600,
+            msg_type: 26,
+            timestamp: 1_796_824_717_600,
+            global_id: 8_580_151_920_913,
+            content: "Nam tạo cuộc bình chọn mới: Ăn gì trưa nay?".to_string(),
+            meta: Some(Sync2MetaData {
+                attachs: vec![Sync2Attach {
+                    action: "create".to_string(),
+                    params: r#"{"pollId":1201542488,"question":"Ăn gì trưa nay?","isAnonymous":false}"#
+                        .to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let created =
+            sync2_message_to_dto(&create_msg, "7824449531222093021", "9999", None, &g2u, &names)
+                .unwrap();
+        assert_eq!(created.msg_type, "chat.poll");
+        assert_eq!(created.text, "Bình chọn: Ăn gì trưa nay?");
+        let poll_raw = created
+            .attachment_name
+            .as_deref()
+            .and_then(|s| s.strip_prefix("teza-poll:"))
+            .expect("structured teza-poll payload");
+        let parsed: crate::chat::PollDto = serde_json::from_str(poll_raw).unwrap();
+        assert_eq!(parsed.poll_id, 1_201_542_488);
+        assert_eq!(parsed.question, "Ăn gì trưa nay?");
+
+        // 2. Poll vote / update / close activity notices -> skipped (`None`)
+        for (act, content) in [
+            ("vote", "Lưu Văn Tài tham gia cuộc bình chọn: Đăng ký khóa học"),
+            ("update", "Nam đổi lựa chọn trong cuộc bình chọn: Ăn gì trưa nay?"),
+            ("close", "Nam khóa bình chọn: Ăn gì trưa nay?"),
+            ("", "Vinh Poo tham gia cuộc bình chọn: Đăng ký khóa học"),
+        ] {
+            let act_msg = Sync2Message {
+                sender_id: "1002".to_string(),
+                client_id: 1_794_813_714_702,
+                msg_type: 26,
+                timestamp: 1_794_813_714_702,
+                global_id: 8_494_552_441_377,
+                content: content.to_string(),
+                meta: if act.is_empty() {
+                    None
+                } else {
+                    Some(Sync2MetaData {
+                        attachs: vec![Sync2Attach {
+                            action: act.to_string(),
+                            params: r#"{"pollId":1201542488,"question":"Ăn gì trưa nay?"}"#
+                                .to_string(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })
+                },
+                ..Default::default()
+            };
+            assert!(
+                sync2_message_to_dto(&act_msg, "7824449531222093021", "9999", None, &g2u, &names)
+                    .is_none(),
+                "Expected poll activity ({act:?}, {content:?}) to be skipped"
+            );
+        }
+
+        // 3. Plain phone DB poll creation without `pollId` -> downgraded to `chat.info` (never broken `chat.poll`)
+        let plain_create = Sync2Message {
+            sender_id: "1003".to_string(),
+            client_id: 1_794_804_130_283,
+            msg_type: 26,
+            timestamp: 1_794_804_130_283,
+            global_id: 8_493_995_148_731,
+            content: "Chị Quyến Hs tạo cuộc bình chọn mới: Đăng ký tham dự khóa học".to_string(),
+            meta: None,
+            ..Default::default()
+        };
+        let downgraded =
+            sync2_message_to_dto(&plain_create, "617825324094098649", "9999", None, &g2u, &names)
+                .unwrap();
+        assert_eq!(downgraded.msg_type, "chat.info");
+        assert!(downgraded.attachment_name.is_none());
+        assert!(downgraded.text.contains("tạo cuộc bình chọn mới"));
     }
 }

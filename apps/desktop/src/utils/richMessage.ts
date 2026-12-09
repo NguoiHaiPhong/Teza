@@ -79,12 +79,14 @@ export function isReminderMessage(
   return trimmed.startsWith("[Nhắc hẹn]") || trimmed.startsWith("Nhắc hẹn:");
 }
 
-export function isPollMessage(msg: Pick<MessageDto, "msg_type" | "attachment_name" | "text">): boolean {
-  const mt = (msg.msg_type || "").toLowerCase();
-  if (mt.includes("poll")) return true;
+const SYNTHETIC_POLL_MSG_ID_RE = /^(?:local-|demo-)?poll-(\d+)$/;
+
+export function isPollMessage(
+  msg: Pick<MessageDto, "msg_type" | "attachment_name" | "text"> & { msg_id?: string },
+): boolean {
   if (msg.attachment_name?.startsWith(POLL_PREFIX)) return true;
-  const trimmed = (msg.text || "").trim();
-  return trimmed.startsWith("[Bình chọn]") || trimmed.startsWith("Bình chọn:");
+  if (msg.msg_id && SYNTHETIC_POLL_MSG_ID_RE.test(msg.msg_id.trim())) return true;
+  return false;
 }
 
 export function isCallMessage(msg: Pick<MessageDto, "msg_type" | "attachment_name">): boolean {
@@ -1135,14 +1137,20 @@ export function parsePollPayload(
         closed: Boolean(raw.closed),
       };
     } catch {
-      // fall through
+      // fall through to synthetic msg_id check only
     }
   }
+  // Never fabricate a `poll_id` from a real Zalo message ID (e.g. "8493995148731");
+  // only synthetic optimistic poll IDs (`poll-123` / `local-poll-123` / `demo-poll-123`) encode a poll ID.
+  const synMatch = SYNTHETIC_POLL_MSG_ID_RE.exec((msg.msg_id || "").trim());
+  if (!synMatch) {
+    return null;
+  }
+  const parsedId = Number.parseInt(synMatch[1], 10);
   const cleanQuestion = (msg.text || "")
     .replace(/^\[Bình chọn\]\s*/i, "")
     .replace(/^Bình chọn:\s*/i, "")
     .trim();
-  const parsedId = Number.parseInt(msg.msg_id.replace(/\D+/g, ""), 10);
   return {
     poll_id: Number.isFinite(parsedId) ? parsedId : 0,
     question: cleanQuestion || "Bình chọn",

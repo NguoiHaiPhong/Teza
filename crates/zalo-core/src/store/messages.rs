@@ -4644,6 +4644,8 @@ impl MessageStore {
 
         let mut seen_msg_ids: HashSet<(String, String)> = HashSet::with_capacity(messages.len());
         let mut seen_cli_ids: HashSet<(String, String)> = HashSet::new();
+        let mut seen_poll_ids: HashSet<(String, i64)> = HashSet::new();
+        let mut existing_poll_ids_by_thread: HashMap<String, HashSet<i64>> = HashMap::new();
         let mut newest_by_thread: HashMap<String, (i64, String, bool, String)> = HashMap::new();
 
         for m in messages {
@@ -4667,6 +4669,54 @@ impl MessageStore {
             {
                 stats.skipped_messages += 1;
                 continue;
+            }
+            let sync_poll_id = parse_poll_dto_from_attachment_name(m.attachment_name.as_deref())
+                .map(|p| p.poll_id)
+                .filter(|&id| id > 0);
+            if let Some(pid) = sync_poll_id {
+                if !seen_poll_ids.insert((tid.to_string(), pid)) {
+                    stats.skipped_messages += 1;
+                    continue;
+                }
+                let existing_pids = existing_poll_ids_by_thread
+                    .entry(tid.to_string())
+                    .or_insert_with(|| {
+                        let mut pids = HashSet::new();
+                        let cands = poll_thread_id_candidates(tid, None);
+                        if let Ok(mut stmt) = tx.prepare_cached(
+                            "SELECT msg_id, thread_id, attachment_name
+                             FROM messages
+                             WHERE thread_id = ?1
+                               AND (index_mask & 64) != 0",
+                        ) {
+                            for cand in &cands {
+                                if let Ok(mut rows) = stmt.query(params![cand]) {
+                                    while let Ok(Some(row)) = rows.next() {
+                                        let r_mid: String = row.get(0).unwrap_or_default();
+                                        let r_tid: String = row.get(1).unwrap_or_default();
+                                        let enc_att: Option<String> = row.get(2).ok().flatten();
+                                        let r_aad = msg_aad(&r_tid, &r_mid);
+                                        let plain_att = enc_att.as_deref().and_then(|s| {
+                                            self.cipher.decrypt_or_legacy(&r_aad, s).ok()
+                                        });
+                                        if let Some(p) = parse_poll_dto_from_attachment_name(
+                                            plain_att.as_deref(),
+                                        )
+                                        .map(|d| d.poll_id)
+                                        .filter(|&id| id > 0)
+                                        {
+                                            pids.insert(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        pids
+                    });
+                if existing_pids.contains(&pid) {
+                    stats.skipped_messages += 1;
+                    continue;
+                }
             }
 
             // Two separate point-lookups so SQLite uses `PRIMARY KEY (thread_id, msg_id)`

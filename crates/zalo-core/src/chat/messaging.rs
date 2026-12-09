@@ -1355,8 +1355,7 @@ pub async fn list_stickers_with_buckets(
 
     if session.is_authenticated() {
         let keywords = [
-            "", "haha", "hi", "love", "ok", "cry", "thanks", "angry", "happy", "cute", "bye",
-            "good",
+            "haha", "hi", "love", "ok", "cry", "thanks", "angry", "happy", "cute", "bye", "good",
         ];
         let (_, _, _, max_concurrent) = sticker_suggest_timeouts(session.relay.enabled);
         let sem = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
@@ -2197,7 +2196,7 @@ pub async fn list_gifs(session: &Session, recent: Vec<GifItem>) -> Result<Vec<Gi
     }
 
     if session.is_authenticated() {
-        let keywords = ["", "haha", "love", "ok", "hi", "thanks", "cute", "cry"];
+        let keywords = ["haha", "love", "ok", "hi", "thanks", "cute", "cry"];
         let mut set = tokio::task::JoinSet::new();
         for kw in keywords {
             let sess_c = session.clone_shallow();
@@ -7641,6 +7640,48 @@ pub fn encode_link_uri(raw: &str) -> String {
     out
 }
 
+/// Parse decrypted `/api/message/parselink` payload into a `LinkPreviewDto`,
+/// unwrapping Zalo's nested `{ data: { data: { title, desc, href, src, thumb, media } } }` envelope.
+pub fn parse_link_preview_response(dec: &Value, fallback_link: &str) -> LinkPreviewDto {
+    let outer_data = match dec.get("data").unwrap_or(dec) {
+        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+        other => other.clone(),
+    };
+    let data_obj = match outer_data.get("data") {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(outer_data),
+        Some(inner) if inner.is_object() => inner.clone(),
+        _ => outer_data,
+    };
+    let href = pick_str(&data_obj, &["href", "link", "url"])
+        .unwrap_or_else(|| fallback_link.to_string());
+    let title = pick_str(&data_obj, &["title"]).unwrap_or_default();
+    let desc = pick_str(&data_obj, &["desc", "description"]).unwrap_or_default();
+    let src = pick_str(&data_obj, &["src", "source"]).unwrap_or_default();
+    let thumb = pick_str(&data_obj, &["thumb", "thumbUrl", "image"])
+        .map(|u| normalize_media_url(&u))
+        .unwrap_or_default();
+    let link_type = data_obj
+        .get("type")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let media_json = data_obj
+        .get("media")
+        .map(|m| match m {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+        .unwrap_or_default();
+    LinkPreviewDto {
+        href,
+        title,
+        desc,
+        src,
+        thumb,
+        link_type,
+        media_json,
+    }
+}
+
 /// Parse a URL via Zalo PC 26.11.12 `GET /api/message/parselink` (cmd 11285) to obtain rich OpenGraph metadata.
 pub async fn parse_link(session: &Session, raw_url: &str) -> Result<LinkPreviewDto> {
     if !session.is_authenticated() {
@@ -7669,39 +7710,7 @@ pub async fn parse_link(session: &Session, raw_url: &str) -> Result<LinkPreviewD
         if let Ok(raw) = session.get_json(&url).await {
             let dec = session.maybe_decrypt(raw, session.session_key_bytes());
             if check_error_code(&dec).is_ok() {
-                let data = dec.get("data").unwrap_or(&dec);
-                let data_obj = match data {
-                    Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
-                    other => other.clone(),
-                };
-                let href = pick_str(&data_obj, &["href", "link", "url"])
-                    .unwrap_or_else(|| clean_link.to_string());
-                let title = pick_str(&data_obj, &["title"]).unwrap_or_default();
-                let desc = pick_str(&data_obj, &["desc", "description"]).unwrap_or_default();
-                let src = pick_str(&data_obj, &["src", "source"]).unwrap_or_default();
-                let thumb = pick_str(&data_obj, &["thumb", "thumbUrl", "image"])
-                    .map(|u| normalize_media_url(&u))
-                    .unwrap_or_default();
-                let link_type = data_obj
-                    .get("type")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let media_json = data_obj
-                    .get("media")
-                    .map(|m| match m {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    })
-                    .unwrap_or_default();
-                return Ok(LinkPreviewDto {
-                    href,
-                    title,
-                    desc,
-                    src,
-                    thumb,
-                    link_type,
-                    media_json,
-                });
+                return Ok(parse_link_preview_response(&dec, clean_link));
             }
         }
     }
@@ -11186,5 +11195,35 @@ mod tests {
             -100,
         );
         assert_eq!(clamped_card["ttl"], 0);
+    }
+
+    #[test]
+    fn parse_link_preview_response_unwraps_nested_data_data_envelope() {
+        let live_zalo_resp = json!({
+            "error_code": 0,
+            "error_message": "Successful.",
+            "data": {
+                "data": {
+                    "desc": "Teza desktop client",
+                    "href": "https://github.com/NguoiHaiPhong/Teza",
+                    "media": { "count": 0, "type": 0 },
+                    "src": "github.com",
+                    "thumb": "https://photo-link-talk.zadn.vn/photolinkv2/720/sample.jpg",
+                    "title": "GitHub - NguoiHaiPhong/Teza"
+                },
+                "error_maps": {}
+            }
+        });
+        let preview = parse_link_preview_response(
+            &live_zalo_resp,
+            "https://github.com/NguoiHaiPhong/Teza",
+        );
+        assert_eq!(preview.title, "GitHub - NguoiHaiPhong/Teza");
+        assert_eq!(preview.desc, "Teza desktop client");
+        assert_eq!(preview.src, "github.com");
+        assert_eq!(
+            preview.thumb,
+            "https://photo-link-talk.zadn.vn/photolinkv2/720/sample.jpg"
+        );
     }
 }

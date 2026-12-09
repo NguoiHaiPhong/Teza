@@ -10491,6 +10491,7 @@ export default function App() {
           poll.poll_id,
           [trimmed],
           votedOptionIds,
+          msg.msg_id,
         );
         setMessages((prev) => applyPollUpdateToMessages(prev, poll.poll_id, updated, msg.msg_id));
         return true;
@@ -10507,7 +10508,7 @@ export default function App() {
       const poll = parsePollPayload(msg);
       if (!poll || poll.poll_id <= 0) return false;
       try {
-        const updated = await bridge.lockPoll(msg.thread_id, poll.poll_id);
+        const updated = await bridge.lockPoll(msg.thread_id, poll.poll_id, msg.msg_id);
         setMessages((prev) =>
           applyPollUpdateToMessages(prev, poll.poll_id, { ...updated, closed: true }, msg.msg_id),
         );
@@ -10521,7 +10522,7 @@ export default function App() {
   );
 
   const handleRefreshPoll = useCallback(
-    async (msg: MessageDto): Promise<boolean | string> => {
+    async (msg: MessageDto, silent = false): Promise<boolean | string> => {
       const poll = parsePollPayload(msg);
       if (!poll || poll.poll_id <= 0) return false;
       try {
@@ -10529,7 +10530,9 @@ export default function App() {
         setMessages((prev) => applyPollUpdateToMessages(prev, poll.poll_id, updated, msg.msg_id));
         return true;
       } catch (err) {
-        showError(err);
+        if (!silent) {
+          showError(err);
+        }
         return err instanceof Error ? err.message : String(err);
       }
     },

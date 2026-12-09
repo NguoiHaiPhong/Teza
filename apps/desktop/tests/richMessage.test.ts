@@ -110,6 +110,41 @@ test("parsePollPayload parses structured poll metadata cleanly", () => {
   assert.equal(poll.options[0].votes, 3);
 });
 
+test("parsePollPayload never fabricates poll_id from real Zalo msg_id on unstructured Sync V2 poll rows or plain text", () => {
+  // Real Sync V2 row stored without `teza-poll:` payload (13-digit globalMsgId != poll_id)
+  const sync2VoteNotice = makeMsg({
+    msg_id: "8494552441377",
+    msg_type: "chat.poll",
+    text: "Lưu Văn Tài tham gia cuộc bình chọn: Đăng ký tham dự khóa học",
+    attachment_name: null,
+  });
+  assert.equal(isPollMessage(sync2VoteNotice), false);
+  assert.equal(parsePollPayload(sync2VoteNotice), null);
+
+  // Plain text message starting with "Bình chọn:" must NOT be mistaken for an interactive poll
+  const plainText = makeMsg({
+    msg_id: "8580142450742",
+    msg_type: "webchat",
+    text: "Bình chọn: tối nay ăn gì?",
+    attachment_name: null,
+  });
+  assert.equal(isPollMessage(plainText), false);
+  assert.equal(parsePollPayload(plainText), null);
+
+  // Synthetic optimistic poll IDs (`poll-<id>`) still parse cleanly
+  const syntheticPoll = makeMsg({
+    msg_id: "poll-1201542488",
+    msg_type: "chat.poll",
+    text: "Bình chọn: Ăn gì trưa nay?",
+    attachment_name: null,
+  });
+  assert.equal(isPollMessage(syntheticPoll), true);
+  const parsedSyn = parsePollPayload(syntheticPoll);
+  assert.ok(parsedSyn);
+  assert.equal(parsedSyn?.poll_id, 1201542488);
+  assert.equal(parsedSyn?.question, "Ăn gì trưa nay?");
+});
+
 test("formatReminderCountdown formats relative time accurately across locales", () => {
   const now = 1_700_000_000_000;
   assert.equal(formatReminderCountdown(now + 45 * 60_000, now, "vi"), "Còn 45 phút");

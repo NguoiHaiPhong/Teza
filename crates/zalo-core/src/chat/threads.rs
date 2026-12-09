@@ -4434,12 +4434,12 @@ fn extract_explicit_pin_flag(node: &Value, outer: &Value) -> Option<bool> {
 
 fn pinned_fallback_label_for_msg_type(msg_type: &str) -> Option<&'static str> {
     match msg_type.trim().to_ascii_lowercase().as_str() {
-        "chat.photo" | "photo" | "2" => Some("[Hình ảnh]"),
+        "chat.photo" | "photo" | "2" | "32" => Some("[Hình ảnh]"),
         "chat.video.msg" | "video" | "44" => Some("[Video]"),
         "share.file" | "file" | "46" => Some("[Tệp đính kèm]"),
         "chat.voice" | "voice" | "3" | "31" => Some("[Tin nhắn thoại]"),
         "chat.sticker" | "sticker" | "36" => Some("[Sticker]"),
-        "chat.gif" | "gif" => Some("[GIF]"),
+        "chat.gif" | "gif" | "49" => Some("[GIF]"),
         "chat.link" | "link" | "38" => Some("[Liên kết]"),
         "chat.location" | "chat.location.new" | "location" => Some("[Vị trí]"),
         "chat.recommended" | "chat.ecard" | "chat.card" => Some("[Danh thiếp]"),
@@ -7019,6 +7019,7 @@ pub async fn unpin_group_message(
             break;
         }
     }
+    let has_matched_topic = matched_topic.is_some();
     let (topic_id, topic_type) = matched_topic.unwrap_or_else(|| (msg_id.to_string(), 2));
     let topic_obj = json!({ "topicId": topic_id, "topicType": topic_type });
     let unpin_body = obj(&[
@@ -7027,6 +7028,7 @@ pub async fn unpin_group_message(
         ("boardVersion", json!(board_version)),
         ("imei", json!(session.imei)),
     ]);
+    let mut unpinned_ok = false;
     let mut last_err: Option<anyhow::Error> = None;
     if let Ok(params) = session.encoded_params(&unpin_body) {
         for host in &hosts {
@@ -7040,7 +7042,10 @@ pub async fn unpin_group_message(
                     let resp =
                         unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
                     match ensure_error_code_zero(&resp, "Bỏ ghim tin nhắn nhóm thất bại") {
-                        Ok(()) => return Ok(()),
+                        Ok(()) => {
+                            unpinned_ok = true;
+                            break;
+                        }
                         Err(e) if is_expired_err(&e) => return Err(e),
                         Err(e) => last_err = Some(e),
                     }
@@ -7050,33 +7055,61 @@ pub async fn unpin_group_message(
             }
         }
     }
-    let multi_body = obj(&[
-        ("grid", json!(clean)),
-        ("topics", json!([topic_obj])),
-        ("boardVersion", json!(board_version)),
-        ("imei", json!(session.imei)),
-    ]);
-    if let Ok(params) = session.encoded_params(&multi_body) {
-        for host in &hosts {
-            let url = format!(
-                "{}/api/board/multi_unpin?{}&params={params}",
-                host.trim_end_matches('/'),
-                session.common_params()
-            );
-            match session.get_json(&url).await {
-                Ok(raw) => {
-                    let resp =
-                        unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-                    match ensure_error_code_zero(&resp, "Bỏ ghim tin nhắn nhóm thất bại") {
-                        Ok(()) => return Ok(()),
-                        Err(e) if is_expired_err(&e) => return Err(e),
-                        Err(e) => last_err = Some(e),
+    if !unpinned_ok {
+        let multi_body = obj(&[
+            ("grid", json!(clean)),
+            ("topics", json!([topic_obj])),
+            ("boardVersion", json!(board_version)),
+            ("imei", json!(session.imei)),
+        ]);
+        if let Ok(params) = session.encoded_params(&multi_body) {
+            for host in &hosts {
+                let url = format!(
+                    "{}/api/board/multi_unpin?{}&params={params}",
+                    host.trim_end_matches('/'),
+                    session.common_params()
+                );
+                match session.get_json(&url).await {
+                    Ok(raw) => {
+                        let resp = unwrap_data_str(
+                            session.maybe_decrypt(raw, session.session_key_bytes()),
+                        );
+                        match ensure_error_code_zero(&resp, "Bỏ ghim tin nhắn nhóm thất bại") {
+                            Ok(()) => {
+                                unpinned_ok = true;
+                                break;
+                            }
+                            Err(e) if is_expired_err(&e) => return Err(e),
+                            Err(e) => last_err = Some(e),
+                        }
                     }
+                    Err(e) if is_expired_err(&e) => return Err(e),
+                    Err(e) => last_err = Some(e),
                 }
-                Err(e) if is_expired_err(&e) => return Err(e),
-                Err(e) => last_err = Some(e),
             }
         }
+    }
+    // Live Zalo verification confirmed that `/api/board/unpinv2` only clears top pin-bar
+    // highlights while leaving `boardType == 2` pinned-message topics in `/api/board/list`.
+    // For dedicated pinned-message topics (`topic_type == 2`, never notes/reminders/polls),
+    // also remove the topic via `/api/board/topic/remove` so it disappears from pinned lists.
+    if has_matched_topic && topic_type == 2 {
+        let remove_body =
+            crate::chat::board::build_remove_group_topic_body(clean, &topic_id, &session.imei);
+        match post_form_across_hosts(session, &hosts, "api/board/topic/remove", &remove_body).await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(e) => {
+                if unpinned_ok {
+                    return Ok(());
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    if unpinned_ok {
+        return Ok(());
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Bỏ ghim tin nhắn nhóm thất bại")))
 }
@@ -13638,5 +13671,11 @@ mod tests {
             old,
             "https://tt-group-cm.api.zaloapp.com/api/cm/getoldv2?zpw_ver=697&zpw_type=30&params=ENC_PAYLOAD&nretry=0"
         );
+    }
+
+    #[test]
+    fn pinned_fallback_label_handles_numeric_photo_type_32() {
+        assert_eq!(pinned_fallback_label_for_msg_type("32"), Some("[Hình ảnh]"));
+        assert_eq!(pinned_fallback_label_for_msg_type("49"), Some("[GIF]"));
     }
 }

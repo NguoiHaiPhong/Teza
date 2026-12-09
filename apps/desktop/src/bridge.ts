@@ -3641,10 +3641,12 @@ export const bridge = {
     pollId: number,
     newOptions: string[],
     votedOptionIds: number[],
+    msgId?: string,
   ): Promise<PollDto> {
     if (!isTauri()) {
       const list = DEMO_MESSAGES[threadId] ?? [];
       const found = list.find((m) => {
+        if (msgId && m.msg_id === msgId) return true;
         if (!m.attachment_name?.startsWith("teza-poll:")) return false;
         try {
           return (JSON.parse(m.attachment_name.slice("teza-poll:".length)) as Partial<PollDto>).poll_id === pollId;
@@ -3686,12 +3688,14 @@ export const bridge = {
       pollId,
       newOptions,
       votedOptionIds,
+      msgId: msgId ?? null,
     });
   },
-  async lockPoll(threadId: string, pollId: number): Promise<PollDto> {
+  async lockPoll(threadId: string, pollId: number, msgId?: string): Promise<PollDto> {
     if (!isTauri()) {
       const list = DEMO_MESSAGES[threadId] ?? [];
       const found = list.find((m) => {
+        if (msgId && m.msg_id === msgId) return true;
         if (!m.attachment_name?.startsWith("teza-poll:")) return false;
         try {
           return (JSON.parse(m.attachment_name.slice("teza-poll:".length)) as Partial<PollDto>).poll_id === pollId;
@@ -3710,6 +3714,7 @@ export const bridge = {
     return invoke<PollDto>("poll_lock", {
       threadId,
       pollId,
+      msgId: msgId ?? null,
     });
   },
   async captureScreen(opts?: {

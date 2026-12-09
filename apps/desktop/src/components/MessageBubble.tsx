@@ -273,6 +273,7 @@ interface Props {
   ) => Promise<boolean | string | void> | boolean | string | void;
   onRefreshPoll?: (
     msg: MessageDto,
+    silent?: boolean,
   ) => Promise<boolean | string | void> | boolean | string | void;
   currentUserId?: string;
   canManagePolls?: boolean;
@@ -1532,9 +1533,8 @@ export const MessageBubble = memo(function MessageBubble({
   useEffect(() => {
     if (sparsePollId <= 0) return;
     const onOnline = () => {
-      if (!hydratedPollIdsRef.current.has(sparsePollId)) {
-        setPollRetryTick((n) => n + 1);
-      }
+      hydratedPollIdsRef.current.delete(sparsePollId);
+      setPollRetryTick((n) => n + 1);
     };
     window.addEventListener("online", onOnline);
     return () => window.removeEventListener("online", onOnline);
@@ -1548,10 +1548,9 @@ export const MessageBubble = memo(function MessageBubble({
     hydratedPollIdsRef.current.add(sparsePollId);
     setPollBusy(true);
     setPollError(null);
-    void Promise.resolve(onRefreshPoll(msg))
+    void Promise.resolve(onRefreshPoll(msg, true))
       .then((res) => {
         if (res === false || (typeof res === "string" && res.trim().length > 0)) {
-          hydratedPollIdsRef.current.delete(sparsePollId);
           if (!cancelled) {
             setPollError(
               formatPollErrorMessage(typeof res === "string" ? res : "", lang, "load"),
@@ -1560,7 +1559,6 @@ export const MessageBubble = memo(function MessageBubble({
         }
       })
       .catch((err) => {
-        hydratedPollIdsRef.current.delete(sparsePollId);
         if (!cancelled) {
           setPollError(formatPollErrorMessage(err, lang, "load"));
         }
