@@ -98,7 +98,7 @@ export function estimateTimelineEntryHeight(
     } else if (mt.includes("voice") || mt === "3" || mt === "31") {
       height = 76;
     } else if (mt.includes("file") || mt === "19" || mt === "46") {
-      height = 88;
+      height = /\.xml$/i.test((msg.attachment_name || "").trim()) ? 240 : 88;
     } else {
       const text = msg.text || "";
       const explicitLines = text.split(/\r?\n/);

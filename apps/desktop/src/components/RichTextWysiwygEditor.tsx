@@ -12,6 +12,10 @@ import {
 } from "react";
 import type { TextStyleSpanDto } from "../types";
 import { extractAttachmentsFromClipboard } from "../utils/clipboardParse";
+import {
+  inspectClipboardForExcelTable,
+  type ClipboardTablePayload,
+} from "../utils/excelTableXml";
 import { adjustStyleSpansForEdit, sanitizeTextStyleSpans } from "../utils/richText";
 import {
   applyTextEditWithTypingFormat,
@@ -68,6 +72,7 @@ interface RichTextWysiwygEditorProps {
     rect: RichTextSelectionRect | null,
   ) => void;
   onPasteFiles?: (files: File[]) => void;
+  onPasteExcelTable?: (payload: ClipboardTablePayload) => void;
   onContextFormatMenu?: (
     pos: { x: number; y: number },
     sel: { start: number; end: number },
@@ -117,6 +122,7 @@ export const RichTextWysiwygEditor = forwardRef<RichTextEditorHandle, RichTextWy
       onRichChange,
       onSelectionChange,
       onPasteFiles,
+      onPasteExcelTable,
       onContextFormatMenu,
       onKeyDown,
       onFocus,
@@ -296,6 +302,14 @@ export const RichTextWysiwygEditor = forwardRef<RichTextEditorHandle, RichTextWy
           e.preventDefault();
           return;
         }
+        if (onPasteExcelTable) {
+          const excelPayload = inspectClipboardForExcelTable(e.clipboardData);
+          if (excelPayload) {
+            e.preventDefault();
+            onPasteExcelTable(excelPayload);
+            return;
+          }
+        }
         const pastedFiles = extractAttachmentsFromClipboard(e.clipboardData);
         if (pastedFiles.length > 0 && onPasteFiles) {
           e.preventDefault();
@@ -342,7 +356,7 @@ export const RichTextWysiwygEditor = forwardRef<RichTextEditorHandle, RichTextWy
         pendingSelectionRef.current = nextSel;
         onRichChange(nextText, nextStyles, nextSel, { forceUndoBarrier: true });
       },
-      [disabled, onPasteFiles, onRichChange],
+      [disabled, onPasteExcelTable, onPasteFiles, onRichChange],
     );
 
     const handleContextMenu = useCallback(

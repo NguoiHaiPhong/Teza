@@ -95,6 +95,8 @@ import {
   type EmojiStyle,
 } from "../utils/retroEmoticons";
 import { EmojiGlyph, RetroEmoticon } from "./RetroEmoticon";
+import { XmlTableCard } from "./XmlTableCard";
+import { isXmlAttachment } from "../utils/excelTableXml";
 import {
   classifyNonMediaAttachment,
   extractLinkHost,
@@ -3541,7 +3543,18 @@ export const MessageBubble = memo(function MessageBubble({
         )}
 
         {isFileAttachment &&
-          (safeDownloadUrl && onSaveFile ? (
+          (safeDownloadUrl && isXmlAttachment(msg.attachment_name, safeDownloadUrl) ? (
+            <XmlTableCard
+              url={safeDownloadUrl}
+              fileName={(msg.attachment_name || "table.xml").trim()}
+              threadId={msg.thread_id}
+              msgId={msg.msg_id}
+              isOutgoing={msg.is_outgoing}
+              selectMode={selectMode}
+              onSaveFile={onSaveFile}
+              onShowNotice={onShowNotice}
+            />
+          ) : safeDownloadUrl && onSaveFile ? (
             <button
               type="button"
               onClick={(e) => {

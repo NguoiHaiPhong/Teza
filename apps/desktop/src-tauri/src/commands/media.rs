@@ -1331,6 +1331,111 @@ pub(crate) async fn fetch_zinstant_content(
     Ok(hydrated)
 }
 
+const MAX_XML_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+
+fn decode_xml_bytes_to_string(bytes: &[u8]) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("Tệp XML trống".into());
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Ok(String::from_utf8_lossy(&bytes[3..]).into_owned());
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 4 {
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        return Ok(String::from_utf16_lossy(&u16s));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 4 {
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
+            .collect();
+        return Ok(String::from_utf16_lossy(&u16s));
+    }
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+#[tauri::command]
+pub(crate) async fn fetch_xml_file_text(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    suggested_name: Option<String>,
+    thread_id: Option<String>,
+    msg_id: Option<String>,
+) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Đường dẫn tệp XML trống".into());
+    }
+    if trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        let (bytes, _mime) =
+            zalo_core::session::decode_data_url_bytes(trimmed, MAX_XML_PREVIEW_BYTES as usize)
+                .map_err(|e| format!("Không giải mã được tệp XML: {e}"))?;
+        return decode_xml_bytes_to_string(&bytes);
+    }
+
+    let (effective_url, unwrapped_tid, unwrapped_mid) = unwrap_teza_media_url(trimmed)?;
+    let msg_ref_owned = match (
+        thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        msg_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(tid), Some(mid)) => Some((tid.to_string(), mid.to_string())),
+        _ => match (unwrapped_tid, unwrapped_mid) {
+            (Some(tid), Some(mid)) => Some((tid, mid)),
+            _ => None,
+        },
+    };
+    let vault = state.media_vault.read().await.clone();
+    let sess_snapshot = {
+        let sess = state.session.lock().await;
+        sess.clone_shallow()
+    };
+    let msg_ref_borrowed = msg_ref_owned
+        .as_ref()
+        .map(|(tid, mid)| (tid.as_str(), mid.as_str()));
+
+    let _ = suggested_name;
+    let obj = resolve_media_with_tier2_gdrive(
+        Some(&app),
+        &vault,
+        &sess_snapshot,
+        &state.store,
+        &state.gdrive,
+        &state.relay_cfg,
+        &effective_url,
+        "file",
+        msg_ref_borrowed,
+        |_bytes, _total| {},
+    )
+    .await
+    .map_err(|e| format!("Không tải được tệp XML: {e}"))?;
+
+    if obj.size_bytes == 0 {
+        return Err("Tệp XML trống".into());
+    }
+    if obj.size_bytes > MAX_XML_PREVIEW_BYTES {
+        return Err("Tệp XML lớn hơn 2 MB, vui lòng tải về để mở bằng Excel".into());
+    }
+    let bytes = vault
+        .read_range(&obj, 0, obj.size_bytes - 1)
+        .await
+        .map_err(|e| format!("Không đọc được tệp XML từ bộ đệm: {e}"))?;
+    decode_xml_bytes_to_string(&bytes)
+}
+
 pub(crate) const MAX_ATTACHMENT_IMAGE_DATA_URL_BYTES: u64 = 25 * 1024 * 1024;
 
 pub(crate) fn read_raster_image_file_as_data_url(path: &Path) -> Result<String, String> {
@@ -3874,6 +3979,7 @@ pub(crate) fn infer_mime_from_filename_and_bytes(
         "txt" => "text/plain",
         "csv" => "text/csv",
         "json" => "application/json",
+        "xml" => "application/xml",
         _ => "application/octet-stream",
     }
 }

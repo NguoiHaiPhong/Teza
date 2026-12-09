@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Underline, Undo2, Upload, Users, X, Zap } from "lucide-react";
+import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Table2, Underline, Undo2, Upload, Users, X, Zap } from "lucide-react";
 import { bridge, isTauri } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
 import type {
@@ -21,6 +21,17 @@ import type {
   UploadProgressEntry,
 } from "../types";
 import { extFromMime, extractAttachmentsFromClipboard } from "../utils/clipboardParse";
+import {
+  buildExcelXmlFile,
+  inspectClipboardForExcelTable,
+  loadExcelPasteDefault,
+  readClipboardForExcelTable,
+  renderTableToPngFile,
+  saveExcelPasteDefault,
+  type ClipboardTablePayload,
+  type ExcelPasteDefaultPref,
+  type ExcelPasteMode,
+} from "../utils/excelTableXml";
 import { fetchCachedMediaDataUrl, isDataUrl } from "../utils/mediaCache";
 import {
   applyQuickMessageSelection,
@@ -456,6 +467,15 @@ export function Composer({
     onSendSticker ? "sticker" : "emoji",
   );
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
+  const [excelPasteDefault, setExcelPasteDefault] = useState<ExcelPasteDefaultPref>(() =>
+    loadExcelPasteDefault(),
+  );
+  const [excelPasteSaveChecked, setExcelPasteSaveChecked] = useState<boolean>(
+    () => loadExcelPasteDefault() !== "ask",
+  );
+  const [pendingExcelPaste, setPendingExcelPaste] = useState<ClipboardTablePayload | null>(null);
+  const [excelPasteBanner, setExcelPasteBanner] = useState<ExcelPasteMode | null>(null);
+  const excelPasteBannerTimerRef = useRef<number | null>(null);
   const [screenshotMenuOpen, setScreenshotMenuOpen] = useState(false);
   const emojiPinnedRef = useRef(false);
   const emojiHoverOpenTimerRef = useRef<number | null>(null);
@@ -1301,17 +1321,32 @@ export function Composer({
       if (!target) return;
       if (actionsMenuRef.current?.contains(target)) return;
       if (actionsButtonRef.current?.contains(target)) return;
+      setPendingExcelPaste(null);
       setActionsMenuOpen(false);
     };
     const onWindowKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.key === "Escape" &&
-        !event.defaultPrevented &&
-        !isImeComposingEvent(event)
-      ) {
+      if (event.defaultPrevented || isImeComposingEvent(event)) return;
+      if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
+        setPendingExcelPaste(null);
         setActionsMenuOpen(false);
+        return;
+      }
+      if (pendingExcelPaste && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        if (event.key === "1") {
+          event.preventDefault();
+          event.stopPropagation();
+          void handleSelectExcelPasteModeRef.current("image");
+        } else if (event.key === "2") {
+          event.preventDefault();
+          event.stopPropagation();
+          void handleSelectExcelPasteModeRef.current("text");
+        } else if (event.key === "3") {
+          event.preventDefault();
+          event.stopPropagation();
+          void handleSelectExcelPasteModeRef.current("xml");
+        }
       }
     };
     window.addEventListener("pointerdown", onOutsidePointer, true);
@@ -1322,7 +1357,7 @@ export function Composer({
       window.removeEventListener("mousedown", onOutsidePointer, true);
       window.removeEventListener("keydown", onWindowKeyDown, true);
     };
-  }, [actionsMenuOpen, isLocked]);
+  }, [actionsMenuOpen, isLocked, pendingExcelPaste]);
 
   useEffect(() => {
     if (isLocked) {
@@ -2878,6 +2913,111 @@ export function Composer({
   const attachRawFilesRef = useRef(attachRawFiles);
   attachRawFilesRef.current = attachRawFiles;
 
+  const formatExcelPasteModeLabel = (mode: ExcelPasteMode): string => {
+    if (mode === "image") return t("excelPasteModeImage");
+    if (mode === "xml") return t("excelPasteModeXml");
+    return t("excelPasteModeText");
+  };
+
+  const showExcelDefaultBanner = (mode: ExcelPasteMode) => {
+    if (excelPasteBannerTimerRef.current !== null) {
+      window.clearTimeout(excelPasteBannerTimerRef.current);
+    }
+    setExcelPasteBanner(mode);
+    excelPasteBannerTimerRef.current = window.setTimeout(() => {
+      excelPasteBannerTimerRef.current = null;
+      setExcelPasteBanner(null);
+    }, 4500);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (excelPasteBannerTimerRef.current !== null) {
+        window.clearTimeout(excelPasteBannerTimerRef.current);
+      }
+    };
+  }, []);
+
+  const applyExcelTablePaste = async (
+    payload: ClipboardTablePayload,
+    mode: ExcelPasteMode,
+    opts?: { fromSavedDefault?: boolean },
+  ) => {
+    if (mode === "text") {
+      const insertText = payload.plainText;
+      if (!insertText) return;
+      const liveSel = getLiveSelectionRange();
+      const start = Math.max(0, Math.min(liveSel.start, draft.length));
+      const end = Math.max(start, Math.min(liveSel.end, draft.length));
+      const nextText = `${draft.slice(0, start)}${insertText}${draft.slice(end)}`;
+      const nextStyles = adjustStyleSpansForEdit(draft, nextText, textStyles);
+      const nextPos = start + insertText.length;
+      commitRichEdit(nextText, nextStyles, { start: nextPos, end: nextPos }, {
+        forceUndoBarrier: true,
+      });
+      requestAnimationFrame(() => getActiveTextareaEl()?.focus());
+    } else if (mode === "image") {
+      let imgFile = payload.imageFile;
+      if (!imgFile) {
+        imgFile = await renderTableToPngFile(payload.table);
+      }
+      if (!imgFile) {
+        onError(new Error(t("excelPasteRenderImageFailed")));
+        return;
+      }
+      attachRawFilesRef.current([imgFile]);
+    } else if (mode === "xml") {
+      const xmlFile = buildExcelXmlFile(payload.table);
+      attachRawFilesRef.current([xmlFile]);
+    }
+    if (opts?.fromSavedDefault) {
+      showExcelDefaultBanner(mode);
+    }
+  };
+
+  const handleExcelTablePaste = (payload: ClipboardTablePayload) => {
+    if (isLocked) return;
+    if (excelPasteDefault !== "ask") {
+      void applyExcelTablePaste(payload, excelPasteDefault, { fromSavedDefault: true });
+      return;
+    }
+    closeEmojiPicker();
+    setScreenshotMenuOpen(false);
+    setPendingExcelPaste(payload);
+    setActionsMenuOpen(true);
+  };
+
+  const handleExcelTablePasteRef = useRef(handleExcelTablePaste);
+  handleExcelTablePasteRef.current = handleExcelTablePaste;
+
+  const handleSelectExcelPasteMode = async (mode: ExcelPasteMode) => {
+    if (excelPasteSaveChecked) {
+      setExcelPasteDefault(mode);
+      saveExcelPasteDefault(mode);
+    }
+    const payload = pendingExcelPaste ?? (await readClipboardForExcelTable());
+    setPendingExcelPaste(null);
+    setActionsMenuOpen(false);
+    if (!payload) {
+      if (!excelPasteSaveChecked) {
+        onError(new Error(t("excelPasteNoClipboardTable")));
+      }
+      return;
+    }
+    await applyExcelTablePaste(payload, mode);
+  };
+
+  const handleSelectExcelPasteModeRef = useRef(handleSelectExcelPasteMode);
+  handleSelectExcelPasteModeRef.current = handleSelectExcelPasteMode;
+
+  const handleToggleExcelSaveDefault = (checked: boolean) => {
+    setExcelPasteSaveChecked(checked);
+    if (!checked) {
+      setExcelPasteDefault("ask");
+      saveExcelPasteDefault("ask");
+    }
+  };
+
   useEffect(() => {
     if (!globalPasteFallback || isLocked) return;
     const onWindowPaste = (e: ClipboardEvent) => {
@@ -2894,6 +3034,13 @@ export function Composer({
       }
       const target = e.target instanceof Element ? e.target : null;
       if (target?.closest("input, textarea, select, [contenteditable]")) return;
+
+      const excelPayload = inspectClipboardForExcelTable(e.clipboardData);
+      if (excelPayload) {
+        e.preventDefault();
+        handleExcelTablePasteRef.current(excelPayload);
+        return;
+      }
 
       const files = extractAttachmentsFromClipboard(e.clipboardData);
       if (files.length > 0) {
@@ -4462,6 +4609,7 @@ export function Composer({
                     }}
                     onSelectionChange={handleEditorSelectionChange}
                     onPasteFiles={attachRawFiles}
+                    onPasteExcelTable={handleExcelTablePaste}
                     onContextFormatMenu={(pos, sel) => {
                       setEditorContextMenu({ x: pos.x, y: pos.y, sel });
                     }}
@@ -5534,45 +5682,207 @@ export function Composer({
           </div>
         )}
 
-        {actionsMenuOpen && utilityItems.length > 1 && (
+        {excelPasteBanner && !actionsMenuOpen && (
           <div
-            ref={actionsMenuRef}
-            role="menu"
-            data-teza-floating-popup="true"
-            className="teza-anim-pop absolute bottom-full left-3 z-30 mb-2 w-64 max-w-[calc(100vw-2rem)] rounded-2xl p-1.5 shadow-2xl @[540px]:left-4"
+            data-testid="excel-paste-default-banner"
+            className="teza-anim-pop absolute bottom-full left-3 z-20 mb-2 flex items-center gap-2 rounded-xl px-3 py-1.5 text-xs shadow-lg @[540px]:left-4"
             style={{
               background: "var(--bg-panel-solid)",
               border: "1px solid var(--border-subtle)",
               color: "var(--text-primary)",
             }}
           >
-            {utilityItems.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                role="menuitem"
-                disabled={item.disabled}
-                title={item.title ?? item.label}
-                data-testid={`composer-utility-${item.key}`}
-                onMouseDown={item.preserveSelection ? (e) => e.preventDefault() : undefined}
-                onClick={() => {
-                  setActionsMenuOpen(false);
-                  item.onClick();
-                }}
-                className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45"
-                style={item.active ? { background: "var(--accent-soft)", color: "var(--accent)" } : undefined}
-              >
-                {renderUtilityIcon(item.icon, "menu")}
-                <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                {item.active && (
-                  <span
-                    aria-hidden="true"
-                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                    style={{ background: "var(--accent)" }}
-                  />
-                )}
-              </button>
-            ))}
+            <Table2 className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+            <span>
+              {t("excelPasteAppliedDefault", {
+                mode: formatExcelPasteModeLabel(excelPasteBanner),
+              })}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setExcelPasteDefault("ask");
+                setExcelPasteSaveChecked(false);
+                saveExcelPasteDefault("ask");
+                setExcelPasteBanner(null);
+              }}
+              className="rounded-md px-1.5 py-0.5 font-semibold transition hover:underline"
+              style={{ color: "var(--accent)" }}
+            >
+              {t("excelPasteResetDefault")}
+            </button>
+            <button
+              type="button"
+              onClick={() => setExcelPasteBanner(null)}
+              className="hover-menu rounded p-0.5 opacity-70 hover:opacity-100"
+              aria-label={t("close")}
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+
+        {actionsMenuOpen && (utilityItems.length > 1 || pendingExcelPaste) && (
+          <div
+            ref={actionsMenuRef}
+            role="menu"
+            data-teza-floating-popup="true"
+            className="teza-anim-pop absolute bottom-full left-3 z-30 mb-2 w-72 max-w-[calc(100vw-2rem)] rounded-2xl p-1.5 shadow-2xl @[540px]:left-4"
+            style={{
+              background: "var(--bg-panel-solid)",
+              border: "1px solid var(--border-subtle)",
+              color: "var(--text-primary)",
+            }}
+          >
+            {(() => {
+              const renderExcelPasteSection = (highlighted: boolean) => (
+                <div
+                  data-testid="composer-excel-paste-section"
+                  className={`rounded-xl p-2 ${highlighted ? "mb-1.5" : "mt-1"}`}
+                  style={{
+                    background: highlighted ? "var(--accent-soft)" : "var(--bg-surface)",
+                    border: highlighted
+                      ? "1px solid var(--accent)"
+                      : "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div className="mb-1.5 flex items-center justify-between gap-1.5">
+                    <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-semibold">
+                      <Table2
+                        className="h-3.5 w-3.5 shrink-0"
+                        style={{ color: "var(--accent)" }}
+                      />
+                      <span className="truncate">
+                        {pendingExcelPaste
+                          ? t("excelPasteDetectedTitle", {
+                              rows: pendingExcelPaste.table.rowCount,
+                              cols: pendingExcelPaste.table.colCount,
+                            })
+                          : t("excelPasteMenuTitle")}
+                      </span>
+                    </div>
+                    {!pendingExcelPaste && excelPasteDefault !== "ask" && (
+                      <span
+                        className="shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold"
+                        style={{
+                          background: "var(--accent-soft)",
+                          color: "var(--accent)",
+                        }}
+                      >
+                        {t("excelPasteDefaultBadge", {
+                          mode: formatExcelPasteModeLabel(excelPasteDefault),
+                        })}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        {
+                          mode: "image" as const,
+                          label: t("excelPasteModeImage"),
+                          shortcut: "1",
+                          icon: <ImageIcon className="h-3.5 w-3.5 shrink-0" />,
+                        },
+                        {
+                          mode: "text" as const,
+                          label: t("excelPasteModeText"),
+                          shortcut: "2",
+                          icon: <FileText className="h-3.5 w-3.5 shrink-0" />,
+                        },
+                        {
+                          mode: "xml" as const,
+                          label: t("excelPasteModeXml"),
+                          shortcut: "3",
+                          icon: <Table2 className="h-3.5 w-3.5 shrink-0" />,
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const isSaved = excelPasteDefault === opt.mode;
+                      return (
+                        <button
+                          key={opt.mode}
+                          type="button"
+                          role="menuitem"
+                          data-testid={`composer-excel-paste-${opt.mode}`}
+                          onClick={() => void handleSelectExcelPasteMode(opt.mode)}
+                          className="hover-menu flex flex-col items-center justify-center gap-1 rounded-lg px-1.5 py-2 text-[11.5px] font-semibold transition"
+                          style={{
+                            background: isSaved
+                              ? "var(--accent-soft)"
+                              : "var(--bg-panel-solid)",
+                            border: isSaved
+                              ? "1px solid var(--accent)"
+                              : "1px solid var(--border-subtle)",
+                            color: isSaved ? "var(--accent)" : "var(--text-primary)",
+                          }}
+                        >
+                          <span style={{ color: "var(--accent)" }}>{opt.icon}</span>
+                          <span className="truncate leading-tight">
+                            {pendingExcelPaste ? `${opt.shortcut}. ${opt.label}` : opt.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <label
+                    className="mt-2 flex cursor-pointer items-center gap-1.5 text-[11px] select-none"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <input
+                      type="checkbox"
+                      data-testid="composer-excel-paste-save-default"
+                      checked={excelPasteSaveChecked}
+                      onChange={(e) => handleToggleExcelSaveDefault(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[var(--accent)]"
+                    />
+                    <span className="truncate">{t("excelPasteSaveDefault")}</span>
+                  </label>
+                </div>
+              );
+
+              return (
+                <>
+                  {pendingExcelPaste && renderExcelPasteSection(true)}
+                  {utilityItems.map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      role="menuitem"
+                      disabled={item.disabled}
+                      title={item.title ?? item.label}
+                      data-testid={`composer-utility-${item.key}`}
+                      onMouseDown={item.preserveSelection ? (e) => e.preventDefault() : undefined}
+                      onClick={() => {
+                        setPendingExcelPaste(null);
+                        setActionsMenuOpen(false);
+                        item.onClick();
+                      }}
+                      className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45"
+                      style={
+                        item.active
+                          ? { background: "var(--accent-soft)", color: "var(--accent)" }
+                          : undefined
+                      }
+                    >
+                      {renderUtilityIcon(item.icon, "menu")}
+                      <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                      {item.active && (
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 shrink-0 rounded-full"
+                          style={{ background: "var(--accent)" }}
+                        />
+                      )}
+                    </button>
+                  ))}
+                  {!pendingExcelPaste &&
+                    onAddPendingAttachments &&
+                    onSendAttachment &&
+                    renderExcelPasteSection(false)}
+                </>
+              );
+            })()}
           </div>
         )}
 
@@ -5814,6 +6124,7 @@ export function Composer({
               onClick={() => {
                 closeEmojiPicker();
                 setScreenshotMenuOpen(false);
+                setPendingExcelPaste(null);
                 setActionsMenuOpen((v) => !v);
               }}
               title={utilitiesTooltip}
@@ -5881,6 +6192,7 @@ export function Composer({
             }}
             onSelectionChange={handleEditorSelectionChange}
             onPasteFiles={attachRawFiles}
+                    onPasteExcelTable={handleExcelTablePaste}
             onContextFormatMenu={(pos, sel) => {
               setEditorContextMenu({ x: pos.x, y: pos.y, sel });
             }}

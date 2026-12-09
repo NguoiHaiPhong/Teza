@@ -3054,6 +3054,30 @@ export const bridge = {
     ZINSTANT_HYDRATE_CACHE.set(cacheKey, pending);
     return pending;
   },
+  async fetchXmlFileText(
+    url: string,
+    suggestedName?: string | null,
+    threadId?: string | null,
+    msgId?: string | null,
+  ): Promise<string> {
+    const trimmed = (url || "").trim();
+    if (!trimmed) {
+      throw new Error("Đường dẫn tệp XML trống");
+    }
+    if (!isTauri()) {
+      const resp = await fetch(trimmed);
+      if (!resp.ok) {
+        throw new Error(`Không tải được tệp XML (HTTP ${resp.status})`);
+      }
+      return resp.text();
+    }
+    return invoke<string>("fetch_xml_file_text", {
+      url: trimmed,
+      suggestedName: suggestedName?.trim() || null,
+      threadId: threadId?.trim() || null,
+      msgId: msgId?.trim() || null,
+    });
+  },
   async togglePinMessage(
     threadId: string,
     msgId: string,

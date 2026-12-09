@@ -345,6 +345,7 @@ pub fn run() {
             commands::media::reveal_saved_file,
             commands::media::fetch_image_data_url,
             commands::media::fetch_zinstant_content,
+            commands::media::fetch_xml_file_text,
             commands::media::read_attachment_image_data_url,
             commands::media::inspect_attachment_path,
             commands::media::message_send_attachment_path,
