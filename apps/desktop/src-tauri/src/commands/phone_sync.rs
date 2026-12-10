@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::{broadcast, mpsc, Mutex, Semaphore};
+use tokio::sync::{broadcast, mpsc, Mutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 use zalo_core::chat::parser::normalize_ts_ms;
@@ -54,6 +54,19 @@ const SYNC2_CONFIRM_WAKEUP_SCHEDULE_SECS: &[u64] = &[20, 60, 120];
 const SYNC2_IDLE_WAKEUP_SECS: u64 = 30;
 /// Hard inactivity timeout during active batch transfer.
 const SYNC2_TRANSFER_IDLE_TIMEOUT_SECS: u64 = 120;
+/// Short pacing pause between `cmd 591` dispose and next `cmd 590` session start.
+const SYNC2_INTER_SESSION_PACE_MS: u64 = 250;
+/// Retry backoff schedule when sending `cmd 590` hits a transient WebSocket disconnect/timeout.
+const SYNC2_CMD590_RETRY_DELAYS_MS: &[u64] = &[2_500, 5_000, 9_000];
+/// Retry backoff schedule when a Phase 2 slice fails mid-transfer due to transient WS/CDN errors.
+const SYNC2_SESSION_RETRY_DELAYS_MS: &[u64] = &[3_000, 6_000, 10_000];
+/// Maximum time to wait for automatic WebSocket reconnect before attempting retry.
+const SYNC2_WS_RECONNECT_WAIT_SECS: u64 = 25;
+/// `store_meta` key storing the encrypted per-account Sync V2 resume checkpoint JSON.
+const SYNC2_CHECKPOINT_META_KEY: &str = "sync2_resume_checkpoint_v1";
+/// Resume checkpoint validity window (24 hours).
+const SYNC2_CHECKPOINT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+const SYNC2_CHECKPOINT_VERSION: u8 = 1;
 
 /// Monotonic `reqId` sequence matching Zalo PC `XS0q.genNextReqId()` (`"req_<n>"`),
 /// offset well above offline-queue pull IDs (`req_0..req_100`).
@@ -107,6 +120,12 @@ pub struct PhoneSyncStatusDto {
     pub started_at_ms: Option<i64>,
     #[serde(default)]
     pub elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub resume_available_done: usize,
+    #[serde(default)]
+    pub resume_available_total: usize,
+    #[serde(default)]
+    pub resume_saved_ts: Option<i64>,
 }
 
 impl Default for PhoneSyncStatusDto {
@@ -124,6 +143,9 @@ impl Default for PhoneSyncStatusDto {
             last_sync_ts: None,
             started_at_ms: None,
             elapsed_ms: None,
+            resume_available_done: 0,
+            resume_available_total: 0,
+            resume_saved_ts: None,
         }
     }
 }
@@ -132,6 +154,191 @@ impl Default for PhoneSyncStatusDto {
 pub struct PhoneSyncStartOptionsDto {
     pub max_conversations: Option<usize>,
     pub max_messages_per_conv: Option<usize>,
+    #[serde(default)]
+    pub resume: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Sync2ResumeCheckpoint {
+    version: u8,
+    saved_at_ms: i64,
+    max_conversations: Option<usize>,
+    max_messages_per_conv: Option<usize>,
+    total_conversations: usize,
+    completed_partitions: Vec<String>,
+    messages_imported: usize,
+    messages_skipped: usize,
+    batches_done: usize,
+}
+
+fn parse_valid_checkpoint(raw: Option<&str>, now_ms: i64) -> Option<Sync2ResumeCheckpoint> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cp: Sync2ResumeCheckpoint = serde_json::from_str(trimmed).ok()?;
+    if cp.version != SYNC2_CHECKPOINT_VERSION {
+        return None;
+    }
+    if cp.saved_at_ms <= 0 || now_ms.saturating_sub(cp.saved_at_ms) > SYNC2_CHECKPOINT_TTL_MS {
+        return None;
+    }
+    if cp.completed_partitions.is_empty() || cp.completed_partitions.len() >= cp.total_conversations {
+        return None;
+    }
+    Some(cp)
+}
+
+fn filter_remaining_partitions(
+    all_partitions: &[(String, String)],
+    completed: &HashSet<String>,
+) -> (Vec<(String, String)>, usize) {
+    let mut remaining = Vec::with_capacity(all_partitions.len());
+    let mut already_done = 0usize;
+    for item in all_partitions {
+        if completed.contains(&item.0) {
+            already_done += 1;
+        } else {
+            remaining.push(item.clone());
+        }
+    }
+    (remaining, already_done)
+}
+
+async fn load_valid_checkpoint_from_store(
+    state: &AppState,
+    now_ms: i64,
+) -> Option<Sync2ResumeCheckpoint> {
+    let raw = {
+        let store = state.store.lock().await;
+        store
+            .get_meta_string(SYNC2_CHECKPOINT_META_KEY)
+            .ok()
+            .flatten()
+    };
+    parse_valid_checkpoint(raw.as_deref(), now_ms)
+}
+
+async fn clear_checkpoint_in_store(state: &AppState) {
+    let store = state.store.lock().await;
+    let _ = store.set_meta_string(SYNC2_CHECKPOINT_META_KEY, "");
+}
+
+fn apply_checkpoint_fields(st: &mut PhoneSyncStatusDto, cp: Option<&Sync2ResumeCheckpoint>) {
+    if !st.active {
+        if let Some(c) = cp {
+            st.resume_available_done = c.completed_partitions.len();
+            st.resume_available_total = c.total_conversations;
+            st.resume_saved_ts = Some(c.saved_at_ms);
+            return;
+        }
+    }
+    st.resume_available_done = 0;
+    st.resume_available_total = 0;
+    st.resume_saved_ts = None;
+}
+
+/// Returns `true` only for transient WebSocket / CDN transport errors during Sync V2 that
+/// should be automatically retried after waiting for WebSocket reconnect.
+fn is_retryable_sync2_error(err: &str) -> bool {
+    let trimmed = err.trim();
+    if trimmed.is_empty() || trimmed == "CANCELLED" || trimmed == "IMPORT_WORKER_STOPPED" {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    for terminal in [
+        "từ chối đồng bộ",
+        "bị hủy trên điện thoại",
+        "bận đồng bộ",
+        "không đủ dung lượng",
+        "đã đăng xuất",
+        "mã 211",
+        "chưa hỗ trợ đồng bộ",
+        "quá thời gian chờ bạn nhấn",
+        "điện thoại chưa phản hồi",
+        "giải mã gói đồng bộ",
+        "lỗi luồng giải mã",
+        "lỗi lưu lịch sử vào sqlite",
+        "lỗi tác vụ giải mã",
+    ] {
+        if lower.contains(terminal) {
+            return false;
+        }
+    }
+    [
+        "kết nối websocket bị ngắt",
+        "quá thời gian chờ phản hồi websocket",
+        "lỗi gửi khung websocket",
+        "kết nối websocket zalo chưa sẵn sàng",
+        "không gửi được yêu cầu đồng bộ tới zalo",
+        "kênh sự kiện websocket đã đóng",
+        "tải gói đồng bộ",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_sync2_still_valid(app: &AppHandle, rt: &PhoneSyncRuntime, expected_epoch: u64) -> bool {
+    if rt.cancel_flag.load(Ordering::Acquire) {
+        return false;
+    }
+    app.try_state::<AppState>()
+        .is_some_and(|st| st.account.current_epoch() == expected_epoch)
+}
+
+async fn cancellable_sleep_sync2(
+    app: &AppHandle,
+    rt: &PhoneSyncRuntime,
+    expected_epoch: u64,
+    dur: Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + dur;
+    loop {
+        if !is_sync2_still_valid(app, rt, expected_epoch) {
+            return Err("CANCELLED".to_string());
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        let step = (deadline - now).min(Duration::from_millis(200));
+        tokio::time::sleep(step).await;
+    }
+}
+
+async fn wait_for_ws_reconnect_with_backoff(
+    app: &AppHandle,
+    rt: &PhoneSyncRuntime,
+    expected_epoch: u64,
+    backoff: Duration,
+) -> Result<(), String> {
+    update_and_emit_status(app, rt, |st| {
+        st.phase = "reconnecting".to_string();
+    })
+    .await;
+    cancellable_sleep_sync2(app, rt, expected_epoch, backoff).await?;
+
+    let wait_deadline =
+        tokio::time::Instant::now() + Duration::from_secs(SYNC2_WS_RECONNECT_WAIT_SECS);
+    while !rt.is_ws_connected() {
+        if !is_sync2_still_valid(app, rt, expected_epoch) {
+            return Err("CANCELLED".to_string());
+        }
+        let now = tokio::time::Instant::now();
+        if now >= wait_deadline {
+            break;
+        }
+        let notified = rt.ws_connected_notify.notified();
+        if rt.is_ws_connected() {
+            break;
+        }
+        let step = (wait_deadline - now).min(Duration::from_millis(300));
+        let _ = tokio::time::timeout(step, notified).await;
+    }
+    if !is_sync2_still_valid(app, rt, expected_epoch) {
+        return Err("CANCELLED".to_string());
+    }
+    Ok(())
 }
 
 pub struct PhoneSyncRuntime {
@@ -140,6 +347,8 @@ pub struct PhoneSyncRuntime {
     cancel_flag: Arc<AtomicBool>,
     active_sync_id: Mutex<Option<String>>,
     ws_events: broadcast::Sender<Sync2WsEvent>,
+    ws_connected: Arc<AtomicBool>,
+    ws_connected_notify: Arc<Notify>,
     temp_key: Mutex<Option<(String, i64)>>,
     relink_running: Arc<AtomicBool>,
 }
@@ -159,9 +368,22 @@ impl PhoneSyncRuntime {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             active_sync_id: Mutex::new(None),
             ws_events: tx,
+            ws_connected: Arc::new(AtomicBool::new(false)),
+            ws_connected_notify: Arc::new(Notify::new()),
             temp_key: Mutex::new(None),
             relink_running: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn set_ws_connected(&self, connected: bool) {
+        self.ws_connected.store(connected, Ordering::Release);
+        if connected {
+            self.ws_connected_notify.notify_waiters();
+        }
+    }
+
+    pub fn is_ws_connected(&self) -> bool {
+        self.ws_connected.load(Ordering::Acquire)
     }
 
     pub async fn record_temp_key(&self, key: String, now_ms: i64) {
@@ -214,6 +436,15 @@ impl PhoneSyncRuntime {
             }
         }
         let has_tk = self.valid_temp_key(chrono_now_ms()).await.is_some();
+        let cp = if let Some(app_handle) = app {
+            if let Some(st_app) = app_handle.try_state::<AppState>() {
+                load_valid_checkpoint_from_store(&st_app, chrono_now_ms()).await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let snapshot = {
             let mut st = self.status.lock().await;
             if st.active {
@@ -222,6 +453,7 @@ impl PhoneSyncRuntime {
                 st.error_message = None;
             }
             st.has_temp_key = has_tk;
+            apply_checkpoint_fields(&mut st, cp.as_ref());
             st.clone()
         };
         if let Some(app_handle) = app {
@@ -235,6 +467,7 @@ impl PhoneSyncRuntime {
         ws_cmd: Option<&WsCommandSender>,
         app: Option<&AppHandle>,
     ) {
+        self.set_ws_connected(false);
         *self.temp_key.lock().await = None;
         let _ = self.cancel_active(ws_cmd, None).await;
         let reset = {
@@ -252,13 +485,24 @@ async fn update_and_emit_status<F>(app: &AppHandle, rt: &PhoneSyncRuntime, mutat
 where
     F: FnOnce(&mut PhoneSyncStatusDto),
 {
-    let has_tk = rt.valid_temp_key(chrono_now_ms()).await.is_some();
-    let snapshot = {
+    let now_ms = chrono_now_ms();
+    let has_tk = rt.valid_temp_key(now_ms).await.is_some();
+    let mut snapshot = {
         let mut st = rt.status.lock().await;
         mutate(&mut st);
         st.has_temp_key = has_tk;
         st.clone()
     };
+    if !snapshot.active {
+        let cp = if let Some(st_app) = app.try_state::<AppState>() {
+            load_valid_checkpoint_from_store(&st_app, now_ms).await
+        } else {
+            None
+        };
+        let mut st = rt.status.lock().await;
+        apply_checkpoint_fields(&mut st, cp.as_ref());
+        snapshot = st.clone();
+    }
     let _ = app.emit("core://phone-sync-status", &snapshot);
 }
 
@@ -363,64 +607,111 @@ where
         return Err("CANCELLED".to_string());
     }
 
-    let ek = Sync2KeyPair::generate().map_err(|e| format!("Lỗi tạo khóa Sync2: {e}"))?;
-    let sync_id = generate_sync_id().map_err(|e| format!("Lỗi tạo mã phiên đồng bộ: {e}"))?;
-    *rt.active_sync_id.lock().await = Some(sync_id.clone());
-
-    let req_id = next_sync2_req_id();
-    let frame = build_sync2_request_frame(
-        &req_id,
-        &sync_id,
-        0, // Full history sync
-        &ik.public_key_b64(),
-        &ek.public_key_b64(),
-        temp_key,
-        device_name,
-        req_type,
-        priority,
-        queries,
-        DEFAULT_SYNC2_BATCH_SIZE,
-        ussidx,
-    );
-
-    eprintln!(
-        "[teza][sync2] send cmd=590 req_id={req_id} sid={}.. ussidx={ussidx} type={req_type} priority={priority} queries={} has_temp_key={}",
-        short_sync_id(&sync_id),
-        queries.len(),
-        !temp_key.is_empty()
-    );
-
-    let ack = ws_cmd
-        .send_request(frame, req_id.clone(), Duration::from_secs(20))
-        .await
-        .map_err(|e| format!("Không gửi được yêu cầu đồng bộ tới Zalo: {e}"))?;
-
-    let ack_code = extract_ack_error_code(&ack);
-    let ack_msg = extract_ack_error_message(&ack);
-    eprintln!(
-        "[teza][sync2] ack cmd=590 req_id={req_id} sid={}.. ussidx={ussidx} code={ack_code} msg={}",
-        short_sync_id(&sync_id),
-        ack_msg.as_deref().unwrap_or("")
-    );
-    if crate::diag::enabled() {
-        crate::diag::log_line(
-            "sync2-ack",
-            &format!(
-                "cmd=590 ussidx={ussidx} type={req_type} code={ack_code} shape={}",
-                crate::diag::redact_json_structure(&ack)
-            ),
-        );
-    }
-    if ack_code != 0 {
-        *rt.active_sync_id.lock().await = None;
-        return Err(format_sync2_ack_error(ack_code, ack_msg.as_deref()));
-    }
-
     let active_phase = if req_type == "conversation" {
         "syncing_conversations"
     } else {
         "syncing_messages"
     };
+
+    let mut cmd_attempt = 0usize;
+    let (ek, sync_id, ack) = loop {
+        if !is_still_valid() {
+            *rt.active_sync_id.lock().await = None;
+            return Err("CANCELLED".to_string());
+        }
+        let ek_try = Sync2KeyPair::generate().map_err(|e| format!("Lỗi tạo khóa Sync2: {e}"))?;
+        let sync_id_try =
+            generate_sync_id().map_err(|e| format!("Lỗi tạo mã phiên đồng bộ: {e}"))?;
+        *rt.active_sync_id.lock().await = Some(sync_id_try.clone());
+
+        let req_id = next_sync2_req_id();
+        let frame = build_sync2_request_frame(
+            &req_id,
+            &sync_id_try,
+            0, // Full history sync
+            &ik.public_key_b64(),
+            &ek_try.public_key_b64(),
+            temp_key,
+            device_name,
+            req_type,
+            priority,
+            queries,
+            DEFAULT_SYNC2_BATCH_SIZE,
+            ussidx,
+        );
+
+        eprintln!(
+            "[teza][sync2] send cmd=590 req_id={req_id} sid={}.. ussidx={ussidx} type={req_type} priority={priority} queries={} has_temp_key={} attempt={}",
+            short_sync_id(&sync_id_try),
+            queries.len(),
+            !temp_key.is_empty(),
+            cmd_attempt + 1
+        );
+
+        match ws_cmd
+            .send_request(frame, req_id.clone(), Duration::from_secs(20))
+            .await
+        {
+            Ok(ack) => {
+                let ack_code = extract_ack_error_code(&ack);
+                let ack_msg = extract_ack_error_message(&ack);
+                eprintln!(
+                    "[teza][sync2] ack cmd=590 req_id={req_id} sid={}.. ussidx={ussidx} code={ack_code} msg={}",
+                    short_sync_id(&sync_id_try),
+                    ack_msg.as_deref().unwrap_or("")
+                );
+                if crate::diag::enabled() {
+                    crate::diag::log_line(
+                        "sync2-ack",
+                        &format!(
+                            "cmd=590 ussidx={ussidx} type={req_type} code={ack_code} shape={}",
+                            crate::diag::redact_json_structure(&ack)
+                        ),
+                    );
+                }
+                break (ek_try, sync_id_try, ack);
+            }
+            Err(e) => {
+                let err_str = format!("Không gửi được yêu cầu đồng bộ tới Zalo: {e}");
+                if cmd_attempt < SYNC2_CMD590_RETRY_DELAYS_MS.len()
+                    && is_retryable_sync2_error(&err_str)
+                {
+                    let delay_ms = SYNC2_CMD590_RETRY_DELAYS_MS[cmd_attempt];
+                    cmd_attempt += 1;
+                    eprintln!(
+                        "[teza][sync2] cmd=590 transient WS error (ussidx={ussidx}, type={req_type}): {err_str}; waiting for WS reconnect & retrying {cmd_attempt}/{} after {delay_ms}ms",
+                        SYNC2_CMD590_RETRY_DELAYS_MS.len()
+                    );
+                    *rt.active_sync_id.lock().await = None;
+                    wait_for_ws_reconnect_with_backoff(
+                        app,
+                        rt,
+                        expected_epoch,
+                        Duration::from_millis(delay_ms),
+                    )
+                    .await?;
+                    update_and_emit_status(app, rt, |st| {
+                        st.phase = if !already_confirmed && temp_key.is_empty() {
+                            "requesting".to_string()
+                        } else {
+                            active_phase.to_string()
+                        };
+                    })
+                    .await;
+                    continue;
+                }
+                *rt.active_sync_id.lock().await = None;
+                return Err(err_str);
+            }
+        }
+    };
+
+    let ack_code = extract_ack_error_code(&ack);
+    let ack_msg = extract_ack_error_message(&ack);
+    if ack_code != 0 {
+        *rt.active_sync_id.lock().await = None;
+        return Err(format_sync2_ack_error(ack_code, ack_msg.as_deref()));
+    }
 
     // Match Zalo PC `AS+M` state machine: on manual sync (`temp_key` empty and not yet confirmed),
     // immediately surface the "open Zalo on phone & tap Sync now" banner right after cmd 590 ACK,
@@ -902,6 +1193,7 @@ async fn resolve_missing_global_uids(
 async fn execute_phone_sync_v2(
     app: AppHandle,
     options: PhoneSyncStartOptionsDto,
+    resume_checkpoint: Option<Sync2ResumeCheckpoint>,
     expected_epoch: u64,
 ) {
     let Some(state) = app.try_state::<AppState>() else {
@@ -1144,6 +1436,31 @@ async fn execute_phone_sync_v2(
         let meta_ms = t_meta_start.elapsed().as_millis();
         let t_phase2_start = tokio::time::Instant::now();
 
+        let total_convs_for_run = partition_items.len();
+        let mut initial_completed_set: HashSet<String> = HashSet::new();
+        let mut initial_completed_vec: Vec<String> = Vec::new();
+        let (pending_partitions, already_done_convs) = if let Some(ref cp) = resume_checkpoint {
+            for p in &cp.completed_partitions {
+                if initial_completed_set.insert(p.clone()) {
+                    initial_completed_vec.push(p.clone());
+                }
+            }
+            filter_remaining_partitions(&partition_items, &initial_completed_set)
+        } else {
+            (partition_items, 0usize)
+        };
+
+        update_and_emit_status(&app, &rt, |st| {
+            st.conversations_total = total_convs_for_run;
+            st.conversations_done = already_done_convs;
+            st.phase = "syncing_messages".to_string();
+        })
+        .await;
+
+        if pending_partitions.is_empty() {
+            return Ok(());
+        }
+
         // Phase 2: Request historical messages in partition groups while a dedicated background
         // import worker overlaps protobuf decoding, `/api/gid/decrypt`, and SQLite batch writes
         // with the next session's WebSocket requests and HTTPS CDN downloads.
@@ -1151,6 +1468,7 @@ async fn execute_phone_sync_v2(
             Batch(Vec<Vec<u8>>),
             SessionDone {
                 conversations_done: usize,
+                completed_slice: Vec<String>,
                 refresh_threads: bool,
             },
         }
@@ -1166,6 +1484,10 @@ async fn execute_phone_sync_v2(
         let conv_map_w = conv_id_to_thread_id;
         let known_names_w = known_names;
         let store_w = state.store.clone();
+        let cp_max_convs = options.max_conversations;
+        let cp_max_msgs = options.max_messages_per_conv;
+        let mut cp_completed_set = initial_completed_set;
+        let mut cp_completed_vec = initial_completed_vec;
 
         let import_handle: JoinHandle<Result<(), String>> = tokio::spawn(async move {
             while let Some(job) = import_rx.recv().await {
@@ -1287,8 +1609,36 @@ async fn execute_phone_sync_v2(
                     }
                     Sync2ImportJob::SessionDone {
                         conversations_done,
+                        completed_slice,
                         refresh_threads,
                     } => {
+                        for p in completed_slice {
+                            if cp_completed_set.insert(p.clone()) {
+                                cp_completed_vec.push(p);
+                            }
+                        }
+                        // Persist encrypted resume checkpoint AFTER every SQLite batch for this
+                        // slice has committed so interrupted runs can resume without re-fetching.
+                        if !cp_completed_vec.is_empty()
+                            && cp_completed_vec.len() < total_convs_for_run
+                        {
+                            let snap = rt_w.status.lock().await.clone();
+                            let cp = Sync2ResumeCheckpoint {
+                                version: SYNC2_CHECKPOINT_VERSION,
+                                saved_at_ms: chrono_now_ms(),
+                                max_conversations: cp_max_convs,
+                                max_messages_per_conv: cp_max_msgs,
+                                total_conversations: total_convs_for_run,
+                                completed_partitions: cp_completed_vec.clone(),
+                                messages_imported: snap.messages_imported,
+                                messages_skipped: snap.messages_skipped,
+                                batches_done: snap.batches_done,
+                            };
+                            if let Ok(json_str) = serde_json::to_string(&cp) {
+                                let store = store_w.lock().await;
+                                let _ = store.set_meta_string(SYNC2_CHECKPOINT_META_KEY, &json_str);
+                            }
+                        }
                         update_and_emit_status(&app_w, &rt_w, |st| {
                             st.conversations_done = conversations_done;
                         })
@@ -1318,16 +1668,25 @@ async fn execute_phone_sync_v2(
             .unwrap_or(2_147_483_647);
 
         let phase2_res: Result<(), String> = async {
+            // Brief pacing pause after Phase 1 `cmd 591` dispose before opening Phase 2.
+            cancellable_sleep_sync2(
+                &app,
+                &rt,
+                expected_epoch,
+                Duration::from_millis(SYNC2_INTER_SESSION_PACE_MS),
+            )
+            .await?;
+
             let mut offset = 0usize;
             let mut is_first_group = true;
-            while offset < partition_items.len() {
+            while offset < pending_partitions.len() {
                 let batch_len = if is_first_group {
                     SYNC2_FIRST_PRIORITY_PARTITIONS
                 } else {
                     SYNC2_MESSAGE_PARTITIONS_PER_SESSION
                 };
-                let end = (offset + batch_len).min(partition_items.len());
-                let slice = &partition_items[offset..end];
+                let end = (offset + batch_len).min(pending_partitions.len());
+                let slice = &pending_partitions[offset..end];
                 let queries: Vec<Sync2PartitionQuery> = slice
                     .iter()
                     .map(|(part, _)| Sync2PartitionQuery {
@@ -1338,57 +1697,92 @@ async fn execute_phone_sync_v2(
                     })
                     .collect();
                 let priority = if is_first_group { 0 } else { 2 };
-                ussidx = ussidx.saturating_add(1);
 
-                let tx_cb = import_tx.clone();
-                let cancel_cb = rt.cancel_flag.clone();
+                // Retry each Phase 2 slice on transient WebSocket/CDN interruptions while keeping
+                // the same `ik` so the phone stays confirmed without re-prompting the user.
+                let mut slice_attempt = 0usize;
+                loop {
+                    ussidx = ussidx.saturating_add(1);
+                    let tx_cb = import_tx.clone();
+                    let cancel_cb = rt.cancel_flag.clone();
 
-                // Zalo PC only passes one-time `tempKey` on the very first session (`ussidx == 0`);
-                // subsequent sessions pass `""` and inherit confirmation via the same `ik`.
-                run_sync2_session(
-                    &app,
-                    &rt,
-                    &sess,
-                    &ws_cmd,
-                    &mut ws_rx,
-                    &ik,
-                    "",
-                    &device_name,
-                    "message",
-                    priority,
-                    &queries,
-                    ussidx,
-                    true,
-                    expected_epoch,
-                    move |payloads| {
-                        let tx_i = tx_cb.clone();
-                        let cancel_i = cancel_cb.clone();
-                        Box::pin(async move {
-                            if cancel_i.load(Ordering::Acquire) {
-                                return Err("CANCELLED".to_string());
-                            }
-                            if payloads.is_empty() {
-                                return Ok(());
-                            }
-                            if tx_i.send(Sync2ImportJob::Batch(payloads)).await.is_err() {
-                                return Err(if cancel_i.load(Ordering::Acquire) {
-                                    "CANCELLED".to_string()
-                                } else {
-                                    "IMPORT_WORKER_STOPPED".to_string()
-                                });
-                            }
-                            Ok(())
-                        })
-                    },
-                )
-                .await?;
+                    // Zalo PC only passes one-time `tempKey` on the very first session (`ussidx == 0`);
+                    // subsequent sessions pass `""` and inherit confirmation via the same `ik`.
+                    let session_res = run_sync2_session(
+                        &app,
+                        &rt,
+                        &sess,
+                        &ws_cmd,
+                        &mut ws_rx,
+                        &ik,
+                        "",
+                        &device_name,
+                        "message",
+                        priority,
+                        &queries,
+                        ussidx,
+                        true,
+                        expected_epoch,
+                        move |payloads| {
+                            let tx_i = tx_cb.clone();
+                            let cancel_i = cancel_cb.clone();
+                            Box::pin(async move {
+                                if cancel_i.load(Ordering::Acquire) {
+                                    return Err("CANCELLED".to_string());
+                                }
+                                if payloads.is_empty() {
+                                    return Ok(());
+                                }
+                                if tx_i.send(Sync2ImportJob::Batch(payloads)).await.is_err() {
+                                    return Err(if cancel_i.load(Ordering::Acquire) {
+                                        "CANCELLED".to_string()
+                                    } else {
+                                        "IMPORT_WORKER_STOPPED".to_string()
+                                    });
+                                }
+                                Ok(())
+                            })
+                        },
+                    )
+                    .await;
 
+                    match session_res {
+                        Ok(()) => break,
+                        Err(err)
+                            if slice_attempt < SYNC2_SESSION_RETRY_DELAYS_MS.len()
+                                && is_retryable_sync2_error(&err) =>
+                        {
+                            let delay_ms = SYNC2_SESSION_RETRY_DELAYS_MS[slice_attempt];
+                            slice_attempt += 1;
+                            eprintln!(
+                                "[teza][sync2] Phase 2 slice {offset}..{end} transient failure: {err}; waiting for WS reconnect & retrying {slice_attempt}/{} after {delay_ms}ms",
+                                SYNC2_SESSION_RETRY_DELAYS_MS.len()
+                            );
+                            wait_for_ws_reconnect_with_backoff(
+                                &app,
+                                &rt,
+                                expected_epoch,
+                                Duration::from_millis(delay_ms),
+                            )
+                            .await?;
+                            update_and_emit_status(&app, &rt, |st| {
+                                st.phase = "syncing_messages".to_string();
+                            })
+                            .await;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+
+                let completed_slice: Vec<String> =
+                    slice.iter().map(|(part, _)| part.clone()).collect();
                 offset = end;
                 is_first_group = false;
 
                 if import_tx
                     .send(Sync2ImportJob::SessionDone {
-                        conversations_done: offset,
+                        conversations_done: already_done_convs.saturating_add(offset),
+                        completed_slice,
                         refresh_threads: offset <= SYNC2_FIRST_PRIORITY_PARTITIONS,
                     })
                     .await
@@ -1399,6 +1793,17 @@ async fn execute_phone_sync_v2(
                     } else {
                         "IMPORT_WORKER_STOPPED".to_string()
                     });
+                }
+
+                // Short pacing delay between `cmd 591` dispose and next `cmd 590` request.
+                if offset < pending_partitions.len() {
+                    cancellable_sleep_sync2(
+                        &app,
+                        &rt,
+                        expected_epoch,
+                        Duration::from_millis(SYNC2_INTER_SESSION_PACE_MS),
+                    )
+                    .await?;
                 }
             }
             Ok(())
@@ -1450,6 +1855,7 @@ async fn execute_phone_sync_v2(
         }
         match result {
             Ok(()) => {
+                clear_checkpoint_in_store(&st_app).await;
                 let finished_at = chrono_now_ms();
                 update_and_emit_status(&app, &rt, |st| {
                     st.active = false;
@@ -1495,7 +1901,12 @@ async fn execute_phone_sync_v2(
 pub(crate) async fn phone_sync_get_status(
     state: State<'_, AppState>,
 ) -> Result<PhoneSyncStatusDto, String> {
-    Ok(state.account.phone_sync.status_snapshot().await)
+    let mut snap = state.account.phone_sync.status_snapshot().await;
+    if !snap.active {
+        let cp = load_valid_checkpoint_from_store(&state, chrono_now_ms()).await;
+        apply_checkpoint_fields(&mut snap, cp.as_ref());
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -1530,31 +1941,57 @@ pub(crate) async fn phone_sync_start(
 
     let now_ms = chrono_now_ms();
     let has_tk = rt.valid_temp_key(now_ms).await.is_some();
+    let mut opts = options.unwrap_or_default();
+    let resume_cp = if opts.resume.unwrap_or(false) {
+        let cp = load_valid_checkpoint_from_store(&state, now_ms).await;
+        if let Some(ref c) = cp {
+            opts.max_conversations = c.max_conversations;
+            opts.max_messages_per_conv = c.max_messages_per_conv;
+        }
+        cp
+    } else {
+        clear_checkpoint_in_store(&state).await;
+        None
+    };
+
+    let (init_total, init_done, init_imp, init_skip, init_batches) = match resume_cp.as_ref() {
+        Some(c) => (
+            c.total_conversations,
+            c.completed_partitions.len(),
+            c.messages_imported,
+            c.messages_skipped,
+            c.batches_done,
+        ),
+        None => (0, 0, 0, 0, 0),
+    };
+
     let initial = {
         let mut st = rt.status.lock().await;
         *st = PhoneSyncStatusDto {
             active: true,
             phase: "requesting".to_string(),
-            conversations_total: 0,
-            conversations_done: 0,
-            messages_imported: 0,
-            messages_skipped: 0,
-            batches_done: 0,
+            conversations_total: init_total,
+            conversations_done: init_done,
+            messages_imported: init_imp,
+            messages_skipped: init_skip,
+            batches_done: init_batches,
             error_message: None,
             has_temp_key: has_tk,
             last_sync_ts: st.last_sync_ts,
             started_at_ms: Some(now_ms),
             elapsed_ms: None,
+            resume_available_done: 0,
+            resume_available_total: 0,
+            resume_saved_ts: None,
         };
         st.clone()
     };
     let _ = app.emit("core://phone-sync-status", &initial);
 
     let expected_epoch = state.account.current_epoch();
-    let opts = options.unwrap_or_default();
     let app_bg = app.clone();
     let handle = tokio::spawn(async move {
-        execute_phone_sync_v2(app_bg, opts, expected_epoch).await;
+        execute_phone_sync_v2(app_bg, opts, resume_cp, expected_epoch).await;
     });
     *rt.task.lock().await = Some(handle);
     Ok(initial)
@@ -1710,5 +2147,97 @@ mod tests {
         let na: u64 = a.strip_prefix("req_").unwrap().parse().unwrap();
         let nb: u64 = b.strip_prefix("req_").unwrap().parse().unwrap();
         assert_eq!(nb, na + 1);
+    }
+
+    #[test]
+    fn is_retryable_sync2_error_distinguishes_ws_transport_from_terminal_failures() {
+        // Retryable WebSocket & CDN download failures
+        assert!(is_retryable_sync2_error(
+            "Không gửi được yêu cầu đồng bộ tới Zalo: Kết nối WebSocket bị ngắt trong lúc chờ phản hồi"
+        ));
+        assert!(is_retryable_sync2_error(
+            "Không gửi được yêu cầu đồng bộ tới Zalo: Quá thời gian chờ phản hồi WebSocket Zalo"
+        ));
+        assert!(is_retryable_sync2_error(
+            "Lỗi gửi khung WebSocket: broken pipe"
+        ));
+        assert!(is_retryable_sync2_error(
+            "Tải gói đồng bộ #3 thất bại: connection reset"
+        ));
+        assert!(is_retryable_sync2_error("Kênh sự kiện WebSocket đã đóng"));
+
+        // Non-retryable user/mobile/protocol/integrity failures
+        assert!(!is_retryable_sync2_error("CANCELLED"));
+        assert!(!is_retryable_sync2_error("IMPORT_WORKER_STOPPED"));
+        assert!(!is_retryable_sync2_error(
+            "Bạn đã từ chối đồng bộ trên điện thoại."
+        ));
+        assert!(!is_retryable_sync2_error(
+            "Quá trình đồng bộ đã bị hủy trên điện thoại."
+        ));
+        assert!(!is_retryable_sync2_error(
+            "Zalo trên điện thoại đang bận đồng bộ với thiết bị khác. Hãy thử lại sau."
+        ));
+        assert!(!is_retryable_sync2_error(
+            "Phiên bản Zalo trên điện thoại chưa hỗ trợ đồng bộ lịch sử mới (mã 211)."
+        ));
+        assert!(!is_retryable_sync2_error(
+            "Giải mã gói đồng bộ #0 thất bại: invalid tag"
+        ));
+        assert!(!is_retryable_sync2_error(
+            "Lỗi lưu lịch sử vào SQLite: disk full"
+        ));
+    }
+
+    #[test]
+    fn sync2_resume_checkpoint_validates_ttl_and_filters_remaining_partitions() {
+        let now_ms = 1_800_000_000_000_i64;
+        let cp = Sync2ResumeCheckpoint {
+            version: SYNC2_CHECKPOINT_VERSION,
+            saved_at_ms: now_ms - 60_000,
+            max_conversations: Some(100),
+            max_messages_per_conv: None,
+            total_conversations: 4,
+            completed_partitions: vec!["oneone/100".into(), "group/200".into()],
+            messages_imported: 1200,
+            messages_skipped: 30,
+            batches_done: 3,
+        };
+        let json_str = serde_json::to_string(&cp).unwrap();
+
+        // Valid within 24h TTL
+        let parsed = parse_valid_checkpoint(Some(&json_str), now_ms).unwrap();
+        assert_eq!(parsed, cp);
+
+        // Expired after 24h TTL
+        assert!(
+            parse_valid_checkpoint(Some(&json_str), now_ms + SYNC2_CHECKPOINT_TTL_MS + 1).is_none()
+        );
+
+        // Already-complete checkpoint is ignored
+        let mut done_cp = cp.clone();
+        done_cp.total_conversations = 2;
+        let done_json = serde_json::to_string(&done_cp).unwrap();
+        assert!(parse_valid_checkpoint(Some(&done_json), now_ms).is_none());
+
+        // Partition filtering preserves newest-first order and handles newly arrived chats
+        let all = vec![
+            ("oneone/999".to_string(), "u999".to_string()), // new chat arrived since checkpoint
+            ("oneone/100".to_string(), "u100".to_string()), // already done
+            ("group/300".to_string(), "g300".to_string()),  // remaining
+            ("group/200".to_string(), "g200".to_string()),  // already done
+            ("oneone/400".to_string(), "u400".to_string()), // remaining
+        ];
+        let done_set: HashSet<String> = parsed.completed_partitions.into_iter().collect();
+        let (remaining, already_done) = filter_remaining_partitions(&all, &done_set);
+        assert_eq!(already_done, 2);
+        assert_eq!(
+            remaining,
+            vec![
+                ("oneone/999".to_string(), "u999".to_string()),
+                ("group/300".to_string(), "g300".to_string()),
+                ("oneone/400".to_string(), "u400".to_string()),
+            ]
+        );
     }
 }

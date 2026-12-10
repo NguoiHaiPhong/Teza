@@ -1611,6 +1611,11 @@ pub(crate) async fn restart_ws_worker(
             match sig {
                 WsSignal::Status(status) => {
                     let _ = app.emit("core://connection-status", status);
+                    if let Some(st) = app.try_state::<AppState>() {
+                        st.account
+                            .phone_sync
+                            .set_ws_connected(status == socket::WsStatus::Connected);
+                    }
                     if status == socket::WsStatus::Reconnecting {
                         saw_reconnect = true;
                     } else if status == socket::WsStatus::Connected && saw_reconnect {

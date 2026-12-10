@@ -50,7 +50,9 @@ export function PhoneSyncSidebarPill({
         ? t("phoneSyncPillWaiting")
         : phase === "paused_mobile_idle"
           ? t("phoneSyncPillPausedIdle")
-          : t("phoneSyncPillSyncing");
+          : phase === "reconnecting"
+            ? t("phoneSyncPillReconnecting")
+            : t("phoneSyncPillSyncing");
 
     return (
       <div

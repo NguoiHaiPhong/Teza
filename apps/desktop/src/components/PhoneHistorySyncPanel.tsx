@@ -145,16 +145,17 @@ export default function PhoneHistorySyncPanel({
     };
   }, [loadDetectedDirs]);
 
-  const handleStartPhoneSync = async () => {
+  const handleStartPhoneSync = async (resume = false) => {
     setSyncStarting(true);
     setSyncLocalErr(null);
     try {
-      const opts =
-        syncScope === "recent10"
-          ? { max_conversations: 10 }
+      const opts = resume
+        ? { resume: true }
+        : syncScope === "recent10"
+          ? { max_conversations: 10, resume: false }
           : syncScope === "recent100"
-            ? { max_conversations: 100 }
-            : undefined;
+            ? { max_conversations: 100, resume: false }
+            : { resume: false };
       const st = await bridge.phoneSyncStart(opts);
       if (mountedRef.current) {
         setSyncStatus(st);
@@ -256,6 +257,10 @@ export default function PhoneHistorySyncPanel({
   const isSyncActive = Boolean(syncStatus?.active);
   const phase = syncStatus?.phase ?? "idle";
   const isOnline = connStatus === "connected";
+  const resumeDone = syncStatus?.resume_available_done ?? 0;
+  const resumeTotal = syncStatus?.resume_available_total ?? 0;
+  const hasResumeCheckpoint = !isSyncActive && resumeDone > 0 && resumeTotal > resumeDone;
+  const resumeRemaining = Math.max(0, resumeTotal - resumeDone);
 
   useEffect(() => {
     if (!isSyncActive) return;
@@ -372,26 +377,68 @@ export default function PhoneHistorySyncPanel({
             </select>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {!isSyncActive ? (
-              <button
-                type="button"
-                data-testid="phone-sync-start-btn"
-                disabled={!isOnline || syncStarting}
-                onClick={() => void handleStartPhoneSync()}
-                className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium shadow-xs transition hover:opacity-90 disabled:opacity-50"
-                style={{
-                  background: "var(--accent)",
-                  color: "var(--text-on-accent)",
-                }}
-              >
-                {syncStarting ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <HardDriveDownload className="h-3.5 w-3.5" />
+              <>
+                {hasResumeCheckpoint && (
+                  <button
+                    type="button"
+                    data-testid="phone-sync-resume-btn"
+                    disabled={!isOnline || syncStarting}
+                    onClick={() => void handleStartPhoneSync(true)}
+                    className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium shadow-xs transition hover:opacity-90 disabled:opacity-50"
+                    style={{
+                      background: "var(--accent)",
+                      color: "var(--text-on-accent)",
+                    }}
+                  >
+                    {syncStarting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <HardDriveDownload className="h-3.5 w-3.5" />
+                    )}
+                    <span>
+                      {syncStarting
+                        ? t("phoneSyncStartingBtn")
+                        : t("phoneSyncResumeBtn", { done: resumeDone, total: resumeTotal })}
+                    </span>
+                  </button>
                 )}
-                <span>{syncStarting ? t("phoneSyncStartingBtn") : t("phoneSyncStartBtn")}</span>
-              </button>
+                <button
+                  type="button"
+                  data-testid="phone-sync-start-btn"
+                  disabled={!isOnline || syncStarting}
+                  onClick={() => void handleStartPhoneSync(false)}
+                  className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium shadow-xs transition hover:opacity-90 disabled:opacity-50"
+                  style={
+                    hasResumeCheckpoint
+                      ? {
+                          background: "var(--bg-sidebar)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-primary)",
+                        }
+                      : {
+                          background: "var(--accent)",
+                          color: "var(--text-on-accent)",
+                        }
+                  }
+                >
+                  {syncStarting && !hasResumeCheckpoint ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : hasResumeCheckpoint ? (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  ) : (
+                    <HardDriveDownload className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {syncStarting && !hasResumeCheckpoint
+                      ? t("phoneSyncStartingBtn")
+                      : hasResumeCheckpoint
+                        ? t("phoneSyncRestartBtn")
+                        : t("phoneSyncStartBtn")}
+                  </span>
+                </button>
+              </>
             ) : (
               <button
                 type="button"
@@ -409,6 +456,29 @@ export default function PhoneHistorySyncPanel({
             )}
           </div>
         </div>
+
+        {hasResumeCheckpoint && (
+          <div
+            className="flex items-start gap-2 rounded-xl px-3 py-2 text-xs"
+            style={{
+              background: "var(--accent-soft)",
+              border: "1px solid var(--border-subtle)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <HardDriveDownload
+              className="mt-0.5 h-3.5 w-3.5 shrink-0"
+              style={{ color: "var(--accent)" }}
+            />
+            <span>
+              {t("phoneSyncResumeNotice", {
+                done: resumeDone,
+                total: resumeTotal,
+                remaining: resumeRemaining,
+              })}
+            </span>
+          </div>
+        )}
 
         {!isOnline && !isSyncActive && (
           <div
@@ -467,7 +537,8 @@ export default function PhoneHistorySyncPanel({
         {isSyncActive &&
           (phase === "requesting" ||
             phase === "syncing_conversations" ||
-            phase === "syncing_messages") && (
+            phase === "syncing_messages" ||
+            phase === "reconnecting") && (
             <div
               className="space-y-2 rounded-xl px-3 py-2.5 text-xs"
               style={{
@@ -478,11 +549,13 @@ export default function PhoneHistorySyncPanel({
               <div className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 font-medium">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" style={{ color: "var(--accent)" }} />
-                  {phase === "syncing_messages"
-                    ? t("phoneSyncPhaseMessages")
-                    : phase === "syncing_conversations"
-                      ? t("phoneSyncPhaseConversations")
-                      : t("phoneSyncStartingBtn")}
+                  {phase === "reconnecting"
+                    ? t("phoneSyncPhaseReconnecting")
+                    : phase === "syncing_messages"
+                      ? t("phoneSyncPhaseMessages")
+                      : phase === "syncing_conversations"
+                        ? t("phoneSyncPhaseConversations")
+                        : t("phoneSyncStartingBtn")}
                 </span>
                 {syncStatus && syncStatus.conversations_total > 0 && (
                   <span className="font-semibold" style={{ color: "var(--accent)" }}>

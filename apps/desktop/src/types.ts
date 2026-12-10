@@ -1729,6 +1729,7 @@ export type PhoneSyncPhase =
   | "syncing_conversations"
   | "syncing_messages"
   | "paused_mobile_idle"
+  | "reconnecting"
   | "done"
   | "cancelled"
   | "error";
@@ -1746,11 +1747,15 @@ export interface PhoneSyncStatusDto {
   last_sync_ts: number | null;
   started_at_ms?: number | null;
   elapsed_ms?: number | null;
+  resume_available_done?: number;
+  resume_available_total?: number;
+  resume_saved_ts?: number | null;
 }
 
 export interface PhoneSyncStartOptionsDto {
   max_conversations?: number | null;
   max_messages_per_conv?: number | null;
+  resume?: boolean;
 }
 
 export interface DetectedZaloMediaDirDto {

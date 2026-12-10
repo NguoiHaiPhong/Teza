@@ -68,7 +68,9 @@ pub const CMD_MAX_CONNECTION: u16 = 3000;
 
 const PING_SECS: u64 = 15;
 const WS_LIVENESS_TICK_SECS: u64 = 5;
-const WS_PONG_TIMEOUT_SECS: u64 = 6;
+/// Allow up to 15s for server pong/activity so parallel Sync V2 HTTPS downloads and SQLite
+/// commits do not trigger false-positive zombie disconnects while keeping stale detection snappy.
+const WS_PONG_TIMEOUT_SECS: u64 = 15;
 const WS_WALL_CLOCK_SLEEP_JUMP_MS: i64 = 45_000;
 const WS_WRITE_TIMEOUT_SECS: u64 = 10;
 const WS_HANDSHAKE_TIMEOUT_SECS: u64 = 15;
