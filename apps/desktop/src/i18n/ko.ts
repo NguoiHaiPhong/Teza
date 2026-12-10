@@ -147,6 +147,8 @@ export const ko: Record<TranslationKey, string> = {
   xmlTableCardTitle: "XML 표",
   xmlTableDimensions: "{rows}행 × {cols}열",
   xmlTableCopyForExcel: "엑셀용 복사",
+  xmlTableCopyRawXml: "XML 코드 복사",
+  xmlTableCopiedRawXml: "XML 코드를 복사했습니다",
   xmlTableCopiedForExcel: "표 복사됨 (엑셀에 바로 붙여넣기 가능)",
   xmlTableExpandView: "전체 표 보기",
   xmlTableViewAllRows: "전체 {rows}행 × {cols}열 보기",
@@ -1825,6 +1827,7 @@ export const ko: Record<TranslationKey, string> = {
   // Teza Mini Apps (Phase 1 + Phase 2)
   retry: "다시 시도",
   sendToMiniApp: "미니 앱으로 보내기...",
+  pinToBulletinBoard: "Teza 게시판에 고정",
   miniAppsHubTitle: "Mini Apps",
   miniAppsHubSubtitle: "설치된 미니 앱 {miniCount}개 · 웹 앱 {webCount}개",
   miniAppsTabInstalled: "미니 앱",

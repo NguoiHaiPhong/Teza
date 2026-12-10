@@ -227,17 +227,17 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
     ? groupedWithPrev && groupedWithNext
       ? "rounded-2xl rounded-r-[6px]"
       : groupedWithPrev && !groupedWithNext
-        ? "rounded-2xl rounded-tr-[6px] rounded-br-[4px]"
+        ? "rounded-2xl rounded-tr-[6px]"
         : !groupedWithPrev && groupedWithNext
-          ? "rounded-2xl rounded-br-[6px]"
-          : "rounded-2xl rounded-br-[4px]"
+          ? "rounded-2xl rounded-tr-[4px] rounded-br-[6px]"
+          : "rounded-2xl rounded-tr-[4px]"
     : groupedWithPrev && groupedWithNext
       ? "rounded-2xl rounded-l-[6px]"
       : groupedWithPrev && !groupedWithNext
-        ? "rounded-2xl rounded-tl-[6px] rounded-bl-[4px]"
+        ? "rounded-2xl rounded-tl-[6px]"
         : !groupedWithPrev && groupedWithNext
-          ? "rounded-2xl rounded-bl-[6px]"
-          : "rounded-2xl rounded-bl-[4px]";
+          ? "rounded-2xl rounded-tl-[4px] rounded-bl-[6px]"
+          : "rounded-2xl rounded-tl-[4px]";
 
   const canInteractReactions = !selectMode;
   const gridWidthPx = messages.length === 2 ? 320 : 344;
@@ -283,8 +283,8 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
       }}
     >
       {!isOutgoing && threadKind === "group" && (
-        <div className="order-1 mb-0.5 mr-2 flex w-7 shrink-0 items-end justify-center self-end">
-          {!groupedWithNext && (
+        <div className="order-1 mt-0.5 mr-2.5 flex w-7 shrink-0 items-start justify-center self-start">
+          {!groupedWithPrev && (
             <button
               type="button"
               disabled={!onOpenProfile || !first.sender_id}

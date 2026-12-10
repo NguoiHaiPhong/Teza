@@ -1482,6 +1482,10 @@ pub(crate) async fn miniapp_open_session(
         let exact_builtin_match = builtin_seed
             .as_ref()
             .is_some_and(|(_, builtin_sha, _)| verify_sha256_hex(builtin_sha, &binding.sha256));
+        let newer_builtin_upgrade = builtin_seed.as_ref().is_some_and(|(m, _, _)| {
+            binding.package_path.trim().is_empty()
+                && compare_semver(&m.version, &binding.version) == std::cmp::Ordering::Greater
+        });
 
         let (manifest, route_kind, package_files, entry_url) = if let Some(pkg_path) = local_pkg_path {
             let expected_sha = binding.sha256.clone();
@@ -1527,8 +1531,30 @@ pub(crate) async fn miniapp_open_session(
                 Some(Arc::new(files)),
                 url,
             )
-        } else if exact_builtin_match {
-            let (manifest, _, _) = builtin_seed.unwrap();
+        } else if exact_builtin_match || newer_builtin_upgrade {
+            let (manifest, builtin_sha, _) = builtin_seed.unwrap();
+            if newer_builtin_upgrade {
+                if let Ok(manifest_json) = serde_json::to_string(&manifest) {
+                    let old_version = binding.version.clone();
+                    let now_ms = chrono_now_ms();
+                    let upgraded = MiniAppGroupBindingRecord {
+                        version: manifest.version.clone(),
+                        sha256: builtin_sha,
+                        manifest_json,
+                        updated_at: now_ms,
+                        ..binding.clone()
+                    };
+                    let store = state.store.lock().await;
+                    let _ = store.upsert_miniapp_group_binding(&upgraded);
+                    if old_version != upgraded.version {
+                        let _ = store.delete_miniapp_group_binding(
+                            &upgraded.group_id,
+                            &upgraded.app_id,
+                            &old_version,
+                        );
+                    }
+                }
+            }
             let url = format!(
                 "{origin}/builtin/{}/{}?sid={session_id}",
                 manifest.id, manifest.entry
@@ -1871,6 +1897,39 @@ pub(crate) async fn miniapp_close_session(
     Ok(state.miniapps.remove_session(&session_id))
 }
 
+/// Resolve the authoritative active `thread_id` for a Mini App RPC call.
+///
+/// Priority order:
+/// 1. Group-scoped Mini Apps (`session_group_id` present) are strictly pinned to their group.
+/// 2. Trusted Host-supplied `host_thread_id` (from React `MiniAppFrame`, reflecting the live
+///    selected conversation even when unread, full-screen, or compact-obscured). An explicit
+///    empty string `Some("")` means the Host has no active conversation selected and must NOT
+///    fall back to a stale `session_thread_id`.
+/// 3. Fallback to `live_read_thread_id` (read-tracking state), then `session_thread_id`.
+pub(crate) fn resolve_miniapp_active_thread_id(
+    host_thread_id: Option<&str>,
+    live_read_thread_id: Option<&str>,
+    session_thread_id: Option<&str>,
+    session_group_id: Option<&str>,
+) -> Option<String> {
+    if let Some(gid) = session_group_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(gid.to_string());
+    }
+    if let Some(raw_host) = host_thread_id {
+        let clean = raw_host.trim();
+        return if clean.is_empty() {
+            None
+        } else {
+            Some(clean.to_string())
+        };
+    }
+    live_read_thread_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| session_thread_id.map(str::trim).filter(|s| !s.is_empty()))
+        .map(ToString::to_string)
+}
+
 #[tauri::command]
 pub(crate) async fn miniapp_rpc(
     app: AppHandle,
@@ -1879,6 +1938,7 @@ pub(crate) async fn miniapp_rpc(
     method: String,
     params: Option<Value>,
     channel_token: Option<String>,
+    active_thread_id: Option<String>,
 ) -> Result<MiniAppRpcResponseDto, String> {
     let Some(session) = state.miniapps.get_session(&session_id) else {
         return Ok(MiniAppRpcResponseDto::err(
@@ -1901,7 +1961,12 @@ pub(crate) async fn miniapp_rpc(
     let params_val = params.unwrap_or_else(|| json!({}));
     let active_tid = {
         let live = state.active_thread_id.lock().await.clone();
-        live.or_else(|| session.thread_id.clone())
+        resolve_miniapp_active_thread_id(
+            active_thread_id.as_deref(),
+            live.as_deref(),
+            session.thread_id.as_deref(),
+            session.group_id.as_deref(),
+        )
     };
     let method_norm = method.trim();
 
@@ -1969,7 +2034,13 @@ pub(crate) async fn miniapp_rpc(
                         "kind": kind_str,
                     })
                 }
-                None => Value::Null,
+                None => json!({
+                    "threadId": tid,
+                    "name": tid,
+                    "isGroup": false,
+                    "title": tid,
+                    "kind": "direct",
+                }),
             };
             Ok(MiniAppRpcResponseDto::ok(result))
         }
@@ -2356,6 +2427,8 @@ pub(crate) async fn miniapp_rpc(
                     "myRole": "owner",
                     "creatorId": "sandbox_admin",
                     "adminIds": ["sandbox_admin"],
+                    "groupAppApproved": true,
+                    "groupDbDriver": "sandbox",
                     "members": [
                         { "id": "sandbox_admin", "name": "Quản trị viên (Sandbox)", "avatar": "", "role": "owner" },
                         { "id": "sandbox_member", "name": "Nhân viên mẫu", "avatar": "", "role": "member" }
@@ -2368,6 +2441,42 @@ pub(crate) async fn miniapp_rpc(
                     "Mini App không gắn với nhóm Zalo nào.",
                 ));
             };
+            let (is_group_thread, approved_binding_exists, group_db_driver) = {
+                let store = state.store.lock().await;
+                let is_group = if session.group_id.is_some() {
+                    true
+                } else {
+                    store
+                        .get_thread_by_id(&gid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|th| th.kind == ThreadKind::Group)
+                };
+                if !is_group {
+                    (false, false, String::new())
+                } else {
+                    let approved = store
+                        .list_miniapp_group_bindings(&gid, Some(MINIAPP_BINDING_APPROVED))
+                        .ok()
+                        .is_some_and(|list| list.iter().any(|b| b.app_id == session.app_id));
+                    let driver_kind = store
+                        .get_or_default_miniapp_group_driver(&gid)
+                        .map(|d| d.driver_kind)
+                        .unwrap_or_else(|_| MINIAPP_DRIVER_ZALO_NATIVE.to_string());
+                    (true, approved, driver_kind)
+                }
+            };
+            if !is_group_thread {
+                return Ok(MiniAppRpcResponseDto::err(
+                    "NO_GROUP_CONTEXT",
+                    "Hội thoại hiện tại không phải là nhóm Zalo.",
+                ));
+            }
+            let group_app_approved = is_group_app_approved_for_rpc(
+                session.group_id.as_deref(),
+                &gid,
+                approved_binding_exists,
+            );
             let (name, my_uid, my_name, admins, members) =
                 resolve_group_context(&state, &gid).await;
             let my_role = if !my_uid.is_empty() && my_uid == admins.creator_id {
@@ -2396,6 +2505,8 @@ pub(crate) async fn miniapp_rpc(
                 "myRole": my_role,
                 "creatorId": admins.creator_id,
                 "adminIds": admins.admin_ids,
+                "groupAppApproved": group_app_approved,
+                "groupDbDriver": group_db_driver,
                 "members": members_json,
             })))
         }
@@ -3753,6 +3864,26 @@ fn build_auto_zalo_event_summary(
     }
 }
 
+/// Returns `true` when the Mini App is authorized to access shared `groupDb` for `target_group_id`.
+///
+/// Either the session was explicitly opened against an approved group binding for `target_group_id`,
+/// OR (for `scope = "both"` personal sessions that remain open across thread switches) the store
+/// confirms an active `approved` group binding for `(target_group_id, session.app_id)`.
+pub(crate) fn is_group_app_approved_for_rpc(
+    session_group_id: Option<&str>,
+    target_group_id: &str,
+    approved_binding_exists: bool,
+) -> bool {
+    let target = target_group_id.trim();
+    if target.is_empty() {
+        return false;
+    }
+    if session_group_id.map(str::trim) == Some(target) {
+        return true;
+    }
+    approved_binding_exists
+}
+
 async fn handle_group_db_rpc(
     app: &AppHandle,
     state: &State<'_, AppState>,
@@ -3795,12 +3926,50 @@ async fn handle_group_db_rpc(
         ));
     };
 
-    let driver_cfg = {
+    let (approved_binding_exists, driver_cfg) = {
         let store = state.store.lock().await;
-        store
+        let is_group = if session.group_id.is_some() {
+            true
+        } else {
+            store
+                .get_thread_by_id(&gid)
+                .ok()
+                .flatten()
+                .is_some_and(|th| th.kind == ThreadKind::Group)
+        };
+        if !is_group {
+            return Ok(MiniAppRpcResponseDto::err(
+                "NO_GROUP_CONTEXT",
+                "Hội thoại hiện tại không phải là nhóm Zalo.",
+            ));
+        }
+        let approved = store
+            .list_miniapp_group_bindings(&gid, Some(MINIAPP_BINDING_APPROVED))
+            .ok()
+            .is_some_and(|list| list.iter().any(|b| b.app_id == session.app_id));
+        let drv = store
             .get_or_default_miniapp_group_driver(&gid)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        (approved, drv)
     };
+
+    if !is_group_app_approved_for_rpc(
+        session.group_id.as_deref(),
+        &gid,
+        approved_binding_exists,
+    ) {
+        return Ok(MiniAppRpcResponseDto::err(
+            "GROUP_APP_NOT_APPROVED",
+            "Mini App này chưa được Trưởng/Phó nhóm duyệt cho nhóm hiện tại.",
+        ));
+    }
+
+    if driver_cfg.driver_kind == MINIAPP_DRIVER_HUB && !driver_cfg.hub_url.trim().is_empty() {
+        let relay = state.relay_cfg.lock().await.clone();
+        state
+            .miniapps
+            .ensure_hub_realtime(app, &gid, &driver_cfg.hub_url, relay);
+    }
 
     match driver_cfg.driver_kind.as_str() {
         MINIAPP_DRIVER_SHARED_FOLDER => {
@@ -6377,5 +6546,55 @@ mod tests {
             Some(&payload),
         )
         .is_none());
+    }
+
+    #[test]
+    fn resolve_miniapp_active_thread_id_prioritizes_host_thread_and_isolates_groups() {
+        assert_eq!(
+            resolve_miniapp_active_thread_id(
+                Some("thread-other"),
+                Some("thread-live"),
+                Some("thread-session"),
+                Some("group-99"),
+            ),
+            Some("group-99".to_string())
+        );
+
+        assert_eq!(
+            resolve_miniapp_active_thread_id(
+                Some("thread-B"),
+                None,
+                Some("thread-A"),
+                None,
+            ),
+            Some("thread-B".to_string())
+        );
+
+        assert_eq!(
+            resolve_miniapp_active_thread_id(Some(""), Some("thread-A"), Some("thread-A"), None),
+            None
+        );
+
+        assert_eq!(
+            resolve_miniapp_active_thread_id(None, Some("thread-live"), Some("thread-session"), None),
+            Some("thread-live".to_string())
+        );
+        assert_eq!(
+            resolve_miniapp_active_thread_id(None, None, Some("thread-session"), None),
+            Some("thread-session".to_string())
+        );
+    }
+
+    #[test]
+    fn is_group_app_approved_for_rpc_enforces_binding_on_personal_sessions() {
+        // Explicit group-bound session matching target group is always allowed
+        assert!(is_group_app_approved_for_rpc(Some("grp-1"), "grp-1", false));
+        // Personal session (session_group_id = None) is BLOCKED when group has NOT approved app
+        assert!(!is_group_app_approved_for_rpc(None, "grp-1", false));
+        // Personal session IS allowed to access groupDb when group HAS an approved binding
+        assert!(is_group_app_approved_for_rpc(None, "grp-1", true));
+        // Mismatched group session without approved binding is rejected; empty target is rejected
+        assert!(!is_group_app_approved_for_rpc(Some("grp-other"), "grp-1", false));
+        assert!(!is_group_app_approved_for_rpc(Some("grp-1"), "", true));
     }
 }

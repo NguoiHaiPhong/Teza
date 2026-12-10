@@ -41,6 +41,8 @@ interface Props {
   onAddPendingAttachments: (atts: PendingAttachment[]) => void;
   onRemovePendingAttachment: (index: number) => void;
   onClearPendingAttachments: () => void;
+  onCaptureScreen?: (opts?: { hideWindow?: boolean }) => void;
+  capturingScreen?: boolean;
   onEditPendingImage?: (attachmentId?: string) => void;
   shareFileLimits?: ShareFileLimitsDto;
   activeUploads?: UploadProgressEntry[];
@@ -116,6 +118,8 @@ export function ReplyThreadPanel({
   onAddPendingAttachments,
   onRemovePendingAttachment,
   onClearPendingAttachments,
+  onCaptureScreen,
+  capturingScreen = false,
   onEditPendingImage,
   shareFileLimits,
   activeUploads,
@@ -521,6 +525,8 @@ export function ReplyThreadPanel({
         onAddPendingAttachments={onAddPendingAttachments}
         onRemovePendingAttachment={onRemovePendingAttachment}
         onClearPendingAttachments={onClearPendingAttachments}
+        onCaptureScreen={onCaptureScreen}
+        capturingScreen={capturingScreen}
         onEditPendingImage={onEditPendingImage}
         shareFileLimits={shareFileLimits}
         activeUploads={activeUploads}

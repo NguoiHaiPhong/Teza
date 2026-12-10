@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Check,
@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { bridge } from "../bridge";
 import { useI18n } from "../i18n";
+import { copyTextReliable } from "../utils/clipboard";
 import {
   contrastTextForHexBg,
   copyTableForExcel,
@@ -98,6 +99,7 @@ export function XmlTableCard({
   const [modalOpen, setModalOpen] = useState(false);
   const [modalTab, setModalTab] = useState<"table" | "raw">("table");
   const [searchQuery, setSearchQuery] = useState("");
+  const backdropMouseDownRef = useRef(false);
 
   useEffect(() => {
     const hit = XML_CARD_CACHE.get(cacheKey);
@@ -155,6 +157,22 @@ export function XmlTableCard({
       await copyTableForExcel(table);
       setCopied(true);
       onShowNotice?.(t("xmlTableCopiedForExcel"), "success");
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch (err) {
+      onShowNotice?.(
+        err instanceof Error ? err.message : t("xmlTableLoadFallback"),
+        "error",
+      );
+    }
+  };
+
+  const handleCopyRawXml = async (e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    if (!rawXml) return;
+    try {
+      await copyTextReliable(rawXml);
+      setCopied(true);
+      onShowNotice?.(t("xmlTableCopiedRawXml"), "success");
       window.setTimeout(() => setCopied(false), 2000);
     } catch (err) {
       onShowNotice?.(
@@ -265,6 +283,10 @@ export function XmlTableCard({
         onClick={(e) => {
           if (!selectMode) e.stopPropagation();
         }}
+        onCopy={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => {
+          if (!selectMode) e.stopPropagation();
+        }}
         className="mb-1 w-full min-w-[250px] max-w-[520px] overflow-hidden rounded-xl"
         style={{
           background: "var(--bg-sidebar)",
@@ -274,7 +296,7 @@ export function XmlTableCard({
       >
         {/* Header bar */}
         <div
-          className="flex items-center justify-between gap-2 px-2.5 py-1.5"
+          className="select-none flex items-center justify-between gap-2 px-2.5 py-1.5"
           style={{
             background: "var(--card-bg)",
             borderBottom: "1px solid var(--border-subtle)",
@@ -337,7 +359,11 @@ export function XmlTableCard({
 
         {/* Inline table preview */}
         <div className="max-h-[260px] overflow-auto">
-          <table className="w-full border-collapse text-[12px] leading-snug">
+          <table
+            className={`w-full border-collapse text-[12px] leading-snug ${
+              selectMode ? "select-none" : "selectable-text"
+            }`}
+          >
             <tbody>
               {previewRows.map((row, rIdx) => {
                 const isFirstHeader = rIdx === 0 && table.rowCount > 1;
@@ -350,7 +376,9 @@ export function XmlTableCard({
                           key={cIdx}
                           colSpan={cell.colSpan}
                           rowSpan={cell.rowSpan}
-                          className="max-w-[200px] border px-2 py-1 align-middle whitespace-pre-wrap break-words"
+                          className={`max-w-[200px] border px-2 py-1 align-middle whitespace-pre-wrap break-words ${
+                            selectMode ? "" : "cursor-text"
+                          }`}
                           style={getCellInlineStyle(cell, isFirstHeader)}
                         >
                           {cell.text}
@@ -374,7 +402,7 @@ export function XmlTableCard({
               setSearchQuery("");
               setModalOpen(true);
             }}
-            className="hover-menu flex w-full items-center justify-center gap-1.5 border-t px-2.5 py-1.5 text-[11.5px] font-semibold transition"
+            className="hover-menu select-none flex w-full items-center justify-center gap-1.5 border-t px-2.5 py-1.5 text-[11.5px] font-semibold transition"
             style={{
               borderColor: "var(--border-subtle)",
               color: accentColor,
@@ -392,7 +420,17 @@ export function XmlTableCard({
           <div
             data-teza-floating-popup="true"
             className="fixed inset-0 z-[95] flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-            onClick={() => setModalOpen(false)}
+            onMouseDown={(e) => {
+              backdropMouseDownRef.current = e.target === e.currentTarget;
+            }}
+            onClick={(e) => {
+              if (backdropMouseDownRef.current && e.target === e.currentTarget) {
+                setModalOpen(false);
+              }
+              backdropMouseDownRef.current = false;
+            }}
+            onCopy={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
           >
             <div
               onClick={(e) => e.stopPropagation()}
@@ -405,7 +443,7 @@ export function XmlTableCard({
             >
               {/* Modal header */}
               <div
-                className="flex flex-wrap items-center justify-between gap-2 px-4 py-3"
+                className="select-none flex flex-wrap items-center justify-between gap-2 px-4 py-3"
                 style={{ borderBottom: "1px solid var(--border-subtle)" }}
               >
                 <div className="flex min-w-0 items-center gap-2">
@@ -453,7 +491,9 @@ export function XmlTableCard({
 
                   <button
                     type="button"
-                    onClick={(e) => void handleCopyForExcel(e)}
+                    onClick={(e) =>
+                      void (modalTab === "raw" ? handleCopyRawXml(e) : handleCopyForExcel(e))
+                    }
                     className="hover-menu inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition"
                     style={{
                       background: "var(--accent-soft)",
@@ -461,7 +501,9 @@ export function XmlTableCard({
                     }}
                   >
                     {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                    <span>{t("xmlTableCopyForExcel")}</span>
+                    <span>
+                      {modalTab === "raw" ? t("xmlTableCopyRawXml") : t("xmlTableCopyForExcel")}
+                    </span>
                   </button>
 
                   {onSaveFile && (
@@ -515,7 +557,7 @@ export function XmlTableCard({
                       }}
                     />
                   </div>
-                  <span className="text-xs tabular-nums" style={{ color: "var(--text-secondary)" }}>
+                  <span className="select-none text-xs tabular-nums" style={{ color: "var(--text-secondary)" }}>
                     {t("xmlTableMatchedRows", {
                       shown: filteredModalRows.length,
                       total: table.rowCount,
@@ -527,7 +569,7 @@ export function XmlTableCard({
               {/* Modal Body */}
               <div className="min-h-0 flex-1 overflow-auto p-3">
                 {modalTab === "table" ? (
-                  <table className="w-full border-collapse text-[13px] leading-snug">
+                  <table className="selectable-text w-full border-collapse text-[13px] leading-snug">
                     <tbody>
                       {filteredModalRows.map(({ row, idx }) => {
                         const isFirstHeader = idx === 0 && table.rowCount > 1;
@@ -540,7 +582,7 @@ export function XmlTableCard({
                                   key={cIdx}
                                   colSpan={cell.colSpan}
                                   rowSpan={cell.rowSpan}
-                                  className="border px-2.5 py-1.5 align-middle whitespace-pre-wrap break-words"
+                                  className="cursor-text border px-2.5 py-1.5 align-middle whitespace-pre-wrap break-words"
                                   style={getCellInlineStyle(cell, isFirstHeader)}
                                 >
                                   {cell.text}
@@ -554,7 +596,7 @@ export function XmlTableCard({
                   </table>
                 ) : (
                   <pre
-                    className="overflow-auto rounded-xl p-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-all"
+                    className="selectable-text cursor-text overflow-auto rounded-xl p-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-all"
                     style={{
                       background: "var(--bg-surface)",
                       border: "1px solid var(--border-subtle)",

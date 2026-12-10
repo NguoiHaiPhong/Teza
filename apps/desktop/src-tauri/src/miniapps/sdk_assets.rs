@@ -211,29 +211,45 @@ pub const TEZA_SDK_JS: &str = r#"(function () {
 
     local: Object.freeze({
       get: function (key, opts) {
-        return rpcCall('local.get', {
+        var payload = {
           key: String(key),
           perThread: Boolean(opts && opts.perThread)
-        });
+        };
+        if (opts && typeof opts.threadId === 'string' && opts.threadId.trim()) {
+          payload.threadId = opts.threadId.trim();
+        }
+        return rpcCall('local.get', payload);
       },
       set: function (key, value, opts) {
-        return rpcCall('local.set', {
+        var payload = {
           key: String(key),
           value: value,
           perThread: Boolean(opts && opts.perThread)
-        });
+        };
+        if (opts && typeof opts.threadId === 'string' && opts.threadId.trim()) {
+          payload.threadId = opts.threadId.trim();
+        }
+        return rpcCall('local.set', payload);
       },
       delete: function (key, opts) {
-        return rpcCall('local.delete', {
+        var payload = {
           key: String(key),
           perThread: Boolean(opts && opts.perThread)
-        });
+        };
+        if (opts && typeof opts.threadId === 'string' && opts.threadId.trim()) {
+          payload.threadId = opts.threadId.trim();
+        }
+        return rpcCall('local.delete', payload);
       },
       list: function (prefix, opts) {
-        return rpcCall('local.list', {
+        var payload = {
           prefix: prefix ? String(prefix) : '',
           perThread: Boolean(opts && opts.perThread)
-        });
+        };
+        if (opts && typeof opts.threadId === 'string' && opts.threadId.trim()) {
+          payload.threadId = opts.threadId.trim();
+        }
+        return rpcCall('local.list', payload);
       }
     }),
 
@@ -402,6 +418,8 @@ pub const TEZA_UI_CSS: &str = r#"/* Teza Mini Apps Offline UI Kit (teza-ui.css) 
 [data-theme="triforce"] {
   color-scheme: dark;
   --bg-stage: #0b0a09;
+  --bg-panel: #1a1712;
+  --bg-panel-solid: #161411;
   --bg-surface: #1d1a15;
   --bg-elevated: #231f19;
   --bg-input: #14110e;
@@ -426,6 +444,8 @@ pub const TEZA_UI_CSS: &str = r#"/* Teza Mini Apps Offline UI Kit (teza-ui.css) 
 [data-theme="night-blue"] {
   color-scheme: dark;
   --bg-stage: #0c131d;
+  --bg-panel: #16212e;
+  --bg-panel-solid: #141d27;
   --bg-surface: #182331;
   --bg-elevated: #1e2c3e;
   --bg-input: #121b27;
@@ -447,6 +467,8 @@ pub const TEZA_UI_CSS: &str = r#"/* Teza Mini Apps Offline UI Kit (teza-ui.css) 
 [data-theme="dark"] {
   color-scheme: dark;
   --bg-stage: #0d0d0f;
+  --bg-panel: #19191d;
+  --bg-panel-solid: #17171a;
   --bg-surface: #1b1b20;
   --bg-elevated: #232329;
   --bg-input: #151519;
@@ -468,6 +490,8 @@ pub const TEZA_UI_CSS: &str = r#"/* Teza Mini Apps Offline UI Kit (teza-ui.css) 
 [data-theme="light"] {
   color-scheme: light;
   --bg-stage: #f4f0e8;
+  --bg-panel: #f7f4ee;
+  --bg-panel-solid: #f3efe7;
   --bg-surface: #ffffff;
   --bg-elevated: #faf7f2;
   --bg-input: #ffffff;

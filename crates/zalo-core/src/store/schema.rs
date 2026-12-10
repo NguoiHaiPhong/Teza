@@ -500,6 +500,15 @@ fn init_v5_schema_on_conn(conn: &Connection) -> Result<()> {
     ensure_column_on_conn(conn, "hist", "messages", "thumb_url", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column_on_conn(conn, "hist", "messages", "text_styles_json", "TEXT")?;
     ensure_column_on_conn(conn, "hist", "messages", "ttl_ms", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column_on_conn(conn, "main", "scheduled_messages", "next_attempt_ts", "INTEGER")?;
+    ensure_column_on_conn(
+        conn,
+        "main",
+        "scheduled_messages",
+        "bypass_misfire",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column_on_conn(conn, "main", "scheduled_messages", "anchor_day", "INTEGER")?;
     ensure_column_on_conn(
         conn,
         "main",
@@ -1602,18 +1611,63 @@ impl MessageStore {
         if hist_ok == 0 {
             return Ok(false);
         }
-        // Belt-and-suspenders: verify `original_name`, `alias`, & `ttl_ms` columns exist on `main.threads`
-        // so existing v5 DBs always run `ensure_column_on_conn`.
+        // Belt-and-suspenders: verify all evolved `main.threads` columns exist before accepting the
+        // fast path so existing v5 DBs always run `ensure_column_on_conn`.
         {
             let mut tcol_stmt = self.conn.prepare("PRAGMA main.table_info(threads)")?;
             let tcols: std::collections::HashSet<String> = tcol_stmt
                 .query_map([], |row| row.get::<_, String>(1))?
                 .filter_map(std::result::Result::ok)
                 .collect();
-            for required in ["original_name", "alias", "ttl_ms"] {
+            for required in [
+                "original_name",
+                "alias",
+                "last_read_in_ts",
+                "peer_read_ts",
+                "muted_until_ts",
+                "is_archived",
+                "is_hidden",
+                "is_low_priority",
+                "ttl_ms",
+            ] {
                 if !tcols.contains(required) {
                     return Ok(false);
                 }
+            }
+        }
+        // Belt-and-suspenders: verify all evolved `main.scheduled_messages` columns exist before
+        // accepting the fast path (fixes upgraded v5 DBs missing `task_kind` / snapshot columns).
+        {
+            let mut scol_stmt = self
+                .conn
+                .prepare("PRAGMA main.table_info(scheduled_messages)")?;
+            let scols: std::collections::HashSet<String> = scol_stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            for required in [
+                "next_attempt_ts",
+                "bypass_misfire",
+                "anchor_day",
+                "task_kind",
+                "snapshot_attachment",
+                "attachment_source_name",
+                "last_result",
+            ] {
+                if !scols.contains(required) {
+                    return Ok(false);
+                }
+            }
+        }
+        // Belt-and-suspenders: verify `allowed_attachment_roots_json` exists on `main.api_clients`.
+        {
+            let mut acol_stmt = self.conn.prepare("PRAGMA main.table_info(api_clients)")?;
+            let acols: std::collections::HashSet<String> = acol_stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            if !acols.contains("allowed_attachment_roots_json") {
+                return Ok(false);
             }
         }
         // Belt-and-suspenders: verify all rich message columns (including `text_styles_json` & `ttl_ms`)
@@ -1626,6 +1680,10 @@ impl MessageStore {
                 .filter_map(std::result::Result::ok)
                 .collect();
             for required in [
+                "cli_msg_id",
+                "reaction_actors_json",
+                "updated_ts",
+                "index_mask",
                 "mentions_json",
                 "group_layout_id",
                 "urgency",

@@ -24,6 +24,7 @@ import {
   isMiniAppPermissionDeclared,
   isMiniAppPermissionGranted,
   isTrustedMiniAppIframeSource,
+  resolveMiniAppRpcThreadId,
   sanitizeCsvFilename,
   validateMiniAppRpcRequest,
   type MiniAppHostEventName,
@@ -63,7 +64,7 @@ function readThemePalettePayload(theme: ThemeMode) {
   }
   const style = window.getComputedStyle(document.documentElement);
   const readVar = (name: string) => style.getPropertyValue(name).trim();
-  return buildMiniAppThemePayload(theme, {
+  const vars: Record<string, string> = {
     "--accent": readVar("--accent"),
     "--accent-soft": readVar("--accent-soft"),
     "--text-on-accent": readVar("--text-on-accent"),
@@ -75,7 +76,12 @@ function readThemePalettePayload(theme: ThemeMode) {
     "--border-subtle": readVar("--border-subtle"),
     "--danger-bg": readVar("--danger-bg"),
     "--danger-text": readVar("--danger-text"),
-  });
+  };
+  const bgPanelSolid = readVar("--bg-panel-solid");
+  if (bgPanelSolid) vars["--bg-panel-solid"] = bgPanelSolid;
+  const bgPanel = readVar("--bg-panel");
+  if (bgPanel) vars["--bg-panel"] = bgPanel;
+  return buildMiniAppThemePayload(theme, vars);
 }
 
 function triggerClientUtf8BomCsvDownload(
@@ -124,6 +130,12 @@ export function MiniAppFrame({
   const lastDeliveredForwardSeqRef = useRef<number>(0);
   const pendingForwardRef = useRef<MiniAppForwardedEvent | null>(null);
   const lastDeliveredGroupDbSeqRef = useRef<number>(0);
+  const authorizedSessionIdRef = useRef<string>(session.session_id);
+  const authorizedThreadIdsRef = useRef<Set<string>>(new Set());
+  if (authorizedSessionIdRef.current !== session.session_id) {
+    authorizedSessionIdRef.current = session.session_id;
+    authorizedThreadIdsRef.current = new Set();
+  }
 
   const isDemoMode = session.entry_url.startsWith("demo://");
   const demoSrcDoc = useMemo(
@@ -181,8 +193,32 @@ export function MiniAppFrame({
         return;
       }
 
+      const resolvedThread = resolveMiniAppRpcThreadId(
+        method,
+        params,
+        activeThreadRef.current?.threadId ?? "",
+        activeSession.group_id ?? "",
+        authorizedThreadIdsRef.current,
+      );
+      if (!resolvedThread.ok) {
+        reply({
+          ok: false,
+          error: {
+            code: resolvedThread.code,
+            message: resolvedThread.message,
+          },
+        });
+        return;
+      }
+
       void bridge
-        .miniappRpc(sessionId, method, params, channelToken)
+        .miniappRpc(
+          sessionId,
+          method,
+          params,
+          channelToken,
+          resolvedThread.threadId,
+        )
         .then((res) => {
           if (
             !res.ok &&
@@ -255,6 +291,12 @@ export function MiniAppFrame({
   );
   const canPushThreadContextRef = useRef(canPushThreadContext);
   canPushThreadContextRef.current = canPushThreadContext;
+  if (canPushThreadContext && activeThread?.threadId) {
+    const cleanTid = activeThread.threadId.trim();
+    if (cleanTid) {
+      authorizedThreadIdsRef.current.add(cleanTid);
+    }
+  }
 
   const canReceiveForwardedMessages = useMemo(
     () => isMiniAppPermissionDeclared(session.manifest, "messages:selection"),
@@ -263,14 +305,21 @@ export function MiniAppFrame({
   const canReceiveForwardedMessagesRef = useRef(canReceiveForwardedMessages);
   canReceiveForwardedMessagesRef.current = canReceiveForwardedMessages;
 
-  // Push active thread changes into the sandboxed iframe ONLY when thread:context is declared AND granted
+  // Push active thread changes into the sandboxed iframe ONLY when thread:context is declared AND granted.
+  // If declared but not granted on the newly selected thread, push `null` so the iframe clears stale data
+  // from the previous thread instead of displaying another conversation's notes.
   useEffect(() => {
-    if (!iframeLoaded || isLocked || !canPushThreadContext) return;
-    postHostEvent("context:threadChanged", buildMiniAppThreadContextPayload(activeThread));
+    if (!iframeLoaded || isLocked) return;
+    if (canPushThreadContext) {
+      postHostEvent("context:threadChanged", buildMiniAppThreadContextPayload(activeThread));
+    } else if (isMiniAppPermissionDeclared(session.manifest, "thread:context")) {
+      postHostEvent("context:threadChanged", null);
+    }
   }, [
     iframeLoaded,
     isLocked,
     canPushThreadContext,
+    session.manifest,
     activeThread?.threadId,
     activeThread?.title,
     activeThread?.kind,

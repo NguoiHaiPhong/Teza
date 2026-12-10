@@ -150,6 +150,8 @@ export const vi = {
   xmlTableCardTitle: "Bảng XML",
   xmlTableDimensions: "{rows} dòng × {cols} cột",
   xmlTableCopyForExcel: "Copy cho Excel",
+  xmlTableCopyRawXml: "Copy mã XML",
+  xmlTableCopiedRawXml: "Đã copy mã XML",
   xmlTableCopiedForExcel: "Đã copy bảng (dán thẳng vào Excel)",
   xmlTableExpandView: "Xem toàn bảng",
   xmlTableViewAllRows: "Xem toàn bộ {rows} dòng × {cols} cột",
@@ -1832,6 +1834,7 @@ export const vi = {
   // Teza Mini Apps (Phase 1 + Phase 2)
   retry: "Thử lại",
   sendToMiniApp: "Gửi vào Mini App...",
+  pinToBulletinBoard: "Ghim vào Bảng tin Teza",
   miniAppsHubTitle: "Mini Apps",
   miniAppsHubSubtitle: "{miniCount} Mini App đã cài · {webCount} Web App",
   miniAppsTabInstalled: "Mini Apps",

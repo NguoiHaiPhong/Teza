@@ -8516,11 +8516,22 @@ export default function App() {
 
   // Strictly isolate group-scoped Mini Apps to the group they belong to:
   // switching to another group or a 1-1 chat automatically closes the previous group's session.
+  // For personal Mini Apps that remain open across thread switches, refresh per-thread permissions.
   useEffect(() => {
     if (shouldCloseMiniAppSessionOnThreadChange(activeMiniAppSessionRef.current, activeThread)) {
       handleCloseMiniAppSidePanel();
+      return;
     }
-  }, [activeThread?.id, activeThread?.kind, handleCloseMiniAppSidePanel]);
+    const cur = activeMiniAppSessionRef.current;
+    if (cur && activeThread?.id) {
+      void loadPermissionsForActiveSession(cur.app_id, activeThread.id);
+    }
+  }, [
+    activeThread?.id,
+    activeThread?.kind,
+    handleCloseMiniAppSidePanel,
+    loadPermissionsForActiveSession,
+  ]);
 
   const handleReloadMiniAppSession = useCallback(() => {
     const cur = activeMiniAppSessionRef.current;
@@ -8643,6 +8654,56 @@ export default function App() {
       showSocialNotice(tRef.current("miniAppMessageForwardedToast"), "info");
     },
     [miniAppSidePanelOpen, openMiniAppWithPermissionCheck, showSocialNotice],
+  );
+
+  const handlePinMessageToBulletinBoard = useCallback(
+    (msg: MessageDto) => {
+      const targetAppId = "vn.teza.bulletin-board";
+      const curSession = activeMiniAppSessionRef.current;
+      const alreadyOpenBulletin = Boolean(
+        miniAppSidePanelOpen && curSession && curSession.app_id === targetAppId,
+      );
+
+      if (!alreadyOpenBulletin) {
+        const targetThread =
+          threadsRef.current.find((th) => th.id === msg.thread_id) ??
+          (selectedIdRef.current
+            ? threadsRef.current.find((th) => th.id === selectedIdRef.current)
+            : null);
+        const approvedGroupBinding =
+          targetThread?.kind === "group"
+            ? groupMiniAppOverviewRef.current?.bindings.find(
+                (b) => b.app_id === targetAppId && b.status === "approved",
+              )
+            : undefined;
+        const installed = miniAppsRef.current.find((a) => a.app_id === targetAppId);
+        void openMiniAppWithPermissionCheck({
+          appId: targetAppId,
+          mode: "side-panel",
+          groupId: approvedGroupBinding ? targetThread?.id ?? null : null,
+          manifestHint: approvedGroupBinding?.manifest ?? installed?.manifest,
+          sha256Hint: approvedGroupBinding?.sha256 ?? installed?.sha256,
+        });
+      }
+
+      const seq = ++forwardedMiniAppSeqRef.current;
+      setForwardedToMiniApp({
+        seq,
+        message: {
+          msg_id: msg.msg_id,
+          thread_id: msg.thread_id,
+          sender_id: msg.sender_id,
+          sender_name: msg.sender_name,
+          text: msg.text,
+          ts: msg.ts,
+          // When opening Bulletin Board fresh from a message context menu, default to private personal pin
+          // so it never accidentally posts a group notification message unless the user already has the Group tab open.
+          msg_type: alreadyOpenBulletin ? msg.msg_type : "teza_bulletin_pin_personal",
+          attachment_name: msg.attachment_name,
+        },
+      });
+    },
+    [miniAppSidePanelOpen, openMiniAppWithPermissionCheck],
   );
 
   const handleOpenMiniAppFromCard = useCallback(
@@ -13455,6 +13516,7 @@ export default function App() {
             contactCardCandidates={contactCardCandidates}
             mentionMembers={messageMentionCandidates}
             onForward={handleForwardSingle}
+            onPinToBulletinBoard={handlePinMessageToBulletinBoard}
             onSendToMiniApp={handleForwardMessageToMiniApp}
             onOpenMiniAppCard={handleOpenMiniAppFromCard}
             onTranslate={handleTranslateSingle}
@@ -16229,6 +16291,8 @@ export default function App() {
               onAddPendingAttachments={addPendingAttachments}
               onRemovePendingAttachment={removePendingAttachment}
               onClearPendingAttachments={clearPendingAttachments}
+              onCaptureScreen={(opts) => void handleCaptureScreenRegion(opts)}
+              capturingScreen={capturingScreen}
               onEditPendingImage={(attId) => void handleEditPendingImage(attId)}
               shareFileLimits={shareFileLimits}
               activeUploads={activeUploads}

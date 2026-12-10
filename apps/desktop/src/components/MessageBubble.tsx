@@ -15,6 +15,7 @@ import {
   BarChart3,
   Bell,
   Blocks,
+  BookmarkPlus,
   CalendarClock,
   Check,
   CheckCheck,
@@ -239,6 +240,7 @@ interface Props {
   contactCardCandidates?: ReadonlyArray<ContactCardCandidateLike>;
   mentionMembers?: MentionCandidate[];
   onForward?: (msg: MessageDto) => void;
+  onPinToBulletinBoard?: (msg: MessageDto) => void;
   onSendToMiniApp?: (msg: MessageDto) => void;
   onOpenMiniAppCard?: (req: {
     appId: string;
@@ -1368,6 +1370,7 @@ export const MessageBubble = memo(function MessageBubble({
   contactCardCandidates,
   mentionMembers = [],
   onForward,
+  onPinToBulletinBoard,
   onSendToMiniApp,
   onOpenMiniAppCard,
   onTranslate,
@@ -2316,17 +2319,17 @@ export const MessageBubble = memo(function MessageBubble({
     ? groupedWithPrev && groupedWithNext
       ? "rounded-2xl rounded-r-[6px]"
       : groupedWithPrev && !groupedWithNext
-        ? "rounded-2xl rounded-tr-[6px] rounded-br-[4px]"
+        ? "rounded-2xl rounded-tr-[6px]"
         : !groupedWithPrev && groupedWithNext
-          ? "rounded-2xl rounded-br-[6px]"
-          : "rounded-2xl rounded-br-[4px]"
+          ? "rounded-2xl rounded-tr-[4px] rounded-br-[6px]"
+          : "rounded-2xl rounded-tr-[4px]"
     : groupedWithPrev && groupedWithNext
       ? "rounded-2xl rounded-l-[6px]"
       : groupedWithPrev && !groupedWithNext
-        ? "rounded-2xl rounded-tl-[6px] rounded-bl-[4px]"
+        ? "rounded-2xl rounded-tl-[6px]"
         : !groupedWithPrev && groupedWithNext
-          ? "rounded-2xl rounded-bl-[6px]"
-          : "rounded-2xl rounded-bl-[4px]";
+          ? "rounded-2xl rounded-tl-[4px] rounded-bl-[6px]"
+          : "rounded-2xl rounded-tl-[4px]";
 
   const hasTranslationPanel = Boolean(
     translation &&
@@ -2687,8 +2690,8 @@ export const MessageBubble = memo(function MessageBubble({
       )}
 
       {!msg.is_outgoing && threadKind === "group" && (
-        <div className="order-1 mb-0.5 mr-2 flex w-7 shrink-0 items-end justify-center self-end">
-          {!groupedWithNext && (
+        <div className="order-1 mt-0.5 mr-2.5 flex w-7 shrink-0 items-start justify-center self-start">
+          {!groupedWithPrev && (
             <button
               type="button"
               disabled={!onOpenProfile || !msg.sender_id}
@@ -6333,6 +6336,18 @@ export const MessageBubble = memo(function MessageBubble({
               >
                 <Pin className="h-3.5 w-3.5" />{" "}
                 {msg.is_pinned ? t("unpinMessage") : t("pinMessage")}
+              </button>
+            )}
+            {!msg.is_recalled && !msg.send_status && onPinToBulletinBoard && (
+              <button
+                onClick={() => {
+                  onPinToBulletinBoard(msg);
+                  setMenuPos(null);
+                }}
+                className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+              >
+                <BookmarkPlus className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />{" "}
+                {t("pinToBulletinBoard")}
               </button>
             )}
             {!msg.is_recalled && !msg.send_status && onForward && (

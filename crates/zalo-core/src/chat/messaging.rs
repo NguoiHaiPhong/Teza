@@ -2520,7 +2520,6 @@ pub const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 pub const MAX_VOICE_BYTES: u64 = 25 * 1024 * 1024;
 /// Distinct error message returned when a user cancels an active file upload.
 pub const UPLOAD_CANCELLED_ERR: &str = "Đã hủy tải tệp lên";
-const UPLOAD_CHUNK_SIZE: usize = 1_048_576;
 
 pub fn is_upload_cancelled_error(err: &anyhow::Error) -> bool {
     err.to_string().contains(UPLOAD_CANCELLED_ERR)
@@ -4489,8 +4488,10 @@ pub fn is_non_retryable_attachment_error(err: &anyhow::Error) -> bool {
                 || msg_lower.contains("rate limit")
                 || msg_lower.contains("too many request")
                 || msg_lower.contains("invalid json");
+            // Match Zalo PC `UploadFileManager` (`["in2_112"].includes(n.code)`) and Zalo's
+            // transient unknown-exception / busy protocol codes (`112`, `272`).
             let is_transient_code =
-                matches!(*code, -7..=1 | 408 | 429 | 500 | 502 | 503 | 504);
+                matches!(*code, -7..=1 | 112 | 272 | 408 | 429 | 500 | 502 | 503 | 504);
             if !is_transient_code && !is_transient_msg {
                 return true;
             }
@@ -5535,6 +5536,40 @@ fn build_upload_chunk_params(
     build_upload_chunk_params_for_endpoint(ctx, imei, total_chunks, chunk_id, "")
 }
 
+/// Maximum photo payload eligible for single-shot `/api/message/photo` / `/api/group/sendpt`
+/// fallback (5 MiB, matching Zalo PC's `_sendPhoto` HD photo cap).
+const SINGLE_SHOT_PHOTO_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Returns `true` for transient Zalo chunk-upload protocol errors that should be retried at the
+/// individual chunk level (matching Zalo PC's `UploadFileManager` `["in2_112"].includes(n.code)`).
+fn is_transient_upload_chunk_error(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<SessionError>(),
+        Some(SessionError::Protocol {
+            code: 112 | 272 | 408 | 429 | 500 | 502 | 503 | 504,
+            ..
+        })
+    )
+}
+
+async fn sleep_upload_backoff(dur: Duration, cancel: Option<&AtomicBool>) -> Result<()> {
+    if is_upload_cancelled(cancel) {
+        anyhow::bail!(UPLOAD_CANCELLED_ERR);
+    }
+    if let Some(flag) = cancel {
+        tokio::select! {
+            biased;
+            _ = wait_until_upload_cancelled(flag) => {
+                anyhow::bail!(UPLOAD_CANCELLED_ERR);
+            }
+            _ = tokio::time::sleep(dur) => Ok(()),
+        }
+    } else {
+        tokio::time::sleep(dur).await;
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_chunks_upload<R: AsyncRead + Unpin>(
     session: &Session,
@@ -5569,6 +5604,7 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
         cb(0, ctx.total_size, "uploading");
     }
 
+    const CHUNK_TRANSIENT_RETRY_DELAYS_MS: [u64; 2] = [800, 1800];
     let mut bytes_sent: u64 = 0;
     for idx in 0..total_chunks {
         if is_upload_cancelled(cancel) {
@@ -5599,21 +5635,44 @@ async fn stream_chunks_upload<R: AsyncRead + Unpin>(
             session.common_params(),
             ctx.target_type,
         );
-        let raw = if let Some(flag) = cancel {
-            tokio::select! {
-                biased;
-                _ = wait_until_upload_cancelled(flag) => {
-                    anyhow::bail!(UPLOAD_CANCELLED_ERR);
+
+        let mut chunk_attempt = 0usize;
+        let (up, code) = loop {
+            let raw = if let Some(flag) = cancel {
+                tokio::select! {
+                    biased;
+                    _ = wait_until_upload_cancelled(flag) => {
+                        anyhow::bail!(UPLOAD_CANCELLED_ERR);
+                    }
+                    res = session.post_multipart(&url, "chunkContent", ctx.file_name, part_mime, &chunk) => res?,
                 }
-                res = session.post_multipart(&url, "chunkContent", ctx.file_name, part_mime, &chunk) => res?,
+            } else {
+                session
+                    .post_multipart(&url, "chunkContent", ctx.file_name, part_mime, &chunk)
+                    .await?
+            };
+            let dec_res = decrypt_response_strict(session, raw)
+                .and_then(|up| check_upload_error_code(&up).map(|code| (up, code)));
+            match dec_res {
+                Ok(pair) => break pair,
+                Err(err)
+                    if chunk_attempt < CHUNK_TRANSIENT_RETRY_DELAYS_MS.len()
+                        && is_transient_upload_chunk_error(&err) =>
+                {
+                    let delay_ms = CHUNK_TRANSIENT_RETRY_DELAYS_MS[chunk_attempt];
+                    chunk_attempt += 1;
+                    eprintln!(
+                        "[teza][upload] chunk {}/{total_chunks} transient protocol error (host={}, ep={upload_ep}, client_id={}): {err}; retrying chunk {chunk_attempt}/{} after {delay_ms}ms",
+                        idx + 1,
+                        ctx.file_host,
+                        ctx.client_id,
+                        CHUNK_TRANSIENT_RETRY_DELAYS_MS.len()
+                    );
+                    sleep_upload_backoff(Duration::from_millis(delay_ms), cancel).await?;
+                }
+                Err(err) => return Err(err),
             }
-        } else {
-            session
-                .post_multipart(&url, "chunkContent", ctx.file_name, part_mime, &chunk)
-                .await?
         };
-        let up = decrypt_response_strict(session, raw)?;
-        let code = check_upload_error_code(&up)?;
         let data_node = up.get("data").unwrap_or(&up);
 
         bytes_sent = bytes_sent
@@ -5760,7 +5819,8 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     thread_id: &str,
     ctx: &UploadTarget<'_>,
     upload_ep: &str,
-    send_host: &str,
+    file_hosts: &[String],
+    send_host_idx: usize,
     chunk_size: usize,
     allow_single_shot_fallback: bool,
     album: Option<&PhotoAlbumBundle>,
@@ -5770,6 +5830,7 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     reader: &mut R,
 ) -> Result<MessageDto> {
     let safe_ttl = ttl_ms.max(0);
+    let send_host_clean = file_hosts[send_host_idx % file_hosts.len()].trim_end_matches('/');
     if is_upload_cancelled(cancel) {
         anyhow::bail!(UPLOAD_CANCELLED_ERR);
     }
@@ -5779,7 +5840,7 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
     let (width, height) = detect_image_dimensions(&header).unwrap_or((800, 600));
     reader.seek(SeekFrom::Start(0)).await?;
 
-    let upload_attempt = stream_chunks_upload(
+    let mut upload_attempt = stream_chunks_upload(
         session,
         reader,
         ctx,
@@ -5791,6 +5852,49 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         on_progress,
     )
     .await;
+    // If the newer `/api/{message,group}/upload/photo` endpoint fails transiently (e.g. Zalo
+    // error_code 112), fall back to legacy `/api/{message,group}/photo_original/upload` on the
+    // `file` domain before giving up or dropping to single-shot upload.
+    if let Err(ref first_err) = upload_attempt {
+        if upload_ep.ends_with("/upload/photo")
+            && !is_non_retryable_attachment_error(first_err)
+            && first_err.downcast_ref::<DuplicateNeedsNewClientId>().is_none()
+        {
+            let legacy_ep = if ctx.is_group {
+                "/api/group/photo_original/upload"
+            } else {
+                "/api/message/photo_original/upload"
+            };
+            eprintln!(
+                "[teza][photo] upload/photo failed (host={}, ep={upload_ep}, client_id={}): {first_err}; falling back to {legacy_ep} on {send_host_clean}",
+                ctx.file_host, ctx.client_id
+            );
+            reader.seek(SeekFrom::Start(0)).await?;
+            let legacy_ctx = UploadTarget {
+                file_host: send_host_clean,
+                target: ctx.target,
+                target_type: ctx.target_type,
+                is_group: ctx.is_group,
+                client_id: ctx.client_id,
+                file_name: ctx.file_name,
+                mime: ctx.mime,
+                total_size: ctx.total_size,
+                caption: ctx.caption,
+            };
+            upload_attempt = stream_chunks_upload(
+                session,
+                reader,
+                &legacy_ctx,
+                legacy_ep,
+                true,
+                chunk_size,
+                None,
+                cancel,
+                on_progress,
+            )
+            .await;
+        }
+    }
     let upload_res = match upload_attempt {
         Ok(v) => Some(v),
         Err(e) => {
@@ -5801,7 +5905,7 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
             if is_non_retryable_attachment_error(&e) {
                 return Err(e);
             }
-            if allow_single_shot_fallback && ctx.total_size <= UPLOAD_CHUNK_SIZE as u64 {
+            if allow_single_shot_fallback && ctx.total_size <= SINGLE_SHOT_PHOTO_MAX_BYTES {
                 None
             } else {
                 return Err(e);
@@ -5877,7 +5981,9 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
                         if is_non_retryable_attachment_error(&e) {
                             return Err(e);
                         }
-                        if !(allow_single_shot_fallback && ctx.total_size <= UPLOAD_CHUNK_SIZE as u64) {
+                        if !(allow_single_shot_fallback
+                            && ctx.total_size <= SINGLE_SHOT_PHOTO_MAX_BYTES)
+                        {
                             return Err(e);
                         }
                     }
@@ -5886,7 +5992,6 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         }
     }
 
-    let send_host_clean = send_host.trim_end_matches('/');
     let (send_dec, sent_urls) = if let Some((pid_val, photo_urls)) = resolved_photo {
         let send_ep = if ctx.is_group {
             "/api/group/photo_original/send"
@@ -5904,37 +6009,43 @@ async fn send_photo_reader<R: AsyncRead + AsyncSeek + Unpin>(
         );
         attach_ttl(&mut send_payload, safe_ttl);
         let params = session.encoded_params(&send_payload)?;
-        let url = format!("{send_host_clean}{send_ep}?{}", session.common_params());
         let form_body = format!("params={params}");
-        let raw = session
-            .post_form_idempotent(&url, form_body.clone())
-            .await?;
-        let dec = decrypt_response_strict(session, raw)?;
-        let dec = match check_error_code(&dec) {
-            Ok(()) => dec,
-            Err(err) if !is_non_retryable_attachment_error(&err) => {
-                // Edge nodes occasionally lag indexing a freshly uploaded photoId; retry the
-                // idempotent send once after a short pause without re-uploading bytes.
-                eprintln!(
-                    "[teza][photo] photo_original/send transient error (host={send_host_clean}, client_id={}): {err}; retrying send once",
-                    ctx.client_id
-                );
-                if is_upload_cancelled(cancel) {
-                    anyhow::bail!(UPLOAD_CANCELLED_ERR);
+        const FINALIZE_RETRY_DELAYS_MS: [u64; 2] = [450, 1200];
+        let mut finalize_attempt = 0usize;
+        let dec = loop {
+            // Keep retry #1 on the same upload edge host; rotate host on retry #2 if available.
+            let host_step = if finalize_attempt >= 2 && file_hosts.len() > 1 {
+                1
+            } else {
+                0
+            };
+            let active_host =
+                file_hosts[(send_host_idx + host_step) % file_hosts.len()].trim_end_matches('/');
+            let url = format!("{active_host}{send_ep}?{}", session.common_params());
+            let raw = session
+                .post_form_idempotent(&url, form_body.clone())
+                .await?;
+            let dec = decrypt_response_strict(session, raw)?;
+            match check_error_code(&dec) {
+                Ok(()) => break dec,
+                Err(err)
+                    if finalize_attempt < FINALIZE_RETRY_DELAYS_MS.len()
+                        && !is_non_retryable_attachment_error(&err) =>
+                {
+                    let delay_ms = FINALIZE_RETRY_DELAYS_MS[finalize_attempt];
+                    finalize_attempt += 1;
+                    eprintln!(
+                        "[teza][photo] photo_original/send transient error (host={active_host}, client_id={}): {err}; retrying send {finalize_attempt}/{} after {delay_ms}ms",
+                        ctx.client_id,
+                        FINALIZE_RETRY_DELAYS_MS.len()
+                    );
+                    sleep_upload_backoff(Duration::from_millis(delay_ms), cancel).await?;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                if is_upload_cancelled(cancel) {
-                    anyhow::bail!(UPLOAD_CANCELLED_ERR);
-                }
-                let raw2 = session.post_form_idempotent(&url, form_body).await?;
-                let dec2 = decrypt_response_strict(session, raw2)?;
-                check_error_code(&dec2)?;
-                dec2
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         };
         (dec, Some(photo_urls))
-    } else if allow_single_shot_fallback && ctx.total_size <= UPLOAD_CHUNK_SIZE as u64 {
+    } else if allow_single_shot_fallback && ctx.total_size <= SINGLE_SHOT_PHOTO_MAX_BYTES {
         eprintln!(
             "[teza][photo] falling back to single-shot photo upload (host={send_host_clean}, size={}, client_id={})",
             ctx.total_size, ctx.client_id
@@ -6071,6 +6182,8 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
     session: &Session,
     thread_id: &str,
     ctx: &UploadTarget<'_>,
+    file_hosts: &[String],
+    send_host_idx: usize,
     chunk_size: usize,
     ttl_ms: i64,
     cancel: Option<&AtomicBool>,
@@ -6190,32 +6303,38 @@ async fn send_file_reader<R: AsyncRead + Unpin>(
     attach_ttl(&mut send_payload, safe_ttl);
 
     let params = session.encoded_params(&send_payload)?;
-    let url = format!("{}{send_ep}?{}", ctx.file_host, session.common_params());
     let form_body = format!("params={params}");
-    let raw = session
-        .post_form_idempotent(&url, form_body.clone())
-        .await?;
-    let send_dec = decrypt_response_strict(session, raw)?;
-    let send_dec = match check_error_code(&send_dec) {
-        Ok(()) => send_dec,
-        Err(err) if !is_non_retryable_attachment_error(&err) => {
-            eprintln!(
-                "[teza][file] asyncfile/msg transient error (host={}, client_id={}): {err}; retrying send once",
-                ctx.file_host, client_file_id
-            );
-            if is_upload_cancelled(cancel) {
-                anyhow::bail!(UPLOAD_CANCELLED_ERR);
+    const FINALIZE_RETRY_DELAYS_MS: [u64; 2] = [450, 1200];
+    let mut finalize_attempt = 0usize;
+    let send_dec = loop {
+        let host_step = if finalize_attempt >= 2 && file_hosts.len() > 1 {
+            1
+        } else {
+            0
+        };
+        let active_host =
+            file_hosts[(send_host_idx + host_step) % file_hosts.len()].trim_end_matches('/');
+        let url = format!("{active_host}{send_ep}?{}", session.common_params());
+        let raw = session
+            .post_form_idempotent(&url, form_body.clone())
+            .await?;
+        let dec = decrypt_response_strict(session, raw)?;
+        match check_error_code(&dec) {
+            Ok(()) => break dec,
+            Err(err)
+                if finalize_attempt < FINALIZE_RETRY_DELAYS_MS.len()
+                    && !is_non_retryable_attachment_error(&err) =>
+            {
+                let delay_ms = FINALIZE_RETRY_DELAYS_MS[finalize_attempt];
+                finalize_attempt += 1;
+                eprintln!(
+                    "[teza][file] asyncfile/msg transient error (host={active_host}, client_id={client_file_id}): {err}; retrying send {finalize_attempt}/{} after {delay_ms}ms",
+                    FINALIZE_RETRY_DELAYS_MS.len()
+                );
+                sleep_upload_backoff(Duration::from_millis(delay_ms), cancel).await?;
             }
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            if is_upload_cancelled(cancel) {
-                anyhow::bail!(UPLOAD_CANCELLED_ERR);
-            }
-            let raw2 = session.post_form_idempotent(&url, form_body).await?;
-            let dec2 = decrypt_response_strict(session, raw2)?;
-            check_error_code(&dec2)?;
-            dec2
+            Err(err) => return Err(err),
         }
-        Err(err) => return Err(err),
     };
 
     let msg_id = send_dec
@@ -6324,7 +6443,8 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
         if attempt > 0 {
             reader.seek(SeekFrom::Start(0)).await?;
         }
-        let send_host = &file_hosts[(opts.host_offset + attempt) % file_hosts.len()];
+        let send_host_idx = (opts.host_offset + attempt) % file_hosts.len();
+        let send_host = &file_hosts[send_host_idx];
         let upload_host = if send_as_image && !photo_upload_hosts.is_empty() {
             &photo_upload_hosts[(opts.host_offset + attempt) % photo_upload_hosts.len()]
         } else {
@@ -6348,7 +6468,8 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
                 thread_id,
                 &ctx,
                 photo_upload_ep,
-                send_host,
+                &file_hosts,
+                send_host_idx,
                 chunk_size,
                 allow_fallback,
                 opts.album.as_ref(),
@@ -6363,6 +6484,8 @@ async fn send_attachment_reader_with_options<R: AsyncRead + AsyncSeek + Unpin>(
                 session,
                 thread_id,
                 &ctx,
+                &file_hosts,
+                send_host_idx,
                 chunk_size,
                 ttl_ms,
                 cancel,
@@ -9524,6 +9647,39 @@ mod tests {
         )));
 
         // Transient upload/protocol/network failures must be retried automatically.
+        assert!(!is_non_retryable_attachment_error(&anyhow::Error::new(
+            SessionError::Protocol {
+                code: 112,
+                message: "Lỗi không xác định".into(),
+            }
+        )));
+        assert!(!is_non_retryable_attachment_error(&anyhow::Error::new(
+            SessionError::Protocol {
+                code: 272,
+                message: "Server busy".into(),
+            }
+        )));
+        assert!(is_transient_upload_chunk_error(&anyhow::Error::new(
+            SessionError::Protocol {
+                code: 112,
+                message: "Lỗi không xác định".into(),
+            }
+        )));
+        assert!(is_transient_upload_chunk_error(&anyhow::Error::new(
+            SessionError::Protocol {
+                code: 272,
+                message: "Server busy".into(),
+            }
+        )));
+        assert!(!is_transient_upload_chunk_error(&anyhow::Error::new(
+            SessionError::Protocol {
+                code: 206,
+                message: "User blocked or not friend".into(),
+            }
+        )));
+        assert!(!is_transient_upload_chunk_error(&anyhow::Error::new(
+            SessionError::Expired { code: -102 }
+        )));
         assert!(!is_non_retryable_attachment_error(&anyhow::Error::new(
             SessionError::Protocol {
                 code: -1,

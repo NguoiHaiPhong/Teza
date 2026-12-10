@@ -971,3 +971,65 @@ export function filterPersonalMiniAppsForPanel(
     (app) => app.enabled && app.scope !== "group" && !activeGroupIds.has(app.app_id),
   );
 }
+
+const MINIAPP_LOCAL_KV_METHODS = new Set([
+  "local.get",
+  "local:get",
+  "local.set",
+  "local:set",
+  "local.delete",
+  "local:delete",
+  "local.list",
+  "local:list",
+]);
+
+export type MiniAppRpcThreadIdResolution =
+  | { ok: true; threadId: string }
+  | { ok: false; code: "THREAD_MISMATCH"; message: string };
+
+/**
+ * Resolves the authoritative `threadId` to attach to a Mini App RPC call.
+ *
+ * When a personal Mini App calls `local.get`/`set`/`delete`/`list` with `{ perThread: true, threadId }`,
+ * allows targeting a thread that is either currently active OR was already legitimately active and
+ * granted `thread:context` in this same session. This prevents cross-thread corruption when a late
+ * autosave/blur flush for Thread A arrives right after the user switches to Thread B, while still
+ * blocking arbitrary unvisited thread IDs and keeping group-scoped apps strictly pinned to their group.
+ */
+export function resolveMiniAppRpcThreadId(
+  method: string,
+  params: Record<string, unknown> | null | undefined,
+  activeThreadId: string | null | undefined,
+  sessionGroupId: string | null | undefined,
+  authorizedThreadIds: ReadonlySet<string>,
+): MiniAppRpcThreadIdResolution {
+  const boundGroup = (sessionGroupId ?? "").trim();
+  const currentActive = (activeThreadId ?? "").trim();
+  const methodNorm = method.trim();
+  const perThread = Boolean(params && params.perThread === true);
+  const requestedTid =
+    params && typeof params.threadId === "string" ? params.threadId.trim() : "";
+
+  if (MINIAPP_LOCAL_KV_METHODS.has(methodNorm) && perThread && requestedTid) {
+    if (boundGroup) {
+      if (requestedTid !== boundGroup) {
+        return {
+          ok: false,
+          code: "THREAD_MISMATCH",
+          message: "Mini App nhóm chỉ được truy cập dữ liệu của nhóm hiện tại",
+        };
+      }
+      return { ok: true, threadId: boundGroup };
+    }
+    if (requestedTid === currentActive || authorizedThreadIds.has(requestedTid)) {
+      return { ok: true, threadId: requestedTid };
+    }
+    return {
+      ok: false,
+      code: "THREAD_MISMATCH",
+      message: "Hội thoại yêu cầu chưa được cấp ngữ cảnh trong phiên Mini App này",
+    };
+  }
+
+  return { ok: true, threadId: boundGroup || currentActive };
+}

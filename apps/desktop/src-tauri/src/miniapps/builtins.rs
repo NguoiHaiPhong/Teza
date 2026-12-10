@@ -4,7 +4,7 @@
 //! 2. `vn.teza.quick-quote` (Personal): Mẫu trả lời nhanh & Tính báo giá
 //! 3. `vn.teza.bill-split` (Personal): Chia tiền nhóm & Tính nhanh
 //! 4. `vn.teza.overtime-register` (Group): Đăng ký tăng ca
-//! 5. `vn.teza.bulletin-board` (Group): Bảng tin Ghim không giới hạn
+//! 5. `vn.teza.bulletin-board` (Both): Bảng tin Ghim không giới hạn (Ghim cá nhân riêng tư + Bảng tin nhóm)
 
 use std::collections::BTreeMap;
 
@@ -136,7 +136,7 @@ const THREAD_NOTES_MANIFEST: &str = r#"{
   "schemaVersion": 1,
   "id": "vn.teza.thread-notes",
   "name": "Ghi chú & Việc cần làm",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "Teza Official",
   "description": "Ghi chú nhanh và quản lý đầu việc gắn theo từng hội thoại, hỗ trợ tạo việc trực tiếp từ tin nhắn chuyển sang.",
   "scope": "personal",
@@ -250,6 +250,9 @@ const THREAD_NOTES_JS: &str = r#"(function () {
     tasks: [],
     memo: ''
   };
+  var loadSeq = 0;
+  var memoSaveTimer = null;
+  var memoDirty = false;
 
   var el = {
     threadLabel: document.getElementById('threadLabel'),
@@ -275,30 +278,77 @@ const THREAD_NOTES_JS: &str = r#"(function () {
     return 't_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
   }
 
-  function storageOpts() {
-    return { perThread: state.perThread };
+  function storageOpts(overrideThreadId) {
+    if (!state.perThread) return { perThread: false };
+    var tid = overrideThreadId !== undefined
+      ? String(overrideThreadId || '').trim()
+      : activeThreadIdOf(state.activeThread);
+    return tid ? { perThread: true, threadId: tid } : { perThread: true };
+  }
+
+  function activeThreadIdOf(th) {
+    return th && th.threadId ? String(th.threadId).trim() : '';
+  }
+
+  function activeThreadNameOf(th) {
+    if (!th) return '';
+    return String(th.name || th.title || th.threadId || '').trim();
+  }
+
+  function isThreadScopeBlocked() {
+    return state.perThread && !activeThreadIdOf(state.activeThread);
+  }
+
+  function clearPendingMemoSave() {
+    if (memoSaveTimer !== null) {
+      clearTimeout(memoSaveTimer);
+      memoSaveTimer = null;
+    }
   }
 
   async function saveTasks() {
+    if (isThreadScopeBlocked()) {
+      await Teza.ui.toast('Hãy chọn một hội thoại hoặc chuyển sang tab Ghi chú chung', 'warn');
+      return false;
+    }
     await Teza.local.set('tasks', state.tasks, storageOpts());
+    return true;
   }
 
   async function saveMemo(showToast) {
-    state.memo = el.memoInput.value;
-    await Teza.local.set('memo', state.memo, storageOpts());
-    el.memoStatus.textContent = 'Đã lưu';
+    clearPendingMemoSave();
+    if (isThreadScopeBlocked()) {
+      if (showToast) {
+        await Teza.ui.toast('Hãy chọn một hội thoại hoặc chuyển sang tab Ghi chú chung', 'warn');
+      }
+      return;
+    }
+    var targetPerThread = state.perThread;
+    var targetThreadId = activeThreadIdOf(state.activeThread);
+    var textToSave = el.memoInput.value;
+    state.memo = textToSave;
+    memoDirty = false;
+    var saveOpts = targetPerThread
+      ? (targetThreadId ? { perThread: true, threadId: targetThreadId } : { perThread: true })
+      : { perThread: false };
+    await Teza.local.set('memo', textToSave, saveOpts);
+    if (state.perThread === targetPerThread && activeThreadIdOf(state.activeThread) === targetThreadId) {
+      memoDirty = el.memoInput.value !== textToSave;
+      el.memoStatus.textContent = memoDirty ? 'Chưa lưu...' : 'Đã lưu';
+    }
     if (showToast) {
       await Teza.ui.toast('Đã lưu ghi chú', 'success');
     }
   }
 
   function updateHeader() {
+    var threadName = activeThreadNameOf(state.activeThread);
     if (!state.perThread) {
       el.threadLabel.textContent = 'Phạm vi: Ghi chú chung mọi hội thoại';
-    } else if (state.activeThread && state.activeThread.name) {
-      el.threadLabel.textContent = 'Hội thoại: ' + state.activeThread.name;
+    } else if (threadName) {
+      el.threadLabel.textContent = 'Hội thoại: ' + threadName;
     } else {
-      el.threadLabel.textContent = 'Chưa chọn hội thoại (lưu chung)';
+      el.threadLabel.textContent = 'Chưa chọn hội thoại (chọn bên trái hoặc dùng Ghi chú chung)';
     }
     var openCount = state.tasks.filter(function (t) { return !t.done; }).length;
     el.openCountBadge.textContent = openCount + ' việc mở';
@@ -418,6 +468,10 @@ const THREAD_NOTES_JS: &str = r#"(function () {
       await Teza.ui.toast('Vui lòng nhập nội dung đầu việc', 'warn');
       return;
     }
+    if (isThreadScopeBlocked()) {
+      await Teza.ui.toast('Hãy chọn một hội thoại hoặc chuyển sang tab Ghi chú chung', 'warn');
+      return;
+    }
     state.tasks.unshift({
       id: makeId(),
       title: clean.slice(0, 300),
@@ -427,22 +481,49 @@ const THREAD_NOTES_JS: &str = r#"(function () {
       sourceSender: sourceSender || '',
       createdAt: Date.now()
     });
-    await saveTasks();
+    var saved = await saveTasks();
+    if (!saved) {
+      state.tasks.shift();
+      return;
+    }
     renderTasks();
   }
 
-  async function loadCurrentScope() {
-    try {
-      state.activeThread = await Teza.context.getActiveThread();
-    } catch (_) {
-      state.activeThread = null;
+  async function loadCurrentScope(preloadedThread) {
+    clearPendingMemoSave();
+    memoDirty = false;
+    var mySeq = ++loadSeq;
+    var hasPreloaded = arguments.length > 0;
+    if (hasPreloaded) {
+      state.activeThread = preloadedThread || null;
+    } else {
+      try {
+        state.activeThread = await Teza.context.getActiveThread();
+      } catch (_) {
+        state.activeThread = null;
+      }
+      if (mySeq !== loadSeq) return;
     }
+    if (isThreadScopeBlocked()) {
+      state.tasks = [];
+      state.memo = '';
+      el.memoInput.value = '';
+      el.memoInput.disabled = true;
+      el.memoStatus.textContent = 'Chưa chọn hội thoại';
+      renderTasks();
+      return;
+    }
+    el.memoInput.disabled = false;
+    var opts = storageOpts();
     try {
-      var storedTasks = await Teza.local.get('tasks', storageOpts());
+      var storedTasks = await Teza.local.get('tasks', opts);
+      if (mySeq !== loadSeq) return;
+      var storedMemo = await Teza.local.get('memo', opts);
+      if (mySeq !== loadSeq) return;
       state.tasks = Array.isArray(storedTasks) ? storedTasks : [];
-      var storedMemo = await Teza.local.get('memo', storageOpts());
       state.memo = typeof storedMemo === 'string' ? storedMemo : '';
     } catch (_) {
+      if (mySeq !== loadSeq) return;
       state.tasks = [];
       state.memo = '';
     }
@@ -451,7 +532,11 @@ const THREAD_NOTES_JS: &str = r#"(function () {
     renderTasks();
   }
 
-  el.scopeThreadTab.addEventListener('click', function () {
+  el.scopeThreadTab.addEventListener('click', async function () {
+    if (state.perThread) return;
+    if (memoDirty && !isThreadScopeBlocked()) {
+      await saveMemo(false);
+    }
     state.perThread = true;
     el.scopeThreadTab.classList.add('is-active');
     el.scopeThreadTab.setAttribute('aria-selected', 'true');
@@ -460,7 +545,11 @@ const THREAD_NOTES_JS: &str = r#"(function () {
     loadCurrentScope();
   });
 
-  el.scopeGlobalTab.addEventListener('click', function () {
+  el.scopeGlobalTab.addEventListener('click', async function () {
+    if (!state.perThread) return;
+    if (memoDirty && !isThreadScopeBlocked()) {
+      await saveMemo(false);
+    }
     state.perThread = false;
     el.scopeGlobalTab.classList.add('is-active');
     el.scopeGlobalTab.setAttribute('aria-selected', 'true');
@@ -487,7 +576,22 @@ const THREAD_NOTES_JS: &str = r#"(function () {
   el.filterDone.addEventListener('click', function () { state.filter = 'done'; renderTasks(); });
 
   el.memoInput.addEventListener('input', function () {
-    el.memoStatus.textContent = 'Chưa lưu...';
+    memoDirty = true;
+    el.memoStatus.textContent = 'Đang lưu...';
+    clearPendingMemoSave();
+    if (!isThreadScopeBlocked()) {
+      memoSaveTimer = setTimeout(function () {
+        memoSaveTimer = null;
+        if (memoDirty) {
+          saveMemo(false);
+        }
+      }, 500);
+    }
+  });
+  el.memoInput.addEventListener('blur', function () {
+    if (memoDirty && !isThreadScopeBlocked()) {
+      saveMemo(false);
+    }
   });
   el.saveMemoBtn.addEventListener('click', function () { saveMemo(true); });
 
@@ -517,9 +621,19 @@ const THREAD_NOTES_JS: &str = r#"(function () {
   });
 
   Teza.context.onThreadChange(function (thread) {
-    state.activeThread = thread || null;
+    var prevThreadId = activeThreadIdOf(state.activeThread);
+    var nextThreadId = activeThreadIdOf(thread);
     if (state.perThread) {
-      loadCurrentScope();
+      clearPendingMemoSave();
+      if (memoDirty && prevThreadId && prevThreadId !== nextThreadId) {
+        var pendingText = el.memoInput.value;
+        memoDirty = false;
+        Teza.local.set('memo', pendingText, { perThread: true, threadId: prevThreadId }).catch(function () {});
+      }
+      state.activeThread = thread || null;
+      loadCurrentScope(state.activeThread);
+    } else {
+      state.activeThread = thread || null;
     }
   });
 
@@ -4600,10 +4714,10 @@ const BULLETIN_BOARD_MANIFEST: &str = r#"{
   "schemaVersion": 1,
   "id": "vn.teza.bulletin-board",
   "name": "Bảng tin Ghim",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "author": "Teza Official",
-  "description": "Bảng tin kiểu kênh thông báo không giới hạn (độc lập trần 3 ghim Zalo) kèm luồng bình luận con riêng cho từng tin ghim, phân quyền Admin đăng bài và nhảy về tin gốc.",
-  "scope": "group",
+  "description": "Bảng tin ghim không giới hạn (độc lập trần 3 ghim Zalo): hỗ trợ Ghim cá nhân riêng tư theo từng hội thoại (không cần duyệt, không gửi tin lên nhóm) và Bảng tin dùng chung cả nhóm kèm bình luận và nhảy về tin gốc.",
+  "scope": "both",
   "placements": ["side-panel", "full"],
   "entry": "index.html",
   "icon": "icon.svg",
@@ -4658,12 +4772,25 @@ const BULLETIN_BOARD_HTML: &str = r#"<!doctype html>
         </div>
       </header>
 
+      <div id="boardModeBar" class="bb-mode-bar is-hidden" role="tablist" aria-label="Phạm vi lưu bảng tin">
+        <button id="modePersonalBtn" class="bb-mode-btn is-active" type="button" role="tab" aria-selected="true">🔒 Cá nhân</button>
+        <button id="modeGroupBtn" class="bb-mode-btn" type="button" role="tab" aria-selected="false">👥 Cả nhóm</button>
+      </div>
+      <div id="modeNotice" class="bb-mode-notice"></div>
+
       <section id="composeDrawer" class="tz-card bb-drawer is-hidden" aria-label="Biểu mẫu đăng bảng tin">
         <div class="bb-drawer-head">
           <h2 id="composeHeading" class="bb-drawer-title">Đăng tin lên bảng</h2>
           <button id="closeComposeBtn" class="tz-btn tz-btn-sm" type="button">Đóng</button>
         </div>
         <div class="tz-stack">
+          <div id="composeTargetWrap" class="tz-field is-hidden">
+            <label class="tz-label" for="formBoardTarget">Lưu vào bảng tin</label>
+            <select id="formBoardTarget" class="tz-select">
+              <option value="personal">🔒 Ghim cá nhân (chỉ mình tôi · không gửi lên nhóm)</option>
+              <option value="group">👥 Bảng tin cả nhóm (chia sẻ mọi thành viên)</option>
+            </select>
+          </div>
           <div class="bb-form-grid">
             <div class="tz-field">
               <label class="tz-label" for="formTitle">Tiêu đề (tùy chọn)</label>
@@ -4698,6 +4825,7 @@ const BULLETIN_BOARD_HTML: &str = r#"<!doctype html>
             <input id="formPinnedTop" type="checkbox" checked />
             <span>Ghim nổi bật lên đầu bảng tin</span>
           </label>
+          <div id="composeTargetHint" class="bb-compose-hint"></div>
           <div class="bb-drawer-foot">
             <button id="saveBulletinBtn" class="tz-btn tz-btn-primary tz-btn-sm" type="button">Lưu</button>
             <button id="cancelComposeBtn" class="tz-btn tz-btn-sm" type="button">Hủy</button>
@@ -4710,6 +4838,7 @@ const BULLETIN_BOARD_HTML: &str = r#"<!doctype html>
           <h2 class="bb-drawer-title">Ghim từ tin nhắn gần đây</h2>
           <button id="closeRecentBtn" class="tz-btn tz-btn-sm" type="button">Đóng</button>
         </div>
+        <div id="recentTargetHint" class="bb-compose-hint"></div>
         <div class="bb-recent-controls">
           <input id="recentSearchInput" class="tz-input" type="search" placeholder="Tìm trong 50 tin gần nhất..." />
           <select id="recentCategorySelect" class="tz-select bb-recent-cat">
@@ -4891,6 +5020,102 @@ html, body {
   color: var(--text-primary, inherit);
 }
 
+.bb-mode-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-input, rgba(127, 127, 127, 0.1));
+  border: 1px solid var(--border-subtle, rgba(127, 127, 127, 0.18));
+  flex-shrink: 0;
+}
+
+.bb-mode-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  background: transparent;
+  color: var(--text-secondary, #64748b);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.bb-mode-btn:hover {
+  color: var(--text-primary, inherit);
+}
+
+.bb-mode-btn.is-active {
+  background: var(--bg-surface, #ffffff);
+  color: var(--text-primary, #0f172a);
+  border-color: var(--border-subtle, rgba(127, 127, 127, 0.22));
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+[data-color-mode="dark"] .bb-mode-btn.is-active {
+  background: var(--bg-surface, rgba(30, 41, 59, 0.95));
+  color: var(--text-primary, #f8fafc);
+}
+
+.bb-mode-btn.is-locked {
+  opacity: 0.72;
+}
+
+.bb-mode-notice {
+  font-size: 11px;
+  line-height: 1.35;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: rgba(37, 99, 235, 0.08);
+  color: var(--text-secondary, #475569);
+  border: 1px solid rgba(37, 99, 235, 0.16);
+  flex-shrink: 0;
+}
+
+.bb-mode-notice.is-group-zalo {
+  background: rgba(217, 119, 6, 0.1);
+  border-color: rgba(217, 119, 6, 0.24);
+  color: #b45309;
+}
+
+[data-color-mode="dark"] .bb-mode-notice.is-group-zalo {
+  color: #fcd34d;
+}
+
+.bb-mode-notice.is-group-quiet {
+  background: rgba(22, 163, 74, 0.1);
+  border-color: rgba(22, 163, 74, 0.24);
+  color: #15803d;
+}
+
+[data-color-mode="dark"] .bb-mode-notice.is-group-quiet {
+  color: #86efac;
+}
+
+.bb-compose-hint {
+  font-size: 11px;
+  line-height: 1.35;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--bg-input, rgba(127, 127, 127, 0.09));
+  color: var(--text-secondary, #475569);
+}
+
+.bb-compose-hint.is-warn {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+}
+
+[data-color-mode="dark"] .bb-compose-hint.is-warn {
+  color: #fcd34d;
+}
+
 .bb-drawer {
   display: flex;
   flex-direction: column;
@@ -5031,9 +5256,9 @@ html, body {
 }
 
 .bb-tab.is-active {
-  background: var(--bg-panel-solid, var(--bg-panel, #ffffff));
+  background: var(--bg-elevated, var(--bg-surface));
   color: var(--accent, #2563eb);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
 }
 
 .bb-search-row {
@@ -5086,7 +5311,7 @@ html, body {
   display: flex;
   flex-direction: column;
   border-radius: 14px;
-  background: var(--bg-panel, rgba(127, 127, 127, 0.08));
+  background: var(--bg-surface, var(--bg-panel, rgba(127, 127, 127, 0.08)));
   border: 1px solid var(--border-subtle, rgba(127, 127, 127, 0.2));
   overflow: hidden;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
@@ -5315,7 +5540,7 @@ html, body {
   flex-shrink: 0;
   padding: 8px 10px;
   border-radius: 12px;
-  background: var(--bg-panel, rgba(127, 127, 127, 0.08));
+  background: var(--bg-surface, var(--bg-panel, rgba(127, 127, 127, 0.08)));
   border: 1px solid var(--border-subtle, rgba(127, 127, 127, 0.2));
   display: flex;
   flex-direction: column;
@@ -5359,7 +5584,7 @@ html, body {
   gap: 3px;
   padding: 7px 10px;
   border-radius: 12px 12px 12px 4px;
-  background: var(--bg-panel, rgba(127, 127, 127, 0.1));
+  background: var(--bg-surface, var(--bg-panel, rgba(127, 127, 127, 0.1)));
   border: 1px solid var(--border-subtle, rgba(127, 127, 127, 0.18));
 }
 
@@ -5456,9 +5681,10 @@ html, body {
   max-width: 256px;
   padding: 4px;
   border-radius: 10px;
-  background: var(--bg-panel-solid, var(--bg-panel, #ffffff));
+  background: var(--bg-panel-solid, var(--bg-elevated, var(--bg-surface)));
+  color: var(--text-primary, inherit);
   border: 1px solid var(--border-subtle, rgba(127, 127, 127, 0.28));
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.28);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -5481,7 +5707,7 @@ html, body {
 }
 
 .bb-menu-item:hover {
-  background: var(--bg-input, rgba(127, 127, 127, 0.14));
+  background: var(--bg-hover, rgba(127, 127, 127, 0.14));
 }
 
 .bb-menu-item.is-danger {
@@ -5529,8 +5755,18 @@ const BULLETIN_BOARD_JS: &str = r#"
   var state = {
     thread: null,
     groupInfo: null,
+    isGroupThread: false,
+    groupApproved: false,
+    groupDbDriver: 'zalo_native',
+    boardMode: 'personal',
     storageMode: 'local',
     booted: false,
+    loadSeq: 0,
+    lastBoardModeByThread: {},
+    personalItems: [],
+    personalComments: [],
+    groupItems: [],
+    groupComments: [],
     items: [],
     comments: [],
     adminOnlyPost: false,
@@ -5548,7 +5784,8 @@ const BULLETIN_BOARD_JS: &str = r#"
     menuAnchorBtn: null,
     confirmDeleteId: null,
     sendingComment: false,
-    pendingDeepLink: null
+    pendingDeepLink: null,
+    pendingPinPersonal: null
   };
 
   var el = {
@@ -5557,11 +5794,18 @@ const BULLETIN_BOARD_JS: &str = r#"
     storageDot: document.getElementById('storageDot'),
     threadSubtitle: document.getElementById('threadSubtitle'),
     lockBadge: document.getElementById('lockBadge'),
+    boardModeBar: document.getElementById('boardModeBar'),
+    modePersonalBtn: document.getElementById('modePersonalBtn'),
+    modeGroupBtn: document.getElementById('modeGroupBtn'),
+    modeNotice: document.getElementById('modeNotice'),
     toggleComposeBtn: document.getElementById('toggleComposeBtn'),
     toggleRecentBtn: document.getElementById('toggleRecentBtn'),
     toolbarMoreBtn: document.getElementById('toolbarMoreBtn'),
     composeDrawer: document.getElementById('composeDrawer'),
     composeHeading: document.getElementById('composeHeading'),
+    composeTargetWrap: document.getElementById('composeTargetWrap'),
+    formBoardTarget: document.getElementById('formBoardTarget'),
+    composeTargetHint: document.getElementById('composeTargetHint'),
     closeComposeBtn: document.getElementById('closeComposeBtn'),
     cancelComposeBtn: document.getElementById('cancelComposeBtn'),
     saveBulletinBtn: document.getElementById('saveBulletinBtn'),
@@ -5572,6 +5816,7 @@ const BULLETIN_BOARD_JS: &str = r#"
     formDueDate: document.getElementById('formDueDate'),
     formPinnedTop: document.getElementById('formPinnedTop'),
     recentDrawer: document.getElementById('recentDrawer'),
+    recentTargetHint: document.getElementById('recentTargetHint'),
     closeRecentBtn: document.getElementById('closeRecentBtn'),
     recentSearchInput: document.getElementById('recentSearchInput'),
     recentCategorySelect: document.getElementById('recentCategorySelect'),
@@ -5749,6 +5994,33 @@ const BULLETIN_BOARD_JS: &str = r#"
     });
   }
 
+  function currentThreadId() {
+    if (state.thread && state.thread.threadId) return String(state.thread.threadId).trim();
+    if (state.groupInfo && state.groupInfo.groupId) return String(state.groupInfo.groupId).trim();
+    return '';
+  }
+
+  function personalStorageOpts(overrideTid) {
+    var tid = overrideTid !== undefined ? String(overrideTid || '').trim() : currentThreadId();
+    return tid ? { perThread: true, threadId: tid } : { perThread: true };
+  }
+
+  function isGroupMode() {
+    return state.boardMode === 'group' && state.groupApproved;
+  }
+
+  function syncActiveCollections() {
+    if (isGroupMode()) {
+      state.storageMode = 'groupDb';
+      state.items = state.groupItems;
+      state.comments = state.groupComments;
+    } else {
+      state.storageMode = 'local';
+      state.items = state.personalItems;
+      state.comments = state.personalComments;
+    }
+  }
+
   function currentAuthorUid() {
     if (state.groupInfo && state.groupInfo.myUid) return String(state.groupInfo.myUid);
     return 'me';
@@ -5765,10 +6037,78 @@ const BULLETIN_BOARD_JS: &str = r#"
     return role === 'owner' || role === 'admin';
   }
 
-  function canManagePosts() {
-    if (state.storageMode !== 'groupDb') return true;
+  function canManagePostsFor(mode) {
+    if (mode !== 'group') return Boolean(currentThreadId());
+    if (!state.groupApproved) return false;
     if (!state.adminOnlyPost) return true;
     return isGroupAdmin();
+  }
+
+  function canManagePosts() {
+    return canManagePostsFor(isGroupMode() ? 'group' : 'personal');
+  }
+
+  function buildTargetHint(mode) {
+    if (mode === 'group') {
+      if (state.groupDbDriver === 'shared_folder') {
+        return {
+          text: '👥 Lưu lên Bảng tin cả nhóm qua Thư mục LAN/NAS (không gửi tin vào chat Zalo).',
+          warn: false
+        };
+      }
+      if (state.groupDbDriver === 'hub') {
+        return {
+          text: '👥 Lưu lên Bảng tin cả nhóm qua Teza Hub (không gửi tin vào chat Zalo).',
+          warn: false
+        };
+      }
+      return {
+        text: '📣 Lưu lên Bảng tin cả nhóm — sẽ gửi thẻ thông báo vào khung chat nhóm Zalo.',
+        warn: true
+      };
+    }
+    return {
+      text: '🔒 Lưu riêng trên máy cho hội thoại này — không gửi tin nhắn lên nhóm.',
+      warn: false
+    };
+  }
+
+  function updateComposeTargetHint() {
+    var mode = (!state.editingId && !el.composeTargetWrap.classList.contains('is-hidden'))
+      ? (el.formBoardTarget.value === 'group' ? 'group' : 'personal')
+      : (isGroupMode() ? 'group' : 'personal');
+    var info = buildTargetHint(mode);
+    el.composeTargetHint.textContent = info.text;
+    el.composeTargetHint.className = 'bb-compose-hint' + (info.warn ? ' is-warn' : '');
+  }
+
+  function setBoardMode(nextMode, opts) {
+    if (nextMode === 'group') {
+      if (!state.isGroupThread) return false;
+      if (!state.groupApproved) {
+        if (!opts || !opts.silent) {
+          void Teza.ui.toast(
+            'Cần Trưởng/Phó nhóm bật Bảng tin Ghim trong Thông tin nhóm -> Mini App nhóm để dùng chung cả nhóm. Bạn vẫn dùng Ghim cá nhân bình thường (không gửi tin lên nhóm).',
+            'info'
+          );
+        }
+        return false;
+      }
+    }
+    var target = nextMode === 'group' && state.groupApproved ? 'group' : 'personal';
+    var tid = currentThreadId();
+    if (tid) {
+      state.lastBoardModeByThread[tid] = target;
+    }
+    state.boardMode = target;
+    state.activeThreadId = null;
+    state.originExpanded = false;
+    closeAllMenus();
+    closeComposeDrawer();
+    el.recentDrawer.classList.add('is-hidden');
+    syncActiveCollections();
+    renderAll();
+    return true;
   }
 
   function findItemById(id) {
@@ -5851,7 +6191,7 @@ const BULLETIN_BOARD_JS: &str = r#"
   }
 
   async function toggleAdminOnlyPost() {
-    if (!isGroupAdmin() || state.storageMode !== 'groupDb') {
+    if (!isGroupAdmin() || !isGroupMode()) {
       await Teza.ui.toast('Chỉ Trưởng/Phó nhóm mới thay đổi được quyền đăng bảng tin.', 'warn');
       return;
     }
@@ -5881,7 +6221,7 @@ const BULLETIN_BOARD_JS: &str = r#"
     closeAllMenus();
     if (wasOpen) return;
     clearNode(el.toolbarMenu);
-    if (state.storageMode === 'groupDb' && isGroupAdmin()) {
+    if (isGroupMode() && isGroupAdmin()) {
       appendMenuButton(
         el.toolbarMenu,
         state.adminOnlyPost ? '🔓 Cho phép mọi thành viên đăng tin' : '🔒 Chỉ Trưởng/Phó nhóm đăng tin',
@@ -5964,6 +6304,12 @@ const BULLETIN_BOARD_JS: &str = r#"
           await Teza.ui.toast('Không chèn được vào khung chat: ' + (err && err.message ? err.message : String(err)), 'warn');
         }
       });
+      if (!isGroupMode() && state.groupApproved && canManagePostsFor('group')) {
+        appendMenuButton(el.itemMenu, '👥 Chia sẻ lên Bảng tin nhóm', async function () {
+          closeAllMenus();
+          await promoteItemToGroup(item);
+        });
+      }
 
       if (editable) {
         appendMenuSep(el.itemMenu);
@@ -6010,18 +6356,47 @@ const BULLETIN_BOARD_JS: &str = r#"
     positionFloatingMenu(el.itemMenu, x, y);
   }
 
-  async function loadAll() {
-    var loadedPosts = [];
-    var loadedComments = [];
+  async function loadAll(expectedSeq, opts) {
+    var seq = expectedSeq !== undefined ? expectedSeq : state.loadSeq;
+    var tid = currentThreadId();
+    var loadedPersonalPosts = [];
+    var loadedPersonalComments = [];
+    var loadedGroupPosts = [];
+    var loadedGroupComments = [];
     var adminOnly = false;
 
-    if (state.storageMode === 'groupDb') {
+    if (tid) {
+      var localOpts = personalStorageOpts(tid);
+      try {
+        var rawPosts = await Teza.local.get(LOCAL_POSTS_KEY, localOpts);
+        if (seq !== state.loadSeq) return;
+        if (Array.isArray(rawPosts)) {
+          for (var j = 0; j < rawPosts.length; j++) {
+            var normP = normalizeItem(rawPosts[j]);
+            if (normP) loadedPersonalPosts.push(normP);
+          }
+        }
+      } catch (_) {}
+      try {
+        var rawCmts = await Teza.local.get(LOCAL_COMMENTS_KEY, localOpts);
+        if (seq !== state.loadSeq) return;
+        if (Array.isArray(rawCmts)) {
+          for (var k = 0; k < rawCmts.length; k++) {
+            var normC = normalizeComment(rawCmts[k]);
+            if (normC) loadedPersonalComments.push(normC);
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (state.groupApproved) {
       try {
         var results = await Promise.all([
           Teza.groupDb.list(COLLECTION_POSTS),
           Teza.groupDb.list(COLLECTION_COMMENTS).catch(function () { return []; }),
           Teza.groupDb.get(COLLECTION_SETTINGS, SETTINGS_RECORD_ID).catch(function () { return null; })
         ]);
+        if (seq !== state.loadSeq) return;
         var postRows = results[0];
         var cmtRows = results[1];
         var cfgRec = results[2];
@@ -6031,7 +6406,7 @@ const BULLETIN_BOARD_JS: &str = r#"
             var r = postRows[i];
             if (!r || r.deleted) continue;
             var item = normalizeItem(r.payload || r, r.recordId || r.record_id);
-            if (item) loadedPosts.push(item);
+            if (item) loadedGroupPosts.push(item);
           }
         }
         if (Array.isArray(cmtRows)) {
@@ -6045,47 +6420,42 @@ const BULLETIN_BOARD_JS: &str = r#"
               cr.updatedByName || cr.updated_by_name,
               cr.updatedAtMs || cr.updated_at_ms
             );
-            if (cmt) loadedComments.push(cmt);
+            if (cmt) loadedGroupComments.push(cmt);
           }
         }
         if (cfgRec && cfgRec.payload && typeof cfgRec.payload === 'object') {
           adminOnly = Boolean(cfgRec.payload.adminOnlyPost);
         }
       } catch (_) {
-        state.storageMode = 'local';
+        state.groupApproved = false;
       }
     }
 
-    if (state.storageMode === 'local') {
-      try {
-        var rawPosts = await Teza.local.get(LOCAL_POSTS_KEY, { perThread: true });
-        if (Array.isArray(rawPosts)) {
-          for (var j = 0; j < rawPosts.length; j++) {
-            var normP = normalizeItem(rawPosts[j]);
-            if (normP) loadedPosts.push(normP);
-          }
-        }
-      } catch (_) {}
-      try {
-        var rawCmts = await Teza.local.get(LOCAL_COMMENTS_KEY, { perThread: true });
-        if (Array.isArray(rawCmts)) {
-          for (var k = 0; k < rawCmts.length; k++) {
-            var normC = normalizeComment(rawCmts[k]);
-            if (normC) loadedComments.push(normC);
-          }
-        }
-      } catch (_) {}
-      try {
-        var rawCfg = await Teza.local.get(LOCAL_SETTINGS_KEY, { perThread: true });
-        if (rawCfg && typeof rawCfg === 'object') {
-          adminOnly = Boolean(rawCfg.adminOnlyPost);
-        }
-      } catch (_) {}
+    if (seq !== state.loadSeq) return;
+
+    state.personalItems = sortItems(loadedPersonalPosts);
+    state.personalComments = sortCommentsAsc(loadedPersonalComments);
+    state.groupItems = sortItems(loadedGroupPosts);
+    state.groupComments = sortCommentsAsc(loadedGroupComments);
+    state.adminOnlyPost = adminOnly;
+
+    if (opts && opts.chooseInitialMode) {
+      if (state.pendingDeepLink && state.groupApproved) {
+        state.boardMode = 'group';
+      } else if (state.pendingPinPersonal) {
+        state.boardMode = 'personal';
+      } else if (state.groupApproved && tid && state.lastBoardModeByThread[tid]) {
+        state.boardMode = state.lastBoardModeByThread[tid];
+      } else if (state.groupApproved && state.groupItems.length > 0 && state.personalItems.length === 0) {
+        state.boardMode = 'group';
+      } else {
+        state.boardMode = 'personal';
+      }
+    } else if (!state.groupApproved && state.boardMode === 'group') {
+      state.boardMode = 'personal';
     }
 
-    state.items = sortItems(loadedPosts);
-    state.comments = sortCommentsAsc(loadedComments);
-    state.adminOnlyPost = adminOnly;
+    syncActiveCollections();
     state.booted = true;
 
     if (state.activeThreadId && !findItemById(state.activeThreadId)) {
@@ -6097,7 +6467,19 @@ const BULLETIN_BOARD_JS: &str = r#"
     if (state.pendingDeepLink) {
       var dl = state.pendingDeepLink;
       state.pendingDeepLink = null;
+      if (state.groupApproved && state.boardMode !== 'group') {
+        setBoardMode('group', { silent: true });
+      }
       applyDeepLink(dl.id, dl.openComments);
+    }
+
+    if (state.pendingPinPersonal) {
+      var pinMsg = state.pendingPinPersonal;
+      state.pendingPinPersonal = null;
+      if (state.boardMode !== 'personal') {
+        setBoardMode('personal', { silent: true });
+      }
+      void pinMessageToBoard(pinMsg, 'notice', 'personal');
     }
   }
 
@@ -6130,38 +6512,79 @@ const BULLETIN_BOARD_JS: &str = r#"
     }, 2400);
   }
 
-  async function saveItem(item) {
+  async function saveItem(item, targetModeOverride) {
     var next = normalizeItem(item, item && item.id);
     if (!next) return;
     next.updatedAt = Date.now();
-    if (state.storageMode === 'groupDb') {
+    var targetMode = targetModeOverride === 'group' || targetModeOverride === 'personal'
+      ? targetModeOverride
+      : (isGroupMode() ? 'group' : 'personal');
+    if (targetMode === 'group') {
+      if (!state.groupApproved) {
+        throw new Error('Nhóm chưa bật Bảng tin Ghim dùng chung.');
+      }
       await Teza.groupDb.put(COLLECTION_POSTS, next.id, next, {
         summary: buildPostSummary(next)
       });
       await loadAll();
       return;
     }
-    var list = state.items.filter(function (x) { return x.id !== next.id; });
+    var tid = currentThreadId();
+    if (!tid) {
+      throw new Error('Vui lòng chọn một cuộc hội thoại trước khi ghim cá nhân.');
+    }
+    var list = state.personalItems.filter(function (x) { return x.id !== next.id; });
     list.unshift(next);
-    state.items = sortItems(list);
-    await Teza.local.set(LOCAL_POSTS_KEY, state.items, { perThread: true });
+    state.personalItems = sortItems(list);
+    syncActiveCollections();
+    await Teza.local.set(LOCAL_POSTS_KEY, state.personalItems, personalStorageOpts(tid));
     renderAll();
+  }
+
+  async function promoteItemToGroup(item) {
+    if (!item || !state.groupApproved) {
+      await Teza.ui.toast('Nhóm này chưa bật Bảng tin Ghim dùng chung.', 'warn');
+      return;
+    }
+    if (!canManagePostsFor('group')) {
+      await Teza.ui.toast('Bảng tin nhóm đang bật chế độ chỉ Trưởng/Phó nhóm đăng tin.', 'warn');
+      return;
+    }
+    var now = Date.now();
+    var sharedId = item.sourceMsgId
+      ? ('msg_' + item.sourceMsgId.replace(/[^a-zA-Z0-9_-]/g, '_'))
+      : ('blt_' + now + '_' + Math.random().toString(36).slice(2, 7));
+    var sharedItem = Object.assign({}, item, {
+      id: sharedId,
+      archived: false,
+      updatedAt: now
+    });
+    try {
+      await saveItem(sharedItem, 'group');
+      await Teza.ui.toast('Đã chia sẻ tin ghim lên Bảng tin cả nhóm.', 'success');
+    } catch (err) {
+      await Teza.ui.toast('Không chia sẻ được lên Bảng tin nhóm: ' + (err && err.message ? err.message : String(err)), 'error');
+    }
   }
 
   async function removeItem(item) {
     var id = typeof item === 'string' ? item : item.id;
     var label = typeof item === 'object' && item ? truncateSummary(postDisplayTitle(item), 80) : id;
-    if (state.storageMode === 'groupDb') {
+    if (isGroupMode()) {
       await Teza.groupDb.delete(COLLECTION_POSTS, id, {
         summary: '📌 [Bảng tin] Đã xóa tin: ' + label
       });
       await loadAll();
       return;
     }
-    state.items = state.items.filter(function (x) { return x.id !== id; });
-    state.comments = state.comments.filter(function (c) { return c.bulletinId !== id; });
-    await Teza.local.set(LOCAL_POSTS_KEY, state.items, { perThread: true });
-    await Teza.local.set(LOCAL_COMMENTS_KEY, state.comments, { perThread: true });
+    var tid = currentThreadId();
+    if (!tid) return;
+    state.personalItems = state.personalItems.filter(function (x) { return x.id !== id; });
+    state.personalComments = state.personalComments.filter(function (c) { return c.bulletinId !== id; });
+    syncActiveCollections();
+    var opts = personalStorageOpts(tid);
+    await Teza.local.set(LOCAL_POSTS_KEY, state.personalItems, opts);
+    await Teza.local.set(LOCAL_COMMENTS_KEY, state.personalComments, opts);
     renderAll();
   }
 
@@ -6180,7 +6603,7 @@ const BULLETIN_BOARD_JS: &str = r#"
       authorName: currentAuthorName(),
       createdAt: now
     };
-    if (state.storageMode === 'groupDb') {
+    if (isGroupMode()) {
       await Teza.groupDb.put(COLLECTION_COMMENTS, cmt.id, cmt, {
         summary: buildCommentSummary(cmt, post)
       });
@@ -6188,24 +6611,30 @@ const BULLETIN_BOARD_JS: &str = r#"
       scrollCommentsToBottom();
       return;
     }
-    state.comments.push(cmt);
-    state.comments = sortCommentsAsc(state.comments);
-    await Teza.local.set(LOCAL_COMMENTS_KEY, state.comments, { perThread: true });
+    var tid = currentThreadId();
+    if (!tid) return;
+    state.personalComments.push(cmt);
+    state.personalComments = sortCommentsAsc(state.personalComments);
+    syncActiveCollections();
+    await Teza.local.set(LOCAL_COMMENTS_KEY, state.personalComments, personalStorageOpts(tid));
     renderAll();
     scrollCommentsToBottom();
   }
 
   async function removeComment(comment) {
     if (!comment || !comment.id) return;
-    if (state.storageMode === 'groupDb') {
+    if (isGroupMode()) {
       await Teza.groupDb.delete(COLLECTION_COMMENTS, comment.id, {
         summary: '💬 [Bảng tin] Đã xóa một bình luận'
       });
       await loadAll();
       return;
     }
-    state.comments = state.comments.filter(function (c) { return c.id !== comment.id; });
-    await Teza.local.set(LOCAL_COMMENTS_KEY, state.comments, { perThread: true });
+    var tid = currentThreadId();
+    if (!tid) return;
+    state.personalComments = state.personalComments.filter(function (c) { return c.id !== comment.id; });
+    syncActiveCollections();
+    await Teza.local.set(LOCAL_COMMENTS_KEY, state.personalComments, personalStorageOpts(tid));
     renderAll();
   }
 
@@ -6248,9 +6677,16 @@ const BULLETIN_BOARD_JS: &str = r#"
     return false;
   }
 
-  async function pinMessageToBoard(msg, categoryOverride) {
-    if (!canManagePosts()) {
-      await Teza.ui.toast('Bảng tin đang bật chế độ chỉ Trưởng/Phó nhóm đăng tin.', 'warn');
+  async function pinMessageToBoard(msg, categoryOverride, targetModeOverride) {
+    var targetMode = targetModeOverride === 'group' || targetModeOverride === 'personal'
+      ? targetModeOverride
+      : (isGroupMode() ? 'group' : 'personal');
+    if (targetMode === 'group' && !canManagePostsFor('group')) {
+      await Teza.ui.toast('Bảng tin nhóm đang bật chế độ chỉ Trưởng/Phó nhóm đăng tin.', 'warn');
+      return;
+    }
+    if (targetMode === 'personal' && !currentThreadId()) {
+      await Teza.ui.toast('Hãy chọn một cuộc hội thoại trước khi ghim tin nhắn.', 'warn');
       return;
     }
     var text = String((msg && msg.text) || '').trim();
@@ -6263,11 +6699,12 @@ const BULLETIN_BOARD_JS: &str = r#"
       await Teza.ui.toast('Tin nhắn này là sự kiện đồng bộ Mini App, không cần ghim lại.', 'info');
       return;
     }
+    var pool = targetMode === 'group' ? state.groupItems : state.personalItems;
     var existing = null;
     if (msgId) {
-      for (var i = 0; i < state.items.length; i++) {
-        if (state.items[i].sourceMsgId === msgId) {
-          existing = state.items[i];
+      for (var i = 0; i < pool.length; i++) {
+        if (pool[i].sourceMsgId === msgId) {
+          existing = pool[i];
           break;
         }
       }
@@ -6279,8 +6716,13 @@ const BULLETIN_BOARD_JS: &str = r#"
       existing.archived = false;
       existing.pinnedTop = true;
       existing.updatedAt = now;
-      await saveItem(existing);
-      await Teza.ui.toast('Tin nhắn này đã có trên bảng tin và vừa được đưa lên đầu.', 'info');
+      await saveItem(existing, targetMode);
+      await Teza.ui.toast(
+        targetMode === 'group'
+          ? 'Tin nhắn này đã có trên Bảng tin nhóm và vừa được đưa lên đầu.'
+          : 'Tin nhắn này đã có trong Ghim cá nhân và vừa được đưa lên đầu.',
+        'info'
+      );
       return;
     }
     var id = msgId ? ('msg_' + msgId.replace(/[^a-zA-Z0-9_-]/g, '_')) : ('blt_' + now);
@@ -6301,13 +6743,18 @@ const BULLETIN_BOARD_JS: &str = r#"
       createdAt: now,
       updatedAt: now
     };
-    await saveItem(item);
-    await Teza.ui.toast('Đã ghim tin nhắn lên bảng tin.', 'success');
+    await saveItem(item, targetMode);
+    await Teza.ui.toast(
+      targetMode === 'group'
+        ? 'Đã ghim tin nhắn lên Bảng tin cả nhóm.'
+        : 'Đã ghim vào Bảng tin cá nhân (lưu riêng trên máy, không gửi lên nhóm).',
+      'success'
+    );
   }
 
   function openComposeDrawer(editItem) {
     if (!canManagePosts()) {
-      void Teza.ui.toast('Bảng tin đang bật chế độ chỉ Trưởng/Phó nhóm đăng tin.', 'warn');
+      void Teza.ui.toast('Bảng tin nhóm đang bật chế độ chỉ Trưởng/Phó nhóm đăng tin.', 'warn');
       return;
     }
     closeAllMenus();
@@ -6315,7 +6762,8 @@ const BULLETIN_BOARD_JS: &str = r#"
     el.composeDrawer.classList.remove('is-hidden');
     if (editItem) {
       state.editingId = editItem.id;
-      el.composeHeading.textContent = 'Chỉnh sửa tin ghim';
+      el.composeHeading.textContent = isGroupMode() ? 'Chỉnh sửa tin bảng nhóm' : 'Chỉnh sửa ghim cá nhân';
+      el.composeTargetWrap.classList.add('is-hidden');
       el.formTitle.value = hasDistinctTitle(editItem) ? editItem.title : '';
       el.formCategory.value = normalizeCategory(editItem.category);
       el.formContent.value = editItem.content || '';
@@ -6324,7 +6772,10 @@ const BULLETIN_BOARD_JS: &str = r#"
       el.formPinnedTop.checked = Boolean(editItem.pinnedTop);
     } else {
       state.editingId = null;
-      el.composeHeading.textContent = 'Đăng tin lên bảng';
+      el.composeHeading.textContent = isGroupMode() ? 'Đăng lên Bảng tin nhóm' : 'Tạo Ghim cá nhân';
+      var showTargetPicker = state.groupApproved && canManagePostsFor('group');
+      el.composeTargetWrap.classList.toggle('is-hidden', !showTargetPicker);
+      el.formBoardTarget.value = isGroupMode() ? 'group' : 'personal';
       el.formTitle.value = '';
       el.formCategory.value = 'notice';
       el.formContent.value = '';
@@ -6332,6 +6783,7 @@ const BULLETIN_BOARD_JS: &str = r#"
       el.formDueDate.value = '';
       el.formPinnedTop.checked = true;
     }
+    updateComposeTargetHint();
     el.formContent.focus();
   }
 
@@ -6434,20 +6886,73 @@ const BULLETIN_BOARD_JS: &str = r#"
     }
   }
 
+  function countActiveItems(list) {
+    var count = 0;
+    for (var i = 0; i < list.length; i++) {
+      if (!list[i].archived) count++;
+    }
+    return count;
+  }
+
   function renderHeader() {
     var name = (state.groupInfo && state.groupInfo.name)
-      || (state.thread && state.thread.name)
+      || (state.thread && (state.thread.name || state.thread.title))
       || 'Bảng tin Ghim';
     el.threadSubtitle.textContent = name;
-    if (state.storageMode === 'groupDb') {
+    var groupMode = isGroupMode();
+    if (groupMode) {
       el.storageDot.className = 'bb-dot is-group';
       el.storageDot.title = 'Bảng tin dùng chung nhóm · Lưu không giới hạn';
     } else {
       el.storageDot.className = 'bb-dot is-local';
-      el.storageDot.title = 'Bảng tin cục bộ theo hội thoại · Lưu không giới hạn';
+      el.storageDot.title = 'Ghim cá nhân riêng tư theo hội thoại · Không gửi tin lên nhóm';
     }
 
-    var locked = state.storageMode === 'groupDb' && state.adminOnlyPost;
+    el.boardModeBar.classList.toggle('is-hidden', !state.isGroupThread);
+    var pCount = countActiveItems(state.personalItems);
+    var gCount = countActiveItems(state.groupItems);
+    el.modePersonalBtn.textContent = '🔒 Cá nhân (' + pCount + ')';
+    el.modePersonalBtn.classList.toggle('is-active', !groupMode);
+    el.modePersonalBtn.setAttribute('aria-selected', !groupMode ? 'true' : 'false');
+
+    if (state.groupApproved) {
+      el.modeGroupBtn.textContent = '👥 Cả nhóm (' + gCount + ')';
+      el.modeGroupBtn.classList.remove('is-locked');
+      el.modeGroupBtn.title = 'Bảng tin dùng chung cho mọi thành viên Teza trong nhóm';
+    } else {
+      el.modeGroupBtn.textContent = '👥 Cả nhóm · Chưa bật';
+      el.modeGroupBtn.classList.add('is-locked');
+      el.modeGroupBtn.title = 'Cần Trưởng/Phó nhóm bật Bảng tin Ghim trong Mini App nhóm';
+    }
+    el.modeGroupBtn.classList.toggle('is-active', groupMode);
+    el.modeGroupBtn.setAttribute('aria-selected', groupMode ? 'true' : 'false');
+
+    if (!currentThreadId()) {
+      el.modeNotice.className = 'bb-mode-notice';
+      el.modeNotice.textContent = 'Hãy chọn một cuộc hội thoại ở cột bên trái để lưu Ghim cá nhân.';
+    } else if (groupMode) {
+      if (state.groupDbDriver === 'shared_folder') {
+        el.modeNotice.className = 'bb-mode-notice is-group-quiet';
+        el.modeNotice.textContent = '👥 Bảng tin chung · Đồng bộ qua Thư mục LAN/NAS (không gửi tin lên Zalo)';
+      } else if (state.groupDbDriver === 'hub') {
+        el.modeNotice.className = 'bb-mode-notice is-group-quiet';
+        el.modeNotice.textContent = '👥 Bảng tin chung · Đồng bộ qua Teza Hub (không gửi tin lên Zalo)';
+      } else {
+        el.modeNotice.className = 'bb-mode-notice is-group-zalo';
+        el.modeNotice.textContent = '👥 Bảng tin chung · Đăng/bình luận sẽ gửi thẻ thông báo vào khung chat nhóm';
+      }
+    } else {
+      el.modeNotice.className = 'bb-mode-notice';
+      el.modeNotice.textContent = state.isGroupThread && !state.groupApproved
+        ? '🔒 Ghim cá nhân (lưu riêng trên máy, không gửi lên nhóm) · Muốn dùng chung cần Admin bật'
+        : '🔒 Ghim cá nhân · Lưu riêng trên máy theo hội thoại này, không gửi tin lên nhóm';
+    }
+
+    var recentInfo = buildTargetHint(groupMode ? 'group' : 'personal');
+    el.recentTargetHint.textContent = recentInfo.text;
+    el.recentTargetHint.className = 'bb-compose-hint' + (recentInfo.warn ? ' is-warn' : '');
+
+    var locked = groupMode && state.adminOnlyPost;
     el.lockBadge.classList.toggle('is-hidden', !locked);
 
     var editable = canManagePosts();
@@ -6521,9 +7026,15 @@ const BULLETIN_BOARD_JS: &str = r#"
       var empty = document.createElement('div');
       empty.className = 'bb-empty';
       if (state.items.length === 0) {
-        empty.textContent = canManagePosts()
-          ? 'Chưa có tin ghim nào. Bấm "+ Đăng", "Từ chat" hoặc chuột phải tin nhắn -> "Gửi sang Mini App" để tạo bảng tin.'
-          : 'Chưa có tin ghim nào trên bảng tin nhóm.';
+        if (!currentThreadId()) {
+          empty.textContent = 'Hãy chọn một cuộc hội thoại bên trái để xem hoặc tạo Ghim cá nhân.';
+        } else if (!isGroupMode()) {
+          empty.textContent = 'Chưa có Ghim cá nhân nào cho hội thoại này. Bấm "+ Đăng", "Từ chat" hoặc chuột phải tin nhắn -> "Ghim vào Bảng tin Teza" để lưu riêng (không gửi tin lên nhóm).';
+        } else {
+          empty.textContent = canManagePosts()
+            ? 'Chưa có tin ghim chung nào cho cả nhóm. Bấm "+ Đăng" hoặc "Từ chat" để chia sẻ lên Bảng tin nhóm.'
+            : 'Chưa có tin ghim nào trên bảng tin nhóm.';
+        }
       } else {
         empty.textContent = 'Không có tin ghim nào khớp bộ lọc hiện tại.';
       }
@@ -6922,32 +7433,57 @@ const BULLETIN_BOARD_JS: &str = r#"
     }
   }
 
-  async function syncContextAndStorage() {
+  async function syncContextAndStorage(preloadedThread) {
     closeAllMenus();
-    state.thread = null;
+    closeComposeDrawer();
+    el.recentDrawer.classList.add('is-hidden');
+    var mySeq = ++state.loadSeq;
+    var hasPreloaded = arguments.length > 0;
+    state.thread = hasPreloaded ? (preloadedThread || null) : null;
     state.groupInfo = null;
+    state.isGroupThread = false;
+    state.groupApproved = false;
+    state.groupDbDriver = 'zalo_native';
     state.storageMode = 'local';
     state.activeThreadId = null;
     state.booted = false;
 
-    try {
-      state.thread = await Teza.context.getActiveThread();
-    } catch (_) {}
+    if (!hasPreloaded) {
+      try {
+        state.thread = await Teza.context.getActiveThread();
+      } catch (_) {}
+      if (mySeq !== state.loadSeq) return;
+    }
 
-    var maybeGroup = !state.thread || state.thread.isGroup || state.thread.kind === 'group';
+    var maybeGroup = Boolean(
+      !state.thread || state.thread.isGroup || state.thread.kind === 'group'
+    );
     if (maybeGroup) {
       try {
         var info = await Teza.group.getInfo();
+        if (mySeq !== state.loadSeq) return;
         if (info && info.groupId) {
           state.groupInfo = info;
-          await Teza.groupDb.list(COLLECTION_POSTS);
-          state.storageMode = 'groupDb';
+          state.isGroupThread = true;
+          state.groupDbDriver = String(info.groupDbDriver || 'zalo_native');
+          if (typeof info.groupAppApproved === 'boolean') {
+            state.groupApproved = info.groupAppApproved;
+          } else {
+            try {
+              await Teza.groupDb.list(COLLECTION_POSTS);
+              if (mySeq !== state.loadSeq) return;
+              state.groupApproved = true;
+            } catch (_) {
+              state.groupApproved = false;
+            }
+          }
         }
       } catch (_) {
-        state.storageMode = 'local';
+        state.isGroupThread = Boolean(state.thread && (state.thread.isGroup || state.thread.kind === 'group'));
+        state.groupApproved = false;
       }
     }
-    await loadAll();
+    await loadAll(mySeq, { chooseInitialMode: true });
   }
 
   async function submitCommentFromInput() {
@@ -6969,6 +7505,18 @@ const BULLETIN_BOARD_JS: &str = r#"
     }
   }
 
+  el.modePersonalBtn.addEventListener('click', function () {
+    setBoardMode('personal');
+  });
+
+  el.modeGroupBtn.addEventListener('click', function () {
+    setBoardMode('group');
+  });
+
+  el.formBoardTarget.addEventListener('change', function () {
+    updateComposeTargetHint();
+  });
+
   el.toggleComposeBtn.addEventListener('click', function () {
     closeAllMenus();
     if (!el.composeDrawer.classList.contains('is-hidden') && !state.editingId) {
@@ -6987,8 +7535,16 @@ const BULLETIN_BOARD_JS: &str = r#"
   el.cancelComposeBtn.addEventListener('click', closeComposeDrawer);
 
   el.saveBulletinBtn.addEventListener('click', async function () {
-    if (!canManagePosts()) {
-      await Teza.ui.toast('Bảng tin đang bật chế độ chỉ Trưởng/Phó nhóm đăng tin.', 'warn');
+    var existing = state.editingId ? findItemById(state.editingId) : null;
+    var targetMode = (!existing && !el.composeTargetWrap.classList.contains('is-hidden'))
+      ? (el.formBoardTarget.value === 'group' ? 'group' : 'personal')
+      : (isGroupMode() ? 'group' : 'personal');
+    if (targetMode === 'group' && !canManagePostsFor('group')) {
+      await Teza.ui.toast('Bảng tin nhóm đang bật chế độ chỉ Trưởng/Phó nhóm đăng tin.', 'warn');
+      return;
+    }
+    if (targetMode === 'personal' && !currentThreadId()) {
+      await Teza.ui.toast('Vui lòng chọn một cuộc hội thoại trước khi lưu Ghim cá nhân.', 'warn');
       return;
     }
     var title = String(el.formTitle.value || '').trim();
@@ -6997,7 +7553,6 @@ const BULLETIN_BOARD_JS: &str = r#"
       await Teza.ui.toast('Vui lòng nhập nội dung hoặc tiêu đề tin ghim.', 'warn');
       return;
     }
-    var existing = state.editingId ? findItemById(state.editingId) : null;
     var now = Date.now();
     var next = existing
       ? Object.assign({}, existing, {
@@ -7027,9 +7582,19 @@ const BULLETIN_BOARD_JS: &str = r#"
           updatedAt: now
         };
     try {
-      await saveItem(next);
+      await saveItem(next, targetMode);
       closeComposeDrawer();
-      await Teza.ui.toast(existing ? 'Đã cập nhật tin ghim.' : 'Đã đăng lên Bảng tin Ghim.', 'success');
+      if (!existing && targetMode !== (isGroupMode() ? 'group' : 'personal')) {
+        setBoardMode(targetMode, { silent: true });
+      }
+      await Teza.ui.toast(
+        existing
+          ? 'Đã cập nhật tin ghim.'
+          : (targetMode === 'group'
+              ? 'Đã đăng lên Bảng tin cả nhóm.'
+              : 'Đã lưu vào Ghim cá nhân (không gửi tin lên nhóm).'),
+        'success'
+      );
     } catch (err) {
       await Teza.ui.toast('Không lưu được bảng tin: ' + (err && err.message ? err.message : String(err)), 'error');
     }
@@ -7134,14 +7699,14 @@ const BULLETIN_BOARD_JS: &str = r#"
   } catch (_) {}
 
   try {
-    Teza.context.onThreadChange(function () {
-      void syncContextAndStorage();
+    Teza.context.onThreadChange(function (thread) {
+      void syncContextAndStorage(thread);
     });
   } catch (_) {}
 
   try {
     Teza.groupDb.onChange(function () {
-      if (state.storageMode === 'groupDb') {
+      if (state.groupApproved) {
         void loadAll();
       }
     });
@@ -7156,10 +7721,24 @@ const BULLETIN_BOARD_JS: &str = r#"
         var wantComments = String(msg.text || '') === 'comments';
         if (targetId) {
           if (state.booted) {
+            if (state.groupApproved && state.boardMode !== 'group') {
+              setBoardMode('group', { silent: true });
+            }
             applyDeepLink(targetId, wantComments);
           } else {
             state.pendingDeepLink = { id: targetId, openComments: wantComments };
           }
+        }
+        return;
+      }
+      if (mType === 'teza_bulletin_pin_personal') {
+        if (state.booted) {
+          if (state.boardMode !== 'personal') {
+            setBoardMode('personal', { silent: true });
+          }
+          void pinMessageToBoard(msg, 'notice', 'personal');
+        } else {
+          state.pendingPinPersonal = msg;
         }
         return;
       }
@@ -7186,7 +7765,7 @@ mod tests {
             (BUILTIN_ID_QUICK_QUOTE, MiniAppScope::Personal),
             (BUILTIN_ID_BILL_SPLIT, MiniAppScope::Personal),
             (BUILTIN_ID_OVERTIME_REGISTER, MiniAppScope::Group),
-            (BUILTIN_ID_BULLETIN_BOARD, MiniAppScope::Group),
+            (BUILTIN_ID_BULLETIN_BOARD, MiniAppScope::Both),
         ];
 
         for (id, scope) in expected {
@@ -7256,12 +7835,14 @@ mod tests {
         assert!(ot_js.contains("Teza.local.set("));
         assert!(ot_js.contains("Teza.local.delete("));
 
-        // Standalone Bulletin Board app is strictly group-scoped (Plan A) so it only shows in enabled groups
+        // Standalone Bulletin Board app supports both private per-thread personal pinning (zero group spam,
+        // no admin approval needed) and admin-approved shared group bulletin board.
         let bb = get_builtin_miniapp(BUILTIN_ID_BULLETIN_BOARD)
             .unwrap()
             .manifest()
             .unwrap();
-        assert_eq!(bb.scope, MiniAppScope::Group);
+        assert_eq!(bb.scope, MiniAppScope::Both);
+        assert_eq!(bb.version, "1.3.0");
         assert!(bb.has_permission(MiniAppPermission::StorageLocal));
         assert!(bb.has_permission(MiniAppPermission::GroupDb));
         assert!(bb.has_permission(MiniAppPermission::MessagesReadRecent));
@@ -7272,6 +7853,10 @@ mod tests {
         )
         .unwrap();
         assert!(!bb_html.contains("bb-kpi"));
+        assert!(bb_html.contains("id=\"boardModeBar\""));
+        assert!(bb_html.contains("id=\"modePersonalBtn\""));
+        assert!(bb_html.contains("id=\"modeGroupBtn\""));
+        assert!(bb_html.contains("id=\"formBoardTarget\""));
         assert!(bb_html.contains("id=\"itemMenu\""));
         assert!(bb_html.contains("id=\"toolbarMenu\""));
         assert!(bb_html.contains("id=\"threadView\""));
@@ -7285,6 +7870,11 @@ mod tests {
         assert!(!bb_js.contains("innerHTML"));
         assert!(bb_js.contains("contextmenu"));
         assert!(bb_js.contains("openItemMenu("));
+        assert!(bb_js.contains("promoteItemToGroup("));
+        assert!(bb_js.contains("setBoardMode("));
+        assert!(bb_js.contains("teza_bulletin_pin_personal"));
+        assert!(bb_js.contains("groupAppApproved"));
+        assert!(bb_js.contains("groupDbDriver"));
         assert!(bb_js.contains("bulletin_comments"));
         assert!(bb_js.contains("board_settings"));
         assert!(bb_js.contains("teza_bulletin_open"));

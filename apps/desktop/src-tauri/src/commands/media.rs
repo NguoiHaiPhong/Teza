@@ -5435,6 +5435,22 @@ mod tests {
         assert!(removed_dup.is_none());
         assert_eq!(map.get("up-retry").unwrap().created_ms, 6_000);
 
+        // 2b. Zalo protocol 112 (transient upload/server unknown exception) is retryable -> keeps entry.
+        let proto_112: anyhow::Error = SessionError::Protocol {
+            code: 112,
+            message: "Lỗi không xác định".into(),
+        }
+        .into();
+        let removed_112 = finalize_staged_raw_upload_entry(
+            &mut map,
+            "up-retry",
+            true,
+            6_500,
+            StagedSendOutcome::SendError(&proto_112),
+        );
+        assert!(removed_112.is_none());
+        assert_eq!(map.get("up-retry").unwrap().created_ms, 6_500);
+
         // 3. Non-retryable HTTP 403 removes entry even when keep_on_error=true.
         let http_403: anyhow::Error = SessionError::Http {
             status: 403,

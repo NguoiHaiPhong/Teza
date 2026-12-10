@@ -147,6 +147,8 @@ export const en: Record<TranslationKey, string> = {
   xmlTableCardTitle: "XML Table",
   xmlTableDimensions: "{rows} rows × {cols} cols",
   xmlTableCopyForExcel: "Copy for Excel",
+  xmlTableCopyRawXml: "Copy raw XML",
+  xmlTableCopiedRawXml: "Copied raw XML",
   xmlTableCopiedForExcel: "Table copied (paste directly into Excel)",
   xmlTableExpandView: "Expand table",
   xmlTableViewAllRows: "View all {rows} rows × {cols} cols",
@@ -1824,6 +1826,7 @@ export const en: Record<TranslationKey, string> = {
   // Teza Mini Apps (Phase 1 + Phase 2)
   retry: "Retry",
   sendToMiniApp: "Send to Mini App...",
+  pinToBulletinBoard: "Pin to Teza Bulletin Board",
   miniAppsHubTitle: "Mini Apps",
   miniAppsHubSubtitle: "{miniCount} installed Mini Apps · {webCount} Web Apps",
   miniAppsTabInstalled: "Mini Apps",

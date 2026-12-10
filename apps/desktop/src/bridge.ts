@@ -526,11 +526,11 @@ const DEMO_BUILTIN_MINIAPP_MANIFESTS: MiniAppManifestDto[] = [
     schemaVersion: 1,
     id: "vn.teza.bulletin-board",
     name: "Bảng tin Ghim",
-    version: "1.2.0",
+    version: "1.3.0",
     author: "Teza Official",
     description:
-      "Bảng tin kiểu kênh thông báo không giới hạn (độc lập trần 3 ghim Zalo) kèm luồng bình luận con riêng cho từng tin ghim, phân quyền Admin đăng bài và nhảy về tin gốc.",
-    scope: "group",
+      "Bảng tin ghim không giới hạn (độc lập trần 3 ghim Zalo): hỗ trợ Ghim cá nhân riêng tư theo từng hội thoại (không cần duyệt, không gửi tin lên nhóm) và Bảng tin dùng chung cả nhóm kèm bình luận và nhảy về tin gốc.",
+    scope: "both",
     placements: ["side-panel", "full"],
     entry: "index.html",
     icon: "icon.svg",
@@ -6938,6 +6938,7 @@ export const bridge = {
     method: string,
     params?: Record<string, unknown>,
     channelToken?: string,
+    activeThreadId?: string | null,
   ): Promise<MiniAppRpcResponseDto> {
     if (!isTauri()) {
       const session = DEMO_MINIAPP_SESSIONS.get(sessionId);
@@ -6945,14 +6946,21 @@ export const bridge = {
         return { ok: false, error: { code: "INVALID_SESSION", message: "Mini App session closed." } };
       }
       const p = params ?? {};
+      const resolvedDemoTid =
+        session.group_id ||
+        (activeThreadId !== undefined
+          ? (activeThreadId || "").trim()
+          : session.thread_id || DEMO_THREADS[0]?.id || "");
       switch (method) {
         case "theme.get":
         case "theme:get":
           return { ok: true, result: { mode: "dark" } };
         case "context.getActiveThread":
         case "context:getActiveThread": {
-          const tid = session.thread_id || DEMO_THREADS[0]?.id || "";
-          const th = DEMO_THREADS.find((item) => item.id === tid);
+          if (!resolvedDemoTid) {
+            return { ok: true, result: null };
+          }
+          const th = DEMO_THREADS.find((item) => item.id === resolvedDemoTid);
           return {
             ok: true,
             result: th
@@ -6963,20 +6971,26 @@ export const bridge = {
                   title: th.title,
                   kind: th.kind,
                 }
-              : null,
+              : {
+                  threadId: resolvedDemoTid,
+                  name: resolvedDemoTid,
+                  isGroup: false,
+                  title: resolvedDemoTid,
+                  kind: "direct",
+                },
           };
         }
         case "local.get":
         case "local:get": {
           const key = String(p.key ?? "");
-          const scopeThread = p.perThread ? session.thread_id || "" : "";
+          const scopeThread = p.perThread ? resolvedDemoTid : "";
           const storageKey = `${session.app_id}::${scopeThread}::${key}`;
           return { ok: true, result: DEMO_MINIAPP_LOCAL_KV.get(storageKey) ?? null };
         }
         case "local.set":
         case "local:set": {
           const key = String(p.key ?? "");
-          const scopeThread = p.perThread ? session.thread_id || "" : "";
+          const scopeThread = p.perThread ? resolvedDemoTid : "";
           const storageKey = `${session.app_id}::${scopeThread}::${key}`;
           DEMO_MINIAPP_LOCAL_KV.set(storageKey, p.value ?? null);
           return { ok: true, result: true };
@@ -6984,14 +6998,14 @@ export const bridge = {
         case "local.delete":
         case "local:delete": {
           const key = String(p.key ?? "");
-          const scopeThread = p.perThread ? session.thread_id || "" : "";
+          const scopeThread = p.perThread ? resolvedDemoTid : "";
           const storageKey = `${session.app_id}::${scopeThread}::${key}`;
           return { ok: true, result: DEMO_MINIAPP_LOCAL_KV.delete(storageKey) };
         }
         case "local.list":
         case "local:list": {
           const prefix = String(p.prefix ?? "");
-          const scopeThread = p.perThread ? session.thread_id || "" : "";
+          const scopeThread = p.perThread ? resolvedDemoTid : "";
           const fullPrefix = `${session.app_id}::${scopeThread}::${prefix}`;
           const out: Array<{ key: string; value: unknown }> = [];
           const basePrefix = `${session.app_id}::${scopeThread}::`;
@@ -7009,7 +7023,7 @@ export const bridge = {
           const mode = p.mode === "replace" ? "replace" : "append";
           const ev: MiniAppComposerInsertEvent = {
             app_id: session.app_id,
-            thread_id: session.thread_id ?? null,
+            thread_id: resolvedDemoTid || null,
             text,
             mode,
           };
@@ -7018,7 +7032,7 @@ export const bridge = {
         }
         case "messages.getRecent":
         case "messages:getRecent": {
-          const tid = session.thread_id || DEMO_THREADS[0]?.id || "";
+          const tid = resolvedDemoTid || DEMO_THREADS[0]?.id || "";
           const limit = Math.min(50, Math.max(1, Number(p.limit ?? 20) || 20));
           const list = (DEMO_MESSAGES[tid] ?? []).slice(-limit).map((m) => ({
             msg_id: m.msg_id,
@@ -7046,9 +7060,22 @@ export const bridge = {
         }
         case "group.getInfo":
         case "group:getInfo": {
-          const gid = session.group_id || session.thread_id || "grp-rust-vn";
-          const th = DEMO_THREADS.find((item) => item.id === gid);
+          const gid = session.group_id || resolvedDemoTid || "";
+          const th = gid ? DEMO_THREADS.find((item) => item.id === gid) : undefined;
+          if (!gid || (!session.group_id && th?.kind !== "group")) {
+            return {
+              ok: false,
+              error: { code: "NO_GROUP_CONTEXT", message: "Hội thoại hiện tại không phải là nhóm Zalo." },
+            };
+          }
           const meta = DEMO_GROUP_MEMBERS[gid];
+          const approved =
+            Boolean(session.group_id && session.group_id === gid) ||
+            (DEMO_MINIAPP_GROUP_BINDINGS.get(gid) ?? []).some(
+              (b) => b.app_id === session.app_id && b.status === "approved",
+            );
+          const driverKind =
+            DEMO_MINIAPP_GROUP_DRIVERS.get(gid)?.driver_kind ?? "zalo_native";
           return {
             ok: true,
             result: {
@@ -7057,13 +7084,30 @@ export const bridge = {
               myUid: "me",
               myName: "Bạn",
               myRole: meta?.creator_id === "me" ? "owner" : meta?.admin_ids.includes("me") ? "admin" : "member",
+              groupAppApproved: approved,
+              groupDbDriver: driverKind,
               members: (meta?.members ?? []).map((m) => ({ id: m.id, name: m.name, role: m.role })),
             },
           };
         }
         case "groupDb.put":
         case "groupDb:put": {
-          const gid = session.group_id || session.thread_id || "grp-rust-vn";
+          const gid = session.group_id || resolvedDemoTid || "";
+          const th = gid ? DEMO_THREADS.find((item) => item.id === gid) : undefined;
+          if (!gid || (!session.group_id && th?.kind !== "group")) {
+            return { ok: false, error: { code: "NO_GROUP_CONTEXT", message: "Không có ngữ cảnh nhóm." } };
+          }
+          const approved =
+            Boolean(session.group_id && session.group_id === gid) ||
+            (DEMO_MINIAPP_GROUP_BINDINGS.get(gid) ?? []).some(
+              (b) => b.app_id === session.app_id && b.status === "approved",
+            );
+          if (!approved) {
+            return {
+              ok: false,
+              error: { code: "GROUP_APP_NOT_APPROVED", message: "Mini App chưa được Trưởng/Phó nhóm duyệt." },
+            };
+          }
           const collection = String(p.collection ?? "default");
           const recordId = String(p.recordId ?? `rec-${Date.now()}`);
           const bucketKey = `${gid}::${session.app_id}::${collection}`;
@@ -7082,7 +7126,22 @@ export const bridge = {
         }
         case "groupDb.get":
         case "groupDb:get": {
-          const gid = session.group_id || session.thread_id || "grp-rust-vn";
+          const gid = session.group_id || resolvedDemoTid || "";
+          const th = gid ? DEMO_THREADS.find((item) => item.id === gid) : undefined;
+          if (!gid || (!session.group_id && th?.kind !== "group")) {
+            return { ok: false, error: { code: "NO_GROUP_CONTEXT", message: "Không có ngữ cảnh nhóm." } };
+          }
+          const approved =
+            Boolean(session.group_id && session.group_id === gid) ||
+            (DEMO_MINIAPP_GROUP_BINDINGS.get(gid) ?? []).some(
+              (b) => b.app_id === session.app_id && b.status === "approved",
+            );
+          if (!approved) {
+            return {
+              ok: false,
+              error: { code: "GROUP_APP_NOT_APPROVED", message: "Mini App chưa được Trưởng/Phó nhóm duyệt." },
+            };
+          }
           const collection = String(p.collection ?? "default");
           const recordId = String(p.recordId ?? "");
           const bucket = DEMO_MINIAPP_GROUP_DB.get(`${gid}::${session.app_id}::${collection}`);
@@ -7090,14 +7149,44 @@ export const bridge = {
         }
         case "groupDb.list":
         case "groupDb:list": {
-          const gid = session.group_id || session.thread_id || "grp-rust-vn";
+          const gid = session.group_id || resolvedDemoTid || "";
+          const th = gid ? DEMO_THREADS.find((item) => item.id === gid) : undefined;
+          if (!gid || (!session.group_id && th?.kind !== "group")) {
+            return { ok: false, error: { code: "NO_GROUP_CONTEXT", message: "Không có ngữ cảnh nhóm." } };
+          }
+          const approved =
+            Boolean(session.group_id && session.group_id === gid) ||
+            (DEMO_MINIAPP_GROUP_BINDINGS.get(gid) ?? []).some(
+              (b) => b.app_id === session.app_id && b.status === "approved",
+            );
+          if (!approved) {
+            return {
+              ok: false,
+              error: { code: "GROUP_APP_NOT_APPROVED", message: "Mini App chưa được Trưởng/Phó nhóm duyệt." },
+            };
+          }
           const collection = String(p.collection ?? "default");
           const bucket = DEMO_MINIAPP_GROUP_DB.get(`${gid}::${session.app_id}::${collection}`);
           return { ok: true, result: bucket ? Array.from(bucket.values()) : [] };
         }
         case "groupDb.delete":
         case "groupDb:delete": {
-          const gid = session.group_id || session.thread_id || "grp-rust-vn";
+          const gid = session.group_id || resolvedDemoTid || "";
+          const th = gid ? DEMO_THREADS.find((item) => item.id === gid) : undefined;
+          if (!gid || (!session.group_id && th?.kind !== "group")) {
+            return { ok: false, error: { code: "NO_GROUP_CONTEXT", message: "Không có ngữ cảnh nhóm." } };
+          }
+          const approved =
+            Boolean(session.group_id && session.group_id === gid) ||
+            (DEMO_MINIAPP_GROUP_BINDINGS.get(gid) ?? []).some(
+              (b) => b.app_id === session.app_id && b.status === "approved",
+            );
+          if (!approved) {
+            return {
+              ok: false,
+              error: { code: "GROUP_APP_NOT_APPROVED", message: "Mini App chưa được Trưởng/Phó nhóm duyệt." },
+            };
+          }
           const collection = String(p.collection ?? "default");
           const recordId = String(p.recordId ?? "");
           const bucket = DEMO_MINIAPP_GROUP_DB.get(`${gid}::${session.app_id}::${collection}`);
@@ -7149,6 +7238,7 @@ export const bridge = {
       method,
       params: params ?? {},
       channelToken: channelToken ?? "",
+      activeThreadId: activeThreadId !== undefined ? activeThreadId : null,
     });
   },
   async miniappExportSkillMd(targetPath?: string | null): Promise<SavedFileResultDto | null> {

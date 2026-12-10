@@ -13238,3 +13238,88 @@ fn sticker_suggest_index_persists_dedups_and_evicts_lru() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fast_path_startup_backfills_missing_scheduled_messages_and_api_clients_columns() {
+    let dir = phase3_temp_dir("fast_path_scheduled_cols");
+    let db_path = dir.join("history.db");
+
+    // 1. Open a fresh v5 store so all `store_meta` fast-path sentinels are populated.
+    {
+        let store = MessageStore::open(&db_path).unwrap();
+        // Simulate an older v5 DB whose `scheduled_messages` and `api_clients` tables lack the
+        // newer columns (`task_kind`, `snapshot_attachment`, `attachment_source_name`,
+        // `last_result`, `allowed_attachment_roots_json`), while keeping all `store_meta` flags intact.
+        store
+            .conn
+            .execute_batch(
+                r#"
+                DROP TABLE main.scheduled_messages;
+                CREATE TABLE main.scheduled_messages (
+                    id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    thread_title TEXT NOT NULL,
+                    thread_kind TEXT NOT NULL DEFAULT 'direct',
+                    text TEXT NOT NULL,
+                    attachment_path TEXT NOT NULL DEFAULT '',
+                    send_at_ts INTEGER NOT NULL,
+                    next_attempt_ts INTEGER,
+                    bypass_misfire INTEGER NOT NULL DEFAULT 0,
+                    anchor_day INTEGER,
+                    recurrence TEXT NOT NULL DEFAULT 'once',
+                    misfire_policy TEXT NOT NULL DEFAULT 'send_on_resume',
+                    misfire_grace_secs INTEGER NOT NULL DEFAULT 600,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    sent_at_ts INTEGER NOT NULL DEFAULT 0
+                );
+                DROP TABLE main.api_clients;
+                CREATE TABLE main.api_clients (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    token_prefix TEXT NOT NULL,
+                    scopes TEXT NOT NULL,
+                    allowed_thread_ids_json TEXT NOT NULL DEFAULT '[]',
+                    rate_limit_per_min INTEGER NOT NULL DEFAULT 20,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL,
+                    last_used_at INTEGER NOT NULL DEFAULT 0
+                );
+                "#,
+            )
+            .unwrap();
+    }
+
+    // 2. Re-open: fast-path MUST detect missing columns and run `init_v5_schema_on_conn`.
+    let store = MessageStore::open(&db_path).unwrap();
+    let created = store
+        .create_scheduled_message(&NewScheduledMessageInput {
+            thread_id: "3948477506211801984".into(),
+            thread_title: "Cường 89".into(),
+            thread_kind: "direct".into(),
+            text: "test".into(),
+            attachment_path: String::new(),
+            send_at_ts: 1_800_000_000_000,
+            recurrence: "once".into(),
+            misfire_policy: "send_on_resume".into(),
+            misfire_grace_secs: 600,
+            task_kind: "message".into(),
+            snapshot_attachment: false,
+            attachment_source_name: String::new(),
+        })
+        .unwrap();
+    assert_eq!(created.task_kind, "message");
+    let listed = store.list_scheduled_messages(None, 20).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, created.id);
+
+    let api_clients = store.list_api_clients().unwrap();
+    assert!(api_clients.is_empty());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -40,6 +40,7 @@ import {
   normalizeGroupBindingStatus,
   normalizeStoreSourceUrl,
   partitionGroupBindings,
+  resolveMiniAppRpcThreadId,
   sanitizeCsvFilename,
   sanitizeXlsxFilename,
   shouldCloseMiniAppSessionOnThreadChange,
@@ -698,5 +699,77 @@ test("Plan A group isolation: shouldCloseMiniAppSessionOnThreadChange and filter
   assert.deepEqual(
     filtered.map((a) => a.app_id),
     ["vn.teza.thread-notes"],
+  );
+});
+
+test("resolveMiniAppRpcThreadId isolates per-thread storage and prevents switch-race overwrites", () => {
+  const authorized = new Set<string>(["thread-A", "thread-B"]);
+
+  // Late blur/autosave flush for Thread A arriving after Host switched to Thread B
+  assert.deepEqual(
+    resolveMiniAppRpcThreadId(
+      "local.set",
+      { key: "memo", value: "Note A", perThread: true, threadId: "thread-A" },
+      "thread-B",
+      null,
+      authorized,
+    ),
+    { ok: true, threadId: "thread-A" },
+  );
+
+  // Rejects unvisited/unauthorized threadId so a personal Mini App cannot probe arbitrary threads
+  const rejected = resolveMiniAppRpcThreadId(
+    "local.get",
+    { key: "memo", perThread: true, threadId: "thread-SECRET" },
+    "thread-B",
+    null,
+    authorized,
+  );
+  assert.equal(rejected.ok, false);
+  if (!rejected.ok) {
+    assert.equal(rejected.code, "THREAD_MISMATCH");
+  }
+
+  // Group-scoped Mini App stays strictly pinned to its bound group even if params.threadId differs
+  const groupRejected = resolveMiniAppRpcThreadId(
+    "local.set",
+    { key: "memo", value: "x", perThread: true, threadId: "thread-A" },
+    "group-9",
+    "group-9",
+    authorized,
+  );
+  assert.equal(groupRejected.ok, false);
+
+  assert.deepEqual(
+    resolveMiniAppRpcThreadId(
+      "local.set",
+      { key: "memo", value: "x", perThread: true, threadId: "group-9" },
+      "group-9",
+      "group-9",
+      authorized,
+    ),
+    { ok: true, threadId: "group-9" },
+  );
+
+  // Without explicit threadId (or when perThread is false), defaults to current live activeThreadId
+  assert.deepEqual(
+    resolveMiniAppRpcThreadId(
+      "local.get",
+      { key: "tasks", perThread: true },
+      "thread-B",
+      null,
+      authorized,
+    ),
+    { ok: true, threadId: "thread-B" },
+  );
+  assert.deepEqual(
+    resolveMiniAppRpcThreadId(
+      "context.getActiveThread",
+      {},
+      "thread-B",
+      null,
+      authorized,
+    ),
+    { ok: true, threadId: "thread-B" },
   );
 });

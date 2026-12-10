@@ -6,7 +6,6 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
-  CircleX,
   Clock,
   Copy,
   CornerDownLeft,
@@ -3148,174 +3147,102 @@ export function AiChatPanel({
               })}
 
               {/* Streaming assistant response */}
-              {isStreaming && (
-                <div className="flex w-full justify-start">
-                  <div
-                    className="max-w-[78%] rounded-2xl rounded-bl-md px-3.5 py-2.5 text-[14px] shadow-xs"
-                    style={{
-                      background: "var(--bg-bubble-in)",
-                      border: "1px solid var(--border-subtle)",
-                      color: "var(--text-primary)",
-                    }}
-                  >
-                    {/* Live Tool Activity Chips inside streaming turn */}
-                    {currentSessionActivities.length > 0 && (
-                      <div className="mb-2 flex flex-wrap gap-1.5">
-                        {currentSessionActivities.map((act) => {
-                          const label = formatToolDisplayName(act.tool_name, lang);
-                          const borderStyle =
-                            act.status === "failed"
-                              ? "1px solid rgba(239, 68, 68, 0.4)"
-                              : act.status === "completed"
-                                ? "1px solid rgba(34, 197, 94, 0.35)"
-                                : "1px solid var(--chip-border)";
-                          const bgStyle =
-                            act.status === "failed"
-                              ? "rgba(239, 68, 68, 0.10)"
-                              : act.status === "completed"
-                                ? "rgba(34, 197, 94, 0.10)"
-                                : "var(--chip-bg)";
-                          return (
-                            <span
-                              key={act.tool_call_id}
-                              className="inline-flex max-w-full items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium"
-                              style={{
-                                background: bgStyle,
-                                border: borderStyle,
-                                color: "var(--text-primary)",
-                              }}
-                              title={act.summary ? `${label} — ${act.summary}` : label}
-                            >
-                              {act.status === "pending" ? (
-                                <Loader2
-                                  className="h-3 w-3 shrink-0 animate-spin"
-                                  style={{ color: "var(--accent)" }}
-                                />
-                              ) : act.status === "completed" ? (
-                                <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-500" />
-                              ) : (
-                                <CircleX className="h-3 w-3 shrink-0 text-rose-500" />
-                              )}
-                              <span className="shrink-0 font-semibold">{label}</span>
-                              {act.summary && (
-                                <span
-                                  className="max-w-[220px] truncate"
-                                  style={{ color: "var(--text-secondary)" }}
-                                >
-                                  · {act.summary}
-                                </span>
-                              )}
-                            </span>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {streamingText ? (
-                      <div className="selectable-text wrap-anywhere">
-                        <SafeMarkdownView
-                          text={streamingText}
-                          copiedCodeKey={copiedCodeKey}
-                          onCopyCode={handleCopyCode}
-                          msgKey="streaming"
-                        />
-                        <span
-                          className="ml-1 inline-block h-3.5 w-1.5 animate-pulse rounded-xs align-middle"
-                          style={{ background: "var(--accent)" }}
-                        />
-                      </div>
-                    ) : (
-                      <div
-                        className="flex items-center gap-2 py-0.5 text-[13px]"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        <Sparkles
-                          className="h-3.5 w-3.5 animate-pulse"
-                          style={{ color: "var(--accent)" }}
-                        />
-                        <span>Đang suy nghĩ...</span>
-                      </div>
-                    )}
-
-                    {onCancelStream && (
-                      <div className="mt-2 flex justify-end">
-                        <button
-                          type="button"
-                          disabled={cancellingStream}
-                          onClick={handleCancelStreamClick}
-                          className="hover-menu inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-60"
-                          style={{
-                            border: "1px solid var(--border-subtle)",
-                            color: "var(--text-secondary)",
-                          }}
-                        >
-                          {cancellingStream ? (
-                            <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                          ) : (
-                            <Square className="h-2.5 w-2.5 fill-current" />
-                          )}
-                          <span>{cancellingStream ? "Đang dừng..." : "Dừng tạo"}</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* Tool Activity Chips retained when not streaming */}
-              {!isStreaming && currentSessionActivities.length > 0 && (
-                <div className="flex w-full justify-start">
-                  <div
-                    className="flex max-w-[78%] flex-wrap items-center gap-1.5 rounded-xl px-3 py-2"
-                    style={{
-                      background: "var(--bg-surface)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    <span
-                      className="text-[10.5px] font-semibold uppercase tracking-wide"
-                      style={{ color: "var(--text-secondary)" }}
+              {isStreaming && (() => {
+                const hasPendingToolActivity = currentSessionActivities.some(
+                  (act) => act.status === "pending",
+                );
+                const processingLabel =
+                  lang === "en"
+                    ? "Processing request..."
+                    : lang === "ko"
+                      ? "요청을 처리하는 중..."
+                      : "Đang xử lý yêu cầu...";
+                const thinkingLabel =
+                  lang === "en"
+                    ? "Thinking..."
+                    : lang === "ko"
+                      ? "생각하는 중..."
+                      : "Đang suy nghĩ...";
+                return (
+                  <div className="flex w-full justify-start">
+                    <div
+                      className="max-w-[78%] rounded-2xl rounded-bl-md px-3.5 py-2.5 text-[14px] shadow-xs"
+                      style={{
+                        background: "var(--bg-bubble-in)",
+                        border: "1px solid var(--border-subtle)",
+                        color: "var(--text-primary)",
+                      }}
                     >
-                      {tr("aiToolActivityTitle", "Công cụ đang chạy")}
-                    </span>
-                    {currentSessionActivities.map((act) => {
-                      const label = formatToolDisplayName(act.tool_name, lang);
-                      return (
-                        <span
-                          key={act.tool_call_id}
-                          className="inline-flex max-w-full items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                          style={{
-                            background: "var(--chip-bg)",
-                            border: "1px solid var(--chip-border)",
-                            color: "var(--text-primary)",
-                          }}
-                          title={act.summary ? `${label} — ${act.summary}` : label}
-                        >
-                          {act.status === "pending" ? (
-                            <Loader2
-                              className="h-3 w-3 shrink-0 animate-spin"
-                              style={{ color: "var(--accent)" }}
-                            />
-                          ) : act.status === "completed" ? (
-                            <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-500" />
-                          ) : (
-                            <CircleX className="h-3 w-3 shrink-0 text-rose-500" />
-                          )}
-                          <span className="shrink-0 font-semibold">{label}</span>
-                          {act.summary && (
-                            <span
-                              className="max-w-[200px] truncate"
+                      {streamingText ? (
+                        <div className="selectable-text wrap-anywhere">
+                          <SafeMarkdownView
+                            text={streamingText}
+                            copiedCodeKey={copiedCodeKey}
+                            onCopyCode={handleCopyCode}
+                            msgKey="streaming"
+                          />
+                          <span
+                            className="ml-1 inline-block h-3.5 w-1.5 animate-pulse rounded-xs align-middle"
+                            style={{ background: "var(--accent)" }}
+                          />
+                          {hasPendingToolActivity && (
+                            <div
+                              className="mt-2 flex items-center gap-1.5 text-[12px]"
                               style={{ color: "var(--text-secondary)" }}
                             >
-                              · {act.summary}
-                            </span>
+                              <Loader2
+                                className="h-3 w-3 shrink-0 animate-spin"
+                                style={{ color: "var(--accent)" }}
+                              />
+                              <span>{processingLabel}</span>
+                            </div>
                           )}
-                        </span>
-                      );
-                    })}
+                        </div>
+                      ) : (
+                        <div
+                          className="flex items-center gap-2 py-0.5 text-[13px]"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {hasPendingToolActivity ? (
+                            <Loader2
+                              className="h-3.5 w-3.5 shrink-0 animate-spin"
+                              style={{ color: "var(--accent)" }}
+                            />
+                          ) : (
+                            <Sparkles
+                              className="h-3.5 w-3.5 animate-pulse"
+                              style={{ color: "var(--accent)" }}
+                            />
+                          )}
+                          <span>{hasPendingToolActivity ? processingLabel : thinkingLabel}</span>
+                        </div>
+                      )}
+
+                      {onCancelStream && (
+                        <div className="mt-2 flex justify-end">
+                          <button
+                            type="button"
+                            disabled={cancellingStream}
+                            onClick={handleCancelStreamClick}
+                            className="hover-menu inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-60"
+                            style={{
+                              border: "1px solid var(--border-subtle)",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            {cancellingStream ? (
+                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                            ) : (
+                              <Square className="h-2.5 w-2.5 fill-current" />
+                            )}
+                            <span>{cancellingStream ? "Đang dừng..." : "Dừng tạo"}</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Error banner */}
               {displayError && (
