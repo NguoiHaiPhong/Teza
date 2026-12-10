@@ -212,6 +212,7 @@ pub struct AppState {
     pub local_api: Arc<local_api::LocalApiManager>,
     pub mcp_bridge: Arc<mcp_bridge::TezaMcpBridge>,
     pub miniapps: Arc<crate::commands::miniapps::MiniAppManager>,
+    pub lan_presence: Arc<crate::lan_presence::LanPresenceManager>,
 }
 
 impl std::ops::Deref for AppState {
@@ -395,6 +396,8 @@ pub struct NotifyToastPayload {
     pub is_buzz: bool,
     #[serde(default)]
     pub buzz_streak: u32,
+    #[serde(default)]
+    pub full_screen_buzz: bool,
 }
 
 pub(crate) fn compute_notify_shake_offsets(scale: f64) -> Vec<(i32, i32)> {
@@ -3219,6 +3222,7 @@ pub(crate) async fn graceful_shutdown_services(state: &AppState) {
     state.zeroclaw_acp.shutdown_all().await;
     state.antigravity_acp.shutdown_all().await;
     let _ = state.local_api.stop().await;
+    state.lan_presence.shutdown().await;
     state.gdrive.shutdown().await;
     let vault = state.media_vault.read().await.clone();
     vault.flush_access_touches(&state.store).await;

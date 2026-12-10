@@ -430,7 +430,8 @@ export const vi = {
   notifySoundDesc: "Phát chuông nhẹ khi nhận tin từ hội thoại chưa tắt thông báo",
   notifyTestSoundBtn: "Nghe thử",
   notifyBuzzLabel: "Âm thanh & rung khi nhận BUZZ",
-  notifyBuzzDesc: "Hiệu ứng gây chú ý khẩn cấp",
+  notifyBuzzDesc:
+    "Luôn kích hoạt kể cả khi tắt thông báo, tắt tiếng nhóm hoặc khóa màn hình (rung toàn màn hình khi Teza không active hoặc đang khóa)",
   notifyRulesHeading: "Phạm vi & Quy tắc nhận thông báo",
   notifyDirectLabel: "Chat cá nhân 1-1",
   notifyGroupLabel: "Nhóm trò chuyện",
@@ -2466,6 +2467,19 @@ export const vi = {
   mediaHubUnpinMediaTitle: "Bỏ ghim media",
   mediaHubJumpToMsgBtn: "Tin nhắn gốc",
   mediaHubPageLocalSummary: "Đang hiển thị {count} mục • {size} trên PC",
+  tezaPresenceShareLabel: "Cho người khác biết tôi đang dùng Teza",
+  tezaPresenceShareDesc:
+    "Phát tín hiệu trong mạng LAN nội bộ và đánh dấu nhẹ tin nhắn để đồng nghiệp dùng Teza nhận ra bạn (hoàn toàn vô hình trên Zalo chính thức)",
+  tezaBadgeOnlineLan: "Đang mở Teza v{ver} (mạng LAN)",
+  tezaBadgeOnlineLanNoVer: "Đang mở Teza (mạng LAN)",
+  tezaBadgeSeenRecent: "Có dùng Teza · {time} ({source})",
+  tezaBadgeSeenUnknownTime: "Có dùng Teza ({source})",
+  tezaSourceLan: "mạng LAN",
+  tezaSourceBuzz: "BUZZ",
+  tezaSourceXml: "Bảng XML",
+  tezaSourceMiniapp: "Mini App",
+  tezaSourceClientId: "tin nhắn Teza",
+  tezaMembersSummary: "{count} Teza",
 } as const;
 
 export type TranslationKey = keyof typeof vi;

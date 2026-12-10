@@ -420,7 +420,8 @@ export const en: Record<TranslationKey, string> = {
   notifySoundDesc: "Play a gentle chime when messages arrive in unmuted chats",
   notifyTestSoundBtn: "Test sound",
   notifyBuzzLabel: "Sound & shake on BUZZ alerts",
-  notifyBuzzDesc: "Urgent attention highlight effect",
+  notifyBuzzDesc:
+    "Always triggers even when notifications/group alerts are muted or locked (full-screen shake when Teza is inactive or locked)",
   notifyRulesHeading: "Scope & Notification Rules",
   notifyDirectLabel: "1-on-1 Direct chats",
   notifyGroupLabel: "Group chats",
@@ -2458,4 +2459,17 @@ export const en: Record<TranslationKey, string> = {
   mediaHubUnpinMediaTitle: "Unpin media",
   mediaHubJumpToMsgBtn: "Original message",
   mediaHubPageLocalSummary: "Showing {count} items • {size} on PC",
+  tezaPresenceShareLabel: "Let other Teza users see I'm using Teza",
+  tezaPresenceShareDesc:
+    "Broadcast presence on your local LAN and apply a silent message ID marker so Teza peers recognize you (invisible on official Zalo)",
+  tezaBadgeOnlineLan: "Active on Teza v{ver} (LAN)",
+  tezaBadgeOnlineLanNoVer: "Active on Teza (LAN)",
+  tezaBadgeSeenRecent: "Uses Teza · {time} ({source})",
+  tezaBadgeSeenUnknownTime: "Uses Teza ({source})",
+  tezaSourceLan: "LAN",
+  tezaSourceBuzz: "BUZZ",
+  tezaSourceXml: "XML Table",
+  tezaSourceMiniapp: "Mini App",
+  tezaSourceClientId: "Teza message",
+  tezaMembersSummary: "{count} Teza",
 };

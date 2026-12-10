@@ -31,13 +31,16 @@ import { copyTextReliable } from "../utils/clipboard";
 import { isValidIsoDate, parseSdobToIsoDate } from "../utils/profileDate";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import { formatThreadTime } from "../utils/threadState";
+import type { TezaPeerDisplayStatus } from "../utils/tezaPresence";
 import { RelayImage } from "./RelayImage";
+import { TezaPeerBadge } from "./TezaPeerBadge";
 import { ThreadAvatar } from "./ThreadAvatar";
 
 export interface UserProfileModalProps {
   userId: string | null;
   isLocked?: boolean;
   initialProfile?: UserProfileDto | null;
+  tezaStatus?: TezaPeerDisplayStatus | null;
   /** Render inside the Right Info Drawer slide-in stack instead of a backdrop modal. */
   variant?: "modal" | "drawer";
   /** Optional handler to close the outer drawer when in `variant="drawer"`. */
@@ -74,6 +77,7 @@ export function UserProfileModal({
   userId,
   isLocked = false,
   initialProfile = null,
+  tezaStatus = null,
   variant = "modal",
   onCloseDrawer,
   onOpenMutualGroups,
@@ -661,6 +665,8 @@ export function UserProfileModal({
                   title={profile?.display_name || userId}
                   kind="direct"
                   size="xl"
+                  userId={!profile?.is_self ? userId : undefined}
+                  tezaStatus={!profile?.is_self ? tezaStatus : null}
                 />
                 {actionBusyKind === "avatar_upload" && (
                   <span
@@ -770,6 +776,9 @@ export function UserProfileModal({
                         ? t("badgeStranger")
                         : t("badgeAccount")}
                 </span>
+                {!profile.is_self && tezaStatus && (
+                  <TezaPeerBadge status={tezaStatus} size="sm" />
+                )}
               </div>
             )}
           </div>

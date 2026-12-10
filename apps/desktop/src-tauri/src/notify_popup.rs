@@ -174,9 +174,9 @@ pub fn compute_watchdog_duration_ms(clamped_duration_ms: u64) -> u64 {
 }
 
 /// Whether the popup window itself should run the short physical buzz shake
-/// (full-screen shake takes over at `buzz_streak >= 3`).
+/// (full-screen shake takes over when `full_screen_buzz` is set or at `buzz_streak >= 3`).
 pub fn should_shake_popup(payload: &NotifyToastPayload) -> bool {
-    payload.is_buzz && payload.buzz_streak < 3
+    payload.is_buzz && !payload.full_screen_buzz && payload.buzz_streak < 3
 }
 
 /// Convert logical toast dimensions into clamped physical pixel dimensions.
@@ -1220,6 +1220,7 @@ mod tests {
             duration_ms,
             is_buzz,
             buzz_streak,
+            full_screen_buzz: false,
         }
     }
 
@@ -1247,6 +1248,10 @@ mod tests {
         assert!(should_shake_popup(&sample_payload("t1", 5000, true, 2)));
         assert!(!should_shake_popup(&sample_payload("t1", 5000, true, 3)));
         assert!(!should_shake_popup(&sample_payload("t1", 5000, true, 6)));
+
+        let mut escalated = sample_payload("t1", 5000, true, 1);
+        escalated.full_screen_buzz = true;
+        assert!(!should_shake_popup(&escalated));
     }
 
     #[test]

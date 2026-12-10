@@ -545,7 +545,27 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
 
-  // Zalo Privacy
+  // Teza Presence & Zalo Privacy
+  {
+    id: "teza-presence-share",
+    tab: "zalo-privacy",
+    tabLabelKey: "tabZaloPrivacy",
+    titleKey: "tezaPresenceShareLabel",
+    descKey: "tezaPresenceShareDesc",
+    keywords: [
+      "teza",
+      "presence",
+      "lan",
+      "detect",
+      "badge",
+      "ai dang dung teza",
+      "hien thi teza",
+      "mạng lan",
+      "mang lan",
+      "client id",
+      "감지",
+    ],
+  },
   {
     id: "zalo-privacy-settings",
     tab: "zalo-privacy",

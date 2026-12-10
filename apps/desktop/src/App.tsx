@@ -90,11 +90,23 @@ import {
   BUZZ_COOLDOWN_MS,
   BUZZ_TEXT,
   type BuzzStreakMap,
+  evaluateIncomingBuzzEffect,
   isBuzzMessage,
   playBuzzSound,
   recordIncomingBuzz,
   resetBuzzStreak,
 } from "./utils/buzz";
+import {
+  type CliWatermarkTracker,
+  loadKnownTezaPeers,
+  loadTezaPresenceShareEnabled,
+  mergeLanPeersIntoPassive,
+  observeMessagesForTezaPeers,
+  type PassiveTezaPeerRecord,
+  resolveTezaPeerStatus,
+  saveKnownTezaPeers,
+  saveTezaPresenceShareEnabled,
+} from "./utils/tezaPresence";
 import {
   buildTezaLocalAttachmentUrl,
   classifyDrawerFileAction,
@@ -400,6 +412,7 @@ import type {
   MonitorInfoDto,
   NotificationPrefs,
   NotifyToastPayload,
+  LanTezaPeerDto,
   OutgoingMention,
   PasscodeConfig,
   PendingAttachment,
@@ -516,6 +529,7 @@ const MediaLightbox = lazy(() =>
 const MediaHubModal = lazy(() => import("./components/MediaHubModal"));
 const PhoneSyncModal = lazy(() => import("./components/PhoneSyncModal"));
 import { PhoneSyncSidebarPill } from "./components/PhoneSyncSidebarPill";
+import { TezaPresenceProvider } from "./contexts/TezaPresenceContext";
 const MediaVideoPip = lazy(() =>
   import("./components/MediaVideoPip").then((m) => ({ default: m.MediaVideoPip })),
 );
@@ -1081,6 +1095,16 @@ export default function App() {
   const [buzzToastHovered, setBuzzToastHovered] = useState(false);
   const [buzzCooldownUntil, setBuzzCooldownUntil] = useState<Record<string, number>>({});
   const [buzzNow, setBuzzNow] = useState(() => Date.now());
+  const [shareTezaPresence, setShareTezaPresence] = useState<boolean>(() =>
+    loadTezaPresenceShareEnabled(),
+  );
+  const [lanTezaPeersByUid, setLanTezaPeersByUid] = useState<Record<string, LanTezaPeerDto>>({});
+  const [passiveTezaPeersByUid, setPassiveTezaPeersByUid] = useState<
+    Record<string, PassiveTezaPeerRecord>
+  >({});
+  const passiveTezaPeersRef = useRef<Record<string, PassiveTezaPeerRecord>>({});
+  passiveTezaPeersRef.current = passiveTezaPeersByUid;
+  const cliWatermarkTrackerRef = useRef<CliWatermarkTracker>(new Map());
   const [appVersion, setAppVersion] = useState("0.6.1");
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(null);
@@ -1933,6 +1957,82 @@ export default function App() {
     }, 500);
     return () => window.clearInterval(timer);
   }, [activeBuzzUntil]);
+
+  useEffect(() => {
+    saveTezaPresenceShareEnabled(shareTezaPresence);
+    if (isTauri()) {
+      void bridge.setTezaPresenceSharing(shareTezaPresence).catch(() => undefined);
+    }
+  }, [shareTezaPresence]);
+
+  const applyLanPeersList = useCallback((list: readonly LanTezaPeerDto[]) => {
+    const ownUid = myProfileRef.current?.uid?.trim() || "";
+    const nextLan: Record<string, LanTezaPeerDto> = {};
+    for (const peer of list) {
+      const uid = (peer.uid || "").trim();
+      if (!uid || uid === ownUid) continue;
+      nextLan[uid] = peer;
+    }
+    setLanTezaPeersByUid(nextLan);
+    if (ownUid && list.length > 0) {
+      const merged = mergeLanPeersIntoPassive(list, ownUid, passiveTezaPeersRef.current);
+      if (merged.changed) {
+        passiveTezaPeersRef.current = merged.peers;
+        setPassiveTezaPeersByUid(merged.peers);
+        saveKnownTezaPeers(ownUid, merged.peers);
+      }
+    }
+  }, []);
+
+  const observeIncomingTezaMessages = useCallback((batch: readonly MessageDto[]) => {
+    const ownUid = myProfileRef.current?.uid?.trim() || "";
+    if (!ownUid || batch.length === 0) return;
+    const res = observeMessagesForTezaPeers(
+      batch,
+      ownUid,
+      passiveTezaPeersRef.current,
+      cliWatermarkTrackerRef.current,
+    );
+    if (res.changed) {
+      passiveTezaPeersRef.current = res.peers;
+      setPassiveTezaPeersByUid(res.peers);
+      saveKnownTezaPeers(ownUid, res.peers);
+    }
+  }, []);
+
+  const myAccountUid = myProfile?.uid?.trim() || "";
+  useEffect(() => {
+    cliWatermarkTrackerRef.current.clear();
+    if (!myAccountUid) {
+      passiveTezaPeersRef.current = {};
+      setPassiveTezaPeersByUid({});
+      return;
+    }
+    const loaded = loadKnownTezaPeers(myAccountUid);
+    passiveTezaPeersRef.current = loaded;
+    setPassiveTezaPeersByUid(loaded);
+    if (isTauri()) {
+      void bridge
+        .getLanTezaPeers()
+        .then((peers) => applyLanPeersList(peers))
+        .catch(() => undefined);
+    }
+  }, [myAccountUid, applyLanPeersList]);
+
+  useEffect(() => {
+    if (messages.length === 0) return;
+    observeIncomingTezaMessages(messages);
+  }, [messages, observeIncomingTezaMessages]);
+
+  const getTezaPeerStatus = useCallback(
+    (uid?: string | null) =>
+      resolveTezaPeerStatus(uid, lanTezaPeersByUid, passiveTezaPeersByUid),
+    [lanTezaPeersByUid, passiveTezaPeersByUid],
+  );
+
+  const handleToggleShareTezaPresence = useCallback((enabled: boolean) => {
+    setShareTezaPresence(enabled);
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -4923,7 +5023,7 @@ export default function App() {
 
   const triggerNotifyPopup = useCallback((payload: NotifyToastPayload) => {
     if (isTauri()) {
-      if (notifyPrefsRef.current.useCustomPopup) {
+      if (payload.is_buzz || notifyPrefsRef.current.useCustomPopup) {
         void bridge.showNotifyPopup(payload).catch(() => undefined);
       } else {
         void showDesktopNotification(payload.title, payload.body);
@@ -5029,6 +5129,7 @@ export default function App() {
         listen<MessageDto>("core://message-new", (ev) => {
           const msg = ev.payload;
           if (!msg.is_outgoing && msg.sender_id) {
+            observeIncomingTezaMessages([msg]);
             setTypingByThread((prev) => {
               const list = prev[msg.thread_id];
               if (!list || list.length === 0) return prev;
@@ -5210,12 +5311,11 @@ export default function App() {
             serverClockOffsetMsRef.current,
           );
           const prefs = notifyPrefsRef.current;
-          const threadMuted = isThreadCurrentlyMuted(matchedThread);
           if (!isBuzzMessage(msg)) {
             resetBuzzStreak(buzzStreaksRef.current, msg.thread_id);
           }
           if (!msg.is_outgoing && isBuzzMessage(msg) && prefs.buzz && !matchedThread?.is_hidden) {
-            if (!threadMuted && isRecent) {
+            if (isRecent) {
               const streak = recordIncomingBuzz(
                 buzzStreaksRef.current,
                 msg.thread_id,
@@ -5223,59 +5323,79 @@ export default function App() {
                 Date.now(),
               );
               if (!streak.isDuplicate) {
-                const fullScreenBuzz = streak.shouldShakeScreen;
                 const locked = isLockedRef.current;
-                if (!locked) {
-                  playBuzzSound(fullScreenBuzz);
-                }
-                const senderName = msg.sender_name || matchedThread?.title || "Liên hệ";
-                if (prefs.enabled) {
-                  triggerNotifyPopup({
-                    thread_id: msg.thread_id,
-                    title: locked ? "Teza" : matchedThread?.title || msg.sender_name || "Teza",
-                    body: locked
-                      ? streak.count >= 2
-                        ? `⚡ BUZZ! (×${streak.count})`
-                        : "⚡ BUZZ!"
-                      : `${tRef.current("buzzSentByUser", { name: senderName })}${
-                          streak.count >= 2 ? ` (×${streak.count})` : ""
-                        }`,
-                    avatar: locked ? "" : matchedThread?.avatar || "",
-                    theme: themeRef.current,
-                    position: prefs.position,
-                    duration_ms: prefs.durationSec * 1000,
-                    is_buzz: true,
-                    buzz_streak: streak.count,
+                const desktopTauri = isTauri();
+                const runBuzzAlert = (isWindowActive: boolean) => {
+                  const decision = evaluateIncomingBuzzEffect({
+                    msg,
+                    isRecent,
+                    buzzEnabled: prefs.buzz,
+                    isHiddenThread: Boolean(matchedThread?.is_hidden),
+                    isLocked: locked,
+                    isWindowActive,
+                    streakShouldShakeScreen: streak.shouldShakeScreen,
+                    isDesktopTauri: desktopTauri,
                   });
-                }
-                if (!locked) {
-                  setBuzzToastHovered(false);
-                  setBuzzToast({
-                    threadId: msg.thread_id,
-                    threadTitle: matchedThread?.title || msg.sender_name || msg.thread_id,
-                    senderName,
-                    streak: streak.count,
-                    nonce: Date.now(),
-                  });
-                  if (buzzToastTimerRef.current !== null) {
-                    window.clearTimeout(buzzToastTimerRef.current);
+                  if (!decision.shouldTrigger) return;
+                  if (decision.shouldPlaySound) {
+                    playBuzzSound(decision.intenseSound);
                   }
-                  buzzToastTimerRef.current = window.setTimeout(() => {
-                    buzzToastTimerRef.current = null;
+                  const senderName = msg.sender_name || matchedThread?.title || "Liên hệ";
+                  if (decision.shouldShowPopup) {
+                    triggerNotifyPopup({
+                      thread_id: decision.anonymizePopup ? "" : msg.thread_id,
+                      title: decision.anonymizePopup
+                        ? "Teza"
+                        : matchedThread?.title || msg.sender_name || "Teza",
+                      body: decision.anonymizePopup
+                        ? streak.count >= 2
+                          ? `⚡ BUZZ! (×${streak.count})`
+                          : "⚡ BUZZ!"
+                        : `${tRef.current("buzzSentByUser", { name: senderName })}${
+                            streak.count >= 2 ? ` (×${streak.count})` : ""
+                          }`,
+                      avatar: decision.anonymizePopup ? "" : matchedThread?.avatar || "",
+                      theme: themeRef.current,
+                      position: prefs.position,
+                      duration_ms: prefs.durationSec * 1000,
+                      is_buzz: true,
+                      buzz_streak: streak.count,
+                      full_screen_buzz: decision.shouldShakeFullScreen,
+                    });
+                  }
+                  if (decision.shouldShowInAppToast) {
                     setBuzzToastHovered(false);
-                    setBuzzToast(null);
-                  }, 5000);
+                    setBuzzToast({
+                      threadId: msg.thread_id,
+                      threadTitle: matchedThread?.title || msg.sender_name || msg.thread_id,
+                      senderName,
+                      streak: streak.count,
+                      nonce: Date.now(),
+                    });
+                    if (buzzToastTimerRef.current !== null) {
+                      window.clearTimeout(buzzToastTimerRef.current);
+                    }
+                    buzzToastTimerRef.current = window.setTimeout(() => {
+                      buzzToastTimerRef.current = null;
+                      setBuzzToastHovered(false);
+                      setBuzzToast(null);
+                    }, 5000);
+                  }
                   if (buzzShakeTimerRef.current !== null) {
                     window.clearTimeout(buzzShakeTimerRef.current);
                     buzzShakeTimerRef.current = null;
                   }
-                  if (fullScreenBuzz && isTauri()) {
+                  if (decision.shouldShakeFullScreen) {
                     setBuzzShaking(false);
-                    buzzShakeTimerRef.current = window.setTimeout(() => {
-                      buzzShakeTimerRef.current = null;
+                    if (locked || !isWindowActive) {
                       void bridge.buzzShakeScreen().catch(() => undefined);
-                    }, 60);
-                  } else {
+                    } else {
+                      buzzShakeTimerRef.current = window.setTimeout(() => {
+                        buzzShakeTimerRef.current = null;
+                        void bridge.buzzShakeScreen().catch(() => undefined);
+                      }, 60);
+                    }
+                  } else if (decision.shouldShakeWindow) {
                     setBuzzShaking(false);
                     window.requestAnimationFrame(() => setBuzzShaking(true));
                     buzzShakeTimerRef.current = window.setTimeout(() => {
@@ -5283,11 +5403,26 @@ export default function App() {
                       setBuzzShaking(false);
                     }, 1200);
                   }
-                  if (isTauri()) {
+                  if (desktopTauri) {
                     void getCurrentWindow()
                       .requestUserAttention(2)
                       .catch(() => undefined);
                   }
+                };
+
+                if (locked || document.visibilityState !== "visible") {
+                  runBuzzAlert(false);
+                } else if (desktopTauri) {
+                  void getCurrentWindow()
+                    .isFocused()
+                    .then((focused) =>
+                      runBuzzAlert(Boolean(focused) && document.visibilityState === "visible"),
+                    )
+                    .catch(() =>
+                      runBuzzAlert(document.hasFocus() && document.visibilityState === "visible"),
+                    );
+                } else {
+                  runBuzzAlert(document.hasFocus());
                 }
               }
             }
@@ -5716,6 +5851,9 @@ export default function App() {
             });
           }
         }),
+        listen<LanTezaPeerDto[]>("core://teza-lan-peers", (ev) => {
+          applyLanPeersList(ev.payload ?? []);
+        }),
       ]);
 
       if (cancelled) {
@@ -5744,6 +5882,8 @@ export default function App() {
     ensureRemoteVideoRenderer,
     stopLocalCameraEncoder,
     reloadLatestMessages,
+    applyLanPeersList,
+    observeIncomingTezaMessages,
   ]);
 
   useEffect(() => {
@@ -13668,6 +13808,8 @@ export default function App() {
               setMediaHubInitialThreadId(tid ?? null);
               setMediaHubOpen(true);
             }}
+            shareTezaPresence={shareTezaPresence}
+            onToggleShareTezaPresence={handleToggleShareTezaPresence}
             onClose={() => {
               setSettingsOpen(false);
               setFocusRelaySettings(false);
@@ -13858,6 +14000,7 @@ export default function App() {
   }
 
   return (
+    <TezaPresenceProvider getPeerStatus={getTezaPeerStatus}>
     <div className={`relative flex h-full w-full overflow-hidden ${buzzShaking ? "buzz-shaking" : ""}`}>
       <div ref={appShellRef} className="relative flex h-full w-full min-w-0 flex-1 overflow-hidden">
       <TriforceEffects enabled={fxEnabled} dustEnabled={fxEnabled && theme === "triforce"} />
@@ -15434,7 +15577,13 @@ export default function App() {
                     }}
                   >
                     <div className="relative shrink-0">
-                      <ThreadAvatar avatar={thread.avatar} title={thread.title} kind={thread.kind} size="md" />
+                      <ThreadAvatar
+                        avatar={thread.avatar}
+                        title={thread.title}
+                        kind={thread.kind}
+                        size="md"
+                        userId={!isLockedHiddenRow ? thread.id : undefined}
+                      />
                       {hasFailedOutbox && (
                         <span
                           title={t("threadFailedMessagesTooltip", { count: outboxSummary.failedCount })}
@@ -15500,7 +15649,13 @@ export default function App() {
                       title={t("lookupProfile")}
                       className="shrink-0 rounded-full transition hover:opacity-85"
                     >
-                      <ThreadAvatar avatar={thread.avatar} title={thread.title} kind={thread.kind} size="md" />
+                      <ThreadAvatar
+                        avatar={thread.avatar}
+                        title={thread.title}
+                        kind={thread.kind}
+                        size="md"
+                        userId={thread.id}
+                      />
                     </button>
                   ) : (
                     <ThreadAvatar avatar={thread.avatar} title={thread.title} kind={thread.kind} size="md" />
@@ -16192,6 +16347,7 @@ export default function App() {
                             title={headerPrimaryTitle || activeThread.title}
                             kind={activeThread.kind}
                             size="sm"
+                            userId={activeThread.id}
                           />
                           {activeIsOnline && (
                             <span
@@ -16267,13 +16423,52 @@ export default function App() {
                             activeTypingLabel
                           ) : activeThread.kind === "group" ? (
                             (() => {
-                              const cnt =
-                                activeThreadDetails?.total_members ||
-                                groupMembersCache[activeThread.id]?.length ||
-                                0;
-                              return cnt > 0
-                                ? t("groupMembersLine", { count: cnt })
-                                : t("groupChatLabel");
+                              const members =
+                                activeThreadDetails?.members ??
+                                groupMembersCache[activeThread.id] ??
+                                [];
+                              const cnt = activeThreadDetails?.total_members || members.length || 0;
+                              let tezaPeerCnt = 0;
+                              let tezaLanCnt = 0;
+                              for (const m of members) {
+                                const st = getTezaPeerStatus(m.id);
+                                if (st) {
+                                  tezaPeerCnt += 1;
+                                  if (st.mode === "lan_online") tezaLanCnt += 1;
+                                }
+                              }
+                              return (
+                                <>
+                                  <span>
+                                    {cnt > 0
+                                      ? t("groupMembersLine", { count: cnt })
+                                      : t("groupChatLabel")}
+                                  </span>
+                                  {tezaPeerCnt > 0 && (
+                                    <span
+                                      className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-[1px] text-[10.5px] font-semibold"
+                                      style={
+                                        tezaLanCnt > 0
+                                          ? {
+                                              background: "rgba(16, 185, 129, 0.14)",
+                                              color: "var(--status-success-text)",
+                                            }
+                                          : {
+                                              background: "rgba(14, 165, 233, 0.14)",
+                                              color: "var(--status-info-text)",
+                                            }
+                                      }
+                                    >
+                                      <span
+                                        className={`inline-block h-1.5 w-1.5 rounded-full ${
+                                          tezaLanCnt > 0 ? "bg-emerald-500" : "bg-sky-500"
+                                        }`}
+                                      />
+                                      <span>{t("tezaMembersSummary", { count: tezaPeerCnt })}</span>
+                                    </span>
+                                  )}
+                                </>
+                              );
                             })()
                           ) : activeThread.kind === "cloud" ? (
                             t("myCloudShort")
@@ -17443,6 +17638,7 @@ export default function App() {
                 userId={activeDrawerFrame.userId}
                 isLocked={effectiveLocked}
                 initialProfile={activeDrawerFrame.initialProfile ?? null}
+                tezaStatus={getTezaPeerStatus(activeDrawerFrame.userId)}
                 onClose={() => setDrawerStack((prev) => popDrawerFrame(prev))}
                 onCloseDrawer={() => setDrawerOpen(false)}
                 onOpenMutualGroups={(uid, displayName, groups) =>
@@ -17565,6 +17761,7 @@ export default function App() {
                   title={activeThread.title}
                   kind={activeThread.kind}
                   size="lg"
+                  userId={activeThread.id}
                 />
               </button>
             ) : (
@@ -17900,15 +18097,47 @@ export default function App() {
               <div className="mb-4">
                 <div className="mb-2 flex items-center justify-between gap-2">
                   <div
-                    className="text-[13px] font-semibold"
+                    className="flex items-center gap-1.5 text-[13px] font-semibold"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    {t("membersTitle", {
-                      count:
-                        activeThreadDetails?.total_members ??
-                        activeThreadDetails?.members.length ??
-                        "...",
-                    })}
+                    <span>
+                      {t("membersTitle", {
+                        count:
+                          activeThreadDetails?.total_members ??
+                          activeThreadDetails?.members.length ??
+                          "...",
+                      })}
+                    </span>
+                    {(() => {
+                      let tezaCnt = 0;
+                      let tezaLanCnt = 0;
+                      for (const m of activeThreadDetails?.members ?? []) {
+                        const st = getTezaPeerStatus(m.id);
+                        if (st) {
+                          tezaCnt += 1;
+                          if (st.mode === "lan_online") tezaLanCnt += 1;
+                        }
+                      }
+                      if (tezaCnt <= 0) return null;
+                      return (
+                        <span
+                          className="rounded-full px-1.5 py-[1px] text-[10.5px] font-semibold"
+                          style={
+                            tezaLanCnt > 0
+                              ? {
+                                  background: "rgba(16, 185, 129, 0.14)",
+                                  color: "var(--status-success-text)",
+                                }
+                              : {
+                                  background: "rgba(14, 165, 233, 0.14)",
+                                  color: "var(--status-info-text)",
+                                }
+                          }
+                        >
+                          {t("tezaMembersSummary", { count: tezaCnt })}
+                        </span>
+                      );
+                    })()}
                   </div>
                   <button
                     type="button"
@@ -18073,9 +18302,12 @@ export default function App() {
                                   title={mem.name}
                                   kind="direct"
                                   size="sm"
+                                  userId={mem.id}
                                 />
                                 <div className="min-w-0 flex-1">
-                                  <div className="truncate text-[13.5px] font-medium">{mem.name}</div>
+                                  <div className="truncate text-[13.5px] font-medium">
+                                    {mem.name}
+                                  </div>
                                   {mem.role && mem.role !== "Thành viên" && (
                                     <div className="text-xs" style={{ color: "var(--accent)" }}>
                                       {mem.role}
@@ -19593,6 +19825,7 @@ export default function App() {
             userId={profileUid}
             isLocked={effectiveLocked}
             initialProfile={profileInitial}
+            tezaStatus={getTezaPeerStatus(profileUid)}
             onClose={() => {
               setProfileUid(null);
               setProfileInitial(null);
@@ -20760,5 +20993,6 @@ export default function App() {
         }}
       />
     </div>
+    </TezaPresenceProvider>
   );
 }

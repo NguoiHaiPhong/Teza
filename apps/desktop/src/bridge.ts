@@ -112,6 +112,7 @@ import type {
   MiniAppManifestDto,
   MiniAppOpenSessionInput,
   MiniAppPermissionDecision,
+  LanTezaPeerDto,
   MiniAppPermissionDto,
   MiniAppPreviewDraftEvent,
   MiniAppRpcResponseDto,
@@ -2084,6 +2085,14 @@ export const bridge = {
   async buzzShakeScreen(): Promise<void> {
     if (!isTauri()) return;
     return invoke("buzz_shake_screen");
+  },
+  async getLanTezaPeers(): Promise<LanTezaPeerDto[]> {
+    if (!isTauri()) return [];
+    return invoke<LanTezaPeerDto[]>("teza_presence_get_peers");
+  },
+  async setTezaPresenceSharing(enabled: boolean): Promise<void> {
+    if (!isTauri()) return;
+    return invoke("teza_presence_set_sharing", { enabled });
   },
   async getThreadDetails(threadId: string): Promise<ThreadDetailsDto> {
     if (!isTauri()) {

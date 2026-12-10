@@ -122,6 +122,13 @@ export interface NotifyToastPayload {
   duration_ms: number;
   is_buzz?: boolean;
   buzz_streak?: number;
+  full_screen_buzz?: boolean;
+}
+
+export interface LanTezaPeerDto {
+  uid: string;
+  app_version: string;
+  last_seen_ts: number;
 }
 
 export interface ThreadMemberDto {

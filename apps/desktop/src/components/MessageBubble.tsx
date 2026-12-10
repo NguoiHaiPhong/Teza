@@ -139,6 +139,7 @@ import { tokenizeMentions, type MentionCandidate } from "../utils/mentions";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import {
   getDisplayBodyText,
+  getSenderNameColor,
   normalizeReactionEmoji,
   normalizeReactions,
   splitTextLinks,
@@ -2513,7 +2514,11 @@ export const MessageBubble = memo(function MessageBubble({
         id={`msg-${msg.msg_id}`}
         className="flex justify-start"
         style={{
-          marginTop: groupedWithPrev ? "var(--msg-gap-grouped)" : "var(--msg-gap-group)",
+          marginTop: groupedWithPrev
+            ? "var(--msg-gap-grouped)"
+            : threadKind === "group"
+              ? "var(--msg-gap-group-chat)"
+              : "var(--msg-gap-group)",
         }}
       >
         {!msg.is_outgoing && threadKind === "group" && (
@@ -2657,7 +2662,11 @@ export const MessageBubble = memo(function MessageBubble({
         isHoverPillVisible ? "z-30" : ""
       } ${selectMode ? "cursor-pointer rounded-xl px-1.5 py-0.5 transition" : ""}`}
       style={{
-        marginTop: groupedWithPrev ? "var(--msg-gap-grouped)" : "var(--msg-gap-group)",
+        marginTop: groupedWithPrev
+          ? "var(--msg-gap-grouped)"
+          : threadKind === "group"
+            ? "var(--msg-gap-group-chat)"
+            : "var(--msg-gap-group)",
         ...(selectMode && selected ? { background: "var(--accent-soft)" } : undefined),
       }}
     >
@@ -2692,6 +2701,7 @@ export const MessageBubble = memo(function MessageBubble({
                 title={msg.sender_name}
                 kind="direct"
                 size="xs"
+                userId={msg.sender_id}
               />
             </button>
           )}
@@ -3214,8 +3224,8 @@ export const MessageBubble = memo(function MessageBubble({
             data-no-copy="true"
             disabled={!onOpenProfile || !msg.sender_id}
             onClick={() => msg.sender_id && onOpenProfile?.(msg.sender_id)}
-            className="mb-0.5 block select-none text-left text-[12.5px] font-semibold leading-tight hover:underline"
-            style={{ color: "var(--accent)" }}
+            className="mb-1 block select-none text-left text-[12.5px] font-semibold leading-tight hover:underline"
+            style={{ color: getSenderNameColor(msg.sender_id, msg.sender_name) }}
             title={t("viewProfileTitle")}
           >
             {msg.sender_name}

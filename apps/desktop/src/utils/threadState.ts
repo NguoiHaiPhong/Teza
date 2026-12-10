@@ -1353,3 +1353,22 @@ export function reconcileUpdatedMessage(
   }
   return upsertMsg(list, normalized);
 }
+
+export const SENDER_NAME_COLOR_COUNT = 10;
+
+/**
+ * Deterministic, theme-aware CSS color variable for a group sender's display name.
+ * Uses FNV-1a hashing over `senderId` (falling back to `fallbackName`) so every
+ * participant keeps a consistent, readable color across sessions and themes.
+ */
+export function getSenderNameColor(senderId?: string | null, fallbackName?: string | null): string {
+  const key = (senderId || "").trim() || (fallbackName || "").trim();
+  if (!key) return "var(--accent)";
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < key.length; i += 1) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  const idx = hash % SENDER_NAME_COLOR_COUNT;
+  return `var(--sender-color-${idx})`;
+}

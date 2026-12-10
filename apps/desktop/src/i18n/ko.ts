@@ -420,7 +420,8 @@ export const ko: Record<TranslationKey, string> = {
   notifySoundDesc: "알림이 꺼지지 않은 대화에서 메시지 수신 시 알림음 재생",
   notifyTestSoundBtn: "미리 듣기",
   notifyBuzzLabel: "BUZZ 수신 시 소리 및 진동 효과",
-  notifyBuzzDesc: "긴급 주의 환기 효과",
+  notifyBuzzDesc:
+    "알림·그룹 음소거 및 잠금 화면에서도 항상 작동 (비활성 또는 잠금 시 전체 화면 진동)",
   notifyRulesHeading: "알림 범위 및 규칙",
   notifyDirectLabel: "1:1 개인 대화",
   notifyGroupLabel: "그룹 대화",
@@ -2459,4 +2460,17 @@ export const ko: Record<TranslationKey, string> = {
   mediaHubUnpinMediaTitle: "미디어 고정 해제",
   mediaHubJumpToMsgBtn: "원본 메시지",
   mediaHubPageLocalSummary: "{count}개 표시 중 • PC {size}",
+  tezaPresenceShareLabel: "다른 Teza 사용자에게 내 Teza 사용 표시",
+  tezaPresenceShareDesc:
+    "사내 LAN에서 실시간 상태를 알리고 메시지에 보이지 않는 식별자를 표시합니다 (공식 Zalo에는 표시되지 않음)",
+  tezaBadgeOnlineLan: "Teza v{ver} 실행 중 (LAN)",
+  tezaBadgeOnlineLanNoVer: "Teza 실행 중 (LAN)",
+  tezaBadgeSeenRecent: "Teza 사용 · {time} ({source})",
+  tezaBadgeSeenUnknownTime: "Teza 사용 ({source})",
+  tezaSourceLan: "LAN",
+  tezaSourceBuzz: "BUZZ",
+  tezaSourceXml: "XML 표",
+  tezaSourceMiniapp: "미니앱",
+  tezaSourceClientId: "Teza 메시지",
+  tezaMembersSummary: "Teza {count}명",
 };

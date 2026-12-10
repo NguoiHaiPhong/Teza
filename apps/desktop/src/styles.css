@@ -36,7 +36,19 @@
   --row-py: 10px;
   --bubble-py: 6px;
   --msg-gap-grouped: 2px;
-  --msg-gap-group: 6px;
+  --msg-gap-group: 12px;
+  --msg-gap-group-chat: 16px;
+
+  --sender-color-0: #e5c068;
+  --sender-color-1: #60a5fa;
+  --sender-color-2: #34d399;
+  --sender-color-3: #f472b6;
+  --sender-color-4: #a78bfa;
+  --sender-color-5: #fb923c;
+  --sender-color-6: #22d3ee;
+  --sender-color-7: #f87171;
+  --sender-color-8: #a3e635;
+  --sender-color-9: #fbbf24;
 
   --text-primary: #c2b9aa;
   --list-title: #afa698;
@@ -264,6 +276,17 @@
   --recalled-self-text: #1e3a24;
   --rail-badge-bg: #2e6da4;
   --rail-badge-text: #ffffff;
+
+  --sender-color-0: #9a6700;
+  --sender-color-1: #1d4ed8;
+  --sender-color-2: #047857;
+  --sender-color-3: #be185d;
+  --sender-color-4: #6d28d9;
+  --sender-color-5: #c2410c;
+  --sender-color-6: #0e7490;
+  --sender-color-7: #b91c1c;
+  --sender-color-8: #4d7c0f;
+  --sender-color-9: #a16207;
 }
 
 .scrollbar-none {
@@ -292,7 +315,8 @@ select option {
   --row-py: 6px;
   --bubble-py: 4px;
   --msg-gap-grouped: 1px;
-  --msg-gap-group: 4px;
+  --msg-gap-group: 8px;
+  --msg-gap-group-chat: 10px;
 }
 
 .msg-body-text {

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   BUZZ_STREAK_WINDOW_MS,
   type BuzzStreakMap,
+  evaluateIncomingBuzzEffect,
   isBuzzMessage,
   recordIncomingBuzz,
   resetBuzzStreak,
@@ -81,4 +82,151 @@ test("buzz streaks isolate by thread, reset on normal/outgoing message, and expi
     isDuplicate: false,
     shouldShakeScreen: false,
   });
+});
+
+test("evaluateIncomingBuzzEffect bypasses notification mute/off and escalates full-screen when locked or inactive", () => {
+  const buzzMsg = { is_outgoing: false, is_recalled: false, text: "⚡ BUZZ!" };
+
+  // Active, unlocked window on 1st BUZZ -> window shake, normal sound, popup + in-app toast
+  assert.deepEqual(
+    evaluateIncomingBuzzEffect({
+      msg: buzzMsg,
+      isRecent: true,
+      buzzEnabled: true,
+      isHiddenThread: false,
+      isLocked: false,
+      isWindowActive: true,
+      streakShouldShakeScreen: false,
+      isDesktopTauri: true,
+    }),
+    {
+      shouldTrigger: true,
+      shouldShakeFullScreen: false,
+      shouldShakeWindow: true,
+      shouldShowPopup: true,
+      shouldShowInAppToast: true,
+      shouldPlaySound: true,
+      intenseSound: false,
+      anonymizePopup: false,
+    },
+  );
+
+  // Active, unlocked window on 3rd consecutive BUZZ -> full-screen shake + intense sound
+  assert.deepEqual(
+    evaluateIncomingBuzzEffect({
+      msg: buzzMsg,
+      isRecent: true,
+      buzzEnabled: true,
+      isHiddenThread: false,
+      isLocked: false,
+      isWindowActive: true,
+      streakShouldShakeScreen: true,
+      isDesktopTauri: true,
+    }),
+    {
+      shouldTrigger: true,
+      shouldShakeFullScreen: true,
+      shouldShakeWindow: false,
+      shouldShowPopup: true,
+      shouldShowInAppToast: true,
+      shouldPlaySound: true,
+      intenseSound: true,
+      anonymizePopup: false,
+    },
+  );
+
+  // Inactive window (minimized / tray / unfocused) on 1st BUZZ -> immediate full-screen shake
+  assert.deepEqual(
+    evaluateIncomingBuzzEffect({
+      msg: buzzMsg,
+      isRecent: true,
+      buzzEnabled: true,
+      isHiddenThread: false,
+      isLocked: false,
+      isWindowActive: false,
+      streakShouldShakeScreen: false,
+      isDesktopTauri: true,
+    }),
+    {
+      shouldTrigger: true,
+      shouldShakeFullScreen: true,
+      shouldShakeWindow: false,
+      shouldShowPopup: true,
+      shouldShowInAppToast: true,
+      shouldPlaySound: true,
+      intenseSound: true,
+      anonymizePopup: false,
+    },
+  );
+
+  // Locked Teza (even if window is focused on lock screen) on 1st BUZZ -> immediate full-screen shake + anonymized popup
+  assert.deepEqual(
+    evaluateIncomingBuzzEffect({
+      msg: buzzMsg,
+      isRecent: true,
+      buzzEnabled: true,
+      isHiddenThread: false,
+      isLocked: true,
+      isWindowActive: true,
+      streakShouldShakeScreen: false,
+      isDesktopTauri: true,
+    }),
+    {
+      shouldTrigger: true,
+      shouldShakeFullScreen: true,
+      shouldShakeWindow: false,
+      shouldShowPopup: true,
+      shouldShowInAppToast: false,
+      shouldPlaySound: true,
+      intenseSound: true,
+      anonymizePopup: true,
+    },
+  );
+
+  // Non-Tauri browser fallback when inactive
+  assert.deepEqual(
+    evaluateIncomingBuzzEffect({
+      msg: buzzMsg,
+      isRecent: true,
+      buzzEnabled: true,
+      isHiddenThread: false,
+      isLocked: false,
+      isWindowActive: false,
+      streakShouldShakeScreen: false,
+      isDesktopTauri: false,
+    }),
+    {
+      shouldTrigger: true,
+      shouldShakeFullScreen: false,
+      shouldShakeWindow: true,
+      shouldShowPopup: true,
+      shouldShowInAppToast: true,
+      shouldPlaySound: true,
+      intenseSound: true,
+      anonymizePopup: false,
+    },
+  );
+
+  // Guards: outgoing, non-recent, hidden PIN thread, or dedicated buzz toggle off
+  for (const override of [
+    { msg: { ...buzzMsg, is_outgoing: true } },
+    { isRecent: false },
+    { isHiddenThread: true },
+    { buzzEnabled: false },
+  ]) {
+    assert.equal(
+      evaluateIncomingBuzzEffect({
+        msg: buzzMsg,
+        isRecent: true,
+        buzzEnabled: true,
+        isHiddenThread: false,
+        isLocked: true,
+        isWindowActive: false,
+        streakShouldShakeScreen: true,
+        isDesktopTauri: true,
+        ...override,
+      }).shouldTrigger,
+      false,
+    );
+  }
 });

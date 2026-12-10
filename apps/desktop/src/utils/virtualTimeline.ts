@@ -115,7 +115,7 @@ export function estimateTimelineEntryHeight(
 
   if (opts.showDate) height += 40;
   if (opts.showUnread) height += 38;
-  if (opts.isGroupIncoming) height += 18;
+  if (opts.isGroupIncoming) height += 28;
 
   return Math.max(36, Math.round(height));
 }

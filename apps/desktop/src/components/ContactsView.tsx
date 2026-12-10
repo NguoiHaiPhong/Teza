@@ -1470,6 +1470,7 @@ export function ContactsView({
                                   title={displayName}
                                   kind="direct"
                                   size="md"
+                                  userId={friend.uid}
                                 />
                                 {friend.is_online && (
                                   <span

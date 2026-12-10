@@ -6,6 +6,7 @@ mod commands;
 mod delta;
 pub(crate) mod diag;
 mod file_dialog;
+mod lan_presence;
 mod local_api;
 mod mcp_bridge;
 pub(crate) mod miniapps;
@@ -141,12 +142,15 @@ pub fn run() {
     let media_vault_for_mcp = media_vault_arc.clone();
     let session_for_setup = sess_arc.clone();
     let session_for_mcp = sess_arc.clone();
+    let session_for_lan = sess_arc.clone();
     let store_for_automation = store_arc.clone();
     let store_for_mcp = store_arc.clone();
     let scheduler_for_setup = scheduler.clone();
     let scheduler_for_mcp = scheduler.clone();
     let local_api_for_setup = local_api.clone();
     let mcp_bridge_for_setup = mcp_bridge.clone();
+    let lan_presence = Arc::new(lan_presence::LanPresenceManager::new());
+    let lan_presence_for_setup = lan_presence.clone();
     let ai_cfg_for_mcp = ai_cfg_arc.clone();
     let active_thread_for_mcp = active_thread_id_arc.clone();
     let account = AccountRuntime {
@@ -204,6 +208,7 @@ pub fn run() {
         local_api,
         mcp_bridge,
         miniapps,
+        lan_presence,
     };
 
     let builder = tauri::Builder::default();
@@ -521,9 +526,18 @@ pub fn run() {
             commands::social::profile_upload_avatar,
             commands::settings::privacy_settings_get,
             commands::settings::privacy_settings_update,
+            commands::settings::teza_presence_get_peers,
+            commands::settings::teza_presence_set_sharing,
         ])
         .setup(move |app| {
             let _ = app.get_window("main");
+            {
+                let app_lan = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    lan_presence_for_setup.start(app_lan, session_for_lan).await;
+                });
+            }
             // Periodic 60s disappearing-messages TTL purge task.
             {
                 let app_ttl = app.handle().clone();

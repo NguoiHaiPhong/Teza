@@ -446,6 +446,9 @@ pub(crate) async fn auth_start_qr(
                     return;
                 }
                 let _ = app.emit("core://auth-authenticated", &profile);
+                if let Some(st) = app.try_state::<AppState>() {
+                    st.lan_presence.announce_now().await;
+                }
                 restart_ws_worker(
                     app.clone(),
                     sess_arc.clone(),

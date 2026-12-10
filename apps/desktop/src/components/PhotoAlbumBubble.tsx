@@ -34,7 +34,7 @@ import {
   type PointLike,
 } from "../utils/reactionPicker";
 import { isImeComposingEvent } from "../utils/searchNormalize";
-import { normalizeReactions } from "../utils/threadState";
+import { getSenderNameColor, normalizeReactions } from "../utils/threadState";
 import { RelayImage } from "./RelayImage";
 import { EmojiGlyph } from "./RetroEmoticon";
 import { ThreadAvatar } from "./ThreadAvatar";
@@ -274,7 +274,11 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
         selectMode && selectedCount > 0 ? "rounded-xl px-1.5 py-0.5 transition" : ""
       }`}
       style={{
-        marginTop: groupedWithPrev ? "var(--msg-gap-grouped)" : "var(--msg-gap-group)",
+        marginTop: groupedWithPrev
+          ? "var(--msg-gap-grouped)"
+          : threadKind === "group"
+            ? "var(--msg-gap-group-chat)"
+            : "var(--msg-gap-group)",
         ...(selectMode && selectedCount > 0 ? { background: "var(--accent-soft)" } : undefined),
       }}
     >
@@ -293,6 +297,7 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
                 title={first.sender_name}
                 kind="direct"
                 size="xs"
+                userId={first.sender_id}
               />
             </button>
           )}
@@ -364,7 +369,7 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
               disabled={!onOpenProfile || !first.sender_id}
               onClick={() => first.sender_id && onOpenProfile?.(first.sender_id)}
               className="text-xs font-semibold hover:underline disabled:no-underline"
-              style={{ color: "var(--accent)" }}
+              style={{ color: getSenderNameColor(first.sender_id, first.sender_name) }}
             >
               {first.sender_name || first.sender_id}
             </button>

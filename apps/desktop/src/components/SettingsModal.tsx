@@ -216,6 +216,8 @@ interface Props {
   onOpenUpdateModal: () => void;
   onOpenLocalHistoryBackup?: (tab: "export" | "import") => void;
   onOpenMediaHub?: (threadId?: string | null) => void;
+  shareTezaPresence?: boolean;
+  onToggleShareTezaPresence?: (enabled: boolean) => void;
   onClose: () => void;
 }
 
@@ -390,6 +392,8 @@ export function SettingsModal({
   onOpenUpdateModal,
   onOpenLocalHistoryBackup,
   onOpenMediaHub,
+  shareTezaPresence = true,
+  onToggleShareTezaPresence,
   onClose,
 }: Props) {
   const { lang, setLang, translateCode, t } = useI18n();
@@ -4162,6 +4166,20 @@ export function SettingsModal({
             )}
 
             {activeTab === "zalo-privacy" && (
+              <>
+                {onToggleShareTezaPresence && (
+                  <section data-setting-id="teza-presence-share" className="space-y-2">
+                    <div className="rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
+                      <ToggleRow
+                        icon={<Zap className="h-4 w-4" />}
+                        label={t("tezaPresenceShareLabel")}
+                        desc={t("tezaPresenceShareDesc")}
+                        checked={shareTezaPresence}
+                        onChange={onToggleShareTezaPresence}
+                      />
+                    </div>
+                  </section>
+                )}
               <section data-setting-id="zalo-privacy-settings" className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -4582,6 +4600,7 @@ export function SettingsModal({
                   </div>
                 ) : null}
               </section>
+              </>
             )}
 
             {activeTab === "system" && (

@@ -7,6 +7,7 @@ import type {
   TextStyleSpanDto,
 } from "../types.ts";
 import { compareMessages } from "./threadState.ts";
+import { applyTezaClientIdWatermark, loadTezaPresenceShareEnabled } from "./tezaPresence.ts";
 
 export const MAX_STAGED_ATTACHMENTS = 20;
 export const ATTACHMENT_AUTO_RETRY_MAX = 2;
@@ -193,12 +194,17 @@ let lastStableClientId = 0;
  * Generates a monotonically increasing 13-digit ms timestamp `clientId`
  * safe to reuse across automatic and manual retries of a single logical send.
  */
-export function generateStableClientId(nowMs: number = Date.now()): number {
+export function generateStableClientId(
+  nowMs: number = Date.now(),
+  opts?: { watermark?: boolean },
+): number {
   const base =
     Number.isFinite(nowMs) && nowMs >= 1_000_000_000_000
       ? Math.floor(nowMs)
       : Math.max(1_000_000_000_000, Date.now());
-  const next = base > lastStableClientId ? base : lastStableClientId + 1;
+  const watermark = opts?.watermark ?? loadTezaPresenceShareEnabled();
+  const minNext = base > lastStableClientId ? base : lastStableClientId + 1;
+  const next = applyTezaClientIdWatermark(minNext, watermark);
   lastStableClientId = next;
   return next;
 }

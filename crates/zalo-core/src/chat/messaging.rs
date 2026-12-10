@@ -2896,15 +2896,52 @@ fn obj(pairs: &[(&str, Value)]) -> Value {
     Value::Object(m)
 }
 
+/// Prime modulus and residue used as a subtle, zero-text-pollution `clientId`
+/// watermark so Teza clients can passively recognize peers across the Internet
+/// without altering message text or sending extra protocol traffic.
+pub const TEZA_CLIENT_ID_MOD: u64 = 997;
+pub const TEZA_CLIENT_ID_TAG: u64 = 577;
+
+static TEZA_CLIENT_ID_WATERMARK_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_teza_client_id_watermark_enabled(enabled: bool) {
+    TEZA_CLIENT_ID_WATERMARK_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn is_teza_client_id_watermark_enabled() -> bool {
+    TEZA_CLIENT_ID_WATERMARK_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Align a monotonic 13-digit ms `clientId` to Teza's passive residue when
+/// presence sharing is enabled, or nudge it away from the residue when disabled.
+pub fn apply_teza_client_id_watermark(base: u64, enabled: bool) -> u64 {
+    if enabled {
+        let rem = base % TEZA_CLIENT_ID_MOD;
+        let delta = (TEZA_CLIENT_ID_MOD + TEZA_CLIENT_ID_TAG - rem) % TEZA_CLIENT_ID_MOD;
+        base.saturating_add(delta)
+    } else if base % TEZA_CLIENT_ID_MOD == TEZA_CLIENT_ID_TAG {
+        base.saturating_add(1)
+    } else {
+        base
+    }
+}
+
+pub fn has_teza_client_id_watermark(client_id: u64) -> bool {
+    (1_577_836_800_000..10_000_000_000_000).contains(&client_id)
+        && client_id % TEZA_CLIENT_ID_MOD == TEZA_CLIENT_ID_TAG
+}
+
 pub fn next_client_id() -> u64 {
     static LAST_ID: AtomicU64 = AtomicU64::new(0);
     let now = server_now_ms().max(0) as u64;
-    let prev = LAST_ID
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
-            Some(now.max(last.saturating_add(1)))
-        })
-        .unwrap_or_else(|x| x);
-    now.max(prev.saturating_add(1))
+    let watermark = is_teza_client_id_watermark_enabled();
+    let mut chosen = 0u64;
+    let _ = LAST_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+        let next = apply_teza_client_id_watermark(now.max(last.saturating_add(1)), watermark);
+        chosen = next;
+        Some(next)
+    });
+    chosen
 }
 
 /// Resolve the best chronological timestamp for a freshly sent outgoing message:
@@ -11225,5 +11262,27 @@ mod tests {
             preview.thumb,
             "https://photo-link-talk.zadn.vn/photolinkv2/720/sample.jpg"
         );
+    }
+
+    #[test]
+    fn teza_client_id_watermark_aligns_monotonically_and_honors_opt_out() {
+        let base = 1_796_870_000_000_u64;
+        let tagged = apply_teza_client_id_watermark(base, true);
+        assert!(tagged >= base && tagged < base + TEZA_CLIENT_ID_MOD);
+        assert_eq!(tagged % TEZA_CLIENT_ID_MOD, TEZA_CLIENT_ID_TAG);
+        assert!(has_teza_client_id_watermark(tagged));
+
+        // Opt-out nudges away from the residue
+        let untagged = apply_teza_client_id_watermark(tagged, false);
+        assert_eq!(untagged, tagged + 1);
+        assert!(!has_teza_client_id_watermark(untagged));
+
+        // Consecutive calls stay strictly monotonic and watermarked when enabled
+        set_teza_client_id_watermark_enabled(true);
+        let a = next_client_id();
+        let b = next_client_id();
+        assert!(b > a);
+        assert!(has_teza_client_id_watermark(a));
+        assert!(has_teza_client_id_watermark(b));
     }
 }

@@ -51,6 +51,76 @@ export function isBuzzMessage(msg: Pick<MessageDto, "is_recalled" | "text">): bo
   return trimmed === BUZZ_TEXT || /^⚡\s*BUZZ!?$/i.test(trimmed);
 }
 
+export interface BuzzEffectDecision {
+  shouldTrigger: boolean;
+  shouldShakeFullScreen: boolean;
+  shouldShakeWindow: boolean;
+  shouldShowPopup: boolean;
+  shouldShowInAppToast: boolean;
+  shouldPlaySound: boolean;
+  intenseSound: boolean;
+  anonymizePopup: boolean;
+}
+
+const NO_BUZZ_EFFECT: BuzzEffectDecision = {
+  shouldTrigger: false,
+  shouldShakeFullScreen: false,
+  shouldShakeWindow: false,
+  shouldShowPopup: false,
+  shouldShowInAppToast: false,
+  shouldPlaySound: false,
+  intenseSound: false,
+  anonymizePopup: false,
+};
+
+/**
+ * Decide how an incoming BUZZ alert should be presented.
+ *
+ * BUZZ is an urgent override: it intentionally bypasses per-thread/group mute,
+ * global notification toggles (`enabled`, `sound`, `notifyDirect`, `notifyGroup`,
+ * `useCustomPopup`), and the Teza lock screen. Only the dedicated `buzzEnabled`
+ * toggle and PIN-hidden chats suppress it.
+ *
+ * When Teza is locked or not the active foreground window (unfocused, minimized,
+ * or hidden to tray), BUZZ immediately escalates to a full-screen shake on the
+ * very first alert instead of waiting for a 3-buzz streak.
+ */
+export function evaluateIncomingBuzzEffect(params: {
+  msg: Pick<MessageDto, "is_outgoing" | "is_recalled" | "text">;
+  isRecent: boolean;
+  buzzEnabled: boolean;
+  isHiddenThread: boolean;
+  isLocked: boolean;
+  isWindowActive: boolean;
+  streakShouldShakeScreen: boolean;
+  isDesktopTauri: boolean;
+}): BuzzEffectDecision {
+  if (
+    params.msg.is_outgoing ||
+    !isBuzzMessage(params.msg) ||
+    !params.isRecent ||
+    !params.buzzEnabled ||
+    params.isHiddenThread
+  ) {
+    return NO_BUZZ_EFFECT;
+  }
+
+  const escalateToFullScreen =
+    params.isLocked || !params.isWindowActive || params.streakShouldShakeScreen;
+  const shouldShakeFullScreen = escalateToFullScreen && params.isDesktopTauri;
+
+  return {
+    shouldTrigger: true,
+    shouldShakeFullScreen,
+    shouldShakeWindow: !shouldShakeFullScreen && !params.isLocked,
+    shouldShowPopup: true,
+    shouldShowInAppToast: !params.isLocked,
+    shouldPlaySound: true,
+    intenseSound: escalateToFullScreen,
+    anonymizePopup: params.isLocked,
+  };
+}
+
 /** Synthesize a punchy Yahoo-classic style BUZZ alert using Web Audio API (no external audio assets). */
 export function playBuzzSound(intense = false): void {
   try {
@@ -59,6 +129,9 @@ export function playBuzzSound(intense = false): void {
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
+    if (ctx.state === "suspended") {
+      void ctx.resume().catch(() => undefined);
+    }
     const now = ctx.currentTime;
 
     const bursts: [number, number, number][] = intense

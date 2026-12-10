@@ -974,6 +974,22 @@ pub(crate) async fn privacy_settings_update(
     Ok(updated)
 }
 
+#[tauri::command]
+pub(crate) async fn teza_presence_get_peers(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::lan_presence::LanTezaPeerDto>, String> {
+    Ok(state.lan_presence.get_peers().await)
+}
+
+#[tauri::command]
+pub(crate) async fn teza_presence_set_sharing(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    state.lan_presence.set_sharing(enabled).await;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
