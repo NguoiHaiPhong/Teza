@@ -197,3 +197,155 @@ test("isXmlAttachment, sanitizeHexColor, and contrastTextForHexBg handle edge ca
   assert.equal(contrastTextForHexBg("#D9E1F2"), "#111827");
   assert.equal(contrastTextForHexBg("#1F4E78"), "#F9FAFB");
 });
+
+test("parseHtmlTableToData preserves row index alignment across empty/all-merged <tr> rows", () => {
+  // Case A: row 1 is completely covered by rowspans from row 0
+  const htmlA = `
+    <table>
+      <tr>
+        <td rowspan="3">A</td>
+        <td rowspan="2">B</td>
+      </tr>
+      <tr></tr>
+      <tr>
+        <td>C</td>
+      </tr>
+    </table>
+  `;
+  const parsedA = parseHtmlTableToData(htmlA);
+  assert.ok(parsedA);
+  assert.equal(parsedA.rowCount, 3);
+  assert.equal(parsedA.colCount, 2);
+  assert.equal(parsedA.rows[0].length, 2);
+  assert.equal(parsedA.rows[0][0].rowSpan, 3);
+  assert.equal(parsedA.rows[0][1].rowSpan, 2);
+  assert.equal(parsedA.rows[1].length, 0);
+  assert.equal(parsedA.rows[2].length, 1);
+  assert.equal(parsedA.rows[2][0].text, "C");
+  assert.equal(tableDataToTsv(parsedA), "A\tB\n\t\n\tC");
+
+  // Round-trip through SpreadsheetML XML preserves the empty merged row and C's column index
+  const xmlA = serializeTableToExcelXml(parsedA);
+  assert.match(xmlA, /<Row\/>/);
+  assert.match(xmlA, /ss:Index="2"/);
+  const reparsedA = parseXmlToTableData(xmlA);
+  assert.ok(reparsedA);
+  assert.equal(reparsedA.rowCount, 3);
+  assert.equal(reparsedA.colCount, 2);
+  assert.equal(reparsedA.rows[1].length, 0);
+  assert.equal(reparsedA.rows[2].length, 1);
+  assert.equal(reparsedA.rows[2][0].text, "C");
+
+  // Case B: staggered vertical merges leave row 2 completely occupied before row 3 resets to 2 cols
+  const htmlB = `
+    <table>
+      <tr><td rowspan="3">A</td><td>B1</td></tr>
+      <tr><td rowspan="2">B2</td></tr>
+      <tr></tr>
+      <tr><td>A4</td><td>B4</td></tr>
+    </table>
+  `;
+  const parsedB = parseHtmlTableToData(htmlB);
+  assert.ok(parsedB);
+  assert.equal(parsedB.rowCount, 4);
+  assert.equal(parsedB.colCount, 2);
+  assert.equal(parsedB.rows[2].length, 0);
+  assert.equal(parsedB.rows[3][0].text, "A4");
+  assert.equal(parsedB.rows[3][1].text, "B4");
+  assert.equal(tableDataToTsv(parsedB), "A\tB1\n\tB2\n\t\nA4\tB4");
+});
+
+test("parseXmlToTableData honors SpreadsheetML <Row ss:Index> and empty/all-merged <Row/> with ss:MergeDown", () => {
+  // Case A: Excel omits all-merged row 2 completely and jumps to <Row ss:Index="3">
+  const xmlSkipWithIndex = `<?xml version="1.0" encoding="UTF-8"?>
+    <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+              xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+      <Worksheet ss:Name="Sheet1">
+        <Table>
+          <Row>
+            <Cell ss:MergeDown="2"><Data ss:Type="String">A</Data></Cell>
+            <Cell ss:MergeDown="1"><Data ss:Type="String">B</Data></Cell>
+          </Row>
+          <Row ss:Index="3">
+            <Cell ss:Index="2"><Data ss:Type="String">C</Data></Cell>
+          </Row>
+        </Table>
+      </Worksheet>
+    </Workbook>`;
+  const parsedA = parseXmlToTableData(xmlSkipWithIndex);
+  assert.ok(parsedA);
+  assert.equal(parsedA.sourceKind, "spreadsheetml");
+  assert.equal(parsedA.rowCount, 3);
+  assert.equal(parsedA.colCount, 2);
+  assert.equal(parsedA.rows[0][0].rowSpan, 3);
+  assert.equal(parsedA.rows[0][1].rowSpan, 2);
+  assert.equal(parsedA.rows[1].length, 0);
+  assert.equal(parsedA.rows[2].length, 1);
+  assert.equal(parsedA.rows[2][0].text, "C");
+  assert.equal(tableDataToTsv(parsedA), "A\tB\n\t\n\tC");
+
+  // Case B: explicit self-closing empty <Row/> advances rIdx so row 3 does not collide with row 2 merge
+  const xmlEmptyRow = `<?xml version="1.0" encoding="UTF-8"?>
+    <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+              xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+      <Worksheet ss:Name="Sheet1">
+        <Table>
+          <Row>
+            <Cell ss:MergeDown="2"><Data ss:Type="String">A</Data></Cell>
+            <Cell ss:MergeDown="1"><Data ss:Type="String">B</Data></Cell>
+          </Row>
+          <Row/>
+          <Row>
+            <Cell ss:Index="2"><Data ss:Type="String">C</Data></Cell>
+          </Row>
+        </Table>
+      </Worksheet>
+    </Workbook>`;
+  const parsedB = parseXmlToTableData(xmlEmptyRow);
+  assert.ok(parsedB);
+  assert.equal(parsedB.rowCount, 3);
+  assert.equal(parsedB.colCount, 2);
+  assert.equal(parsedB.rows[1].length, 0);
+  assert.equal(parsedB.rows[2].length, 1);
+  assert.equal(parsedB.rows[2][0].text, "C");
+
+  // Case C: <Row ss:Index="4"> skips both an occupied merged row and a blank spacer row
+  const xmlGapRow = `<?xml version="1.0" encoding="UTF-8"?>
+    <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+              xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+      <Worksheet ss:Name="Sheet1">
+        <Table>
+          <Row>
+            <Cell ss:MergeDown="1"><Data ss:Type="String">Top</Data></Cell>
+            <Cell><Data ss:Type="String">R1C2</Data></Cell>
+          </Row>
+          <Row ss:Index="4">
+            <Cell><Data ss:Type="String">D1</Data></Cell>
+            <Cell><Data ss:Type="String">D2</Data></Cell>
+          </Row>
+        </Table>
+      </Worksheet>
+    </Workbook>`;
+  const parsedC = parseXmlToTableData(xmlGapRow);
+  assert.ok(parsedC);
+  assert.equal(parsedC.rowCount, 4);
+  assert.equal(parsedC.colCount, 2);
+  assert.equal(parsedC.rows[1].length, 0);
+  assert.equal(parsedC.rows[2].length, 0);
+  assert.equal(parsedC.rows[3][0].text, "D1");
+  assert.equal(parsedC.rows[3][1].text, "D2");
+
+  // Case D: XHTML <table> XML also preserves empty/all-merged <tr/> alignment
+  const xhtmlTable = `<?xml version="1.0" encoding="UTF-8"?>
+    <table>
+      <tr><td rowspan="3">A</td><td rowspan="2">B</td></tr>
+      <tr/>
+      <tr><td>C</td></tr>
+    </table>`;
+  const parsedD = parseXmlToTableData(xhtmlTable);
+  assert.ok(parsedD);
+  assert.equal(parsedD.rowCount, 3);
+  assert.equal(parsedD.colCount, 2);
+  assert.equal(parsedD.rows[1].length, 0);
+  assert.equal(parsedD.rows[2][0].text, "C");
+});

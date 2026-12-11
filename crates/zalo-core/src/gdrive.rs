@@ -1574,6 +1574,7 @@ struct GDriveClientState {
     pending_store_recovery_reset: HashMap<String, (bool, bool)>,
     oauth_contexts: HashMap<String, OAuthRefreshContext>,
     refreshed_tokens: HashMap<String, RefreshedTokenSnapshot>,
+    refresh_locks: HashMap<String, Arc<AsyncMutex<()>>>,
 }
 
 fn token_fingerprint(token: &str) -> String {
@@ -1759,14 +1760,44 @@ impl GDriveClient {
         failed_access_token: &str,
     ) -> GDriveResult<Option<String>> {
         ensure_relay_disabled(relay_enabled)?;
-        let fp = token_fingerprint(failed_access_token.trim());
-        let ctx_opt = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.oauth_contexts.remove(&fp)
-        };
-        let Some(ctx) = ctx_opt else {
+        let trimmed = failed_access_token.trim();
+        if trimmed.is_empty() {
             return Ok(None);
+        }
+        let fp = token_fingerprint(trimmed);
+        let lock = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.refresh_locks.len() >= 16 && !guard.refresh_locks.contains_key(&fp) {
+                guard.refresh_locks.retain(|_, l| Arc::strong_count(l) > 1);
+                if guard.refresh_locks.len() >= 16 {
+                    guard.refresh_locks.clear();
+                }
+            }
+            Arc::clone(
+                guard
+                    .refresh_locks
+                    .entry(fp.clone())
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+            )
         };
+
+        // Serialize concurrent 401 refresh attempts for the same failed access token so
+        // waiting callers immediately reuse the fresh token instead of failing with Unauthorized.
+        let _refresh_guard = lock.lock().await;
+
+        let ctx = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(snap) = guard.refreshed_tokens.get(&fp) {
+                if !snap.access_token.trim().is_empty() && snap.access_token != trimmed {
+                    return Ok(Some(snap.access_token.clone()));
+                }
+            }
+            match guard.oauth_contexts.get(&fp).cloned() {
+                Some(ctx) => ctx,
+                None => return Ok(None),
+            }
+        };
+
         let mut tmp_tokens = GDriveTokens {
             access_token: failed_access_token.to_string(),
             refresh_token: ctx.refresh_token.clone(),
@@ -1779,15 +1810,26 @@ impl GDriveClient {
             history_folder_id: None,
             manifest_file_id: None,
         };
-        self.refresh_access_token_inner(
-            relay_enabled,
-            &ctx.client_id,
-            ctx.client_secret.as_deref(),
-            ctx.token_broker_url.as_deref(),
-            &mut tmp_tokens,
-            true,
-        )
-        .await?;
+        if let Err(err) = self
+            .refresh_access_token_inner(
+                relay_enabled,
+                &ctx.client_id,
+                ctx.client_secret.as_deref(),
+                ctx.token_broker_url.as_deref(),
+                &mut tmp_tokens,
+                true,
+            )
+            .await
+        {
+            // Keep `oauth_contexts` intact on transient network/5xx errors so callers can retry;
+            // only remove on permanent auth revocation.
+            if matches!(err, GDriveError::Unauthorized | GDriveError::NotConnected) {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.oauth_contexts.remove(&fp);
+            }
+            return Err(err);
+        }
+
         let new_access = tmp_tokens.access_token.clone();
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1803,6 +1845,13 @@ impl GDriveClient {
                 },
             );
         }
+        self.record_oauth_context(
+            &tmp_tokens.access_token,
+            &ctx.client_id,
+            ctx.client_secret.as_deref(),
+            ctx.token_broker_url.as_deref(),
+            &tmp_tokens.refresh_token,
+        );
         Ok(Some(new_access))
     }
 
@@ -6866,5 +6915,105 @@ mod tests {
 
         srv.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_401_refreshes_coalesce_singleflight_and_preserve_context_on_transient_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop_srv = Arc::new(Notify::new());
+        let stop_clone = stop_srv.clone();
+        let token_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let token_hits_srv = token_hits.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = stop_clone.notified() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut sock, _)) = accepted else {
+                    break;
+                };
+                let hits = token_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = req.lines().next().unwrap_or("");
+                    if first.starts_with("POST /token") {
+                        let attempt = hits.fetch_add(1, Ordering::SeqCst);
+                        // Delay slightly so concurrent callers pile up on the singleflight lock.
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        if attempt == 0 {
+                            // First attempt hits transient HTTP 503 -> must preserve oauth_contexts!
+                            let body = r#"{"error":"temporarily_unavailable"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let body = r#"{"access_token":"ya29.coalesced_fresh","expires_in":3600}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    } else if first.starts_with("GET /api/about") {
+                        if req.contains("Bearer ya29.coalesced_fresh") {
+                            let body = r#"{"storageQuota":{"usage":"456"},"user":{"emailAddress":"sync@example.com"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let body = r#"{"error":{"code":401,"message":"Invalid Credentials"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let client = GDriveClient::with_endpoints(GDriveEndpoints {
+            token_url: format!("http://{addr}/token"),
+            drive_api_base: format!("http://{addr}/api"),
+            drive_upload_base: format!("http://{addr}/upload"),
+        })
+        .unwrap();
+
+        client.record_oauth_context("ya29.stale_race", "cid", None, None, "1//refresh-ok");
+
+        // 1) First 401 refresh encounters transient 503 -> returns Api error, NOT Unauthorized,
+        //    and MUST keep oauth_contexts intact for subsequent callers!
+        let err1 = client
+            .try_force_refresh_on_401(false, "ya29.stale_race")
+            .await
+            .unwrap_err();
+        assert!(!matches!(err1, GDriveError::Unauthorized));
+
+        // 2) Two concurrent callers hit 401 on the same stale token: singleflight refreshes ONCE
+        //    and BOTH callers receive the fresh token and succeed!
+        let (r1, r2) = tokio::join!(
+            client.fetch_drive_quota(false, "ya29.stale_race"),
+            client.fetch_drive_quota(false, "ya29.stale_race"),
+        );
+        let (q1, _, _) = r1.expect("first concurrent caller must succeed");
+        let (q2, _, _) = r2.expect("second concurrent caller must reuse coalesced token");
+        assert_eq!(q1.drive_usage_bytes, 456);
+        assert_eq!(q2.drive_usage_bytes, 456);
+        // Total /token hits: 1 (initial transient 503) + 1 (coalesced success) = 2!
+        assert_eq!(token_hits.load(Ordering::SeqCst), 2);
+
+        stop_srv.notify_one();
+        let _ = srv.await;
     }
 }

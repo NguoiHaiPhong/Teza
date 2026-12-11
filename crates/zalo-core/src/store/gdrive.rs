@@ -1768,14 +1768,26 @@ impl MessageStore {
                 ThreadKind::Cloud => "cloud",
             };
             let aad = thread_aad(&t.id);
-            let enc_title = self.cipher.encrypt_str(&aad, &t.title)?;
-            let enc_original_name = self.cipher.encrypt_str(&aad, t.original_name.trim())?;
-            let enc_alias = self.cipher.encrypt_str(&aad, t.alias.trim())?;
+            let clean_alias = t.alias.trim();
+            let clean_orig = t.original_name.trim();
+            let clean_title = t.title.trim();
+            let effective_title = if !clean_alias.is_empty() {
+                clean_alias
+            } else if !clean_title.is_empty() {
+                clean_title
+            } else if !clean_orig.is_empty() {
+                clean_orig
+            } else {
+                t.id.as_str()
+            };
+            let enc_title = self.cipher.encrypt_str(&aad, effective_title)?;
+            let enc_original_name = self.cipher.encrypt_str(&aad, clean_orig)?;
+            let enc_alias = self.cipher.encrypt_str(&aad, clean_alias)?;
             let enc_avatar = self.cipher.encrypt_str(&aad, &t.avatar)?;
             let enc_preview = self.cipher.encrypt_str(&aad, &t.last_preview)?;
-            let title_fallback = (t.title.trim().is_empty() || t.title == t.id) as i64;
-            let orig_empty = t.original_name.trim().is_empty() as i64;
-            let alias_empty = t.alias.trim().is_empty() as i64;
+            let title_fallback = (effective_title.is_empty() || effective_title == t.id) as i64;
+            let orig_empty = clean_orig.is_empty() as i64;
+            let alias_empty = clean_alias.is_empty() as i64;
             let avatar_empty = t.avatar.is_empty() as i64;
             let preview_empty = t.last_preview.is_empty() as i64;
             let last_read_in_ts = normalize_ts_ms(t.last_read_in_ts);
@@ -1787,7 +1799,12 @@ impl MessageStore {
                 INSERT INTO threads (id, title, title_norm, original_name, alias, avatar, kind, last_preview, last_ts, unread_count, is_pinned, is_muted, last_read_in_ts, peer_read_ts, muted_until_ts, is_archived, is_hidden, is_low_priority, ttl_ms)
                 VALUES (?1, ?2, '', ?19, ?20, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?17, ?18, ?23)
                 ON CONFLICT(id) DO UPDATE SET
-                    title = CASE WHEN ?14 = 1 THEN threads.title ELSE excluded.title END,
+                    title = CASE
+                        WHEN ?22 = 0 THEN excluded.title
+                        WHEN ?14 = 1 THEN threads.title
+                        WHEN threads.alias != '' THEN threads.title
+                        ELSE excluded.title
+                    END,
                     title_norm = '',
                     original_name = CASE WHEN ?21 = 1 THEN threads.original_name ELSE excluded.original_name END,
                     alias = CASE WHEN ?22 = 1 THEN threads.alias ELSE excluded.alias END,
@@ -2644,7 +2661,8 @@ impl MessageStore {
                 ON CONFLICT(sha256) DO UPDATE SET
                     cloud_provider = CASE WHEN media_objects.cloud_excluded = 1 THEN media_objects.cloud_provider ELSE COALESCE(media_objects.cloud_provider, excluded.cloud_provider) END,
                     cloud_file_id = CASE WHEN media_objects.cloud_excluded = 1 THEN media_objects.cloud_file_id ELSE COALESCE(media_objects.cloud_file_id, excluded.cloud_file_id) END,
-                    cloud_key_ver = MAX(media_objects.cloud_key_ver, excluded.cloud_key_ver),
+                    cloud_encrypted = CASE WHEN media_objects.cloud_excluded = 1 THEN media_objects.cloud_encrypted ELSE 1 END,
+                    cloud_key_ver = CASE WHEN media_objects.cloud_excluded = 1 THEN media_objects.cloud_key_ver ELSE MAX(media_objects.cloud_key_ver, excluded.cloud_key_ver) END,
                     cloud_synced_ts = CASE WHEN media_objects.cloud_excluded = 1 THEN media_objects.cloud_synced_ts ELSE COALESCE(media_objects.cloud_synced_ts, excluded.cloud_synced_ts) END
                 "#,
                 params![

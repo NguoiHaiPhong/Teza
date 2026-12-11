@@ -1411,14 +1411,12 @@ impl MessageStore {
             };
 
             let mut thumb_candidates: Vec<String> = Vec::new();
-            let evicting_visuals = allowed_buckets
-                .as_ref()
-                .map(|set| set.contains("photo") || set.contains("video"))
-                .unwrap_or(true);
             for c in cands {
                 let bucket = normalize_media_kind_bucket(&c.kind);
                 if bucket == "thumb" {
-                    if evicting_visuals && !thumb_candidates.contains(&c.sha256) {
+                    // Only sweep standalone/orphan thumbs in full-thread cleanup (`kinds == None`);
+                    // in kind-filtered mode, only collect thumbs tied to primaries evicted below.
+                    if allowed_buckets.is_none() && !thumb_candidates.contains(&c.sha256) {
                         thumb_candidates.push(c.sha256);
                     }
                     continue;
@@ -1462,9 +1460,37 @@ impl MessageStore {
                         thumb_candidates.push(tsha);
                     }
                 }
+                // Also collect `kind = 'thumb'` objects linked via `message_media` on messages
+                // whose primary object was actually evicted in this pass.
+                let sibling_thumbs: Vec<String> = {
+                    let mut tstmt = tx.prepare_cached(
+                        "SELECT DISTINCT mm_t.sha256
+                         FROM message_media mm_p
+                         INNER JOIN message_media mm_t
+                           ON mm_t.thread_id = mm_p.thread_id
+                          AND mm_t.msg_id = mm_p.msg_id
+                         INNER JOIN media_objects ot ON ot.sha256 = mm_t.sha256
+                         WHERE mm_p.thread_id = ?1
+                           AND mm_p.sha256 = ?2
+                           AND mm_t.sha256 IS NOT NULL AND mm_t.sha256 != ''
+                           AND mm_t.sha256 != ?2
+                           AND LOWER(ot.kind) = 'thumb'
+                           AND ot.local_state = 1",
+                    )?;
+                    let out = tstmt
+                        .query_map(params![tid, &c.sha256], |r| r.get::<_, String>(0))?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    out
+                };
+                for tsha in sibling_thumbs {
+                    if !thumb_candidates.contains(&tsha) {
+                        thumb_candidates.push(tsha);
+                    }
+                }
             }
 
-            // Evict thumbnails that are no longer referenced by any still-local media object
+            // Evict thumbnails that are unpinned (when `!include_pinned`) and no longer referenced
+            // by any remaining still-local primary object via `thumb_sha256` or `message_media`.
             for tsha in thumb_candidates {
                 let still_used_locally: bool = tx.query_row(
                     "SELECT EXISTS(
@@ -1473,20 +1499,35 @@ impl MessageStore {
                      ) OR EXISTS(
                          SELECT 1 FROM message_media
                          WHERE sha256 = ?1 AND thread_id != ?2 AND thread_id != '__url__'
+                     ) OR EXISTS(
+                         SELECT 1
+                         FROM message_media mm_t
+                         INNER JOIN message_media mm_p
+                           ON mm_p.thread_id = mm_t.thread_id
+                          AND mm_p.msg_id = mm_t.msg_id
+                         INNER JOIN media_objects op ON op.sha256 = mm_p.sha256
+                         WHERE mm_t.sha256 = ?1
+                           AND mm_t.thread_id = ?2
+                           AND mm_p.sha256 != ?1
+                           AND LOWER(op.kind) != 'thumb'
+                           AND op.local_state = 1
                      )",
                     params![&tsha, tid],
                     |r| r.get(0),
                 )?;
                 if !still_used_locally {
-                    let row: Option<(i64, Option<String>)> = tx
+                    let row: Option<(i64, Option<String>, i64)> = tx
                         .query_row(
-                            "SELECT size_bytes, local_rel_path FROM media_objects
+                            "SELECT size_bytes, local_rel_path, pin_count FROM media_objects
                              WHERE sha256 = ?1 AND local_state = 1 LIMIT 1",
                             params![&tsha],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )
                         .optional()?;
-                    if let Some((sz, rel_opt)) = row {
+                    if let Some((sz, rel_opt, pin_count)) = row {
+                        if !include_pinned && pin_count > 0 {
+                            continue;
+                        }
                         tx.execute(
                             "UPDATE media_objects SET local_state = ?2, local_rel_path = NULL WHERE sha256 = ?1",
                             params![&tsha, MEDIA_LOCAL_STATE_MISSING],
@@ -1544,21 +1585,29 @@ impl MessageStore {
 
         let mut res = MediaMessagesEvictResultDto::default();
         let mut paths_to_unlink: Vec<String> = Vec::new();
+        let mut thumb_candidates: Vec<String> = Vec::new();
 
+        type EvictMediaRow = (String, i64, Option<String>, i64, Option<String>);
         for sha in candidate_shas {
-            let row: Option<(i64, Option<String>, i64, Option<String>)> = tx
+            let row: Option<EvictMediaRow> = tx
                 .query_row(
-                    "SELECT size_bytes, local_rel_path, pin_count, thumb_sha256
+                    "SELECT kind, size_bytes, local_rel_path, pin_count, thumb_sha256
                      FROM media_objects
                      WHERE sha256 = ?1 AND local_state = 1
                      LIMIT 1",
                     params![&sha],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            let Some((sz, rel_opt, pin_count, thumb_opt)) = row else {
+            let Some((kind, sz, rel_opt, pin_count, thumb_opt)) = row else {
                 continue;
             };
+            if normalize_media_kind_bucket(&kind) == "thumb" {
+                if !thumb_candidates.contains(&sha) {
+                    thumb_candidates.push(sha);
+                }
+                continue;
+            }
             if !include_pinned && pin_count > 0 {
                 res.skipped_pinned += 1;
                 continue;
@@ -1593,37 +1642,102 @@ impl MessageStore {
             res.removed_objects += 1;
 
             if let Some(tsha) = thumb_opt.filter(|s| !s.trim().is_empty()) {
-                let thumb_used: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM media_objects WHERE thumb_sha256 = ?1 AND local_state = 1)",
-                    params![&tsha],
-                    |r| r.get(0),
-                )?;
-                if !thumb_used {
-                    if let Some((tsz, trel_opt)) = tx
-                        .query_row(
-                            "SELECT size_bytes, local_rel_path FROM media_objects WHERE sha256 = ?1 AND local_state = 1 LIMIT 1",
-                            params![&tsha],
-                            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
-                        )
-                        .optional()?
-                    {
-                        tx.execute(
-                            "UPDATE media_objects SET local_state = ?2, local_rel_path = NULL WHERE sha256 = ?1",
-                            params![&tsha, MEDIA_LOCAL_STATE_MISSING],
-                        )?;
-                        if let Some(trel) = trel_opt.filter(|s| !s.trim().is_empty()) {
-                            if !paths_to_unlink.contains(&trel) {
-                                paths_to_unlink.push(trel);
-                            }
-                        }
-                        res.freed_bytes = res.freed_bytes.saturating_add(tsz.max(0) as u64);
-                    }
+                if !thumb_candidates.contains(&tsha) {
+                    thumb_candidates.push(tsha);
                 }
             }
         }
 
+        // Evict deferred thumbnails only if unpinned (when `!include_pinned`), unreferenced by any
+        // remaining local primary object via `thumb_sha256` or `message_media`, and unreferenced by
+        // any unselected message in `message_media`.
+        for tsha in thumb_candidates {
+            let row: Option<(i64, Option<String>, i64)> = tx
+                .query_row(
+                    "SELECT size_bytes, local_rel_path, pin_count FROM media_objects
+                     WHERE sha256 = ?1 AND local_state = 1 LIMIT 1",
+                    params![&tsha],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((tsz, trel_opt, tpin_count)) = row else {
+                continue;
+            };
+            if !include_pinned && tpin_count > 0 {
+                continue;
+            }
+            let thumb_used_by_obj: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media_objects WHERE thumb_sha256 = ?1 AND local_state = 1)",
+                params![&tsha],
+                |r| r.get(0),
+            )?;
+            if thumb_used_by_obj {
+                continue;
+            }
+            let trefs: Vec<(String, String)> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT DISTINCT thread_id, msg_id FROM message_media
+                     WHERE sha256 = ?1 AND thread_id != '__url__'",
+                )?;
+                let out = stmt
+                    .query_map(params![&tsha], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                out
+            };
+            if trefs.iter().any(|pair| !selected.contains(pair)) {
+                continue;
+            }
+            let mut still_paired_with_local_primary = false;
+            for (tid, mid) in &trefs {
+                let has_local_primary: bool = tx.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1
+                         FROM message_media mm
+                         INNER JOIN media_objects o ON o.sha256 = mm.sha256
+                         WHERE mm.thread_id = ?1
+                           AND mm.msg_id = ?2
+                           AND mm.sha256 != ?3
+                           AND LOWER(o.kind) != 'thumb'
+                           AND o.local_state = 1
+                     )",
+                    params![tid, mid, &tsha],
+                    |r| r.get(0),
+                )?;
+                if has_local_primary {
+                    still_paired_with_local_primary = true;
+                    break;
+                }
+            }
+            if still_paired_with_local_primary {
+                continue;
+            }
+            tx.execute(
+                "UPDATE media_objects SET local_state = ?2, local_rel_path = NULL WHERE sha256 = ?1",
+                params![&tsha, MEDIA_LOCAL_STATE_MISSING],
+            )?;
+            if let Some(trel) = trel_opt.filter(|s| !s.trim().is_empty()) {
+                if !paths_to_unlink.contains(&trel) {
+                    paths_to_unlink.push(trel);
+                }
+            }
+            res.freed_bytes = res.freed_bytes.saturating_add(tsz.max(0) as u64);
+        }
+
         tx.commit()?;
         Ok((res, paths_to_unlink))
+    }
+
+    /// Reset all local disk media cache pointers (`local_state = 0, local_rel_path = NULL`) when
+    /// switching local vault encryption keys / locations while preserving cloud backup pointers
+    /// (`cloud_file_id`, `cloud_encrypted`), `media_url_map`, and `message_media`.
+    pub fn reset_all_local_media_state_for_vault_switch(&self) -> Result<usize> {
+        let updated = self.conn.execute(
+            "UPDATE media_objects
+             SET local_state = 0, local_rel_path = NULL
+             WHERE local_state != 0 OR local_rel_path IS NOT NULL",
+            [],
+        )?;
+        Ok(updated)
     }
 
     pub(super) fn query_media_hub_with_conn(

@@ -28,6 +28,7 @@ const ALLOWED_MANIFEST_PERMISSIONS: &[&str] = &[
     "composer:insert",
     "ui:toast",
     "ui:export_csv",
+    "ui:export_xlsx",
     "thread:context",
     "group:info",
     "group:db",
@@ -204,6 +205,9 @@ pub fn validate_safe_identifier(value: &str, field_name: &str) -> Result<()> {
     }
     if value == "." || value == ".." || value.contains("..") {
         bail!("{field_name} must not contain '..'");
+    }
+    if field_name == "group_id" && value.contains(':') {
+        bail!("{field_name} must not contain ':'");
     }
     if !value.bytes().all(|b| {
         b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@')
@@ -702,6 +706,9 @@ pub fn group_package_path(
     version: &str,
 ) -> Result<PathBuf> {
     validate_safe_identifier(group_id, "group_id")?;
+    if group_id.contains(':') {
+        bail!("group_id must not contain ':'");
+    }
     validate_app_id(app_id)?;
     validate_version(version)?;
     Ok(packages_dir
@@ -894,4 +901,44 @@ pub fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out.extend_from_slice(&0u16.to_le_bytes());
 
     out
+}
+
+#[cfg(test)]
+mod package_tests {
+    use super::*;
+
+    #[test]
+    fn manifest_allows_ui_export_xlsx_permission() {
+        let manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "id": "vn.teza.xlsx-export-app",
+            "name": "XLSX Export App",
+            "version": "1.0.0",
+            "scope": "group",
+            "entry": "index.html",
+            "permissions": ["theme:read", "ui:export_csv", "ui:export_xlsx", "group:db"]
+        })
+        .to_string();
+        let pkg = build_stored_zip(&[
+            ("manifest.json", manifest.as_bytes()),
+            ("index.html", b"<!doctype html><html><body>OK</body></html>"),
+        ]);
+        let verified = inspect_teza_app_archive(&pkg, 1024 * 1024)
+            .expect("ui:export_xlsx must be allowed in teza-hub manifest permissions");
+        assert!(verified
+            .manifest
+            .permissions
+            .contains(&"ui:export_xlsx".to_string()));
+    }
+
+    #[test]
+    fn group_id_rejects_colon_for_windows_path_and_ads_safety() {
+        assert!(validate_safe_identifier("g_12345", "group_id").is_ok());
+        assert!(validate_safe_identifier("group:123", "group_id").is_err());
+        assert!(validate_safe_identifier("g1:$DATA", "group_id").is_err());
+
+        let base = Path::new("packages");
+        assert!(group_package_path(base, "g_12345", "vn.teza.demo", "1.0.0").is_ok());
+        assert!(group_package_path(base, "group:123", "vn.teza.demo", "1.0.0").is_err());
+    }
 }

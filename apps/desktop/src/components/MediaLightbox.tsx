@@ -196,6 +196,7 @@ export function MediaLightbox({
   }, [hasNext, activeIndex, onIndexChange]);
 
   useEffect(() => {
+    videoRef.current = null;
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setDragging(false);
@@ -204,6 +205,9 @@ export function MediaLightbox({
     setRotation(0);
     setCopied(false);
     setContextMenu(null);
+    return () => {
+      videoRef.current = null;
+    };
   }, [activeIndex, current?.url]);
 
   useEffect(() => {
@@ -340,7 +344,7 @@ export function MediaLightbox({
     isRemoteMediaUrl(normalizedUrl) ||
     isDataImageUrl(normalizedUrl) ||
     isDataUrl(normalizedUrl) ||
-    isBlobUrl(normalizedUrl);
+    (!isVideoItem && isBlobUrl(normalizedUrl));
   const canCopyImage =
     !isVideoItem &&
     (isRemoteMediaUrl(normalizedUrl) ||
@@ -360,6 +364,7 @@ export function MediaLightbox({
 
   const handleSaveAs = async () => {
     if (!canExport || saving) return;
+    if (isVideoItem && isBlobUrl(normalizedUrl)) return;
     setSaving(true);
     try {
       const targetUrl =
@@ -384,7 +389,7 @@ export function MediaLightbox({
 
   const handleFloatVideoPip = () => {
     if (!isVideoItem || !onOpenVideoPip) return;
-    const videoEl = videoRef.current;
+    const videoEl = videoRef.current?.isConnected ? videoRef.current : null;
     const currentTime = videoEl?.currentTime ?? current.initialTime ?? 0;
     const autoPlay = videoEl ? !videoEl.paused : true;
     if (videoEl && !videoEl.paused) {

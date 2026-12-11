@@ -105,26 +105,42 @@ export function MiniAppStoreView({
   const [srcFormError, setSrcFormError] = useState<string | null>(null);
   const [savingSources, setSavingSources] = useState(false);
 
+  const mountedRef = useRef(true);
+  const fetchSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const fetchCatalog = useCallback(
     async (sourceFilter?: string) => {
+      const seq = ++fetchSeqRef.current;
       setLoading(true);
       setLoadError(null);
       try {
         const effSource = sourceFilter && sourceFilter !== "all" ? sourceFilter : null;
         const data = await bridge.miniappStoreFetchCatalog(effSource);
+        if (!mountedRef.current || seq !== fetchSeqRef.current) return;
         setCatalog(data);
         setSources(data.sources);
         onCatalogCountChange?.(data.items.length);
       } catch (err) {
+        if (!mountedRef.current || seq !== fetchSeqRef.current) return;
         setLoadError(err instanceof Error ? err.message : String(err));
         try {
           const fallbackSources = await bridge.miniappStoreListSources();
+          if (!mountedRef.current || seq !== fetchSeqRef.current) return;
           setSources(fallbackSources);
         } catch {
           // ignore secondary error
         }
       } finally {
-        setLoading(false);
+        if (mountedRef.current && seq === fetchSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [onCatalogCountChange],
@@ -243,20 +259,30 @@ export function MiniAppStoreView({
     setSrcFormError(null);
     try {
       const saved = await bridge.miniappStoreSaveSources(nextList);
+      if (!mountedRef.current) return false;
       setSources(saved);
-      if (
+      const nextSourceId =
         selectedSourceId !== "all" &&
         !saved.some((s) => s.id === selectedSourceId && s.enabled)
-      ) {
-        setSelectedSourceId("all");
+          ? "all"
+          : selectedSourceId;
+      if (nextSourceId !== selectedSourceId) {
+        // Let the `selectedSourceId` effect perform a single fetch for `"all"`
+        // instead of double-fetching with the stale removed/disabled source ID.
+        setSelectedSourceId(nextSourceId);
+      } else {
+        await fetchCatalog(nextSourceId);
       }
-      await fetchCatalog(selectedSourceId === "all" ? undefined : selectedSourceId);
       return true;
     } catch (err) {
-      setSrcFormError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current) {
+        setSrcFormError(err instanceof Error ? err.message : String(err));
+      }
       return false;
     } finally {
-      setSavingSources(false);
+      if (mountedRef.current) {
+        setSavingSources(false);
+      }
     }
   };
 

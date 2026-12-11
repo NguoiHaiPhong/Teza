@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::chat::parser::clean_group_id;
+use crate::chat::parser::{clean_group_id, normalize_ts_ms};
 use crate::media_vault::{mime_from_extension_safe, sniff_mime_from_bytes, MediaVault};
 use crate::store::MessageStore;
 
@@ -38,6 +38,9 @@ const MAX_SCAN_DEPTH: usize = 6;
 /// Messages older than 14 days are treated as expired on Zalo CDN when relinked from local disk
 /// so automatic LRU cache eviction never silently deletes irreplaceable local history.
 const ZALO_CDN_LIKELY_EXPIRED_AGE_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+/// Maximum `|file_mtime_ms - msg_ts|` window allowed for Tier 3 unique-basename document matching
+/// when neither size nor MD5 nor thread-folder hint is available.
+const TIER3_MTIME_PROXIMITY_MS: i64 = 14 * 86_400_000;
 
 /// Extensions explicitly excluded from local media relinking (databases, keys, configs, logs).
 const EXCLUDED_EXTENSIONS: &[&str] = &[
@@ -117,6 +120,7 @@ pub struct MediaRelinkCandidate {
 struct IndexedLocalFile {
     path: PathBuf,
     size: u64,
+    mtime_ms: i64,
     lower_name: String,
     lower_stem: String,
     parent_hint: String,
@@ -239,6 +243,12 @@ impl LocalMediaIndex {
             if size == 0 || size > MAX_RELINK_FILE_BYTES {
                 continue;
             }
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+                .unwrap_or(0);
             let canon_key = path.to_string_lossy().to_ascii_lowercase();
             if !seen_paths.insert(canon_key) {
                 continue;
@@ -309,6 +319,7 @@ impl LocalMediaIndex {
             self.files.push(IndexedLocalFile {
                 path,
                 size,
+                mtime_ms,
                 lower_name: lower_name.clone(),
                 lower_stem: lower_stem.clone(),
                 parent_hint,
@@ -614,9 +625,34 @@ impl LocalMediaIndex {
                             }
                         }
                     }
-                    // Safe unique filename match for user documents (`BaoCao_Q3_2024.xlsx`)
-                    if compat.len() == 1 && lower_att.len() >= 6 {
-                        return Some(self.files[compat[0]].path.clone());
+                    // Safe unique filename match for user documents (`BaoCao_Q3_2024.xlsx`):
+                    // ONLY when neither size nor MD5 was requested (a failed size/MD5 check must
+                    // never fall through to basename-only matching), and corroborated by either
+                    // a thread-folder hint match OR mtime proximity (<= 14 days) so common
+                    // filenames (`report.pdf`, `invoice.xlsx`) are never cross-linked across chats.
+                    if expected_size.is_none()
+                        && expected_md5.is_none()
+                        && compat.len() == 1
+                        && lower_att.len() >= 6
+                    {
+                        let f = &self.files[compat[0]];
+                        let thread_matches = !clean_tid.is_empty()
+                            && (f.thread_hint == clean_tid
+                                || f.thread_hint == group_folder_hint
+                                || f.parent_hint == clean_tid
+                                || f.parent_hint == group_folder_hint);
+                        let msg_ts = if cand.ts > 0 {
+                            normalize_ts_ms(cand.ts)
+                        } else {
+                            0
+                        };
+                        let mtime_close = msg_ts > 0
+                            && f.mtime_ms > 0
+                            && f.mtime_ms.saturating_sub(msg_ts).saturating_abs()
+                                <= TIER3_MTIME_PROXIMITY_MS;
+                        if thread_matches || mtime_close {
+                            return Some(f.path.clone());
+                        }
                     }
                 }
             }
@@ -1718,7 +1754,8 @@ mod tests {
             "image/png"
         );
 
-        // 9. Document in Zalo Received Files matched by unique attachment filename
+        // 9. Document in Zalo Received Files matched by unique attachment filename + mtime proximity
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let doc_cand = MediaRelinkCandidate {
             thread_id: "1001".to_string(),
             msg_id: "888111222".to_string(),
@@ -1727,9 +1764,48 @@ mod tests {
             attachment_url: "https://f61-zpg-r.zdn.vn/dl/expired_token".to_string(),
             attachment_name: Some("BaoCao_Q4_2024.xlsx".to_string()),
             thumb_url: None,
-            ts: 0,
+            ts: now_ms,
         };
-        assert_eq!(idx.find_match(&doc_cand, None, None), Some(doc_path));
+        assert_eq!(idx.find_match(&doc_cand, None, None), Some(doc_path.clone()));
+
+        // 10. Tier 3 rejects unique basename without size/md5 when ts is stale (>14d) or missing (0)
+        //     and there is no matching thread-folder hint, preventing cross-chat mislinking.
+        let stale_doc_cand = MediaRelinkCandidate {
+            ts: now_ms - (30 * 86_400_000),
+            ..doc_cand.clone()
+        };
+        assert_eq!(idx.find_match(&stale_doc_cand, None, None), None);
+        let zero_ts_doc_cand = MediaRelinkCandidate {
+            ts: 0,
+            ..doc_cand.clone()
+        };
+        assert_eq!(idx.find_match(&zero_ts_doc_cand, None, None), None);
+        // If expected_size is provided and does NOT match, Tier 3 must not fall through to basename.
+        assert_eq!(idx.find_match(&doc_cand, Some(999_999), None), None);
+
+        // 11. Tier 3 still matches a file under a matching thread-folder hint even when ts is stale.
+        let thread_doc_dir = tmp.join("ZaloDownloads").join("file").join("2002001");
+        fs::create_dir_all(&thread_doc_dir).unwrap();
+        let thread_doc_path = thread_doc_dir.join("HopDong_2024.pdf");
+        fs::write(&thread_doc_path, b"%PDF-1.4 sample thread doc").unwrap();
+        let mut idx2 = LocalMediaIndex::build(std::slice::from_ref(&tmp));
+        let thread_doc_cand = MediaRelinkCandidate {
+            thread_id: "2002001".to_string(),
+            msg_id: "888111333".to_string(),
+            cli_msg_id: None,
+            msg_type: "share.file".to_string(),
+            attachment_url: "https://f61-zpg-r.zdn.vn/dl/expired_token_2".to_string(),
+            attachment_name: Some("HopDong_2024.pdf".to_string()),
+            thumb_url: None,
+            ts: now_ms - (90 * 86_400_000),
+        };
+        assert_eq!(idx2.find_match(&thread_doc_cand, None, None), Some(thread_doc_path));
+        // Wrong thread with stale ts must NOT match thread 2002001's document!
+        let wrong_thread_doc_cand = MediaRelinkCandidate {
+            thread_id: "9999001".to_string(),
+            ..thread_doc_cand
+        };
+        assert_eq!(idx2.find_match(&wrong_thread_doc_cand, None, None), None);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -195,18 +195,19 @@ export function XmlTableCard({
     onSaveFile?.(url, fileName || "table.xml", { threadId, msgId });
   };
 
+  const isFiltered = searchQuery.trim().length > 0;
   const filteredModalRows = useMemo(() => {
     if (!table) return [];
     const q = searchQuery.trim().toLowerCase();
-    const capped = table.rows.slice(0, MODAL_MAX_RENDER_ROWS);
     if (!q) {
-      return capped.map((row, idx) => ({ row, idx }));
+      return table.rows.slice(0, MODAL_MAX_RENDER_ROWS).map((row, idx) => ({ row, idx }));
     }
     const out: Array<{ row: TableCell[]; idx: number }> = [];
-    for (let i = 0; i < capped.length; i++) {
-      const row = capped[i];
+    for (let i = 0; i < table.rows.length; i++) {
+      const row = table.rows[i];
       if (i === 0 || row.some((c) => c.text.toLowerCase().includes(q))) {
         out.push({ row, idx: i });
+        if (out.length >= MODAL_MAX_RENDER_ROWS) break;
       }
     }
     return out;
@@ -588,7 +589,7 @@ export function XmlTableCard({
                                 <Tag
                                   key={cIdx}
                                   colSpan={cell.colSpan}
-                                  rowSpan={cell.rowSpan}
+                                  rowSpan={isFiltered ? undefined : cell.rowSpan}
                                   className="cursor-text border px-2.5 py-1.5 align-middle whitespace-pre-wrap break-words"
                                   style={getCellInlineStyle(cell, isFirstHeader)}
                                 >

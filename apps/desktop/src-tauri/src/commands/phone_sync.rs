@@ -77,7 +77,10 @@ fn next_sync2_req_id() -> String {
 }
 
 fn short_sync_id(sync_id: &str) -> &str {
-    let end = sync_id.len().min(8);
+    let mut end = sync_id.len().min(8);
+    while end > 0 && !sync_id.is_char_boundary(end) {
+        end -= 1;
+    }
     &sync_id[..end]
 }
 
@@ -203,6 +206,37 @@ fn filter_remaining_partitions(
         }
     }
     (remaining, already_done)
+}
+
+struct ReconciledResumePartitions {
+    pending: Vec<(String, String)>,
+    already_done: usize,
+    completed_set: HashSet<String>,
+    completed_vec: Vec<String>,
+}
+
+fn reconcile_resume_partitions(
+    partition_items: &[(String, String)],
+    checkpoint_completed: &[String],
+) -> ReconciledResumePartitions {
+    let partition_keys: HashSet<&str> = partition_items
+        .iter()
+        .map(|(part, _)| part.as_str())
+        .collect();
+    let mut completed_set: HashSet<String> = HashSet::new();
+    let mut completed_vec: Vec<String> = Vec::new();
+    for p in checkpoint_completed {
+        if partition_keys.contains(p.as_str()) && completed_set.insert(p.clone()) {
+            completed_vec.push(p.clone());
+        }
+    }
+    let (pending, already_done) = filter_remaining_partitions(partition_items, &completed_set);
+    ReconciledResumePartitions {
+        pending,
+        already_done,
+        completed_set,
+        completed_vec,
+    }
 }
 
 async fn load_valid_checkpoint_from_store(
@@ -1525,18 +1559,19 @@ async fn execute_phone_sync_v2(
         let t_phase2_start = tokio::time::Instant::now();
 
         let total_convs_for_run = partition_items.len();
-        let mut initial_completed_set: HashSet<String> = HashSet::new();
-        let mut initial_completed_vec: Vec<String> = Vec::new();
-        let (pending_partitions, already_done_convs) = if let Some(ref cp) = resume_checkpoint {
-            for p in &cp.completed_partitions {
-                if initial_completed_set.insert(p.clone()) {
-                    initial_completed_vec.push(p.clone());
-                }
-            }
-            filter_remaining_partitions(&partition_items, &initial_completed_set)
-        } else {
-            (partition_items, 0usize)
-        };
+        let (pending_partitions, already_done_convs, initial_completed_set, initial_completed_vec) =
+            if let Some(ref cp) = resume_checkpoint {
+                let reconciled =
+                    reconcile_resume_partitions(&partition_items, &cp.completed_partitions);
+                (
+                    reconciled.pending,
+                    reconciled.already_done,
+                    reconciled.completed_set,
+                    reconciled.completed_vec,
+                )
+            } else {
+                (partition_items, 0usize, HashSet::new(), Vec::new())
+            };
 
         update_and_emit_status(&app, &rt, |st| {
             st.conversations_total = total_convs_for_run;
@@ -2485,5 +2520,45 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
+    }
+
+    #[test]
+    fn short_sync_id_truncates_utf8_at_char_boundary() {
+        assert_eq!(short_sync_id(""), "");
+        assert_eq!(short_sync_id("abc"), "abc");
+        assert_eq!(short_sync_id("1234567890"), "12345678");
+        // Byte 8 falls in the middle of multi-byte Vietnamese character `ệ` (3 bytes).
+        assert_eq!(short_sync_id("1234567ệ_extra"), "1234567");
+        let vi = short_sync_id("tiếng_việt_sync");
+        assert!(vi.len() <= 8);
+        assert!(vi.is_char_boundary(vi.len()));
+    }
+
+    #[test]
+    fn reconcile_resume_partitions_drops_obsolete_deleted_checkpoint_keys() {
+        // Current Phase 1 returned 4 partitions, while previous checkpoint had 4 completed
+        // partitions of which 3 were deleted on phone before resuming.
+        let current = vec![
+            ("oneone/100".to_string(), "u100".to_string()),
+            ("oneone/200".to_string(), "u200".to_string()),
+            ("group/300".to_string(), "g300".to_string()),
+            ("group/400".to_string(), "g400".to_string()),
+        ];
+        let checkpoint_completed = vec![
+            "oneone/deleted_1".to_string(),
+            "oneone/deleted_2".to_string(),
+            "group/deleted_3".to_string(),
+            "oneone/100".to_string(),
+            "oneone/100".to_string(), // duplicate must be deduplicated
+        ];
+        let reconciled = reconcile_resume_partitions(&current, &checkpoint_completed);
+        assert_eq!(reconciled.already_done, 1);
+        assert_eq!(reconciled.completed_vec, vec!["oneone/100".to_string()]);
+        assert_eq!(reconciled.completed_set.len(), 1);
+        assert_eq!(reconciled.pending.len(), 3);
+        assert!(
+            reconciled.completed_vec.len() < current.len(),
+            "pruned completed_vec must stay strictly below total_convs_for_run while pending slices remain"
+        );
     }
 }

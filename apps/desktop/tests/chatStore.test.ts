@@ -216,3 +216,58 @@ test("chatStore thread_patch updates and clears alias while preserving original_
   assert.equal(store.getThreadById("u-minh")?.alias, "");
   assert.equal(store.getThreadById("u-minh")?.original_name, "Trần Minh");
 });
+
+test("chatStore applyCoreDelta handles message_recalled and message_deleted for messages upserted in the same envelope", () => {
+  const store = createChatStore();
+  store.setThreads([makeThread({ id: "t1", title: "An", last_ts: 1000 })]);
+  store.setSelectedId("t1");
+  store.setMessages([
+    makeMsg({ msg_id: "m1", thread_id: "t1", ts: 1000, text: "Existing" }),
+  ]);
+
+  // Same envelope inserts m2 and recalls m2 (without op.message), and inserts m3 then deletes m3
+  const r1 = store.applyCoreDelta({
+    epoch: 1,
+    seq: 1,
+    ops: [
+      {
+        op: "message_upsert",
+        thread_id: "t1",
+        message: makeMsg({ msg_id: "m2", thread_id: "t1", ts: 2000, text: "New then recalled" }),
+      },
+      { op: "message_recalled", thread_id: "t1", msg_id: "m2" },
+      {
+        op: "message_upsert",
+        thread_id: "t1",
+        message: makeMsg({ msg_id: "m3", thread_id: "t1", ts: 3000, text: "New then deleted" }),
+      },
+      { op: "message_deleted", thread_id: "t1", msg_id: "m3" },
+    ],
+  });
+
+  assert.equal(r1.accepted, true);
+  assert.equal(r1.activeMessagesTouched, true);
+  assert.deepEqual(
+    store.getMessages().map((m) => m.msg_id),
+    ["m1", "m2"],
+  );
+  assert.equal(store.getMessageById("m2")?.is_recalled, true);
+  assert.equal(store.getMessageById("m3"), null);
+
+  // Same envelope deletes existing m1 then receives a stale recall for m1 (must stay deleted)
+  const r2 = store.applyCoreDelta({
+    epoch: 1,
+    seq: 2,
+    ops: [
+      { op: "message_deleted", thread_id: "t1", msg_id: "m1" },
+      { op: "message_recalled", thread_id: "t1", msg_id: "m1" },
+    ],
+  });
+
+  assert.equal(r2.accepted, true);
+  assert.deepEqual(
+    store.getMessages().map((m) => m.msg_id),
+    ["m2"],
+  );
+  assert.equal(store.getMessageById("m1"), null);
+});

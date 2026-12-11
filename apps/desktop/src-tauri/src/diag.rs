@@ -64,7 +64,11 @@ mod inner {
                 .next()
                 .map(|seg| {
                     if seg.len() > 24 {
-                        format!("...{}", &seg[seg.len() - 24..])
+                        let mut start = seg.len() - 24;
+                        while start < seg.len() && !seg.is_char_boundary(start) {
+                            start += 1;
+                        }
+                        format!("...{}", &seg[start..])
                     } else {
                         seg.to_string()
                     }
@@ -136,8 +140,8 @@ mod inner {
                     }
                 }
                 if key_hint.is_some_and(|k| SAFE_TECH_KEYS.contains(&k)) {
-                    let safe = if t.len() > 48 { &t[..48] } else { t };
-                    Value::String(safe.to_string())
+                    let safe: String = t.chars().take(48).collect();
+                    Value::String(safe)
                 } else {
                     Value::String(format!("<str:{}>", s.len()))
                 }
@@ -196,3 +200,38 @@ mod inner {
 }
 
 pub(crate) use inner::{enabled, log_line, redact_json_structure, sanitize_url_for_diag};
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn redact_json_structure_truncates_multibyte_utf8_safely() {
+        // Construct strings whose 48th byte falls inside a 3-byte Vietnamese UTF-8 codepoint (`ệ`).
+        let boundary_str = format!("{}ệ_hậu_tố_tiếng_việt_rất_dài", "a".repeat(47));
+        let long_vi = "Đồng bộ hội thoại tiếng Việt siêu dài vượt quá bốn mươi tám ký tự và byte";
+        let payload = json!({
+            "msgType": boundary_str,
+            "source": long_vi,
+            "content": "Tin nhắn riêng tư cần ẩn",
+        });
+
+        let out = redact_json_structure(&payload);
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid redacted json");
+        let msg_type = parsed["msgType"].as_str().expect("msgType string");
+        let source = parsed["source"].as_str().expect("source string");
+        assert_eq!(msg_type.chars().count(), 48);
+        assert!(msg_type.ends_with('ệ'));
+        assert_eq!(source.chars().count(), 48);
+        assert!(parsed["content"].as_str().unwrap().starts_with("<str:"));
+    }
+
+    #[test]
+    fn sanitize_url_for_diag_handles_multibyte_utf8_path_segments() {
+        let out = sanitize_url_for_diag("https://cdn.example.com/files/báo_cáo_tài_chính_quý_4_2026.xlsx?token=secret");
+        assert!(out.starts_with("https://cdn.example.com/.../"));
+        assert!(out.ends_with("?<q>"));
+        assert!(!out.contains("secret"));
+    }
+}

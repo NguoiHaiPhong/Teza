@@ -6300,6 +6300,7 @@ async fn terminate_acp_slot(slot: &Arc<AcpSessionSlot>) {
 ///   instantaneously without waiting for the streaming reader mutex.
 pub struct ZeroClawAcpManager {
     sessions: AsyncMutex<HashMap<String, Arc<AcpSessionSlot>>>,
+    shutdown_epoch: AtomicU64,
 }
 
 impl Default for ZeroClawAcpManager {
@@ -6318,6 +6319,7 @@ impl ZeroClawAcpManager {
     pub fn new() -> Self {
         Self {
             sessions: AsyncMutex::new(HashMap::new()),
+            shutdown_epoch: AtomicU64::new(0),
         }
     }
 
@@ -6693,46 +6695,59 @@ impl ZeroClawAcpManager {
 
             let (slot, reused) = match reusable {
                 Some(pair) => pair,
-                None => match self
-                    .spawn_session_slot(
-                        &resolved,
-                        cfg,
-                        data_dir,
-                        &slug,
-                        &effective_model,
-                        &fingerprint,
-                        mcp_bridge,
-                        cancel,
-                    )
-                    .await
-                {
-                    Ok(new_slot) => {
-                        let replaced = {
-                            let mut guard = self.sessions.lock().await;
-                            guard.insert(slug.clone(), Arc::clone(&new_slot))
-                        };
-                        if let Some(old_slot) = replaced {
-                            terminate_acp_slot(&old_slot).await;
-                        }
-                        (new_slot, false)
-                    }
-                    Err(AcpSpawnFailure::Cancelled) => bail!("Đã dừng tạo phản hồi."),
-                    Err(AcpSpawnFailure::Unavailable) => {
-                        return call_zeroclaw_cli_stream(
+                None => {
+                    let epoch = self.shutdown_epoch.load(Ordering::SeqCst);
+                    match self
+                        .spawn_session_slot(
+                            &resolved,
                             cfg,
-                            Some(data_dir),
-                            session_id,
-                            AiOperation::Chat,
-                            system_prompt,
-                            history,
-                            user_prompt,
-                            Some(cancel),
+                            data_dir,
+                            &slug,
+                            &effective_model,
+                            &fingerprint,
                             mcp_bridge,
-                            |d| on_event(AiStreamEvent::Delta { text: d.to_string() }),
+                            cancel,
                         )
-                        .await;
+                        .await
+                    {
+                        Ok(new_slot) => {
+                            let insert_res = {
+                                let mut guard = self.sessions.lock().await;
+                                if cancel.is_cancelled()
+                                    || self.shutdown_epoch.load(Ordering::SeqCst) != epoch
+                                {
+                                    None
+                                } else {
+                                    Some(guard.insert(slug.clone(), Arc::clone(&new_slot)))
+                                }
+                            };
+                            let Some(replaced) = insert_res else {
+                                terminate_acp_slot(&new_slot).await;
+                                bail!("Đã dừng tạo phản hồi.");
+                            };
+                            if let Some(old_slot) = replaced {
+                                terminate_acp_slot(&old_slot).await;
+                            }
+                            (new_slot, false)
+                        }
+                        Err(AcpSpawnFailure::Cancelled) => bail!("Đã dừng tạo phản hồi."),
+                        Err(AcpSpawnFailure::Unavailable) => {
+                            return call_zeroclaw_cli_stream(
+                                cfg,
+                                Some(data_dir),
+                                session_id,
+                                AiOperation::Chat,
+                                system_prompt,
+                                history,
+                                user_prompt,
+                                Some(cancel),
+                                mcp_bridge,
+                                |d| on_event(AiStreamEvent::Delta { text: d.to_string() }),
+                            )
+                            .await;
+                        }
                     }
-                },
+                }
             };
 
             let mut state = tokio::select! {
@@ -7086,6 +7101,7 @@ impl ZeroClawAcpManager {
     pub async fn shutdown_all(&self) {
         let slots: Vec<Arc<AcpSessionSlot>> = {
             let mut guard = self.sessions.lock().await;
+            self.shutdown_epoch.fetch_add(1, Ordering::SeqCst);
             guard.drain().map(|(_, slot)| slot).collect()
         };
         for slot in slots {

@@ -111,6 +111,7 @@ import {
   buildTezaLocalAttachmentUrl,
   classifyDrawerFileAction,
   fetchCachedMediaDataUrl,
+  invalidateCachedMediaUrl,
   isDataImageUrl,
   isDataUrl,
   normalizeMediaRequestUrl,
@@ -804,6 +805,7 @@ export default function App() {
     lastId: null,
     loading: false,
   });
+  const [serverMediaStoreRefreshTick, setServerMediaStoreRefreshTick] = useState(0);
   const [typingByThread, setTypingByThread] = useState<
     Record<string, Array<{ senderId: string; ts: number }>>
   >({});
@@ -1260,6 +1262,7 @@ export default function App() {
   const buzzToastTimerRef = useRef<number | null>(null);
   const jumpHighlightTimerRef = useRef<number | null>(null);
   const jumpRetryTimerRef = useRef<number | null>(null);
+  const jumpSeqRef = useRef<number>(0);
   const sidebarDragCleanupRef = useRef<(() => void) | null>(null);
   const activeThreadRootIdRef = useRef<string | null>(activeThreadRootId);
   const inChatSearchInputRef = useRef<HTMLInputElement | null>(null);
@@ -1274,7 +1277,7 @@ export default function App() {
   const savedThreadScrollRef = useRef<
     Map<string, { atBottom: boolean; distFromBottom: number }>
   >(new Map());
-  const pendingJumpRef = useRef<{ threadId: string; msgId: string; ts: number } | null>(null);
+  const pendingJumpRef = useRef<{ threadId: string; msgId: string; ts?: number } | null>(null);
   const bootedRef = useRef(false);
   const bootstrappedAuthRef = useRef(false);
   const bootstrappedMoreThreadsRef = useRef(false);
@@ -6089,14 +6092,21 @@ export default function App() {
             const dataUrl = isDataUrl(mediaUrl)
               ? mediaUrl
               : await fetchCachedMediaDataUrl(mediaUrl);
+            if (selectedIdRef.current !== targetTid) return;
             const res = await fetch(dataUrl);
+            if (selectedIdRef.current !== targetTid) return;
             const blob = await res.blob();
+            if (selectedIdRef.current !== targetTid) return;
             const mime = blob.type && blob.type.startsWith("image/") ? blob.type : "image/jpeg";
             const ext = extFromMime(mime) || "jpg";
             const safeBase =
               item.keyword.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32) || "quick_message";
             const file = new File([blob], `qm_${safeBase}.${ext}`, { type: mime });
             const previewUrl = URL.createObjectURL(file);
+            if (selectedIdRef.current !== targetTid) {
+              URL.revokeObjectURL(previewUrl);
+              return;
+            }
             addPendingAttachments([
               {
                 id: `qm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -6109,6 +6119,7 @@ export default function App() {
               },
             ]);
           } catch (err) {
+            if (selectedIdRef.current !== targetTid) return;
             showError(err);
           }
         })();
@@ -6691,6 +6702,11 @@ export default function App() {
 
   const jumpToMsg = useCallback(
     async (msgId: string) => {
+      const seq = ++jumpSeqRef.current;
+      if (jumpRetryTimerRef.current !== null) {
+        window.clearTimeout(jumpRetryTimerRef.current);
+        jumpRetryTimerRef.current = null;
+      }
       const triggerHighlight = (targetId: string) => {
         setHighlightedId(targetId);
         if (jumpHighlightTimerRef.current !== null) {
@@ -6726,33 +6742,35 @@ export default function App() {
       if (!tid) return;
       try {
         const found = await bridge.getMessageById(tid, msgId);
-        if (found && selectedIdRef.current === tid) {
+        if (jumpSeqRef.current !== seq || selectedIdRef.current !== tid) return;
+        if (found) {
           const around = await bridge.loadMessagesAround(tid, found.ts);
-          if (selectedIdRef.current === tid) {
-            setMessages(
-              mergeOutboxIntoMessages(
-                tid,
-                dedupeOptimisticPollMessages(around.messages),
-                outboxByThreadRef.current,
-              ),
-            );
-            setHasMoreHistory(Boolean(around.has_more));
-            setHasNewerHistory(Boolean(around.has_newer));
-            if (around.has_newer) {
-              setShowScrollDown(true);
-            }
-            if (jumpRetryTimerRef.current !== null) {
-              window.clearTimeout(jumpRetryTimerRef.current);
-            }
-            jumpRetryTimerRef.current = window.setTimeout(() => {
-              jumpRetryTimerRef.current = null;
-              highlightEl(msgId);
-            }, 60);
+          if (jumpSeqRef.current !== seq || selectedIdRef.current !== tid) return;
+          setMessages(
+            mergeOutboxIntoMessages(
+              tid,
+              dedupeOptimisticPollMessages(around.messages),
+              outboxByThreadRef.current,
+            ),
+          );
+          setHasMoreHistory(Boolean(around.has_more));
+          setHasNewerHistory(Boolean(around.has_newer));
+          if (around.has_newer) {
+            setShowScrollDown(true);
           }
+          if (jumpRetryTimerRef.current !== null) {
+            window.clearTimeout(jumpRetryTimerRef.current);
+          }
+          jumpRetryTimerRef.current = window.setTimeout(() => {
+            jumpRetryTimerRef.current = null;
+            if (jumpSeqRef.current !== seq || selectedIdRef.current !== tid) return;
+            highlightEl(msgId);
+          }, 60);
         } else {
           showError(tRef.current("jumpToMsgNotFound"));
         }
       } catch (err) {
+        if (jumpSeqRef.current !== seq || selectedIdRef.current !== tid) return;
         showError(err);
       }
     },
@@ -6826,6 +6844,11 @@ export default function App() {
   useEffect(() => {
     if (!authed || !selectedId) return;
     let cancelled = false;
+    jumpSeqRef.current += 1;
+    if (jumpRetryTimerRef.current !== null) {
+      window.clearTimeout(jumpRetryTimerRef.current);
+      jumpRetryTimerRef.current = null;
+    }
     initialScrollReadyRef.current = false;
     stickToBottomRef.current = false;
     savedThreadScrollRef.current.delete(selectedId);
@@ -6949,19 +6972,41 @@ export default function App() {
           pendingJumpRef.current = null;
           stickToBottomRef.current = false;
           if (!page.messages.some((m) => m.msg_id === pending.msgId)) {
-            const around = await bridge.loadMessagesAround(selectedId, pending.ts);
-            if (cancelled) return;
-            setMessages(
-              mergeOutboxIntoMessages(
-                selectedId,
-                dedupeOptimisticPollMessages(around.messages),
-                outboxByThreadRef.current,
-              ),
-            );
-            setHasMoreHistory(Boolean(around.has_more));
-            setHasNewerHistory(Boolean(around.has_newer));
-            if (around.has_newer) {
-              setShowScrollDown(true);
+            let targetTs = pending.ts;
+            if (targetTs === undefined) {
+              const found = await bridge
+                .getMessageById(selectedId, pending.msgId)
+                .catch(() => null);
+              if (cancelled) return;
+              if (found) {
+                targetTs = found.ts;
+              }
+            }
+            if (targetTs !== undefined) {
+              const around = await bridge.loadMessagesAround(selectedId, targetTs);
+              if (cancelled) return;
+              setMessages(
+                mergeOutboxIntoMessages(
+                  selectedId,
+                  dedupeOptimisticPollMessages(around.messages),
+                  outboxByThreadRef.current,
+                ),
+              );
+              setHasMoreHistory(Boolean(around.has_more));
+              setHasNewerHistory(Boolean(around.has_newer));
+              if (around.has_newer) {
+                setShowScrollDown(true);
+              }
+            } else {
+              setMessages(
+                mergeOutboxIntoMessages(
+                  selectedId,
+                  dedupeOptimisticPollMessages(page.messages),
+                  outboxByThreadRef.current,
+                ),
+              );
+              setHasMoreHistory(page.has_more);
+              setHasNewerHistory(false);
             }
           } else {
             setMessages(
@@ -7105,6 +7150,10 @@ export default function App() {
       });
     return () => {
       cancelled = true;
+      if (jumpRetryTimerRef.current !== null) {
+        window.clearTimeout(jumpRetryTimerRef.current);
+        jumpRetryTimerRef.current = null;
+      }
       if (raf1) window.cancelAnimationFrame(raf1);
       if (raf2) window.cancelAnimationFrame(raf2);
       for (const id of timers) window.clearTimeout(id);
@@ -9914,20 +9963,26 @@ export default function App() {
 
   const handleRetryFailedMessage = useCallback(
     (failedMsg: MessageDto) => {
+      if (activeAttachmentUploadIdsRef.current.has(failedMsg.msg_id)) {
+        return;
+      }
       const { next, removed } = removeOutboxEntry(
         outboxByThreadRef.current,
         failedMsg.msg_id,
         failedMsg.thread_id,
       );
+      if (!removed) {
+        return;
+      }
       commitOutbox(next);
       removeLocalThreadLink(failedMsg.msg_id);
       setMessages((prev) => prev.filter((m) => m.msg_id !== failedMsg.msg_id));
 
       const retryClientId = isDuplicateClientIdError(failedMsg.send_error)
         ? generateStableClientId(Date.now() + serverClockOffsetMsRef.current)
-        : removed?.clientId;
+        : removed.clientId;
 
-      if (removed?.attachment) {
+      if (removed.attachment) {
         const savedAtt = removed.attachment;
         void handleSendAttachmentRef.current(savedAtt.att, savedAtt.caption, {
           threadId: failedMsg.thread_id,
@@ -9943,7 +9998,7 @@ export default function App() {
         return;
       }
 
-      if (removed?.gif) {
+      if (removed.gif) {
         const savedGif = removed.gif;
         void handleSendGifRef.current(savedGif.item, {
           threadId: failedMsg.thread_id,
@@ -9954,7 +10009,7 @@ export default function App() {
       }
 
       const quoteTarget =
-        removed?.quoteTarget ??
+        removed.quoteTarget ??
         (failedMsg.quote
           ? messagesRef.current.find((m) => m.msg_id === failedMsg.quote?.msg_id) ?? {
               ...failedMsg,
@@ -9967,9 +10022,9 @@ export default function App() {
         failedMsg.thread_id,
         failedMsg.text,
         quoteTarget,
-        removed?.mentions,
-        removed?.urgency ?? failedMsg.urgency,
-        removed?.textStyles ?? failedMsg.text_styles ?? undefined,
+        removed.mentions,
+        removed.urgency ?? failedMsg.urgency,
+        removed.textStyles ?? failedMsg.text_styles ?? undefined,
       );
     },
     [commitOutbox, removeLocalThreadLink, sendTextInternal],
@@ -10205,20 +10260,58 @@ export default function App() {
     [],
   );
 
-  const handleJumpToPipMessage = useCallback(
-    (threadId: string, msgId: string) => {
-      if (selectedIdRef.current !== threadId) {
-        setAiChatOpen(false);
-        setActiveWebAppId(null);
-        setWebAppHubOpen(false);
-        setSelectedId(threadId);
-        setMobilePane("chat");
-        window.setTimeout(() => void jumpToMsg(msgId), 160);
+  const jumpToActiveThreadMsg = useCallback(
+    (msgId: string) => {
+      if (!msgId) return;
+      const hadBlockingPane = Boolean(
+        activeThreadRootIdRef.current !== null ||
+          aiChatOpenRef.current ||
+          webAppHubOpenRef.current ||
+          hasActiveWebAppRef.current,
+      );
+      setActiveThreadRootId(null);
+      setAiChatOpen(false);
+      setActiveWebAppId(null);
+      setWebAppHubOpen(false);
+      setMiniAppFullMode(false);
+      if (hasActiveWebAppRef.current || webAppHubOpenRef.current) {
+        void bridge.webappHideAll();
+      }
+      setMobilePane("chat");
+      if (hadBlockingPane) {
+        if (jumpRetryTimerRef.current !== null) {
+          window.clearTimeout(jumpRetryTimerRef.current);
+        }
+        const expectedTid = selectedIdRef.current;
+        jumpRetryTimerRef.current = window.setTimeout(() => {
+          jumpRetryTimerRef.current = null;
+          if (selectedIdRef.current !== expectedTid) return;
+          void jumpToMsg(msgId);
+        }, 60);
       } else {
         void jumpToMsg(msgId);
       }
     },
     [jumpToMsg],
+  );
+
+  const handleJumpToPipMessage = useCallback(
+    (threadId: string, msgId: string) => {
+      if (!threadId || !msgId) return;
+      if (selectedIdRef.current !== threadId) {
+        leaveWebApps();
+        setAiChatOpen(false);
+        setActiveThreadRootId(null);
+        setContactsOpen(false);
+        setMobilePane("chat");
+        pendingJumpRef.current = { threadId, msgId };
+        selectAndRevealThread(threadId, { forceScroll: true });
+      } else {
+        setContactsOpen(false);
+        jumpToActiveThreadMsg(msgId);
+      }
+    },
+    [jumpToActiveThreadMsg, leaveWebApps, selectAndRevealThread],
   );
   const handleJumpToPipMessageRef = useRef(handleJumpToPipMessage);
   handleJumpToPipMessageRef.current = handleJumpToPipMessage;
@@ -10307,20 +10400,22 @@ export default function App() {
   );
 
   const handleDeleteLocalMessage = useCallback(
-    (target: MessageDto) => {
+    async (target: MessageDto): Promise<void> => {
       const targetTid = target.thread_id || selectedIdRef.current;
       if (!targetTid) return;
-      void bridge
-        .deleteMessageLocal(targetTid, target.msg_id)
-        .then(() => {
-          if (selectedIdRef.current !== targetTid) return;
-          setMessages((list) => list.filter((x) => x.msg_id !== target.msg_id));
-          setDetailsRefreshTick((n) => n + 1);
-          if (pinnedMsgIdsRef.current.has(target.msg_id)) {
-            void refreshPinnedMessages(targetTid);
-          }
-        })
-        .catch(showError);
+      try {
+        await bridge.deleteMessageLocal(targetTid, target.msg_id);
+        invalidateCachedMediaUrl(target.attachment_url);
+        invalidateCachedMediaUrl(target.thumb_url);
+        if (selectedIdRef.current !== targetTid) return;
+        setMessages((list) => list.filter((x) => x.msg_id !== target.msg_id));
+        setDetailsRefreshTick((n) => n + 1);
+        if (pinnedMsgIdsRef.current.has(target.msg_id)) {
+          void refreshPinnedMessages(targetTid);
+        }
+      } catch (err) {
+        showError(err);
+      }
     },
     [showError, refreshPinnedMessages],
   );
@@ -10886,7 +10981,14 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [drawerOpen, authed, activeThread?.id, activeThread?.kind, detailsTab]);
+  }, [
+    drawerOpen,
+    authed,
+    activeThread?.id,
+    activeThread?.kind,
+    detailsTab,
+    serverMediaStoreRefreshTick,
+  ]);
 
   const handleLoadMoreMediaStore = useCallback(() => {
     if (
@@ -10980,6 +11082,8 @@ export default function App() {
       try {
         const res = await bridge.mediaEvictMessagesLocal([[tid, item.msg_id]], false);
         if (res.removed_objects > 0) {
+          invalidateCachedMediaUrl(item.attachment_url);
+          invalidateCachedMediaUrl(item.thumb_url);
           showSocialNotice(
             t("drawerEvictDoneToast", { size: formatLocalBytes(res.freed_bytes) }),
             "success",
@@ -11009,6 +11113,33 @@ export default function App() {
     if (threadCleanupKinds.voice) kinds.push("voice");
     if (kinds.length === 0) return;
 
+    const knownMediaUrls = new Set<string>();
+    const collectUrl = (raw?: string | null) => {
+      if (raw && raw.trim()) knownMediaUrls.add(raw);
+    };
+    for (const m of messagesRef.current) {
+      if (m.thread_id === tid) {
+        collectUrl(m.attachment_url);
+        collectUrl(m.thumb_url);
+      }
+    }
+    if (activeThreadDetails && activeThreadDetails.thread_id === tid) {
+      for (const it of [
+        ...activeThreadDetails.media_items,
+        ...activeThreadDetails.file_items,
+        ...activeThreadDetails.link_items,
+      ]) {
+        collectUrl(it.attachment_url);
+        collectUrl(it.thumb_url);
+      }
+    }
+    if (serverMediaStore.threadId === tid) {
+      for (const s of serverMediaStore.items) {
+        collectUrl(s.src_url);
+        collectUrl(s.thumb_url);
+      }
+    }
+
     setThreadCleanupBusy(true);
     try {
       const res = await bridge.mediaClearThreadLocal(tid, {
@@ -11017,6 +11148,11 @@ export default function App() {
         deleteMessages: threadCleanupDeleteMsgs,
       });
       setThreadCleanupOpen(false);
+      if (res.removed_objects > 0 || res.removed_messages > 0) {
+        for (const u of knownMediaUrls) {
+          invalidateCachedMediaUrl(u);
+        }
+      }
       if (res.removed_messages > 0) {
         showSocialNotice(
           t("threadCleanupDoneWithMsgsToast", {
@@ -11026,7 +11162,8 @@ export default function App() {
           }),
           "success",
         );
-        // Reload current thread messages & details after deleting media messages
+        scheduleRefreshLocalThreads(true);
+        // Reload current thread messages, pinned banner, drawer details & media store after deleting media messages
         if (selectedIdRef.current === tid) {
           void bridge
             .loadMessages(tid, undefined, false)
@@ -11049,6 +11186,13 @@ export default function App() {
               if (selectedIdRef.current === tid) setThreadDetails(det);
             })
             .catch(() => {});
+          void refreshPinnedMessages(tid);
+          setServerMediaStore((prev) =>
+            prev.threadId === tid
+              ? { ...prev, items: [], hasMore: false, lastId: null }
+              : prev,
+          );
+          setServerMediaStoreRefreshTick((n) => n + 1);
         }
       } else {
         showSocialNotice(
@@ -11067,8 +11211,13 @@ export default function App() {
     }
   }, [
     activeThread?.id,
+    activeThreadDetails,
     formatLocalBytes,
     refreshActiveThreadStorageUsage,
+    refreshPinnedMessages,
+    scheduleRefreshLocalThreads,
+    serverMediaStore.items,
+    serverMediaStore.threadId,
     showError,
     showSocialNotice,
     t,
@@ -12401,7 +12550,8 @@ export default function App() {
     monitorIndex?: number | null;
     captureAll?: boolean;
   }) => {
-    if (!authedRef.current || !selectedIdRef.current || capturingScreenRef.current) {
+    const capturedTid = selectedIdRef.current;
+    if (!authedRef.current || !capturedTid || capturingScreenRef.current) {
       return;
     }
     capturingScreenRef.current = true;
@@ -12412,6 +12562,9 @@ export default function App() {
         monitorIndex: opts?.monitorIndex ?? null,
         captureAll: opts?.captureAll ?? false,
       });
+      if (!authedRef.current || selectedIdRef.current !== capturedTid) {
+        return;
+      }
       setScreenshotEditor((prev) => {
         if (prev?.revokeUrl) {
           URL.revokeObjectURL(prev.revokeUrl);
@@ -12426,7 +12579,9 @@ export default function App() {
         };
       });
     } catch (err) {
-      showError(t("screenshotCaptureError", { err: String(err) }));
+      if (selectedIdRef.current === capturedTid) {
+        showError(t("screenshotCaptureError", { err: String(err) }));
+      }
     } finally {
       capturingScreenRef.current = false;
       setCapturingScreen(false);
@@ -12434,7 +12589,8 @@ export default function App() {
   };
 
   const handleCaptureScreenRegion = async (opts?: { hideWindow?: boolean }) => {
-    if (!authedRef.current || !selectedIdRef.current || capturingScreenRef.current) {
+    const capturedTid = selectedIdRef.current;
+    if (!authedRef.current || !capturedTid || capturingScreenRef.current) {
       return;
     }
     const hideWin = opts?.hideWindow ?? hideWindowOnCapture;
@@ -12470,6 +12626,9 @@ export default function App() {
       if (!res.data_url) {
         return;
       }
+      if (!authedRef.current || selectedIdRef.current !== capturedTid) {
+        return;
+      }
       if (res.action === "edit") {
         setScreenshotEditor((prev) => {
           if (prev?.revokeUrl) {
@@ -12499,7 +12658,9 @@ export default function App() {
       };
       addPendingAttachments([attachment]);
     } catch (err) {
-      showError(t("screenshotCaptureError", { err: String(err) }));
+      if (selectedIdRef.current === capturedTid) {
+        showError(t("screenshotCaptureError", { err: String(err) }));
+      }
     } finally {
       capturingScreenRef.current = false;
       setCapturingScreen(false);
@@ -13023,8 +13184,9 @@ export default function App() {
       att: PendingAttachment,
       caption: string,
       rootMsgId: string,
+      album?: PhotoAlbumBundle | null,
     ): Promise<boolean> => {
-      const sent = await handleSendAttachment(att, caption, { rootMsgId });
+      const sent = await handleSendAttachment(att, caption, { rootMsgId, album });
       return Boolean(sent);
     },
     [handleSendAttachment],
@@ -13836,6 +13998,8 @@ export default function App() {
             initialTab={settingsInitialTab}
             myProfile={myProfile}
             connStatus={connStatus}
+            initialPhoneSyncStatus={phoneSyncStatus}
+            initialPhoneRelinkProgress={phoneRelinkProgress}
             onOpenMyProfile={() => {
               if (myProfile?.uid) setProfileUid(myProfile.uid);
             }}
@@ -16437,6 +16601,7 @@ export default function App() {
               onRecall={handleRecallMessage}
               onDeleteLocal={handleDeleteLocalMessage}
               onOpenImage={openLightboxForUrl}
+              onOpenVideoPip={handleOpenMediaVideoPip}
               onOpenProfile={(uid) => setProfileUid(uid)}
               onLookupPhone={handleLookupContactCardPhone}
               onShowNotice={showSocialNotice}
@@ -18671,7 +18836,7 @@ export default function App() {
                   onOpenCreatePoll={
                     activeThread.kind === "group" ? () => setCreatePollOpen(true) : undefined
                   }
-                  onJumpToMsg={(msgId) => void jumpToMsg(msgId)}
+                  onJumpToMsg={(msgId) => jumpToActiveThreadMsg(msgId)}
                   onOpenProfile={(uid) => pushDrawerProfile(uid)}
                 />
               </Suspense>
@@ -18996,7 +19161,7 @@ export default function App() {
                                 { threadId: item.thread_id, msgId: item.msg_id },
                               );
                             } else if (isVid) {
-                              void jumpToMsg(item.msg_id);
+                              jumpToActiveThreadMsg(item.msg_id);
                             } else if (item.attachment_url) {
                               openLightboxForUrl(
                                 item.attachment_url,
@@ -19101,7 +19266,7 @@ export default function App() {
                               { threadId: item.thread_id, msgId: item.msg_id },
                             );
                           } else {
-                            void jumpToMsg(item.msg_id);
+                            jumpToActiveThreadMsg(item.msg_id);
                           }
                         }}
                         title={
@@ -19173,7 +19338,7 @@ export default function App() {
                       >
                         <button
                           type="button"
-                          onClick={() => void jumpToMsg(item.msg_id)}
+                          onClick={() => jumpToActiveThreadMsg(item.msg_id)}
                           title={t("jumpToMsgTitle")}
                           className="min-w-0 flex-1 text-left transition hover:opacity-85"
                         >
@@ -20031,7 +20196,7 @@ export default function App() {
             onClick={() => {
               const target = drawerContextMenu.item;
               setDrawerContextMenu(null);
-              void jumpToMsg(target.msg_id);
+              jumpToActiveThreadMsg(target.msg_id);
             }}
             className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
           >
@@ -20133,8 +20298,10 @@ export default function App() {
             onClick={() => {
               const target = drawerContextMenu.item;
               setDrawerContextMenu(null);
-              handleDeleteLocalMessage(target);
-              window.setTimeout(() => void refreshActiveThreadStorageUsage(target.thread_id), 250);
+              void (async () => {
+                await handleDeleteLocalMessage(target);
+                await refreshActiveThreadStorageUsage(target.thread_id);
+              })();
             }}
             className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
             style={{ color: "var(--danger-text)" }}
@@ -20191,6 +20358,24 @@ export default function App() {
             onOpenExternalUrl={(url) => handleOpenExternalUrl(url)}
             onNotify={(msg) => showSocialNotice(msg, "info")}
             onStorageChanged={() => {
+              for (const m of messagesRef.current) {
+                invalidateCachedMediaUrl(m.attachment_url);
+                invalidateCachedMediaUrl(m.thumb_url);
+              }
+              if (threadDetails) {
+                for (const it of [
+                  ...threadDetails.media_items,
+                  ...threadDetails.file_items,
+                  ...threadDetails.link_items,
+                ]) {
+                  invalidateCachedMediaUrl(it.attachment_url);
+                  invalidateCachedMediaUrl(it.thumb_url);
+                }
+              }
+              for (const s of serverMediaStore.items) {
+                invalidateCachedMediaUrl(s.src_url);
+                invalidateCachedMediaUrl(s.thumb_url);
+              }
               if (activeThread?.id) void refreshActiveThreadStorageUsage(activeThread.id);
             }}
           />

@@ -83,11 +83,7 @@ function SingleImg({
       decoding="async"
       referrerPolicy="no-referrer"
       onError={() => {
-        if (
-          resolvedSrc === normalizedSrc &&
-          isRemoteMediaUrl(normalizedSrc) &&
-          requestFallback()
-        ) {
+        if (isRemoteMediaUrl(normalizedSrc) && requestFallback()) {
           return;
         }
         setFailed(true);

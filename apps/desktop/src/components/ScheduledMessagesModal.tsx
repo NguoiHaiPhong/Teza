@@ -23,16 +23,13 @@ import {
   X,
 } from "lucide-react";
 import { bridge, isTauri } from "../bridge";
-import { useI18n } from "../i18n";
+import { useI18n, type TranslationKey } from "../i18n";
 import type { AttachmentMeta, ThreadDto, ThreadKind } from "../types";
 import { filterThreadsBySearchQuery, isImeComposingEvent } from "../utils/searchNormalize";
 import {
+  MAX_SCHEDULE_HORIZON_MS,
   extractAttachmentBasename,
   formatLocalDateTime,
-  formatScheduleMisfirePolicy,
-  formatScheduleRecurrence,
-  formatScheduleStatus,
-  formatThreadKindLabel,
   getScheduleStatusTone,
   isImageAttachmentPath,
   toLocalDatetimeInputValue,
@@ -41,6 +38,7 @@ import {
   type CreateScheduledMessageInput,
   type ScheduleMisfirePolicy,
   type ScheduleRecurrence,
+  type ScheduleStatus,
   type ScheduleTaskKind,
   type ScheduledMessageDto,
   type UpdateScheduledMessageInput,
@@ -75,36 +73,40 @@ function formatAttachmentBytes(bytes: number): string {
 type RecipientMode = "thread" | "manual";
 type ScheduleFilterTab = "pending" | "sent" | "attention" | "all";
 
-const RECURRENCE_OPTIONS: { value: ScheduleRecurrence; label: string }[] = [
-  { value: "once", label: "Một lần" },
-  { value: "daily", label: "Hằng ngày" },
-  { value: "weekdays", label: "Thứ 2–Thứ 6" },
-  { value: "weekly", label: "Hằng tuần" },
-  { value: "monthly", label: "Hằng tháng" },
+const RECURRENCE_OPTIONS: { value: ScheduleRecurrence; labelKey: TranslationKey }[] = [
+  { value: "once", labelKey: "schedRecurrenceOnce" },
+  { value: "daily", labelKey: "schedRecurrenceDaily" },
+  { value: "weekdays", labelKey: "schedRecurrenceWeekdays" },
+  { value: "weekly", labelKey: "schedRecurrenceWeekly" },
+  { value: "monthly", labelKey: "schedRecurrenceMonthly" },
 ];
 
-const MISFIRE_OPTIONS: { value: ScheduleMisfirePolicy; label: string; desc: string }[] = [
+const MISFIRE_OPTIONS: {
+  value: ScheduleMisfirePolicy;
+  labelKey: TranslationKey;
+  descKey: TranslationKey;
+}[] = [
   {
     value: "send_on_resume",
-    label: "Gửi ngay khi mở lại",
-    desc: "Nếu máy tắt/mất mạng lúc đến giờ, gửi ngay khi mở Teza lại",
+    labelKey: "schedMisfireSendOnResume",
+    descKey: "schedMisfireSendOnResumeDesc",
   },
   {
     value: "skip",
-    label: "Bỏ qua nếu trễ",
-    desc: "Đánh dấu bỏ lỡ nếu trễ quá hạn, không gửi bù",
+    labelKey: "schedMisfireSkip",
+    descKey: "schedMisfireSkipDesc",
   },
   {
     value: "ask",
-    label: "Hỏi xác nhận",
-    desc: "Giữ lại ở mục Bỏ lỡ để bạn tự bấm Gửi ngay khi cần",
+    labelKey: "schedMisfireAsk",
+    descKey: "schedMisfireAskDesc",
   },
 ];
 
-const KIND_OPTIONS: { value: ThreadKind; label: string; icon: typeof User }[] = [
-  { value: "direct", label: "Cá nhân", icon: User },
-  { value: "group", label: "Nhóm", icon: Users },
-  { value: "cloud", label: "Cloud", icon: Cloud },
+const KIND_OPTIONS: { value: ThreadKind; labelKey: TranslationKey; icon: typeof User }[] = [
+  { value: "direct", labelKey: "schedThreadKindDirect", icon: User },
+  { value: "group", labelKey: "schedThreadKindGroup", icon: Users },
+  { value: "cloud", labelKey: "schedThreadKindCloud", icon: Cloud },
 ];
 
 function badgeStyle(tone: BadgeTone): React.CSSProperties {
@@ -433,6 +435,65 @@ export function ScheduledMessagesModal({
     }
   };
 
+  const getThreadKindLabel = (kind: ThreadKind | string): string => {
+    switch (kind) {
+      case "group":
+        return t("schedThreadKindGroup");
+      case "cloud":
+        return t("schedThreadKindCloud");
+      case "direct":
+      default:
+        return t("schedThreadKindDirect");
+    }
+  };
+
+  const getRecurrenceLabel = (rec: ScheduleRecurrence | string): string => {
+    switch (rec) {
+      case "daily":
+        return t("schedRecurrenceDaily");
+      case "weekdays":
+        return t("schedRecurrenceWeekdays");
+      case "weekly":
+        return t("schedRecurrenceWeekly");
+      case "monthly":
+        return t("schedRecurrenceMonthly");
+      case "once":
+      default:
+        return t("schedRecurrenceOnce");
+    }
+  };
+
+  const getMisfirePolicyLabel = (policy: ScheduleMisfirePolicy | string): string => {
+    switch (policy) {
+      case "skip":
+        return t("schedMisfireSkip");
+      case "ask":
+        return t("schedMisfireAsk");
+      case "send_on_resume":
+      default:
+        return t("schedMisfireSendOnResume");
+    }
+  };
+
+  const getStatusLabel = (status: ScheduleStatus | string): string => {
+    switch (status) {
+      case "pending":
+        return t("schedStatusPending");
+      case "sending":
+        return t("schedStatusSending");
+      case "sent":
+        return t("schedStatusSent");
+      case "failed":
+        return t("schedStatusFailed");
+      case "cancelled":
+        return t("schedStatusCancelled");
+      case "missed":
+        return t("schedStatusMissed");
+      default:
+        return status ? String(status) : t("schedStatusUnknown");
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submittingRef.current) return;
@@ -445,7 +506,7 @@ export function ScheduledMessagesModal({
       if (!cleanText) {
         setFeedback({
           tone: "error",
-          text: "Vui lòng nhập yêu cầu (prompt) cho tác vụ AI theo lịch.",
+          text: t("schedAiPromptEmptyError"),
         });
         return;
       }
@@ -454,29 +515,85 @@ export function ScheduledMessagesModal({
       return;
     }
     if (cleanText.length > 4000) {
-      setFeedback({ tone: "error", text: "Nội dung tin nhắn không được vượt quá 4000 ký tự." });
+      setFeedback({ tone: "error", text: t("schedTextTooLongError") });
       return;
     }
 
+    const nowMs = Date.now();
     const parsedMs = new Date(dateTimeStr).getTime();
-    const tsCheck = validateScheduleTimestamp(parsedMs, Date.now());
+    const tsCheck = validateScheduleTimestamp(parsedMs, nowMs);
     if (!tsCheck.valid) {
-      setFeedback({ tone: "error", text: tsCheck.error || "Thời gian gửi không hợp lệ." });
+      const tsError =
+        !Number.isFinite(parsedMs) || parsedMs <= 0
+          ? t("schedTimeInvalidError")
+          : parsedMs <= nowMs
+            ? t("schedTimeMustBeFutureError")
+            : parsedMs - nowMs > MAX_SCHEDULE_HORIZON_MS
+              ? t("schedTimeTooFarError")
+              : t("schedTimeInvalidError");
+      setFeedback({ tone: "error", text: tsError });
       return;
     }
 
-    if (!editingItem && !(isAiPrompt && noTargetForAi)) {
-      if (recipientMode === "thread" && !selectedThread) {
-        if (!isAiPrompt) {
+    let targetId = "";
+    let targetTitle = "";
+    let targetKind: ThreadKind = "direct";
+
+    if (editingItem) {
+      targetId = (editingItem.thread_id || "").trim();
+      if (!isAiPrompt && !targetId) {
+        setFeedback({
+          tone: "error",
+          text: t("schedTargetRequiredForMessageError"),
+        });
+        return;
+      }
+    } else {
+      if (!isAiPrompt) {
+        if (recipientMode === "thread" && !selectedThread) {
           setFeedback({
             tone: "error",
-            text: "Vui lòng chọn hội thoại nhận tin hoặc chuyển sang chế độ Nhập ID thủ công.",
+            text: t("schedSelectThreadError"),
           });
           return;
         }
+        if (recipientMode === "manual" && !manualThreadId.trim()) {
+          setFeedback({ tone: "error", text: t("schedEnterThreadIdError") });
+          return;
+        }
       }
-      if (recipientMode === "manual" && !manualThreadId.trim() && !isAiPrompt) {
-        setFeedback({ tone: "error", text: "Vui lòng nhập ID hội thoại / người nhận." });
+
+      if (isAiPrompt && noTargetForAi) {
+        targetId = "";
+        targetTitle = t("schedAiTaskDefaultTitle");
+        targetKind = "direct";
+      } else if (recipientMode === "thread") {
+        if (selectedThread && selectedThread.id.trim()) {
+          targetId = selectedThread.id.trim();
+          targetTitle = selectedThread.title;
+          targetKind = selectedThread.kind;
+        } else if (isAiPrompt) {
+          targetId = "";
+          targetTitle = t("schedAiTaskDefaultTitle");
+          targetKind = "direct";
+        }
+      } else if (recipientMode === "manual") {
+        if (manualThreadId.trim()) {
+          targetId = manualThreadId.trim();
+          targetTitle = manualThreadTitle.trim() || `ID ${targetId}`;
+          targetKind = manualKind;
+        } else if (isAiPrompt) {
+          targetId = "";
+          targetTitle = t("schedAiTaskDefaultTitle");
+          targetKind = "direct";
+        }
+      }
+
+      if (!isAiPrompt && !targetId) {
+        setFeedback({
+          tone: "error",
+          text: t("schedTargetRequiredForMessageError"),
+        });
         return;
       }
     }
@@ -508,28 +625,6 @@ export function ScheduledMessagesModal({
           setFilterTab("pending");
         }
       } else {
-        let targetId = "";
-        let targetTitle = "";
-        let targetKind: ThreadKind = "direct";
-
-        if (isAiPrompt && noTargetForAi) {
-          targetId = "";
-          targetTitle = "Tác vụ AI";
-          targetKind = "direct";
-        } else if (recipientMode === "thread" && selectedThread) {
-          targetId = selectedThread.id;
-          targetTitle = selectedThread.title;
-          targetKind = selectedThread.kind;
-        } else if (manualThreadId.trim()) {
-          targetId = manualThreadId.trim();
-          targetTitle = manualThreadTitle.trim() || `ID ${targetId}`;
-          targetKind = manualKind;
-        } else if (isAiPrompt) {
-          targetId = "";
-          targetTitle = "Tác vụ AI";
-          targetKind = "direct";
-        }
-
         await onCreate({
           thread_id: targetId,
           thread_title: targetTitle,
@@ -610,6 +705,9 @@ export function ScheduledMessagesModal({
 
   const hasDraftContent = Boolean(text.trim() || attachmentPath.trim());
   const selectedAttachmentBasename = extractAttachmentBasename(attachmentPath);
+  const editingUntargetedAiItem = Boolean(
+    editingItem && !(editingItem.thread_id || "").trim(),
+  );
 
   return (
     <div
@@ -720,7 +818,7 @@ export function ScheduledMessagesModal({
           >
             <div className="flex items-center justify-between">
               <h4 className="text-[13.5px] font-semibold">
-                {editingItem ? "Chỉnh sửa lịch gửi" : "Tạo lịch hẹn mới"}
+                {editingItem ? t("schedFormEditHeading") : t("schedFormCreateHeading")}
               </h4>
               {editingItem && (
                 <button
@@ -729,7 +827,7 @@ export function ScheduledMessagesModal({
                   className="text-xs font-medium underline hover:opacity-80"
                   style={{ color: "var(--accent)" }}
                 >
-                  Hủy sửa
+                  {t("schedCancelEditBtn")}
                 </button>
               )}
             </div>
@@ -742,8 +840,17 @@ export function ScheduledMessagesModal({
               >
                 <button
                   type="button"
-                  onClick={() => setTaskKind("message")}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition"
+                  disabled={editingUntargetedAiItem}
+                  title={
+                    editingUntargetedAiItem
+                      ? t("schedCannotConvertUntargetedAiTooltip")
+                      : undefined
+                  }
+                  onClick={() => {
+                    if (editingUntargetedAiItem) return;
+                    setTaskKind("message");
+                  }}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-45"
                   style={{
                     background: taskKind === "message" ? "var(--bg-active)" : "transparent",
                     color:
@@ -751,7 +858,7 @@ export function ScheduledMessagesModal({
                   }}
                 >
                   <Send className="h-3.5 w-3.5" />
-                  <span>Tin nhắn / Tài liệu</span>
+                  <span>{t("schedTaskKindMessage")}</span>
                 </button>
                 <button
                   type="button"
@@ -764,7 +871,7 @@ export function ScheduledMessagesModal({
                   }}
                 >
                   <Sparkles className="h-3.5 w-3.5" />
-                  <span>Tác vụ AI theo lịch</span>
+                  <span>{t("schedTaskKindAiPrompt")}</span>
                 </button>
               </div>
               {taskKind === "ai_prompt" && (
@@ -775,10 +882,7 @@ export function ScheduledMessagesModal({
                     color: "var(--text-primary)",
                   }}
                 >
-                  Đến giờ hẹn, Teza sẽ tự chạy prompt AI (dùng quyền AI hiện tại{" "}
-                  <span className="font-mono font-semibold">T2/T3</span> &{" "}
-                  <span className="font-mono font-semibold">S1/S2</span> khi ứng dụng đang mở). Với
-                  Cloud API không có công cụ MCP, kết quả sẽ tự gửi tới hội thoại mục tiêu đã chọn.
+                  {t("schedAiTaskHelperBanner")}
                 </div>
               )}
             </div>
@@ -794,19 +898,19 @@ export function ScheduledMessagesModal({
               >
                 <div className="mb-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
                   {taskKind === "ai_prompt"
-                    ? "Hội thoại mục tiêu (AI)"
-                    : "Người nhận / Hội thoại"}
+                    ? t("schedAiTargetThreadLabel")
+                    : t("schedRecipientThreadLabel")}
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-semibold">
-                    {editingItem.thread_title || "Tác vụ AI"}
+                    {editingItem.thread_title || t("schedAiTaskDefaultTitle")}
                   </span>
                   {editingItem.thread_id && (
                     <span
                       className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
                       style={{ background: "var(--chip-bg)", color: "var(--text-secondary)" }}
                     >
-                      {formatThreadKindLabel(editingItem.thread_kind)}
+                      {getThreadKindLabel(editingItem.thread_kind)}
                     </span>
                   )}
                 </div>
@@ -830,7 +934,7 @@ export function ScheduledMessagesModal({
                       className="h-3.5 w-3.5 accent-[var(--accent)]"
                     />
                     <span style={{ color: "var(--text-secondary)" }}>
-                      Không cố định 1 hội thoại (AI tự chọn theo nội dung prompt)
+                      {t("schedAiNoTargetLabel")}
                     </span>
                   </label>
                 )}
@@ -849,7 +953,7 @@ export function ScheduledMessagesModal({
                           : "var(--text-secondary)",
                     }}
                   >
-                    Chọn hội thoại
+                    {t("schedRecipientModeThread")}
                   </button>
                   <button
                     type="button"
@@ -863,7 +967,7 @@ export function ScheduledMessagesModal({
                           : "var(--text-secondary)",
                     }}
                   >
-                    Nhập ID thủ công
+                    {t("schedRecipientModeManual")}
                   </button>
                 </div>
 
@@ -890,7 +994,7 @@ export function ScheduledMessagesModal({
                           className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium"
                           style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
                         >
-                          {formatThreadKindLabel(selectedThread.kind)}
+                          {getThreadKindLabel(selectedThread.kind)}
                         </span>
                       </div>
                     )}
@@ -907,7 +1011,7 @@ export function ScheduledMessagesModal({
                         value={threadSearch}
                         onChange={(e) => setThreadSearch(e.target.value)}
                         onKeyDown={preventInputEnterSubmit}
-                        placeholder="Lọc theo tên hoặc ID hội thoại..."
+                        placeholder={t("schedThreadSearchPlaceholder")}
                         className="min-w-0 flex-1 bg-transparent text-xs outline-none"
                       />
                     </div>
@@ -924,7 +1028,7 @@ export function ScheduledMessagesModal({
                           className="py-4 text-center text-xs"
                           style={{ color: "var(--text-secondary)" }}
                         >
-                          Không tìm thấy hội thoại phù hợp.
+                          {t("schedNoMatchingThreads")}
                         </div>
                       ) : (
                         filteredThreads.map((th) => {
@@ -959,7 +1063,7 @@ export function ScheduledMessagesModal({
                                   background: active ? "rgba(255,255,255,0.14)" : "var(--chip-bg)",
                                 }}
                               >
-                                {formatThreadKindLabel(th.kind)}
+                                {getThreadKindLabel(th.kind)}
                               </span>
                             </button>
                           );
@@ -981,7 +1085,7 @@ export function ScheduledMessagesModal({
                         value={manualThreadId}
                         onChange={(e) => setManualThreadId(e.target.value)}
                         onKeyDown={preventInputEnterSubmit}
-                        placeholder="Nhập thread_id (VD: 123456789)"
+                        placeholder={t("schedManualThreadIdPlaceholder")}
                         className="min-w-0 flex-1 bg-transparent font-mono text-xs outline-none"
                       />
                     </div>
@@ -989,7 +1093,7 @@ export function ScheduledMessagesModal({
                       value={manualThreadTitle}
                       onChange={(e) => setManualThreadTitle(e.target.value)}
                       onKeyDown={preventInputEnterSubmit}
-                      placeholder="Tên gợi nhớ (tùy chọn)"
+                      placeholder={t("schedManualThreadTitlePlaceholder")}
                       className="w-full rounded-xl px-3 py-2 text-xs outline-none"
                       style={{
                         background: "var(--bg-surface)",
@@ -1013,7 +1117,7 @@ export function ScheduledMessagesModal({
                             }}
                           >
                             <Icon className="h-3.5 w-3.5" />
-                            <span>{k.label}</span>
+                            <span>{t(k.labelKey)}</span>
                           </button>
                         );
                       })}
@@ -1030,8 +1134,8 @@ export function ScheduledMessagesModal({
               <div className="mb-1 flex items-center justify-between text-xs">
                 <label className="font-medium" style={{ color: "var(--text-secondary)" }}>
                   {taskKind === "ai_prompt"
-                    ? "Yêu cầu cho Trợ lý AI (Prompt)"
-                    : "Nội dung tin nhắn"}
+                    ? t("schedAiPromptLabel")
+                    : t("schedMessageTextLabel")}
                 </label>
                 <span
                   className="font-mono text-[11px]"
@@ -1046,8 +1150,8 @@ export function ScheduledMessagesModal({
                 onChange={(e) => setText(e.target.value)}
                 placeholder={
                   taskKind === "ai_prompt"
-                    ? "VD: Đọc file báo cáo Manpower control daily.xlsx mới nhất, tóm tắt số liệu chính rồi gửi kèm file vào nhóm..."
-                    : "Nhập nội dung tin nhắn muốn tự động gửi..."
+                    ? t("schedAiPromptPlaceholder")
+                    : t("schedMessageTextPlaceholder")
                 }
                 className="w-full resize-y rounded-xl px-3 py-2 text-xs leading-relaxed outline-none"
                 style={{
@@ -1153,14 +1257,14 @@ export function ScheduledMessagesModal({
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
                     />
                     <span className="min-w-0 leading-snug">
-                      <span className="block font-medium">Lưu bản sao cố định (snapshot)</span>
+                      <span className="block font-medium">{t("schedSnapshotLabel")}</span>
                       <span
                         className="block text-[10.5px]"
                         style={{ color: "var(--text-secondary)" }}
                       >
                         {snapshotAttachment
-                          ? "Teza sẽ sao lưu một bản cố định ngay lúc tạo lịch để tránh file bị xoá/đổi tên."
-                          : "Mặc định: đọc tệp tại đường dẫn gốc lúc đến giờ gửi (luôn lấy bản mới nhất)."}
+                          ? t("schedSnapshotOnDesc")
+                          : t("schedSnapshotOffDesc")}
                       </span>
                     </span>
                   </label>
@@ -1172,14 +1276,14 @@ export function ScheduledMessagesModal({
             <div>
               <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1">
                 <label className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-                  Thời gian gửi
+                  {t("schedSendTimeLabel")}
                 </label>
                 <div className="flex flex-wrap gap-1">
                   {[
-                    { id: "10m" as const, label: "+10 phút" },
-                    { id: "1h" as const, label: "+1 giờ" },
-                    { id: "today18" as const, label: "18:00" },
-                    { id: "tomorrow9" as const, label: "9:00 mai" },
+                    { id: "10m" as const, label: t("schedPreset10m") },
+                    { id: "1h" as const, label: t("schedPreset1h") },
+                    { id: "today18" as const, label: t("schedPresetToday18") },
+                    { id: "tomorrow9" as const, label: t("schedPresetTomorrow9") },
                   ].map((preset) => (
                     <button
                       key={preset.id}
@@ -1212,7 +1316,7 @@ export function ScheduledMessagesModal({
                 className="mb-1 block text-xs font-medium"
                 style={{ color: "var(--text-secondary)" }}
               >
-                Lặp lại
+                {t("schedRecurrenceLabel")}
               </label>
               <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 md:grid-cols-2">
                 {RECURRENCE_OPTIONS.map((opt) => {
@@ -1229,7 +1333,7 @@ export function ScheduledMessagesModal({
                         border: `1px solid ${active ? "var(--accent)" : "var(--border-subtle)"}`,
                       }}
                     >
-                      {opt.label}
+                      {t(opt.labelKey)}
                     </button>
                   );
                 })}
@@ -1257,12 +1361,15 @@ export function ScheduledMessagesModal({
                 >
                   {MISFIRE_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>
-                      {opt.label}
+                      {t(opt.labelKey)}
                     </option>
                   ))}
                 </select>
                 <p className="mt-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                  {MISFIRE_OPTIONS.find((o) => o.value === misfirePolicy)?.desc}
+                  {(() => {
+                    const matched = MISFIRE_OPTIONS.find((o) => o.value === misfirePolicy);
+                    return matched ? t(matched.descKey) : "";
+                  })()}
                 </p>
               </div>
               <div>
@@ -1329,7 +1436,9 @@ export function ScheduledMessagesModal({
               ) : (
                 <CalendarClock className="h-3.5 w-3.5" />
               )}
-              <span>{editingItem ? "Lưu thay đổi lịch gửi" : "Lên lịch gửi tin"}</span>
+              <span>
+                {editingItem ? t("schedSaveChangesBtn") : t("schedCreateSubmitBtn")}
+              </span>
             </button>
           </form>
 
@@ -1342,10 +1451,10 @@ export function ScheduledMessagesModal({
             >
               {(
                 [
-                  { id: "pending" as const, label: "Chờ gửi", count: tabCounts.pending },
-                  { id: "sent" as const, label: "Đã gửi", count: tabCounts.sent },
-                  { id: "attention" as const, label: "Lỗi & Bỏ lỡ", count: tabCounts.attention },
-                  { id: "all" as const, label: "Tất cả", count: tabCounts.all },
+                  { id: "pending" as const, label: t("schedFilterPending"), count: tabCounts.pending },
+                  { id: "sent" as const, label: t("schedFilterSent"), count: tabCounts.sent },
+                  { id: "attention" as const, label: t("schedFilterAttention"), count: tabCounts.attention },
+                  { id: "all" as const, label: t("schedFilterAll"), count: tabCounts.all },
                 ]
               ).map((tab) => {
                 const active = filterTab === tab.id;
@@ -1381,7 +1490,7 @@ export function ScheduledMessagesModal({
                   style={{ color: "var(--text-secondary)" }}
                 >
                   <Loader2 className="h-4 w-4 animate-spin" style={{ color: "var(--accent)" }} />
-                  <span>Đang tải danh sách lịch gửi...</span>
+                  <span>{t("schedLoadingList")}</span>
                 </div>
               ) : filteredSchedules.length === 0 ? (
                 <div
@@ -1393,9 +1502,9 @@ export function ScheduledMessagesModal({
                   }}
                 >
                   <Clock className="h-7 w-7 opacity-60" />
-                  <div className="text-xs font-medium">Không có tin nhắn hẹn giờ nào trong mục này</div>
+                  <div className="text-xs font-medium">{t("schedEmptyListTitle")}</div>
                   <div className="max-w-xs text-[11.5px] opacity-80">
-                    Tạo lịch mới ở khung bên trái để Teza tự động gửi tin đúng thời điểm.
+                    {t("schedEmptyListDesc")}
                   </div>
                 </div>
               ) : (
@@ -1447,7 +1556,7 @@ export function ScheduledMessagesModal({
                               </span>
                             )}
                             <span className="truncate text-[13.5px] font-semibold">
-                              {item.thread_title || item.thread_id || "Tác vụ AI"}
+                              {item.thread_title || item.thread_id || t("schedAiTaskDefaultTitle")}
                             </span>
                             {item.thread_id && (
                               <>
@@ -1458,7 +1567,7 @@ export function ScheduledMessagesModal({
                                     color: "var(--text-secondary)",
                                   }}
                                 >
-                                  {formatThreadKindLabel(item.thread_kind)}
+                                  {getThreadKindLabel(item.thread_kind)}
                                 </span>
                                 <span
                                   className="font-mono text-[10.5px]"
@@ -1475,7 +1584,7 @@ export function ScheduledMessagesModal({
                           className="shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
                           style={badgeStyle(getScheduleStatusTone(item.status))}
                         >
-                          {formatScheduleStatus(item.status)}
+                          {getStatusLabel(item.status)}
                         </span>
                       </div>
 
@@ -1513,7 +1622,9 @@ export function ScheduledMessagesModal({
                                 color: "var(--text-secondary)",
                               }}
                             >
-                              {item.snapshot_attachment ? "Bản sao cố định" : "Đọc bản mới nhất"}
+                              {item.snapshot_attachment
+                                ? t("schedSnapshotBadgeFixed")
+                                : t("schedSnapshotBadgeLive")}
                             </span>
                           </div>
                         )}
@@ -1545,7 +1656,7 @@ export function ScheduledMessagesModal({
                               className="mr-1 font-semibold"
                               style={{ color: "var(--status-success-text)" }}
                             >
-                              Kết quả AI gần nhất:
+                              {t("schedLastAiResultPrefix")}
                             </span>
                             {item.last_result}
                           </div>
@@ -1565,9 +1676,9 @@ export function ScheduledMessagesModal({
                         </span>
                         <span className="inline-flex items-center gap-1">
                           <Repeat className="h-3.5 w-3.5" />
-                          <span>{formatScheduleRecurrence(item.recurrence)}</span>
+                          <span>{getRecurrenceLabel(item.recurrence)}</span>
                         </span>
-                        <span>· {formatScheduleMisfirePolicy(item.misfire_policy)}</span>
+                        <span>· {getMisfirePolicyLabel(item.misfire_policy)}</span>
                         {item.sent_at_ts > 0 && (
                           <span style={{ color: "var(--status-success-text)" }}>
                             · {t("schedSentAtPrefix")}: {formatLocalDateTime(item.sent_at_ts, false, locale)}
@@ -1587,7 +1698,9 @@ export function ScheduledMessagesModal({
                           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                           <span>
                             {item.last_error}
-                            {item.retry_count > 0 ? ` (đã thử lại ${item.retry_count} lần)` : ""}
+                            {item.retry_count > 0
+                              ? ` (${t("schedRetryCountSuffix", { count: item.retry_count })})`
+                              : ""}
                           </span>
                         </div>
                       )}

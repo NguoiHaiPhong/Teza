@@ -327,6 +327,14 @@ pub(crate) async fn ai_install_zeroclaw(
     let Ok(_install_guard) = state.zeroclaw_install_lock.try_lock() else {
         return Err("Đang tải và cài đặt ZeroClaw, vui lòng đợi hoàn tất.".into());
     };
+    let relay = state.relay_cfg.lock().await.clone();
+    let policy_cfg = AiConfig {
+        backend: AiBackend::Zeroclaw,
+        ..AiConfig::default()
+    };
+    check_ai_relay_policy(&policy_cfg, &relay, AiOperation::Chat)
+        .map_err(|e| e.to_string())?;
+
     state.zeroclaw_installing.store(true, Ordering::SeqCst);
     let _installing_reset = AtomicBoolResetGuard(state.zeroclaw_installing.clone());
 
@@ -336,7 +344,6 @@ pub(crate) async fn ai_install_zeroclaw(
     cancel_all_ai_tokens(&state.ai_cancel_tokens).await;
     state.zeroclaw_acp.shutdown_all().await;
 
-    let relay = state.relay_cfg.lock().await.clone();
     let app_for_emit = app.clone();
     let install = install_zeroclaw_latest(&state.paths.root, &relay, move |progress| {
         let _ = app_for_emit.emit("core://zeroclaw-install-progress", &progress);
@@ -1144,5 +1151,24 @@ mod tests {
         let from_agy_custom =
             stage_config_after_antigravity_install(&agy_custom_cfg, "C:\\agy\\agy.exe");
         assert_eq!(from_agy_custom.model, "gemini-3-pro");
+    }
+
+    #[test]
+    fn zeroclaw_install_relay_policy_blocks_when_relay_is_active() {
+        let policy_cfg = AiConfig {
+            backend: AiBackend::Zeroclaw,
+            ..AiConfig::default()
+        };
+        let relay_on = zalo_core::relay::RelayConfig {
+            enabled: true,
+            ..zalo_core::relay::RelayConfig::default()
+        };
+        assert!(
+            check_ai_relay_policy(&policy_cfg, &relay_on, AiOperation::Chat).is_err(),
+            "Relay policy must block ZeroClaw install/chat when Relay is enabled"
+        );
+
+        let relay_off = zalo_core::relay::RelayConfig::default();
+        assert!(check_ai_relay_policy(&policy_cfg, &relay_off, AiOperation::Chat).is_ok());
     }
 }

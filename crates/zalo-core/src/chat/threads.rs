@@ -561,10 +561,14 @@ pub async fn get_groups_with_member_uids(
     if !need_mem_uids.is_empty() {
         let mut all_profiles = Map::new();
         for chunk in need_mem_uids.chunks(50) {
-            if let Ok(mp) = get_mini_profiles(session, chunk).await {
-                for (k, v) in mp {
-                    all_profiles.insert(k, v);
+            match get_mini_profiles(session, chunk).await {
+                Ok(mp) => {
+                    for (k, v) in mp {
+                        all_profiles.insert(k, v);
+                    }
                 }
+                Err(e) if is_expired_err(&e) => return Err(e),
+                Err(_) => {}
             }
         }
         for g in &mut groups {
@@ -3660,12 +3664,12 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
             None
         }
     };
-    let aliases = match aliases_res {
-        Ok(map) => map,
+    let (aliases_synced, aliases) = match aliases_res {
+        Ok(map) => (true, map),
         Err(e) if is_expired_err(&e) => return Err(e),
         Err(e) => {
             eprintln!("[litechat][threads] fetch_alias_map failed: {e}");
-            HashMap::new()
+            (false, HashMap::new())
         }
     };
     let (unread_user_ids, unread_all_ids) = match unread_res {
@@ -4033,6 +4037,7 @@ pub async fn sync_threads_full(session: &Session) -> Result<SyncedThreads> {
         friend_names,
         group_member_uids,
         pinned_synced,
+        aliases_synced,
         remote_read_known,
         last_messages,
         last_msg_ids,
@@ -4067,6 +4072,7 @@ pub struct SyncedThreads {
     pub friend_names: HashMap<String, String>,
     pub group_member_uids: HashMap<String, Vec<String>>,
     pub pinned_synced: bool,
+    pub aliases_synced: bool,
     pub remote_read_known: HashSet<String>,
     pub last_messages: Vec<MessageDto>,
     pub last_msg_ids: HashMap<String, String>,
@@ -5936,10 +5942,14 @@ pub async fn fetch_group_details(
     let (_, _, ordered_ids, _) = extract_group_roles_and_member_ids(info);
     let mut profiles = Map::new();
     for chunk in ordered_ids.chunks(50) {
-        if let Ok(mp) = get_mini_profiles(session, chunk).await {
-            for (k, v) in mp {
-                profiles.insert(k, v);
+        match get_mini_profiles(session, chunk).await {
+            Ok(mp) => {
+                for (k, v) in mp {
+                    profiles.insert(k, v);
+                }
             }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(_) => {}
         }
     }
 
@@ -6101,22 +6111,32 @@ pub async fn fetch_user_profile(
                     host.trim_end_matches('/'),
                     session.common_params()
                 );
-                if let Ok(raw) = session.post_form(&url, format!("params={params}")).await {
-                    let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-                    ensure_not_expired(&resp)?;
-                    let map = parse_profiles_response(&resp);
-                    if let Some(found) = map.get(&clean) {
-                        remote_val = Some(found.clone());
-                        break;
+                match session.post_form(&url, format!("params={params}")).await {
+                    Ok(raw) => {
+                        let resp = unwrap_data_str(
+                            session.maybe_decrypt(raw, session.session_key_bytes()),
+                        );
+                        ensure_not_expired(&resp)?;
+                        let map = parse_profiles_response(&resp);
+                        if let Some(found) = map.get(&clean) {
+                            remote_val = Some(found.clone());
+                            break;
+                        }
                     }
+                    Err(e) if is_expired_err(&e) => return Err(e),
+                    Err(_) => {}
                 }
             }
         }
         if remote_val.is_none() {
-            if let Ok(mp) = get_mini_profiles(session, std::slice::from_ref(&clean)).await {
-                if let Some(found) = mp.get(&clean) {
-                    remote_val = Some(found.clone());
+            match get_mini_profiles(session, std::slice::from_ref(&clean)).await {
+                Ok(mp) => {
+                    if let Some(found) = mp.get(&clean) {
+                        remote_val = Some(found.clone());
+                    }
                 }
+                Err(e) if is_expired_err(&e) => return Err(e),
+                Err(_) => {}
             }
         }
     }
@@ -6170,10 +6190,14 @@ pub async fn fetch_mutual_groups(
         .collect();
     let mut info_map = Map::new();
     for chunk in clean_ids.chunks(50) {
-        if let Ok((partial, _)) = fetch_group_profiles(session, chunk).await {
-            for (k, v) in partial {
-                info_map.insert(k, v);
+        match fetch_group_profiles(session, chunk).await {
+            Ok((partial, _)) => {
+                for (k, v) in partial {
+                    info_map.insert(k, v);
+                }
             }
+            Err(e) if is_expired_err(&e) => break,
+            Err(_) => {}
         }
     }
     let mut out = Vec::new();
@@ -6309,28 +6333,33 @@ pub async fn fetch_pinned_messages_sync(
                     host.trim_end_matches('/'),
                     session.common_params()
                 );
-                if let Ok(raw) = session.get_json(&url).await {
-                    let resp =
-                        unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-                    ensure_not_expired(&resp)?;
-                    let ok_code = resp.get("error_code").and_then(value_as_i64) == Some(0);
-                    let raw_count = count_raw_board_list_items(&resp);
-                    let parsed = parse_pinned_board_response(
-                        &resp,
-                        thread_id,
-                        my_uid,
-                        send2me,
-                        true,
-                        friend_names,
-                    );
-                    if !parsed.is_empty() || ok_code {
-                        if ok_code {
-                            authoritative = true;
+                match session.get_json(&url).await {
+                    Ok(raw) => {
+                        let resp = unwrap_data_str(
+                            session.maybe_decrypt(raw, session.session_key_bytes()),
+                        );
+                        ensure_not_expired(&resp)?;
+                        let ok_code = resp.get("error_code").and_then(value_as_i64) == Some(0);
+                        let raw_count = count_raw_board_list_items(&resp);
+                        let parsed = parse_pinned_board_response(
+                            &resp,
+                            thread_id,
+                            my_uid,
+                            send2me,
+                            true,
+                            friend_names,
+                        );
+                        if !parsed.is_empty() || ok_code {
+                            if ok_code {
+                                authoritative = true;
+                            }
+                            first_page_raw_count = raw_count;
+                            merge_unique_pinned_messages(&mut merged, &mut seen, parsed);
+                            break;
                         }
-                        first_page_raw_count = raw_count;
-                        merge_unique_pinned_messages(&mut merged, &mut seen, parsed);
-                        break;
                     }
+                    Err(e) if is_expired_err(&e) => return Err(e),
+                    Err(_) => {}
                 }
             }
         }
@@ -6346,49 +6375,57 @@ pub async fn fetch_pinned_messages_sync(
                         host.trim_end_matches('/'),
                         session.common_params()
                     );
-                    if let Ok(raw) = session.get_json(&url).await {
-                        let resp = unwrap_data_str(
-                            session.maybe_decrypt(raw, session.session_key_bytes()),
-                        );
-                        ensure_not_expired(&resp)?;
-                        let ok_code = resp.get("error_code").and_then(value_as_i64) == Some(0);
-                        let parsed = parse_pinned_board_response(
-                            &resp,
-                            thread_id,
-                            my_uid,
-                            send2me,
-                            true,
-                            friend_names,
-                        );
-                        if !parsed.is_empty() || ok_code {
-                            if ok_code {
-                                authoritative = true;
+                    match session.get_json(&url).await {
+                        Ok(raw) => {
+                            let resp = unwrap_data_str(
+                                session.maybe_decrypt(raw, session.session_key_bytes()),
+                            );
+                            ensure_not_expired(&resp)?;
+                            let ok_code = resp.get("error_code").and_then(value_as_i64) == Some(0);
+                            let parsed = parse_pinned_board_response(
+                                &resp,
+                                thread_id,
+                                my_uid,
+                                send2me,
+                                true,
+                                friend_names,
+                            );
+                            if !parsed.is_empty() || ok_code {
+                                if ok_code {
+                                    authoritative = true;
+                                }
+                                merge_unique_pinned_messages(&mut merged, &mut seen, parsed);
+                                break;
                             }
-                            merge_unique_pinned_messages(&mut merged, &mut seen, parsed);
-                            break;
                         }
+                        Err(e) if is_expired_err(&e) => return Err(e),
+                        Err(_) => {}
                     }
                 }
             }
         }
 
         if merged.is_empty() {
-            if let Ok((info_map, _)) = fetch_group_profiles(session, &[clean.to_string()]).await {
-                if let Some(info) = info_map.get(clean).or_else(|| info_map.get(thread_id)) {
-                    let wrapped = json!({ "data": info });
-                    let parsed = parse_pinned_board_response(
-                        &wrapped,
-                        thread_id,
-                        my_uid,
-                        send2me,
-                        true,
-                        friend_names,
-                    );
-                    if !parsed.is_empty() {
-                        merge_unique_pinned_messages(&mut merged, &mut seen, parsed);
-                        authoritative = true;
+            match fetch_group_profiles(session, &[clean.to_string()]).await {
+                Ok((info_map, _)) => {
+                    if let Some(info) = info_map.get(clean).or_else(|| info_map.get(thread_id)) {
+                        let wrapped = json!({ "data": info });
+                        let parsed = parse_pinned_board_response(
+                            &wrapped,
+                            thread_id,
+                            my_uid,
+                            send2me,
+                            true,
+                            friend_names,
+                        );
+                        if !parsed.is_empty() {
+                            merge_unique_pinned_messages(&mut merged, &mut seen, parsed);
+                            authoritative = true;
+                        }
                     }
                 }
+                Err(e) if is_expired_err(&e) => return Err(e),
+                Err(_) => {}
             }
         }
 
@@ -6417,22 +6454,27 @@ pub async fn fetch_pinned_messages_sync(
                 host.trim_end_matches('/'),
                 session.common_params()
             );
-            if let Ok(raw) = session.get_json(&url).await {
-                let resp =
-                    unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-                ensure_not_expired(&resp)?;
-                let ok_code = resp.get("error_code").and_then(value_as_i64) == Some(0);
-                let parsed = parse_pinned_board_response(
-                    &resp,
-                    thread_id,
-                    my_uid,
-                    send2me,
-                    false,
-                    friend_names,
-                );
-                if !parsed.is_empty() || ok_code {
-                    return Ok((parsed, ok_code));
+            match session.get_json(&url).await {
+                Ok(raw) => {
+                    let resp = unwrap_data_str(
+                        session.maybe_decrypt(raw, session.session_key_bytes()),
+                    );
+                    ensure_not_expired(&resp)?;
+                    let ok_code = resp.get("error_code").and_then(value_as_i64) == Some(0);
+                    let parsed = parse_pinned_board_response(
+                        &resp,
+                        thread_id,
+                        my_uid,
+                        send2me,
+                        false,
+                        friend_names,
+                    );
+                    if !parsed.is_empty() || ok_code {
+                        return Ok((parsed, ok_code));
+                    }
                 }
+                Err(e) if is_expired_err(&e) => return Err(e),
+                Err(_) => {}
             }
         }
     }
@@ -6997,21 +7039,26 @@ pub async fn unpin_group_message(
                     host.trim_end_matches('/'),
                     session.common_params()
                 );
-                if let Ok(raw) = session.get_json(&url).await {
-                    let resp =
-                        unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-                    ensure_not_expired(&resp)?;
-                    let (ver, found) = find_matching_board_topic(&resp, msg_id, cli_msg_id);
-                    if ver > 0 {
-                        board_version = ver;
+                match session.get_json(&url).await {
+                    Ok(raw) => {
+                        let resp = unwrap_data_str(
+                            session.maybe_decrypt(raw, session.session_key_bytes()),
+                        );
+                        ensure_not_expired(&resp)?;
+                        let (ver, found) = find_matching_board_topic(&resp, msg_id, cli_msg_id);
+                        if ver > 0 {
+                            board_version = ver;
+                        }
+                        if found.is_some() {
+                            matched_topic = found;
+                            break;
+                        }
+                        if resp.get("error_code").and_then(value_as_i64) == Some(0) {
+                            break;
+                        }
                     }
-                    if found.is_some() {
-                        matched_topic = found;
-                        break;
-                    }
-                    if resp.get("error_code").and_then(value_as_i64) == Some(0) {
-                        break;
-                    }
+                    Err(e) if is_expired_err(&e) => return Err(e),
+                    Err(_) => {}
                 }
             }
         }
@@ -7135,21 +7182,26 @@ async fn fetch_friendboard_version_and_topic(
                 host.trim_end_matches('/'),
                 session.common_params()
             );
-            if let Ok(raw) = session.get_json(&url).await {
-                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-                ensure_not_expired(&resp)?;
-                let (ver, found) =
-                    find_matching_board_topic(&resp, msg_id.unwrap_or(""), cli_msg_id);
-                if ver > 0 {
-                    version = ver;
+            match session.get_json(&url).await {
+                Ok(raw) => {
+                    let resp =
+                        unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                    ensure_not_expired(&resp)?;
+                    let (ver, found) =
+                        find_matching_board_topic(&resp, msg_id.unwrap_or(""), cli_msg_id);
+                    if ver > 0 {
+                        version = ver;
+                    }
+                    if msg_id.is_some() && found.is_some() {
+                        matched_topic = found;
+                        break;
+                    }
+                    if resp.get("error_code").and_then(value_as_i64) == Some(0) {
+                        break;
+                    }
                 }
-                if msg_id.is_some() && found.is_some() {
-                    matched_topic = found;
-                    break;
-                }
-                if resp.get("error_code").and_then(value_as_i64) == Some(0) {
-                    break;
-                }
+                Err(e) if is_expired_err(&e) => return Err(e),
+                Err(_) => {}
             }
         }
     }
@@ -7610,12 +7662,16 @@ pub async fn fetch_media_store(
             endpoint,
             session.common_params()
         );
-        if let Ok(raw) = session.get_json(&url).await {
-            let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
-            ensure_not_expired(&resp)?;
-            if resp.get("error_code").and_then(value_as_i64) == Some(0) {
-                return Ok(parse_media_store_response(&resp, thread_id, mt));
+        match session.get_json(&url).await {
+            Ok(raw) => {
+                let resp = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+                ensure_not_expired(&resp)?;
+                if resp.get("error_code").and_then(value_as_i64) == Some(0) {
+                    return Ok(parse_media_store_response(&resp, thread_id, mt));
+                }
             }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(_) => {}
         }
     }
     Ok(MediaStorePageDto::default())
@@ -7664,8 +7720,8 @@ pub async fn sync_pin_thread(
         session.common_params()
     );
     let raw = session.post_form(&url, format!("params={params}")).await?;
-    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-    ensure_not_expired(&dec)
+    let dec = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+    ensure_error_code_zero(&dec, "Cập nhật ghim hội thoại thất bại")
 }
 
 fn build_conv_unread_mark_body(
@@ -7766,8 +7822,8 @@ pub async fn sync_unread_mark(
         .await
     {
         Ok(raw) => {
-            let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-            ensure_not_expired(&dec)
+            let dec = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+            ensure_error_code_zero(&dec, "Cập nhật trạng thái chưa đọc thất bại")
         }
         Err(e) if is_expired_err(&e) => Err(e),
         Err(e) => Err(primary_err.unwrap_or(e)),
@@ -7811,8 +7867,8 @@ pub async fn sync_mute_thread(
         session.common_params()
     );
     let raw = session.post_form(&url, format!("params={params}")).await?;
-    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-    ensure_not_expired(&dec)
+    let dec = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+    ensure_error_code_zero(&dec, "Cập nhật tắt thông báo hội thoại thất bại")
 }
 
 fn build_seen_event_item(
@@ -7952,8 +8008,8 @@ pub async fn send_seen_event_with_meta(
     let params = session.encoded_params(&body)?;
     let url = build_seen_event_url(base_host, is_group, &session.common_params());
     let raw = session.post_form(&url, format!("params={params}")).await?;
-    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-    ensure_not_expired(&dec)
+    let dec = unwrap_data_str(session.maybe_decrypt(raw, session.session_key_bytes()));
+    ensure_error_code_zero(&dec, "Gửi trạng thái đã xem thất bại")
 }
 
 fn push_unique_host(hosts: &mut Vec<String>, host: &str) {

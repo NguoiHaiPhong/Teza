@@ -601,7 +601,7 @@ pub(crate) async fn threads_sync(
             .iter()
             .map(|t| (t, remote.pinned_synced, remote.is_remote_read_authoritative(&t.id)))
             .collect();
-        let _ = store.upsert_threads_synced_batch(&batch);
+        let _ = store.upsert_threads_synced_batch_with_aliases(&batch, remote.aliases_synced);
         if !remote.group_member_uids.is_empty() {
             let _ = store.replace_group_member_index_batch(&remote.group_member_uids);
         }
@@ -1203,7 +1203,7 @@ pub(crate) async fn thread_delete_history(
     if tid.is_empty() {
         return Err("Mã hội thoại không hợp lệ".to_string());
     }
-    let cleared_before_ts = chrono_now_ms();
+    let cleared_before_ts = zalo_core::session::server_now_ms();
     let (orphaned_paths, kind, last_msg) = {
         let mut store = state.store.lock().await;
         let kind = store
@@ -4873,7 +4873,7 @@ pub(crate) async fn message_recall(
     if sess_snapshot.is_authenticated() {
         let max_undo_secs = sess_snapshot.sharefile_limits().effective_time_undomsg_secs();
         if msg.ts > 0 && max_undo_secs > 0 {
-            let age_secs = (chrono_now_ms() - msg.ts).max(0) as u64 / 1000;
+            let age_secs = (zalo_core::session::server_now_ms() - msg.ts).max(0) as u64 / 1000;
             if age_secs > max_undo_secs {
                 let hours = (max_undo_secs / 3600).max(1);
                 return Err(format!(

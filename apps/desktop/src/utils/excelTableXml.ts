@@ -398,9 +398,7 @@ export function parseHtmlTableToData(html: string): ParsedTableData | null {
       rowCells.push(cell);
       totalCells += 1;
     }
-    if (rowCells.length > 0) {
-      rows.push(rowCells);
-    }
+    rows.push(rowCells);
   }
 
   if (rows.length === 0 || totalCells < 2) return null;
@@ -631,7 +629,11 @@ export function serializeTableToExcelXml(table: ParsedTableData): string {
       c += cs;
     }
 
-    rowXmlParts.push(`   <Row>\n${cellXmlParts.join("\n")}\n   </Row>`);
+    rowXmlParts.push(
+      cellXmlParts.length > 0
+        ? `   <Row>\n${cellXmlParts.join("\n")}\n   </Row>`
+        : `   <Row/>`,
+    );
   }
 
   const stylesXml = styles
@@ -889,6 +891,16 @@ function parseSpreadsheetMlNode(root: SimpleXmlNode): ParsedTableData | null {
     if (rowNode.tag !== "row") continue;
     if (rows.length >= MAX_TABLE_ROWS || totalCells >= MAX_TABLE_CELLS) break;
 
+    const explicitRowIdx = Number.parseInt(rowNode.attrs.index ?? "", 10);
+    if (Number.isFinite(explicitRowIdx) && explicitRowIdx >= 1) {
+      const targetRow = explicitRowIdx - 1;
+      if (targetRow >= MAX_TABLE_ROWS) break;
+      while (rows.length < targetRow) {
+        rows.push([]);
+      }
+    }
+    if (rows.length >= MAX_TABLE_ROWS || totalCells >= MAX_TABLE_CELLS) break;
+
     const rIdx = rows.length;
     const rowCells: TableCell[] = [];
     let currentCol = 0;
@@ -952,12 +964,10 @@ function parseSpreadsheetMlNode(root: SimpleXmlNode): ParsedTableData | null {
       currentCol += cs;
     }
 
-    if (rowCells.length > 0) {
-      rows.push(rowCells);
-    }
+    rows.push(rowCells);
   }
 
-  if (rows.length === 0) return null;
+  if (rows.length === 0 || totalCells === 0) return null;
   const { rowCount, colCount } = computeTableDimensions(rows);
   if (rowCount === 0 || colCount === 0) return null;
 
@@ -1018,11 +1028,13 @@ export function parseXmlToTableData(xmlText: string): ParsedTableData | null {
           });
           totalCells += 1;
         }
-        if (cells.length > 0) rows.push(cells);
+        rows.push(cells);
       }
-      if (rows.length > 0) {
+      if (rows.length > 0 && totalCells > 0) {
         const { rowCount, colCount } = computeTableDimensions(rows);
-        return { sheetName: "XML", rows, rowCount, colCount, sourceKind: "generic-xml" };
+        if (rowCount > 0 && colCount > 0) {
+          return { sheetName: "XML", rows, rowCount, colCount, sourceKind: "generic-xml" };
+        }
       }
     }
   }
@@ -1134,6 +1146,10 @@ export function tableDataToTsv(table: ParsedTableData): string {
       }
       c += cs;
     }
+    while (occupied.has(`${r}:${c}`)) {
+      outCols.push("");
+      c += 1;
+    }
     lines.push(outCols.join("\t"));
   }
   return lines.join("\n");
@@ -1182,11 +1198,16 @@ export async function copyTableForExcel(table: ParsedTableData): Promise<void> {
       }
     }
     if (typeof navigator.clipboard.writeText === "function") {
-      await navigator.clipboard.writeText(tsv);
-      return;
+      try {
+        await navigator.clipboard.writeText(tsv);
+        return;
+      } catch {
+        // Fallback to reliable Tauri/DOM clipboard helper below
+      }
     }
   }
-  throw new Error("Không thể truy cập bộ nhớ tạm (Clipboard)");
+  const { copyTextReliable } = await import("./clipboard");
+  await copyTextReliable(tsv);
 }
 
 /**

@@ -1268,20 +1268,28 @@ async fn process_scheduled_ai_job(
         },
     );
 
-    let ai_res = match tokio::time::timeout(
-        Duration::from_secs(SCHEDULED_AI_JOB_TIMEOUT_SECS),
-        ai_fut,
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(_) => {
-            cancel_token.cancel();
-            Err(anyhow::anyhow!(
-                "Tác vụ AI theo lịch vượt quá giới hạn thời gian ({SCHEDULED_AI_JOB_TIMEOUT_SECS}s)"
-            ))
+    let ai_res = {
+        tokio::pin!(ai_fut);
+        tokio::select! {
+            res = &mut ai_fut => res,
+            _ = tokio::time::sleep(Duration::from_secs(SCHEDULED_AI_JOB_TIMEOUT_SECS)) => {
+                cancel_token.cancel();
+                state.mcp_bridge.cancel_session_approvals(&sid, true).await;
+                let _ = state.zeroclaw_acp.cancel_session(&sid).await;
+                let _ = state.antigravity_acp.cancel_session(&sid).await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), &mut ai_fut).await;
+                Err(anyhow::anyhow!(
+                    "Tác vụ AI theo lịch vượt quá giới hạn thời gian ({SCHEDULED_AI_JOB_TIMEOUT_SECS}s)"
+                ))
+            }
         }
     };
+
+    // Always shut down ephemeral scheduled ACP subprocesses and cancel any dangling approvals/grants
+    // across every exit path (success, error, timeout, or account switch).
+    state.mcp_bridge.cancel_session_approvals(&sid, true).await;
+    state.zeroclaw_acp.shutdown_session(&sid).await;
+    state.antigravity_acp.shutdown_session(&sid).await;
 
     if !check_claimed_account_still_active(app, sess_arc, claimed_uid, claimed_epoch).await {
         eprintln!(

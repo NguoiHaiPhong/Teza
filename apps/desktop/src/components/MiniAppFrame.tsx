@@ -329,6 +329,15 @@ export function MiniAppFrame({
     }
   }
 
+  // Immediately revoke cached per-thread authorization whenever permissions or manifest change
+  useEffect(() => {
+    for (const tid of [...authorizedThreadIdsRef.current]) {
+      if (!isMiniAppPermissionGranted(session.manifest, permissions, "thread:context", tid)) {
+        authorizedThreadIdsRef.current.delete(tid);
+      }
+    }
+  }, [permissions, session.manifest]);
+
   const canReceiveForwardedMessages = useMemo(
     () => isMiniAppPermissionDeclared(session.manifest, "messages:selection"),
     [session.manifest],
@@ -389,8 +398,13 @@ export function MiniAppFrame({
     if (!groupDbEvent || !iframeLoaded || isLocked || session.is_sandbox_preview) return;
     if (groupDbEvent.seq <= lastDeliveredGroupDbSeqRef.current) return;
     const ev = groupDbEvent.event;
-    if (!session.group_id || session.group_id !== ev.group_id) return;
-    if (!isMiniAppPermissionGranted(session.manifest, permissions, "group:db", session.group_id)) {
+    const effectiveGroupId =
+      session.group_id?.trim() ||
+      (activeThreadRef.current?.kind === "group"
+        ? activeThreadRef.current.threadId.trim()
+        : "");
+    if (!effectiveGroupId || effectiveGroupId !== ev.group_id) return;
+    if (!isMiniAppPermissionGranted(session.manifest, permissions, "group:db", effectiveGroupId)) {
       return;
     }
     if (ev.app_id && ev.app_id !== session.app_id) return;

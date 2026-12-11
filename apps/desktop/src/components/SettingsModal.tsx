@@ -75,6 +75,7 @@ import type {
   ConnectionStatus,
   LocalApiConfigDto,
   LocalApiStatusDto,
+  LocalMediaRelinkProgressDto,
   LocalThreadStorageUsageDto,
   MediaVaultConfigDto,
   MediaVaultStatsDto,
@@ -83,6 +84,7 @@ import type {
   NotifyPosition,
   NotifyPreviewMode,
   PasscodeConfig,
+  PhoneSyncStatusDto,
   RailDisplayMode,
   RelayConfigSummary,
   RelayMode,
@@ -134,13 +136,15 @@ export type SettingsTab =
   | "network"
   | "system";
 
-interface Props {
+export interface SettingsModalProps {
   open: boolean;
   authed?: boolean;
   isLocked?: boolean;
   initialTab?: SettingsTab;
   myProfile: AccountProfile | null;
   connStatus: ConnectionStatus;
+  initialPhoneSyncStatus?: PhoneSyncStatusDto | null;
+  initialPhoneRelinkProgress?: LocalMediaRelinkProgressDto | null;
   onOpenMyProfile: () => void;
   onLogout: () => void;
   theme: ThemeMode;
@@ -322,6 +326,8 @@ export function SettingsModal({
   initialTab = "notifications",
   myProfile,
   connStatus,
+  initialPhoneSyncStatus = null,
+  initialPhoneRelinkProgress = null,
   onOpenMyProfile,
   onLogout,
   theme,
@@ -395,7 +401,7 @@ export function SettingsModal({
   shareTezaPresence = true,
   onToggleShareTezaPresence,
   onClose,
-}: Props) {
+}: SettingsModalProps) {
   const { lang, setLang, translateCode, t } = useI18n();
   const { emojiStyle, setEmojiStyle } = useEmojiStyle();
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
@@ -462,7 +468,10 @@ export function SettingsModal({
   const aiDirtyRef = useRef(false);
   const localApiDirtyRef = useRef(false);
   const [pendingLeaveAction, setPendingLeaveAction] = useState<
-    { kind: "close" } | { kind: "tab"; tab: SettingsTab; settingId?: string } | null
+    | { kind: "close" }
+    | { kind: "open-ai-chat" }
+    | { kind: "tab"; tab: SettingsTab; settingId?: string }
+    | null
   >(null);
   const [settingsQuery, setSettingsQuery] = useState("");
   const [settingsSearchIdx, setSettingsSearchIdx] = useState(0);
@@ -913,6 +922,18 @@ export function SettingsModal({
     }
     setPendingLeaveAction(null);
     onClose();
+  };
+
+  const requestOpenAiChat = () => {
+    if (!onOpenAiChat) return;
+    if (!confirmLeaveUnsavedLocalApiToken()) return;
+    if (aiDirtyRef.current || isActiveTabDirty()) {
+      setPendingLeaveAction({ kind: "open-ai-chat" });
+      return;
+    }
+    setPendingLeaveAction(null);
+    onClose();
+    onOpenAiChat();
   };
 
   const requestTabChange = (nextTab: SettingsTab, targetSettingId?: string) => {
@@ -1383,6 +1404,9 @@ export function SettingsModal({
                   localApiDirtyRef.current = false;
                   if (action.kind === "close") {
                     onClose();
+                  } else if (action.kind === "open-ai-chat") {
+                    onClose();
+                    onOpenAiChat?.();
                   } else {
                     setActiveTab(action.tab);
                     if (action.settingId) {
@@ -2972,14 +2996,7 @@ export function SettingsModal({
                         ? onSubscribeAntigravityInstallProgress(handler)
                         : bridge.onAntigravityInstallProgress(handler)
                     }
-                    onOpenAiChat={
-                      onOpenAiChat
-                        ? () => {
-                            onClose();
-                            onOpenAiChat();
-                          }
-                        : undefined
-                    }
+                    onOpenAiChat={onOpenAiChat ? requestOpenAiChat : undefined}
                     onPickAllowedRootDir={(title) => bridge.aiPickAllowedRootDir(title)}
                     onDirtyChange={(dirty) => {
                       aiDirtyRef.current = dirty;
@@ -3801,6 +3818,8 @@ export function SettingsModal({
                       >
                         <PhoneHistorySyncPanel
                           connStatus={connStatus}
+                          initialSyncStatus={initialPhoneSyncStatus}
+                          initialRelinkProgress={initialPhoneRelinkProgress}
                           onStorageStatsChanged={() => void handleRefreshStorageStats()}
                         />
                       </Suspense>
@@ -4749,35 +4768,6 @@ export function SettingsModal({
                           onSubmit={(e) => {
                             e.preventDefault();
                             if (pinBusy || !currentPin) return;
-                            if (!newPin && !confirmPin) {
-                              setPinBusy(true);
-                              setPinFeedback(null);
-                              void verifyPasscode(currentPin, passcodeCfg)
-                                .then((ok) => {
-                                  if (!ok) {
-                                    setPinFeedback({
-                                      ok: false,
-                                      text: t("passcodeWrongCurrent"),
-                                    });
-                                    return;
-                                  }
-                                  onUpdatePasscode({
-                                    ...passcodeCfg,
-                                    enabled: false,
-                                    salt: "",
-                                    hash: "",
-                                    failedAttempts: 0,
-                                    lockoutUntilMs: 0,
-                                  });
-                                  setCurrentPin("");
-                                  setNewPin("");
-                                  setConfirmPin("");
-                                  setPinFeedback({ ok: true, text: t("passcodeDisabledMsg") });
-                                })
-                                .catch((err2) => setPinFeedback({ ok: false, text: String(err2) }))
-                                .finally(() => setPinBusy(false));
-                              return;
-                            }
                             const err = validatePasscodeCandidate(newPin, confirmPin, t);
                             if (err) {
                               setPinFeedback({ ok: false, text: err });
@@ -4856,7 +4846,7 @@ export function SettingsModal({
                           <div className="flex flex-wrap items-center gap-2">
                             <button
                               type="submit"
-                              disabled={pinBusy || !currentPin || !newPin}
+                              disabled={pinBusy || !currentPin}
                               className="tf-btn rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
                             >
                               {t("passcodeChangeBtn")}

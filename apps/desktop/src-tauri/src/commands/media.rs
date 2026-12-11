@@ -2112,6 +2112,8 @@ fn parse_ffmpeg_probe_output(stderr: &str) -> (u64, u32, u32) {
     (duration_ms, width, height)
 }
 
+const VIDEO_FFMPEG_TIMEOUT: Duration = Duration::from_secs(30);
+
 async fn probe_video_meta_with_ffmpeg(video_path: &Path) -> Option<(u64, u32, u32)> {
     let ffmpeg = resolve_ffmpeg_executable()?;
     let mut cmd = tokio::process::Command::new(ffmpeg);
@@ -2119,14 +2121,19 @@ async fn probe_video_meta_with_ffmpeg(video_path: &Path) -> Option<(u64, u32, u3
     {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let output = cmd
+    let child = cmd
         .arg("-hide_banner")
         .arg("-i")
         .arg(video_path)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .output()
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let output = tokio::time::timeout(VIDEO_FFMPEG_TIMEOUT, child.wait_with_output())
         .await
+        .ok()?
         .ok()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     let parsed = parse_ffmpeg_probe_output(&stderr);
@@ -2137,22 +2144,29 @@ async fn probe_video_meta_with_ffmpeg(video_path: &Path) -> Option<(u64, u32, u3
     }
 }
 
-async fn extract_video_thumb_with_ffmpeg(video_path: &Path) -> Option<Vec<u8>> {
+async fn extract_video_thumb_with_ffmpeg(
+    storage_root: &Path,
+    video_path: &Path,
+) -> Option<Vec<u8>> {
     let ffmpeg = resolve_ffmpeg_executable()?;
-    let tmp_path = std::env::temp_dir().join(format!(
-        "teza-vthumb-{}-{}.jpg",
+    let tmp_dir = storage_root.join("tmp_uploads");
+    zalo_core::data_dir::ensure_private_dir(&tmp_dir).ok()?;
+    let seq = STAGED_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = tmp_dir.join(format!(
+        "teza-vthumb-{}-{}-{seq}.jpg",
         std::process::id(),
         chrono_now_ms()
     ));
+    let tmp_guard = TempFileGuard::new(tmp_path);
     // Try 0.5s first to avoid black fade-in frames, then fall back to 0.0s for short (<0.5s) clips.
     for seek_pos in ["00:00:00.500", "00:00:00.000"] {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let _ = tokio::fs::remove_file(tmp_guard.path()).await;
         let mut cmd = tokio::process::Command::new(&ffmpeg);
         #[cfg(target_os = "windows")]
         {
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let Ok(status) = cmd
+        let Ok(mut child) = cmd
             .arg("-y")
             .arg("-ss")
             .arg(seek_pos)
@@ -2164,24 +2178,32 @@ async fn extract_video_thumb_with_ffmpeg(video_path: &Path) -> Option<Vec<u8>> {
             .arg("scale='min(480,iw)':-2")
             .arg("-q:v")
             .arg("4")
-            .arg(&tmp_path)
+            .arg(tmp_guard.path())
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
-            .await
+            .kill_on_drop(true)
+            .spawn()
         else {
             break;
         };
+        let status = match tokio::time::timeout(VIDEO_FFMPEG_TIMEOUT, child.wait()).await {
+            Ok(Ok(st)) => st,
+            Ok(Err(_)) => break,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                break;
+            }
+        };
         if status.success() {
-            if let Ok(bytes) = tokio::fs::read(&tmp_path).await {
+            if let Ok(bytes) = tokio::fs::read(tmp_guard.path()).await {
                 if !bytes.is_empty() {
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
                     return Some(bytes);
                 }
             }
         }
     }
-    let _ = tokio::fs::remove_file(&tmp_path).await;
     None
 }
 
@@ -2262,7 +2284,7 @@ pub(crate) async fn message_send_video(
         }
     }
     if thumb_bytes.is_none() {
-        if let Some(ff_thumb) = extract_video_thumb_with_ffmpeg(&path).await {
+        if let Some(ff_thumb) = extract_video_thumb_with_ffmpeg(&state.paths.root, &path).await {
             thumb_bytes = Some(ff_thumb);
             thumb_mime = Some("image/jpeg".to_string());
         }
@@ -2356,6 +2378,12 @@ pub(crate) async fn message_send_video(
 
     if state.account.current_epoch() != auth_epoch {
         return Err("Phiên đăng nhập đã thay đổi, hủy lưu video.".into());
+    }
+
+    if !should_auto_ingest_outgoing_attachment(meta.size_bytes) {
+        let saved = persist_and_emit_sent_message(&app, &state, msg).await?;
+        let _ = app.emit("core://threads-updated", ());
+        return Ok(saved);
     }
 
     let vault = state.media_vault.read().await.clone();
@@ -3458,6 +3486,14 @@ pub(crate) async fn raw_attachment_stage_chunk(
             .staged_raw_uploads
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        {
+            let active_st = active_staged_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if active_st.active.contains(clean_id) {
+                return Err("Phiên tải tệp tạm đang được gửi, không thể ghi thêm dữ liệu".into());
+            }
+        }
         let entry = map
             .get(clean_id)
             .ok_or_else(|| "Không tìm thấy phiên tải tệp tạm".to_string())?;
@@ -3648,7 +3684,9 @@ pub(crate) async fn raw_attachment_stage_send(
             }
         }
         if thumb_bytes.is_none() {
-            if let Some(ff_thumb) = extract_video_thumb_with_ffmpeg(&staged_path).await {
+            if let Some(ff_thumb) =
+                extract_video_thumb_with_ffmpeg(&state.paths.root, &staged_path).await
+            {
                 thumb_bytes = Some(ff_thumb);
                 thumb_mime = Some("image/jpeg".to_string());
             }
@@ -3762,42 +3800,44 @@ pub(crate) async fn raw_attachment_stage_send(
         return Err("Phiên đăng nhập đã thay đổi, hủy lưu tệp đính kèm.".into());
     }
 
-    let head_probe = {
-        let mut buf = [0u8; 64];
-        match tokio::fs::File::open(&staged_path).await {
-            Ok(mut f) => {
-                use tokio::io::AsyncReadExt;
-                let n = f.read(&mut buf).await.unwrap_or(0);
-                buf[..n].to_vec()
+    if should_auto_ingest_outgoing_attachment(staged_bytes_written) {
+        let head_probe = {
+            let mut buf = [0u8; 64];
+            match tokio::fs::File::open(&staged_path).await {
+                Ok(mut f) => {
+                    use tokio::io::AsyncReadExt;
+                    let n = f.read(&mut buf).await.unwrap_or(0);
+                    buf[..n].to_vec()
+                }
+                Err(_) => Vec::new(),
             }
-            Err(_) => Vec::new(),
-        }
-    };
-    let vault = state.media_vault.read().await.clone();
-    let media_kind = infer_media_kind_for_attachment(&staged_file_name, &msg.msg_type);
-    let mime = infer_mime_from_filename_and_bytes(
-        &staged_file_name,
-        (!head_probe.is_empty()).then_some(head_probe.as_slice()),
-    );
-    let url_opt = msg.attachment_url.clone();
-    let orig_name = msg
-        .attachment_name
-        .clone()
-        .or_else(|| Some(staged_file_name.clone()));
-    if let Ok(obj) = vault
-        .ingest_local_file(
-            &state.store,
-            &staged_path,
-            media_kind,
-            mime,
-            url_opt.as_deref(),
-            Some((msg.thread_id.as_str(), msg.msg_id.as_str())),
-            orig_name.as_deref(),
-        )
-        .await
-    {
-        if state.account.current_epoch() == auth_epoch && obj.cloud_file_id.is_none() {
-            state.gdrive.notify_sync();
+        };
+        let vault = state.media_vault.read().await.clone();
+        let media_kind = infer_media_kind_for_attachment(&staged_file_name, &msg.msg_type);
+        let mime = infer_mime_from_filename_and_bytes(
+            &staged_file_name,
+            (!head_probe.is_empty()).then_some(head_probe.as_slice()),
+        );
+        let url_opt = msg.attachment_url.clone();
+        let orig_name = msg
+            .attachment_name
+            .clone()
+            .or_else(|| Some(staged_file_name.clone()));
+        if let Ok(obj) = vault
+            .ingest_local_file(
+                &state.store,
+                &staged_path,
+                media_kind,
+                mime,
+                url_opt.as_deref(),
+                Some((msg.thread_id.as_str(), msg.msg_id.as_str())),
+                orig_name.as_deref(),
+            )
+            .await
+        {
+            if state.account.current_epoch() == auth_epoch && obj.cloud_file_id.is_none() {
+                state.gdrive.notify_sync();
+            }
         }
     }
 
@@ -4032,6 +4072,7 @@ pub(crate) fn infer_mime_from_filename_and_bytes(
         "heic" => "image/heic",
         "heif" => "image/heif",
         "avif" => "image/avif",
+        "svg" | "svgz" => "image/svg+xml",
         "mp4" => "video/mp4",
         "m4v" => "video/x-m4v",
         "mov" => "video/quicktime",
@@ -4368,10 +4409,29 @@ pub(crate) fn build_media_error_response(
     })
 }
 
+pub(crate) fn is_forbidden_local_svg(file_name: &str, head_bytes: &[u8]) -> bool {
+    if Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz"))
+    {
+        return true;
+    }
+    if head_bytes.is_empty() {
+        return false;
+    }
+    let slice = &head_bytes[..head_bytes.len().min(512)];
+    let stripped = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(slice);
+    let lower = String::from_utf8_lossy(stripped).to_ascii_lowercase();
+    lower.contains("<svg")
+        || lower.contains("image/svg+xml")
+        || lower.contains("<!doctype svg")
+}
+
 pub(crate) fn should_serve_full_without_range(is_head: bool, kind: &str, total: u64) -> bool {
     is_head
         || total <= MEDIA_PROTOCOL_DIRECT_FULL_MAX_BYTES
-        || (kind == "image" && total <= MEDIA_PROTOCOL_IMAGE_FULL_MAX_BYTES)
+        || (matches!(kind, "image" | "thumb") && total <= MEDIA_PROTOCOL_IMAGE_FULL_MAX_BYTES)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4391,6 +4451,7 @@ pub(crate) fn build_media_success_response(
         .header("accept-ranges", "bytes")
         .header("content-length", content_length.to_string())
         .header("x-content-type-options", "nosniff")
+        .header("content-security-policy", "default-src 'none'; sandbox")
         .header("cache-control", "private, max-age=86400");
     if let Some(cr) = content_range {
         builder = builder.header("content-range", cr);
@@ -4540,14 +4601,41 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("attachment.bin");
-            let mime = infer_mime_from_filename_and_bytes(file_name, None);
-            if is_forbidden_svg_mime(mime) {
+            let head_probe = if total > 0 {
+                match tokio::fs::File::open(&valid_path).await {
+                    Ok(f) => {
+                        let mut buf = Vec::with_capacity((total.min(512)) as usize);
+                        let _ = f.take(512).read_to_end(&mut buf).await;
+                        buf
+                    }
+                    Err(_) => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            let mime = infer_mime_from_filename_and_bytes(
+                file_name,
+                (!head_probe.is_empty()).then_some(head_probe.as_slice()),
+            );
+            if is_forbidden_svg_mime(mime) || is_forbidden_local_svg(file_name, &head_probe) {
                 responder.respond(build_media_error_response(
                     415,
                     "SVG media is not supported",
                     cors_origin.as_deref(),
                     None,
                 ));
+                return;
+            }
+            if is_head {
+                responder.respond(with_no_store(build_media_success_response(
+                    200,
+                    mime,
+                    total,
+                    None,
+                    None,
+                    cors_origin.as_deref(),
+                    Vec::new(),
+                )));
                 return;
             }
             const MAX_LOCAL_RANGE_BYTES: u64 = 4 * 1024 * 1024;
@@ -4559,45 +4647,46 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
                     } => {
                         let capped_end = end_inclusive.min(start.saturating_add(MAX_LOCAL_RANGE_BYTES - 1));
                         let want_len = capped_end - start + 1;
-                        let body = if is_head {
-                            Vec::new()
-                        } else {
-                            let Ok(mut f) = tokio::fs::File::open(&valid_path).await else {
-                                responder.respond(build_media_error_response(
-                                    500,
-                                    "Failed to open attachment",
-                                    cors_origin.as_deref(),
-                                    None,
-                                ));
-                                return;
-                            };
-                            if f.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-                                responder.respond(build_media_error_response(
-                                    500,
-                                    "Failed to seek attachment",
-                                    cors_origin.as_deref(),
-                                    None,
-                                ));
-                                return;
-                            }
-                            let mut buf = Vec::with_capacity(want_len.min(MAX_LOCAL_RANGE_BYTES) as usize);
-                            if f.take(want_len).read_to_end(&mut buf).await.is_err() {
-                                responder.respond(build_media_error_response(
-                                    500,
-                                    "Failed to read attachment",
-                                    cors_origin.as_deref(),
-                                    None,
-                                ));
-                                return;
-                            }
-                            buf
+                        let Ok(mut f) = tokio::fs::File::open(&valid_path).await else {
+                            responder.respond(build_media_error_response(
+                                500,
+                                "Failed to open attachment",
+                                cors_origin.as_deref(),
+                                None,
+                            ));
+                            return;
                         };
-                        let slice_len = if is_head { want_len } else { body.len() as u64 };
-                        let actual_end = if slice_len == 0 {
-                            start
-                        } else {
-                            start + slice_len - 1
-                        };
+                        if f.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+                            responder.respond(build_media_error_response(
+                                500,
+                                "Failed to seek attachment",
+                                cors_origin.as_deref(),
+                                None,
+                            ));
+                            return;
+                        }
+                        let mut body = Vec::with_capacity(want_len.min(MAX_LOCAL_RANGE_BYTES) as usize);
+                        if f.take(want_len).read_to_end(&mut body).await.is_err() {
+                            responder.respond(build_media_error_response(
+                                500,
+                                "Failed to read attachment",
+                                cors_origin.as_deref(),
+                                None,
+                            ));
+                            return;
+                        }
+                        let slice_len = body.len() as u64;
+                        if total > 0 && slice_len == 0 {
+                            let cr = format!("bytes */{total}");
+                            responder.respond(with_no_store(build_media_error_response(
+                                416,
+                                "Range Not Satisfiable",
+                                cors_origin.as_deref(),
+                                Some(&cr),
+                            )));
+                            return;
+                        }
+                        let actual_end = start + slice_len - 1;
                         responder.respond(with_no_store(build_media_success_response(
                             206,
                             mime,
@@ -4622,49 +4711,63 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
                     ParsedByteRange::Ignore => {}
                 }
             }
-            // Non-range request: serve first chunk up to 4 MiB or full file if <= 4 MiB (206 if truncated).
-            let want_len = total.min(MAX_LOCAL_RANGE_BYTES);
-            let body = if is_head {
-                Vec::new()
+            // Non-range GET: serve full 200 OK for images/thumbs up to 64 MiB and regular files
+            // up to 8 MiB; only window very large streams/files to bound RAM usage.
+            let local_kind = if mime.starts_with("image/") {
+                "image"
             } else {
-                let Ok(f) = tokio::fs::File::open(&valid_path).await else {
-                    responder.respond(build_media_error_response(
-                        500,
-                        "Failed to open attachment",
-                        cors_origin.as_deref(),
-                        None,
-                    ));
-                    return;
-                };
-                let mut buf = Vec::with_capacity(want_len as usize);
-                if f.take(want_len).read_to_end(&mut buf).await.is_err() {
-                    responder.respond(build_media_error_response(
-                        500,
-                        "Failed to read attachment",
-                        cors_origin.as_deref(),
-                        None,
-                    ));
-                    return;
-                }
-                buf
+                infer_media_kind_for_attachment(file_name, "")
             };
-            let slice_len = if is_head { want_len } else { body.len() as u64 };
-            if total > MAX_LOCAL_RANGE_BYTES && slice_len > 0 {
-                responder.respond(with_no_store(build_media_success_response(
-                    206,
-                    mime,
-                    slice_len,
-                    Some(format!("bytes 0-{}/{total}", slice_len - 1)),
-                    None,
-                    cors_origin.as_deref(),
-                    body,
-                )));
+            let serve_full = should_serve_full_without_range(false, local_kind, total);
+            let want_len = if serve_full {
+                total
             } else {
+                total.min(MAX_LOCAL_RANGE_BYTES)
+            };
+            let Ok(f) = tokio::fs::File::open(&valid_path).await else {
+                responder.respond(build_media_error_response(
+                    500,
+                    "Failed to open attachment",
+                    cors_origin.as_deref(),
+                    None,
+                ));
+                return;
+            };
+            let mut body = Vec::with_capacity(want_len as usize);
+            if f.take(want_len).read_to_end(&mut body).await.is_err() {
+                responder.respond(build_media_error_response(
+                    500,
+                    "Failed to read attachment",
+                    cors_origin.as_deref(),
+                    None,
+                ));
+                return;
+            }
+            let slice_len = body.len() as u64;
+            if serve_full || slice_len >= total {
                 responder.respond(with_no_store(build_media_success_response(
                     200,
                     mime,
                     slice_len,
                     None,
+                    None,
+                    cors_origin.as_deref(),
+                    body,
+                )));
+            } else if slice_len == 0 {
+                let cr = format!("bytes */{total}");
+                responder.respond(with_no_store(build_media_error_response(
+                    416,
+                    "Range Not Satisfiable",
+                    cors_origin.as_deref(),
+                    Some(&cr),
+                )));
+            } else {
+                responder.respond(with_no_store(build_media_success_response(
+                    206,
+                    mime,
+                    slice_len,
+                    Some(format!("bytes 0-{}/{total}", slice_len - 1)),
                     None,
                     cors_origin.as_deref(),
                     body,
@@ -4929,18 +5032,20 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
                 responder.respond(err_resp);
                 return;
             }
-            if let Some(ref rh) = range_hdr {
-                if matches!(
-                    parse_http_byte_range(rh, 0),
-                    ParsedByteRange::Unsatisfiable
-                ) {
-                    responder.respond(build_media_error_response(
-                        416,
-                        "Range Not Satisfiable",
-                        cors_origin.as_deref(),
-                        Some("bytes */0"),
-                    ));
-                    return;
+            if !is_head {
+                if let Some(ref rh) = range_hdr {
+                    if matches!(
+                        parse_http_byte_range(rh, 0),
+                        ParsedByteRange::Unsatisfiable
+                    ) {
+                        responder.respond(build_media_error_response(
+                            416,
+                            "Range Not Satisfiable",
+                            cors_origin.as_deref(),
+                            Some("bytes */0"),
+                        ));
+                        return;
+                    }
                 }
             }
             responder.respond(build_media_success_response(
@@ -4955,38 +5060,49 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
             return;
         }
 
+        if is_head {
+            responder.respond(build_media_success_response(
+                200,
+                &effective_mime,
+                total,
+                None,
+                Some(content_disposition.as_str()),
+                cors_origin.as_deref(),
+                Vec::new(),
+            ));
+            return;
+        }
+
         if let Some(ref rh) = range_hdr {
             match parse_http_byte_range(rh, total) {
                 ParsedByteRange::Valid {
                     start,
                     end_inclusive,
                 } => {
-                    let body = if is_head {
-                        Vec::new()
-                    } else {
-                        match vault.read_range(&obj, start, end_inclusive).await {
-                            Ok(bytes) => bytes,
-                            Err(_) => {
-                                responder.respond(build_media_error_response(
-                                    502,
-                                    "Failed to read cached media range",
-                                    cors_origin.as_deref(),
-                                    None,
-                                ));
-                                return;
-                            }
+                    let body = match vault.read_range(&obj, start, end_inclusive).await {
+                        Ok(bytes) => bytes,
+                        Err(_) => {
+                            responder.respond(build_media_error_response(
+                                502,
+                                "Failed to read cached media range",
+                                cors_origin.as_deref(),
+                                None,
+                            ));
+                            return;
                         }
                     };
-                    let slice_len = if is_head {
-                        end_inclusive - start + 1
-                    } else {
-                        body.len() as u64
-                    };
-                    let actual_end = if is_head || slice_len == 0 {
-                        end_inclusive
-                    } else {
-                        start + slice_len - 1
-                    };
+                    let slice_len = body.len() as u64;
+                    if slice_len == 0 {
+                        let cr = format!("bytes */{total}");
+                        responder.respond(build_media_error_response(
+                            416,
+                            "Range Not Satisfiable",
+                            cors_origin.as_deref(),
+                            Some(&cr),
+                        ));
+                        return;
+                    }
+                    let actual_end = start + slice_len - 1;
                     responder.respond(build_media_success_response(
                         206,
                         &effective_mime,
@@ -5012,24 +5128,20 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
             }
         }
 
-        if should_serve_full_without_range(is_head, &kind, total) {
-            let body = if is_head {
-                Vec::new()
-            } else {
-                match vault.read_range(&obj, 0, total - 1).await {
-                    Ok(bytes) => bytes,
-                    Err(_) => {
-                        responder.respond(build_media_error_response(
-                            502,
-                            "Failed to read cached media",
-                            cors_origin.as_deref(),
-                            None,
-                        ));
-                        return;
-                    }
+        if should_serve_full_without_range(false, &kind, total) {
+            let body = match vault.read_range(&obj, 0, total - 1).await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    responder.respond(build_media_error_response(
+                        502,
+                        "Failed to read cached media",
+                        cors_origin.as_deref(),
+                        None,
+                    ));
+                    return;
                 }
             };
-            let len = if is_head { total } else { body.len() as u64 };
+            let len = body.len() as u64;
             responder.respond(build_media_success_response(
                 200,
                 &effective_mime,
@@ -5054,11 +5166,17 @@ pub(crate) fn handle_teza_media_protocol<R: tauri::Runtime>(
                 }
             };
             let slice_len = body.len() as u64;
-            let actual_end = if slice_len == 0 {
-                end_inclusive
-            } else {
-                slice_len - 1
-            };
+            if slice_len == 0 {
+                let cr = format!("bytes */{total}");
+                responder.respond(build_media_error_response(
+                    416,
+                    "Range Not Satisfiable",
+                    cors_origin.as_deref(),
+                    Some(&cr),
+                ));
+                return;
+            }
+            let actual_end = slice_len - 1;
             responder.respond(build_media_success_response(
                 206,
                 &effective_mime,
@@ -5121,8 +5239,14 @@ pub(crate) async fn media_save_config(
             .save_to_file(&state.paths.media_config_file())
             .map_err(|e| format!("Không lưu được cấu hình kho media: {e}"))?;
         let arc = Arc::new(rebound);
-        let mut guard = state.media_vault.write().await;
-        *guard = arc.clone();
+        {
+            let mut guard = state.media_vault.write().await;
+            *guard = arc.clone();
+        }
+        {
+            let store = state.store.lock().await;
+            let _ = store.reset_all_local_media_state_for_vault_switch();
+        }
         arc
     } else {
         next_cfg
@@ -5677,5 +5801,83 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'demo.mp4':
         assert_eq!(dur_ms, 83_450);
         assert_eq!(w, 1920);
         assert_eq!(h, 1080);
+    }
+
+    #[test]
+    fn media_protocol_hardening_svg_sniffing_csp_thumb_full_and_auto_ingest_cap() {
+        // 1. Thumbnails follow image full-serve cap (up to 64 MiB) without unsolicited 206.
+        assert!(should_serve_full_without_range(
+            false,
+            "thumb",
+            32 * 1024 * 1024
+        ));
+        assert!(should_serve_full_without_range(
+            false,
+            "image",
+            MEDIA_PROTOCOL_IMAGE_FULL_MAX_BYTES
+        ));
+        assert!(!should_serve_full_without_range(
+            false,
+            "thumb",
+            MEDIA_PROTOCOL_IMAGE_FULL_MAX_BYTES + 1
+        ));
+
+        // 2. Success responses emit strict sandbox CSP header.
+        let resp = build_media_success_response(
+            200,
+            "image/png",
+            4,
+            None,
+            None,
+            None,
+            vec![137, 80, 78, 71],
+        );
+        assert_eq!(
+            resp.headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; sandbox")
+        );
+
+        // 3. Local attachment SVG detection works for both extension and sniffed content.
+        assert_eq!(
+            infer_mime_from_filename_and_bytes("vector.svg", None),
+            "image/svg+xml"
+        );
+        assert_eq!(
+            infer_mime_from_filename_and_bytes("vector.svgz", None),
+            "image/svg+xml"
+        );
+        assert!(is_forbidden_svg_mime(infer_mime_from_filename_and_bytes(
+            "vector.svg",
+            None
+        )));
+        assert!(is_forbidden_local_svg("logo.SVG", b""));
+        assert!(is_forbidden_local_svg("logo.svgz", b""));
+        assert!(is_forbidden_local_svg(
+            "disguised.png",
+            b"\xEF\xBB\xBF<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
+        ));
+        assert!(is_forbidden_local_svg(
+            "disguised.bin",
+            b"<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\">"
+        ));
+        assert!(!is_forbidden_local_svg(
+            "photo.png",
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+        ));
+        assert!(!is_forbidden_local_svg(
+            "invoice.xml",
+            b"<?xml version=\"1.0\"?><HDon><DLHDon></DLHDon></HDon>"
+        ));
+
+        // 4. Outgoing auto-ingest cap strictly enforces 1..=100 MiB.
+        assert!(!should_auto_ingest_outgoing_attachment(0));
+        assert!(should_auto_ingest_outgoing_attachment(
+            MEDIA_VAULT_AUTO_INGEST_MAX_BYTES
+        ));
+        assert!(!should_auto_ingest_outgoing_attachment(
+            MEDIA_VAULT_AUTO_INGEST_MAX_BYTES + 1
+        ));
     }
 }

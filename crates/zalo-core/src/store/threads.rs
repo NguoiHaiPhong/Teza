@@ -144,11 +144,11 @@ fn normalize_member_uid(raw: &str) -> String {
 
 impl MessageStore {
     pub fn upsert_thread(&self, t: &ThreadDto) -> Result<()> {
-        self.upsert_thread_inner(t, false, false, false)
+        self.upsert_thread_inner(t, false, false, false, false)
     }
 
     pub fn upsert_thread_synced(&self, t: &ThreadDto) -> Result<()> {
-        self.upsert_thread_inner(t, true, false, false)
+        self.upsert_thread_inner(t, true, true, false, false)
     }
 
     pub fn upsert_thread_synced_with_read_state(
@@ -157,14 +157,43 @@ impl MessageStore {
         overwrite_pinned: bool,
         remote_read_authoritative: bool,
     ) -> Result<()> {
-        self.upsert_thread_inner(t, overwrite_pinned, remote_read_authoritative, false)
+        self.upsert_thread_inner(
+            t,
+            overwrite_pinned,
+            overwrite_pinned,
+            remote_read_authoritative,
+            false,
+        )
     }
 
     /// Upsert a batch of synced threads in a single SQLite transaction with a single
     /// watermark preload and prepared statement cache (100× faster than per-row autocommit).
+    ///
+    /// Preserves legacy behavior where each item's `overwrite_pinned` also governs alias
+    /// overwrite; prefer [`Self::upsert_threads_synced_batch_with_aliases`] when alias sync
+    /// status is tracked independently of pin sync status.
     pub fn upsert_threads_synced_batch(
         &mut self,
         items: &[(&ThreadDto, bool, bool)],
+    ) -> Result<()> {
+        self.upsert_threads_synced_batch_inner(items, None)
+    }
+
+    /// Upsert a batch of synced threads in a single SQLite transaction while controlling
+    /// alias overwrite (`overwrite_aliases`) independently from pin overwrite (`overwrite_pinned`)
+    /// so a failed `fetch_alias_map` never wipes existing contact aliases.
+    pub fn upsert_threads_synced_batch_with_aliases(
+        &mut self,
+        items: &[(&ThreadDto, bool, bool)],
+        overwrite_aliases: bool,
+    ) -> Result<()> {
+        self.upsert_threads_synced_batch_inner(items, Some(overwrite_aliases))
+    }
+
+    fn upsert_threads_synced_batch_inner(
+        &mut self,
+        items: &[(&ThreadDto, bool, bool)],
+        overwrite_aliases_override: Option<bool>,
     ) -> Result<()> {
         if items.is_empty() {
             return Ok(());
@@ -182,12 +211,14 @@ impl MessageStore {
             }
         }
         for &(t, overwrite_pinned, remote_read_authoritative) in items {
+            let overwrite_aliases = overwrite_aliases_override.unwrap_or(overwrite_pinned);
             let cleared_before_ts = watermarks.get(t.id.trim()).copied().unwrap_or(0);
             Self::upsert_thread_on_conn(
                 &tx,
                 &self.cipher,
                 t,
                 overwrite_pinned,
+                overwrite_aliases,
                 remote_read_authoritative,
                 cleared_before_ts,
             )?;
@@ -201,6 +232,7 @@ impl MessageStore {
         cipher: &DbCipher,
         t: &ThreadDto,
         overwrite_pinned: bool,
+        overwrite_aliases: bool,
         remote_read_authoritative: bool,
         cleared_before_ts: i64,
     ) -> Result<()> {
@@ -264,7 +296,7 @@ impl MessageStore {
                 title = CASE
                     WHEN ?25 = 0 THEN excluded.title
                     WHEN ?12 = 1 THEN threads.title
-                    WHEN ?14 = 0 AND threads.alias != '' THEN threads.title
+                    WHEN ?27 = 0 AND threads.alias != '' THEN threads.title
                     ELSE excluded.title
                 END,
                 title_norm = '',
@@ -274,7 +306,7 @@ impl MessageStore {
                 END,
                 alias = CASE
                     WHEN ?25 = 0 THEN excluded.alias
-                    WHEN ?14 = 1 THEN excluded.alias
+                    WHEN ?27 = 1 THEN excluded.alias
                     ELSE threads.alias
                 END,
                 avatar = CASE WHEN ?11 = 1 THEN threads.avatar ELSE excluded.avatar END,
@@ -336,6 +368,7 @@ impl MessageStore {
             orig_fallback,
             alias_empty,
             t.ttl_ms.max(0),
+            overwrite_aliases as i64,
         ])?;
         Ok(())
     }
@@ -344,6 +377,7 @@ impl MessageStore {
         &self,
         t: &ThreadDto,
         overwrite_pinned: bool,
+        overwrite_aliases: bool,
         remote_read_authoritative: bool,
         ignore_clear_watermark: bool,
     ) -> Result<()> {
@@ -357,6 +391,7 @@ impl MessageStore {
             &self.cipher,
             t,
             overwrite_pinned,
+            overwrite_aliases,
             remote_read_authoritative,
             cleared_before_ts,
         )
@@ -1332,7 +1367,7 @@ impl MessageStore {
             is_low_priority: false,
             ttl_ms: 0,
         };
-        self.upsert_thread_inner(&dto, false, false, true)?;
+        self.upsert_thread_inner(&dto, false, false, false, true)?;
         Ok(dto)
     }
 

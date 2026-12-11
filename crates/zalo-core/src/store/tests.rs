@@ -14075,3 +14075,543 @@ fn purge_expired_messages_inserts_gdrive_deleted_tombstones_and_propagates_via_d
     assert!(dev_b.get_message("t_exp_sync", "m_expired").unwrap().is_none());
     assert!(dev_b.get_message("t_exp_sync", "m_live").unwrap().is_some());
 }
+
+#[test]
+fn upsert_threads_synced_batch_with_aliases_preserves_aliases_when_aliases_sync_failed() {
+    let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+    let initial = ThreadDto {
+        id: "u_alias_1".into(),
+        title: "Sếp An".into(),
+        original_name: "Nguyễn Văn An".into(),
+        alias: "Sếp An".into(),
+        kind: ThreadKind::Direct,
+        last_ts: 1_700_000_010_000,
+        is_pinned: true,
+        ..Default::default()
+    };
+    store.upsert_thread_synced(&initial).unwrap();
+
+    let incoming_without_alias_and_unpinned = ThreadDto {
+        id: "u_alias_1".into(),
+        title: "Nguyễn Văn An".into(),
+        original_name: "Nguyễn Văn An".into(),
+        alias: String::new(),
+        kind: ThreadKind::Direct,
+        last_ts: 1_700_000_020_000,
+        is_pinned: false,
+        ..Default::default()
+    };
+
+    // Pin sync succeeded (`overwrite_pinned = true`), but `fetch_alias_map` failed (`overwrite_aliases = false`).
+    // Unpin must apply while existing alias & alias-backed title MUST NOT be wiped!
+    store
+        .upsert_threads_synced_batch_with_aliases(
+            &[(&incoming_without_alias_and_unpinned, true, false)],
+            false,
+        )
+        .unwrap();
+    let after_failed_alias = store.get_thread_by_id("u_alias_1").unwrap().unwrap();
+    assert!(!after_failed_alias.is_pinned);
+    assert_eq!(after_failed_alias.alias, "Sếp An");
+    assert_eq!(after_failed_alias.title, "Sếp An");
+    assert_eq!(after_failed_alias.original_name, "Nguyễn Văn An");
+
+    // Once `fetch_alias_map` succeeds (`overwrite_aliases = true`), cleared alias is applied cleanly.
+    store
+        .upsert_threads_synced_batch_with_aliases(
+            &[(&incoming_without_alias_and_unpinned, true, false)],
+            true,
+        )
+        .unwrap();
+    let after_synced_alias = store.get_thread_by_id("u_alias_1").unwrap().unwrap();
+    assert_eq!(after_synced_alias.alias, "");
+    assert_eq!(after_synced_alias.title, "Nguyễn Văn An");
+}
+
+#[test]
+fn reset_all_local_media_state_for_vault_switch_preserves_cloud_and_message_links() {
+    let store = MessageStore::open(Path::new(":memory:")).unwrap();
+    store
+        .upsert_media_object(&MediaObjectRecord {
+            sha256: "sha_local_cloud".into(),
+            kind: "image".into(),
+            mime: "image/jpeg".into(),
+            size_bytes: 4096,
+            thumb_sha256: None,
+            width: Some(800),
+            height: Some(600),
+            duration_ms: None,
+            local_state: MEDIA_LOCAL_STATE_LOCAL,
+            local_rel_path: Some("blobs/a.bin".into()),
+            is_encrypted: true,
+            pin_count: 1,
+            created_ts: 1000,
+            last_accessed_ts: 1000,
+            cloud_provider: Some("gdrive".into()),
+            cloud_file_id: Some("gd_a".into()),
+            cloud_encrypted: true,
+            cloud_key_ver: 1,
+            cloud_synced_ts: Some(1000),
+        })
+        .unwrap();
+    store
+        .upsert_media_object(&MediaObjectRecord {
+            sha256: "sha_cloud_only".into(),
+            kind: "file".into(),
+            mime: "application/pdf".into(),
+            size_bytes: 8192,
+            thumb_sha256: None,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_state: MEDIA_LOCAL_STATE_MISSING,
+            local_rel_path: None,
+            is_encrypted: true,
+            pin_count: 0,
+            created_ts: 1000,
+            last_accessed_ts: 1000,
+            cloud_provider: Some("gdrive".into()),
+            cloud_file_id: Some("gd_b".into()),
+            cloud_encrypted: true,
+            cloud_key_ver: 1,
+            cloud_synced_ts: Some(1000),
+        })
+        .unwrap();
+    store
+        .link_message_media(&MessageMediaRecord {
+            thread_id: "t1".into(),
+            msg_id: "m1".into(),
+            variant: "primary".into(),
+            url_hash: "uh_m1".into(),
+            sha256: Some("sha_local_cloud".into()),
+            original_name: Some("pic.jpg".into()),
+            saved_user_path: None,
+            cdn_status: MEDIA_CDN_STATUS_OK,
+            updated_ts: 1000,
+        })
+        .unwrap();
+
+    let reset_count = store
+        .reset_all_local_media_state_for_vault_switch()
+        .unwrap();
+    assert_eq!(reset_count, 1);
+
+    let obj = store.get_media_object("sha_local_cloud").unwrap().unwrap();
+    assert_eq!(obj.local_state, MEDIA_LOCAL_STATE_MISSING);
+    assert!(obj.local_rel_path.is_none());
+    assert_eq!(obj.cloud_file_id.as_deref(), Some("gd_a"));
+    assert!(obj.cloud_encrypted);
+
+    let mm = store
+        .get_message_media_record("t1", "m1", "primary")
+        .unwrap()
+        .unwrap();
+    assert_eq!(mm.sha256.as_deref(), Some("sha_local_cloud"));
+}
+
+#[test]
+fn kind_filtered_cleanup_and_message_evict_preserve_unrelated_pinned_and_shared_thumbs() {
+    let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t_thumb".into(),
+            title: "Media Thread".into(),
+            kind: ThreadKind::Group,
+            last_ts: 5000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mk_obj = |sha: &str, kind: &str, size: u64, rel: &str, pins: u32, thumb: Option<&str>| {
+        MediaObjectRecord {
+            sha256: sha.into(),
+            kind: kind.into(),
+            mime: "application/octet-stream".into(),
+            size_bytes: size,
+            thumb_sha256: thumb.map(str::to_string),
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_state: MEDIA_LOCAL_STATE_LOCAL,
+            local_rel_path: Some(rel.into()),
+            is_encrypted: true,
+            pin_count: pins,
+            created_ts: 1000,
+            last_accessed_ts: 1000,
+            cloud_provider: None,
+            cloud_file_id: None,
+            cloud_encrypted: false,
+            cloud_key_ver: 0,
+            cloud_synced_ts: None,
+        }
+    };
+    let link = |store: &MessageStore, mid: &str, variant: &str, sha: &str| {
+        store
+            .link_message_media(&MessageMediaRecord {
+                thread_id: "t_thumb".into(),
+                msg_id: mid.into(),
+                variant: variant.into(),
+                url_hash: format!("uh-{mid}-{variant}"),
+                sha256: Some(sha.into()),
+                original_name: None,
+                saved_user_path: None,
+                cdn_status: MEDIA_CDN_STATUS_OK,
+                updated_ts: 1000,
+            })
+            .unwrap();
+    };
+
+    // Photo + its thumb (should BOTH be evicted on `kinds = ["photo"]`)
+    store
+        .upsert_media_object(&mk_obj("sha_tp", "thumb", 300, "blobs/tp.bin", 0, None))
+        .unwrap();
+    store
+        .upsert_media_object(&mk_obj(
+            "sha_p",
+            "photo",
+            2000,
+            "blobs/p.bin",
+            0,
+            Some("sha_tp"),
+        ))
+        .unwrap();
+    link(&store, "m_photo", "primary", "sha_p");
+    link(&store, "m_photo", "thumb", "sha_tp");
+
+    // Video + sibling message_media thumb (NO thumb_sha256 column!) — MUST survive `kinds = ["photo"]`!
+    store
+        .upsert_media_object(&mk_obj("sha_tv", "thumb", 400, "blobs/tv.bin", 0, None))
+        .unwrap();
+    store
+        .upsert_media_object(&mk_obj("sha_v", "video", 9000, "blobs/v.bin", 0, None))
+        .unwrap();
+    link(&store, "m_video", "primary", "sha_v");
+    link(&store, "m_video", "thumb", "sha_tv");
+
+    // Unpinned photo whose thumb is explicitly pinned (`pin_count = 1`) — thumb MUST survive `!include_pinned`!
+    store
+        .upsert_media_object(&mk_obj("sha_tp_pin", "thumb", 350, "blobs/tp_pin.bin", 1, None))
+        .unwrap();
+    store
+        .upsert_media_object(&mk_obj(
+            "sha_p2",
+            "photo",
+            1500,
+            "blobs/p2.bin",
+            0,
+            Some("sha_tp_pin"),
+        ))
+        .unwrap();
+    link(&store, "m_photo2", "primary", "sha_p2");
+    link(&store, "m_photo2", "thumb", "sha_tp_pin");
+
+    let photo_only = vec!["photo".to_string()];
+    let (res, paths) = store
+        .clear_local_media_for_thread("t_thumb", Some(&photo_only), false, false)
+        .unwrap();
+    assert_eq!(res.removed_objects, 2);
+    assert!(paths.contains(&"blobs/p.bin".to_string()));
+    assert!(paths.contains(&"blobs/tp.bin".to_string()));
+    assert!(paths.contains(&"blobs/p2.bin".to_string()));
+    assert!(!paths.contains(&"blobs/tv.bin".to_string()));
+    assert!(!paths.contains(&"blobs/tp_pin.bin".to_string()));
+    assert_eq!(
+        store.get_media_object("sha_tv").unwrap().unwrap().local_state,
+        MEDIA_LOCAL_STATE_LOCAL
+    );
+    assert_eq!(
+        store.get_media_object("sha_tp_pin").unwrap().unwrap().local_state,
+        MEDIA_LOCAL_STATE_LOCAL
+    );
+
+    // `evict_local_media_for_messages` must NOT evict a thumbnail referenced by an unselected message
+    // in `message_media` or a thumbnail with `pin_count > 0` when `!include_pinned`.
+    store
+        .upsert_media_object(&mk_obj("sha_sh_t", "thumb", 250, "blobs/sh_t.bin", 0, None))
+        .unwrap();
+    store
+        .upsert_media_object(&mk_obj(
+            "sha_sel_p",
+            "photo",
+            1000,
+            "blobs/sel_p.bin",
+            0,
+            Some("sha_sh_t"),
+        ))
+        .unwrap();
+    link(&store, "m_sel", "primary", "sha_sel_p");
+    link(&store, "m_sel", "thumb", "sha_sh_t");
+    link(&store, "m_unsel", "thumb", "sha_sh_t");
+
+    store
+        .upsert_media_object(&mk_obj("sha_pin_t2", "thumb", 260, "blobs/pin_t2.bin", 1, None))
+        .unwrap();
+    store
+        .upsert_media_object(&mk_obj(
+            "sha_sel_p2",
+            "photo",
+            1100,
+            "blobs/sel_p2.bin",
+            0,
+            Some("sha_pin_t2"),
+        ))
+        .unwrap();
+    link(&store, "m_sel2", "primary", "sha_sel_p2");
+    link(&store, "m_sel2", "thumb", "sha_pin_t2");
+
+    let (ev_res, ev_paths) = store
+        .evict_local_media_for_messages(
+            &[
+                ("t_thumb".into(), "m_sel".into()),
+                ("t_thumb".into(), "m_sel2".into()),
+            ],
+            false,
+        )
+        .unwrap();
+    assert_eq!(ev_res.removed_objects, 2);
+    assert!(!ev_paths.contains(&"blobs/sh_t.bin".to_string()));
+    assert!(!ev_paths.contains(&"blobs/pin_t2.bin".to_string()));
+    assert_eq!(
+        store.get_media_object("sha_sh_t").unwrap().unwrap().local_state,
+        MEDIA_LOCAL_STATE_LOCAL
+    );
+    assert_eq!(
+        store.get_media_object("sha_pin_t2").unwrap().unwrap().local_state,
+        MEDIA_LOCAL_STATE_LOCAL
+    );
+}
+
+#[test]
+fn in_thread_korean_choseong_search_finds_older_matches_beyond_candidate_cap() {
+    let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t_ko".into(),
+            title: "Korean Chat".into(),
+            kind: ThreadKind::Direct,
+            last_ts: 1_700_000_100_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Older Korean message well beyond `candidate_cap = safe_limit * 2 = 10` for `limit = 5`.
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m_ko_old".into(),
+            thread_id: "t_ko".into(),
+            sender_id: "u1".into(),
+            sender_name: "Minji".into(),
+            text: "안녕하세요 한국어 보고서 공유합니다".into(),
+            msg_type: "chat.text".into(),
+            ts: 1_700_000_001_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    for i in 0..30_i64 {
+        store
+            .upsert_message(&MessageDto {
+                msg_id: format!("m_en_{i:02}"),
+                thread_id: "t_ko".into(),
+                sender_id: "u2".into(),
+                sender_name: "Alex".into(),
+                text: format!("Regular English status update #{i}"),
+                msg_type: "chat.text".into(),
+                ts: 1_700_000_010_000 + i * 1_000,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    let hits = store
+        .search_thread_messages("t_ko", "ㅎㄱ", None, None, None, None, 5)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].msg_id, "m_ko_old");
+}
+
+#[test]
+fn local_backup_import_backfills_text_before_sanitizing_text_styles() {
+    let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+    let thread = ThreadDto {
+        id: "t_styles".into(),
+        title: "Styles Thread".into(),
+        kind: ThreadKind::Direct,
+        last_ts: 1_700_000_010_000,
+        ..Default::default()
+    };
+    store.upsert_thread(&thread).unwrap();
+    // Existing local row has empty text and no styles.
+    store
+        .upsert_message(&MessageDto {
+            msg_id: "m_style_1".into(),
+            thread_id: "t_styles".into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: String::new(),
+            msg_type: "webchat".into(),
+            ts: 1_700_000_010_000,
+            text_styles: None,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let rich = MessageDto {
+        msg_id: "m_style_1".into(),
+        thread_id: "t_styles".into(),
+        sender_id: "u1".into(),
+        sender_name: "An".into(),
+        text: "Quan trọng".into(),
+        msg_type: "webchat".into(),
+        ts: 1_700_000_010_000,
+        text_styles: Some(vec![crate::chat::TextStyleSpanDto {
+            start: 0,
+            len: 10,
+            st: "b".into(),
+        }]),
+        ..Default::default()
+    };
+    let stats = store.import_local_history_data(&[thread], &[rich]).unwrap();
+    assert_eq!(stats.imported_messages, 1);
+
+    let restored = store.get_message("t_styles", "m_style_1").unwrap().unwrap();
+    assert_eq!(restored.text, "Quan trọng");
+    let styles = restored
+        .text_styles
+        .expect("backfilled text_styles must not be dropped against pre-backfill empty text");
+    assert_eq!(styles.len(), 1);
+    assert_eq!(styles[0].start, 0);
+    assert_eq!(styles[0].len, 10);
+    assert_eq!(styles[0].st, "b");
+}
+
+#[test]
+fn update_scheduled_message_rejects_switching_targetless_ai_prompt_to_message() {
+    let store = MessageStore::open(Path::new(":memory:")).unwrap();
+    let created = store
+        .create_scheduled_message(&NewScheduledMessageInput {
+            thread_id: String::new(),
+            thread_title: String::new(),
+            thread_kind: "direct".into(),
+            task_kind: "ai_prompt".into(),
+            text: "Tóm tắt tin nhắn chưa đọc".into(),
+            send_at_ts: 1_800_000_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(created.task_kind, "ai_prompt");
+    assert!(created.thread_id.is_empty());
+
+    let err = store
+        .update_scheduled_message(
+            &created.id,
+            &UpdateScheduledMessageInput {
+                task_kind: Some("message".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Vui lòng chọn người nhận"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn gdrive_delta_import_preserves_local_alias_title_and_sets_cloud_encrypted_on_conflict() {
+    let store = MessageStore::open(Path::new(":memory:")).unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "u_gd_alias".into(),
+            title: "Sếp An".into(),
+            original_name: "Nguyễn Văn An".into(),
+            alias: "Sếp An".into(),
+            kind: ThreadKind::Direct,
+            last_ts: 1_700_000_010_000,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_media_object(&MediaObjectRecord {
+            sha256: "sha_gd_conflict".into(),
+            kind: "image".into(),
+            mime: "image/jpeg".into(),
+            size_bytes: 2048,
+            thumb_sha256: None,
+            width: None,
+            height: None,
+            duration_ms: None,
+            local_state: MEDIA_LOCAL_STATE_LOCAL,
+            local_rel_path: Some("blobs/local_only.bin".into()),
+            is_encrypted: true,
+            pin_count: 0,
+            created_ts: 1000,
+            last_accessed_ts: 1000,
+            cloud_provider: None,
+            cloud_file_id: None,
+            cloud_encrypted: false,
+            cloud_key_ver: 0,
+            cloud_synced_ts: None,
+        })
+        .unwrap();
+
+    let delta = HistoryDeltaBatch {
+        version: HistoryDeltaBatch::CURRENT_VERSION,
+        uid: "u1".into(),
+        device_id: "dev-remote".into(),
+        exported_ts: 1_700_000_020_000,
+        threads: vec![ThreadDto {
+            id: "u_gd_alias".into(),
+            title: "Nguyễn Văn An".into(),
+            original_name: "Nguyễn Văn An".into(),
+            alias: String::new(),
+            kind: ThreadKind::Direct,
+            last_ts: 1_700_000_015_000,
+            ..Default::default()
+        }],
+        messages: Vec::new(),
+        folders: Vec::new(),
+        thread_folders: Vec::new(),
+        translations: Vec::new(),
+        cloud_media: vec![HistoryCloudMediaRecord {
+            thread_id: "u_gd_alias".into(),
+            msg_id: "m_img_1".into(),
+            variant: "primary".into(),
+            url_hash: "uh_gd_1".into(),
+            sha256: "sha_gd_conflict".into(),
+            kind: "image".into(),
+            mime: "image/jpeg".into(),
+            size_bytes: 2048,
+            original_name: Some("photo.jpg".into()),
+            cloud_provider: "gdrive".into(),
+            cloud_file_id: "gd_file_enc_1".into(),
+            cloud_key_ver: 1,
+            cloud_synced_ts: 1_700_000_015_000,
+        }],
+        deleted_messages: Vec::new(),
+        deleted_threads: Vec::new(),
+        messages_truncated: false,
+        cloud_media_truncated: false,
+        mutations_truncated: false,
+        max_message_ts_cursor: None,
+        max_cloud_media_cursor_ts: None,
+        max_mutation_ts_cursor: None,
+    };
+
+    store
+        .import_history_delta_idempotent_detailed(&delta)
+        .unwrap();
+
+    let t = store.get_thread_by_id("u_gd_alias").unwrap().unwrap();
+    assert_eq!(t.alias, "Sếp An");
+    assert_eq!(t.title, "Sếp An");
+
+    let media = store.get_media_object("sha_gd_conflict").unwrap().unwrap();
+    assert_eq!(media.cloud_file_id.as_deref(), Some("gd_file_enc_1"));
+    assert!(
+        media.cloud_encrypted,
+        "cloud_encrypted must be set to true when cloud_file_id is merged on conflict"
+    );
+    assert_eq!(media.cloud_key_ver, 1);
+}

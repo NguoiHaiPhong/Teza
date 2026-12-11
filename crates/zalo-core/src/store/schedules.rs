@@ -650,8 +650,13 @@ impl MessageStore {
             if cur.text.trim().is_empty() {
                 bail!("Cần nhập yêu cầu (prompt) cho tác vụ AI theo lịch");
             }
-        } else if cur.text.trim().is_empty() && cur.attachment_path.trim().is_empty() {
-            bail!("Cần nhập nội dung tin nhắn hoặc tệp đính kèm");
+        } else {
+            if cur.task_kind == "message" && cur.thread_id.trim().is_empty() {
+                bail!("Vui lòng chọn người nhận cho tin nhắn hẹn giờ");
+            }
+            if cur.text.trim().is_empty() && cur.attachment_path.trim().is_empty() {
+                bail!("Cần nhập nội dung tin nhắn hoặc tệp đính kèm");
+            }
         }
         let mut send_at_changed = false;
         let mut recurrence_changed = false;

@@ -408,8 +408,10 @@ export function GroupBoardPanel({
     setEditingRemId(null);
     setConfirmDeleteId(null);
     setExpandedRsvpId(null);
-    if (sectionOpen && threadKind !== "cloud") {
+    if (sectionOpen && threadId && threadKind !== "cloud") {
       void loadBoard();
+    } else {
+      setLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [threadId, threadKind]);
@@ -542,17 +544,18 @@ export function GroupBoardPanel({
       setError(copy.emptyTitleError);
       return;
     }
+    const targetTid = threadId;
     setSavingNewNote(true);
     setError(null);
     try {
-      const created = await bridge.boardCreateNote(threadId, clean, newNotePin);
-      if (!mountedRef.current || activeThreadRef.current !== threadId) return;
+      const created = await bridge.boardCreateNote(targetTid, clean, newNotePin);
+      if (!mountedRef.current || activeThreadRef.current !== targetTid) return;
       setItems((prev) => [created, ...prev.filter((i) => i.id !== created.id)]);
       setNewNoteTitle("");
       setNewNotePin(false);
       setCreateNoteOpen(false);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || activeThreadRef.current !== targetTid) return;
       setError(cleanErrText(err, copy.actionError));
     } finally {
       if (mountedRef.current) setSavingNewNote(false);
@@ -566,15 +569,16 @@ export function GroupBoardPanel({
       setError(copy.emptyTitleError);
       return;
     }
+    const targetTid = threadId;
     setSavingEditNote(true);
     setError(null);
     try {
-      const updated = await bridge.boardUpdateNote(threadId, topicId, clean, editNotePin);
-      if (!mountedRef.current || activeThreadRef.current !== threadId) return;
+      const updated = await bridge.boardUpdateNote(targetTid, topicId, clean, editNotePin);
+      if (!mountedRef.current || activeThreadRef.current !== targetTid) return;
       setItems((prev) => prev.map((i) => (i.id === topicId ? updated : i)));
       setEditingNoteId(null);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || activeThreadRef.current !== targetTid) return;
       setError(cleanErrText(err, copy.actionError));
     } finally {
       if (mountedRef.current) setSavingEditNote(false);
@@ -593,11 +597,12 @@ export function GroupBoardPanel({
       setError(copy.invalidTimeError);
       return;
     }
+    const targetTid = threadId;
     setSavingEditRem(true);
     setError(null);
     try {
       const updated = await bridge.boardUpdateReminder({
-        threadId,
+        threadId: targetTid,
         isGroup,
         topicId: item.id,
         title: clean,
@@ -606,11 +611,11 @@ export function GroupBoardPanel({
         emoji: item.emoji || "⏰",
         pin: item.is_pinned,
       });
-      if (!mountedRef.current || activeThreadRef.current !== threadId) return;
+      if (!mountedRef.current || activeThreadRef.current !== targetTid) return;
       setItems((prev) => prev.map((i) => (i.id === item.id ? updated : i)));
       setEditingRemId(null);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || activeThreadRef.current !== targetTid) return;
       setError(cleanErrText(err, copy.actionError));
     } finally {
       if (mountedRef.current) setSavingEditRem(false);
@@ -619,11 +624,12 @@ export function GroupBoardPanel({
 
   const handleConfirmDelete = async (topicId: string) => {
     if (isLocked || deletingId) return;
+    const targetTid = threadId;
     setDeletingId(topicId);
     setError(null);
     try {
-      const res = await bridge.boardRemoveTopic(threadId, isGroup, topicId);
-      if (!mountedRef.current || activeThreadRef.current !== threadId) return;
+      const res = await bridge.boardRemoveTopic(targetTid, isGroup, topicId);
+      if (!mountedRef.current || activeThreadRef.current !== targetTid) return;
       if (res && typeof res === "object" && "ok" in res && res.ok === false) {
         setError(res.message?.trim() || copy.actionError);
         return;
@@ -631,7 +637,7 @@ export function GroupBoardPanel({
       setItems((prev) => prev.filter((i) => i.id !== topicId));
       setConfirmDeleteId(null);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || activeThreadRef.current !== targetTid) return;
       setError(cleanErrText(err, copy.actionError));
     } finally {
       if (mountedRef.current) setDeletingId(null);
@@ -640,11 +646,12 @@ export function GroupBoardPanel({
 
   const handleRsvp = async (item: BoardTopicItemDto, accept: boolean) => {
     if (!isGroup || isLocked || rsvpBusyId) return;
+    const targetTid = threadId;
     setRsvpBusyId(item.id);
     setError(null);
     try {
-      const rsvpList = await bridge.boardReminderRsvp(threadId, item.id, accept);
-      if (!mountedRef.current || activeThreadRef.current !== threadId) return;
+      const rsvpList = await bridge.boardReminderRsvp(targetTid, item.id, accept);
+      if (!mountedRef.current || activeThreadRef.current !== targetTid) return;
       const meKey = cleanMeUid || "me";
       setItems((prev) =>
         prev.map((entry) => {
@@ -668,7 +675,7 @@ export function GroupBoardPanel({
         }),
       );
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || activeThreadRef.current !== targetTid) return;
       setError(cleanErrText(err, copy.actionError));
     } finally {
       if (mountedRef.current) setRsvpBusyId(null);

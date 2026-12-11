@@ -176,6 +176,17 @@ pub(crate) fn seal_gzip_bytes_with_iters(
     Ok(out)
 }
 
+fn ensure_archive_json_within_limit(json_len: usize, max_bytes: u64) -> Result<()> {
+    if (json_len as u64) > max_bytes {
+        let size_mib = json_len as f64 / (1024.0 * 1024.0);
+        let max_mib = max_bytes / (1024 * 1024);
+        bail!(
+            "Dữ liệu lịch sử sao lưu ({size_mib:.1} MiB) vượt quá giới hạn tối đa {max_mib} MiB của định dạng .tezabak. Hãy xuất theo từng cuộc trò chuyện riêng lẻ."
+        );
+    }
+    Ok(())
+}
+
 /// Serialize, gzip-compress, and encrypt a `LocalHistoryArchiveV1` into a `TZHB` v1 `.tezabak` blob
 /// using an explicit PBKDF2 iteration count (`100_000..=5_000_000`).
 pub fn seal_archive_bytes_with_iters(
@@ -186,6 +197,10 @@ pub fn seal_archive_bytes_with_iters(
     validate_backup_passphrase(passphrase)?;
     let mut json_bytes = serde_json::to_vec(archive)
         .context("Không thể tuần tự hóa dữ liệu lịch sử để sao lưu")?;
+    if let Err(err) = ensure_archive_json_within_limit(json_bytes.len(), TEZABAK_MAX_DECOMPRESSED_BYTES) {
+        volatile_zeroize(&mut json_bytes);
+        return Err(err);
+    }
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     let write_res = encoder.write_all(&json_bytes);
     volatile_zeroize(&mut json_bytes);
@@ -812,6 +827,24 @@ mod tests {
         assert!(
             bomb_err.contains("128 MiB"),
             "expected 128 MiB zip-bomb rejection error, got: {bomb_err}"
+        );
+
+        // 9. Export size guard refuses JSON payloads exceeding TEZABAK_MAX_DECOMPRESSED_BYTES
+        // so export never writes an archive that open_archive_bytes would reject on import.
+        assert!(ensure_archive_json_within_limit(
+            TEZABAK_MAX_DECOMPRESSED_BYTES as usize,
+            TEZABAK_MAX_DECOMPRESSED_BYTES
+        )
+        .is_ok());
+        let export_limit_err = ensure_archive_json_within_limit(
+            (TEZABAK_MAX_DECOMPRESSED_BYTES as usize) + 1,
+            TEZABAK_MAX_DECOMPRESSED_BYTES,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            export_limit_err.contains("128 MiB"),
+            "expected clear 128 MiB export size limit error, got: {export_limit_err}"
         );
     }
 }

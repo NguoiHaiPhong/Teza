@@ -358,6 +358,7 @@ export function createChatStore(): ChatStore {
       const touchedThreads = new Set<string>();
       let nextMessages = messages;
       let messagesChanged = false;
+      let addedMsgIds: Set<string> | null = null;
 
       for (const op of envelope.ops) {
         switch (op.op) {
@@ -407,6 +408,8 @@ export function createChatStore(): ChatStore {
               if (updated !== nextMessages) {
                 nextMessages = updated;
                 messagesChanged = true;
+                if (!addedMsgIds) addedMsgIds = new Set();
+                addedMsgIds.add(op.message.msg_id);
               }
             }
             break;
@@ -418,20 +421,33 @@ export function createChatStore(): ChatStore {
                 if (updated !== nextMessages) {
                   nextMessages = updated;
                   messagesChanged = true;
+                  if (!addedMsgIds) addedMsgIds = new Set();
+                  addedMsgIds.add(op.message.msg_id);
                 }
-              } else if (messagesById.has(op.msg_id)) {
-                nextMessages = nextMessages.map((m) =>
-                  m.msg_id === op.msg_id ? { ...m, is_recalled: true } : m,
-                );
-                messagesChanged = true;
+              } else if (messagesById.has(op.msg_id) || addedMsgIds?.has(op.msg_id)) {
+                const idx = nextMessages.findIndex((m) => m.msg_id === op.msg_id);
+                if (idx >= 0) {
+                  const updated = nextMessages.slice();
+                  updated[idx] = { ...updated[idx], is_recalled: true };
+                  nextMessages = updated;
+                  messagesChanged = true;
+                }
               }
             }
             break;
           }
           case "message_deleted": {
-            if (selectedId && op.thread_id === selectedId && messagesById.has(op.msg_id)) {
-              nextMessages = nextMessages.filter((m) => m.msg_id !== op.msg_id);
-              messagesChanged = true;
+            if (
+              selectedId &&
+              op.thread_id === selectedId &&
+              (messagesById.has(op.msg_id) || addedMsgIds?.has(op.msg_id))
+            ) {
+              const idx = nextMessages.findIndex((m) => m.msg_id === op.msg_id);
+              if (idx >= 0) {
+                nextMessages = nextMessages.filter((m) => m.msg_id !== op.msg_id);
+                addedMsgIds?.delete(op.msg_id);
+                messagesChanged = true;
+              }
             }
             break;
           }

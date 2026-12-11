@@ -1424,6 +1424,7 @@ pub async fn search_stickers(session: &Session, keyword: &str) -> Result<Vec<Sti
             // Fall back to `/suggest/stickers` if `/sticker/search` is rejected/fails
             match fetch_sticker_suggest_result(session, trimmed, "Tìm kiếm", 20).await {
                 Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, 40),
+                Err(err) if is_expired_err(&err) => return Err(err),
                 Err(_) => return Err(search_err),
             }
         }
@@ -1431,24 +1432,26 @@ pub async fn search_stickers(session: &Session, keyword: &str) -> Result<Vec<Sti
 
     // 2. Supplement with `/suggest/stickers` when search returned fewer than 16 stickers
     if out.len() < 16 {
-        if let Ok(items) = fetch_sticker_suggest_result(session, trimmed, "Tìm kiếm", 16).await {
-            merge_unique_stickers(&mut out, &mut seen, items, 40);
+        match fetch_sticker_suggest_result(session, trimmed, "Tìm kiếm", 16).await {
+            Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, 40),
+            Err(err) if is_expired_err(&err) => return Err(err),
+            Err(_) => {}
         }
     }
 
     // 3. Merge canonical synonym results when still thin (< 12)
     if out.len() < 12 {
         for fallback in canonical_sticker_fallback_keywords(trimmed).into_iter().take(2) {
-            if let Ok(items) =
-                fetch_sticker_search_result(session, &fallback, 32, "Tìm kiếm", 16).await
-            {
-                merge_unique_stickers(&mut out, &mut seen, items, 40);
+            match fetch_sticker_search_result(session, &fallback, 32, "Tìm kiếm", 16).await {
+                Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, 40),
+                Err(err) if is_expired_err(&err) => return Err(err),
+                Err(_) => {}
             }
             if out.len() < 12 {
-                if let Ok(items) =
-                    fetch_sticker_suggest_result(session, &fallback, "Tìm kiếm", 12).await
-                {
-                    merge_unique_stickers(&mut out, &mut seen, items, 40);
+                match fetch_sticker_suggest_result(session, &fallback, "Tìm kiếm", 12).await {
+                    Ok(items) => merge_unique_stickers(&mut out, &mut seen, items, 40),
+                    Err(err) if is_expired_err(&err) => return Err(err),
+                    Err(_) => {}
                 }
             }
             if out.len() >= 18 {
@@ -2661,8 +2664,9 @@ pub fn extract_forward_caption(
 }
 
 /// Parses `(cate_id, sticker_id, sticker_type)` from `attachment_name` matching
-/// `sticker_{cid}_{sid}.*` or `sticker_{cid}_{sid}_t{stype}.*` (with `sid > 0`), or extracts
-/// `eid={sid}` / `/thumb/{sid}.png` from `attachment_url` (defaulting `cate_id = 0`, `sticker_type = 1`).
+/// `sticker_{cid}_{sid}.*`, `sticker_{cid}_{sid}_t{stype}.*`, or Sync V2 `sticker:{sid}:{cid}`
+/// (with `sid > 0`), or extracts `eid={sid}` / `/thumb/{sid}.png` from `attachment_url`
+/// (defaulting `cate_id = 0`, `sticker_type = 1`).
 pub fn parse_sticker_ids_and_type_from_message(
     attachment_name: Option<&str>,
     attachment_url: Option<&str>,
@@ -2678,6 +2682,22 @@ pub fn parse_sticker_ids_and_type_from_message(
                             .next()
                             .and_then(|p| p.strip_prefix('t'))
                             .and_then(|s| s.parse::<i64>().ok())
+                            .filter(|&v| v > 0)
+                            .unwrap_or(1);
+                        return Some((cid, sid, stype));
+                    }
+                }
+            }
+        }
+        if let Some(rest) = name.strip_prefix("sticker:") {
+            let mut parts = rest.split(':');
+            if let (Some(sid_s), Some(cid_s)) = (parts.next(), parts.next()) {
+                if let (Ok(sid), Ok(cid)) = (sid_s.trim().parse::<i64>(), cid_s.trim().parse::<i64>())
+                {
+                    if cid >= 0 && sid > 0 {
+                        let stype = parts
+                            .next()
+                            .and_then(|s| s.trim().parse::<i64>().ok())
                             .filter(|&v| v > 0)
                             .unwrap_or(1);
                         return Some((cid, sid, stype));
@@ -2945,13 +2965,46 @@ pub fn has_teza_client_id_watermark(client_id: u64) -> bool {
         && client_id % TEZA_CLIENT_ID_MOD == TEZA_CLIENT_ID_TAG
 }
 
+/// Maximum ahead-of-clock drift (5 seconds) permitted when aligning burst `clientId`s to
+/// Teza's passive watermark residue. Beyond this ceiling, burst calls stay strictly monotonic
+/// (`+1ms`) without ratcheting `LAST_ID` tens of seconds into the future.
+const MAX_CLIENT_ID_WATERMARK_DRIFT_MS: u64 = 5_000;
+
+fn compute_next_client_id(now: u64, last: u64, watermark: bool) -> u64 {
+    let base = now.max(last.saturating_add(1));
+    if !watermark {
+        return apply_teza_client_id_watermark(base, false);
+    }
+    let tagged = apply_teza_client_id_watermark(base, true);
+    if tagged <= now.saturating_add(MAX_CLIENT_ID_WATERMARK_DRIFT_MS) {
+        tagged
+    } else {
+        base
+    }
+}
+
 pub fn next_client_id() -> u64 {
     static LAST_ID: AtomicU64 = AtomicU64::new(0);
     let now = server_now_ms().max(0) as u64;
     let watermark = is_teza_client_id_watermark_enabled();
     let mut chosen = 0u64;
     let _ = LAST_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
-        let next = apply_teza_client_id_watermark(now.max(last.saturating_add(1)), watermark);
+        let next = compute_next_client_id(now, last, watermark);
+        chosen = next;
+        Some(next)
+    });
+    chosen
+}
+
+/// Strictly monotonic (`+1ms`) internal `clientId` for non-message protocol actions
+/// (reactions, recalls, deletes, thumbnail uploads) that never carry the Teza presence
+/// watermark and must not advance the outgoing message watermark counter.
+fn next_internal_client_id() -> u64 {
+    static LAST_INTERNAL_ID: AtomicU64 = AtomicU64::new(0);
+    let now = server_now_ms().max(0) as u64;
+    let mut chosen = 0u64;
+    let _ = LAST_INTERNAL_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+        let next = now.max(last.saturating_add(1));
         chosen = next;
         Some(next)
     });
@@ -4041,7 +4094,7 @@ fn reaction_candidate_hosts(session: &Session) -> Vec<String> {
 }
 
 pub fn next_reaction_client_id() -> u64 {
-    next_client_id()
+    next_internal_client_id()
 }
 
 pub async fn send_reaction(
@@ -4065,7 +4118,7 @@ pub async fn send_reaction_with_client_id(
     emoji: &str,
     remove: bool,
 ) -> Result<u64> {
-    let client_id = next_client_id();
+    let client_id = next_internal_client_id();
     send_reaction_using_client_id(session, thread_id, kind, msg, emoji, remove, client_id).await
 }
 
@@ -4084,7 +4137,7 @@ pub async fn send_reaction_using_client_id(
     let now = if client_id > 0 {
         client_id
     } else {
-        next_client_id()
+        next_internal_client_id()
     };
     let (path, body) =
         build_reaction_request_payload(thread_id, kind, msg, emoji, remove, &session.imei, now)?;
@@ -4226,7 +4279,7 @@ pub async fn recall_message(
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
-    let now = next_client_id();
+    let now = next_internal_client_id();
     let cli_id = msg
         .cli_msg_id
         .as_deref()
@@ -4366,7 +4419,7 @@ pub async fn delete_message(
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
-    let client_id = next_client_id();
+    let client_id = next_internal_client_id();
     let (ep, body) = build_delete_message_payload(
         &session.profile.uid,
         &session.imei,
@@ -5432,6 +5485,36 @@ impl AsyncVoiceDoneRegistry {
     }
 }
 
+struct PendingVoiceWaiterGuard {
+    file_id: String,
+    token: u64,
+    active: bool,
+}
+
+impl PendingVoiceWaiterGuard {
+    fn new(file_id: String, token: u64) -> Self {
+        Self {
+            file_id,
+            token,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingVoiceWaiterGuard {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut reg) = async_voice_done_registry().lock() {
+                reg.cancel_waiter(&self.file_id, self.token);
+            }
+        }
+    }
+}
+
 async fn wait_for_async_voice_done(
     file_id: &str,
     timeout: Duration,
@@ -5448,15 +5531,19 @@ async fn wait_for_async_voice_done(
     };
     match reg_res {
         Ok(ev) => Ok(ev),
-        Err((token, rx)) => match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(ev)) => Ok(ev),
-            _ => {
-                if let Ok(mut reg) = async_voice_done_registry().lock() {
-                    reg.cancel_waiter(fid, token);
+        Err((token, rx)) => {
+            let mut guard = PendingVoiceWaiterGuard::new(fid.to_string(), token);
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(ev)) => {
+                    guard.disarm();
+                    Ok(ev)
                 }
-                anyhow::bail!("Hết thời gian chờ voice_aac_success (fileId={fid})")
+                _ => {
+                    drop(guard);
+                    anyhow::bail!("Hết thời gian chờ voice_aac_success (fileId={fid})")
+                }
             }
-        },
+        }
     }
 }
 
@@ -7622,7 +7709,7 @@ where
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("image/jpeg");
-            let thumb_client_id = next_client_id();
+            let thumb_client_id = next_internal_client_id();
             let thumb_ctx = UploadTarget::new_with_host_and_client_id(
                 &primary_host,
                 clean_tid,
@@ -7913,11 +8000,17 @@ pub async fn parse_link(session: &Session, raw_url: &str) -> Result<LinkPreviewD
             host.trim_end_matches('/'),
             session.common_params()
         );
-        if let Ok(raw) = session.get_json(&url).await {
-            let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-            if check_error_code(&dec).is_ok() {
-                return Ok(parse_link_preview_response(&dec, clean_link));
+        match session.get_json(&url).await {
+            Ok(raw) => {
+                let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                match check_error_code(&dec) {
+                    Ok(()) => return Ok(parse_link_preview_response(&dec, clean_link)),
+                    Err(e) if is_expired_err(&e) => return Err(e),
+                    Err(_) => {}
+                }
             }
+            Err(e) if is_expired_err(&e) => return Err(e),
+            Err(_) => {}
         }
     }
     anyhow::bail!("Không thể phân tích liên kết")
@@ -11542,5 +11635,100 @@ mod tests {
         assert!(!is_non_retryable_attachment_error(&proto_112));
         assert!(!is_non_retryable_attachment_error(&decrypt_err));
         assert!(!is_non_retryable_attachment_error(&dup_err));
+    }
+
+    #[test]
+    fn parse_sticker_ids_supports_sync2_colon_format_and_legacy_underscore_format() {
+        // Sync V2 `sticker:{sid}:{cid}` format returns `(cate_id, sticker_id, sticker_type)`
+        assert_eq!(
+            parse_sticker_ids_and_type_from_message(Some("sticker:12345:67"), None),
+            Some((67, 12345, 1))
+        );
+        assert_eq!(
+            parse_sticker_ids_and_type_from_message(Some("sticker:98765:0"), None),
+            Some((0, 98765, 1))
+        );
+        assert_eq!(
+            parse_sticker_ids_and_type_from_message(Some("sticker:98765:42:7"), None),
+            Some((42, 98765, 7))
+        );
+        // Invalid sid <= 0 falls back to URL if available, else None
+        assert_eq!(
+            parse_sticker_ids_and_type_from_message(Some("sticker:0:42"), None),
+            None
+        );
+        assert_eq!(
+            parse_sticker_ids_and_type_from_message(
+                Some("sticker:0:42"),
+                Some("https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid=5555&size=130"),
+            ),
+            Some((0, 5555, 1))
+        );
+        // Legacy `sticker_{cid}_{sid}_t{stype}.webp` format stays intact
+        assert_eq!(
+            parse_sticker_ids_and_type_from_message(Some("sticker_67_12345_t3.webp"), None),
+            Some((67, 12345, 3))
+        );
+        assert_eq!(
+            parse_sticker_ids_from_message(Some("sticker:12345:67"), None),
+            Some((67, 12345))
+        );
+    }
+
+    #[test]
+    fn compute_next_client_id_caps_burst_drift_and_stays_strictly_monotonic() {
+        let now = 1_796_870_000_000_u64;
+        let mut last = 0_u64;
+        let mut ids = Vec::new();
+        for _ in 0..30 {
+            let next = compute_next_client_id(now, last, true);
+            assert!(next > last, "burst clientId must remain strictly monotonic");
+            last = next;
+            ids.push(next);
+        }
+        // First several IDs carry the passive watermark
+        assert!(has_teza_client_id_watermark(ids[0]));
+        assert!(has_teza_client_id_watermark(ids[1]));
+        // 30-call burst within 1ms must NOT ratchet +29.9 seconds ahead of wall clock!
+        let max_drift = ids.last().copied().unwrap_or(0).saturating_sub(now);
+        assert!(
+            max_drift < 6_000,
+            "expected bounded burst drift (<6s), got {max_drift}ms"
+        );
+        // Internal reaction/recall/delete/thumb client IDs advance strictly by +1ms
+        let r1 = next_internal_client_id();
+        let r2 = next_internal_client_id();
+        assert!(r2 > r1);
+        assert!(r2 - r1 < 100);
+    }
+
+    #[test]
+    fn pending_voice_waiter_guard_cleans_up_registry_on_drop_unless_disarmed() {
+        let fid = format!("voice_guard_test_{}", std::process::id());
+        let (tok1, _rx1) = {
+            let mut reg = async_voice_done_registry().lock().unwrap();
+            reg.take_or_register(&fid).unwrap_err()
+        };
+        {
+            let _guard = PendingVoiceWaiterGuard::new(fid.clone(), tok1);
+            assert!(async_voice_done_registry().lock().unwrap().pending.contains_key(&fid));
+        }
+        // Dropping an armed guard removes the waiter from `pending`
+        assert!(!async_voice_done_registry().lock().unwrap().pending.contains_key(&fid));
+
+        // Disarming prevents Drop from touching the registry
+        let (tok2, _rx2) = {
+            let mut reg = async_voice_done_registry().lock().unwrap();
+            reg.take_or_register(&fid).unwrap_err()
+        };
+        {
+            let mut guard = PendingVoiceWaiterGuard::new(fid.clone(), tok2);
+            guard.disarm();
+        }
+        assert!(async_voice_done_registry().lock().unwrap().pending.contains_key(&fid));
+        async_voice_done_registry()
+            .lock()
+            .unwrap()
+            .cancel_waiter(&fid, tok2);
     }
 }

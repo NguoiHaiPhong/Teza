@@ -226,6 +226,7 @@ interface VideoProps extends Omit<VideoHTMLAttributes<HTMLVideoElement>, "src"> 
 
 export function RelayVideo({
   src,
+  poster,
   forceRelay = false,
   threadId,
   msgId,
@@ -241,12 +242,18 @@ export function RelayVideo({
     msgId,
     onFallbackFail,
   );
+  const { src: resolvedPosterSrc } = useResolvedMediaUrl(poster || "", forceRelay, {
+    kind: "thumb",
+    threadId,
+    msgId,
+  });
   if (!resolvedSrc) return null;
 
   return (
     <video
       {...rest}
       src={resolvedSrc}
+      poster={resolvedPosterSrc || undefined}
       onError={(e) => {
         if (!triggerErrorFallback()) onError?.(e);
       }}

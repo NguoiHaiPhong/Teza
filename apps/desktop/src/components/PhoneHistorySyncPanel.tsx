@@ -37,12 +37,21 @@ export default function PhoneHistorySyncPanel({
 }: Props) {
   const { t } = useI18n();
   const mountedRef = useRef(true);
+  const receivedLiveStatusRef = useRef(false);
+  const syncActionInFlightRef = useRef(false);
+  const relinkInvokeInFlightRef = useRef(false);
+  const prevInitialSyncRef = useRef(initialSyncStatus);
+  const prevInitialRelinkRef = useRef(initialRelinkProgress);
+  const lastNotifiedRelinkKeyRef = useRef<string | null>(null);
+  const onStorageStatsChangedRef = useRef(onStorageStatsChanged);
+  onStorageStatsChangedRef.current = onStorageStatsChanged;
   const relinkCardRef = useRef<HTMLDivElement | null>(null);
 
   // Card 1: Phone-to-PC Message Sync V2 state
   const [syncStatus, setSyncStatus] = useState<PhoneSyncStatusDto | null>(initialSyncStatus);
   const [syncScope, setSyncScope] = useState<"all" | "recent100" | "recent10">("all");
-  const [syncStarting, setSyncStarting] = useState(false);
+  const [syncStartingMode, setSyncStartingMode] = useState<null | "resume" | "restart">(null);
+  const isSyncStarting = syncStartingMode !== null;
   const [syncLocalErr, setSyncLocalErr] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -57,6 +66,32 @@ export default function PhoneHistorySyncPanel({
     initialRelinkProgress,
   );
   const [relinkErr, setRelinkErr] = useState<string | null>(null);
+
+  const notifyRelinkStorageChangedOnce = useCallback((prog: LocalMediaRelinkProgressDto) => {
+    if (!prog.done || prog.relinked <= 0) return;
+    const key = `${prog.scanned_files}:${prog.checked_messages}:${prog.total_messages}:${prog.relinked}:${prog.already_cached}:${prog.skipped_unmatched}`;
+    if (lastNotifiedRelinkKeyRef.current === key) return;
+    lastNotifiedRelinkKeyRef.current = key;
+    onStorageStatsChangedRef.current?.();
+  }, []);
+
+  useEffect(() => {
+    if (prevInitialSyncRef.current === initialSyncStatus) return;
+    prevInitialSyncRef.current = initialSyncStatus;
+    if (!initialSyncStatus) return;
+    receivedLiveStatusRef.current = true;
+    setSyncStatus(initialSyncStatus);
+    setSyncLocalErr(null);
+  }, [initialSyncStatus]);
+
+  useEffect(() => {
+    if (prevInitialRelinkRef.current === initialRelinkProgress) return;
+    prevInitialRelinkRef.current = initialRelinkProgress;
+    if (!initialRelinkProgress || relinkInvokeInFlightRef.current) return;
+    setRelinkProgress(initialRelinkProgress);
+    setRelinking(!initialRelinkProgress.done);
+    notifyRelinkStorageChangedOnce(initialRelinkProgress);
+  }, [initialRelinkProgress, notifyRelinkStorageChangedOnce]);
 
   const loadDetectedDirs = useCallback(async () => {
     setScanningDirs(true);
@@ -94,25 +129,30 @@ export default function PhoneHistorySyncPanel({
 
   useEffect(() => {
     mountedRef.current = true;
+    receivedLiveStatusRef.current = false;
+    let cancelled = false;
     let unlistenSync: (() => void) | null = null;
     let unlistenRelink: (() => void) | null = null;
 
     void bridge
       .phoneSyncGetStatus()
       .then((st) => {
-        if (mountedRef.current) setSyncStatus(st);
+        if (!cancelled && mountedRef.current && !receivedLiveStatusRef.current) {
+          setSyncStatus(st);
+        }
       })
       .catch(() => {});
 
     void bridge
       .onPhoneSyncStatus((st) => {
-        if (mountedRef.current) {
+        if (!cancelled && mountedRef.current) {
+          receivedLiveStatusRef.current = true;
           setSyncStatus(st);
           setSyncLocalErr(null);
         }
       })
       .then((unsub) => {
-        if (mountedRef.current) {
+        if (!cancelled && mountedRef.current) {
           unlistenSync = unsub;
         } else {
           unsub();
@@ -122,13 +162,16 @@ export default function PhoneHistorySyncPanel({
 
     void bridge
       .onPhoneRelinkProgress((prog) => {
-        if (mountedRef.current) {
+        if (!cancelled && mountedRef.current) {
           setRelinkProgress(prog);
           setRelinking(!prog.done);
+          if (prog.done && !relinkInvokeInFlightRef.current) {
+            notifyRelinkStorageChangedOnce(prog);
+          }
         }
       })
       .then((unsub) => {
-        if (mountedRef.current) {
+        if (!cancelled && mountedRef.current) {
           unlistenRelink = unsub;
         } else {
           unsub();
@@ -139,14 +182,18 @@ export default function PhoneHistorySyncPanel({
     void loadDetectedDirs();
 
     return () => {
+      cancelled = true;
       mountedRef.current = false;
       unlistenSync?.();
       unlistenRelink?.();
     };
-  }, [loadDetectedDirs]);
+  }, [loadDetectedDirs, notifyRelinkStorageChangedOnce]);
 
   const handleStartPhoneSync = async (resume = false) => {
-    setSyncStarting(true);
+    if (syncActionInFlightRef.current) return;
+    syncActionInFlightRef.current = true;
+    receivedLiveStatusRef.current = true;
+    setSyncStartingMode(resume ? "resume" : "restart");
     setSyncLocalErr(null);
     try {
       const opts = resume
@@ -165,13 +212,15 @@ export default function PhoneHistorySyncPanel({
         setSyncLocalErr(err instanceof Error ? err.message : String(err));
       }
     } finally {
+      syncActionInFlightRef.current = false;
       if (mountedRef.current) {
-        setSyncStarting(false);
+        setSyncStartingMode(null);
       }
     }
   };
 
   const handleCancelPhoneSync = async () => {
+    receivedLiveStatusRef.current = true;
     setSyncLocalErr(null);
     try {
       const st = await bridge.phoneSyncCancel();
@@ -230,8 +279,11 @@ export default function PhoneHistorySyncPanel({
   };
 
   const handleRunRelink = async () => {
+    if (relinking || relinkInvokeInFlightRef.current) return;
     const dirs = Array.from(selectedPaths);
     if (dirs.length === 0) return;
+    relinkInvokeInFlightRef.current = true;
+    lastNotifiedRelinkKeyRef.current = null;
     setRelinking(true);
     setRelinkErr(null);
     setRelinkProgress(null);
@@ -239,15 +291,14 @@ export default function PhoneHistorySyncPanel({
       const finalProg = await bridge.phoneSyncRelinkLocalMedia(dirs);
       if (mountedRef.current) {
         setRelinkProgress(finalProg);
-        if (finalProg.relinked > 0) {
-          onStorageStatsChanged?.();
-        }
+        notifyRelinkStorageChangedOnce(finalProg);
       }
     } catch (err) {
       if (mountedRef.current) {
         setRelinkErr(err instanceof Error ? err.message : String(err));
       }
     } finally {
+      relinkInvokeInFlightRef.current = false;
       if (mountedRef.current) {
         setRelinking(false);
       }
@@ -359,7 +410,7 @@ export default function PhoneHistorySyncPanel({
             <select
               id="teza-phone-sync-scope"
               value={syncScope}
-              disabled={isSyncActive || syncStarting}
+              disabled={isSyncActive || isSyncStarting}
               onChange={(e) => {
                 const v = e.target.value;
                 setSyncScope(v === "recent10" || v === "recent100" ? v : "all");
@@ -384,7 +435,7 @@ export default function PhoneHistorySyncPanel({
                   <button
                     type="button"
                     data-testid="phone-sync-resume-btn"
-                    disabled={!isOnline || syncStarting}
+                    disabled={!isOnline || isSyncStarting}
                     onClick={() => void handleStartPhoneSync(true)}
                     className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium shadow-xs transition hover:opacity-90 disabled:opacity-50"
                     style={{
@@ -392,13 +443,13 @@ export default function PhoneHistorySyncPanel({
                       color: "var(--text-on-accent)",
                     }}
                   >
-                    {syncStarting ? (
+                    {syncStartingMode === "resume" ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <HardDriveDownload className="h-3.5 w-3.5" />
                     )}
                     <span>
-                      {syncStarting
+                      {syncStartingMode === "resume"
                         ? t("phoneSyncStartingBtn")
                         : t("phoneSyncResumeBtn", { done: resumeDone, total: resumeTotal })}
                     </span>
@@ -407,7 +458,7 @@ export default function PhoneHistorySyncPanel({
                 <button
                   type="button"
                   data-testid="phone-sync-start-btn"
-                  disabled={!isOnline || syncStarting}
+                  disabled={!isOnline || isSyncStarting}
                   onClick={() => void handleStartPhoneSync(false)}
                   className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium shadow-xs transition hover:opacity-90 disabled:opacity-50"
                   style={
@@ -423,7 +474,7 @@ export default function PhoneHistorySyncPanel({
                         }
                   }
                 >
-                  {syncStarting && !hasResumeCheckpoint ? (
+                  {syncStartingMode === "restart" ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : hasResumeCheckpoint ? (
                     <RefreshCw className="h-3.5 w-3.5" />
@@ -431,7 +482,7 @@ export default function PhoneHistorySyncPanel({
                     <HardDriveDownload className="h-3.5 w-3.5" />
                   )}
                   <span>
-                    {syncStarting && !hasResumeCheckpoint
+                    {syncStartingMode === "restart"
                       ? t("phoneSyncStartingBtn")
                       : hasResumeCheckpoint
                         ? t("phoneSyncRestartBtn")

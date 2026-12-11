@@ -2,7 +2,7 @@
 //! permission-gated RPC dispatcher, SSRF-safe Relay-aware `net.fetch` proxy,
 //! and zero-server group storage integration (`ZaloNativeDriver` & `SharedFolderDriver`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -35,9 +35,9 @@ use crate::miniapps::drafts::{
 };
 use crate::miniapps::drivers::{
     encode_zalo_approval_message, encode_zalo_event_message,
-    parse_and_verify_zalo_approval_message, reduce_group_db_events, GroupAdminRoleSet,
-    GroupDbEvent, GroupDbFilter, GroupDbOperation, GroupDbRecord, GroupStorageDriver,
-    SharedFolderDriver, ZaloNativeDriver, ZALO_APPROVE_PREFIX,
+    parse_and_verify_zalo_approval_message, parse_zalo_event_message, reduce_group_db_events,
+    GroupAdminRoleSet, GroupDbEvent, GroupDbFilter, GroupDbOperation, GroupDbRecord,
+    GroupStorageDriver, SharedFolderDriver, ZaloNativeDriver, ZALO_APPROVE_PREFIX,
 };
 use crate::miniapps::hub_driver::{
     has_hub_token, load_all_hub_tokens_by_origin, load_hub_token, save_hub_token,
@@ -303,6 +303,15 @@ pub struct MiniAppActiveSession {
     pub sandbox_group_db: HashMap<(String, String), GroupDbRecord>,
 }
 
+#[derive(Debug, Clone)]
+struct CachedZaloNativeEvent {
+    msg_id: Option<String>,
+    cli_msg_id: Option<String>,
+    event: GroupDbEvent,
+}
+
+const MAX_ZALO_NATIVE_CACHE_EVENTS: usize = 2048;
+
 pub struct MiniAppManager {
     data_dir: PathBuf,
     storage_dir: PathBuf,
@@ -311,7 +320,7 @@ pub struct MiniAppManager {
     drafts: DraftWorkspace,
     resolver: MiniAppProtocolResolver,
     sessions: std::sync::Mutex<HashMap<String, MiniAppActiveSession>>,
-    zalo_native_cache: Arc<ZaloNativeDriver>,
+    zalo_native_cache: std::sync::Mutex<Vec<CachedZaloNativeEvent>>,
     hub_realtime: HubRealtimeManager,
 }
 
@@ -330,7 +339,7 @@ impl MiniAppManager {
             drafts,
             resolver,
             sessions: std::sync::Mutex::new(HashMap::new()),
-            zalo_native_cache: Arc::new(ZaloNativeDriver::new()),
+            zalo_native_cache: std::sync::Mutex::new(Vec::new()),
             hub_realtime: HubRealtimeManager::new(),
         }
     }
@@ -459,7 +468,122 @@ impl MiniAppManager {
         let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         map.clear();
         drop(map);
+        let mut cache = self
+            .zalo_native_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.clear();
+        drop(cache);
         self.hub_realtime.stop_all();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cache_zalo_native_event(
+        &self,
+        group_id: &str,
+        sender_uid: &str,
+        sender_name: &str,
+        message_text: &str,
+        msg_ts_ms: i64,
+        msg_id: Option<String>,
+        cli_msg_id: Option<String>,
+    ) {
+        let Some(event) =
+            parse_zalo_event_message(message_text, group_id, sender_uid, sender_name, msg_ts_ms)
+        else {
+            return;
+        };
+        let norm_mid = msg_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let norm_cli = cli_msg_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut cache = self
+            .zalo_native_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_ZALO_NATIVE_CACHE_EVENTS {
+            let overflow = cache.len() + 1 - MAX_ZALO_NATIVE_CACHE_EVENTS;
+            cache.drain(..overflow);
+        }
+        cache.push(CachedZaloNativeEvent {
+            msg_id: norm_mid,
+            cli_msg_id: norm_cli,
+            event,
+        });
+    }
+
+    pub(crate) fn collect_zalo_native_events(
+        &self,
+        group_id: &str,
+        app_id: &str,
+        messages: &[MessageDto],
+    ) -> Vec<GroupDbEvent> {
+        let drv = ZaloNativeDriver::new();
+        let mut recalled_msg_ids: HashSet<&str> = HashSet::new();
+        let mut recalled_event_ids: HashSet<String> = HashSet::new();
+
+        for msg in messages {
+            if msg.is_recalled {
+                let mid = msg.msg_id.trim();
+                if !mid.is_empty() {
+                    recalled_msg_ids.insert(mid);
+                }
+                if let Some(cli) = msg.cli_msg_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    recalled_msg_ids.insert(cli);
+                }
+                if let Some(ev) = parse_zalo_event_message(
+                    &msg.text,
+                    group_id,
+                    &msg.sender_id,
+                    &msg.sender_name,
+                    msg.ts,
+                ) {
+                    if ev.app_id == app_id {
+                        recalled_event_ids.insert(ev.event_id);
+                    }
+                }
+            } else {
+                let _ = drv.ingest_zalo_message(
+                    group_id,
+                    &msg.sender_id,
+                    &msg.sender_name,
+                    &msg.text,
+                    msg.ts,
+                );
+            }
+        }
+
+        let mut all_events = drv.list_events(group_id, app_id).unwrap_or_default();
+        let mut cache = self
+            .zalo_native_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !recalled_msg_ids.is_empty() || !recalled_event_ids.is_empty() {
+            cache.retain(|entry| {
+                if entry.event.group_id != group_id {
+                    return true;
+                }
+                let mid_recalled = entry
+                    .msg_id
+                    .as_deref()
+                    .is_some_and(|id| recalled_msg_ids.contains(id));
+                let cli_recalled = entry
+                    .cli_msg_id
+                    .as_deref()
+                    .is_some_and(|id| recalled_msg_ids.contains(id));
+                let ev_recalled = recalled_event_ids.contains(&entry.event.event_id);
+                !(mid_recalled || cli_recalled || ev_recalled)
+            });
+        }
+        for entry in cache.iter() {
+            if entry.event.group_id == group_id && entry.event.app_id == app_id {
+                all_events.push(entry.event.clone());
+            }
+        }
+        all_events
     }
 
     fn find_matching_session_for_route(
@@ -3178,22 +3302,19 @@ pub(crate) async fn miniapp_group_list(
             .map_err(|e| e.to_string())?
     };
 
-    // Transparently upgrade approved embedded built-in bindings (`package_path == ""`) when
-    // Teza ships a newer built-in version (e.g. `vn.teza.overtime-register` v1.0.0 -> v2.0.0).
+    // Transparently upgrade approved embedded built-in bindings (`package_path == ""`) ONLY when
+    // Teza ships a strictly newer built-in version (never downgrading newer Store/Hub upgrades).
     let mut upgraded_records: Vec<(String, MiniAppGroupBindingRecord)> = Vec::new();
     for rec in &mut records {
-        if rec.package_path.trim().is_empty() && rec.status == MINIAPP_BINDING_APPROVED {
-            if let Some((manifest, builtin_sha, _)) = find_builtin_seed(&rec.app_id) {
-                if !verify_sha256_hex(&builtin_sha, &rec.sha256) || rec.version != manifest.version
-                {
-                    if let Ok(manifest_json) = serde_json::to_string(&manifest) {
-                        let old_version = rec.version.clone();
-                        rec.version = manifest.version.clone();
-                        rec.sha256 = builtin_sha;
-                        rec.manifest_json = manifest_json;
-                        rec.updated_at = chrono_now_ms();
-                        upgraded_records.push((old_version, rec.clone()));
-                    }
+        if let Some((manifest, builtin_sha, _)) = find_builtin_seed(&rec.app_id) {
+            if should_upgrade_embedded_group_binding(rec, &manifest.version) {
+                if let Ok(manifest_json) = serde_json::to_string(&manifest) {
+                    let old_version = rec.version.clone();
+                    rec.version = manifest.version.clone();
+                    rec.sha256 = builtin_sha;
+                    rec.manifest_json = manifest_json;
+                    rec.updated_at = chrono_now_ms();
+                    upgraded_records.push((old_version, rec.clone()));
                 }
             }
         }
@@ -3221,6 +3342,15 @@ pub(crate) async fn miniapp_group_list(
         driver,
         bindings,
     })
+}
+
+fn should_upgrade_embedded_group_binding(
+    rec: &MiniAppGroupBindingRecord,
+    builtin_version: &str,
+) -> bool {
+    rec.package_path.trim().is_empty()
+        && rec.status == MINIAPP_BINDING_APPROVED
+        && compare_semver(builtin_version, &rec.version) == std::cmp::Ordering::Greater
 }
 
 #[tauri::command]
@@ -4212,28 +4342,9 @@ async fn handle_group_db_rpc(
                             .load_messages(&gid, None, ZALO_NATIVE_SCAN_LIMIT)
                             .unwrap_or_default()
                     };
-                    let drv = ZaloNativeDriver::new();
-                    for msg in &messages {
-                        if !msg.is_recalled {
-                            let _ = drv.ingest_zalo_message(
-                                &gid,
-                                &msg.sender_id,
-                                &msg.sender_name,
-                                &msg.text,
-                                msg.ts,
-                            );
-                        }
-                    }
-                    let mut all_events = drv
-                        .list_events(&gid, &session.app_id)
-                        .unwrap_or_default();
-                    if let Ok(cached) = state
+                    let all_events = state
                         .miniapps
-                        .zalo_native_cache
-                        .list_events(&gid, &session.app_id)
-                    {
-                        all_events.extend(cached);
-                    }
+                        .collect_zalo_native_events(&gid, &session.app_id, &messages);
                     let reduced = reduce_group_db_events(&all_events);
 
                     if method == "groupDb.get" || method == "groupDb:get" {
@@ -4364,9 +4475,21 @@ async fn handle_group_db_rpc(
                         .await
                     {
                         Ok(sent_msg) => {
-                            let _ = persist_and_emit_sent_message(app, state, sent_msg).await;
-                            let _ = state.miniapps.zalo_native_cache.ingest_zalo_message(
-                                &gid, &my_uid, &my_name, &encoded, ts_ms,
+                            let fallback_mid = sent_msg.msg_id.clone();
+                            let fallback_cli = sent_msg.cli_msg_id.clone();
+                            let (cached_mid, cached_cli) =
+                                match persist_and_emit_sent_message(app, state, sent_msg).await {
+                                    Ok(saved) => (saved.msg_id, saved.cli_msg_id),
+                                    Err(_) => (fallback_mid, fallback_cli),
+                                };
+                            state.miniapps.cache_zalo_native_event(
+                                &gid,
+                                &my_uid,
+                                &my_name,
+                                &encoded,
+                                ts_ms,
+                                Some(cached_mid),
+                                cached_cli,
                             );
                             if is_put {
                                 let rec = GroupDbRecord {
@@ -4748,7 +4871,7 @@ pub(crate) async fn execute_net_fetch(
             for addr in &addrs {
                 validate_resolved_ip_for_net_fetch(addr.ip(), false).map_err(|e| e.to_string())?;
             }
-            builder = builder.resolve(&current_parsed.host, addrs[0]);
+            builder = builder.resolve_to_addrs(&current_parsed.host, &addrs);
         }
 
         let client = builder
@@ -6846,6 +6969,140 @@ mod tests {
         );
         assert_eq!(sandbox_still_ok.status, 200);
         assert_eq!(sandbox_still_ok.body, b"window.__SRC__='SANDBOX_UNTRUSTED';");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn embedded_builtin_group_upgrade_never_downgrades_newer_store_or_hub_versions() {
+        let mk_rec = |version: &str, status: &str, package_path: &str| MiniAppGroupBindingRecord {
+            group_id: "g_100".into(),
+            app_id: "vn.teza.overtime-register".into(),
+            version: version.into(),
+            sha256: "a".repeat(64),
+            status: status.into(),
+            submitted_by: "u1".into(),
+            approved_by: "u1".into(),
+            reject_reason: String::new(),
+            manifest_json: "{}".into(),
+            package_path: package_path.into(),
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        // Strictly newer embedded builtin upgrades older embedded binding
+        assert!(should_upgrade_embedded_group_binding(
+            &mk_rec("1.0.0", MINIAPP_BINDING_APPROVED, ""),
+            "2.0.0"
+        ));
+        // Newer Store/Hub version must NEVER be downgraded back to embedded builtin!
+        assert!(!should_upgrade_embedded_group_binding(
+            &mk_rec("3.0.0", MINIAPP_BINDING_APPROVED, ""),
+            "2.0.0"
+        ));
+        // Equal version does not overwrite
+        assert!(!should_upgrade_embedded_group_binding(
+            &mk_rec("2.0.0", MINIAPP_BINDING_APPROVED, ""),
+            "2.0.0"
+        ));
+        // Explicit package_path or non-approved binding is untouched
+        assert!(!should_upgrade_embedded_group_binding(
+            &mk_rec("1.0.0", MINIAPP_BINDING_APPROVED, "C:\\pkg.teza-app"),
+            "2.0.0"
+        ));
+        assert!(!should_upgrade_embedded_group_binding(
+            &mk_rec("1.0.0", MINIAPP_BINDING_PENDING, ""),
+            "2.0.0"
+        ));
+    }
+
+    #[test]
+    fn zalo_native_cache_clears_on_logout_and_excludes_recalled_messages() {
+        let root = std::env::temp_dir().join(format!(
+            "teza_miniapp_zalo_cache_{}_{}",
+            std::process::id(),
+            chrono_now_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let mgr = MiniAppManager::new(&root);
+        let gid = "g_native_1";
+        let app_id = "vn.teza.overtime-register";
+
+        let ev1 = GroupDbEvent {
+            event_id: "ev_1001".into(),
+            group_id: gid.into(),
+            app_id: app_id.into(),
+            collection: "entries".into(),
+            record_id: "rec_1".into(),
+            op: GroupDbOperation::Put,
+            actor_uid: "u1".into(),
+            actor_name: "An".into(),
+            ts_ms: 1_700_000_001_000,
+            payload: Some(json!({ "hours": 2 })),
+        };
+        let encoded1 = encode_zalo_event_message(&ev1, Some("OT"), None).unwrap();
+
+        let ev2 = GroupDbEvent {
+            event_id: "ev_1002".into(),
+            group_id: gid.into(),
+            app_id: app_id.into(),
+            collection: "entries".into(),
+            record_id: "rec_2".into(),
+            op: GroupDbOperation::Put,
+            actor_uid: "u1".into(),
+            actor_name: "An".into(),
+            ts_ms: 1_700_000_002_000,
+            payload: Some(json!({ "hours": 4 })),
+        };
+        let encoded2 = encode_zalo_event_message(&ev2, Some("OT"), None).unwrap();
+
+        mgr.cache_zalo_native_event(
+            gid,
+            "u1",
+            "An",
+            &encoded1,
+            ev1.ts_ms,
+            Some("msg_recalled_1".into()),
+            Some("cli_1".into()),
+        );
+        mgr.cache_zalo_native_event(
+            gid,
+            "u1",
+            "An",
+            &encoded2,
+            ev2.ts_ms,
+            Some("msg_live_2".into()),
+            Some("cli_2".into()),
+        );
+
+        // Before recall, both cached events are present
+        let before = mgr.collect_zalo_native_events(gid, app_id, &[]);
+        assert_eq!(before.len(), 2);
+
+        // Once SQLite marks msg_recalled_1 as recalled (even with scrubbed text), it MUST NOT resurrect!
+        let recalled_row = MessageDto {
+            msg_id: "msg_recalled_1".into(),
+            cli_msg_id: Some("cli_1".into()),
+            thread_id: gid.into(),
+            sender_id: "u1".into(),
+            sender_name: "An".into(),
+            text: "Tin nhắn đã được thu hồi".into(),
+            msg_type: "chat.text".into(),
+            ts: ev1.ts_ms,
+            is_outgoing: true,
+            is_recalled: true,
+            ..Default::default()
+        };
+        let after_recall = mgr.collect_zalo_native_events(gid, app_id, &[recalled_row]);
+        assert_eq!(after_recall.len(), 1);
+        assert_eq!(after_recall[0].event_id, "ev_1002");
+
+        // Logout / clear_all_sessions clears all remaining cached events!
+        mgr.clear_all_sessions();
+        let after_logout = mgr.collect_zalo_native_events(gid, app_id, &[]);
+        assert!(after_logout.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

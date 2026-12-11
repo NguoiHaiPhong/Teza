@@ -539,21 +539,30 @@ impl MessageStore {
                     "(INSTR(text_norm, ?{idx}) > 0 OR INSTR(sender_name, ?{idx}) > 0)"
                 ));
             }
+            let has_choseong = !choseong_tokens.is_empty();
+            let limit_clause = if has_choseong {
+                String::new()
+            } else {
+                format!("\n                 LIMIT {candidate_cap}")
+            };
+            let stop_at = if has_choseong && sender_filter.is_none() && min_urg.is_none() {
+                safe_limit
+            } else {
+                candidate_cap
+            };
             let sql = format!(
                 "SELECT msg_id, CAST(ts AS INTEGER), sender_name, text_norm
                  FROM hist.messages_fts
                  WHERE {}
-                 ORDER BY CAST(ts AS INTEGER) DESC
-                 LIMIT {}",
+                 ORDER BY CAST(ts AS INTEGER) DESC{limit_clause}",
                 clauses.join(" AND "),
-                candidate_cap
             );
             let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
             while let Some(r) = rows.next()? {
                 let mid: String = r.get(0)?;
                 let ts: i64 = r.get(1)?;
-                if !choseong_tokens.is_empty() {
+                if has_choseong {
                     let sender_norm: String = r.get(2)?;
                     let text_norm: String = r.get(3)?;
                     let sender_cho = extract_korean_choseong(&sender_norm);
@@ -570,7 +579,7 @@ impl MessageStore {
                 }
                 if seen.insert(mid.clone()) {
                     ranked.push((ts, mid));
-                    if ranked.len() >= candidate_cap {
+                    if ranked.len() >= stop_at {
                         break;
                     }
                 }

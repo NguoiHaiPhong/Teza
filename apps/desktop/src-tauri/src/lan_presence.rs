@@ -190,6 +190,99 @@ async fn resolve_own_uid(session: &Arc<Mutex<Session>>) -> Option<String> {
     }
 }
 
+#[cfg(target_os = "windows")]
+async fn bind_reusable_udp_v4(port: u16) -> std::io::Result<UdpSocket> {
+    use std::os::windows::io::{FromRawSocket, RawSocket};
+
+    type WinSocket = usize;
+
+    const AF_INET: i32 = 2;
+    const SOCK_DGRAM: i32 = 2;
+    const IPPROTO_UDP: i32 = 17;
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_REUSEADDR: i32 = 0x0004;
+    const INVALID_SOCKET: WinSocket = usize::MAX;
+    const SOCKET_ERROR: i32 = -1;
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: u32,
+        sin_zero: [u8; 8],
+    }
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn socket(af: i32, kind: i32, protocol: i32) -> WinSocket;
+        fn setsockopt(
+            s: WinSocket,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: i32,
+        ) -> i32;
+        fn bind(s: WinSocket, name: *const SockAddrIn, namelen: i32) -> i32;
+        fn closesocket(s: WinSocket) -> i32;
+    }
+
+    // Ensure Rust std has initialized Winsock (`WSAStartup`) before raw `ws2_32` calls.
+    let _ = std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+
+    let raw = unsafe { socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) };
+    if raw == INVALID_SOCKET {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let reuse: i32 = 1;
+    let opt_rc = unsafe {
+        setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            std::ptr::from_ref(&reuse).cast::<u8>(),
+            std::mem::size_of::<i32>() as i32,
+        )
+    };
+    if opt_rc == SOCKET_ERROR {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            closesocket(raw);
+        }
+        return Err(err);
+    }
+
+    let addr = SockAddrIn {
+        sin_family: AF_INET as u16,
+        sin_port: port.to_be(),
+        sin_addr: u32::from(Ipv4Addr::UNSPECIFIED).to_be(),
+        sin_zero: [0u8; 8],
+    };
+    let bind_rc = unsafe {
+        bind(
+            raw,
+            std::ptr::from_ref(&addr),
+            std::mem::size_of::<SockAddrIn>() as i32,
+        )
+    };
+    if bind_rc == SOCKET_ERROR {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            closesocket(raw);
+        }
+        return Err(err);
+    }
+
+    let std_sock = unsafe { std::net::UdpSocket::from_raw_socket(raw as RawSocket) };
+    std_sock.set_nonblocking(true)?;
+    UdpSocket::from_std(std_sock)
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn bind_reusable_udp_v4(port: u16) -> std::io::Result<UdpSocket> {
+    UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)).await
+}
+
 impl LanPresenceManager {
     pub fn new() -> Self {
         Self {
@@ -214,12 +307,7 @@ impl LanPresenceManager {
         let app_version = self.app_version.clone();
 
         tauri::async_runtime::spawn(async move {
-            let sock = match UdpSocket::bind(SocketAddrV4::new(
-                Ipv4Addr::UNSPECIFIED,
-                LAN_PRESENCE_PORT,
-            ))
-            .await
-            {
+            let sock = match bind_reusable_udp_v4(LAN_PRESENCE_PORT).await {
                 Ok(s) => s,
                 Err(_) => match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await {
                     Ok(s) => s,
@@ -422,5 +510,18 @@ mod tests {
         peer_off.status = "offline".into();
         assert!(apply_lan_beacon(&mut map, own, &peer_off, 51_000));
         assert!(map.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn bind_reusable_udp_v4_allows_shared_port_binding_on_windows() {
+        let first = bind_reusable_udp_v4(0)
+            .await
+            .expect("bind first reusable UDP socket");
+        let port = first.local_addr().expect("first local_addr").port();
+        let second = bind_reusable_udp_v4(port)
+            .await
+            .expect("second reusable UDP socket must share the same port");
+        assert_eq!(second.local_addr().expect("second local_addr").port(), port);
     }
 }

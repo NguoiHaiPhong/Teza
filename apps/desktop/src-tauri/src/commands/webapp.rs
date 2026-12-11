@@ -428,14 +428,17 @@ pub(crate) async fn webapp_set_bounds(
     height: f64,
 ) -> Result<(), String> {
     let (safe_w, safe_h) = validate_webapp_bounds(x, y, width, height)?;
+    let _op = state.webapp_op_lock.lock().await;
     let label = webapp_label(&id);
     if let Some(wv) = app.get_webview(&label) {
         wv.set_position(LogicalPosition::new(x, y))
             .map_err(|e| e.to_string())?;
         wv.set_size(LogicalSize::new(safe_w, safe_h))
             .map_err(|e| e.to_string())?;
-        let now_ms = chrono_now_ms().max(1) as u64;
-        state.webapp_last_used_ms.lock().await.insert(label, now_ms);
+        if app.get_webview(&label).is_some() {
+            let now_ms = chrono_now_ms().max(1) as u64;
+            state.webapp_last_used_ms.lock().await.insert(label, now_ms);
+        }
     }
     Ok(())
 }

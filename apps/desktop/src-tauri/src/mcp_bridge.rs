@@ -25,7 +25,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -697,6 +697,35 @@ impl TrackedPidGuard {
 impl Drop for TrackedPidGuard {
     fn drop(&mut self) {
         self.tracker.unregister(self.pid);
+    }
+}
+
+/// RAII guard that kills the entire spawned PowerShell process tree if dropped
+/// before being explicitly disarmed (e.g. when a client HTTP disconnect drops
+/// the tool-call future mid-flight).
+struct ProcessTreeKillGuard {
+    pid: u32,
+    armed: AtomicBool,
+}
+
+impl ProcessTreeKillGuard {
+    fn new(pid: u32) -> Self {
+        Self {
+            pid,
+            armed: AtomicBool::new(pid != 0),
+        }
+    }
+
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for ProcessTreeKillGuard {
+    fn drop(&mut self) {
+        if self.armed.swap(false, Ordering::AcqRel) && self.pid != 0 {
+            kill_process_tree_sync(self.pid);
+        }
     }
 }
 
@@ -6416,6 +6445,11 @@ async fn tool_win_run_powershell(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    // Subscribe to E-Stop BEFORE spawning so a concurrent `emergency_stop()` between
+    // `spawn()` and PID registration can never be missed.
+    let mut estop_rx = ctx.ps_tracker.subscribe_estop();
+    let estop_gen_before = *estop_rx.borrow();
+
     let mut child = cmd.spawn().map_err(|e| {
         (
             decision.audit_str().into(),
@@ -6425,11 +6459,26 @@ async fn tool_win_run_powershell(
     })?;
 
     let pid = child.id().unwrap_or(0);
+    let tree_kill_guard = ProcessTreeKillGuard::new(pid);
     let _pid_guard = if pid != 0 {
         Some(TrackedPidGuard::new(ctx.ps_tracker.clone(), pid))
     } else {
         None
     };
+
+    if *estop_rx.borrow() != estop_gen_before {
+        if pid != 0 {
+            let _ = tokio::task::spawn_blocking(move || kill_process_tree_sync(pid)).await;
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        tree_kill_guard.disarm();
+        return Err((
+            decision.audit_str().into(),
+            summary,
+            "Tiến trình PowerShell đã bị dừng khẩn cấp bởi E-Stop.".into(),
+        ));
+    }
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -6446,12 +6495,12 @@ async fn tool_win_run_powershell(
         }
     });
 
-    let mut estop_rx = ctx.ps_tracker.subscribe_estop();
     let sleep = tokio::time::sleep(Duration::from_secs(timeout_secs));
     tokio::pin!(sleep);
 
     let (exit_code, timed_out, stopped_by_estop) = tokio::select! {
         status_res = child.wait() => {
+            tree_kill_guard.disarm();
             let code = status_res.ok().and_then(|s| s.code()).unwrap_or(-1);
             (Some(code), false, false)
         }
@@ -6461,6 +6510,7 @@ async fn tool_win_run_powershell(
             }
             let _ = child.kill().await;
             let _ = child.wait().await;
+            tree_kill_guard.disarm();
             (None, true, false)
         }
         changed = estop_rx.changed() => {
@@ -6470,6 +6520,7 @@ async fn tool_win_run_powershell(
             }
             let _ = child.kill().await;
             let _ = child.wait().await;
+            tree_kill_guard.disarm();
             (None, false, true)
         }
     };
@@ -7043,8 +7094,7 @@ async fn tool_obsidian_write_note(
         .to_string_lossy()
         .into_owned();
     let summary = format!("Ghi Obsidian ({mode}): {rel_path}");
-    let need_approval = cfg.system_access_level != SystemAccessLevel::Full
-        && cfg.teza_access_level != TezaAccessLevel::Autonomous;
+    let need_approval = cfg.system_access_level != SystemAccessLevel::Full;
 
     let decision = maybe_require_approval(
         ctx,
@@ -7194,8 +7244,7 @@ async fn tool_obsidian_append_daily_note(
         .to_string_lossy()
         .into_owned();
     let summary = format!("Ghi nối Daily Note Obsidian: {rel_path}");
-    let need_approval = cfg.system_access_level != SystemAccessLevel::Full
-        && cfg.teza_access_level != TezaAccessLevel::Autonomous;
+    let need_approval = cfg.system_access_level != SystemAccessLevel::Full;
 
     let decision = maybe_require_approval(
         ctx,
@@ -9242,7 +9291,7 @@ mod tests {
             obsidian_vault_path: vault_dir.to_string_lossy().into_owned(),
             ..AiConfig::default()
         };
-        let (root, bridge, addr, _store, _ai_cfg, _events) =
+        let (root, bridge, addr, _store, ai_cfg_arc, events) =
             spawn_test_bridge("obsidian-mcp", cfg).await;
         let token = bridge.bearer_token.clone();
 
@@ -9327,53 +9376,107 @@ mod tests {
             assert_eq!(resp_bad["result"]["isError"], true, "expected reject for {bad}");
         }
 
-        // 5. obsidian_write_note create + append works inside vault
-        let (_, resp_w) = post_mcp(
-            addr,
-            &token,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 104,
-                "method": "tools/call",
-                "params": {
-                    "name": "obsidian_write_note",
-                    "arguments": {
-                        "note": "Projects/NewNote",
-                        "content": "# New Note\nHello",
-                        "mode": "create"
+        // 5. obsidian_write_note MUST require interactive approval under S0 even when T3 Autonomous is set!
+        bridge.set_active_session_id("sess-obsidian");
+        events.lock().unwrap().clear();
+        let tok_w = token.clone();
+        let write_task = tokio::spawn(async move {
+            post_mcp(
+                addr,
+                &tok_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 104,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "obsidian_write_note",
+                        "arguments": {
+                            "note": "Projects/NewNote",
+                            "content": "# New Note\nHello",
+                            "mode": "create"
+                        }
                     }
-                }
-            }),
-        )
-        .await;
+                }),
+            )
+            .await
+        });
+        let apr_w = wait_for_approval_event(&events, "sess-obsidian").await;
+        assert_eq!(apr_w["tool_name"], "obsidian_write_note");
+        let apr_w_id = apr_w["approval_id"].as_str().expect("approval_id").to_string();
+        assert!(bridge.resolve_approval(&apr_w_id, "allow_once").await);
+        let (_, resp_w) = write_task.await.expect("join obsidian_write_note");
         assert!(resp_w["result"].get("isError").is_none());
         assert!(vault_dir.join("Projects").join("NewNote.md").is_file());
 
-        // 6. obsidian_append_daily_note detects existing `Daily Notes/` folder & writes YYYY-MM-DD.md
-        let (_, resp_d) = post_mcp(
-            addr,
-            &token,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 105,
-                "method": "tools/call",
-                "params": {
-                    "name": "obsidian_append_daily_note",
-                    "arguments": {
-                        "date": "2026-11-29",
-                        "heading": "Tóm tắt nhóm",
-                        "content": "- Hoàn thành kiểm thử Obsidian"
+        // 6. obsidian_append_daily_note MUST ALSO require approval under S0 + T3, then writes Daily Notes/YYYY-MM-DD.md
+        events.lock().unwrap().clear();
+        let tok_d = token.clone();
+        let daily_task = tokio::spawn(async move {
+            post_mcp(
+                addr,
+                &tok_d,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 105,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "obsidian_append_daily_note",
+                        "arguments": {
+                            "date": "2026-11-29",
+                            "heading": "Tóm tắt nhóm",
+                            "content": "- Hoàn thành kiểm thử Obsidian"
+                        }
                     }
-                }
-            }),
-        )
-        .await;
+                }),
+            )
+            .await
+        });
+        let apr_d = wait_for_approval_event(&events, "sess-obsidian").await;
+        assert_eq!(apr_d["tool_name"], "obsidian_append_daily_note");
+        let apr_d_id = apr_d["approval_id"].as_str().expect("approval_id").to_string();
+        assert!(bridge.resolve_approval(&apr_d_id, "allow_once").await);
+        let (_, resp_d) = daily_task.await.expect("join obsidian_append_daily_note");
         assert!(resp_d["result"].get("isError").is_none());
         let daily_text =
             std::fs::read_to_string(vault_dir.join("Daily Notes").join("2026-11-29.md")).unwrap();
         assert!(daily_text.contains("# 2026-11-29"));
         assert!(daily_text.contains("Tóm tắt nhóm"));
         assert!(daily_text.contains("Hoàn thành kiểm thử Obsidian"));
+
+        // 7. Under SystemAccessLevel::Full (S2), obsidian_write_note auto-approves without prompting
+        {
+            let mut live_cfg = ai_cfg_arc.lock().await;
+            live_cfg.system_access_level = SystemAccessLevel::Full;
+        }
+        events.lock().unwrap().clear();
+        let (_, resp_s2) = post_mcp(
+            addr,
+            &token,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 106,
+                "method": "tools/call",
+                "params": {
+                    "name": "obsidian_write_note",
+                    "arguments": {
+                        "note": "Projects/AutoS2",
+                        "content": "# Auto S2\nOK",
+                        "mode": "create"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(resp_s2["result"].get("isError").is_none());
+        assert!(vault_dir.join("Projects").join("AutoS2.md").is_file());
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(ev, _)| ev == "core://ai-tool-approval"),
+            "S2 Full must not emit approval prompt for obsidian_write_note"
+        );
 
         bridge.stop().await;
         let _ = std::fs::remove_dir_all(&root);
@@ -11071,5 +11174,30 @@ mod tests {
 
         bridge.stop().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ps_tracker_pre_spawn_estop_subscription_and_tree_kill_guard_close_race() {
+        let tracker = ActivePsTracker::new();
+        // Subscribing BEFORE spawn captures generation even if E-Stop fires before PID registration.
+        let estop_rx = tracker.subscribe_estop();
+        let gen_before = *estop_rx.borrow();
+
+        let killed = tracker.kill_all_processes().await;
+        assert_eq!(killed, 0);
+        assert_ne!(
+            *estop_rx.borrow(),
+            gen_before,
+            "E-Stop fired between subscribe_estop() and register() must be observed immediately"
+        );
+
+        // ProcessTreeKillGuard with pid == 0 is never armed; non-zero guard can be disarmed cleanly.
+        let zero_guard = ProcessTreeKillGuard::new(0);
+        assert!(!zero_guard.armed.load(Ordering::Acquire));
+        let armed_guard = ProcessTreeKillGuard::new(u32::MAX);
+        assert!(armed_guard.armed.load(Ordering::Acquire));
+        armed_guard.disarm();
+        assert!(!armed_guard.armed.load(Ordering::Acquire));
+        drop(armed_guard);
     }
 }

@@ -266,6 +266,7 @@ export const VirtualizedTimelineRows = memo(
       const curWin = winRef.current;
       const curBias = topSpacerBiasRef.current;
       let aboveDelta = 0;
+      let anyMeasuredDiff = false;
 
       for (const [vkey, el] of observedNodesRef.current.entries()) {
         const measured = Math.round(el.offsetHeight);
@@ -276,8 +277,9 @@ export const VirtualizedTimelineRows = memo(
           (vidx >= 0 ? curLayout.heights[vidx] : undefined) ??
           measured;
         const diff = measured - prevH;
-        if (Math.abs(diff) >= 1) {
+        if (Math.abs(diff) > 0.5) {
           heightsCacheRef.current.set(vkey, measured);
+          anyMeasuredDiff = true;
           if (
             !skipCompensation &&
             curWin.virtualized &&
@@ -291,7 +293,9 @@ export const VirtualizedTimelineRows = memo(
       }
 
       if (!skipCompensation && Math.abs(aboveDelta) >= 1) {
-        applyAboveViewportDelta(aboveDelta, false);
+        applyAboveViewportDelta(aboveDelta, anyMeasuredDiff);
+      } else if (anyMeasuredDiff) {
+        scheduleIdleReconcile(true);
       }
     }, [
       win.startIndex,
@@ -301,6 +305,7 @@ export const VirtualizedTimelineRows = memo(
       messagesContentRef,
       stickToBottomRef,
       applyAboveViewportDelta,
+      scheduleIdleReconcile,
     ]);
 
     // Shared ResizeObserver for late async height changes (images/albums/translations decoding).

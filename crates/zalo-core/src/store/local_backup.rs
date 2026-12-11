@@ -718,6 +718,10 @@ impl MessageStore {
                         merged.thumb_url = m.thumb_url.clone();
                         changed = true;
                     }
+                    if cur.text.trim().is_empty() && !m.text.trim().is_empty() {
+                        merged.text = m.text.clone();
+                        changed = true;
+                    }
                     if cur.text_styles.as_ref().is_none_or(Vec::is_empty)
                         && m.text_styles.as_ref().is_some_and(|v| !v.is_empty())
                     {
@@ -732,10 +736,6 @@ impl MessageStore {
                     }
                     if cur.ttl_ms <= 0 && m.ttl_ms > 0 {
                         merged.ttl_ms = m.ttl_ms;
-                        changed = true;
-                    }
-                    if cur.text.trim().is_empty() && !m.text.trim().is_empty() {
-                        merged.text = m.text.clone();
                         changed = true;
                     }
                     if (cur.sender_name.trim().is_empty()

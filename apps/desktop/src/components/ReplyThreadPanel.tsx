@@ -6,6 +6,7 @@ import type {
   MessageDto,
   OutgoingMention,
   PendingAttachment,
+  PhotoAlbumBundle,
   ShareFileLimitsDto,
   StickerItem,
   TextStyleSpanDto,
@@ -67,7 +68,12 @@ interface Props {
     urgency?: number,
     textStyles?: TextStyleSpanDto[],
   ) => Promise<boolean | void>;
-  onSendThreadAttachment: (att: PendingAttachment, caption: string, rootMsgId: string) => Promise<boolean>;
+  onSendThreadAttachment: (
+    att: PendingAttachment,
+    caption: string,
+    rootMsgId: string,
+    album?: PhotoAlbumBundle | null,
+  ) => Promise<boolean>;
   onBuzz: () => Promise<void>;
   buzzCooldownSec: number;
   sendOnEnter?: boolean;
@@ -83,6 +89,14 @@ interface Props {
   onRecall: (msg: MessageDto) => void;
   onDeleteLocal: (msg: MessageDto) => void;
   onOpenImage: (url: string, title: string, opts?: { threadId?: string; msgId?: string }) => void;
+  onOpenVideoPip?: (opts: {
+    url: string;
+    title: string;
+    threadId?: string;
+    msgId?: string;
+    initialTime?: number;
+    autoPlay?: boolean;
+  }) => void;
   onOpenProfile: (userId: string) => void;
   onLookupPhone?: (phone: string) => void;
   onShowNotice?: (message: string, tone?: "info" | "success" | "warn" | "error") => void;
@@ -154,6 +168,7 @@ export function ReplyThreadPanel({
   onRecall,
   onDeleteLocal,
   onOpenImage,
+  onOpenVideoPip,
   onOpenProfile,
   onForward,
   onTranslate,
@@ -230,6 +245,8 @@ export function ReplyThreadPanel({
 
   const rootMessageRef = useRef(rootMessage);
   rootMessageRef.current = rootMessage;
+  const rootMsgIdRef = useRef(rootMessage.msg_id);
+  rootMsgIdRef.current = rootMessage.msg_id;
 
   useEffect(() => {
     setReplyTarget(rootMessageRef.current);
@@ -483,6 +500,7 @@ export function ReplyThreadPanel({
                   onDeleteLocal={onDeleteLocal}
                   onJumpToMsg={handleJumpSmart}
                   onOpenImage={onOpenImage}
+                  onOpenVideoPip={onOpenVideoPip}
                   onOpenProfile={onOpenProfile}
                   onLookupPhone={onLookupPhone}
                   mentionMembers={displayMentionMembers ?? mentionMembers}
@@ -538,8 +556,11 @@ export function ReplyThreadPanel({
         onSendSticker={
           onSendThreadSticker
             ? async (sticker) => {
+                const targetRootId = rootMessage.msg_id;
                 await onSendThreadSticker(sticker, effectiveReplyTarget.msg_id);
-                setReplyTarget(rootMessage);
+                if (rootMsgIdRef.current === targetRootId) {
+                  setReplyTarget(rootMessageRef.current);
+                }
               }
             : onSendSticker
         }
@@ -547,13 +568,17 @@ export function ReplyThreadPanel({
         onSendGif={
           onSendGif
             ? async (gif) => {
+                const targetRootId = rootMessage.msg_id;
                 await onSendGif(gif, { rootMsgId: effectiveReplyTarget.msg_id });
-                setReplyTarget(rootMessage);
+                if (rootMsgIdRef.current === targetRootId) {
+                  setReplyTarget(rootMessageRef.current);
+                }
               }
             : undefined
         }
         onCancelReply={() => setReplyTarget(rootMessage)}
         onSendText={async (text, mentions, urgency, textStyles) => {
+          const targetRootId = rootMessage.msg_id;
           const ok = await onSendThreadReply(
             text,
             effectiveReplyTarget,
@@ -561,15 +586,16 @@ export function ReplyThreadPanel({
             urgency,
             textStyles,
           );
-          if (ok !== false) {
-            setReplyTarget(rootMessage);
+          if (ok !== false && rootMsgIdRef.current === targetRootId) {
+            setReplyTarget(rootMessageRef.current);
           }
           return ok;
         }}
-        onSendAttachment={async (att, cap) => {
-          const ok = await onSendThreadAttachment(att, cap, effectiveReplyTarget.msg_id);
-          if (ok !== false) {
-            setReplyTarget(rootMessage);
+        onSendAttachment={async (att, cap, album) => {
+          const targetRootId = rootMessage.msg_id;
+          const ok = await onSendThreadAttachment(att, cap, effectiveReplyTarget.msg_id, album);
+          if (ok !== false && rootMsgIdRef.current === targetRootId) {
+            setReplyTarget(rootMessageRef.current);
           }
           return ok;
         }}

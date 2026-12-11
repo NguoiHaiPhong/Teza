@@ -2911,6 +2911,7 @@ async fn terminate_agy_slot(slot: &Arc<AgySessionSlot>) {
 /// with live text/tool streaming and bidirectional `session/request_permission` handling.
 pub struct AntigravityAcpManager {
     sessions: AsyncMutex<HashMap<String, Arc<AgySessionSlot>>>,
+    shutdown_epoch: AtomicU64,
 }
 
 impl Default for AntigravityAcpManager {
@@ -2930,6 +2931,7 @@ impl AntigravityAcpManager {
     pub fn new() -> Self {
         Self {
             sessions: AsyncMutex::new(HashMap::new()),
+            shutdown_epoch: AtomicU64::new(0),
         }
     }
 
@@ -3286,6 +3288,7 @@ impl AntigravityAcpManager {
             let (slot, reused) = match reusable {
                 Some(pair) => pair,
                 None => {
+                    let epoch = self.shutdown_epoch.load(Ordering::SeqCst);
                     let new_slot = self
                         .spawn_session_slot(
                             &resolved,
@@ -3296,9 +3299,19 @@ impl AntigravityAcpManager {
                             cancel,
                         )
                         .await?;
-                    let replaced = {
+                    let insert_res = {
                         let mut guard = self.sessions.lock().await;
-                        guard.insert(slug.clone(), Arc::clone(&new_slot))
+                        if cancel.is_cancelled()
+                            || self.shutdown_epoch.load(Ordering::SeqCst) != epoch
+                        {
+                            None
+                        } else {
+                            Some(guard.insert(slug.clone(), Arc::clone(&new_slot)))
+                        }
+                    };
+                    let Some(replaced) = insert_res else {
+                        terminate_agy_slot(&new_slot).await;
+                        bail!("Đã dừng tạo phản hồi.");
                     };
                     if let Some(old_slot) = replaced {
                         terminate_agy_slot(&old_slot).await;
@@ -3764,6 +3777,7 @@ impl AntigravityAcpManager {
     pub async fn shutdown_all(&self) {
         let slots: Vec<Arc<AgySessionSlot>> = {
             let mut guard = self.sessions.lock().await;
+            self.shutdown_epoch.fetch_add(1, Ordering::SeqCst);
             guard.drain().map(|(_, slot)| slot).collect()
         };
         for slot in slots {

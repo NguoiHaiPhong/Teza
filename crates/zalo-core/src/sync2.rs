@@ -42,6 +42,13 @@ fn ensure_not_expired(resp: &Value) -> Result<()> {
     Ok(())
 }
 
+fn is_expired_err(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<SessionError>(),
+        Some(SessionError::Expired { .. })
+    )
+}
+
 /// Maximum encrypted batch download size (64 MiB).
 pub const MAX_SYNC2_BATCH_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum single decrypted/decompressed frame payload (64 MiB).
@@ -1584,13 +1591,17 @@ pub async fn fetch_global_uids_from_noise(
                 host.trim_end_matches('/'),
                 session.common_params()
             );
-            if let Ok(raw) = session.get_json(&url).await {
-                let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-                ensure_not_expired(&dec)?;
-                if dec.get("error_code").and_then(Value::as_i64).unwrap_or(0) == 0 {
-                    out.extend(unwrap_gid_map(&dec));
-                    break;
+            match session.get_json(&url).await {
+                Ok(raw) => {
+                    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                    ensure_not_expired(&dec)?;
+                    if dec.get("error_code").and_then(Value::as_i64).unwrap_or(0) == 0 {
+                        out.extend(unwrap_gid_map(&dec));
+                        break;
+                    }
                 }
+                Err(e) if is_expired_err(&e) => return Err(e),
+                Err(_) => {}
             }
         }
     }
@@ -1627,13 +1638,17 @@ pub async fn fetch_noise_uids_from_global(
                         host.trim_end_matches('/'),
                         session.common_params()
                     );
-                    if let Ok(raw) = session.get_json(&url).await {
-                        let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-                        ensure_not_expired(&dec)?;
-                        if dec.get("error_code").and_then(Value::as_i64).unwrap_or(0) == 0 {
-                            local_map.extend(unwrap_gid_map(&dec));
-                            break;
+                    match session.get_json(&url).await {
+                        Ok(raw) => {
+                            let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+                            ensure_not_expired(&dec)?;
+                            if dec.get("error_code").and_then(Value::as_i64).unwrap_or(0) == 0 {
+                                local_map.extend(unwrap_gid_map(&dec));
+                                break;
+                            }
                         }
+                        Err(e) if is_expired_err(&e) => return Err(e),
+                        Err(_) => {}
                     }
                 }
                 Ok(local_map)
@@ -1715,53 +1730,56 @@ pub async fn fetch_group_global_id_map(
                         host.trim_end_matches('/'),
                         session.common_params()
                     );
-                    if let Ok(raw_mg) = session.post_form(&mg_url, format!("params={params}")).await
-                    {
-                        let dec = session.maybe_decrypt(raw_mg, session.session_key_bytes());
-                        ensure_not_expired(&dec)?;
-                        let info_root = dec
-                            .pointer("/data/gridInfoMap")
-                            .or_else(|| dec.pointer("/data/data/gridInfoMap"))
-                            .or_else(|| dec.get("gridInfoMap"));
-                        let str_parsed = if info_root.is_none() {
-                            dec.get("data")
-                                .and_then(Value::as_str)
-                                .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
-                        } else {
-                            None
-                        };
-                        let map_opt = info_root.and_then(Value::as_object).or_else(|| {
-                            str_parsed
-                                .as_ref()
-                                .and_then(|v| v.get("gridInfoMap"))
-                                .and_then(Value::as_object)
-                        });
-                        if let Some(info_map) = map_opt {
-                            for (gid, info) in info_map {
-                                let clean = clean_group_id(gid).to_string();
-                                if clean.is_empty() {
-                                    continue;
+                    match session.post_form(&mg_url, format!("params={params}")).await {
+                        Ok(raw_mg) => {
+                            let dec = session.maybe_decrypt(raw_mg, session.session_key_bytes());
+                            ensure_not_expired(&dec)?;
+                            let info_root = dec
+                                .pointer("/data/gridInfoMap")
+                                .or_else(|| dec.pointer("/data/data/gridInfoMap"))
+                                .or_else(|| dec.get("gridInfoMap"));
+                            let str_parsed = if info_root.is_none() {
+                                dec.get("data")
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
+                            } else {
+                                None
+                            };
+                            let map_opt = info_root.and_then(Value::as_object).or_else(|| {
+                                str_parsed
+                                    .as_ref()
+                                    .and_then(|v| v.get("gridInfoMap"))
+                                    .and_then(Value::as_object)
+                            });
+                            if let Some(info_map) = map_opt {
+                                for (gid, info) in info_map {
+                                    let clean = clean_group_id(gid).to_string();
+                                    if clean.is_empty() {
+                                        continue;
+                                    }
+                                    let name =
+                                        pick_json_str(info, &["name", "groupName", "displayName"])
+                                            .unwrap_or_else(|| format!("Nhóm {clean}"));
+                                    let avatar = pick_json_str(info, &["fullAvt", "avt", "avatar"])
+                                        .unwrap_or_default();
+                                    if let Some(global_id) =
+                                        pick_json_str(info, &["globalId", "global_id"])
+                                    {
+                                        local_map.insert(
+                                            global_id,
+                                            (clean.clone(), name.clone(), avatar.clone()),
+                                        );
+                                    }
+                                    // Also allow direct lookup if mobile sends plain or `g`-prefixed groupId
+                                    local_map.entry(clean.clone()).or_insert_with(|| {
+                                        (clean.clone(), name.clone(), avatar.clone())
+                                    });
                                 }
-                                let name =
-                                    pick_json_str(info, &["name", "groupName", "displayName"])
-                                        .unwrap_or_else(|| format!("Nhóm {clean}"));
-                                let avatar = pick_json_str(info, &["fullAvt", "avt", "avatar"])
-                                    .unwrap_or_default();
-                                if let Some(global_id) =
-                                    pick_json_str(info, &["globalId", "global_id"])
-                                {
-                                    local_map.insert(
-                                        global_id,
-                                        (clean.clone(), name.clone(), avatar.clone()),
-                                    );
-                                }
-                                // Also allow direct lookup if mobile sends plain or `g`-prefixed groupId
-                                local_map.entry(clean.clone()).or_insert_with(|| {
-                                    (clean.clone(), name.clone(), avatar.clone())
-                                });
+                                break;
                             }
-                            break;
                         }
+                        Err(e) if is_expired_err(&e) => return Err(e),
+                        Err(_) => {}
                     }
                 }
                 Ok(local_map)
