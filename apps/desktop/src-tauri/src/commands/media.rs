@@ -71,9 +71,255 @@ impl From<ShareFileLimits> for ShareFileLimitsDto {
     }
 }
 
-pub(crate) fn attachment_meta_from_path_with_limits(
+const ATTACHMENT_THUMB_MAX_DIM: usize = 160;
+const ATTACHMENT_THUMB_PNG_INLINE_SMALL_BYTES: usize = 64 * 1024;
+const ATTACHMENT_THUMB_INLINE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const ATTACHMENT_THUMB_DECODE_MEM_LIMIT: usize = 64 * 1024 * 1024;
+
+fn extract_jpeg_exif_thumbnail(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    for _ in 0..32 {
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        // Stop at Start-of-Scan or End-of-Image
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        // Standalone markers without payload length
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+        let payload = &bytes[pos + 2..pos + seg_len];
+        if marker == 0xE1 && payload.len() > 16 && payload.starts_with(b"Exif\0\0") {
+            let body = &payload[6..];
+            if let Some(start) = body.windows(3).position(|w| w == [0xFF, 0xD8, 0xFF]) {
+                let tail = &body[start..];
+                if let Some(end_rel) = tail.windows(2).rposition(|w| w == [0xFF, 0xD9]) {
+                    let thumb = &tail[..end_rel + 2];
+                    if (256..=262_144).contains(&thumb.len())
+                        && zalo_core::media_vault::sniff_mime_from_bytes(thumb)
+                            == Some("image/jpeg")
+                    {
+                        return Some(thumb);
+                    }
+                }
+            }
+        }
+        pos += seg_len;
+    }
+    None
+}
+
+fn downscale_png_to_thumbnail_bytes(bytes: &[u8], max_dim: usize) -> Option<Vec<u8>> {
+    let mut decoder = png::Decoder::new_with_limits(
+        std::io::Cursor::new(bytes),
+        png::Limits {
+            bytes: ATTACHMENT_THUMB_DECODE_MEM_LIMIT,
+        },
+    );
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let out_len = reader.output_buffer_size()?;
+    if out_len == 0 || out_len > ATTACHMENT_THUMB_DECODE_MEM_LIMIT {
+        return None;
+    }
+    let mut buf = vec![0u8; out_len];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let src_w = info.width as usize;
+    let src_h = info.height as usize;
+    if src_w == 0 || src_h == 0 || src_w > 16_384 || src_h > 16_384 {
+        return None;
+    }
+    let bpp = match info.color_type {
+        png::ColorType::Grayscale => 1usize,
+        png::ColorType::GrayscaleAlpha => 2usize,
+        png::ColorType::Rgb => 3usize,
+        png::ColorType::Rgba => 4usize,
+        _ => return None,
+    };
+    let expected = src_w.checked_mul(src_h)?.checked_mul(bpp)?;
+    let frame = buf.get(..info.buffer_size())?;
+    if frame.len() < expected {
+        return None;
+    }
+
+    let (dst_w, dst_h) = if src_w <= max_dim && src_h <= max_dim {
+        (src_w, src_h)
+    } else if src_w >= src_h {
+        let w = max_dim;
+        let h = ((src_h as u64 * max_dim as u64 + (src_w as u64 / 2)) / src_w as u64)
+            .max(1) as usize;
+        (w, h)
+    } else {
+        let h = max_dim;
+        let w = ((src_w as u64 * max_dim as u64 + (src_h as u64 / 2)) / src_h as u64)
+            .max(1) as usize;
+        (w, h)
+    };
+
+    let sample_rgba = |sx: usize, sy: usize| -> [u32; 4] {
+        let off = (sy * src_w + sx) * bpp;
+        match bpp {
+            1 => {
+                let v = frame[off] as u32;
+                [v, v, v, 255]
+            }
+            2 => {
+                let v = frame[off] as u32;
+                let a = frame[off + 1] as u32;
+                [v, v, v, a]
+            }
+            3 => [
+                frame[off] as u32,
+                frame[off + 1] as u32,
+                frame[off + 2] as u32,
+                255,
+            ],
+            _ => [
+                frame[off] as u32,
+                frame[off + 1] as u32,
+                frame[off + 2] as u32,
+                frame[off + 3] as u32,
+            ],
+        }
+    };
+
+    let mut rgba = vec![0u8; dst_w * dst_h * 4];
+    for dy in 0..dst_h {
+        let y0 = dy * src_h / dst_h;
+        let y1 = (((dy + 1) * src_h) / dst_h).clamp(y0 + 1, src_h);
+        let y_step = ((y1 - y0) / 4).max(1);
+        for dx in 0..dst_w {
+            let x0 = dx * src_w / dst_w;
+            let x1 = (((dx + 1) * src_w) / dst_w).clamp(x0 + 1, src_w);
+            let x_step = ((x1 - x0) / 4).max(1);
+
+            let mut acc = [0u32; 4];
+            let mut count = 0u32;
+            let mut sy = y0;
+            while sy < y1 {
+                let mut sx = x0;
+                while sx < x1 {
+                    let px = sample_rgba(sx, sy);
+                    acc[0] += px[0];
+                    acc[1] += px[1];
+                    acc[2] += px[2];
+                    acc[3] += px[3];
+                    count += 1;
+                    sx += x_step;
+                }
+                sy += y_step;
+            }
+            let denom = count.max(1);
+            let dst_off = (dy * dst_w + dx) * 4;
+            rgba[dst_off] = (acc[0] / denom) as u8;
+            rgba[dst_off + 1] = (acc[1] / denom) as u8;
+            rgba[dst_off + 2] = (acc[2] / denom) as u8;
+            rgba[dst_off + 3] = (acc[3] / denom) as u8;
+        }
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, dst_w as u32, dst_h as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&rgba).ok()?;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Best-effort lightweight thumbnail `data:image/...;base64,...` generator for desktop file picker
+/// and drag-and-drop previews. Never fails file picking — returns `None` on unsupported/oversized
+/// or malformed inputs.
+pub(crate) fn generate_attachment_preview_data_url(
+    path: &std::path::Path,
+    size_bytes: u64,
+) -> Option<String> {
+    if size_bytes == 0 || size_bytes > MAX_ATTACHMENT_IMAGE_DATA_URL_BYTES {
+        return None;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "svg" || ext == "svgz" {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_ATTACHMENT_IMAGE_DATA_URL_BYTES {
+        return None;
+    }
+    let mime = match zalo_core::media_vault::sniff_mime_from_bytes(&bytes) {
+        Some(m @ ("image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp")) => m,
+        _ => return None,
+    };
+
+    if mime == "image/png" {
+        if bytes.len() <= ATTACHMENT_THUMB_PNG_INLINE_SMALL_BYTES {
+            return Some(format!(
+                "data:image/png;base64,{}",
+                B64_STANDARD.encode(&bytes)
+            ));
+        }
+        if let Some(thumb) = downscale_png_to_thumbnail_bytes(&bytes, ATTACHMENT_THUMB_MAX_DIM) {
+            if thumb.len() <= bytes.len() || bytes.len() > ATTACHMENT_THUMB_INLINE_MAX_BYTES {
+                return Some(format!(
+                    "data:image/png;base64,{}",
+                    B64_STANDARD.encode(&thumb)
+                ));
+            }
+        }
+        if bytes.len() <= ATTACHMENT_THUMB_INLINE_MAX_BYTES {
+            return Some(format!(
+                "data:image/png;base64,{}",
+                B64_STANDARD.encode(&bytes)
+            ));
+        }
+        return None;
+    }
+
+    if mime == "image/jpeg" && bytes.len() > 256 * 1024 {
+        if let Some(exif_thumb) = extract_jpeg_exif_thumbnail(&bytes) {
+            return Some(format!(
+                "data:image/jpeg;base64,{}",
+                B64_STANDARD.encode(exif_thumb)
+            ));
+        }
+    }
+
+    if bytes.len() <= ATTACHMENT_THUMB_INLINE_MAX_BYTES {
+        return Some(format!(
+            "data:{mime};base64,{}",
+            B64_STANDARD.encode(&bytes)
+        ));
+    }
+    None
+}
+
+fn build_attachment_meta_from_path_with_limits(
     path: &std::path::Path,
     limits: &ShareFileLimits,
+    include_preview: bool,
 ) -> Result<AttachmentMetaDto, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("Không đọc được tệp: {e}"))?;
     if !meta.is_file() {
@@ -90,12 +336,32 @@ pub(crate) fn attachment_meta_from_path_with_limits(
     messaging::validate_attachment_size_with_limits(size_bytes, limits)
         .map_err(|e| e.to_string())?;
     let is_image = messaging::is_image_extension(&file_name);
+    let preview_data_url = if include_preview && is_image {
+        generate_attachment_preview_data_url(path, size_bytes)
+    } else {
+        None
+    };
     Ok(AttachmentMetaDto {
         path: path.to_string_lossy().into_owned(),
         file_name,
         size_bytes,
         is_image,
+        preview_data_url,
     })
+}
+
+pub(crate) fn attachment_meta_from_path_with_limits(
+    path: &std::path::Path,
+    limits: &ShareFileLimits,
+) -> Result<AttachmentMetaDto, String> {
+    build_attachment_meta_from_path_with_limits(path, limits, true)
+}
+
+fn attachment_meta_from_path_with_limits_no_preview(
+    path: &std::path::Path,
+    limits: &ShareFileLimits,
+) -> Result<AttachmentMetaDto, String> {
+    build_attachment_meta_from_path_with_limits(path, limits, false)
 }
 
 pub(crate) fn percent_decode_utf8(input: &str) -> String {
@@ -182,7 +448,12 @@ pub(crate) async fn pick_attachment_file(
         let sess = state.session.lock().await;
         sess.sharefile_limits()
     };
-    let meta = attachment_meta_from_path_with_limits(&path, &limits)?;
+    let path_for_meta = path.clone();
+    let meta = tokio::task::spawn_blocking(move || {
+        attachment_meta_from_path_with_limits(&path_for_meta, &limits)
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ đọc tệp: {e}"))??;
     {
         let mut approved = state
             .approved_attachment_paths
@@ -239,17 +510,24 @@ pub(crate) async fn pick_attachment_files(
         let sess = state.session.lock().await;
         sess.sharefile_limits()
     };
-    let mut out = Vec::with_capacity(paths.len());
-    for path in paths {
-        let meta = attachment_meta_from_path_with_limits(&path, &limits)?;
-        {
-            let mut approved = state
-                .approved_attachment_paths
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            record_approved_attachment_path(&mut approved, &path);
+    let paths_for_meta = paths.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut metas = Vec::with_capacity(paths_for_meta.len());
+        for path in paths_for_meta {
+            metas.push(attachment_meta_from_path_with_limits(&path, &limits)?);
         }
-        out.push(meta);
+        Ok::<Vec<AttachmentMetaDto>, String>(metas)
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ đọc nhiều tệp: {e}"))??;
+    {
+        let mut approved = state
+            .approved_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for path in &paths {
+            record_approved_attachment_path(&mut approved, path);
+        }
     }
     Ok(out)
 }
@@ -1592,7 +1870,12 @@ pub(crate) async fn inspect_attachment_path(
         let sess = state.session.lock().await;
         sess.sharefile_limits()
     };
-    let mut meta = attachment_meta_from_path_with_limits(&canonical, &limits)?;
+    let canonical_for_meta = canonical.clone();
+    let mut meta = tokio::task::spawn_blocking(move || {
+        attachment_meta_from_path_with_limits(&canonical_for_meta, &limits)
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ đọc tệp: {e}"))??;
     let display = file_dialog::normalize_os_display_path(&canonical);
     if display.to_string_lossy().len() < 240 {
         meta.path = display.to_string_lossy().into_owned();
@@ -1830,7 +2113,7 @@ pub(crate) async fn message_send_attachment_path(
         sess.clone_shallow()
     };
     let limits = sess_snapshot.sharefile_limits();
-    let meta = attachment_meta_from_path_with_limits(&path, &limits)?;
+    let meta = attachment_meta_from_path_with_limits_no_preview(&path, &limits)?;
 
     let clean_upload_id = upload_id
         .as_deref()
@@ -2239,7 +2522,7 @@ pub(crate) async fn message_send_video(
         sess.clone_shallow()
     };
     let limits = sess_snapshot.sharefile_limits();
-    let meta = attachment_meta_from_path_with_limits(&path, &limits)?;
+    let meta = attachment_meta_from_path_with_limits_no_preview(&path, &limits)?;
 
     let clean_upload_id = upload_id
         .as_deref()
@@ -5512,6 +5795,67 @@ mod tests {
         assert_eq!(ok.file_name, "installer.zip");
         assert_eq!(ok.size_bytes, 7);
         assert!(!ok.is_image);
+        assert!(ok.preview_data_url.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachment_meta_generates_png_thumbnail_preview_and_never_fails_on_corrupt_images() {
+        let dir = std::env::temp_dir().join(format!(
+            "teza-media-thumb-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build a 320x240 noisy RGBA PNG > 64 KiB so it exercises PNG downscaling to <=160x160.
+        let mut pixels = vec![0u8; 320 * 240 * 4];
+        for (i, chunk) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let v = ((i as u64).wrapping_mul(2_654_435_761) >> 24) as u8;
+            chunk[0] = v;
+            chunk[1] = v.wrapping_mul(3);
+            chunk[2] = v.wrapping_add(77);
+            chunk[3] = 255;
+        }
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 320, 240);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&pixels).unwrap();
+        }
+        assert!(png_bytes.len() > ATTACHMENT_THUMB_PNG_INLINE_SMALL_BYTES);
+
+        let png_path = dir.join("photo.png");
+        let corrupt_path = dir.join("broken.png");
+        std::fs::write(&png_path, &png_bytes).unwrap();
+        std::fs::write(&corrupt_path, b"not-a-real-png-header").unwrap();
+
+        let limits = ShareFileLimits::default();
+        let meta = attachment_meta_from_path_with_limits(&png_path, &limits).unwrap();
+        assert!(meta.is_image);
+        let data_url = meta
+            .preview_data_url
+            .expect("valid PNG image must produce preview_data_url");
+        let b64 = data_url
+            .strip_prefix("data:image/png;base64,")
+            .expect("PNG thumbnail must use data:image/png;base64 prefix");
+        let decoded = B64_STANDARD.decode(b64).unwrap();
+        let reader = png::Decoder::new(std::io::Cursor::new(decoded))
+            .read_info()
+            .unwrap();
+        let (tw, th) = reader.info().size();
+        assert!(tw <= 160 && th <= 160, "expected <=160x160 thumb, got {tw}x{th}");
+        assert_eq!(tw, 160);
+        assert_eq!(th, 120);
+
+        // Corrupt image bytes must NEVER fail picking — just yield preview_data_url = None
+        let bad = attachment_meta_from_path_with_limits(&corrupt_path, &limits).unwrap();
+        assert!(bad.is_image);
+        assert!(bad.preview_data_url.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

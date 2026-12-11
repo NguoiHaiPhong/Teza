@@ -1892,8 +1892,7 @@ export const MessageBubble = memo(function MessageBubble({
     !msg.quote &&
     !msg.is_recalled &&
     !renderedDisplayText &&
-    !isBuzz &&
-    !(threadKind === "group" && !msg.is_outgoing && !groupedWithPrev);
+    !isBuzz;
   const hasTranslatableBody = Boolean(
     !msg.is_recalled && !isRichCard && getDisplayBodyText(msg).trim(),
   );
@@ -2452,7 +2451,11 @@ export const MessageBubble = memo(function MessageBubble({
         isPlainSticker ? "rounded-full px-2 py-0.5" : ""
       }`}
       style={{
-        color: isPlainSticker ? "var(--pill-text)" : "var(--text-secondary)",
+        color: isPlainSticker
+          ? "var(--pill-text)"
+          : msg.is_outgoing
+            ? "var(--text-bubble-out-meta, var(--text-secondary))"
+            : "var(--text-secondary)",
         background: isPlainSticker ? "var(--pill-bg)" : undefined,
       }}
     >
@@ -2491,7 +2494,7 @@ export const MessageBubble = memo(function MessageBubble({
       {msg.is_outgoing && !msg.is_recalled && !msg.send_status && (
         isSeen ? (
           <span title={t("youSeenStatus")}>
-            <CheckCheck className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+            <CheckCheck className="h-3.5 w-3.5" style={{ color: "var(--link-out)" }} />
           </span>
         ) : (
           <span title={t("youSentStatus")}>
@@ -2691,7 +2694,11 @@ export const MessageBubble = memo(function MessageBubble({
       }}
     >
       {selectMode && (
-        <div className="order-0 mr-2.5 flex items-center self-center">
+        <div
+          className={`order-0 flex shrink-0 items-center self-center ${
+            msg.is_outgoing ? "mr-auto pr-2.5" : "mr-2.5"
+          }`}
+        >
           <div
             className={`flex h-5 w-5 items-center justify-center rounded-full border transition ${
               msg.send_status ? "opacity-35" : ""
@@ -2699,9 +2706,10 @@ export const MessageBubble = memo(function MessageBubble({
             style={{
               background: selected ? "var(--accent)" : "transparent",
               borderColor: selected ? "var(--accent)" : "var(--text-secondary)",
+              color: selected ? "var(--text-on-accent)" : undefined,
             }}
           >
-            {selected && <Check className="h-3 w-3 text-white" />}
+            {selected && <Check className="h-3 w-3" />}
           </div>
         </div>
       )}
@@ -2969,7 +2977,7 @@ export const MessageBubble = memo(function MessageBubble({
                           title={
                             active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })
                           }
-                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 hover:bg-white/10 active:scale-95"
+                          className="hover-menu inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 active:scale-95"
                           style={
                             active
                               ? {
@@ -3016,7 +3024,7 @@ export const MessageBubble = memo(function MessageBubble({
                                   ? t("reactToggleRemoveTitle")
                                   : t("reactWithTitle", { emoji })
                               }
-                              className="inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 hover:bg-white/10 active:scale-95"
+                              className="hover-menu inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 active:scale-95"
                               style={
                                 active
                                   ? {
@@ -3053,7 +3061,7 @@ export const MessageBubble = memo(function MessageBubble({
                             title={
                               active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })
                             }
-                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 hover:bg-white/10 active:scale-95"
+                            className="hover-menu inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 active:scale-95"
                             style={
                               active
                                 ? {
@@ -3089,7 +3097,7 @@ export const MessageBubble = memo(function MessageBubble({
                             title={
                               active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })
                             }
-                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 hover:bg-white/10 active:scale-95"
+                            className="hover-menu inline-flex h-8 w-8 items-center justify-center rounded-lg transition-transform duration-150 hover:scale-125 active:scale-95"
                             style={
                               active
                                 ? {
@@ -3200,7 +3208,7 @@ export const MessageBubble = memo(function MessageBubble({
             style={{
               background:
                 urgencyLevel === 2 ? "rgba(239, 68, 68, 0.18)" : "rgba(245, 158, 11, 0.2)",
-              color: urgencyLevel === 2 ? "#ef4444" : "#d97706",
+              color: urgencyLevel === 2 ? "var(--danger-text)" : "var(--status-warn-text)",
             }}
           >
             <AlertTriangle className="h-3 w-3 shrink-0" />
@@ -3653,13 +3661,16 @@ export const MessageBubble = memo(function MessageBubble({
           <div
             className="my-0.5 flex min-w-[240px] max-w-[330px] items-stretch gap-3 rounded-xl p-2.5"
             style={{
-              background: msg.is_outgoing ? "rgba(0,0,0,0.16)" : "var(--bg-surface)",
+              background: msg.is_outgoing ? "var(--card-bg)" : "var(--bg-surface)",
               border: "1px solid var(--border-subtle)",
             }}
           >
             <div
               className="flex w-12 shrink-0 flex-col items-center justify-center rounded-xl py-1.5 text-center"
-              style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+              style={{
+                background: "var(--accent-soft)",
+                color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
+              }}
             >
               {reminderData.startTime > 0 ? (
                 <>
@@ -3726,7 +3737,10 @@ export const MessageBubble = memo(function MessageBubble({
               {reminderData.startTime > 0 && (
                 <div
                   className="mt-1 inline-block rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
-                  style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                  style={{
+                    background: "var(--accent-soft)",
+                    color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
+                  }}
                 >
                   {formatReminderCountdown(reminderData.startTime, Date.now(), lang)}
                 </div>
@@ -3887,7 +3901,7 @@ export const MessageBubble = memo(function MessageBubble({
               <div
                 className="my-0.5 min-w-[250px] max-w-[340px] rounded-xl p-2.5"
                 style={{
-                  background: msg.is_outgoing ? "rgba(0,0,0,0.16)" : "var(--bg-surface)",
+                  background: msg.is_outgoing ? "var(--card-bg)" : "var(--bg-surface)",
                   border: "1px solid var(--border-subtle)",
                 }}
               >
@@ -3948,7 +3962,11 @@ export const MessageBubble = memo(function MessageBubble({
                 >
                   <span>{pollData.allow_multi ? t("pollMultiChoice") : t("pollSingleChoice")}</span>
                   {pollData.is_anonymous && <span>{t("pollAnonymous")}</span>}
-                  {isPollClosed && <span className="font-medium text-rose-400">{t("pollClosed")}</span>}
+                  {isPollClosed && (
+                    <span className="font-medium" style={{ color: "var(--danger-text)" }}>
+                      {t("pollClosed")}
+                    </span>
+                  )}
                 </div>
                 <div className="mt-2 space-y-1.5">
                   {pollData.options.length === 0 ? (
@@ -4020,7 +4038,7 @@ export const MessageBubble = memo(function MessageBubble({
                               {opt.voted && (
                                 <Check
                                   className="h-3.5 w-3.5 shrink-0"
-                                  style={{ color: "var(--accent)" }}
+                                  style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
                                 />
                               )}
                               <span className="truncate">{opt.content}</span>
@@ -4165,9 +4183,7 @@ export const MessageBubble = memo(function MessageBubble({
                   <div
                     className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t pt-1.5 text-[11px]"
                     style={{
-                      borderColor: msg.is_outgoing
-                        ? "rgba(255,255,255,0.12)"
-                        : "var(--border-subtle)",
+                      borderColor: "var(--border-subtle)",
                       color: "var(--text-secondary)",
                     }}
                     onClick={(e) => e.stopPropagation()}
@@ -4178,7 +4194,10 @@ export const MessageBubble = memo(function MessageBubble({
                     {canLockPoll &&
                       (confirmLockPoll ? (
                         <div className="flex items-center gap-1.5">
-                          <span className="text-[11px] font-medium text-rose-400">
+                          <span
+                            className="text-[11px] font-medium"
+                            style={{ color: "var(--danger-text)" }}
+                          >
                             {t("pollLockConfirmPrompt")}
                           </span>
                           <button
@@ -4235,7 +4254,8 @@ export const MessageBubble = memo(function MessageBubble({
                           type="button"
                           disabled={pollBusy}
                           onClick={() => setConfirmLockPoll(true)}
-                          className="hover-menu inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition hover:text-rose-400 disabled:opacity-45"
+                          className="hover-menu inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition disabled:opacity-45"
+                          style={{ color: "var(--danger-text)" }}
                         >
                           <Lock className="h-3 w-3" />
                           <span>{t("pollLockBtn")}</span>
@@ -4250,7 +4270,7 @@ export const MessageBubble = memo(function MessageBubble({
           <div
             className="my-0.5 flex min-w-[220px] max-w-[320px] items-center gap-3 rounded-xl px-3 py-2"
             style={{
-              background: msg.is_outgoing ? "rgba(0,0,0,0.16)" : "var(--bg-surface)",
+              background: msg.is_outgoing ? "var(--card-bg)" : "var(--bg-surface)",
               border: "1px solid var(--border-subtle)",
             }}
           >
@@ -4264,7 +4284,9 @@ export const MessageBubble = memo(function MessageBubble({
                 color:
                   callData.outcome === "missed" || callData.outcome === "declined"
                     ? "var(--danger-text)"
-                    : "var(--accent)",
+                    : msg.is_outgoing
+                      ? "var(--link-out)"
+                      : "var(--accent)",
               }}
             >
               {callData.callType === "video" ? (
@@ -4363,7 +4385,7 @@ export const MessageBubble = memo(function MessageBubble({
                 : ""
             }`}
             style={{
-              background: msg.is_outgoing ? "rgba(0,0,0,0.18)" : "var(--bg-surface)",
+              background: msg.is_outgoing ? "var(--card-bg)" : "var(--bg-surface)",
               border: "1px solid var(--border-subtle)",
             }}
           >
@@ -4376,7 +4398,7 @@ export const MessageBubble = memo(function MessageBubble({
             >
               <span
                 className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide"
-                style={{ color: "var(--accent)" }}
+                style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
               >
                 <Contact className="h-3.5 w-3.5 shrink-0" />
                 <span>{t("contactCardBadge")}</span>
@@ -4396,7 +4418,7 @@ export const MessageBubble = memo(function MessageBubble({
                   title={t("contactCardViewQrTitle")}
                   aria-label={t("contactCardViewQrTitle")}
                   className="inline-flex h-6 w-6 items-center justify-center rounded-md transition hover:bg-black/15"
-                  style={{ color: "var(--accent)" }}
+                  style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
                 >
                   <QrCode className="h-3.5 w-3.5" />
                 </button>
@@ -4554,7 +4576,7 @@ export const MessageBubble = memo(function MessageBubble({
             onDoubleClick={(e) => e.stopPropagation()}
             className="my-0.5 w-[312px] max-w-full overflow-hidden rounded-xl shadow-xs"
             style={{
-              background: msg.is_outgoing ? "rgba(0,0,0,0.18)" : "var(--bg-surface)",
+              background: msg.is_outgoing ? "var(--card-bg)" : "var(--bg-surface)",
               border: "1px solid var(--border-subtle)",
             }}
           >
@@ -4617,7 +4639,7 @@ export const MessageBubble = memo(function MessageBubble({
                         <div className="min-w-0 flex-1">
                           <div
                             className="inline-flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wide"
-                            style={{ color: "var(--accent)" }}
+                            style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
                           >
                             <Newspaper className="h-3 w-3 shrink-0" />
                             <span>{t("oaListCardBadge")}</span>
@@ -4645,7 +4667,7 @@ export const MessageBubble = memo(function MessageBubble({
                             }}
                             title={t("oaListOpenLinkTitle")}
                             className="hover-menu mt-0.5 shrink-0 rounded-md p-1 transition"
-                            style={{ color: "var(--accent)" }}
+                            style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
                           >
                             <ExternalLink className="h-3.5 w-3.5" />
                           </button>
@@ -4657,7 +4679,7 @@ export const MessageBubble = memo(function MessageBubble({
                       className="flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wide"
                       style={{
                         background: "var(--accent-soft)",
-                        color: "var(--accent)",
+                        color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
                         borderBottom: "1px solid var(--border-subtle)",
                       }}
                     >
@@ -4752,7 +4774,7 @@ export const MessageBubble = memo(function MessageBubble({
                 onDoubleClick={(e) => e.stopPropagation()}
                 className={`my-0.5 ${isRichWide ? "w-[356px]" : "w-[300px]"} max-w-full overflow-hidden rounded-xl shadow-xs`}
                 style={{
-                  background: msg.is_outgoing ? "rgba(0,0,0,0.18)" : "var(--bg-surface)",
+                  background: msg.is_outgoing ? "var(--card-bg)" : "var(--bg-surface)",
                   border: "1px solid var(--border-subtle)",
                 }}
               >
@@ -4799,7 +4821,10 @@ export const MessageBubble = memo(function MessageBubble({
                     ) : (
                       <span
                         className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
-                        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        style={{
+                          background: "var(--accent-soft)",
+                          color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
+                        }}
                       >
                         <Bell className="h-3.5 w-3.5" />
                       </span>
@@ -4807,7 +4832,7 @@ export const MessageBubble = memo(function MessageBubble({
                     <div className="min-w-0 flex-1">
                       <div
                         className="text-[10.5px] font-semibold uppercase tracking-wide"
-                        style={{ color: "var(--accent)" }}
+                        style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
                       >
                         {t("zInstantCardBadge")}
                       </div>
@@ -4933,7 +4958,7 @@ export const MessageBubble = memo(function MessageBubble({
             onDoubleClick={(e) => e.stopPropagation()}
             className="my-0.5 w-[288px] max-w-full overflow-hidden rounded-xl shadow-xs"
             style={{
-              background: msg.is_outgoing ? "rgba(0,0,0,0.18)" : "var(--bg-surface)",
+              background: msg.is_outgoing ? "var(--card-bg)" : "var(--bg-surface)",
               border: "1px solid var(--border-subtle)",
             }}
           >
@@ -4946,7 +4971,7 @@ export const MessageBubble = memo(function MessageBubble({
             >
               <span
                 className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide"
-                style={{ color: "var(--accent)" }}
+                style={{ color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)" }}
               >
                 <MapPin className="h-3.5 w-3.5 shrink-0" />
                 <span>{t("locationCardBadge")}</span>
@@ -5324,8 +5349,11 @@ export const MessageBubble = memo(function MessageBubble({
             )}
           </div>
         ) : isBuzz ? (
-          <div className="my-0.5 inline-flex items-center gap-2 rounded-xl bg-amber-500/20 px-3 py-1.5 font-extrabold tracking-wider text-amber-400 ring-1 ring-amber-400/40">
-            <Zap className="h-4 w-4 animate-pulse fill-amber-400 text-amber-300" />
+          <div
+            className="my-0.5 inline-flex items-center gap-2 rounded-xl bg-amber-500/20 px-3 py-1.5 font-extrabold tracking-wider ring-1 ring-amber-400/40"
+            style={{ color: "var(--status-warn-text)" }}
+          >
+            <Zap className="h-4 w-4 animate-pulse fill-current" />
             <span className="text-[16px]">BUZZ!</span>
           </div>
         ) : (
@@ -5667,9 +5695,7 @@ export const MessageBubble = memo(function MessageBubble({
           <div
             className="mt-2 border-t pt-1.5"
             style={{
-              borderColor: msg.is_outgoing
-                ? "rgba(255,255,255,0.22)"
-                : "var(--border)",
+              borderColor: "var(--border-subtle)",
             }}
           >
             <div className="mb-0.5 flex items-center justify-between gap-2 text-xs opacity-85">
@@ -5776,7 +5802,7 @@ export const MessageBubble = memo(function MessageBubble({
                       ? {
                           background: "var(--accent-soft)",
                           border: "1px solid var(--accent)",
-                          color: "var(--accent)",
+                          color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
                         }
                       : {
                           background: "var(--bg-surface)",
@@ -5831,7 +5857,7 @@ export const MessageBubble = memo(function MessageBubble({
                       style={{
                         background: "var(--accent-soft)",
                         border: "1px solid var(--accent)",
-                        color: "var(--accent)",
+                        color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
                       }}
                     >
                       <Plus className="h-2.5 w-2.5" />
@@ -6227,9 +6253,9 @@ export const MessageBubble = memo(function MessageBubble({
           <button
             type="button"
             onClick={() => onOpenThread(msg)}
-            className="mt-1.5 -mx-1 flex w-[calc(100%+0.5rem)] items-center justify-between gap-3 rounded-xl border-t px-2 py-1.5 text-left text-[13px] font-medium transition hover:bg-white/5"
+            className="hover-surface mt-1.5 -mx-1 flex w-[calc(100%+0.5rem)] items-center justify-between gap-3 rounded-xl border-t px-2 py-1.5 text-left text-[13px] font-medium transition"
             style={{
-              borderColor: msg.is_outgoing ? "rgba(255,255,255,0.16)" : "var(--border-subtle)",
+              borderColor: "var(--border-subtle)",
               color: msg.is_outgoing ? "var(--link-out)" : "var(--accent)",
             }}
           >
@@ -6497,6 +6523,7 @@ export const MessageBubble = memo(function MessageBubble({
               </button>
             )}
             {msg.is_outgoing &&
+              threadKind !== "cloud" &&
               !msg.is_recalled &&
               !msg.send_status &&
               (!msg.ts ||

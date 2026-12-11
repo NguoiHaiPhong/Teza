@@ -31,6 +31,8 @@ pub const TEZA_SDK_JS: &str = r#"(function () {
     'groupDb:changed': new Set()
   };
 
+  var appliedThemeVarKeys = new Set();
+
   function applyThemePayload(theme) {
     if (!theme || typeof theme !== 'object') return;
     var root = document.documentElement;
@@ -39,19 +41,33 @@ pub const TEZA_SDK_JS: &str = r#"(function () {
     if (typeof themeName === 'string' && themeName) {
       root.setAttribute('data-theme', themeName);
     }
-    if (theme.mode === 'light' || theme.mode === 'dark') {
-      root.setAttribute('data-color-mode', theme.mode);
-    }
+    var colorMode = (theme.mode === 'light' || theme.mode === 'dark')
+      ? theme.mode
+      : (theme.isDark === false || themeName === 'light' ? 'light' : 'dark');
+    root.setAttribute('data-color-mode', colorMode);
+    var nextKeys = new Set();
     if (theme.vars && typeof theme.vars === 'object') {
       var keys = Object.keys(theme.vars);
       for (var i = 0; i < keys.length; i++) {
         var k = keys[i];
         var v = theme.vars[k];
         if (typeof k === 'string' && k.indexOf('--') === 0 && typeof v === 'string') {
-          root.style.setProperty(k, v);
+          var trimmed = v.trim();
+          if (trimmed) {
+            root.style.setProperty(k, trimmed);
+            nextKeys.add(k);
+          } else {
+            root.style.removeProperty(k);
+          }
         }
       }
     }
+    appliedThemeVarKeys.forEach(function (prevKey) {
+      if (!nextKeys.has(prevKey)) {
+        root.style.removeProperty(prevKey);
+      }
+    });
+    appliedThemeVarKeys = nextKeys;
   }
 
   function makeRpcError(err) {
@@ -487,6 +503,7 @@ pub const TEZA_UI_CSS: &str = r#"/* Teza Mini Apps Offline UI Kit (teza-ui.css) 
   --danger-text: #f87171;
 }
 
+[data-color-mode="light"],
 [data-theme="light"] {
   color-scheme: light;
   --bg-stage: #f4f0e8;
@@ -1128,6 +1145,19 @@ mod tests {
     fn ui_css_contains_all_required_component_classes_and_themes() {
         for theme in ["triforce", "night-blue", "dark", "light"] {
             assert!(TEZA_UI_CSS.contains(&format!("[data-theme=\"{theme}\"]")));
+        }
+        assert!(TEZA_UI_CSS.contains("[data-color-mode=\"light\"]"));
+        for token in [
+            "--bg-elevated",
+            "--bg-input",
+            "--bg-hover",
+            "--text-muted",
+            "--status-success-text",
+            "--status-warn-text",
+            "--status-info-text",
+            "--danger-text",
+        ] {
+            assert!(TEZA_UI_CSS.contains(token), "missing theme token {token}");
         }
         for cls in [
             ".tz-card",

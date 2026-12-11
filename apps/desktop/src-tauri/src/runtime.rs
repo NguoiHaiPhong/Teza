@@ -124,6 +124,8 @@ pub struct AccountRuntime {
     pub delta_seq: Arc<AtomicU64>,
     pub sticker_cache: Arc<Mutex<StickerRuntimeCache>>,
     pub preload_convers_last_run: Arc<std::sync::Mutex<Option<(u64, std::time::Instant)>>>,
+    pub threads_sync_lock: Arc<Mutex<()>>,
+    pub threads_sync_last_ok: Arc<std::sync::Mutex<Option<(u64, std::time::Instant)>>>,
 }
 
 impl AccountRuntime {
@@ -139,6 +141,32 @@ impl AccountRuntime {
 
     pub fn next_delta_seq(&self) -> u64 {
         self.delta_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Returns `true` if a `threads_sync` for the exact `epoch` succeeded within `cooldown`,
+    /// allowing concurrent startup/duplicate callers queued behind `threads_sync_lock` to
+    /// serve the freshly synced SQLite store instead of issuing a redundant second network RPC.
+    pub fn threads_sync_recently_completed(
+        &self,
+        epoch: u64,
+        cooldown: std::time::Duration,
+    ) -> bool {
+        let guard = self
+            .threads_sync_last_ok
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            Some((prev_epoch, prev_ts)) => prev_epoch == epoch && prev_ts.elapsed() < cooldown,
+            None => false,
+        }
+    }
+
+    pub fn record_threads_sync_completed(&self, epoch: u64) {
+        let mut guard = self
+            .threads_sync_last_ok
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some((epoch, std::time::Instant::now()));
     }
 
     /// Atomically claim the post-sync `preloadconvers` background slot for the active account
@@ -532,12 +560,14 @@ pub struct SocialWsEventDto {
     pub self_removed: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttachmentMetaDto {
     pub path: String,
     pub file_name: String,
     pub size_bytes: u64,
     pub is_image: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

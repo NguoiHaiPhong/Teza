@@ -444,6 +444,7 @@ export interface AttachmentMeta {
   file_name: string;
   size_bytes: number;
   is_image: boolean;
+  preview_data_url?: string;
 }
 
 export type PendingAttachment =
@@ -454,6 +455,7 @@ export type PendingAttachment =
       fileName: string;
       sizeBytes: number;
       isImage: boolean;
+      previewUrl?: string | null;
     }
   | {
       id?: string;

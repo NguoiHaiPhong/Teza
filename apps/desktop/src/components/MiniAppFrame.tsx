@@ -79,23 +79,35 @@ function readThemePalettePayload(theme: ThemeMode) {
   }
   const style = window.getComputedStyle(document.documentElement);
   const readVar = (name: string) => style.getPropertyValue(name).trim();
+  const colorMode: "light" | "dark" = theme === "light" ? "light" : "dark";
   const vars: Record<string, string> = {
     "--accent": readVar("--accent"),
     "--accent-soft": readVar("--accent-soft"),
     "--text-on-accent": readVar("--text-on-accent"),
     "--bg-stage": readVar("--bg-stage"),
     "--bg-sidebar": readVar("--bg-sidebar"),
-    "--bg-surface": readVar("--bg-surface"),
+    "--bg-surface": colorMode === "light" ? "#faf7f2" : readVar("--bg-surface"),
     "--text-primary": readVar("--text-primary"),
     "--text-secondary": readVar("--text-secondary"),
     "--border-subtle": readVar("--border-subtle"),
     "--danger-bg": readVar("--danger-bg"),
     "--danger-text": readVar("--danger-text"),
   };
-  const bgPanelSolid = readVar("--bg-panel-solid");
-  if (bgPanelSolid) vars["--bg-panel-solid"] = bgPanelSolid;
-  const bgPanel = readVar("--bg-panel");
-  if (bgPanel) vars["--bg-panel"] = bgPanel;
+  const extendedVars = [
+    "--bg-elevated",
+    "--bg-input",
+    "--bg-hover",
+    "--text-muted",
+    "--status-success-text",
+    "--status-warn-text",
+    "--status-info-text",
+    "--bg-panel-solid",
+    "--bg-panel",
+  ] as const;
+  for (const name of extendedVars) {
+    const val = readVar(name);
+    if (val) vars[name] = val;
+  }
   return buildMiniAppThemePayload(theme, vars);
 }
 

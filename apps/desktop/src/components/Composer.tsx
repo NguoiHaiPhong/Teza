@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Table2, Underline, Undo2, Upload, Users, X, Zap } from "lucide-react";
+import { AlertTriangle, BarChart3, Bold, CalendarClock, ChevronDown, Clock, Contact, Copy, CornerUpLeft, EyeOff, FileText, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Languages, Link2, List, ListOrdered, Loader2, MessageSquareText, Mic, Minimize2, Monitor, Palette, Paperclip, Pencil, Plus, Redo2, RefreshCw, RemoveFormatting, Scissors, Search, Send, Smile, Sparkles, Strikethrough, Table2, Underline, Undo2, Upload, Users, X, Zap } from "lucide-react";
 import { bridge, isTauri } from "../bridge";
 import { useI18n, type TranslationKey } from "../i18n";
 import type {
@@ -150,6 +150,78 @@ function isExternalGifCdnUrl(raw: string): boolean {
   } catch {
     return false;
   }
+}
+
+function describeReplyPreview(
+  msg: MessageDto,
+  lang: string,
+): { text: string; thumbUrl: string | null } {
+  const formattedText = formatTezaAppPreview(msg.text).trim();
+  const mt = (msg.msg_type || "").toLowerCase();
+  const isSticker =
+    mt.includes("sticker") || mt === "4" || mt === "13" || mt === "35" || mt === "36";
+  const isVideo = mt.includes("video") || mt === "18" || mt === "44";
+  const isVoice = mt.includes("voice") || mt.includes("audio") || mt === "3" || mt === "31";
+  const rawThumb = (msg.thumb_url || "").trim();
+  const rawAtt = (msg.attachment_url || "").trim();
+  const isPhoto =
+    !isSticker &&
+    !isVideo &&
+    !isVoice &&
+    (mt.includes("photo") ||
+      mt.includes("image") ||
+      mt.includes("doodle") ||
+      mt.includes("gif") ||
+      mt === "2" ||
+      mt === "5" ||
+      mt === "7" ||
+      mt === "11" ||
+      mt === "32" ||
+      mt === "37" ||
+      Boolean(rawAtt && /\.(?:jpe?g|png|gif|webp|bmp|avif)(?:[?#].*)?$/i.test(rawAtt)));
+
+  const thumbUrl = isPhoto ? rawThumb || rawAtt || null : isVideo ? rawThumb || null : null;
+
+  if (formattedText) {
+    return { text: formattedText, thumbUrl };
+  }
+  const attName = (msg.attachment_name || "").trim();
+  if (attName && !isSticker) {
+    return { text: attName, thumbUrl };
+  }
+  if (isPhoto) {
+    return {
+      text: lang === "en" ? "[Photo]" : lang === "ko" ? "[사진]" : "[Hình ảnh]",
+      thumbUrl,
+    };
+  }
+  if (isSticker) {
+    return {
+      text: lang === "en" ? "[Sticker]" : lang === "ko" ? "[스티커]" : "[Sticker]",
+      thumbUrl: null,
+    };
+  }
+  if (isVideo) {
+    return {
+      text: lang === "en" ? "[Video]" : lang === "ko" ? "[동영상]" : "[Video]",
+      thumbUrl,
+    };
+  }
+  if (isVoice) {
+    return {
+      text:
+        lang === "en"
+          ? "[Voice message]"
+          : lang === "ko"
+            ? "[음성 메시지]"
+            : "[Tin nhắn thoại]",
+      thumbUrl: null,
+    };
+  }
+  return {
+    text: lang === "en" ? "[File]" : lang === "ko" ? "[파일]" : "[Tệp]",
+    thumbUrl: null,
+  };
 }
 const STICKER_CAT_LABEL_KEYS: Record<(typeof STICKER_CATEGORY_TABS)[number], TranslationKey> = {
   "Tất cả": "folderAll",
@@ -382,7 +454,6 @@ export function Composer({
       setRtfMiniColorOpen(false);
       setRtfSelectionDismissed(false);
       setEmojiOpen(false);
-      emojiPinnedRef.current = false;
       setActionsMenuOpen(false);
       setPendingExcelPaste(null);
       setScreenshotMenuOpen(false);
@@ -460,7 +531,7 @@ export function Composer({
       onDraftChangeRef.current?.(val, scheduledKey);
     }, 700);
   };
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const { emojiStyle } = useEmojiStyle();
   const [sending, setSending] = useState(false);
   const [emojiOpen, setEmojiOpen] = useState(false);
@@ -478,84 +549,15 @@ export function Composer({
   const [excelPasteBanner, setExcelPasteBanner] = useState<ExcelPasteMode | null>(null);
   const excelPasteBannerTimerRef = useRef<number | null>(null);
   const [screenshotMenuOpen, setScreenshotMenuOpen] = useState(false);
-  const emojiPinnedRef = useRef(false);
-  const emojiHoverOpenTimerRef = useRef<number | null>(null);
-  const emojiHoverCloseTimerRef = useRef<number | null>(null);
-  const emojiHoverSuppressedUntilRef = useRef<number>(0);
   const buzzGuardUntilRef = useRef<number>(0);
   const actionsMenuRef = useRef<HTMLDivElement | null>(null);
   const actionsButtonRef = useRef<HTMLButtonElement | null>(null);
   const screenshotMenuRef = useRef<HTMLDivElement | null>(null);
   const screenshotButtonRef = useRef<HTMLButtonElement | null>(null);
 
-  const clearEmojiHoverTimers = () => {
-    if (emojiHoverOpenTimerRef.current !== null) {
-      window.clearTimeout(emojiHoverOpenTimerRef.current);
-      emojiHoverOpenTimerRef.current = null;
-    }
-    if (emojiHoverCloseTimerRef.current !== null) {
-      window.clearTimeout(emojiHoverCloseTimerRef.current);
-      emojiHoverCloseTimerRef.current = null;
-    }
-  };
-
   const closeEmojiPicker = () => {
-    clearEmojiHoverTimers();
-    emojiPinnedRef.current = false;
     setEmojiOpen(false);
   };
-
-  const scheduleEmojiHoverOpen = () => {
-    if (isLocked) return;
-    if (Date.now() < emojiHoverSuppressedUntilRef.current) return;
-    if (emojiHoverCloseTimerRef.current !== null) {
-      window.clearTimeout(emojiHoverCloseTimerRef.current);
-      emojiHoverCloseTimerRef.current = null;
-    }
-    if (emojiOpen) return;
-    if (emojiHoverOpenTimerRef.current !== null) return;
-    emojiHoverOpenTimerRef.current = window.setTimeout(() => {
-      emojiHoverOpenTimerRef.current = null;
-      if (Date.now() < emojiHoverSuppressedUntilRef.current) return;
-      setActionsMenuOpen(false);
-      setPendingExcelPaste(null);
-      setScreenshotMenuOpen(false);
-      if (onSendSticker) {
-        setPickerMode((prev) => prev || "sticker");
-      }
-      setEmojiOpen(true);
-    }, 180);
-  };
-
-  const scheduleEmojiHoverClose = () => {
-    if (emojiHoverOpenTimerRef.current !== null) {
-      window.clearTimeout(emojiHoverOpenTimerRef.current);
-      emojiHoverOpenTimerRef.current = null;
-    }
-    if (emojiPinnedRef.current) return;
-    if (emojiHoverCloseTimerRef.current !== null) {
-      window.clearTimeout(emojiHoverCloseTimerRef.current);
-    }
-    emojiHoverCloseTimerRef.current = window.setTimeout(() => {
-      emojiHoverCloseTimerRef.current = null;
-      if (!emojiPinnedRef.current) {
-        setEmojiOpen(false);
-      }
-    }, 260);
-  };
-
-  const cancelEmojiHoverClose = () => {
-    if (emojiHoverCloseTimerRef.current !== null) {
-      window.clearTimeout(emojiHoverCloseTimerRef.current);
-      emojiHoverCloseTimerRef.current = null;
-    }
-  };
-
-  useEffect(() => {
-    return () => {
-      clearEmojiHoverTimers();
-    };
-  }, []);
   const [recentEmojis, setRecentEmojis] = useState<string[]>(() => readRecentEmojis());
   const [emojiTab, setEmojiTab] = useState<string>(() => {
     if (emojiStyle === "retro") return "retro";
@@ -586,6 +588,7 @@ export function Composer({
   const [stickersSearching, setStickersSearching] = useState(false);
   const [gifs, setGifs] = useState<GifItem[] | null>(null);
   const [gifsLoading, setGifsLoading] = useState(false);
+  const [gifFetchNonce, setGifFetchNonce] = useState(0);
   const [gifQuery, setGifQuery] = useState("");
   const [gifCategory, setGifCategory] = useState<(typeof GIF_CATEGORY_TABS)[number]>("Tất cả");
   const [searchedGifs, setSearchedGifs] = useState<GifItem[] | null>(null);
@@ -810,7 +813,6 @@ export function Composer({
     setDtUndoOriginalDraft(null);
     setDtUndoOriginalMentions([]);
     setEmojiOpen(false);
-    emojiPinnedRef.current = false;
     setActionsMenuOpen(false);
     setPendingExcelPaste(null);
     setQuickMsgManualOpen(false);
@@ -1040,7 +1042,6 @@ export function Composer({
     if (submittingAttachmentsRef.current) return;
     submittingAttachmentsRef.current = true;
     buzzGuardUntilRef.current = Date.now() + 700;
-    emojiHoverSuppressedUntilRef.current = Date.now() + 450;
     setSending(true);
     const cap = emojiStyle === "retro" ? convertRetroShortcutsToEmoji(rawCaption) : rawCaption;
     const batch = buildAttachmentSendBatch(pendingAttachments, cap);
@@ -1118,7 +1119,6 @@ export function Composer({
     }
 
     buzzGuardUntilRef.current = Date.now() + 700;
-    emojiHoverSuppressedUntilRef.current = Date.now() + 450;
     setSending(true);
     const convertedText = emojiStyle === "retro" ? convertRetroShortcutsToEmoji(bodyText) : bodyText;
     const reconciledExplicit =
@@ -1591,7 +1591,16 @@ export function Composer({
       cancelled = true;
       setGifsLoading(false);
     };
-  }, [emojiOpen, pickerMode, gifs, onSendGif, onSendAttachment, onError]);
+  }, [emojiOpen, pickerMode, gifs, gifFetchNonce, onSendGif, onSendAttachment, onError]);
+
+  const handleRetryGifs = () => {
+    if (gifQuery.trim()) {
+      setSearchedGifs(null);
+    } else {
+      setGifs(null);
+    }
+    setGifFetchNonce((n) => n + 1);
+  };
 
   useEffect(() => {
     if (!emojiOpen || pickerMode !== "gif" || (!onSendGif && !onSendAttachment)) return;
@@ -1624,7 +1633,7 @@ export function Composer({
       window.clearTimeout(timer);
       setGifsSearching(false);
     };
-  }, [emojiOpen, pickerMode, gifQuery, onSendGif, onSendAttachment]);
+  }, [emojiOpen, pickerMode, gifQuery, gifFetchNonce, onSendGif, onSendAttachment]);
 
   const activeEmojiCategory = useMemo(
     () => EMOJI_CATEGORIES.find((cat) => cat.id === emojiTab) ?? EMOJI_CATEGORIES[0],
@@ -3022,10 +3031,7 @@ export function Composer({
 
   const handleSelectExcelPasteMode = async (mode: ExcelPasteMode) => {
     const capturedThreadKey = threadKeyRef.current;
-    if (excelPasteSaveChecked) {
-      setExcelPasteDefault(mode);
-      saveExcelPasteDefault(mode);
-    }
+    const shouldSaveDefault = excelPasteSaveChecked;
     const payload = pendingExcelPaste ?? (await readClipboardForExcelTable());
     setPendingExcelPaste(null);
     setActionsMenuOpen(false);
@@ -3037,6 +3043,10 @@ export function Composer({
       return;
     }
     await applyExcelTablePaste(payload, mode, { capturedThreadKey });
+    if (shouldSaveDefault && threadKeyRef.current === capturedThreadKey) {
+      setExcelPasteDefault(mode);
+      saveExcelPasteDefault(mode);
+    }
   };
 
   const handleSelectExcelPasteModeRef = useRef(handleSelectExcelPasteMode);
@@ -3128,6 +3138,7 @@ export function Composer({
             fileName: meta.file_name,
             sizeBytes: meta.size_bytes,
             isImage: meta.is_image,
+            previewUrl: meta.preview_data_url ?? null,
           });
         }
         if (staged.length > 0) {
@@ -3243,7 +3254,6 @@ export function Composer({
     if (sending) return;
     if (!draft.trim()) return;
     buzzGuardUntilRef.current = Date.now() + 700;
-    emojiHoverSuppressedUntilRef.current = Date.now() + 450;
     setSending(true);
     const rawText = draft;
     const rawStyles = textStylesRef.current;
@@ -3320,9 +3330,8 @@ export function Composer({
   };
 
   type UtilityItemKey =
-    | "attach"
-    | "voice"
     | "rtf"
+    | "urgency"
     | "reminder"
     | "contactCard"
     | "poll"
@@ -3335,35 +3344,10 @@ export function Composer({
     icon: UtilityItemKey;
     disabled?: boolean;
     active?: boolean;
+    tone?: "danger" | "warn";
+    keepMenuOpen?: boolean;
     preserveSelection?: boolean;
   }> = [];
-  if (onSendAttachment && onAddPendingAttachments) {
-    utilityItems.push({
-      key: "attach",
-      label: t("composerAttachMenuLabel"),
-      title: t("composerAttachTitleDynamic", {
-        limit: formatFileSizeLimit(effectiveLimits.max_bytes),
-      }),
-      onClick: () => {
-        closeEmojiPicker();
-        void handleAttachClick();
-      },
-      icon: "attach",
-    });
-  }
-  if (onSendVoice && !isLocked) {
-    utilityItems.push({
-      key: "voice",
-      label: t("composerVoiceRecordTitle"),
-      onClick: () => {
-        closeEmojiPicker();
-        resetDraftTranslateState();
-        setVoiceRecorderOpen(true);
-      },
-      icon: "voice",
-      disabled: isLocked || sending || voiceRecorderOpen,
-    });
-  }
   if (!isLocked) {
     utilityItems.push({
       key: "rtf",
@@ -3381,6 +3365,23 @@ export function Composer({
       icon: "rtf",
       disabled: voiceRecorderOpen,
       active: rtfBarOpen || textStyles.length > 0,
+      preserveSelection: true,
+    });
+    const urgencyLabel =
+      urgency === 2
+        ? t("urgencyUrgent")
+        : urgency === 1
+          ? t("urgencyImportant")
+          : t("urgencyNormal");
+    utilityItems.push({
+      key: "urgency",
+      label: `${t("urgencyPickerTitle")}: ${urgencyLabel}`,
+      title: `${t("urgencyPickerTitle")}: ${urgencyLabel}`,
+      onClick: () => setUrgency((prev) => ((prev + 1) % 3) as 0 | 1 | 2),
+      icon: "urgency",
+      active: urgency > 0,
+      tone: urgency === 2 ? "danger" : urgency === 1 ? "warn" : undefined,
+      keepMenuOpen: true,
       preserveSelection: true,
     });
   }
@@ -3420,10 +3421,24 @@ export function Composer({
     const cls = size === "menu" ? "h-4 w-4 shrink-0" : "h-5 w-5";
     const iconStyle = size === "menu" ? { color: "var(--accent)" } : undefined;
     switch (icon) {
-      case "attach":
-        return <Paperclip className={cls} style={iconStyle} />;
-      case "voice":
-        return <Mic className={cls} style={iconStyle} />;
+      case "urgency":
+        return (
+          <AlertTriangle
+            className={cls}
+            style={
+              size === "menu"
+                ? {
+                    color:
+                      urgency === 2
+                        ? "var(--danger-text)"
+                        : urgency === 1
+                          ? "var(--status-warn-text)"
+                          : "var(--accent)",
+                  }
+                : undefined
+            }
+          />
+        );
       case "rtf":
         return (
           <span
@@ -3448,6 +3463,7 @@ export function Composer({
     }
   };
   const hasActiveRtfIndicator = Boolean(!isLocked && (rtfBarOpen || textStyles.length > 0));
+  const hasActiveUtilityIndicator = hasActiveRtfIndicator || Boolean(!isLocked && urgency > 0);
   const utilitiesTooltip =
     utilityItems.length > 0
       ? utilityItems.map((item) => item.label).join(" · ")
@@ -3768,33 +3784,52 @@ export function Composer({
         </div>
       )}
 
-      {replyTo && (
-        <div
-          className="flex items-center justify-between gap-2 px-4 py-2 text-[13px]"
-          style={{ borderBottom: "1px solid var(--border-subtle)" }}
-        >
-          <div className="flex min-w-0 items-center gap-2">
-            <CornerUpLeft className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-            <div className="min-w-0 border-l-2 pl-2" style={{ borderColor: "var(--accent)" }}>
-              <div className="font-semibold" style={{ color: "var(--accent)" }}>
-                {t("replyingTo")} {replyTo.sender_name}
-              </div>
-              <div className="truncate" style={{ color: "var(--text-secondary)" }}>
-                {formatTezaAppPreview(replyTo.text)}
+      {replyTo && (() => {
+        const replyPreview = describeReplyPreview(replyTo, lang);
+        return (
+          <div
+            data-testid="composer-reply-banner"
+            className="flex items-center justify-between gap-2 px-4 py-2 text-[13px]"
+            style={{ borderBottom: "1px solid var(--border-subtle)" }}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <CornerUpLeft className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              <div
+                className="flex min-w-0 items-center gap-2 border-l-2 pl-2"
+                style={{ borderColor: "var(--accent)" }}
+              >
+                {replyPreview.thumbUrl && (
+                  <RelayImage
+                    src={replyPreview.thumbUrl}
+                    threadId={replyTo.thread_id}
+                    msgId={replyTo.msg_id}
+                    alt={replyPreview.text}
+                    referrerPolicy="no-referrer"
+                    className="h-9 w-9 shrink-0 rounded-md object-cover"
+                  />
+                )}
+                <div className="min-w-0">
+                  <div className="font-semibold" style={{ color: "var(--accent)" }}>
+                    {t("replyingTo")} {replyTo.sender_name}
+                  </div>
+                  <div className="truncate" style={{ color: "var(--text-secondary)" }}>
+                    {replyPreview.text}
+                  </div>
+                </div>
               </div>
             </div>
+            <button
+              type="button"
+              onClick={onCancelReply}
+              title={t("cancel")}
+              aria-label={t("cancel")}
+              className="rounded-lg p-1 hover:opacity-80"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={onCancelReply}
-            title={t("cancel")}
-            aria-label={t("cancel")}
-            className="rounded-lg p-1 hover:opacity-80"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-      )}
+        );
+      })()}
 
       {!replyTo && !hasPendingAttachments && (linkPreviewLoading || linkPreview) && (
         <div
@@ -3865,7 +3900,7 @@ export function Composer({
           style={{ borderBottom: "1px solid var(--border-subtle)" }}
         >
           <div className="flex min-w-0 items-center gap-3">
-            {singlePendingAttachment.kind === "raw" && singlePendingAttachment.previewUrl ? (
+            {singlePendingAttachment.isImage && singlePendingAttachment.previewUrl ? (
               <img
                 src={singlePendingAttachment.previewUrl}
                 alt={singlePendingAttachment.fileName}
@@ -3980,7 +4015,7 @@ export function Composer({
                     border: "1px solid var(--border-subtle)",
                   }}
                 >
-                  {att.kind === "raw" && att.previewUrl ? (
+                  {att.isImage && att.previewUrl ? (
                     <img
                       src={att.previewUrl}
                       alt={att.fileName}
@@ -4186,13 +4221,13 @@ export function Composer({
                     style={{
                       color:
                         urgency === 2
-                          ? "#ef4444"
+                          ? "var(--danger-text)"
                           : urgency === 1
-                            ? "#d97706"
+                            ? "var(--status-warn-text)"
                             : "var(--text-secondary)",
                       background:
                         urgency === 2
-                          ? "rgba(239, 68, 68, 0.14)"
+                          ? "var(--danger-bg)"
                           : urgency === 1
                             ? "rgba(245, 158, 11, 0.16)"
                             : undefined,
@@ -5055,18 +5090,9 @@ export function Composer({
           <div
             ref={emojiPickerRef}
             data-teza-floating-popup="true"
-            onFocusCapture={() => {
-              emojiPinnedRef.current = true;
-              cancelEmojiHoverClose();
-            }}
-            className="pointer-events-none absolute bottom-[calc(100%-12px)] right-3 z-30 flex flex-col items-end @[540px]:right-4"
+            className="teza-anim-pop absolute bottom-full right-3 z-30 mb-2 max-h-[min(430px,calc(100vh-140px))] w-[360px] max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-2xl p-3 shadow-2xl @[540px]:right-4"
+            style={{ background: "var(--bg-panel-solid)", border: "1px solid var(--border-subtle)" }}
           >
-            <div
-              onMouseEnter={cancelEmojiHoverClose}
-              onMouseLeave={scheduleEmojiHoverClose}
-              className="pointer-events-auto w-[360px] max-w-[calc(100vw-1.5rem)] rounded-2xl p-3 shadow-2xl"
-              style={{ background: "var(--bg-panel-solid)", border: "1px solid var(--border-subtle)" }}
-            >
             <div
               className="mb-2 flex items-center justify-between gap-2 pb-2"
               style={{ borderBottom: "1px solid var(--border-subtle)" }}
@@ -5553,7 +5579,7 @@ export function Composer({
                       </button>
                     )}
                   </div>
-                  {onSendAttachment && (
+                  {onSendAttachment && visibleGifs.length > 0 && (
                     <button
                       type="button"
                       data-testid="composer-upload-gif-btn"
@@ -5572,27 +5598,29 @@ export function Composer({
                   )}
                 </div>
 
-                <div className="mb-2 flex flex-wrap gap-1">
-                  {GIF_QUICK_TAGS.map((tag) => {
-                    const active = gifQuery.trim().toLowerCase() === tag.toLowerCase();
-                    return (
-                      <button
-                        key={tag}
-                        type="button"
-                        onClick={() => setGifQuery(active ? "" : tag)}
-                        className="rounded-full px-2 py-0.5 text-[11px] font-medium transition"
-                        style={{
-                          background: active ? "var(--accent-soft)" : "var(--bg-hover)",
-                          color: active ? "var(--accent)" : "var(--text-secondary)",
-                        }}
-                      >
-                        {tag}
-                      </button>
-                    );
-                  })}
-                </div>
+                {Boolean(gifs && gifs.length > 0) && (
+                  <div className="mb-2 flex flex-wrap gap-1">
+                    {GIF_QUICK_TAGS.map((tag) => {
+                      const active = gifQuery.trim().toLowerCase() === tag.toLowerCase();
+                      return (
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={() => setGifQuery(active ? "" : tag)}
+                          className="rounded-full px-2 py-0.5 text-[11px] font-medium transition"
+                          style={{
+                            background: active ? "var(--accent-soft)" : "var(--bg-hover)",
+                            color: active ? "var(--accent)" : "var(--text-secondary)",
+                          }}
+                        >
+                          {tag}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
-                {!gifQuery.trim() && (
+                {!gifQuery.trim() && Boolean(gifs && gifs.length > 0) && (
                   <div className="mb-2 flex gap-1 overflow-x-auto pb-0.5">
                     {GIF_CATEGORY_TABS.map((cat) => {
                       const active = gifCategory === cat;
@@ -5631,7 +5659,9 @@ export function Composer({
                     {onSendAttachment && (
                       <button
                         type="button"
+                        data-testid="composer-upload-gif-btn"
                         onClick={() => gifFileInputRef.current?.click()}
+                        title={t("uploadLocalGifTitle")}
                         className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition hover:opacity-90"
                         style={{
                           background: "var(--accent-soft)",
@@ -5642,6 +5672,50 @@ export function Composer({
                         <span>{t("uploadLocalGifBtn")}</span>
                       </button>
                     )}
+                    <div className="flex flex-wrap items-center justify-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="composer-gif-retry-btn"
+                        onClick={handleRetryGifs}
+                        className="hover-surface inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11.5px] font-medium transition"
+                        style={{
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        <span>{t("retryShort")}</span>
+                      </button>
+                      {onSendSticker && (
+                        <button
+                          type="button"
+                          data-testid="composer-gif-switch-stickers-btn"
+                          onClick={() => {
+                            const carried = gifQuery.trim();
+                            if (carried) {
+                              setStickerQuery(carried);
+                            }
+                            setPickerMode("sticker");
+                          }}
+                          className="hover-surface inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11.5px] font-medium transition"
+                          style={{
+                            background: "var(--bg-surface)",
+                            border: "1px solid var(--border-subtle)",
+                            color: "var(--accent)",
+                          }}
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>
+                            {lang === "en"
+                              ? "Switch to Stickers"
+                              : lang === "ko"
+                                ? "스티커에서 찾기"
+                                : "Tìm trong Nhãn dán"}
+                          </span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ) : (
                   <div
@@ -5703,14 +5777,6 @@ export function Composer({
                 )}
               </>
             )}
-            </div>
-            {/* Transparent right-aligned hover bridge covering gap down to Smile button column */}
-            <div
-              aria-hidden="true"
-              onMouseEnter={cancelEmojiHoverClose}
-              onMouseLeave={scheduleEmojiHoverClose}
-              className="pointer-events-auto h-12 w-24 @[540px]:h-5"
-            />
           </div>
         )}
 
@@ -5883,45 +5949,61 @@ export function Composer({
                     ref={actionsMenuRef}
                     role="menu"
                     data-teza-floating-popup="true"
-                    className="teza-anim-pop absolute bottom-full left-3 z-30 mb-2 w-72 max-w-[calc(100vw-2rem)] rounded-2xl p-1.5 shadow-2xl @[540px]:left-4"
+                    className="teza-anim-pop absolute bottom-full left-3 z-30 mb-2 max-h-[min(420px,calc(100vh-140px))] w-72 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-2xl p-1.5 shadow-2xl @[540px]:left-4"
                     style={{
                       background: "var(--bg-panel-solid)",
                       border: "1px solid var(--border-subtle)",
                       color: "var(--text-primary)",
                     }}
                   >
-                    {utilityItems.map((item) => (
-                      <button
-                        key={item.key}
-                        type="button"
-                        role="menuitem"
-                        disabled={item.disabled}
-                        title={item.title ?? item.label}
-                        data-testid={`composer-utility-${item.key}`}
-                        onMouseDown={item.preserveSelection ? (e) => e.preventDefault() : undefined}
-                        onClick={() => {
-                          setPendingExcelPaste(null);
-                          setActionsMenuOpen(false);
-                          item.onClick();
-                        }}
-                        className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45"
-                        style={
-                          item.active
-                            ? { background: "var(--accent-soft)", color: "var(--accent)" }
-                            : undefined
-                        }
-                      >
-                        {renderUtilityIcon(item.icon, "menu")}
-                        <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                        {item.active && (
-                          <span
-                            aria-hidden="true"
-                            className="h-1.5 w-1.5 shrink-0 rounded-full"
-                            style={{ background: "var(--accent)" }}
-                          />
-                        )}
-                      </button>
-                    ))}
+                    {utilityItems.map((item) => {
+                      const activeStyle = item.active
+                        ? item.tone === "danger"
+                          ? { background: "var(--danger-bg)", color: "var(--danger-text)" }
+                          : item.tone === "warn"
+                            ? {
+                                background: "rgba(245, 158, 11, 0.16)",
+                                color: "var(--status-warn-text)",
+                              }
+                            : { background: "var(--accent-soft)", color: "var(--accent)" }
+                        : undefined;
+                      const dotColor =
+                        item.tone === "danger"
+                          ? "var(--danger-text)"
+                          : item.tone === "warn"
+                            ? "var(--status-warn-text)"
+                            : "var(--accent)";
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          role="menuitem"
+                          disabled={item.disabled}
+                          title={item.title ?? item.label}
+                          data-testid={`composer-utility-${item.key}`}
+                          onMouseDown={item.preserveSelection ? (e) => e.preventDefault() : undefined}
+                          onClick={() => {
+                            setPendingExcelPaste(null);
+                            if (!item.keepMenuOpen) {
+                              setActionsMenuOpen(false);
+                            }
+                            item.onClick();
+                          }}
+                          className="hover-menu flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45"
+                          style={activeStyle}
+                        >
+                          {renderUtilityIcon(item.icon, "menu")}
+                          <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                          {item.active && (
+                            <span
+                              aria-hidden="true"
+                              className="h-1.5 w-1.5 shrink-0 rounded-full"
+                              style={{ background: dotColor }}
+                            />
+                          )}
+                        </button>
+                      );
+                    })}
                     {onAddPendingAttachments &&
                       onSendAttachment &&
                       renderExcelPasteSection(false)}
@@ -5996,6 +6078,49 @@ export function Composer({
         />
         {/* Toolbar Group: sits on Row 1 ABOVE the input when composer < 540px, sits left on Row 1 when >= 540px */}
         <div className="flex flex-wrap items-center gap-1 @[540px]:shrink-0">
+          {onSendAttachment && onAddPendingAttachments && (
+            <button
+              type="button"
+              data-testid="composer-attach-btn"
+              disabled={isLocked || voiceRecorderOpen}
+              onClick={() => {
+                setActionsMenuOpen(false);
+                setScreenshotMenuOpen(false);
+                closeEmojiPicker();
+                void handleAttachClick();
+              }}
+              title={t("composerAttachTitleDynamic", {
+                limit: formatFileSizeLimit(effectiveLimits.max_bytes),
+              })}
+              aria-label={t("composerAttachMenuLabel")}
+              className="hover-surface rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <Paperclip className="h-5 w-5" />
+            </button>
+          )}
+
+          {onSendVoice && !isLocked && (
+            <button
+              type="button"
+              data-testid="composer-voice-btn"
+              disabled={isLocked || sending || voiceRecorderOpen}
+              onClick={() => {
+                setActionsMenuOpen(false);
+                setScreenshotMenuOpen(false);
+                closeEmojiPicker();
+                resetDraftTranslateState();
+                setVoiceRecorderOpen(true);
+              }}
+              title={t("composerVoiceRecordTitle")}
+              aria-label={t("composerVoiceRecordTitle")}
+              className="hover-surface rounded-lg p-2 transition disabled:cursor-not-allowed disabled:opacity-45"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <Mic className="h-5 w-5" />
+            </button>
+          )}
+
           {onCaptureScreen && (
             <div className="relative">
               <button
@@ -6132,44 +6257,6 @@ export function Composer({
             </button>
           )}
 
-          {!isLocked && (
-            <button
-              type="button"
-              data-testid="composer-urgency-btn"
-              onClick={() => setUrgency((prev) => ((prev + 1) % 3) as 0 | 1 | 2)}
-              title={`${t("urgencyPickerTitle")}: ${
-                urgency === 2
-                  ? t("urgencyUrgent")
-                  : urgency === 1
-                    ? t("urgencyImportant")
-                    : t("urgencyNormal")
-              }`}
-              aria-label={t("urgencyPickerTitle")}
-              className="hover-surface inline-flex items-center gap-1 rounded-lg px-2 py-2 text-xs font-semibold transition"
-              style={{
-                color:
-                  urgency === 2
-                    ? "#ef4444"
-                    : urgency === 1
-                      ? "#d97706"
-                      : "var(--text-secondary)",
-                background:
-                  urgency === 2
-                    ? "rgba(239, 68, 68, 0.14)"
-                    : urgency === 1
-                      ? "rgba(245, 158, 11, 0.16)"
-                      : undefined,
-              }}
-            >
-              <AlertTriangle className="h-4 w-4" />
-              {urgency > 0 && (
-                <span className="hidden text-[11px] @[540px]:inline">
-                  {urgency === 2 ? t("urgencyUrgent") : t("urgencyImportant")}
-                </span>
-              )}
-            </button>
-          )}
-
           {utilityItems.length === 1 && (
             <button
               type="button"
@@ -6214,8 +6301,12 @@ export function Composer({
               className="hover-surface relative rounded-lg p-2 transition"
               style={{
                 color:
-                  actionsMenuOpen || hasActiveRtfIndicator
-                    ? "var(--accent)"
+                  actionsMenuOpen || hasActiveUtilityIndicator
+                    ? urgency === 2 && !actionsMenuOpen
+                      ? "var(--danger-text)"
+                      : urgency === 1 && !actionsMenuOpen
+                        ? "var(--status-warn-text)"
+                        : "var(--accent)"
                     : "var(--text-secondary)",
                 background: actionsMenuOpen ? "var(--accent-soft)" : undefined,
               }}
@@ -6225,11 +6316,18 @@ export function Composer({
                   actionsMenuOpen ? "rotate-45" : ""
                 }`}
               />
-              {hasActiveRtfIndicator && !actionsMenuOpen && (
+              {hasActiveUtilityIndicator && !actionsMenuOpen && (
                 <span
                   aria-hidden="true"
                   className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full"
-                  style={{ background: "var(--accent)" }}
+                  style={{
+                    background:
+                      urgency === 2
+                        ? "var(--danger-text)"
+                        : urgency === 1
+                          ? "var(--status-warn-text)"
+                          : "var(--accent)",
+                  }}
                 />
               )}
             </button>
@@ -6305,24 +6403,17 @@ export function Composer({
             }
           />
 
-          <div
-            className="flex shrink-0 flex-col justify-end self-stretch"
-            onMouseEnter={() => {
-              if (emojiOpen) cancelEmojiHoverClose();
-            }}
-            onMouseLeave={scheduleEmojiHoverClose}
-          >
+          <div className="flex shrink-0 flex-col justify-end self-stretch">
             <button
               ref={emojiButtonRef}
               type="button"
-              onMouseEnter={scheduleEmojiHoverOpen}
               onClick={() => {
-                clearEmojiHoverTimers();
                 setActionsMenuOpen(false);
+                setScreenshotMenuOpen(false);
+                setPendingExcelPaste(null);
                 if (emojiOpen) {
                   closeEmojiPicker();
                 } else {
-                  emojiPinnedRef.current = true;
                   if (mentionMatch) {
                     setMentionDismissedAt(mentionMatch.start);
                   }
@@ -6366,7 +6457,9 @@ export function Composer({
                   : t("composerBuzzTitle")
               }
               className="hover-surface relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition disabled:cursor-not-allowed disabled:opacity-45"
-              style={{ color: buzzCooldownSec > 0 ? "var(--text-secondary)" : "#f59e0b" }}
+              style={{
+                color: buzzCooldownSec > 0 ? "var(--text-secondary)" : "var(--status-warn-text)",
+              }}
             >
               <Zap className="h-5 w-5" />
               {buzzCooldownSec > 0 && (

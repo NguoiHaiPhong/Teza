@@ -61,13 +61,22 @@ pub(crate) fn compute_http_date_clock_update(
     cur_precision: u8,
 ) -> Option<(i64, u8)> {
     let dt = chrono::DateTime::parse_from_rfc2822(date_header.trim()).ok()?;
-    // HTTP `Date` truncates sub-second precision; midpoint (+500ms) minimizes worst-case error.
-    let server_ms = dt.timestamp_millis().saturating_add(500);
+    // HTTP `Date` truncates sub-second precision, so `dt.timestamp_millis()` is a safe
+    // lower bound (`<= real_server_ms`). Never add `+500ms` (which would push `server_now_ms()`
+    // up to +500ms into the future and cause Zalo `/undo` to reject immediate recall with 112).
+    let server_ms = dt.timestamp_millis();
     if server_ms < MIN_VALID_SERVER_EPOCH_MS {
         return None;
     }
     let sample_offset = server_ms.saturating_sub(local_now_ms);
-    if cur_precision == 0 || sample_offset.saturating_sub(cur_offset_ms).abs() > 1_500 {
+    if cur_precision == 0 {
+        if sample_offset.abs() <= 1_500 {
+            // Preserve accurate local NTP clocks instead of injecting coarse 1-second HTTP Date jitter.
+            Some((0, 1))
+        } else {
+            Some((sample_offset, 1))
+        }
+    } else if sample_offset.saturating_sub(cur_offset_ms).abs() > 1_500 {
         Some((sample_offset, 1))
     } else {
         None
@@ -4772,10 +4781,17 @@ mod tests {
             .to_rfc2822();
         let local_fast_ms = server_utc_sec * 1000 + 180_000;
 
-        // 1. First HTTP Date header immediately detects the -179_500ms offset (midpoint +500ms).
+        // 1. First HTTP Date header immediately detects the -180_000ms offset (safe floor, never future).
         let (off1, prec1) = compute_http_date_clock_update(&date_hdr, local_fast_ms, 0, 0).unwrap();
         assert_eq!(prec1, 1);
-        assert_eq!(off1, -179_500);
+        assert_eq!(off1, -180_000);
+
+        // 1b. An NTP-synced local clock within ±1.5s of HTTP Date keeps offset 0 (no +500ms future skew).
+        let local_accurate_ms = server_utc_sec * 1000 + 102;
+        assert_eq!(
+            compute_http_date_clock_update(&date_hdr, local_accurate_ms, 0, 0),
+            Some((0, 1))
+        );
 
         // 2. Subsequent HTTP Date within ±1.5s does not jitter precision-2 calibration.
         assert_eq!(

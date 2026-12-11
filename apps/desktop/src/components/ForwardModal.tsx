@@ -412,7 +412,7 @@ export function ForwardModal({ messages, threads, isLocked = false, onClose, onF
                       aria-checked={isChecked}
                       className="flex h-4 w-4 shrink-0 items-center justify-center rounded border transition"
                       style={{
-                        borderColor: isChecked ? "var(--accent)" : "var(--border-strong)",
+                        borderColor: isChecked ? "var(--accent)" : "var(--border-subtle)",
                         background: isChecked ? "var(--accent)" : "transparent",
                         color: "var(--text-on-accent)",
                       }}

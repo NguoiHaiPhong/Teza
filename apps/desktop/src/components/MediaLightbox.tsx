@@ -14,7 +14,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { bridge } from "../bridge";
-import { useI18n } from "../i18n";
+import { useI18n, type UiLanguage } from "../i18n";
 import { copyImageReliable } from "../utils/clipboard";
 import {
   clampLightboxPan,
@@ -34,7 +34,41 @@ import {
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import { RelayImage, RelayVideo } from "./RelayImage";
 
-async function blobUrlToDataUrl(blobUrl: string): Promise<string> {
+const BLOB_CONVERT_ERRORS: Record<
+  UiLanguage,
+  {
+    convertFailed: string;
+    readFailed: string;
+    loadFailed: string;
+    invalidDimensions: string;
+    canvasInitFailed: string;
+  }
+> = {
+  vi: {
+    convertFailed: "Không chuyển đổi được dữ liệu ảnh cục bộ",
+    readFailed: "Không đọc được dữ liệu ảnh cục bộ",
+    loadFailed: "Không đọc được ảnh cục bộ để lưu",
+    invalidDimensions: "Ảnh cục bộ không có kích thước hợp lệ",
+    canvasInitFailed: "Không khởi tạo được bộ đệm ảnh",
+  },
+  en: {
+    convertFailed: "Could not convert local image data",
+    readFailed: "Could not read local image data",
+    loadFailed: "Could not load local image for saving",
+    invalidDimensions: "Local image has invalid dimensions",
+    canvasInitFailed: "Could not initialize image canvas buffer",
+  },
+  ko: {
+    convertFailed: "로컬 이미지 데이터를 변환할 수 없습니다",
+    readFailed: "로컬 이미지 데이터를 읽을 수 없습니다",
+    loadFailed: "저장할 로컬 이미지를 불러올 수 없습니다",
+    invalidDimensions: "로컬 이미지 크기가 올바르지 않습니다",
+    canvasInitFailed: "이미지 캔버스 버퍼를 초기화할 수 없습니다",
+  },
+};
+
+async function blobUrlToDataUrl(blobUrl: string, lang: UiLanguage = "vi"): Promise<string> {
+  const errCopy = BLOB_CONVERT_ERRORS[lang] ?? BLOB_CONVERT_ERRORS.vi;
   try {
     const res = await fetch(blobUrl);
     if (!res.ok) {
@@ -47,30 +81,30 @@ async function blobUrlToDataUrl(blobUrl: string): Promise<string> {
         if (typeof reader.result === "string" && reader.result.length > 0) {
           resolve(reader.result);
         } else {
-          reject(new Error("Không chuyển đổi được dữ liệu ảnh cục bộ"));
+          reject(new Error(errCopy.convertFailed));
         }
       };
-      reader.onerror = () => reject(new Error("Không đọc được dữ liệu ảnh cục bộ"));
+      reader.onerror = () => reject(new Error(errCopy.readFailed));
       reader.readAsDataURL(blob);
     });
   } catch {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
       el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error("Không đọc được ảnh cục bộ để lưu"));
+      el.onerror = () => reject(new Error(errCopy.loadFailed));
       el.src = blobUrl;
     });
     const w = img.naturalWidth || img.width;
     const h = img.naturalHeight || img.height;
     if (!w || !h) {
-      throw new Error("Ảnh cục bộ không có kích thước hợp lệ");
+      throw new Error(errCopy.invalidDimensions);
     }
     const canvas = document.createElement("canvas");
     canvas.width = w;
     canvas.height = h;
     const ctx = canvas.getContext("2d");
     if (!ctx) {
-      throw new Error("Không khởi tạo được bộ đệm ảnh");
+      throw new Error(errCopy.canvasInitFailed);
     }
     ctx.drawImage(img, 0, 0);
     return canvas.toDataURL("image/png");
@@ -81,6 +115,7 @@ export interface LightboxItem {
   url: string;
   title: string;
   kind?: "image" | "video";
+  thumbUrl?: string;
   threadId?: string;
   msgId?: string;
   initialTime?: number;
@@ -107,7 +142,7 @@ export function MediaLightbox({
   onOpenVideoPip,
   onJumpToMessage,
 }: Props) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
@@ -283,11 +318,14 @@ export function MediaLightbox({
     };
   }, [dragging, getMetrics]);
 
+  const isVideoItem = current?.kind === "video";
+
   useEffect(() => {
     if (!valid || isLocked) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isImeComposingEvent(e)) return;
       if (document.querySelector("[data-teza-download-dialog]")) return;
+      const videoActive = isVideoItem || document.activeElement?.tagName === "VIDEO";
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -297,22 +335,24 @@ export function MediaLightbox({
           onClose();
         }
       } else if (e.key === "ArrowLeft") {
+        if (videoActive && !e.shiftKey) return;
         e.preventDefault();
         e.stopPropagation();
         goPrev();
       } else if (e.key === "ArrowRight") {
+        if (videoActive && !e.shiftKey) return;
         e.preventDefault();
         e.stopPropagation();
         goNext();
-      } else if (e.key === "+" || e.key === "=") {
+      } else if (!videoActive && (e.key === "+" || e.key === "=")) {
         e.preventDefault();
         e.stopPropagation();
         applyZoom(zoomRef.current + 0.25);
-      } else if (e.key === "-") {
+      } else if (!videoActive && e.key === "-") {
         e.preventDefault();
         e.stopPropagation();
         applyZoom(zoomRef.current - 0.25);
-      } else if (e.key === "0") {
+      } else if (!videoActive && e.key === "0") {
         e.preventDefault();
         e.stopPropagation();
         applyZoom(1);
@@ -320,7 +360,7 @@ export function MediaLightbox({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [valid, isLocked, contextMenu, onClose, goPrev, goNext, applyZoom]);
+  }, [valid, isLocked, isVideoItem, contextMenu, onClose, goPrev, goNext, applyZoom]);
 
   const filmstripWindow = useMemo(
     () => computeFilmstripWindow(items.length, activeIndex ?? 0),
@@ -338,7 +378,6 @@ export function MediaLightbox({
 
   if (!current) return null;
 
-  const isVideoItem = current.kind === "video";
   const normalizedUrl = normalizeMediaRequestUrl(current.url);
   const canExport =
     isRemoteMediaUrl(normalizedUrl) ||
@@ -369,7 +408,7 @@ export function MediaLightbox({
     try {
       const targetUrl =
         !isVideoItem && isBlobUrl(normalizedUrl)
-          ? await blobUrlToDataUrl(normalizedUrl)
+          ? await blobUrlToDataUrl(normalizedUrl, lang)
           : normalizedUrl;
       await bridge.saveRemoteFile(
         targetUrl,
@@ -577,6 +616,7 @@ export function MediaLightbox({
               playsInline
               preload="metadata"
               src={normalizedUrl}
+              poster={current.thumbUrl ? normalizeMediaRequestUrl(current.thumbUrl) || undefined : undefined}
               threadId={current.threadId}
               msgId={current.msgId}
               onLoadedMetadata={(e) => {
@@ -667,17 +707,19 @@ export function MediaLightbox({
               <Download className="h-3.5 w-3.5" />
               <span>{t("saveImageMenu")}</span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setContextMenu(null);
-                void handleCopyImage();
-              }}
-              className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
-            >
-              <Copy className="h-3.5 w-3.5" />
-              <span>{t("copyImage")}</span>
-            </button>
+            {canCopyImage && (
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null);
+                  void handleCopyImage();
+                }}
+                className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13.5px]"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                <span>{t("copyImage")}</span>
+              </button>
+            )}
             {onJumpToMessage && current.msgId && (
               <button
                 type="button"
@@ -733,6 +775,7 @@ export function MediaLightbox({
               const idx = filmstripWindow.start + offset;
               const isActive = idx === activeIndex;
               const thumbUrl = normalizeMediaRequestUrl(item.url);
+              const videoThumbUrl = item.thumbUrl ? normalizeMediaRequestUrl(item.thumbUrl) : "";
               const isThumbVideo = item.kind === "video";
               return (
                 <button
@@ -755,8 +798,22 @@ export function MediaLightbox({
                   }
                 >
                   {isThumbVideo ? (
-                    <div className="flex h-full w-full items-center justify-center bg-slate-900 text-white">
-                      <Play className="h-4 w-4 fill-white" />
+                    <div className="relative flex h-full w-full items-center justify-center bg-slate-900 text-white">
+                      {videoThumbUrl && (
+                        <RelayImage
+                          src={videoThumbUrl}
+                          mediaKind="thumb"
+                          threadId={item.threadId}
+                          msgId={item.msgId}
+                          alt={item.title}
+                          referrerPolicy="no-referrer"
+                          loading="lazy"
+                          className="absolute inset-0 h-full w-full object-cover opacity-80"
+                        />
+                      )}
+                      <span className="relative z-10 flex h-6 w-6 items-center justify-center rounded-full bg-black/55">
+                        <Play className="h-3.5 w-3.5 fill-white" />
+                      </span>
                     </div>
                   ) : (
                     <RelayImage

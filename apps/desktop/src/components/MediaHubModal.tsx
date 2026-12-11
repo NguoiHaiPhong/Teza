@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Archive,
   Check,
   CheckSquare,
@@ -10,7 +11,6 @@ import {
   FileText,
   Film,
   HardDrive,
-  Image as ImageIcon,
   Link2,
   Loader2,
   Mic,
@@ -24,7 +24,7 @@ import {
   X,
 } from "lucide-react";
 import { bridge } from "../bridge";
-import { useI18n, type TranslationKey } from "../i18n";
+import { useI18n, type TranslationKey, type UiLanguage } from "../i18n";
 import type {
   LocalThreadStorageUsageDto,
   MediaHubCategory,
@@ -35,7 +35,74 @@ import type {
 } from "../types";
 import { normalizeMediaRequestUrl } from "../utils/mediaCache";
 import { isImeComposingEvent } from "../utils/searchNormalize";
-import { RelayImage } from "./RelayImage";
+import { RelayAudio, RelayImage } from "./RelayImage";
+
+interface MediaHubExtraCopy {
+  emptyBatchHasMore: string;
+  bulkDownloadSaved: (saved: number, failed: number) => string;
+  evictConfirmTitle: (count: number, sizeLabel: string) => string;
+  evictConfirmWarning: string;
+  evictConfirmBtn: string;
+  cancelBtn: string;
+  footerHint: string;
+  voiceFallbackTitle: string;
+  voicePlayError: string;
+}
+
+const MEDIA_HUB_COPY: Record<UiLanguage, MediaHubExtraCopy> = {
+  vi: {
+    emptyBatchHasMore: "Chưa tìm thấy trong lô gần nhất — bấm Tải thêm để tìm cũ hơn",
+    bulkDownloadSaved: (saved, failed) =>
+      failed > 0 ? `Đã lưu ${saved} tệp, ${failed} tệp thất bại` : `Đã lưu ${saved} tệp`,
+    evictConfirmTitle: (count, sizeLabel) =>
+      sizeLabel
+        ? `Xác nhận xóa bộ nhớ đệm trên PC (${count} mục • ${sizeLabel})?`
+        : `Xác nhận xóa bộ nhớ đệm trên PC (${count} mục)?`,
+    evictConfirmWarning:
+      "Cảnh báo: Media Zalo cũ hơn 14 ngày có thể không còn tải lại được từ máy chủ Zalo sau khi xóa bản lưu cục bộ.",
+    evictConfirmBtn: "Xác nhận xóa cache",
+    cancelBtn: "Hủy",
+    footerHint: "Chuột phải vào mục để mở menu • Esc để đóng",
+    voiceFallbackTitle: "Tin nhắn thoại",
+    voicePlayError: "Không phát được bản ghi âm này. Hãy thử lưu tệp về máy.",
+  },
+  en: {
+    emptyBatchHasMore: "No matches in the latest batch — click Load more to search older items",
+    bulkDownloadSaved: (saved, failed) => {
+      const unit = saved === 1 ? "file" : "files";
+      return failed > 0 ? `Saved ${saved} ${unit}, ${failed} failed` : `Saved ${saved} ${unit}`;
+    },
+    evictConfirmTitle: (count, sizeLabel) => {
+      const unit = count === 1 ? "item" : "items";
+      return sizeLabel
+        ? `Remove from local PC cache (${count} ${unit} • ${sizeLabel})?`
+        : `Remove from local PC cache (${count} ${unit})?`;
+    },
+    evictConfirmWarning:
+      "Warning: Zalo media older than 14 days may no longer be downloadable from Zalo servers after clearing local PC cache.",
+    evictConfirmBtn: "Confirm clear cache",
+    cancelBtn: "Cancel",
+    footerHint: "Right-click an item for menu • Press Esc to close",
+    voiceFallbackTitle: "Voice message",
+    voicePlayError: "Unable to play this voice message. Try saving it to disk.",
+  },
+  ko: {
+    emptyBatchHasMore: "최근 항목에서 찾지 못했습니다 — 더 불러오기를 눌러 이전 항목을 검색하세요",
+    bulkDownloadSaved: (saved, failed) =>
+      failed > 0 ? `${saved}개 파일 저장됨, ${failed}개 실패` : `${saved}개 파일 저장됨`,
+    evictConfirmTitle: (count, sizeLabel) =>
+      sizeLabel
+        ? `PC 로컬 캐시에서 삭제할까요? (${count}개 • ${sizeLabel})`
+        : `PC 로컬 캐시에서 삭제할까요? (${count}개)`,
+    evictConfirmWarning:
+      "주의: 14일이 지난 Zalo 미디어는 로컬 캐시를 삭제하면 Zalo 서버에서 다시 다운로드하지 못할 수 있습니다.",
+    evictConfirmBtn: "캐시 삭제 확인",
+    cancelBtn: "취소",
+    footerHint: "항목을 우클릭해 메뉴 열기 • Esc로 닫기",
+    voiceFallbackTitle: "음성 메시지",
+    voicePlayError: "이 음성 메시지를 재생할 수 없습니다. PC에 저장해 보세요.",
+  },
+};
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -118,7 +185,8 @@ export default function MediaHubModal({
   onNotify,
   onStorageChanged,
 }: MediaHubModalProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const hubCopy = MEDIA_HUB_COPY[lang] ?? MEDIA_HUB_COPY.vi;
   const [category, setCategory] = useState<MediaHubCategory>(initialCategory);
   const [threadId, setThreadId] = useState<string>(initialThreadId ?? "");
   const [senderId, setSenderId] = useState<string>("");
@@ -143,6 +211,9 @@ export default function MediaHubModal({
   const [selectMode, setSelectMode] = useState<boolean>(false);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
   const [busyAction, setBusyAction] = useState<boolean>(false);
+  const [activeVoiceItem, setActiveVoiceItem] = useState<MediaHubItemDto | null>(null);
+  const [voiceLoadError, setVoiceLoadError] = useState<boolean>(false);
+  const [pendingEvictItems, setPendingEvictItems] = useState<MediaHubItemDto[] | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -151,6 +222,8 @@ export default function MediaHubModal({
 
   const reqSeqRef = useRef(0);
   const prevOpenRef = useRef(false);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (open && !prevOpenRef.current) {
@@ -159,8 +232,18 @@ export default function MediaHubModal({
       setSenderId("");
       setQueryInput("");
       setDebouncedQuery("");
+      setLocalOnly(false);
+      setMinSizeBytes(0);
       setSelectMode(false);
       setSelectedKeys(new Set());
+      setActiveVoiceItem(null);
+      setVoiceLoadError(false);
+      setPendingEvictItems(null);
+      setContextMenu(null);
+    } else if (!open && prevOpenRef.current) {
+      setActiveVoiceItem(null);
+      setVoiceLoadError(false);
+      setPendingEvictItems(null);
       setContextMenu(null);
     }
     prevOpenRef.current = open;
@@ -181,7 +264,9 @@ export default function MediaHubModal({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        if (contextMenu) {
+        if (pendingEvictItems) {
+          if (!busyAction) setPendingEvictItems(null);
+        } else if (contextMenu) {
           setContextMenu(null);
         } else if (selectMode) {
           setSelectMode(false);
@@ -193,7 +278,7 @@ export default function MediaHubModal({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, isLocked, contextMenu, selectMode, onClose]);
+  }, [open, isLocked, pendingEvictItems, busyAction, contextMenu, selectMode, onClose]);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -301,9 +386,30 @@ export default function MediaHubModal({
   useEffect(() => {
     if (!open) return;
     setSelectedKeys(new Set());
+    setPendingEvictItems(null);
     void fetchPage(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, threadId, category, senderId, debouncedQuery, localOnly, minSizeBytes]);
+
+  useEffect(() => {
+    if (!open || !hasMore || loading || loadingMore || items.length === 0) return;
+    const root = scrollContainerRef.current;
+    const sentinel = loadMoreSentinelRef.current;
+    if (!root || !sentinel || typeof IntersectionObserver === "undefined") return;
+    let triggered = false;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (triggered) return;
+        if (entries.some((entry) => entry.isIntersecting)) {
+          triggered = true;
+          void fetchPage(true);
+        }
+      },
+      { root, rootMargin: "240px 0px", threshold: 0 },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [open, hasMore, loading, loadingMore, items.length, fetchPage]);
 
   const threadOptions = useMemo(() => {
     const merged = new Map<string, { id: string; title: string; bytes: number }>();
@@ -341,12 +447,30 @@ export default function MediaHubModal({
     [items, selectedKeys],
   );
 
+  const downloadableSelectedItems = useMemo(
+    () =>
+      selectedItems.filter(
+        (it) =>
+          it.category !== "link" &&
+          Boolean(normalizeMediaRequestUrl(it.attachment_url) || it.attachment_url),
+      ),
+    [selectedItems],
+  );
+
   const selectedLocalBytes = useMemo(
     () =>
       selectedItems
         .filter((it) => it.local_cached)
         .reduce((acc, it) => acc + (it.size_bytes || 0), 0),
     [selectedItems],
+  );
+
+  const pendingEvictBytes = useMemo(
+    () =>
+      (pendingEvictItems ?? [])
+        .filter((it) => it.local_cached)
+        .reduce((acc, it) => acc + (it.size_bytes || 0), 0),
+    [pendingEvictItems],
   );
 
   const pageLocalBytes = useMemo(
@@ -363,6 +487,14 @@ export default function MediaHubModal({
       return next;
     });
   }, []);
+
+  const requestEvictItems = useCallback(
+    (targetItems: MediaHubItemDto[]) => {
+      if (busyAction || targetItems.length === 0) return;
+      setPendingEvictItems(targetItems);
+    },
+    [busyAction],
+  );
 
   const handleEvictItems = useCallback(
     async (targetItems: MediaHubItemDto[]) => {
@@ -394,8 +526,7 @@ export default function MediaHubModal({
 
   const handleBulkDownload = useCallback(async () => {
     if (busyAction) return;
-    const downloadable = selectedItems
-      .filter((it) => it.category !== "link" && it.attachment_url)
+    const downloadable = downloadableSelectedItems
       .map((it) => ({
         url: normalizeMediaRequestUrl(it.attachment_url) || it.attachment_url || "",
         file_name: it.attachment_name || `${it.category}-${it.msg_id}`,
@@ -407,18 +538,14 @@ export default function MediaHubModal({
     try {
       const res = await bridge.saveRemoteFilesBatch(downloadable);
       if (!res.cancelled) {
-        onNotify?.(
-          res.failed_count > 0
-            ? `${res.saved_count} saved, ${res.failed_count} failed`
-            : `${res.saved_count} saved`,
-        );
+        onNotify?.(hubCopy.bulkDownloadSaved(res.saved_count, res.failed_count));
       }
     } catch (err) {
       onNotify?.(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction(false);
     }
-  }, [busyAction, onNotify, selectedItems]);
+  }, [busyAction, downloadableSelectedItems, hubCopy, onNotify]);
 
   const handleTogglePin = useCallback(
     async (item: MediaHubItemDto) => {
@@ -448,6 +575,11 @@ export default function MediaHubModal({
       }
       if ((item.category === "photo" || item.category === "video") && item.attachment_url) {
         onOpenLightbox(item, visualItems);
+        return;
+      }
+      if (item.category === "voice" && item.attachment_url) {
+        setVoiceLoadError(false);
+        setActiveVoiceItem(item);
         return;
       }
       if (item.category === "link") {
@@ -738,18 +870,20 @@ export default function MediaHubModal({
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={busyAction || selectedItems.length === 0}
+                  disabled={busyAction || downloadableSelectedItems.length === 0}
                   onClick={() => void handleBulkDownload()}
                   className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition hover:opacity-90 disabled:opacity-40"
                   style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
                 >
                   <Download className="h-3.5 w-3.5" />
-                  <span>{t("mediaHubBulkDownloadBtn", { count: selectedItems.length })}</span>
+                  <span>
+                    {t("mediaHubBulkDownloadBtn", { count: downloadableSelectedItems.length })}
+                  </span>
                 </button>
                 <button
                   type="button"
                   disabled={busyAction || selectedItems.length === 0}
-                  onClick={() => void handleEvictItems(selectedItems)}
+                  onClick={() => requestEvictItems(selectedItems)}
                   className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition hover:opacity-90 disabled:opacity-40"
                   style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
                 >
@@ -761,17 +895,76 @@ export default function MediaHubModal({
           )}
         </div>
 
+        {/* Inline 2-step cache eviction confirmation banner */}
+        {pendingEvictItems && pendingEvictItems.length > 0 && (
+          <div
+            role="alertdialog"
+            aria-modal="false"
+            data-testid="media-hub-evict-confirm"
+            className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs"
+            style={{
+              background: "var(--danger-bg)",
+              borderBottom: "1px solid rgba(239, 68, 68, 0.4)",
+              color: "var(--danger-text)",
+            }}
+          >
+            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="min-w-0 space-y-0.5">
+                <div className="font-semibold">
+                  {hubCopy.evictConfirmTitle(
+                    pendingEvictItems.length,
+                    pendingEvictBytes > 0 ? formatBytes(pendingEvictBytes) : "",
+                  )}
+                </div>
+                <p className="text-[11px] leading-snug opacity-90">
+                  {hubCopy.evictConfirmWarning}
+                </p>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() => setPendingEvictItems(null)}
+                className="hover-menu rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-50"
+                style={{
+                  background: "var(--bg-surface)",
+                  color: "var(--text-primary)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                {hubCopy.cancelBtn}
+              </button>
+              <button
+                type="button"
+                data-testid="media-hub-evict-confirm-btn"
+                disabled={busyAction}
+                onClick={() => {
+                  const targets = pendingEvictItems;
+                  setPendingEvictItems(null);
+                  void handleEvictItems(targets);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-500 disabled:opacity-50"
+              >
+                {busyAction && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>{hubCopy.evictConfirmBtn}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Body */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+        <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
           {loading && items.length === 0 ? (
             <div className="flex h-48 flex-col items-center justify-center gap-2 text-xs opacity-70">
               <Loader2 className="h-5 w-5 animate-spin" style={{ color: "var(--accent)" }} />
               <span>{t("mediaHubLoading")}</span>
             </div>
           ) : items.length === 0 ? (
-            <div className="flex h-48 flex-col items-center justify-center gap-2 text-xs opacity-65">
+            <div className="flex h-48 flex-col items-center justify-center gap-2 px-4 text-center text-xs opacity-75">
               <HardDrive className="h-8 w-8 opacity-40" />
-              <span>{t("mediaHubEmpty")}</span>
+              <span>{hasMore ? hubCopy.emptyBatchHasMore : t("mediaHubEmpty")}</span>
             </div>
           ) : isVisualGrid ? (
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 md:grid-cols-5">
@@ -909,6 +1102,11 @@ export default function MediaHubModal({
                       extractFirstUrl(item.attachment_name || "")
                     : null;
 
+                const isVoicePlaying =
+                  activeVoiceItem !== null &&
+                  activeVoiceItem.thread_id === item.thread_id &&
+                  activeVoiceItem.msg_id === item.msg_id;
+
                 return (
                   <div
                     key={key}
@@ -922,10 +1120,11 @@ export default function MediaHubModal({
                     }}
                     className="flex items-center gap-3 rounded-xl px-3 py-2 transition"
                     style={{
-                      background: "var(--bg-surface)",
-                      border: isSelected
-                        ? "1px solid var(--accent)"
-                        : "1px solid var(--border-subtle)",
+                      background: isVoicePlaying ? "var(--accent-soft)" : "var(--bg-surface)",
+                      border:
+                        isSelected || isVoicePlaying
+                          ? "1px solid var(--accent)"
+                          : "1px solid var(--border-subtle)",
                     }}
                   >
                     {selectMode && (
@@ -981,10 +1180,26 @@ export default function MediaHubModal({
                     >
                       <div className="flex items-center gap-1.5">
                         <span className="truncate text-[13px] font-medium">
-                          {item.attachment_name || linkUrl || item.text || item.category}
+                          {item.attachment_name ||
+                            linkUrl ||
+                            item.text ||
+                            (item.category === "voice"
+                              ? hubCopy.voiceFallbackTitle
+                              : item.category)}
                         </span>
+                        {item.category === "voice" && formatDuration(item.duration_ms) && (
+                          <span
+                            className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                            style={{ background: "var(--bg-sidebar)", color: "var(--text-secondary)" }}
+                          >
+                            {formatDuration(item.duration_ms)}
+                          </span>
+                        )}
                         {item.local_cached && (
-                          <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-400">
+                          <span
+                            className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold"
+                            style={{ color: "var(--status-success-text)" }}
+                          >
                             {t("mediaHubLocalBadge")}
                             {item.size_bytes > 0 ? ` • ${formatBytes(item.size_bytes)}` : ""}
                           </span>
@@ -999,7 +1214,8 @@ export default function MediaHubModal({
                         )}
                         {item.cloud_synced && (
                           <span
-                            className="inline-flex shrink-0 items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-400"
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium"
+                            style={{ color: "var(--status-info-text)" }}
                             title={t("mediaHubCloudBadge")}
                           >
                             <Cloud className="h-2.5 w-2.5" />
@@ -1082,7 +1298,9 @@ export default function MediaHubModal({
                           }
                           className="hover-menu rounded-lg p-1.5"
                           style={{
-                            color: item.is_pinned_media ? "#f59e0b" : "var(--text-secondary)",
+                            color: item.is_pinned_media
+                              ? "var(--status-warn-text)"
+                              : "var(--text-secondary)",
                           }}
                         >
                           {item.is_pinned_media ? (
@@ -1097,7 +1315,7 @@ export default function MediaHubModal({
                         <button
                           type="button"
                           disabled={busyAction}
-                          onClick={() => void handleEvictItems([item])}
+                          onClick={() => requestEvictItems([item])}
                           title={t("drawerCtxEvictLocal")}
                           className="hover-menu rounded-lg p-1.5 disabled:opacity-40"
                           style={{ color: "var(--danger-text)" }}
@@ -1113,7 +1331,10 @@ export default function MediaHubModal({
           )}
 
           {hasMore && (
-            <div className="mt-4 flex justify-center">
+            <div className="mt-4 flex flex-col items-center gap-2">
+              {items.length > 0 && (
+                <div ref={loadMoreSentinelRef} className="h-1 w-full" aria-hidden="true" />
+              )}
               <button
                 type="button"
                 disabled={loadingMore}
@@ -1132,6 +1353,102 @@ export default function MediaHubModal({
           )}
         </div>
 
+        {/* Inline voice playback bar */}
+        {activeVoiceItem && activeVoiceItem.attachment_url && (
+          <div
+            data-testid="media-hub-voice-player"
+            className="flex flex-wrap items-center gap-3 px-5 py-2.5 text-xs"
+            style={{
+              borderTop: "1px solid var(--border-subtle)",
+              background: "var(--bg-surface)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <div className="flex min-w-0 items-center gap-2 sm:max-w-[260px]">
+              <span
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+              >
+                <Mic className="h-4 w-4" />
+              </span>
+              <div className="min-w-0">
+                <div className="truncate font-semibold">
+                  {activeVoiceItem.attachment_name ||
+                    activeVoiceItem.text ||
+                    hubCopy.voiceFallbackTitle}
+                </div>
+                <div
+                  className="truncate text-[10.5px]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {activeVoiceItem.sender_name || activeVoiceItem.sender_id} •{" "}
+                  {formatShortDate(activeVoiceItem.ts)}
+                </div>
+              </div>
+            </div>
+
+            <div className="min-w-[200px] flex-1">
+              {voiceLoadError ? (
+                <div className="text-[11px]" style={{ color: "var(--danger-text)" }}>
+                  {hubCopy.voicePlayError}
+                </div>
+              ) : (
+                <RelayAudio
+                  key={`${activeVoiceItem.thread_id}::${activeVoiceItem.msg_id}`}
+                  controls
+                  autoPlay
+                  preload="metadata"
+                  src={
+                    normalizeMediaRequestUrl(activeVoiceItem.attachment_url) ||
+                    activeVoiceItem.attachment_url
+                  }
+                  threadId={activeVoiceItem.thread_id}
+                  msgId={activeVoiceItem.msg_id}
+                  onFallbackFail={() => setVoiceLoadError(true)}
+                  className="h-9 w-full"
+                />
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const normalized =
+                    normalizeMediaRequestUrl(activeVoiceItem.attachment_url) ||
+                    activeVoiceItem.attachment_url ||
+                    "";
+                  onSaveFile(
+                    normalized,
+                    activeVoiceItem.attachment_name || `${hubCopy.voiceFallbackTitle}.aac`,
+                    {
+                      threadId: activeVoiceItem.thread_id,
+                      msgId: activeVoiceItem.msg_id,
+                    },
+                  );
+                }}
+                title={t("drawerCtxSaveFile")}
+                className="hover-menu rounded-lg p-1.5"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <Download className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveVoiceItem(null);
+                  setVoiceLoadError(false);
+                }}
+                title={t("close")}
+                className="hover-menu rounded-lg p-1.5"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Footer */}
         <div
           className="flex flex-wrap items-center justify-between gap-2 px-5 py-2.5 text-[11.5px]"
@@ -1147,10 +1464,7 @@ export default function MediaHubModal({
               size: formatBytes(pageLocalBytes),
             })}
           </span>
-          <span className="inline-flex items-center gap-1">
-            <ImageIcon className="h-3.5 w-3.5" />
-            <span>{t("drawerCtxJumpToMsg")}</span>
-          </span>
+          <span>{hubCopy.footerHint}</span>
         </div>
       </div>
 
@@ -1233,7 +1547,7 @@ export default function MediaHubModal({
               className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
             >
               {contextMenu.item.is_pinned_media ? (
-                <PinOff className="h-3.5 w-3.5 text-amber-400" />
+                <PinOff className="h-3.5 w-3.5" style={{ color: "var(--status-warn-text)" }} />
               ) : (
                 <Pin className="h-3.5 w-3.5" />
               )}
@@ -1251,7 +1565,7 @@ export default function MediaHubModal({
               onClick={() => {
                 const it = contextMenu.item;
                 setContextMenu(null);
-                void handleEvictItems([it]);
+                requestEvictItems([it]);
               }}
               className="hover-menu flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs"
               style={{ color: "var(--danger-text)" }}

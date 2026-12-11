@@ -289,7 +289,7 @@ function ToggleRow({
   disabled?: boolean;
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 rounded-xl px-3 py-2.5 transition hover:bg-black/10">
+    <div className="hover-menu flex items-center justify-between gap-3 rounded-xl px-3 py-2.5 transition">
       <label
         className={`flex min-w-0 flex-1 items-center gap-2.5 ${
           disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer"
@@ -468,9 +468,16 @@ export function SettingsModal({
   const aiDirtyRef = useRef(false);
   const localApiDirtyRef = useRef(false);
   const [pendingLeaveAction, setPendingLeaveAction] = useState<
-    | { kind: "close" }
-    | { kind: "open-ai-chat" }
-    | { kind: "tab"; tab: SettingsTab; settingId?: string }
+    | { kind: "close"; reason?: "dirty" | "unsaved_local_api_token" }
+    | { kind: "open-ai-chat"; reason?: "dirty" | "unsaved_local_api_token" }
+    | { kind: "tab"; tab: SettingsTab; settingId?: string; reason?: "dirty" | "unsaved_local_api_token" }
+    | null
+  >(null);
+  const [confirmAction, setConfirmAction] = useState<
+    | { kind: "clear_media_cache" }
+    | { kind: "clear_thread_cache"; threadId: string }
+    | { kind: "clear_blocked_stickers" }
+    | { kind: "delete_webapp"; id: string }
     | null
   >(null);
   const [settingsQuery, setSettingsQuery] = useState("");
@@ -560,9 +567,11 @@ export function SettingsModal({
       aiDirtyRef.current = false;
       localApiDirtyRef.current = false;
       setPendingLeaveAction(null);
+      setConfirmAction(null);
       setStorageLoading(false);
       return;
     }
+    setConfirmAction(null);
     setActiveTab(focusRelay ? "network" : initialTab);
     setCallDevicesSaved(false);
     setCallAudioTesting(false);
@@ -887,15 +896,6 @@ export function SettingsModal({
     }
   };
 
-  const confirmLeaveUnsavedLocalApiToken = (): boolean => {
-    if (!localApiHasUnsavedSecretRef.current) return true;
-    const confirmed = window.confirm(t("localApiUnsavedTokenConfirm"));
-    if (confirmed) {
-      localApiHasUnsavedSecretRef.current = false;
-    }
-    return confirmed;
-  };
-
   const isRelayDirty = Boolean(
     relayEnabled !== (relayCfg?.enabled ?? false) ||
       relayMode !== (relayCfg?.mode ?? "socks5") ||
@@ -915,23 +915,31 @@ export function SettingsModal({
   };
 
   const requestClose = () => {
-    if (!confirmLeaveUnsavedLocalApiToken()) return;
+    if (localApiHasUnsavedSecretRef.current) {
+      setPendingLeaveAction({ kind: "close", reason: "unsaved_local_api_token" });
+      return;
+    }
     if (isActiveTabDirty()) {
-      setPendingLeaveAction({ kind: "close" });
+      setPendingLeaveAction({ kind: "close", reason: "dirty" });
       return;
     }
     setPendingLeaveAction(null);
+    setConfirmAction(null);
     onClose();
   };
 
   const requestOpenAiChat = () => {
     if (!onOpenAiChat) return;
-    if (!confirmLeaveUnsavedLocalApiToken()) return;
+    if (localApiHasUnsavedSecretRef.current) {
+      setPendingLeaveAction({ kind: "open-ai-chat", reason: "unsaved_local_api_token" });
+      return;
+    }
     if (aiDirtyRef.current || isActiveTabDirty()) {
-      setPendingLeaveAction({ kind: "open-ai-chat" });
+      setPendingLeaveAction({ kind: "open-ai-chat", reason: "dirty" });
       return;
     }
     setPendingLeaveAction(null);
+    setConfirmAction(null);
     onClose();
     onOpenAiChat();
   };
@@ -944,12 +952,26 @@ export function SettingsModal({
       }
       return;
     }
-    if (activeTab === "local-api" && !confirmLeaveUnsavedLocalApiToken()) return;
+    if (activeTab === "local-api" && localApiHasUnsavedSecretRef.current) {
+      setPendingLeaveAction({
+        kind: "tab",
+        tab: nextTab,
+        settingId: targetSettingId,
+        reason: "unsaved_local_api_token",
+      });
+      return;
+    }
     if (isActiveTabDirty()) {
-      setPendingLeaveAction({ kind: "tab", tab: nextTab, settingId: targetSettingId });
+      setPendingLeaveAction({
+        kind: "tab",
+        tab: nextTab,
+        settingId: targetSettingId,
+        reason: "dirty",
+      });
       return;
     }
     setPendingLeaveAction(null);
+    setConfirmAction(null);
     setActiveTab(nextTab);
     if (targetSettingId) {
       setHighlightedSettingId(targetSettingId);
@@ -980,24 +1002,40 @@ export function SettingsModal({
         setSettingsQuery("");
         return;
       }
+      if (confirmAction) {
+        setConfirmAction(null);
+        return;
+      }
       if (pendingLeaveAction) {
         setPendingLeaveAction(null);
         return;
       }
-      if (!confirmLeaveUnsavedLocalApiToken()) return;
+      if (localApiHasUnsavedSecretRef.current) {
+        setPendingLeaveAction({ kind: "close", reason: "unsaved_local_api_token" });
+        return;
+      }
       if (
         (activeTab === "ai" && aiDirtyRef.current) ||
         (activeTab === "local-api" && localApiDirtyRef.current) ||
         (activeTab === "network" && isRelayDirty)
       ) {
-        setPendingLeaveAction({ kind: "close" });
+        setPendingLeaveAction({ kind: "close", reason: "dirty" });
         return;
       }
       onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, isLocked, activeTab, isRelayDirty, pendingLeaveAction, settingsQuery, onClose, t]);
+  }, [
+    open,
+    isLocked,
+    activeTab,
+    isRelayDirty,
+    confirmAction,
+    pendingLeaveAction,
+    settingsQuery,
+    onClose,
+  ]);
 
   if (!open) return null;
 
@@ -1221,6 +1259,9 @@ export function SettingsModal({
       onClick={requestClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("settingsTeza")}
         className="flex h-[82vh] max-h-[680px] w-full max-w-3xl flex-col overflow-hidden rounded-2xl shadow-2xl"
         style={{
           background: "var(--bg-panel-solid)",
@@ -1384,7 +1425,9 @@ export function SettingsModal({
             }}
           >
             <span className="font-medium" style={{ color: "var(--status-warn-text)" }}>
-              {t("settingsUnsavedChangesPrompt")}
+              {pendingLeaveAction.reason === "unsaved_local_api_token"
+                ? t("localApiUnsavedTokenConfirm")
+                : t("settingsUnsavedChangesPrompt")}
             </span>
             <div className="flex items-center gap-1.5">
               <button
@@ -1400,8 +1443,10 @@ export function SettingsModal({
                 onClick={() => {
                   const action = pendingLeaveAction;
                   setPendingLeaveAction(null);
+                  setConfirmAction(null);
                   aiDirtyRef.current = false;
                   localApiDirtyRef.current = false;
+                  localApiHasUnsavedSecretRef.current = false;
                   if (action.kind === "close") {
                     onClose();
                   } else if (action.kind === "open-ai-chat") {
@@ -2048,13 +2093,48 @@ export function SettingsModal({
                         )}
                       </div>
                       {blockedStickersConfig.rules.length > 1 && onClearBlockedStickers && (
-                        <button
-                          type="button"
-                          onClick={onClearBlockedStickers}
-                          className="rounded-lg px-2.5 py-1 text-xs font-medium text-rose-400 transition hover:bg-rose-500/10"
-                        >
-                          {t("blockedStickersClearAll")}
-                        </button>
+                        confirmAction?.kind === "clear_blocked_stickers" ? (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className="text-xs font-medium"
+                              style={{ color: "var(--danger-text)" }}
+                            >
+                              {t("blockedStickersClearAllConfirm", {
+                                count: blockedStickersConfig.rules.length,
+                              })}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmAction(null);
+                                onClearBlockedStickers();
+                              }}
+                              className="rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white transition hover:bg-rose-500"
+                            >
+                              {t("confirm")}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmAction(null)}
+                              className="hover-menu rounded-lg px-2 py-1 text-xs font-medium"
+                              style={{
+                                background: "var(--bg-surface)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              {t("cancel")}
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmAction({ kind: "clear_blocked_stickers" })}
+                            className="rounded-lg px-2.5 py-1 text-xs font-medium transition hover:bg-rose-500/10"
+                            style={{ color: "var(--danger-text)" }}
+                          >
+                            {t("blockedStickersClearAll")}
+                          </button>
+                        )
                       )}
                     </div>
 
@@ -2406,7 +2486,10 @@ export function SettingsModal({
                     </select>
                   </div>
                   {waError && (
-                    <div className="rounded-lg bg-rose-500/15 px-3 py-1.5 text-xs text-rose-300">
+                    <div
+                      className="rounded-lg px-3 py-1.5 text-xs"
+                      style={{ background: "var(--danger-bg)", color: "var(--danger-text)" }}
+                    >
                       {waError}
                     </div>
                   )}
@@ -2512,53 +2595,86 @@ export function SettingsModal({
                           </div>
                         </div>
                         <div className="flex shrink-0 items-center gap-1">
-                          {onOpenWebApp && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onClose();
-                                onOpenWebApp(item);
-                              }}
-                              title={t("webappOpenNowTitle")}
-                              className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
-                              style={{ background: "var(--bg-sidebar)", color: "var(--accent)" }}
-                            >
-                              <ExternalLink className="h-3.5 w-3.5" />
-                            </button>
+                          {confirmAction?.kind === "delete_webapp" &&
+                          confirmAction.id === item.id ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmAction(null);
+                                  onWebAppsCfgChange({
+                                    ...webAppsCfg,
+                                    items: webAppsCfg.items.filter((x) => x.id !== item.id),
+                                  });
+                                  if (waEditingId === item.id) {
+                                    setWaEditingId(null);
+                                    setWaName("");
+                                    setWaUrl("");
+                                  }
+                                }}
+                                className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-rose-500"
+                              >
+                                {t("webappAccountsConfirmDelete")}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmAction(null)}
+                                title={t("cancel")}
+                                className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
+                                style={{
+                                  background: "var(--bg-sidebar)",
+                                  color: "var(--text-primary)",
+                                }}
+                              >
+                                {t("cancel")}
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              {onOpenWebApp && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onClose();
+                                    onOpenWebApp(item);
+                                  }}
+                                  title={t("webappOpenNowTitle")}
+                                  className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
+                                  style={{ background: "var(--bg-sidebar)", color: "var(--accent)" }}
+                                >
+                                  <ExternalLink className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmAction(null);
+                                  setWaEditingId(item.id);
+                                  setWaName(item.name);
+                                  setWaUrl(item.url);
+                                  setWaIcon(item.icon);
+                                  setWaMode(item.openMode);
+                                  setWaError(null);
+                                }}
+                                className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
+                                style={{ background: "var(--bg-sidebar)" }}
+                              >
+                                {t("edit")}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setConfirmAction({ kind: "delete_webapp", id: item.id })
+                                }
+                                title={t("delete")}
+                                aria-label={t("delete")}
+                                className="hover-menu rounded-lg p-1.5"
+                                style={{ color: "var(--danger-text)" }}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setWaEditingId(item.id);
-                              setWaName(item.name);
-                              setWaUrl(item.url);
-                              setWaIcon(item.icon);
-                              setWaMode(item.openMode);
-                              setWaError(null);
-                            }}
-                            className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium"
-                            style={{ background: "var(--bg-sidebar)" }}
-                          >
-                            {t("edit")}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onWebAppsCfgChange({
-                                ...webAppsCfg,
-                                items: webAppsCfg.items.filter((x) => x.id !== item.id),
-                              });
-                              if (waEditingId === item.id) {
-                                setWaEditingId(null);
-                                setWaName("");
-                                setWaUrl("");
-                              }
-                            }}
-                            title={t("delete")}
-                            className="hover-menu rounded-lg p-1.5 text-rose-400"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
                         </div>
                       </div>
                     ))
@@ -2599,7 +2715,7 @@ export function SettingsModal({
                     className="flex items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs"
                     style={{
                       background: "rgba(16,185,129,0.12)",
-                      color: "#34d399",
+                      color: "var(--status-success-text)",
                     }}
                   >
                     <CheckCircle2 className="h-4 w-4 shrink-0" />
@@ -2689,7 +2805,7 @@ export function SettingsModal({
                       style={{
                         background: "rgba(245,158,11,0.12)",
                         border: "1px solid rgba(245,158,11,0.3)",
-                        color: "#fbbf24",
+                        color: "var(--status-warn-text)",
                       }}
                     >
                       <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -2705,7 +2821,7 @@ export function SettingsModal({
                         style={{
                           background: "rgba(245,158,11,0.12)",
                           border: "1px solid rgba(245,158,11,0.3)",
-                          color: "#fbbf24",
+                          color: "var(--status-warn-text)",
                         }}
                       >
                         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -2826,11 +2942,11 @@ export function SettingsModal({
                           : callAudioTestResult.warn
                             ? {
                                 background: "rgba(245,158,11,0.12)",
-                                color: "#fbbf24",
+                                color: "var(--status-warn-text)",
                               }
                             : {
                                 background: "rgba(16,185,129,0.12)",
-                                color: "#34d399",
+                                color: "var(--status-success-text)",
                               }
                       }
                     >
@@ -2848,7 +2964,7 @@ export function SettingsModal({
                       className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs"
                       style={{
                         background: "rgba(16,185,129,0.12)",
-                        color: "#34d399",
+                        color: "var(--status-success-text)",
                       }}
                     >
                       <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
@@ -3155,7 +3271,7 @@ export function SettingsModal({
                     className="flex items-start gap-2 rounded-xl px-3 py-2 text-xs"
                     style={{
                       background: storageFeedback.ok ? "rgba(16,185,129,0.12)" : "var(--danger-bg)",
-                      color: storageFeedback.ok ? "#34d399" : "var(--danger-text)",
+                      color: storageFeedback.ok ? "var(--status-success-text)" : "var(--danger-text)",
                     }}
                   >
                     {storageFeedback.ok ? (
@@ -3326,7 +3442,7 @@ export function SettingsModal({
                             <button
                               type="button"
                               disabled={storageBusy}
-                              onClick={() => void handleClearMediaCache()}
+                              onClick={() => setConfirmAction({ kind: "clear_media_cache" })}
                               className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-90 disabled:opacity-50"
                               style={{
                                 background: "var(--danger-bg)",
@@ -3346,6 +3462,70 @@ export function SettingsModal({
                             </button>
                           </div>
                         </div>
+
+                        {confirmAction?.kind === "clear_media_cache" && (() => {
+                          const clearableCount = Math.max(
+                            0,
+                            (storageStats?.object_count ?? 0) - (storageStats?.pinned_count ?? 0),
+                          );
+                          const clearableBytes = Math.max(
+                            0,
+                            (storageStats?.total_bytes ?? 0) - (storageStats?.pinned_bytes ?? 0),
+                          );
+                          return (
+                            <div
+                              className="space-y-2 rounded-xl px-3 py-2.5 text-xs"
+                              style={{
+                                background: "var(--danger-bg)",
+                                border: "1px solid rgba(239, 68, 68, 0.35)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              <div
+                                className="flex items-start gap-2 font-semibold"
+                                style={{ color: "var(--danger-text)" }}
+                              >
+                                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                                <span>{t("storageClearCacheConfirmTitle")}</span>
+                              </div>
+                              <p
+                                className="leading-relaxed"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {t("storageClearCacheConfirmDesc", {
+                                  count: clearableCount,
+                                  size: formatStorageBytes(clearableBytes),
+                                })}
+                              </p>
+                              <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
+                                <button
+                                  type="button"
+                                  disabled={storageBusy}
+                                  onClick={() => setConfirmAction(null)}
+                                  className="hover-menu rounded-lg px-2.5 py-1 text-xs font-medium disabled:opacity-50"
+                                  style={{
+                                    background: "var(--bg-sidebar)",
+                                    color: "var(--text-primary)",
+                                  }}
+                                >
+                                  {t("cancel")}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={storageBusy}
+                                  onClick={() => {
+                                    setConfirmAction(null);
+                                    void handleClearMediaCache();
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-rose-500 disabled:opacity-50"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  <span>{t("storageClearCacheConfirmBtn")}</span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })()}
 
                         {storageQuotaPercent !== null && storageConfig && (
                           <div className="space-y-1">
@@ -3514,38 +3694,79 @@ export function SettingsModal({
                                       <div className="truncate text-xs font-semibold">
                                         {row.thread_title}
                                       </div>
-                                      <div
-                                        className="truncate text-[11px]"
-                                        style={{ color: "var(--text-secondary)" }}
-                                      >
-                                        {parts.length > 0
-                                          ? parts.join(" • ")
-                                          : `${row.object_count} tệp`}
+                                        <div
+                                          className="truncate text-[11px]"
+                                          style={{ color: "var(--text-secondary)" }}
+                                        >
+                                          {parts.length > 0
+                                            ? parts.join(" • ")
+                                            : t("storageThreadFileCount", {
+                                                count: row.object_count,
+                                              })}
+                                        </div>
                                       </div>
-                                    </div>
-                                  </button>
-                                  <div className="flex shrink-0 items-center gap-2">
-                                    <span className="text-xs font-bold tabular-nums">
-                                      {formatStorageBytes(row.total_bytes)}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      disabled={storageBusy || Boolean(clearingThreadId)}
-                                      onClick={() => void handleClearThreadLocalCache(row)}
-                                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition hover:opacity-90 disabled:opacity-45"
-                                      style={{
-                                        background: "var(--danger-bg)",
-                                        color: "var(--danger-text)",
-                                      }}
-                                    >
-                                      {isClearing ? (
-                                        <Loader2 className="h-3 w-3 animate-spin" />
-                                      ) : (
-                                        <Trash2 className="h-3 w-3" />
-                                      )}
-                                      <span>{t("storageByThreadClearBtn")}</span>
                                     </button>
-                                  </div>
+                                    <div className="flex shrink-0 items-center gap-2">
+                                      <span className="text-xs font-bold tabular-nums">
+                                        {formatStorageBytes(row.total_bytes)}
+                                      </span>
+                                      {confirmAction?.kind === "clear_thread_cache" &&
+                                      confirmAction.threadId === row.thread_id ? (
+                                        <div className="flex items-center gap-1">
+                                          <button
+                                            type="button"
+                                            disabled={storageBusy || Boolean(clearingThreadId)}
+                                            onClick={() => {
+                                              setConfirmAction(null);
+                                              void handleClearThreadLocalCache(row);
+                                            }}
+                                            className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white transition hover:bg-rose-500 disabled:opacity-45"
+                                          >
+                                            <span>
+                                              {t("storageThreadClearConfirmPrompt", {
+                                                size: formatStorageBytes(row.total_bytes),
+                                                count: row.object_count,
+                                              })}
+                                            </span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={storageBusy || Boolean(clearingThreadId)}
+                                            onClick={() => setConfirmAction(null)}
+                                            className="hover-menu rounded-lg px-2 py-1 text-[11px] font-medium disabled:opacity-45"
+                                            style={{
+                                              background: "var(--bg-surface)",
+                                              color: "var(--text-primary)",
+                                            }}
+                                          >
+                                            {t("cancel")}
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          disabled={storageBusy || Boolean(clearingThreadId)}
+                                          onClick={() =>
+                                            setConfirmAction({
+                                              kind: "clear_thread_cache",
+                                              threadId: row.thread_id,
+                                            })
+                                          }
+                                          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition hover:opacity-90 disabled:opacity-45"
+                                          style={{
+                                            background: "var(--danger-bg)",
+                                            color: "var(--danger-text)",
+                                          }}
+                                        >
+                                          {isClearing ? (
+                                            <Loader2 className="h-3 w-3 animate-spin" />
+                                          ) : (
+                                            <Trash2 className="h-3 w-3" />
+                                          )}
+                                          <span>{t("storageByThreadClearBtn")}</span>
+                                        </button>
+                                      )}
+                                    </div>
                                 </div>
                               );
                             })}
@@ -4063,7 +4284,7 @@ export function SettingsModal({
                         className="flex items-start gap-2 rounded-lg px-3 py-2 text-xs"
                         style={{
                           background: relayFeedback.ok ? "rgba(16,185,129,0.12)" : "var(--danger-bg)",
-                          color: relayFeedback.ok ? "#34d399" : "var(--danger-text)",
+                          color: relayFeedback.ok ? "var(--status-success-text)" : "var(--danger-text)",
                         }}
                       >
                         {relayFeedback.ok && <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
@@ -4135,10 +4356,10 @@ export function SettingsModal({
                       <div className="mt-1 text-xs font-medium" style={{
                         color:
                           connStatus === "connected"
-                            ? "#10b981"
+                            ? "var(--status-success-text)"
                             : connStatus === "connecting"
-                              ? "#f59e0b"
-                              : "#ef4444",
+                              ? "var(--status-warn-text)"
+                              : "var(--danger-text)",
                       }}>
                         {connStatus === "connected"
                           ? t("onlineDot")
@@ -4639,7 +4860,9 @@ export function SettingsModal({
                         background: passcodeCfg.enabled
                           ? "rgba(16,185,129,0.16)"
                           : "var(--bg-surface)",
-                        color: passcodeCfg.enabled ? "#34d399" : "var(--text-secondary)",
+                        color: passcodeCfg.enabled
+                          ? "var(--status-success-text)"
+                          : "var(--text-secondary)",
                       }}
                     >
                       {passcodeCfg.enabled ? t("passcodeOn") : t("passcodeOff")}
@@ -4923,7 +5146,9 @@ export function SettingsModal({
                         background: hasHiddenPin
                           ? "rgba(16,185,129,0.16)"
                           : "var(--bg-surface)",
-                        color: hasHiddenPin ? "#34d399" : "var(--text-secondary)",
+                        color: hasHiddenPin
+                          ? "var(--status-success-text)"
+                          : "var(--text-secondary)",
                       }}
                     >
                       {hasHiddenPin ? t("hiddenChatPinConfigured") : t("hiddenChatPinNotSet")}

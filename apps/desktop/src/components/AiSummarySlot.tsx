@@ -23,7 +23,7 @@ export function AiSummaryHeaderButton({
       disabled={Boolean(summaryEntry?.loading)}
       onClick={() => onSummarize(threadId)}
       title={t("aiSummarizeUnreadBtn")}
-      className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium transition hover:opacity-85 disabled:opacity-60"
+      className="flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium transition hover:opacity-85 disabled:opacity-60"
       style={{
         color: active ? "var(--accent)" : "var(--text-secondary)",
         background: active ? "var(--accent-soft)" : "transparent",
@@ -35,7 +35,7 @@ export function AiSummaryHeaderButton({
         <Sparkles className="h-4 w-4" />
       )}
       {unreadDividerCount > 0 && (
-        <span className="hidden sm:inline">{t("aiSummarizeUnreadBtn")}</span>
+        <span className="hidden @[640px]:inline">{t("aiSummarizeUnreadBtn")}</span>
       )}
     </button>
   );

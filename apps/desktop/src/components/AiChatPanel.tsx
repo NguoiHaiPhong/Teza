@@ -43,6 +43,7 @@ import type {
 } from "../types";
 import { useAiStreamingText, useAiToolActivities } from "../stores/aiStreamStore";
 import { copyTextReliable } from "../utils/clipboard";
+import { isImeComposingEvent } from "../utils/searchNormalize";
 import {
   deriveAntigravityReadiness,
   describeAntigravityInstallProgress,
@@ -255,33 +256,33 @@ function describeQuickInstallProgress(progress: ZeroClawInstallProgressDto | nul
 
 interface StarterChip {
   id: string;
-  label: string;
-  prompt: string;
+  labelKey: TranslationKey;
+  promptKey: TranslationKey;
   fillOnly?: boolean;
 }
 
 const STARTER_CHIPS: StarterChip[] = [
   {
     id: "pro-msg",
-    label: "Viết tin nhắn chuyên nghiệp",
-    prompt: "Viết giúp tôi một tin nhắn chuyên nghiệp, lịch sự để hẹn lịch trao đổi công việc vào sáng mai.",
+    labelKey: "aiStarterProMsgLabel",
+    promptKey: "aiStarterProMsgPrompt",
   },
   {
     id: "translate-en",
-    label: "Dịch sang tiếng Anh",
-    prompt: "Dịch đoạn sau sang tiếng Anh tự nhiên và chuyên nghiệp:\n",
+    labelKey: "aiStarterTranslateLabel",
+    promptKey: "aiStarterTranslatePrompt",
     fillOnly: true,
   },
   {
     id: "summarize",
-    label: "Tóm tắt nội dung",
-    prompt: "Hãy tóm tắt ngắn gọn các ý chính và đầu việc cần làm từ đoạn sau:\n",
+    labelKey: "aiStarterSummarizeLabel",
+    promptKey: "aiStarterSummarizePrompt",
     fillOnly: true,
   },
   {
     id: "polish",
-    label: "Chỉnh văn phong gọn gàng",
-    prompt: "Kiểm tra lỗi chính tả và viết lại tự nhiên, ngắn gọn hơn cho nội dung sau:\n",
+    labelKey: "aiStarterPolishLabel",
+    promptKey: "aiStarterPolishPrompt",
     fillOnly: true,
   },
 ];
@@ -1514,7 +1515,7 @@ export function AiChatPanel({
   };
 
   const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (isImeComposingEvent(e)) return;
     if (slashSuggestions.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -1559,19 +1560,20 @@ export function AiChatPanel({
 
   const handleChipClick = (chip: StarterChip) => {
     if (!enabled || isStreaming || relayBlocksChat) return;
+    const prompt = t(chip.promptKey);
     if (chip.fillOnly) {
-      setDraft(chip.prompt);
+      setDraft(prompt);
       setSlashMenuDismissed(false);
       window.setTimeout(() => {
         const ta = textareaRef.current;
         if (ta) {
           ta.focus();
-          ta.setSelectionRange(chip.prompt.length, chip.prompt.length);
+          ta.setSelectionRange(prompt.length, prompt.length);
         }
       }, 10);
       return;
     }
-    onSend(chip.prompt);
+    onSend(prompt);
   };
 
   return (
@@ -1603,7 +1605,7 @@ export function AiChatPanel({
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
                 <h2 className="truncate text-[14px] font-semibold @md:text-[15px]">
-                  Trợ lý AI Teza
+                  {t("aiChatTitle")}
                 </h2>
                 {isStreaming && (
                   <span
@@ -1622,7 +1624,7 @@ export function AiChatPanel({
                 className="hidden truncate text-[11.5px] @md:block"
                 style={{ color: "var(--text-secondary)" }}
               >
-                Trợ lý tùy chọn · Lịch sử mã hóa cục bộ trên thiết bị
+                {t("aiChatSubtitle")}
               </p>
             </div>
           </div>
@@ -1662,10 +1664,10 @@ export function AiChatPanel({
                   border: "1px solid var(--chip-border)",
                   color: "var(--accent)",
                 }}
-                title="Tạo cuộc trò chuyện AI mới (/new)"
+                title={t("aiNewSessionTooltip")}
               >
                 <Plus className="h-3.5 w-3.5" />
-                <span className="hidden @md:inline">Mới</span>
+                <span className="hidden @md:inline">{t("aiNewSessionBtnShort")}</span>
               </button>
             )}
             {enabled && messages.length > 0 && (
@@ -1678,10 +1680,10 @@ export function AiChatPanel({
                   border: "1px solid var(--border-subtle)",
                   color: "var(--text-secondary)",
                 }}
-                title="Xóa lịch sử trò chuyện AI"
+                title={t("aiClearChatTooltip")}
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                <span className="hidden @xl:inline">Xóa chat</span>
+                <span className="hidden @xl:inline">{t("aiClearChatBtn")}</span>
               </button>
             )}
             <button
@@ -1692,10 +1694,10 @@ export function AiChatPanel({
                 border: "1px solid var(--border-subtle)",
                 color: "var(--accent)",
               }}
-              title="Mở Cài đặt AI"
+              title={t("aiOpenSettingsTooltip")}
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
-              <span className="hidden @lg:inline">Cài đặt AI</span>
+              <span className="hidden @lg:inline">{t("aiSummarySettingsBtn")}</span>
             </button>
             {onClose && (
               <button
@@ -1703,7 +1705,7 @@ export function AiChatPanel({
                 onClick={onClose}
                 className="hover-menu rounded-xl p-1.5 transition"
                 style={{ color: "var(--text-secondary)" }}
-                title="Đóng Trợ lý AI"
+                title={t("aiClosePanelTooltip")}
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1728,7 +1730,7 @@ export function AiChatPanel({
                       color: enabled ? "var(--accent)" : "var(--text-secondary)",
                       border: "1px solid var(--chip-border)",
                     }}
-                    title="Đổi nhanh chế độ chạy hoặc mẫu AI"
+                    title={t("aiSwitchSourceTooltip")}
                   >
                     {enabled ? (
                       <>
@@ -1739,7 +1741,7 @@ export function AiChatPanel({
                         </span>
                       </>
                     ) : (
-                      <span>Chọn nguồn AI</span>
+                      <span>{t("aiPickSourceBtn")}</span>
                     )}
                     <ChevronDown className="h-3 w-3 shrink-0 opacity-80" />
                   </button>
@@ -1768,7 +1770,7 @@ export function AiChatPanel({
                           className="px-1 text-[10.5px] font-semibold uppercase tracking-wider"
                           style={{ color: "var(--text-secondary)" }}
                         >
-                          Chế độ chạy
+                          {t("aiRunModeHeading")}
                         </div>
                         <div className="space-y-1">
                           <button
@@ -1827,8 +1829,8 @@ export function AiChatPanel({
                                 style={{ color: "var(--accent)" }}
                               />
                               <span className="truncate">
-                                ZeroClaw (trên máy)
-                                {relayEnabled ? " · tạm khóa mạng công ty" : ""}
+                                {t("aiZeroClawLocalShort")}
+                                {relayEnabled ? ` · ${t("aiAgyRelayDisabledBadge")}` : ""}
                               </span>
                             </span>
                             {enabled && config?.backend === "zeroclaw" && (
@@ -1860,7 +1862,7 @@ export function AiChatPanel({
                                 className="h-3.5 w-3.5 shrink-0"
                                 style={{ color: "var(--accent)" }}
                               />
-                              <span>Gọi trực tiếp khóa API</span>
+                              <span>{t("aiCloudApiDirectShort")}</span>
                             </span>
                             {enabled && config?.backend === "cloud_api" && (
                               <Check
@@ -2190,7 +2192,7 @@ export function AiChatPanel({
                             className="text-[10.5px] font-semibold uppercase tracking-wider"
                             style={{ color: "var(--text-secondary)" }}
                           >
-                            Dịch vụ &amp; mẫu AI
+                            {t("aiProviderAndModelHeading")}
                           </span>
                           {canScanPickerModels && (
                             <button
@@ -2205,7 +2207,7 @@ export function AiChatPanel({
                               ) : (
                                 <RefreshCw className="h-3 w-3" />
                               )}
-                              <span>Tải mới</span>
+                              <span>{t("aiRefreshBtnShort")}</span>
                             </button>
                           )}
                         </div>
@@ -2295,10 +2297,10 @@ export function AiChatPanel({
                                       className="rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
                                       style={{
                                         background: "rgba(16,185,129,0.16)",
-                                        color: "#34d399",
+                                        color: "var(--status-success-text)",
                                       }}
                                     >
-                                      Miễn phí
+                                      {t("aiModelFreeBadge")}
                                     </span>
                                   )}
                                   {isCurrent && (
@@ -2335,7 +2337,7 @@ export function AiChatPanel({
                               className="shrink-0 font-semibold underline"
                               style={{ color: "var(--accent)" }}
                             >
-                              Mở Cài đặt AI
+                              {t("aiOpenSettingsTooltip")}
                             </button>
                           </div>
                         )}
@@ -2372,7 +2374,7 @@ export function AiChatPanel({
                       </span>
                     </>
                   ) : (
-                    <span>Chưa bật</span>
+                    <span>{t("aiStatusOffBadge")}</span>
                   )}
                 </span>
               )}
@@ -2398,7 +2400,7 @@ export function AiChatPanel({
                         ? "1px solid var(--accent)"
                         : "1px solid var(--border-subtle)",
                     }}
-                    title="Chuyển đổi hoặc quản lý các cuộc trò chuyện AI"
+                    title={t("aiSessionSwitcherTooltip")}
                   >
                     <MessageSquare
                       className="h-3 w-3 shrink-0"
@@ -2445,7 +2447,7 @@ export function AiChatPanel({
                           className="tf-btn flex w-full items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-55"
                         >
                           <Plus className="h-3.5 w-3.5" />
-                          <span>Cuộc trò chuyện mới</span>
+                          <span>{t("aiSessionNewBtn")}</span>
                         </button>
                       )}
 
@@ -2457,7 +2459,7 @@ export function AiChatPanel({
                           className="text-[10.5px] font-semibold uppercase tracking-wider"
                           style={{ color: "var(--text-secondary)" }}
                         >
-                          Các cuộc trò chuyện ({sessions.length})
+                          {t("aiSessionsListHeading", { count: sessions.length })}
                         </span>
                       </div>
 
@@ -2512,6 +2514,7 @@ export function AiChatPanel({
                                       value={renameDraft}
                                       onChange={(e) => setRenameDraft(e.target.value)}
                                       onKeyDown={(e) => {
+                                        if (isImeComposingEvent(e)) return;
                                         if (e.key === "Enter") {
                                           e.preventDefault();
                                           void handleSaveRenameSession(session.id);
@@ -2521,7 +2524,7 @@ export function AiChatPanel({
                                           setSessionError(null);
                                         }
                                       }}
-                                      placeholder="Nhập tên cuộc trò chuyện..."
+                                      placeholder={t("aiSessionRenamePlaceholder")}
                                       className="min-w-0 flex-1 rounded-lg px-2 py-1 text-xs outline-none"
                                       style={{
                                         background: "var(--bg-input)",
@@ -2538,7 +2541,7 @@ export function AiChatPanel({
                                         background: "var(--accent)",
                                         color: "var(--text-on-accent)",
                                       }}
-                                      title="Lưu tên mới"
+                                      title={t("save")}
                                     >
                                       <Check className="h-3.5 w-3.5" />
                                     </button>
@@ -2551,7 +2554,7 @@ export function AiChatPanel({
                                       }}
                                       className="hover-menu rounded-lg p-1.5 transition"
                                       style={{ color: "var(--text-secondary)" }}
-                                      title="Hủy đổi tên"
+                                      title={t("cancel")}
                                     >
                                       <X className="h-3.5 w-3.5" />
                                     </button>
@@ -2562,7 +2565,7 @@ export function AiChatPanel({
                                       className="min-w-0 truncate font-medium"
                                       style={{ color: "var(--danger-text)" }}
                                     >
-                                      Xóa "{session.title || "Cuộc trò chuyện"}"?
+                                      {t("delete")} &quot;{session.title || t("aiSessionNewBtn")}&quot;?
                                     </span>
                                     <div className="flex shrink-0 items-center gap-1">
                                       <button
@@ -2575,7 +2578,7 @@ export function AiChatPanel({
                                           color: "var(--text-primary)",
                                         }}
                                       >
-                                        Hủy
+                                        {t("cancel")}
                                       </button>
                                       <button
                                         type="button"
@@ -2583,7 +2586,7 @@ export function AiChatPanel({
                                         onClick={() => void handleDeleteSessionClick(session.id)}
                                         className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
                                       >
-                                        Xóa
+                                        {t("delete")}
                                       </button>
                                     </div>
                                   </div>
@@ -2602,7 +2605,7 @@ export function AiChatPanel({
                                     >
                                       <div className="flex items-center gap-1.5">
                                         <span className="truncate text-xs font-semibold">
-                                          {session.title || "Cuộc trò chuyện mới"}
+                                          {session.title || t("aiSessionNewBtn")}
                                         </span>
                                         {isActive && (
                                           <Check
@@ -2617,7 +2620,7 @@ export function AiChatPanel({
                                       >
                                         {timeText && <span>{timeText}</span>}
                                         {timeText && <span>·</span>}
-                                        <span>{session.message_count} tin</span>
+                                        <span>{t("aiMsgCountShort", { count: session.message_count })}</span>
                                       </div>
                                       {session.last_preview && (
                                         <p
@@ -2644,7 +2647,7 @@ export function AiChatPanel({
                                             }}
                                             className="hover-menu rounded-lg p-1 opacity-75 transition hover:opacity-100 disabled:opacity-40"
                                             style={{ color: "var(--text-secondary)" }}
-                                            title="Đổi tên cuộc trò chuyện"
+                                            title={t("aiSessionRenameTooltip")}
                                           >
                                             <Pencil className="h-3.5 w-3.5" />
                                           </button>
@@ -2659,8 +2662,9 @@ export function AiChatPanel({
                                               setSessionError(null);
                                               setConfirmDeleteSessionId(session.id);
                                             }}
-                                            className="rounded-lg p-1 text-rose-400 opacity-75 transition hover:bg-rose-500/10 hover:opacity-100 disabled:opacity-40"
-                                            title="Xóa cuộc trò chuyện"
+                                            className="rounded-lg p-1 opacity-75 transition hover:bg-rose-500/10 hover:opacity-100 disabled:opacity-40"
+                                            style={{ color: "var(--danger-text)" }}
+                                            title={t("aiSessionDeleteTooltip")}
                                           >
                                             <Trash2 className="h-3.5 w-3.5" />
                                           </button>
@@ -2723,7 +2727,7 @@ export function AiChatPanel({
                   style={{
                     background: "rgba(139, 92, 246, 0.14)",
                     border: "1px solid rgba(139, 92, 246, 0.35)",
-                    color: "#a78bfa",
+                    color: "var(--status-purple-text)",
                   }}
                   title={`Obsidian Vault: ${config?.obsidian_vault_path}`}
                 >
@@ -2745,7 +2749,7 @@ export function AiChatPanel({
           }}
         >
           <span className="font-medium">
-            Xác nhận xóa toàn bộ tin nhắn và bộ nhớ của cuộc trò chuyện này?
+            {t("aiClearConfirmPrompt")}
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -2754,7 +2758,7 @@ export function AiChatPanel({
               className="rounded-lg px-2.5 py-1 font-medium hover:opacity-85"
               style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}
             >
-              Hủy
+              {t("cancel")}
             </button>
             <button
               type="button"
@@ -2767,7 +2771,7 @@ export function AiChatPanel({
               }}
               className="rounded-lg bg-rose-600 px-3 py-1 font-semibold text-white hover:bg-rose-500"
             >
-              Xóa ngay
+              {t("aiClearConfirmBtn")}
             </button>
           </div>
         </div>
@@ -2843,10 +2847,9 @@ export function AiChatPanel({
               <Sparkles className="h-6 w-6" />
             </div>
             <div className="space-y-1.5">
-              <h3 className="text-[16px] font-semibold">Bắt đầu với Trợ lý AI Teza</h3>
+              <h3 className="text-[16px] font-semibold">{t("aiWelcomeTitle")}</h3>
               <p className="text-[13px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                Trợ lý AI được <strong>tắt mặc định</strong> để giữ riêng tư. Chọn một trong các
-                cách dưới đây để dùng ngay:
+                {t("aiWelcomeDesc")}
               </p>
             </div>
 
@@ -2904,10 +2907,10 @@ export function AiChatPanel({
                   style={{ color: "var(--accent)" }}
                 >
                   <KeyRound className="h-4 w-4 shrink-0" />
-                  <span>Nhập khóa API (Groq / OpenRouter / Grok)</span>
+                  <span>{t("aiWelcomeCloudCardTitle")}</span>
                 </span>
                 <span className="text-[12px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                  Chỉ cần dán khóa API là hỏi đáp được ngay, không cần cài thêm phần mềm.
+                  {t("aiWelcomeCloudCardDesc")}
                 </span>
               </button>
 
@@ -2931,13 +2934,16 @@ export function AiChatPanel({
                     <Download className="h-4 w-4 shrink-0" />
                   )}
                   <span>
-                    {quickInstalling ? "Đang cài ZeroClaw..." : "Tải & Cài đặt ZeroClaw"}
+                    {quickInstalling ? t("aiWelcomeZeroClawInstalling") : t("aiZeroClawInstallBtn")}
                   </span>
                 </span>
                 <span className="text-[12px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                   {relayEnabled
-                    ? "Tạm khóa khi dùng mạng nội bộ công ty. Hãy dùng khóa API bên cạnh."
-                    : "Tự tải & cài đặt trực tiếp trên máy tính chỉ với 1 nút bấm."}
+                    ? tr(
+                        "aiAgyWelcomeCardRelayBlocked",
+                        "Tạm khóa khi dùng mạng nội bộ công ty. Hãy dùng khóa API bên cạnh.",
+                      )
+                    : t("aiWelcomeZeroClawDesc")}
                 </span>
               </button>
             </div>
@@ -3030,8 +3036,7 @@ export function AiChatPanel({
             >
               <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
               <span>
-                Lịch sử trò chuyện với Trợ lý chỉ lưu bảo mật trên máy tính của bạn và chỉ hoạt động
-                khi bạn chủ động đặt câu hỏi hoặc bấm tóm tắt.
+                {t("aiWelcomePrivacyNote")}
               </span>
             </div>
           </div>
@@ -3053,13 +3058,12 @@ export function AiChatPanel({
                   >
                     <Sparkles className="h-6 w-6" />
                   </div>
-                  <h3 className="text-[16px] font-semibold">Tôi có thể giúp gì cho bạn hôm nay?</h3>
+                  <h3 className="text-[16px] font-semibold">{t("aiEmptyGreetingTitle")}</h3>
                   <p
                     className="mt-1 max-w-md text-[12.5px]"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    Soạn thảo tin nhắn, dịch nhanh, tóm tắt văn bản hoặc giải đáp câu hỏi ngay
-                    trong không gian làm việc Teza.
+                    {t("aiEmptyGreetingDesc")}
                   </p>
 
                   <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
@@ -3075,7 +3079,7 @@ export function AiChatPanel({
                           color: "var(--text-primary)",
                         }}
                       >
-                        {chip.label}
+                        {t(chip.labelKey)}
                       </button>
                     ))}
                   </div>
@@ -3130,14 +3134,14 @@ export function AiChatPanel({
                             onClick={() => handleCopyBubble(msg.id, msg.content)}
                             className="hover-menu inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition"
                             style={{ color: isCopied ? "var(--status-success-text)" : "var(--text-secondary)" }}
-                            title="Sao chép câu trả lời"
+                            title={t("aiCopyBtn")}
                           >
                             {isCopied ? (
                               <Check className="h-3 w-3" />
                             ) : (
                               <Copy className="h-3 w-3" />
                             )}
-                            <span>{isCopied ? "Đã chép" : "Sao chép"}</span>
+                            <span>{isCopied ? t("aiCopiedBtn") : t("aiCopyBtn")}</span>
                           </button>
                         )}
                       </div>
@@ -3235,7 +3239,7 @@ export function AiChatPanel({
                             ) : (
                               <Square className="h-2.5 w-2.5 fill-current" />
                             )}
-                            <span>{cancellingStream ? "Đang dừng..." : "Dừng tạo"}</span>
+                            <span>{cancellingStream ? t("aiStoppingGenBtn") : t("aiStopGenBtn")}</span>
                           </button>
                         </div>
                       )}
@@ -3294,7 +3298,7 @@ export function AiChatPanel({
                         onClick={onOpenSettings}
                         className="shrink-0 rounded-lg px-2.5 py-1 font-semibold underline hover:opacity-85"
                       >
-                        Kiểm tra Cài đặt AI
+                        {t("aiCheckSettingsBtn")}
                       </button>
                     </div>
                   </div>
@@ -3360,23 +3364,26 @@ export function AiChatPanel({
                         onClick={() => handleCopyBubble("__command__", commandOutput.output)}
                         className="hover-menu inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition"
                         style={{
-                          color: copiedId === "__command__" ? "#22c55e" : "var(--text-secondary)",
+                          color:
+                            copiedId === "__command__"
+                              ? "var(--status-success-text)"
+                              : "var(--text-secondary)",
                         }}
-                        title="Sao chép kết quả"
+                        title={t("aiCopyBtn")}
                       >
                         {copiedId === "__command__" ? (
                           <Check className="h-3 w-3" />
                         ) : (
                           <Copy className="h-3 w-3" />
                         )}
-                        <span>{copiedId === "__command__" ? "Đã chép" : "Sao chép"}</span>
+                        <span>{copiedId === "__command__" ? t("aiCopiedBtn") : t("aiCopyBtn")}</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => setCommandOutput(null)}
                         className="hover-menu rounded-lg p-1 transition"
                         style={{ color: "var(--text-secondary)" }}
-                        title="Đóng bảng kết quả"
+                        title={t("close")}
                       >
                         <X className="h-3.5 w-3.5" />
                       </button>
@@ -3409,7 +3416,7 @@ export function AiChatPanel({
                         }}
                       >
                         <Cpu className="h-3.5 w-3.5" />
-                        <span>Mở chọn chế độ AI</span>
+                        <span>{t("aiPickSourceBtn")}</span>
                       </button>
                     </div>
                   )}
@@ -3624,7 +3631,9 @@ export function AiChatPanel({
                               onClick={() => handleCopyCode(copyKey, detailView.command)}
                               className="hover-menu inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium"
                               style={{
-                                color: isCmdCopied ? "#22c55e" : "var(--text-secondary)",
+                                color: isCmdCopied
+                                  ? "var(--status-success-text)"
+                                  : "var(--text-secondary)",
                               }}
                             >
                               {isCmdCopied ? (
@@ -3632,7 +3641,7 @@ export function AiChatPanel({
                               ) : (
                                 <Copy className="h-3 w-3" />
                               )}
-                              <span>{isCmdCopied ? "Đã chép" : "Sao chép"}</span>
+                              <span>{isCmdCopied ? t("aiCopiedBtn") : t("aiCopyBtn")}</span>
                             </button>
                           )}
                         </div>
@@ -4023,10 +4032,10 @@ export function AiChatPanel({
                   >
                     <span className="inline-flex items-center gap-1.5 font-semibold">
                       <Terminal className="h-3 w-3" style={{ color: "var(--accent)" }} />
-                      <span>Lệnh nhanh</span>
+                      <span>{t("aiSlashCommandsHeading")}</span>
                     </span>
                     <span className="hidden sm:inline">
-                      ↑↓ chọn · Enter chạy · Tab điền · Esc đóng
+                      {t("aiSlashCommandsHint")}
                     </span>
                   </div>
                   <div className="max-h-60 overflow-y-auto p-1.5">
@@ -4121,14 +4130,14 @@ export function AiChatPanel({
                       background: "var(--danger-bg)",
                       color: "var(--danger-text)",
                     }}
-                    title="Dừng phản hồi AI"
+                    title={t("aiStopGenBtn")}
                   >
                     {cancellingStream ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <Square className="h-3.5 w-3.5 fill-current" />
                     )}
-                    <span>{cancellingStream ? "Đang dừng..." : "Dừng tạo"}</span>
+                    <span>{cancellingStream ? t("aiStoppingGenBtn") : t("aiStopGenBtn")}</span>
                   </button>
                 ) : (
                   <button
@@ -4140,10 +4149,10 @@ export function AiChatPanel({
                     }
                     onClick={handleSubmit}
                     className="tf-btn inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"
-                    title="Gửi (Enter)"
+                    title={`${t("aiSendBtn")} (Enter)`}
                   >
                     <Send className="h-3.5 w-3.5" />
-                    <span>Gửi</span>
+                    <span>{t("aiSendBtn")}</span>
                   </button>
                 )}
               </div>
@@ -4155,11 +4164,11 @@ export function AiChatPanel({
                 <span className="inline-flex min-w-0 items-center gap-1">
                   <CornerDownLeft className="h-3 w-3 shrink-0" />
                   <span className="truncate">
-                    Enter gửi · Shift+Enter xuống dòng · Gõ / xem lệnh nhanh
+                    {t("aiComposerShortcutsHint")}
                   </span>
                 </span>
                 <span className="hidden @lg:inline">
-                  Trợ lý AI có thể mắc sai sót — hãy kiểm chứng thông tin quan trọng.
+                  {t("aiDisclaimerNote")}
                 </span>
               </div>
             </div>

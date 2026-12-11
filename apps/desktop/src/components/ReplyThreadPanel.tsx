@@ -3,10 +3,13 @@ import { ArrowLeft, Info, LocateFixed, MessagesSquare } from "lucide-react";
 import { useI18n } from "../i18n";
 import type {
   GifItem,
+  LinkPreviewDto,
   MessageDto,
   OutgoingMention,
   PendingAttachment,
   PhotoAlbumBundle,
+  QuickMessageItemDto,
+  ReminderRsvpListDto,
   ShareFileLimitsDto,
   StickerItem,
   TextStyleSpanDto,
@@ -22,10 +25,12 @@ import {
 } from "../utils/blockedStickers";
 import type { MentionCandidate } from "../utils/mentions";
 import { isImeComposingEvent } from "../utils/searchNormalize";
+import { formatTezaAppPreview } from "../utils/tezaAppMessage";
 import { formatDayLabel } from "../utils/threadState";
 import { Composer, type DraftTranslateConfig } from "./Composer";
 import { MessageBubble, type MessageTranslationState } from "./MessageBubble";
 import { RelayImage } from "./RelayImage";
+import type { VoiceRecordingResult } from "./VoiceRecorderBar";
 
 function dayKey(ts: number): string {
   const d = new Date(ts > 1e12 ? ts : ts * 1000);
@@ -74,7 +79,16 @@ interface Props {
     rootMsgId: string,
     album?: PhotoAlbumBundle | null,
   ) => Promise<boolean>;
-  onBuzz: () => Promise<void>;
+  onSendVoice?: (res: VoiceRecordingResult) => Promise<void>;
+  quickMessages?: QuickMessageItemDto[];
+  onSendLink?: (
+    text: string,
+    preview: LinkPreviewDto,
+    mentions?: OutgoingMention[],
+    urgency?: number,
+    textStyles?: TextStyleSpanDto[],
+  ) => Promise<boolean | void>;
+  onBuzz?: () => Promise<void>;
   buzzCooldownSec: number;
   sendOnEnter?: boolean;
   stickerSuggestEnabled?: boolean;
@@ -85,9 +99,36 @@ interface Props {
   onRetrySend?: (msg: MessageDto) => void;
   onDiscardFailed?: (msgId: string) => void;
   activeUploadIds?: ReadonlySet<string>;
+  currentUserId?: string;
+  canManagePolls?: boolean;
   onReact: (msg: MessageDto, emoji: string) => void;
+  onTapReaction?: (msg: MessageDto, emoji: string) => void;
   onRecall: (msg: MessageDto) => void;
   onDeleteLocal: (msg: MessageDto) => void;
+  onDeleteForEveryone?: (msg: MessageDto) => void;
+  canDeleteForEveryone?: boolean;
+  timeUndoMsgSecs?: number;
+  onVotePoll?: (
+    msg: MessageDto,
+    optionIds: number[],
+  ) => Promise<boolean | string | void> | boolean | string | void;
+  onAddPollOption?: (
+    msg: MessageDto,
+    optionText: string,
+    votedOptionIds: number[],
+  ) => Promise<boolean | string | void> | boolean | string | void;
+  onLockPoll?: (
+    msg: MessageDto,
+  ) => Promise<boolean | string | void> | boolean | string | void;
+  onRefreshPoll?: (
+    msg: MessageDto,
+    silent?: boolean,
+  ) => Promise<boolean | string | void> | boolean | string | void;
+  onReminderRsvp?: (
+    msg: MessageDto,
+    eventId: string,
+    accept: boolean,
+  ) => Promise<ReminderRsvpListDto | void>;
   onOpenImage: (url: string, title: string, opts?: { threadId?: string; msgId?: string }) => void;
   onOpenVideoPip?: (opts: {
     url: string;
@@ -153,6 +194,9 @@ export function ReplyThreadPanel({
   onJumpToMsgInMainChat,
   onSendThreadReply,
   onSendThreadAttachment,
+  onSendVoice,
+  quickMessages,
+  onSendLink,
   onBuzz,
   buzzCooldownSec,
   sendOnEnter = true,
@@ -164,9 +208,20 @@ export function ReplyThreadPanel({
   onRetrySend,
   onDiscardFailed,
   activeUploadIds,
+  currentUserId,
+  canManagePolls,
   onReact,
+  onTapReaction,
   onRecall,
   onDeleteLocal,
+  onDeleteForEveryone,
+  canDeleteForEveryone,
+  timeUndoMsgSecs,
+  onVotePoll,
+  onAddPollOption,
+  onLockPoll,
+  onRefreshPoll,
+  onReminderRsvp,
   onOpenImage,
   onOpenVideoPip,
   onOpenProfile,
@@ -301,12 +356,7 @@ export function ReplyThreadPanel({
   }, [rootMessage, replies]);
 
   const rootTr = translationsByMsg[rootMessage.msg_id];
-  const rootText =
-    replaceWithTranslation && rootTr?.text && !rootTr.skipped
-      ? rootTr.text
-      : rootMessage.text || rootMessage.attachment_name;
-
-  const rootTypeLower = rootMessage.msg_type.toLowerCase();
+  const rootTypeLower = (rootMessage.msg_type || "").toLowerCase();
   const rootIsSticker =
     rootTypeLower.includes("sticker") ||
     rootTypeLower === "4" ||
@@ -325,56 +375,112 @@ export function ReplyThreadPanel({
       rootTypeLower === "37" ||
       rootMessage.attachment_url.startsWith("data:image/") ||
       /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(rootMessage.attachment_url));
+  const rootIsVideo =
+    rootTypeLower.includes("video") ||
+    rootTypeLower === "18" ||
+    rootTypeLower === "44" ||
+    Boolean(rootMessage.attachment_url && /^data:video\//i.test(rootMessage.attachment_url));
+  const rootIsVoice =
+    rootTypeLower.includes("voice") ||
+    rootTypeLower === "3" ||
+    rootTypeLower === "31" ||
+    Boolean(rootMessage.attachment_url && /^data:audio\//i.test(rootMessage.attachment_url));
+  const rootIsPhoto =
+    isRootImage ||
+    rootTypeLower.includes("photo") ||
+    rootTypeLower === "2" ||
+    rootTypeLower === "11" ||
+    rootTypeLower === "32" ||
+    rootTypeLower.includes("doodle") ||
+    rootTypeLower === "5" ||
+    rootTypeLower === "37" ||
+    rootTypeLower.includes("gif") ||
+    rootTypeLower === "7" ||
+    rootTypeLower === "49";
+  const rootMediaFallback = rootIsSticker
+    ? lang === "ko"
+      ? "[스티커]"
+      : "[Sticker]"
+    : rootIsVideo
+      ? lang === "ko"
+        ? "[동영상]"
+        : "[Video]"
+      : rootIsVoice
+        ? lang === "en"
+          ? "[Voice message]"
+          : lang === "ko"
+            ? "[음성 메시지]"
+            : "[Tin nhắn thoại]"
+        : rootIsPhoto
+          ? lang === "en"
+            ? "[Photo]"
+            : lang === "ko"
+              ? "[사진]"
+              : "[Hình ảnh]"
+          : rootMessage.attachment_url ||
+              rootTypeLower.includes("file") ||
+              rootTypeLower === "19"
+            ? lang === "en"
+              ? "[File]"
+              : lang === "ko"
+                ? "[파일]"
+                : "[Tệp]"
+            : t("msgFallbackLabel");
+  const rawRootText =
+    replaceWithTranslation && rootTr?.text && !rootTr.skipped
+      ? rootTr.text
+      : formatTezaAppPreview(rootMessage.text) || rootMessage.attachment_name || "";
+  const rootText = rawRootText.trim() || rootMediaFallback;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <header
-        className="flex h-14 shrink-0 items-center justify-between px-4"
+        className="flex h-14 shrink-0 items-center justify-between gap-2 px-4"
         style={{
           background: "var(--bg-sidebar)",
           borderBottom: "1px solid var(--border-subtle)",
         }}
       >
-        <div className="flex min-w-0 items-center gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
           <button
             type="button"
             onClick={onClose}
             title={`${t("back")} (Esc)`}
-            className="hover-menu flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13.5px] font-medium transition"
+            className="hover-menu flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1.5 text-[13.5px] font-medium transition"
             style={{ color: "var(--accent)" }}
           >
-            <ArrowLeft className="h-4 w-4" />
+            <ArrowLeft className="h-4 w-4 shrink-0" />
             <span>{t("back")}</span>
           </button>
-          <div className="h-5 w-px" style={{ background: "var(--border-subtle)" }} />
-          <div className="min-w-0">
+          <div className="h-5 w-px shrink-0" style={{ background: "var(--border-subtle)" }} />
+          <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
               <MessagesSquare className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               <h2 className="truncate text-[15.5px] font-semibold">
                 {t("replyThreadTitle", { count: replies.length, title: threadTitle })}
               </h2>
             </div>
-            <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
+            <p className="truncate text-xs" style={{ color: "var(--text-secondary)" }}>
               {t("replyParticipantsCount", { count: participantCount })}
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
             onClick={() => onJumpToMsgInMainChat(rootMessage.msg_id)}
             title={t("jumpToRootTitle")}
-            className="hover-menu flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition"
+            className="hover-menu flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition"
             style={{ color: "var(--text-secondary)" }}
           >
-            <LocateFixed className="h-4 w-4" />
+            <LocateFixed className="h-4 w-4 shrink-0" />
             <span>{t("rootMsgBtn")}</span>
           </button>
           <button
             type="button"
             onClick={onToggleDrawer}
             title={t("threadInfoTitle")}
-            className="rounded-lg p-2 hover:opacity-80"
+            className="shrink-0 rounded-lg p-2 hover:opacity-80"
             style={{ color: drawerOpen ? "var(--accent)" : "var(--text-secondary)" }}
           >
             <Info className="h-4 w-4" />
@@ -496,8 +602,12 @@ export function ReplyThreadPanel({
                     setReplyFocusSeq((n) => n + 1);
                   }}
                   onReact={onReact}
+                  onTapReaction={onTapReaction}
                   onRecall={onRecall}
                   onDeleteLocal={onDeleteLocal}
+                  onDeleteForEveryone={onDeleteForEveryone}
+                  canDeleteForEveryone={canDeleteForEveryone}
+                  timeUndoMsgSecs={timeUndoMsgSecs}
                   onJumpToMsg={handleJumpSmart}
                   onOpenImage={onOpenImage}
                   onOpenVideoPip={onOpenVideoPip}
@@ -510,6 +620,13 @@ export function ReplyThreadPanel({
                   onTogglePin={onTogglePin}
                   onSaveFile={onSaveFile}
                   onOpenExternal={onOpenExternal}
+                  onReminderRsvp={onReminderRsvp}
+                  onVotePoll={onVotePoll}
+                  onAddPollOption={onAddPollOption}
+                  onLockPoll={onLockPoll}
+                  onRefreshPoll={onRefreshPoll}
+                  currentUserId={currentUserId}
+                  canManagePolls={canManagePolls}
                   onRetrySend={onRetrySend}
                   onDiscardFailed={onDiscardFailed}
                   discardDisabled={activeUploadIds?.has(m.msg_id) ?? false}
@@ -576,6 +693,9 @@ export function ReplyThreadPanel({
               }
             : undefined
         }
+        onSendVoice={onSendVoice}
+        quickMessages={quickMessages}
+        onSendLink={onSendLink}
         onCancelReply={() => setReplyTarget(rootMessage)}
         onSendText={async (text, mentions, urgency, textStyles) => {
           const targetRootId = rootMessage.msg_id;

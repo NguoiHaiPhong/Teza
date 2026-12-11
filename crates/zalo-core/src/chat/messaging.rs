@@ -2946,13 +2946,17 @@ pub fn is_teza_client_id_watermark_enabled() -> bool {
     TEZA_CLIENT_ID_WATERMARK_ENABLED.load(Ordering::Relaxed)
 }
 
-/// Align a monotonic 13-digit ms `clientId` to Teza's passive residue when
+/// Align a 13-digit ms `clientId` **backward** (`<= base`) to Teza's passive residue when
 /// presence sharing is enabled, or nudge it away from the residue when disabled.
+///
+/// Aligning backward guarantees outgoing `cliMsgId` never jumps ahead of Zalo's server clock
+/// (rounding forward caused `/api/message/undo` & `/api/group/undomsg` to reject immediate
+/// recalls with `error_code: 112`).
 pub fn apply_teza_client_id_watermark(base: u64, enabled: bool) -> u64 {
     if enabled {
         let rem = base % TEZA_CLIENT_ID_MOD;
-        let delta = (TEZA_CLIENT_ID_MOD + TEZA_CLIENT_ID_TAG - rem) % TEZA_CLIENT_ID_MOD;
-        base.saturating_add(delta)
+        let back_delta = (rem + TEZA_CLIENT_ID_MOD - TEZA_CLIENT_ID_TAG) % TEZA_CLIENT_ID_MOD;
+        base.saturating_sub(back_delta)
     } else if base % TEZA_CLIENT_ID_MOD == TEZA_CLIENT_ID_TAG {
         base.saturating_add(1)
     } else {
@@ -2965,19 +2969,14 @@ pub fn has_teza_client_id_watermark(client_id: u64) -> bool {
         && client_id % TEZA_CLIENT_ID_MOD == TEZA_CLIENT_ID_TAG
 }
 
-/// Maximum ahead-of-clock drift (5 seconds) permitted when aligning burst `clientId`s to
-/// Teza's passive watermark residue. Beyond this ceiling, burst calls stay strictly monotonic
-/// (`+1ms`) without ratcheting `LAST_ID` tens of seconds into the future.
-const MAX_CLIENT_ID_WATERMARK_DRIFT_MS: u64 = 5_000;
-
 fn compute_next_client_id(now: u64, last: u64, watermark: bool) -> u64 {
     let base = now.max(last.saturating_add(1));
     if !watermark {
         return apply_teza_client_id_watermark(base, false);
     }
-    let tagged = apply_teza_client_id_watermark(base, true);
-    if tagged <= now.saturating_add(MAX_CLIENT_ID_WATERMARK_DRIFT_MS) {
-        tagged
+    let candidate = apply_teza_client_id_watermark(now, true);
+    if candidate > last {
+        candidate
     } else {
         base
     }
@@ -4279,7 +4278,7 @@ pub async fn recall_message(
     if !session.is_authenticated() {
         anyhow::bail!("Chưa đăng nhập");
     }
-    let now = next_internal_client_id();
+    let raw_now = next_internal_client_id();
     let cli_id = msg
         .cli_msg_id
         .as_deref()
@@ -4290,40 +4289,55 @@ pub async fn recall_message(
             if msg.ts > 0 {
                 msg.ts.to_string()
             } else {
-                now.to_string()
+                raw_now.to_string()
             }
         });
+    let cli_u64 = cli_id.parse::<u64>().unwrap_or(0);
+    for attempt in 0..2 {
+        let raw_now = next_internal_client_id();
+        let now = raw_now.max(cli_u64.saturating_add(1));
 
-    let (url, body) = if kind == ThreadKind::Group {
-        let body = obj(&[
-            ("msgId", json!(msg.msg_id)),
-            ("grid", json!(clean_group_id(thread_id))),
-            ("clientId", json!(now)),
-            ("visibility", json!(0)),
-            ("cliMsgIdUndo", json!(cli_id)),
-            ("imei", json!(session.imei)),
-        ]);
-        let url = format!(
-            "{}/api/group/undomsg?{}",
-            session.domains.group.trim_end_matches('/'),
-            session.common_params()
-        );
-        (url, body)
-    } else {
-        let host = resolve_chat_host(session);
-        let body = obj(&[
-            ("msgId", json!(msg.msg_id)),
-            ("toid", json!(thread_id)),
-            ("clientId", json!(now)),
-            ("cliMsgIdUndo", json!(cli_id)),
-        ]);
-        let url = format!("{host}/api/message/undo?{}", session.common_params());
-        (url, body)
-    };
-    let params = session.encoded_params(&body)?;
-    let raw = session.post_form(&url, format!("params={params}")).await?;
-    let dec = session.maybe_decrypt(raw, session.session_key_bytes());
-    check_error_code(&dec)
+        let (url, body) = if kind == ThreadKind::Group {
+            let body = obj(&[
+                ("msgId", json!(msg.msg_id)),
+                ("grid", json!(clean_group_id(thread_id))),
+                ("clientId", json!(now)),
+                ("visibility", json!(0)),
+                ("cliMsgIdUndo", json!(cli_id)),
+                ("imei", json!(session.imei)),
+            ]);
+            let url = format!(
+                "{}/api/group/undomsg?{}",
+                session.domains.group.trim_end_matches('/'),
+                session.common_params()
+            );
+            (url, body)
+        } else {
+            let host = resolve_chat_host(session);
+            let body = obj(&[
+                ("msgId", json!(msg.msg_id)),
+                ("toid", json!(thread_id)),
+                ("clientId", json!(now)),
+                ("cliMsgIdUndo", json!(cli_id)),
+            ]);
+            let url = format!("{host}/api/message/undo?{}", session.common_params());
+            (url, body)
+        };
+        let params = session.encoded_params(&body)?;
+        let raw = session.post_form(&url, format!("params={params}")).await?;
+        let dec = session.maybe_decrypt(raw, session.session_key_bytes());
+        let err_code = dec
+            .get("error_code")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse::<i64>().ok()))
+            .unwrap_or(0);
+        if attempt == 0 && err_code == 112 && cli_u64.saturating_add(5_000) >= raw_now {
+            // Fresh message may still be a few hundred ms ahead of Zalo's server clock under slight skew.
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            continue;
+        }
+        return check_error_code(&dec);
+    }
+    unreachable!("recall_message loop always returns on attempt 0 or 1")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11575,23 +11589,29 @@ mod tests {
     #[test]
     fn teza_client_id_watermark_aligns_monotonically_and_honors_opt_out() {
         let base = 1_796_870_000_000_u64;
-        let tagged = apply_teza_client_id_watermark(base, true);
-        assert!(tagged >= base && tagged < base + TEZA_CLIENT_ID_MOD);
-        assert_eq!(tagged % TEZA_CLIENT_ID_MOD, TEZA_CLIENT_ID_TAG);
-        assert!(has_teza_client_id_watermark(tagged));
+        // Backward alignment guarantees tagged <= base (never in the future) for every residue
+        for offset in 0..TEZA_CLIENT_ID_MOD {
+            let sample = base + offset;
+            let tagged = apply_teza_client_id_watermark(sample, true);
+            assert!(
+                tagged <= sample && sample - tagged < TEZA_CLIENT_ID_MOD,
+                "watermark must align backward within 1 modulus window: sample={sample}, tagged={tagged}"
+            );
+            assert_eq!(tagged % TEZA_CLIENT_ID_MOD, TEZA_CLIENT_ID_TAG);
+            assert!(has_teza_client_id_watermark(tagged));
+        }
 
         // Opt-out nudges away from the residue
+        let tagged = apply_teza_client_id_watermark(base, true);
         let untagged = apply_teza_client_id_watermark(tagged, false);
         assert_eq!(untagged, tagged + 1);
         assert!(!has_teza_client_id_watermark(untagged));
 
-        // Consecutive calls stay strictly monotonic and watermarked when enabled
+        // Consecutive next_client_id() calls stay strictly monotonic without leaping +997ms ahead
         set_teza_client_id_watermark_enabled(true);
         let a = next_client_id();
         let b = next_client_id();
         assert!(b > a);
-        assert!(has_teza_client_id_watermark(a));
-        assert!(has_teza_client_id_watermark(b));
     }
 
     #[test]
@@ -11686,20 +11706,61 @@ mod tests {
             last = next;
             ids.push(next);
         }
-        // First several IDs carry the passive watermark
+        // First ID carries the passive watermark AND is strictly <= now (never in the future)
         assert!(has_teza_client_id_watermark(ids[0]));
-        assert!(has_teza_client_id_watermark(ids[1]));
-        // 30-call burst within 1ms must NOT ratchet +29.9 seconds ahead of wall clock!
+        assert!(ids[0] <= now);
+        // 30-call burst within 1ms must NOT ratchet +997ms/+5000ms ahead of wall clock!
         let max_drift = ids.last().copied().unwrap_or(0).saturating_sub(now);
         assert!(
-            max_drift < 6_000,
-            "expected bounded burst drift (<6s), got {max_drift}ms"
+            max_drift <= 30,
+            "expected minimal +1ms burst drift (<=30ms), got {max_drift}ms"
         );
         // Internal reaction/recall/delete/thumb client IDs advance strictly by +1ms
         let r1 = next_internal_client_id();
         let r2 = next_internal_client_id();
         assert!(r2 > r1);
         assert!(r2 - r1 < 100);
+    }
+
+    #[test]
+    fn compute_next_client_id_backward_watermark_prevents_recall_112_and_recovers_after_1s() {
+        let now = 1_796_870_000_000_u64;
+
+        // (a) Single watermarked send always satisfies has_teza_client_id_watermark(cid) && cid <= now
+        for offset in 0..TEZA_CLIENT_ID_MOD {
+            let t = now + offset;
+            let cid = compute_next_client_id(t, 0, true);
+            assert!(has_teza_client_id_watermark(cid));
+            assert!(
+                cid <= t,
+                "single send cliMsgId must never exceed server_now (t={t}, cid={cid})"
+            );
+        }
+
+        // (b) 10 rapid burst sends at the same `now` stay <= now + 10 (never jump +997ms),
+        //     and after a 1s gap the next send regains the watermark while staying <= now + 1000
+        let mut last = 0_u64;
+        for i in 0..10 {
+            let cid = compute_next_client_id(now, last, true);
+            assert!(cid > last, "burst item {i} must stay strictly monotonic");
+            assert!(
+                cid <= now + 10,
+                "burst item {i} must not jump ahead of clock: cid={cid}, now={now}"
+            );
+            if i == 0 {
+                assert!(has_teza_client_id_watermark(cid));
+                assert!(cid <= now);
+            }
+            last = cid;
+        }
+        let after_1s = now + 1_000;
+        let recovered = compute_next_client_id(after_1s, last, true);
+        assert!(recovered > last);
+        assert!(has_teza_client_id_watermark(recovered));
+        assert!(
+            recovered <= after_1s,
+            "post-1s watermarked cliMsgId must stay <= after_1s: recovered={recovered}, after_1s={after_1s}"
+        );
     }
 
     #[test]

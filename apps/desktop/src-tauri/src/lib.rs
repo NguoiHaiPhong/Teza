@@ -173,6 +173,8 @@ pub fn run() {
         delta_seq: Arc::new(AtomicU64::new(0)),
         sticker_cache: Arc::new(Mutex::new(runtime::StickerRuntimeCache::default())),
         preload_convers_last_run: Arc::new(std::sync::Mutex::new(None)),
+        threads_sync_lock: Arc::new(Mutex::new(())),
+        threads_sync_last_ok: Arc::new(std::sync::Mutex::new(None)),
     };
     let state = AppState {
         paths,

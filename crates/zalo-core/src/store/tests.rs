@@ -14615,3 +14615,98 @@ fn gdrive_delta_import_preserves_local_alias_title_and_sets_cloud_encrypted_on_c
     );
     assert_eq!(media.cloud_key_ver, 1);
 }
+
+#[test]
+fn media_hub_advances_cursor_to_last_scanned_row_when_scan_cap_hit_after_early_match() {
+    let mut store = MessageStore::open(Path::new(":memory:")).unwrap();
+    store
+        .upsert_thread(&ThreadDto {
+            id: "t_hub_cursor".into(),
+            title: "Vault Pagination".into(),
+            kind: ThreadKind::Group,
+            last_ts: 1_700_001_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // With `limit = Some(5)` and `sender_id = Some("u_alice")`, `sql_scan_limit` is
+    // `(5 * 20).clamp(400, 4000) = 400`.
+    // Place 1 Alice match at the top, followed by 410 Bob rows (non-matching),
+    // followed by 1 older Alice match below the 400-row scan window.
+    let mut batch = Vec::with_capacity(412);
+    batch.push(MessageDto {
+        msg_id: "m_alice_new".into(),
+        thread_id: "t_hub_cursor".into(),
+        sender_id: "u_alice".into(),
+        sender_name: "Alice".into(),
+        text: "[Tệp]".into(),
+        msg_type: "share.file".into(),
+        ts: 1_700_001_000_000,
+        attachment_url: Some("https://b-f1-zpg-r.zdn.vn/alice-new.pdf".into()),
+        attachment_name: Some("alice-new.pdf".into()),
+        ..Default::default()
+    });
+    for i in 0..410_i64 {
+        batch.push(MessageDto {
+            msg_id: format!("m_bob_{i:03}"),
+            thread_id: "t_hub_cursor".into(),
+            sender_id: "u_bob".into(),
+            sender_name: "Bob".into(),
+            text: "[Tệp]".into(),
+            msg_type: "share.file".into(),
+            ts: 1_700_000_999_000 - i * 1_000,
+            attachment_url: Some(format!("https://b-f1-zpg-r.zdn.vn/bob-{i:03}.pdf")),
+            attachment_name: Some(format!("bob-{i:03}.pdf")),
+            ..Default::default()
+        });
+    }
+    batch.push(MessageDto {
+        msg_id: "m_alice_old".into(),
+        thread_id: "t_hub_cursor".into(),
+        sender_id: "u_alice".into(),
+        sender_name: "Alice".into(),
+        text: "[Tệp]".into(),
+        msg_type: "share.file".into(),
+        ts: 1_700_000_100_000,
+        attachment_url: Some("https://b-f1-zpg-r.zdn.vn/alice-old.pdf".into()),
+        attachment_name: Some("alice-old.pdf".into()),
+        ..Default::default()
+    });
+    store.upsert_messages_batch(&batch).unwrap();
+
+    // Page 1 scans 400 rows (1 Alice + 399 Bob), returns 1 item and `has_more = true`.
+    // Cursor MUST advance to the 400th scanned row (`m_bob_398`), NOT stay stuck at `m_alice_new`!
+    let page1 = store
+        .query_media_hub(&MediaHubQueryDto {
+            category: Some("file".into()),
+            sender_id: Some("u_alice".into()),
+            limit: Some(5),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        page1.items.iter().map(|it| it.msg_id.as_str()).collect::<Vec<_>>(),
+        vec!["m_alice_new"]
+    );
+    assert!(page1.has_more);
+    assert_eq!(page1.next_before_msg_id.as_deref(), Some("m_bob_398"));
+    assert_eq!(page1.next_before_ts, Some(1_700_000_999_000 - 398 * 1_000));
+
+    // Page 2 resumes right after `m_bob_398` (only 11 Bob rows + `m_alice_old` left)
+    // and immediately retrieves `m_alice_old` without re-scanning the first 399 Bob rows!
+    let page2 = store
+        .query_media_hub(&MediaHubQueryDto {
+            category: Some("file".into()),
+            sender_id: Some("u_alice".into()),
+            before_ts: page1.next_before_ts,
+            before_msg_id: page1.next_before_msg_id.clone(),
+            limit: Some(5),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        page2.items.iter().map(|it| it.msg_id.as_str()).collect::<Vec<_>>(),
+        vec!["m_alice_old"]
+    );
+    assert!(!page2.has_more);
+}

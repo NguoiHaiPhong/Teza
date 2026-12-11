@@ -551,6 +551,8 @@ pub(crate) async fn auth_logout(app: AppHandle, state: State<'_, AppState>) -> R
     Ok(())
 }
 
+const THREADS_SYNC_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(1200);
+
 #[tauri::command]
 pub(crate) async fn threads_sync(
     app: AppHandle,
@@ -567,6 +569,28 @@ pub(crate) async fn threads_sync(
     };
     if state.account.current_epoch() != auth_epoch {
         return Err("Phiên tài khoản đã thay đổi".into());
+    }
+    let _sync_guard = state.account.threads_sync_lock.lock().await;
+    if state.account.current_epoch() != auth_epoch {
+        return Err("Phiên tài khoản đã thay đổi".into());
+    }
+    if state
+        .account
+        .threads_sync_recently_completed(auth_epoch, THREADS_SYNC_COALESCE_WINDOW)
+    {
+        drop(_sync_guard);
+        if crate::diag::enabled() {
+            crate::diag::log_line(
+                "threads-sync",
+                "coalesced concurrent/recent sync; serving fresh local store",
+            );
+        }
+        let reader = state.store_reader.read().await.clone();
+        return tokio::task::spawn_blocking(move || {
+            reader.list_threads(folder).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
     }
     let mut remote = match threads::sync_threads_full(&sess_snapshot).await {
         Ok(res) => res,
@@ -701,6 +725,8 @@ pub(crate) async fn threads_sync(
     if state.account.current_epoch() != auth_epoch {
         return Err("Phiên tài khoản đã thay đổi".into());
     }
+    state.account.record_threads_sync_completed(auth_epoch);
+    drop(_sync_guard);
     if sess_snapshot.is_authenticated()
         && state
             .account
@@ -5605,6 +5631,76 @@ pub(crate) async fn messages_search_thread(
     .map_err(|e| e.to_string())?
 }
 
+fn local_messages_to_media_store_items(
+    thread_id: &str,
+    mt: &str,
+    msgs: Vec<MessageDto>,
+) -> Vec<zalo_core::chat::MediaStoreItemDto> {
+    msgs.into_iter()
+        .filter_map(|msg| {
+            let src_url = msg
+                .attachment_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    if mt == "link" {
+                        let t = msg.text.trim();
+                        if !t.is_empty() {
+                            Some(t.to_string())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                })?;
+            let is_video = mt == "media" && msg.msg_type.to_ascii_lowercase().contains("video");
+            let file_name = msg
+                .attachment_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("")
+                .to_string();
+            let title = if !msg.text.trim().is_empty() {
+                msg.text.trim().to_string()
+            } else {
+                file_name.clone()
+            };
+            Some(zalo_core::chat::MediaStoreItemDto {
+                id: msg.msg_id.clone(),
+                global_msg_id: msg.msg_id,
+                client_msg_id: msg.cli_msg_id.unwrap_or_default(),
+                thread_id: thread_id.to_string(),
+                owner_id: msg.sender_id,
+                media_type: if is_video {
+                    "video".to_string()
+                } else {
+                    mt.to_string()
+                },
+                sub_type: if is_video {
+                    2
+                } else if mt == "media" {
+                    1
+                } else {
+                    0
+                },
+                src_url,
+                thumb_url: msg.thumb_url.unwrap_or_default(),
+                file_name,
+                title,
+                file_size: 0,
+                duration_ms: msg.duration_ms,
+                width: None,
+                height: None,
+                ts: msg.ts,
+            })
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub(crate) async fn thread_fetch_media_store(
     state: State<'_, AppState>,
@@ -5632,16 +5728,81 @@ pub(crate) async fn thread_fetch_media_store(
     if !sess_snapshot.is_authenticated() {
         return Ok(zalo_core::chat::MediaStorePageDto::default());
     }
-    threads::fetch_media_store(
+    let is_cloud = kind == ThreadKind::Cloud
+        || (!sess_snapshot.profile.send2me_id.is_empty() && tid == sess_snapshot.profile.send2me_id);
+    let mt = match media_type.trim().to_ascii_lowercase().as_str() {
+        "file" | "files" => "file",
+        "link" | "links" => "link",
+        _ => "media",
+    };
+    let lim = limit.unwrap_or(50).clamp(10, 200);
+    let clean_last_id = last_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    let remote_res = threads::fetch_media_store(
         &sess_snapshot,
         &tid,
         kind,
-        &media_type,
-        limit.unwrap_or(50),
-        last_id.as_deref(),
+        mt,
+        lim,
+        clean_last_id,
     )
-    .await
-    .map_err(|e| e.to_string())
+    .await;
+
+    let page = match remote_res {
+        Ok(page) => page,
+        Err(e) if is_cloud && expired_code(&e).is_none() => {
+            if crate::diag::enabled() {
+                crate::diag::log_line(
+                    "media-store",
+                    &format!("cloud remote media store non-fatal error (falling back to local): {e}"),
+                );
+            }
+            zalo_core::chat::MediaStorePageDto::default()
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+
+    if is_cloud && page.items.is_empty() && clean_last_id.is_none() {
+        let reader = state.store_reader.read().await.clone();
+        let tid_bg = tid.clone();
+        let mt_bg = mt.to_string();
+        let local_lim = lim as usize;
+        let local_items = tokio::task::spawn_blocking(move || {
+            let msgs = match mt_bg.as_str() {
+                "file" => reader
+                    .list_thread_media(&tid_bg, local_lim)
+                    .map(|(_, files)| files)
+                    .unwrap_or_default(),
+                "link" => reader
+                    .list_thread_links(&tid_bg, local_lim)
+                    .unwrap_or_default(),
+                _ => reader
+                    .list_thread_media(&tid_bg, local_lim)
+                    .map(|(media, _)| media)
+                    .unwrap_or_default(),
+            };
+            local_messages_to_media_store_items(&tid_bg, &mt_bg, msgs)
+        })
+        .await
+        .unwrap_or_default();
+        if crate::diag::enabled() {
+            crate::diag::log_line(
+                "media-store",
+                &format!(
+                    "cloud media_type={mt} remote_unsupported={} fallback_local_items={}",
+                    threads::is_cloud_media_store_unsupported(),
+                    local_items.len()
+                ),
+            );
+        }
+        return Ok(zalo_core::chat::MediaStorePageDto {
+            items: local_items,
+            has_more: false,
+            last_id: None,
+        });
+    }
+
+    Ok(page)
 }
 
 const STICKER_KEYWORDS_TTL_MS: i64 = 24 * 60 * 60 * 1000;

@@ -7608,6 +7608,25 @@ pub fn parse_media_store_response(
     }
 }
 
+static CLOUD_MEDIA_STORE_UNSUPPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns `true` once Zalo's Cloud (`media_store_send2me`) endpoint has responded with HTTP 404/405/410
+/// across all candidate hosts in the current session so callers skip redundant dead HTTP probes.
+pub fn is_cloud_media_store_unsupported() -> bool {
+    CLOUD_MEDIA_STORE_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn is_http_endpoint_missing_err(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<SessionError>(),
+        Some(SessionError::Http {
+            status: 404 | 405 | 410,
+            ..
+        })
+    )
+}
+
 /// Fetch full server-side Media / File / Link storage for a conversation via
 /// `GET /api/mediastore/list` (cmd 11841) or `GET /api/media/oneone/list` (cmd 12220 for Cloud).
 pub async fn fetch_media_store(
@@ -7633,6 +7652,9 @@ pub async fn fetch_media_store(
     if !is_cloud && kind != ThreadKind::Group {
         return Ok(MediaStorePageDto::default());
     }
+    if is_cloud && is_cloud_media_store_unsupported() {
+        return Ok(MediaStorePageDto::default());
+    }
     let lim = limit.clamp(10, 100);
     let mut body = Map::new();
     body.insert("media_type".to_string(), json!(mt));
@@ -7655,6 +7677,8 @@ pub async fn fetch_media_store(
         return Ok(MediaStorePageDto::default());
     }
     let params = session.encoded_params(&Value::Object(body))?;
+    let mut saw_missing_endpoint = false;
+    let mut saw_transient_err = false;
     for host in hosts {
         let url = format!(
             "{}{}?{}&params={params}",
@@ -7669,10 +7693,19 @@ pub async fn fetch_media_store(
                 if resp.get("error_code").and_then(value_as_i64) == Some(0) {
                     return Ok(parse_media_store_response(&resp, thread_id, mt));
                 }
+                saw_transient_err = true;
             }
             Err(e) if is_expired_err(&e) => return Err(e),
-            Err(_) => {}
+            Err(e) if is_http_endpoint_missing_err(&e) => {
+                saw_missing_endpoint = true;
+            }
+            Err(_) => {
+                saw_transient_err = true;
+            }
         }
+    }
+    if is_cloud && saw_missing_endpoint && !saw_transient_err {
+        CLOUD_MEDIA_STORE_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(MediaStorePageDto::default())
 }

@@ -29,15 +29,17 @@ import {
 import {
   HOVER_REACTION_HIDE_DELAY_MS,
   HOVER_REACTION_SHOW_DELAY_MS,
-  PRIMARY_HOVER_REACTIONS,
   exceededHoverDwellThreshold,
   type PointLike,
 } from "../utils/reactionPicker";
 import { isImeComposingEvent } from "../utils/searchNormalize";
 import { getSenderNameColor, normalizeReactions } from "../utils/threadState";
+import { DEFAULT_TIME_UNDOMSG_SECS } from "../utils/uploadLimits";
 import { RelayImage } from "./RelayImage";
 import { EmojiGlyph } from "./RetroEmoticon";
 import { ThreadAvatar } from "./ThreadAvatar";
+
+const ALBUM_HOVER_REACTIONS = ["❤️", "👍", "😂", "😮", "😢", "😡"] as const;
 
 interface Props {
   messages: MessageDto[];
@@ -49,6 +51,7 @@ interface Props {
   senderAvatar?: string;
   selectMode?: boolean;
   selectedMsgIds?: ReadonlySet<string>;
+  timeUndoMsgSecs?: number;
   onToggleSelect?: (msgId: string) => void;
   onStartSelect?: (msgId: string) => void;
   onTogglePin?: (msg: MessageDto) => void;
@@ -79,6 +82,7 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
   senderAvatar,
   selectMode = false,
   selectedMsgIds,
+  timeUndoMsgSecs = DEFAULT_TIME_UNDOMSG_SECS,
   onToggleSelect,
   onStartSelect,
   onTogglePin,
@@ -304,64 +308,65 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
         </div>
       )}
 
-      {canInteractReactions && (
-        <div
-          data-no-dblclick-reply="true"
-          data-hover-visible={hoverActionsVisible ? "true" : "false"}
-          onClick={(e) => e.stopPropagation()}
-          onMouseEnter={() => {
-            if (hoverHideTimerRef.current !== null) {
-              window.clearTimeout(hoverHideTimerRef.current);
-              hoverHideTimerRef.current = null;
-            }
-          }}
-          className={`flex items-center gap-0.5 self-center rounded-full px-1 py-0.5 shadow-sm transition-all duration-150 ${
-            hoverActionsVisible
-              ? "pointer-events-auto scale-100 opacity-100"
-              : "pointer-events-none scale-95 opacity-0 focus-within:pointer-events-auto focus-within:scale-100 focus-within:opacity-100"
-          } ${isOutgoing ? "order-1 mr-2" : "order-3 ml-2"}`}
-          style={{
-            background: "var(--bg-surface)",
-            border: "1px solid var(--border-subtle)",
-          }}
-        >
-          {PRIMARY_HOVER_REACTIONS.map((emoji) => {
-            const active = aggregatedReactions.some((r) => r.emoji === emoji && r.me);
-            return (
-              <button
-                key={emoji}
-                type="button"
-                aria-pressed={active}
-                title={active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })}
-                onClick={() => onReact(last, emoji)}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-full transition-transform duration-150 hover:scale-125 active:scale-95"
-                style={
-                  active
-                    ? {
-                        background: "var(--accent-soft)",
-                        boxShadow: "inset 0 0 0 1px var(--accent)",
-                      }
-                    : undefined
-                }
-              >
-                <EmojiGlyph emoji={emoji} size={15} />
-              </button>
-            );
-          })}
-        </div>
-      )}
-
       <div
         className={`relative order-2 min-w-0 w-full p-1.5 shadow-sm transition ${bubbleCornerClass} ${
           anyHighlighted ? "ring-2 ring-sky-400" : ""
         }`}
         style={{
           maxWidth: `min(78%, ${gridWidthPx + 12}px)`,
-          background: isOutgoing ? "var(--bubble-out)" : "var(--bubble-in)",
-          color: isOutgoing ? "var(--bubble-out-text)" : "var(--bubble-in-text)",
+          background: isOutgoing ? "var(--bg-bubble-out)" : "var(--bg-bubble-in)",
+          color: "var(--text-primary)",
           border: isOutgoing ? "1px solid var(--bubble-out-border)" : "1px solid var(--bubble-in-border)",
         }}
       >
+        {canInteractReactions && (
+          <div
+            data-no-dblclick-reply="true"
+            data-hover-visible={hoverActionsVisible ? "true" : "false"}
+            onClick={(e) => e.stopPropagation()}
+            onMouseEnter={() => {
+              if (hoverHideTimerRef.current !== null) {
+                window.clearTimeout(hoverHideTimerRef.current);
+                hoverHideTimerRef.current = null;
+              }
+            }}
+            className={`absolute -top-3.5 z-20 flex items-center gap-0.5 rounded-full px-1.5 py-0.5 shadow-lg transition-all duration-150 ${
+              isOutgoing ? "right-1.5" : "left-1.5"
+            } ${
+              hoverActionsVisible
+                ? "pointer-events-auto scale-100 opacity-100"
+                : "pointer-events-none scale-95 opacity-0 focus-within:pointer-events-auto focus-within:scale-100 focus-within:opacity-100"
+            }`}
+            style={{
+              background: "var(--bg-panel-solid)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            {ALBUM_HOVER_REACTIONS.map((emoji) => {
+              const active = aggregatedReactions.some((r) => r.emoji === emoji && r.me);
+              return (
+                <button
+                  key={emoji}
+                  type="button"
+                  aria-pressed={active}
+                  title={active ? t("reactToggleRemoveTitle") : t("reactWithTitle", { emoji })}
+                  onClick={() => onReact(last, emoji)}
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-full transition-transform duration-150 hover:scale-125 active:scale-95"
+                  style={
+                    active
+                      ? {
+                          background: "var(--accent-soft)",
+                          boxShadow: "inset 0 0 0 1px var(--accent)",
+                        }
+                      : undefined
+                  }
+                >
+                  <EmojiGlyph emoji={emoji} size={15} />
+                </button>
+              );
+            })}
+          </div>
+        )}
         {!isOutgoing && threadKind === "group" && !groupedWithPrev && (
           <div data-no-copy="true" className="mb-1 select-none px-1">
             <button
@@ -455,9 +460,10 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
                       style={{
                         background: isTileSelected ? "var(--accent)" : "rgba(0,0,0,0.45)",
                         borderColor: isTileSelected ? "var(--accent)" : "rgba(255,255,255,0.8)",
+                        color: isTileSelected ? "var(--text-on-accent)" : undefined,
                       }}
                     >
-                      {isTileSelected && <Check className="h-3 w-3 text-white" />}
+                      {isTileSelected && <Check className="h-3 w-3" />}
                     </span>
                   )}
                 </button>
@@ -503,7 +509,7 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
 
           <span
             className="inline-flex select-none items-center gap-1.5 text-[11px] leading-none tabular-nums"
-            style={{ color: "var(--text-secondary)" }}
+            style={{ color: isOutgoing ? "var(--text-bubble-out-meta)" : "var(--text-secondary)" }}
           >
             <span className="opacity-80">{t("albumPhotoCount", { count: messages.length })}</span>
             <span>·</span>
@@ -511,7 +517,7 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
             {isOutgoing &&
               (isSeen ? (
                 <span title={t("youSeenStatus")}>
-                  <CheckCheck className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                  <CheckCheck className="h-3.5 w-3.5" style={{ color: "var(--link-out)" }} />
                 </span>
               ) : (
                 <span title={t("youSentStatus")}>
@@ -618,7 +624,16 @@ export const PhotoAlbumBubble = memo(function PhotoAlbumBubble({
                   <ImageIcon className="h-3.5 w-3.5" /> {t("copyImage")}
                 </button>
               )}
-              {contextTarget.msg.is_outgoing && (
+              {contextTarget.msg.is_outgoing &&
+                threadKind !== "cloud" &&
+                !contextTarget.msg.is_recalled &&
+                !contextTarget.msg.send_status &&
+                (!contextTarget.msg.ts ||
+                  Date.now() -
+                    (contextTarget.msg.ts > 1e12
+                      ? contextTarget.msg.ts
+                      : contextTarget.msg.ts * 1000) <=
+                    (timeUndoMsgSecs > 0 ? timeUndoMsgSecs : DEFAULT_TIME_UNDOMSG_SECS) * 1000) && (
                 <button
                   type="button"
                   onClick={() => {

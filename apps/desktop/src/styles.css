@@ -54,6 +54,7 @@
   --list-title: #afa698;
   --text-secondary: #837c6f;
   --text-muted: #938a7c;
+  --text-bubble-out-meta: #afa38f;
   --text-on-active: #dcd0a6;
   --text-secondary-on-active: #b4a78f;
 
@@ -118,6 +119,7 @@
   --list-title: #a2b0c0;
   --text-secondary: #738497;
   --text-muted: #8496aa;
+  --text-bubble-out-meta: #a9c4df;
   --text-on-active: #cddbe9;
   --text-secondary-on-active: #9fb4ca;
 
@@ -182,6 +184,7 @@
   --list-title: #a8a8b4;
   --text-secondary: #7d7d88;
   --text-muted: #8e8e9c;
+  --text-bubble-out-meta: #b7aed4;
   --text-on-active: #d1cbe8;
   --text-secondary-on-active: #aea8ca;
 
@@ -246,6 +249,7 @@
   --list-title: #2a251f;
   --text-secondary: #686055;
   --text-muted: #787064;
+  --text-bubble-out-meta: #3e5742;
   --text-on-active: #f6f4ef;
   --text-secondary-on-active: rgba(246, 244, 239, 0.88);
 
@@ -498,7 +502,7 @@ body.fx-off .fay-trail {
   position: fixed;
   left: 0;
   top: 0;
-  z-index: 90;
+  z-index: 25;
   width: 0;
   height: 0;
   pointer-events: none;
@@ -606,7 +610,7 @@ body.fx-off .fay-trail {
 .fay-trail {
   position: fixed;
   inset: 0;
-  z-index: 89;
+  z-index: 24;
   pointer-events: none;
   overflow: hidden;
 }
@@ -711,6 +715,13 @@ body.fx-off .fay-trail {
 
 ::-webkit-scrollbar {
   width: 6px;
+  height: 6px;
+}
+
+.miniapp-compact-overlay > aside {
+  width: 100% !important;
+  min-width: 0;
+  flex: 1 1 0%;
 }
 
 ::-webkit-scrollbar-track {

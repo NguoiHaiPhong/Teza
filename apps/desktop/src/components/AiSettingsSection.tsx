@@ -1180,7 +1180,7 @@ export function AiSettingsSection({
         style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
       >
         <Loader2 className="h-4 w-4 animate-spin" style={{ color: "var(--accent)" }} />
-        <span>Đang tải cài đặt Trợ lý AI...</span>
+        <span>{t("aiLoadingSettings")}</span>
       </div>
     );
   }
@@ -1357,11 +1357,11 @@ export function AiSettingsSection({
   }) => {
     const style: React.CSSProperties =
       badge.tone === "recommended"
-        ? { background: "rgba(16, 185, 129, 0.16)", color: "#34d399" }
+        ? { background: "rgba(16, 185, 129, 0.16)", color: "var(--status-success-text)" }
         : badge.tone === "warn"
-          ? { background: "rgba(245, 158, 11, 0.18)", color: "#fbbf24" }
+          ? { background: "rgba(245, 158, 11, 0.18)", color: "var(--status-warn-text)" }
           : badge.tone === "danger"
-            ? { background: "rgba(239, 68, 68, 0.16)", color: "#f87171" }
+            ? { background: "var(--danger-bg)", color: "var(--danger-text)" }
             : { background: "var(--chip-bg)", color: "var(--text-secondary)" };
     return (
       <span
@@ -1382,7 +1382,7 @@ export function AiSettingsSection({
             className="text-xs font-semibold uppercase tracking-wider"
             style={{ color: "var(--text-secondary)" }}
           >
-            Trợ lý AI
+            {t("aiSettingsSectionHeading")}
           </h4>
           {canOpenChatNow && onOpenAiChat && (
             <button
@@ -1395,7 +1395,7 @@ export function AiSettingsSection({
               }}
             >
               <Sparkles className="h-3.5 w-3.5" />
-              <span>Mở khung chat AI</span>
+              <span>{t("aiOpenChatBtn")}</span>
             </button>
           )}
         </div>
@@ -1416,10 +1416,9 @@ export function AiSettingsSection({
                 <Sparkles className="h-4 w-4" />
               </span>
               <div className="min-w-0">
-                <div className="text-[14px] font-semibold">Bật Trợ lý AI</div>
+                <div className="text-[14px] font-semibold">{t("aiEnableTitle")}</div>
                 <p className="mt-0.5 text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                  Giúp bạn hỏi đáp nhanh, chỉnh sửa câu chữ và tóm tắt tin nhắn chưa đọc. Mặc định
-                  đang tắt để bảo vệ quyền riêng tư.
+                  {t("aiEnableDesc")}
                 </p>
               </div>
             </div>
@@ -1494,7 +1493,7 @@ export function AiSettingsSection({
           className="text-xs font-semibold uppercase tracking-wider"
           style={{ color: "var(--text-secondary)" }}
         >
-          Chọn cách kết nối Trợ lý AI
+          {t("aiBackendSectionHeading")}
         </div>
         <div className="grid grid-cols-1 gap-2.5 @lg:grid-cols-3">
           <button
@@ -1582,7 +1581,7 @@ export function AiSettingsSection({
                   className="h-4 w-4 shrink-0"
                   style={{ color: backend === "zeroclaw" ? "var(--accent)" : "var(--text-secondary)" }}
                 />
-                <span className="truncate">ZeroClaw (Cài trên máy)</span>
+                <span className="truncate">{t("aiZeroClawCardTitle")}</span>
               </span>
               {backend === "zeroclaw" && (
                 <CheckCircle2 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
@@ -1600,7 +1599,7 @@ export function AiSettingsSection({
               </span>
             )}
             <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              Cài đặt 1 chạm trên máy tính, có bộ nhớ trợ lý riêng và liên kết với khóa API.
+              {t("aiZeroClawCardDesc")}
             </p>
           </button>
 
@@ -1628,14 +1627,14 @@ export function AiSettingsSection({
                   className="h-4 w-4 shrink-0"
                   style={{ color: backend === "cloud_api" ? "var(--accent)" : "var(--text-secondary)" }}
                 />
-                <span className="truncate">Dùng khóa API (Groq · OpenRouter · Grok)</span>
+                <span className="truncate">{t("aiCloudApiCardTitle")}</span>
               </span>
               {backend === "cloud_api" && (
                 <CheckCircle2 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               )}
             </div>
             <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              Chỉ cần dán khóa API là dùng ngay, không cần cài thêm phần mềm.
+              {t("aiCloudApiCardDesc")}
             </p>
           </button>
         </div>
@@ -1671,7 +1670,10 @@ export function AiSettingsSection({
                 {tr("aiAgyStatusChecking", "Đang kiểm tra...")}
               </span>
             ) : agyReadiness === "ready" ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-500">
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold"
+                style={{ color: "var(--status-success-text)" }}
+              >
                 <CheckCircle2 className="h-3.5 w-3.5" />
                 <span>
                   {agyProbe?.version
@@ -1724,7 +1726,10 @@ export function AiSettingsSection({
               }}
             >
               <div className="flex items-start gap-2 text-xs leading-relaxed">
-                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+                <CheckCircle2
+                  className="mt-0.5 h-4 w-4 shrink-0"
+                  style={{ color: "var(--status-success-text)" }}
+                />
                 <div className="min-w-0 space-y-1">
                   <div className="font-semibold" style={{ color: "var(--status-success-text)" }}>
                     {tr(
@@ -2102,9 +2107,9 @@ export function AiSettingsSection({
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div className="text-[13.5px] font-semibold">Bộ xử lý ZeroClaw trên máy</div>
+              <div className="text-[13.5px] font-semibold">{t("aiZeroClawLocalTitle")}</div>
               <p className="mt-0.5 text-xs" style={{ color: "var(--text-secondary)" }}>
-                Chỉ cần bấm 1 nút để Teza tự tải và cài đặt sẵn cho bạn.
+                {t("aiZeroClawLocalDesc")}
               </p>
             </div>
             {probingCli ? (
@@ -2113,19 +2118,23 @@ export function AiSettingsSection({
                 style={{ background: "var(--bg-sidebar)", color: "var(--text-secondary)" }}
               >
                 <Loader2 className="h-3 w-3 animate-spin" />
-                Đang kiểm tra...
+                {t("aiAgyStatusChecking")}
               </span>
             ) : cliProbe?.available ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-500">
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold"
+                style={{ color: "var(--status-success-text)" }}
+              >
                 <CheckCircle2 className="h-3.5 w-3.5" />
-                Đã sẵn sàng{cliProbe.version ? ` · ${cliProbe.version}` : ""}
+                {t("aiZeroClawStatusReady")}
+                {cliProbe.version ? ` · ${cliProbe.version}` : ""}
               </span>
             ) : (
               <span
                 className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium"
                 style={{ background: "var(--bg-sidebar)", color: "var(--text-secondary)" }}
               >
-                Chưa cài đặt
+                {t("aiAgyStatusNotInstalled")}
               </span>
             )}
           </div>
@@ -2144,10 +2153,10 @@ export function AiSettingsSection({
               )}
               <span>
                 {installing
-                  ? "Đang tải & cài đặt..."
+                  ? t("aiAgyInstallingBtn")
                   : cliProbe?.available
-                    ? "Cập nhật ZeroClaw mới nhất"
-                    : "Tải & Cài đặt ZeroClaw"}
+                    ? t("aiZeroClawUpdateBtn")
+                    : t("aiZeroClawInstallBtn")}
               </span>
             </button>
 
@@ -2167,7 +2176,7 @@ export function AiSettingsSection({
               ) : (
                 <RefreshCw className="h-3.5 w-3.5" />
               )}
-              <span>Kiểm tra lại</span>
+              <span>{t("aiAgyReprobeBtn")}</span>
             </button>
           </div>
 
@@ -2225,7 +2234,7 @@ export function AiSettingsSection({
                 </span>
                 <div className="min-w-0">
                   <div className="text-[13px] font-semibold">
-                    Cho phép tìm kiếm web &amp; công cụ an toàn
+                    {t("aiSafeToolsTitle")}
                   </div>
                   <p
                     className="mt-0.5 text-xs leading-relaxed"
@@ -2417,9 +2426,12 @@ export function AiSettingsSection({
                   color: "var(--text-primary)",
                 }}
               >
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
+                <AlertTriangle
+                  className="mt-0.5 h-4 w-4 shrink-0"
+                  style={{ color: "var(--danger-text)" }}
+                />
                 <div className="space-y-0.5">
-                  <div className="font-semibold text-rose-400">
+                  <div className="font-semibold" style={{ color: "var(--danger-text)" }}>
                     {tr(
                       "aiPermHighRiskTitle",
                       "Cảnh báo bảo mật: Nguy cơ Prompt Injection & Tự động thực thi",
@@ -2484,7 +2496,7 @@ export function AiSettingsSection({
                         <button
                           type="button"
                           onClick={() => handleRemoveAllowedRoot(root)}
-                          className="shrink-0 rounded p-0.5 opacity-70 transition hover:bg-rose-500/15 hover:text-rose-400 hover:opacity-100"
+                          className="shrink-0 rounded p-0.5 opacity-70 transition hover:bg-rose-500/15 hover:text-[var(--danger-text)] hover:opacity-100"
                           title={t("delete")}
                         >
                           <X className="h-3 w-3" />
@@ -2770,8 +2782,11 @@ export function AiSettingsSection({
                       <button
                         type="submit"
                         disabled={saving}
-                        className="rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                        style={{ background: "var(--accent)" }}
+                        className="rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition hover:opacity-90 disabled:opacity-50"
+                        style={{
+                          background: "var(--accent)",
+                          color: "var(--text-on-accent)",
+                        }}
                       >
                         {t("aiMiniAppBuilderSaveNowBtn")}
                       </button>
@@ -2843,7 +2858,8 @@ export function AiSettingsSection({
                     <button
                       type="button"
                       onClick={() => setAllowedThreadIds([])}
-                      className="text-[11px] font-medium text-rose-400 hover:underline"
+                      className="text-[11px] font-medium hover:underline"
+                      style={{ color: "var(--danger-text)" }}
                     >
                       {tr("aiPermClearAllThreads", "Bỏ giới hạn (mọi hội thoại)")}
                     </button>
@@ -2884,7 +2900,7 @@ export function AiSettingsSection({
                           <button
                             type="button"
                             onClick={() => handleRemoveAllowedThread(tid)}
-                            className="shrink-0 rounded p-0.5 opacity-70 transition hover:bg-rose-500/15 hover:text-rose-400 hover:opacity-100"
+                            className="shrink-0 rounded p-0.5 opacity-70 transition hover:bg-rose-500/15 hover:text-[var(--danger-text)] hover:opacity-100"
                             title={t("delete")}
                           >
                             <X className="h-3 w-3" />
@@ -3180,7 +3196,10 @@ export function AiSettingsSection({
                                   <td className="max-w-[260px] px-2.5 py-1.5 align-top">
                                     <div className="break-words">{entry.summary}</div>
                                     {entry.error && (
-                                      <div className="mt-0.5 break-words text-[10.5px] text-rose-400">
+                                      <div
+                                        className="mt-0.5 break-words text-[10.5px]"
+                                        style={{ color: "var(--danger-text)" }}
+                                      >
                                         {entry.error}
                                       </div>
                                     )}
@@ -3211,18 +3230,17 @@ export function AiSettingsSection({
         {backend === "zeroclaw" && (
           <div className="space-y-0.5">
             <div className="text-[13.5px] font-semibold">
-              Liên kết khóa API &amp; chọn mẫu AI cho ZeroClaw
+              {t("aiZeroClawApiLinkTitle")}
             </div>
             <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              ZeroClaw là bộ xử lý và bộ nhớ trợ lý trên máy; hãy chọn dịch vụ AI và dán khóa API để
-              ZeroClaw trả lời.
+              {t("aiZeroClawApiLinkDesc")}
             </p>
           </div>
         )}
 
         {/* 3 nút chọn nhà cung cấp */}
         <div className="space-y-2">
-          <label className="text-xs font-semibold">Chọn dịch vụ AI</label>
+          <label className="text-xs font-semibold">{t("aiProviderSelectLabel")}</label>
           <div className="grid grid-cols-3 gap-2">
             {AI_CLOUD_PROVIDERS.map((provider) => {
               const active = activeProviderId === provider.id;
@@ -3255,7 +3273,7 @@ export function AiSettingsSection({
         {/* Ô dán Khóa API */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2">
-            <label className="text-xs font-semibold">Khóa API</label>
+            <label className="text-xs font-semibold">{t("aiApiKeyLabel")}</label>
             <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
               {clearApiKey
                 ? "Khóa cũ sẽ được xóa khi bấm Lưu"
@@ -3305,10 +3323,13 @@ export function AiSettingsSection({
                   setClearApiKey(true);
                   setApiKeyInput("");
                 }}
-                className="shrink-0 rounded-xl px-3 py-2 text-xs font-medium text-rose-400 transition hover:bg-rose-500/10"
-                style={{ border: "1px solid var(--border-subtle)" }}
+                className="shrink-0 rounded-xl px-3 py-2 text-xs font-medium transition hover:bg-rose-500/10"
+                style={{
+                  border: "1px solid var(--border-subtle)",
+                  color: "var(--danger-text)",
+                }}
               >
-                Xóa khóa
+                {t("aiApiKeyClearBtn")}
               </button>
             )}
           </div>
@@ -3322,7 +3343,7 @@ export function AiSettingsSection({
         {/* Chọn mẫu AI */}
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="text-xs font-semibold">Chọn mẫu AI</label>
+            <label className="text-xs font-semibold">{t("aiModelSelectLabel")}</label>
             {onListModels && (
               <button
                 type="button"
@@ -3340,7 +3361,7 @@ export function AiSettingsSection({
                 ) : (
                   <RefreshCw className="h-3 w-3" />
                 )}
-                <span>{loadingModels ? "Đang tải..." : "Tải danh sách mẫu mới nhất"}</span>
+                <span>{loadingModels ? t("aiLoadModelsLoading") : t("aiLoadModelsBtn")}</span>
               </button>
             )}
           </div>
@@ -3417,7 +3438,7 @@ export function AiSettingsSection({
                             color: selected ? "var(--text-on-accent)" : "var(--status-success-text)",
                           }}
                         >
-                          Miễn phí
+                          {t("aiModelFreeBadge")}
                         </span>
                       )}
                     </button>
@@ -3468,7 +3489,7 @@ export function AiSettingsSection({
                             color: selected ? "var(--text-on-accent)" : "var(--status-success-text)",
                           }}
                         >
-                          Miễn phí
+                          {t("aiModelFreeBadge")}
                         </span>
                       )}
                     </button>
@@ -3491,7 +3512,7 @@ export function AiSettingsSection({
       >
         <div className="grid grid-cols-1 gap-3 @md:grid-cols-2">
           <div className="space-y-1.5">
-            <label className="text-xs font-semibold">Ngôn ngữ tóm tắt tin nhắn</label>
+            <label className="text-xs font-semibold">{t("aiSummaryLangLabel")}</label>
             <select
               value={summaryLanguage}
               onChange={(e) => setSummaryLanguage(e.target.value)}
@@ -3512,9 +3533,9 @@ export function AiSettingsSection({
 
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs">
-              <label className="font-semibold">Số tin nhắn đọc khi tóm tắt</label>
+              <label className="font-semibold">{t("aiSummaryCountLabel")}</label>
               <span className="font-semibold tabular-nums" style={{ color: "var(--accent)" }}>
-                {maxSummaryMessages} tin
+                {t("aiMsgCountShort", { count: maxSummaryMessages })}
               </span>
             </div>
             <input
@@ -3531,7 +3552,7 @@ export function AiSettingsSection({
 
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2">
-            <label className="text-xs font-semibold">Cách Trợ lý trả lời bạn</label>
+            <label className="text-xs font-semibold">{t("aiSystemPromptLabel")}</label>
             <button
               type="button"
               onClick={() => setSystemPrompt(DEFAULT_AI_SYSTEM_PROMPT)}
@@ -3539,7 +3560,7 @@ export function AiSettingsSection({
               style={{ color: "var(--accent)" }}
             >
               <RotateCcw className="h-3 w-3" />
-              <span>Dùng mặc định</span>
+              <span>{t("aiUseDefaultBtn")}</span>
             </button>
           </div>
           <textarea
@@ -3571,7 +3592,7 @@ export function AiSettingsSection({
           className="flex w-full items-center justify-between px-4 py-3 text-left text-xs font-semibold"
           style={{ color: "var(--text-secondary)" }}
         >
-          <span>Tùy chọn nâng cao (không bắt buộc)</span>
+          <span>{t("aiAdvancedOptionsToggle")}</span>
           {showAdvanced ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
         </button>
 
@@ -3726,10 +3747,13 @@ export function AiSettingsSection({
                             setClearZeroclawToken(true);
                             setZeroclawTokenInput("");
                           }}
-                          className="rounded-xl px-2.5 py-2 text-xs font-medium text-rose-400 transition hover:bg-rose-500/10"
-                          style={{ border: "1px solid var(--border-subtle)" }}
+                          className="rounded-xl px-2.5 py-2 text-xs font-medium transition hover:bg-rose-500/10"
+                          style={{
+                            border: "1px solid var(--border-subtle)",
+                            color: "var(--danger-text)",
+                          }}
                         >
-                          Xóa
+                          {t("delete")}
                         </button>
                       )}
                     </div>
@@ -3750,7 +3774,7 @@ export function AiSettingsSection({
                 ? "rgba(34, 197, 94, 0.12)"
                 : feedback.tone === "warn"
                   ? "rgba(245, 158, 11, 0.12)"
-                  : "rgba(239, 68, 68, 0.12)",
+                  : "var(--danger-bg)",
             border: `1px solid ${
               feedback.tone === "ok"
                 ? "rgba(34, 197, 94, 0.35)"
@@ -3760,10 +3784,10 @@ export function AiSettingsSection({
             }`,
             color:
               feedback.tone === "ok"
-                ? "#22c55e"
+                ? "var(--status-success-text)"
                 : feedback.tone === "warn"
                   ? "var(--text-primary)"
-                  : "#f87171",
+                  : "var(--danger-text)",
           }}
         >
           {feedback.text}
@@ -3777,7 +3801,7 @@ export function AiSettingsSection({
           className="tf-btn inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
         >
           {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-          <span>{saving ? "Đang lưu..." : "Lưu cài đặt"}</span>
+          <span>{saving ? t("aiSavingBtn") : t("aiSaveSettingsBtn")}</span>
         </button>
       </div>
     </form>

@@ -1451,94 +1451,87 @@ export function ContactsView({
                           return (
                             <div
                               key={friend.uid}
-                              role="button"
-                              tabIndex={0}
-                              onClick={() =>
-                                onOpenChatWithUser(friend.uid, displayName, friend.avatar || "")
-                              }
-                              onKeyDown={(e) => {
-                                if (isImeComposingEvent(e)) return;
-                                if (e.key === "Enter" || e.key === " ") {
-                                  e.preventDefault();
-                                  onOpenChatWithUser(friend.uid, displayName, friend.avatar || "");
-                                }
-                              }}
-                              className="hover-menu group flex cursor-pointer items-center gap-3 px-3.5 py-2.5 transition"
+                              className="hover-menu group flex items-center gap-3 px-3.5 py-2.5 transition"
                               style={{ borderColor: "var(--border-subtle)" }}
                             >
-                              <div className="relative shrink-0">
-                                <ThreadAvatar
-                                  avatar={friend.avatar || ""}
-                                  title={displayName}
-                                  kind="direct"
-                                  size="md"
-                                  userId={friend.uid}
-                                />
-                                {friend.is_online && (
-                                  <span
-                                    title={presenceText}
-                                    className="absolute right-0 bottom-0 h-3 w-3 rounded-full bg-emerald-500 ring-2"
-                                    style={{ ["--tw-ring-color" as string]: "var(--bg-surface)" }}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenChatWithUser(friend.uid, displayName, friend.avatar || "")
+                                }
+                                className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-lg text-left outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                              >
+                                <div className="relative shrink-0">
+                                  <ThreadAvatar
+                                    avatar={friend.avatar || ""}
+                                    title={displayName}
+                                    kind="direct"
+                                    size="md"
+                                    userId={friend.uid}
                                   />
-                                )}
-                              </div>
-
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="truncate text-[14px] font-semibold">
-                                    {displayName}
-                                  </span>
-                                  {friend.is_close_friend && (
-                                    <Star
-                                      aria-label={copy.closeFriendTag}
-                                      className="h-3.5 w-3.5 shrink-0 fill-amber-400 text-amber-400"
+                                  {friend.is_online && (
+                                    <span
+                                      title={presenceText}
+                                      className="absolute right-0 bottom-0 h-3 w-3 rounded-full bg-emerald-500 ring-2"
+                                      style={{ ["--tw-ring-color" as string]: "var(--bg-surface)" }}
                                     />
                                   )}
-                                  {secondary && (
-                                    <span
-                                      className="truncate text-xs font-normal"
-                                      style={{ color: "var(--text-secondary)" }}
-                                    >
-                                      ({secondary})
-                                    </span>
-                                  )}
                                 </div>
-                                <div className="mt-0.5 flex items-center gap-2 text-xs">
-                                  {presenceText && (
-                                    <span
-                                      className="truncate"
-                                      style={{
-                                        color: friend.is_online
-                                          ? "var(--status-success-text)"
-                                          : "var(--text-secondary)",
-                                      }}
-                                    >
-                                      {presenceText}
+
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="truncate text-[14px] font-semibold">
+                                      {displayName}
                                     </span>
-                                  )}
-                                  {presenceText && friend.phone && (
-                                    <span style={{ color: "var(--text-secondary)" }}>·</span>
-                                  )}
-                                  {friend.phone && (
-                                    <span
-                                      className="truncate tabular-nums"
-                                      style={{ color: "var(--text-secondary)" }}
-                                    >
-                                      {friend.phone}
-                                    </span>
-                                  )}
+                                    {friend.is_close_friend && (
+                                      <Star
+                                        aria-label={copy.closeFriendTag}
+                                        className="h-3.5 w-3.5 shrink-0 fill-amber-400 text-amber-400"
+                                      />
+                                    )}
+                                    {secondary && (
+                                      <span
+                                        className="truncate text-xs font-normal"
+                                        style={{ color: "var(--text-secondary)" }}
+                                      >
+                                        ({secondary})
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="mt-0.5 flex items-center gap-2 text-xs">
+                                    {presenceText && (
+                                      <span
+                                        className="truncate"
+                                        style={{
+                                          color: friend.is_online
+                                            ? "var(--status-success-text)"
+                                            : "var(--text-secondary)",
+                                        }}
+                                      >
+                                        {presenceText}
+                                      </span>
+                                    )}
+                                    {presenceText && friend.phone && (
+                                      <span style={{ color: "var(--text-secondary)" }}>·</span>
+                                    )}
+                                    {friend.phone && (
+                                      <span
+                                        className="truncate tabular-nums"
+                                        style={{ color: "var(--text-secondary)" }}
+                                      >
+                                        {friend.phone}
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
-                              </div>
+                              </button>
 
                               <div className="flex shrink-0 items-center gap-1.5">
                                 <button
                                   type="button"
                                   title={t("viewProfileBtn")}
                                   aria-label={t("viewProfileBtn")}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onOpenProfile(friend.uid);
-                                  }}
+                                  onClick={() => onOpenProfile(friend.uid)}
                                   className="hover-menu flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition"
                                   style={{
                                     background: "var(--bg-sidebar)",
@@ -1553,14 +1546,13 @@ export function ContactsView({
                                   type="button"
                                   title={t("startChatBtn")}
                                   aria-label={t("startChatBtn")}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
+                                  onClick={() =>
                                     onOpenChatWithUser(
                                       friend.uid,
                                       displayName,
                                       friend.avatar || "",
-                                    );
-                                  }}
+                                    )
+                                  }
                                   className="tf-btn flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold"
                                 >
                                   <MessageSquare className="h-3.5 w-3.5" />

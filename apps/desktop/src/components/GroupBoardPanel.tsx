@@ -72,6 +72,15 @@ interface BoardCopy {
   confirmDeletePrompt: string;
   confirmDeleteBtn: string;
   pinnedBadge: string;
+  pinItemBadge: string;
+  loadMoreBtn: string;
+  cannotEditPinnedMedia: string;
+  pinnedPhotoFallback: string;
+  pinnedVideoFallback: string;
+  pinnedFileFallback: string;
+  pinnedVoiceFallback: string;
+  pinnedLinkFallback: string;
+  pinnedMessageFallback: string;
   rsvpAcceptBtn: string;
   rsvpRejectBtn: string;
   rsvpAcceptedCount: (n: number) => string;
@@ -120,6 +129,15 @@ const COPY_BY_LANG: Record<UiLanguage, BoardCopy> = {
     confirmDeletePrompt: "Xóa mục này khỏi bảng tin?",
     confirmDeleteBtn: "Xóa",
     pinnedBadge: "Đã ghim",
+    pinItemBadge: "Tin ghim",
+    loadMoreBtn: "Tải thêm",
+    cannotEditPinnedMedia: "Không thể sửa nội dung tin ghim không phải văn bản",
+    pinnedPhotoFallback: "🖼️ Ảnh đã ghim",
+    pinnedVideoFallback: "🎬 Video đã ghim",
+    pinnedFileFallback: "📎 Tệp đã ghim",
+    pinnedVoiceFallback: "🎤 Tin nhắn thoại đã ghim",
+    pinnedLinkFallback: "🔗 Liên kết đã ghim",
+    pinnedMessageFallback: "Tin nhắn đã ghim",
     rsvpAcceptBtn: "Tham gia",
     rsvpRejectBtn: "Từ chối",
     rsvpAcceptedCount: (n) => `${n} tham gia`,
@@ -166,6 +184,15 @@ const COPY_BY_LANG: Record<UiLanguage, BoardCopy> = {
     confirmDeletePrompt: "Remove this item from board?",
     confirmDeleteBtn: "Delete",
     pinnedBadge: "Pinned",
+    pinItemBadge: "Pinned msg",
+    loadMoreBtn: "Load more",
+    cannotEditPinnedMedia: "Pinned media items cannot be edited as text",
+    pinnedPhotoFallback: "🖼️ Pinned photo",
+    pinnedVideoFallback: "🎬 Pinned video",
+    pinnedFileFallback: "📎 Pinned file",
+    pinnedVoiceFallback: "🎤 Pinned voice message",
+    pinnedLinkFallback: "🔗 Pinned link",
+    pinnedMessageFallback: "Pinned message",
     rsvpAcceptBtn: "Join",
     rsvpRejectBtn: "Decline",
     rsvpAcceptedCount: (n) => `${n} going`,
@@ -212,6 +239,15 @@ const COPY_BY_LANG: Record<UiLanguage, BoardCopy> = {
     confirmDeletePrompt: "이 항목을 삭제할까요?",
     confirmDeleteBtn: "삭제",
     pinnedBadge: "고정됨",
+    pinItemBadge: "고정 메시지",
+    loadMoreBtn: "더 불러오기",
+    cannotEditPinnedMedia: "텍스트가 아닌 고정 항목은 수정할 수 없습니다",
+    pinnedPhotoFallback: "🖼️ 고정된 사진",
+    pinnedVideoFallback: "🎬 고정된 동영상",
+    pinnedFileFallback: "📎 고정된 파일",
+    pinnedVoiceFallback: "🎤 고정된 음성 메시지",
+    pinnedLinkFallback: "🔗 고정된 링크",
+    pinnedMessageFallback: "고정된 메시지",
     rsvpAcceptBtn: "참석",
     rsvpRejectBtn: "불참",
     rsvpAcceptedCount: (n) => `참석 ${n}`,
@@ -260,6 +296,94 @@ function normalizeUid(uid: string | undefined | null): string {
   return match ? match[1] : trimmed;
 }
 
+const PHOTO_EMOJI_SET = new Set(["🌄", "🖼️", "🖼", "📷", "📸", "🌅"]);
+const VIDEO_EMOJI_SET = new Set(["🎬", "🎥", "📹", "🎞️", "🎞"]);
+const FILE_EMOJI_SET = new Set(["📎", "📄", "📁", "🗂️", "🗂"]);
+const VOICE_EMOJI_SET = new Set(["🎤", "🎙️", "🎙", "🔊", "🎵"]);
+const LINK_EMOJI_SET = new Set(["🔗", "🌐"]);
+
+function formatBoardNoteDisplay(
+  note: BoardTopicItemDto,
+  copy: BoardCopy,
+): { text: string; isFallback: boolean } {
+  const rawTitle = (note.title || "").trim();
+  const emoji = (note.emoji || "").trim();
+  if (rawTitle) {
+    if (emoji && !rawTitle.startsWith(emoji)) {
+      return { text: `${emoji} ${rawTitle}`, isFallback: false };
+    }
+    return { text: rawTitle, isFallback: false };
+  }
+
+  const rawExtra = (note.extra || "").trim();
+  let parsedExtra: Record<string, unknown> | null = null;
+  if (rawExtra.startsWith("{") && rawExtra.endsWith("}")) {
+    try {
+      const obj = JSON.parse(rawExtra) as unknown;
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        parsedExtra = obj as Record<string, unknown>;
+      }
+    } catch {
+      parsedExtra = null;
+    }
+  }
+
+  if (parsedExtra) {
+    for (const key of ["title", "msg", "text", "content", "caption"]) {
+      const val = parsedExtra[key];
+      if (typeof val === "string" && val.trim()) {
+        const clean = val.trim();
+        return {
+          text: emoji && !clean.startsWith(emoji) ? `${emoji} ${clean}` : clean,
+          isFallback: false,
+        };
+      }
+    }
+  }
+
+  const extraLower = rawExtra.toLowerCase();
+  if (
+    PHOTO_EMOJI_SET.has(emoji) ||
+    (!extraLower.includes("video") &&
+      (extraLower.includes("photo") ||
+        extraLower.includes("image") ||
+        extraLower.includes("oriurl") ||
+        extraLower.includes("hdurl")))
+  ) {
+    return { text: copy.pinnedPhotoFallback, isFallback: true };
+  }
+  if (VIDEO_EMOJI_SET.has(emoji) || extraLower.includes("video")) {
+    return { text: copy.pinnedVideoFallback, isFallback: true };
+  }
+  if (FILE_EMOJI_SET.has(emoji) || extraLower.includes("file")) {
+    const fileName =
+      typeof parsedExtra?.fileName === "string"
+        ? parsedExtra.fileName.trim()
+        : typeof parsedExtra?.filename === "string"
+          ? parsedExtra.filename.trim()
+          : "";
+    return {
+      text: fileName ? `📎 ${fileName}` : copy.pinnedFileFallback,
+      isFallback: true,
+    };
+  }
+  if (VOICE_EMOJI_SET.has(emoji) || extraLower.includes("voice") || extraLower.includes("audio")) {
+    return { text: copy.pinnedVoiceFallback, isFallback: true };
+  }
+  if (
+    LINK_EMOJI_SET.has(emoji) ||
+    extraLower.includes("href") ||
+    extraLower.includes("http://") ||
+    extraLower.includes("https://")
+  ) {
+    return { text: copy.pinnedLinkFallback, isFallback: true };
+  }
+  return {
+    text: emoji ? `${emoji} ${copy.pinnedMessageFallback}` : copy.pinnedMessageFallback,
+    isFallback: true,
+  };
+}
+
 interface MergedPollRow {
   key: string;
   pollId: number;
@@ -293,9 +417,15 @@ export function GroupBoardPanel({
   const [sectionOpen, setSectionOpen] = useState(true);
   const [subTab, setSubTab] = useState<BoardSubTab>(() => (isGroup ? "notes" : "reminders"));
   const [items, setItems] = useState<BoardTopicItemDto[]>([]);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
+  const [lastId, setLastId] = useState("");
+  const [lastType, setLastType] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   // Create Note state
   const [createNoteOpen, setCreateNoteOpen] = useState(false);
@@ -369,18 +499,23 @@ export function GroupBoardPanel({
     const targetTid = threadId;
     const seq = ++loadSeqRef.current;
     setLoading(true);
+    setLoadingMore(false);
     setError(null);
     try {
       const res = await bridge.boardList({
         threadId: targetTid,
         isGroup: threadKind === "group",
-        boardType: threadKind === "group" ? 1 : 0,
+        boardType: 0,
         page: 1,
       });
       if (!mountedRef.current || seq !== loadSeqRef.current || activeThreadRef.current !== targetTid) {
         return;
       }
       setItems(Array.isArray(res?.items) ? res.items : []);
+      setPage(1);
+      setHasMore(Boolean(res?.has_more));
+      setLastId(typeof res?.last_id === "string" ? res.last_id : "");
+      setLastType(typeof res?.last_type === "number" ? res.last_type : 0);
       setLoaded(true);
     } catch (err) {
       if (!mountedRef.current || seq !== loadSeqRef.current || activeThreadRef.current !== targetTid) {
@@ -394,11 +529,56 @@ export function GroupBoardPanel({
     }
   }, [threadId, threadKind, copy.loadError]);
 
+  const loadMoreBoard = useCallback(async () => {
+    if (!threadId || threadKind === "cloud" || loading || loadingMore || !hasMore) return;
+    const targetTid = threadId;
+    const seq = loadSeqRef.current;
+    const nextPage = page + 1;
+    setLoadingMore(true);
+    setError(null);
+    try {
+      const res = await bridge.boardList({
+        threadId: targetTid,
+        isGroup: threadKind === "group",
+        boardType: 0,
+        page: nextPage,
+        ...(lastId ? { lastId, lastType } : {}),
+      });
+      if (!mountedRef.current || seq !== loadSeqRef.current || activeThreadRef.current !== targetTid) {
+        return;
+      }
+      const incoming = Array.isArray(res?.items) ? res.items : [];
+      setItems((prev) => {
+        const seen = new Set(prev.map((it) => it.id));
+        const extra = incoming.filter((it) => !seen.has(it.id));
+        return extra.length > 0 ? [...prev, ...extra] : prev;
+      });
+      setPage(nextPage);
+      setHasMore(Boolean(res?.has_more) && incoming.length > 0);
+      setLastId(typeof res?.last_id === "string" ? res.last_id : "");
+      setLastType(typeof res?.last_type === "number" ? res.last_type : 0);
+    } catch (err) {
+      if (!mountedRef.current || seq !== loadSeqRef.current || activeThreadRef.current !== targetTid) {
+        return;
+      }
+      setError(cleanErrText(err, copy.loadError));
+    } finally {
+      if (mountedRef.current && seq === loadSeqRef.current && activeThreadRef.current === targetTid) {
+        setLoadingMore(false);
+      }
+    }
+  }, [threadId, threadKind, loading, loadingMore, hasMore, page, lastId, lastType, copy.loadError]);
+
   // Reset & reload whenever thread changes
   useEffect(() => {
     loadSeqRef.current += 1;
     setSubTab(threadKind === "group" ? "notes" : "reminders");
     setItems([]);
+    setPage(1);
+    setHasMore(false);
+    setLastId("");
+    setLastType(0);
+    setLoadingMore(false);
     setLoaded(false);
     setError(null);
     setCreateNoteOpen(false);
@@ -449,26 +629,36 @@ export function GroupBoardPanel({
 
   const notes = useMemo(() => {
     return items
-      .filter((item) => item.kind === "note")
+      .filter((item) => item.kind === "note" || item.kind === "pin")
       .sort((a, b) => {
-        if (a.is_pinned !== b.is_pinned) return a.is_pinned ? -1 : 1;
+        const aPinned = a.is_pinned || a.kind === "pin";
+        const bPinned = b.is_pinned || b.kind === "pin";
+        if (aPinned !== bPinned) return aPinned ? -1 : 1;
         return (b.edit_time || b.create_time || 0) - (a.edit_time || a.create_time || 0);
       });
   }, [items]);
 
   const reminders = useMemo(() => {
-    const now = Date.now();
     return items
       .filter((item) => item.kind === "reminder")
       .sort((a, b) => {
         const ta = normalizeTsMs(a.start_time);
         const tb = normalizeTsMs(b.start_time);
-        const aUpcoming = ta >= now - 60_000;
-        const bUpcoming = tb >= now - 60_000;
+        const aUpcoming = ta >= nowMs - 60_000;
+        const bUpcoming = tb >= nowMs - 60_000;
         if (aUpcoming !== bUpcoming) return aUpcoming ? -1 : 1;
         return aUpcoming ? ta - tb : tb - ta;
       });
-  }, [items]);
+  }, [items, nowMs]);
+
+  useEffect(() => {
+    if (!sectionOpen || reminders.length === 0) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [sectionOpen, reminders.length]);
 
   const mergedPolls = useMemo<MergedPollRow[]>(() => {
     const byId = new Map<number, MergedPollRow>();
@@ -861,6 +1051,11 @@ export function GroupBoardPanel({
               );
             }
 
+            const isRemAuthor = Boolean(
+              cleanMeUid && rem.creator_id && normalizeUid(rem.creator_id) === cleanMeUid,
+            );
+            const canModifyRem = !isGroup || canCreateNote || isRemAuthor;
+
             return (
               <div
                 key={rem.id}
@@ -909,43 +1104,45 @@ export function GroupBoardPanel({
                           color: "var(--accent)",
                         }}
                       >
-                        {formatReminderCountdown(startMs, Date.now(), lang)}
+                        {formatReminderCountdown(startMs, nowMs, lang)}
                       </span>
                     )}
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-0.5">
-                    <button
-                      type="button"
-                      disabled={isLocked}
-                      title={copy.editBtn}
-                      aria-label={copy.editBtn}
-                      onClick={() => {
-                        setConfirmDeleteId(null);
-                        setEditingRemId(rem.id);
-                        setEditRemTitle(rem.title);
-                        setEditRemTimeStr(toDatetimeLocalValue(rem.start_time));
-                        setEditRemRepeat(rem.repeat || 0);
-                      }}
-                      className="hover-menu rounded p-1 transition disabled:opacity-40"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      <Pencil className="h-3 w-3" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isLocked || isDeleting}
-                      title={copy.deleteBtn}
-                      aria-label={copy.deleteBtn}
-                      onClick={() =>
-                        setConfirmDeleteId(isConfirmingDel ? null : rem.id)
-                      }
-                      className="hover-menu rounded p-1 transition disabled:opacity-40"
-                      style={{ color: "var(--danger-text)" }}
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
-                  </div>
+                  {canModifyRem && (
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      <button
+                        type="button"
+                        disabled={isLocked}
+                        title={copy.editBtn}
+                        aria-label={copy.editBtn}
+                        onClick={() => {
+                          setConfirmDeleteId(null);
+                          setEditingRemId(rem.id);
+                          setEditRemTitle(rem.title);
+                          setEditRemTimeStr(toDatetimeLocalValue(rem.start_time));
+                          setEditRemRepeat(rem.repeat || 0);
+                        }}
+                        className="hover-menu rounded p-1 transition disabled:opacity-40"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isLocked || isDeleting}
+                        title={copy.deleteBtn}
+                        aria-label={copy.deleteBtn}
+                        onClick={() =>
+                          setConfirmDeleteId(isConfirmingDel ? null : rem.id)
+                        }
+                        className="hover-menu rounded p-1 transition disabled:opacity-40"
+                        style={{ color: "var(--danger-text)" }}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {isConfirmingDel && (
@@ -1469,6 +1666,16 @@ export function GroupBoardPanel({
                           );
                         }
 
+                        const isPinItem = note.kind === "pin";
+                        const displayNote = formatBoardNoteDisplay(note, copy);
+                        const isNoteAuthor = Boolean(
+                          cleanMeUid &&
+                            note.creator_id &&
+                            normalizeUid(note.creator_id) === cleanMeUid,
+                        );
+                        const canModifyNote = canCreateNote || isNoteAuthor;
+                        const isEditableNote = !isPinItem && Boolean((note.title || "").trim());
+
                         return (
                           <div
                             key={note.id}
@@ -1481,7 +1688,7 @@ export function GroupBoardPanel({
                           >
                             <div className="flex items-start justify-between gap-2">
                               <div className="min-w-0 flex-1">
-                                {note.is_pinned && (
+                                {(isPinItem || note.is_pinned) && (
                                   <span
                                     className="mb-1 inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
                                     style={{
@@ -1490,11 +1697,20 @@ export function GroupBoardPanel({
                                     }}
                                   >
                                     <Pin className="h-2.5 w-2.5" />
-                                    <span>{copy.pinnedBadge}</span>
+                                    <span>{isPinItem ? copy.pinItemBadge : copy.pinnedBadge}</span>
                                   </span>
                                 )}
-                                <p className="whitespace-pre-wrap break-words text-[12px] leading-relaxed">
-                                  {note.title}
+                                <p
+                                  className={`whitespace-pre-wrap break-words text-[12px] leading-relaxed ${
+                                    displayNote.isFallback ? "italic" : ""
+                                  }`}
+                                  style={
+                                    displayNote.isFallback
+                                      ? { color: "var(--text-secondary)" }
+                                      : undefined
+                                  }
+                                >
+                                  {displayNote.text}
                                 </p>
                                 {(creatorName || noteTs > 0) && (
                                   <div
@@ -1516,37 +1732,42 @@ export function GroupBoardPanel({
                                 )}
                               </div>
 
-                              <div className="flex shrink-0 items-center gap-0.5">
-                                <button
-                                  type="button"
-                                  disabled={isLocked}
-                                  title={copy.editBtn}
-                                  aria-label={copy.editBtn}
-                                  onClick={() => {
-                                    setConfirmDeleteId(null);
-                                    setEditingNoteId(note.id);
-                                    setEditNoteTitle(note.title);
-                                    setEditNotePin(note.is_pinned);
-                                  }}
-                                  className="hover-menu rounded p-1 transition disabled:opacity-40"
-                                  style={{ color: "var(--text-secondary)" }}
-                                >
-                                  <Pencil className="h-3 w-3" />
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isLocked || isDeleting}
-                                  title={copy.deleteBtn}
-                                  aria-label={copy.deleteBtn}
-                                  onClick={() =>
-                                    setConfirmDeleteId(isConfirmingDel ? null : note.id)
-                                  }
-                                  className="hover-menu rounded p-1 transition disabled:opacity-40"
-                                  style={{ color: "var(--danger-text)" }}
-                                >
-                                  <Trash2 className="h-3 w-3" />
-                                </button>
-                              </div>
+                              {canModifyNote && (
+                                <div className="flex shrink-0 items-center gap-0.5">
+                                  <button
+                                    type="button"
+                                    disabled={isLocked || !isEditableNote}
+                                    title={
+                                      isEditableNote ? copy.editBtn : copy.cannotEditPinnedMedia
+                                    }
+                                    aria-label={copy.editBtn}
+                                    onClick={() => {
+                                      if (!isEditableNote) return;
+                                      setConfirmDeleteId(null);
+                                      setEditingNoteId(note.id);
+                                      setEditNoteTitle(note.title);
+                                      setEditNotePin(note.is_pinned);
+                                    }}
+                                    className="hover-menu rounded p-1 transition disabled:opacity-40"
+                                    style={{ color: "var(--text-secondary)" }}
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isLocked || isDeleting}
+                                    title={copy.deleteBtn}
+                                    aria-label={copy.deleteBtn}
+                                    onClick={() =>
+                                      setConfirmDeleteId(isConfirmingDel ? null : note.id)
+                                    }
+                                    className="hover-menu rounded p-1 transition disabled:opacity-40"
+                                    style={{ color: "var(--danger-text)" }}
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              )}
                             </div>
 
                             {isConfirmingDel && (
@@ -1677,6 +1898,24 @@ export function GroupBoardPanel({
           ) : (
             /* 1-1 Direct Chat Reminders */
             renderReminderList()
+          )}
+
+          {loaded && hasMore && (
+            <button
+              type="button"
+              data-testid="board-load-more-btn"
+              disabled={loading || loadingMore}
+              onClick={() => void loadMoreBoard()}
+              className="hover-menu flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition disabled:opacity-50"
+              style={{
+                background: "var(--bg-sidebar)",
+                border: "1px solid var(--border-subtle)",
+                color: "var(--accent)",
+              }}
+            >
+              {loadingMore && <Loader2 className="h-3 w-3 animate-spin" />}
+              <span>{copy.loadMoreBtn}</span>
+            </button>
           )}
         </div>
       )}

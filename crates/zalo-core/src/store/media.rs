@@ -2010,11 +2010,26 @@ impl MessageStore {
             }
         }
 
-        let has_more = items.len() > limit || scanned_rows >= sql_scan_limit;
-        if items.len() > limit {
+        let hit_item_limit = items.len() > limit;
+        let hit_scan_cap = scanned_rows >= sql_scan_limit;
+        let has_more = hit_item_limit || hit_scan_cap;
+        if hit_item_limit {
             items.truncate(limit);
         }
-        let (next_before_ts, next_before_msg_id) = if let Some(last) = items.last() {
+        // When we broke early after filling `limit + 1` matches, resume right after `items.last()`.
+        // When we exhausted `sql_scan_limit` rows without filling `limit + 1` matches, EVERY match
+        // down to `last_scanned_cursor` has already been returned, so advance the cursor to
+        // `last_scanned_cursor` instead of `items.last()` to avoid re-scanning rejected rows!
+        let (next_before_ts, next_before_msg_id) = if hit_item_limit {
+            items
+                .last()
+                .map(|last| (Some(last.ts), Some(last.msg_id.clone())))
+                .unwrap_or((None, None))
+        } else if hit_scan_cap {
+            last_scanned_cursor
+                .map(|(ts, mid)| (Some(ts), Some(mid)))
+                .unwrap_or((None, None))
+        } else if let Some(last) = items.last() {
             (Some(last.ts), Some(last.msg_id.clone()))
         } else if let Some((ts, mid)) = last_scanned_cursor {
             (Some(ts), Some(mid))

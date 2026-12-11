@@ -107,7 +107,25 @@ export function MiniAppSidePanel({
   onPermissionRequired,
   onRpcError,
 }: MiniAppSidePanelProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const permCopy =
+    lang === "en"
+      ? {
+          stateAsk: "Ask",
+          scopeGlobal: "Global",
+          scopeThread: "This chat",
+        }
+      : lang === "ko"
+        ? {
+            stateAsk: "사용 시 묻기",
+            scopeGlobal: "전체",
+            scopeThread: "이 대화",
+          }
+        : {
+            stateAsk: "Hỏi khi dùng",
+            scopeGlobal: "Toàn cục",
+            scopeThread: "Hội thoại này",
+          };
   const [panelWidth, setPanelWidth] = useState<number>(() => loadSavedSidePanelWidth());
   const [resizing, setResizing] = useState(false);
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
@@ -193,9 +211,16 @@ export function MiniAppSidePanel({
     );
   };
 
-  const resolvePermDecision = (perm: string): MiniAppPermissionDecision => {
-    if (!isSensitiveMiniAppPermission(perm)) return "allow";
+  const resolvePermState = (
+    perm: string,
+  ): { decision: MiniAppPermissionDecision; scope: "thread" | "global" } => {
+    if (!isSensitiveMiniAppPermission(perm)) {
+      return { decision: "allow", scope: "global" };
+    }
     const exact = findExactThreadPerm(perm);
+    if (exact) {
+      return { decision: exact.decision, scope: "thread" };
+    }
     const target = perm.trim().toLowerCase();
     const appId = session?.app_id ?? "";
     const global = permissions.find(
@@ -204,16 +229,15 @@ export function MiniAppSidePanel({
         p.permission.trim().toLowerCase() === target &&
         p.thread_id.trim() === "",
     );
-    return exact?.decision ?? global?.decision ?? "prompt";
+    return { decision: global?.decision ?? "prompt", scope: "global" };
   };
 
   const handleTogglePermission = async (perm: string) => {
     if (!session || savingPerm) return;
-    const current = resolvePermDecision(perm);
+    const { decision: current, scope } = resolvePermState(perm);
     const next: MiniAppPermissionDecision = current === "allow" ? "deny" : "allow";
-    const hasPerThreadOverride = Boolean(findExactThreadPerm(perm));
     const scopeThreadId =
-      hasPerThreadOverride && activeThread?.threadId?.trim()
+      scope === "thread" && activeThread?.threadId?.trim()
         ? activeThread.threadId.trim()
         : null;
     setSavingPerm(perm);
@@ -254,10 +278,8 @@ export function MiniAppSidePanel({
           onPointerMove={handleResizePointerMove}
           onPointerUp={handleResizePointerUp}
           onPointerCancel={handleResizePointerUp}
-          className="absolute inset-y-0 left-0 z-20 w-1.5 cursor-col-resize transition hover:bg-amber-400/40"
-          style={{
-            background: resizing ? "var(--accent)" : "transparent",
-          }}
+          className="absolute inset-y-0 left-0 z-20 w-1.5 cursor-col-resize transition hover:bg-[var(--accent-soft)]"
+          style={resizing ? { background: "var(--accent)" } : undefined}
         />
       )}
 
@@ -443,7 +465,8 @@ export function MiniAppSidePanel({
                     {activeManifest.networkAllowlist.map((d) => (
                       <span
                         key={d}
-                        className="inline-flex items-center gap-1 rounded bg-black/20 px-1.5 py-0.5 font-mono text-[10px]"
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px]"
+                        style={{ background: "var(--bg-hover)" }}
                       >
                         <Globe className="h-2.5 w-2.5" />
                         {d}
@@ -457,9 +480,29 @@ export function MiniAppSidePanel({
                 {[...categorizedPerms.network, ...categorizedPerms.sensitive, ...categorizedPerms.basic].map(
                   (perm) => {
                     const meta = getMiniAppPermissionMeta(perm, t);
-                    const decision = resolvePermDecision(perm);
+                    const { decision, scope } = resolvePermState(perm);
                     const isSensitive = meta.category !== "basic";
                     const allowed = decision === "allow";
+                    const denied = decision === "deny";
+                    const stateLabel = allowed
+                      ? t("miniAppPermStateAllowed")
+                      : denied
+                        ? t("miniAppPermStateBlocked")
+                        : permCopy.stateAsk;
+                    const stateStyle = allowed
+                      ? {
+                          background: "rgba(34, 197, 94, 0.16)",
+                          color: "var(--status-success-text)",
+                        }
+                      : denied
+                        ? {
+                            background: "var(--danger-bg)",
+                            color: "var(--danger-text)",
+                          }
+                        : {
+                            background: "rgba(245, 158, 11, 0.15)",
+                            color: "var(--status-warn-text)",
+                          };
                     return (
                       <div
                         key={perm}
@@ -470,7 +513,27 @@ export function MiniAppSidePanel({
                         }}
                       >
                         <div className="min-w-0">
-                          <div className="truncate font-semibold">{meta.label}</div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate font-semibold">{meta.label}</span>
+                            {isSensitive && (
+                              <span
+                                className="shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] font-semibold"
+                                style={
+                                  scope === "thread"
+                                    ? {
+                                        background: "var(--accent-soft)",
+                                        color: "var(--accent)",
+                                      }
+                                    : {
+                                        background: "var(--chip-bg)",
+                                        color: "var(--text-secondary)",
+                                      }
+                                }
+                              >
+                                {scope === "thread" ? permCopy.scopeThread : permCopy.scopeGlobal}
+                              </span>
+                            )}
+                          </div>
                           <div
                             className="truncate text-[10.5px]"
                             style={{ color: "var(--text-secondary)" }}
@@ -484,19 +547,9 @@ export function MiniAppSidePanel({
                             disabled={savingPerm === perm}
                             onClick={() => void handleTogglePermission(perm)}
                             className="shrink-0 rounded-lg px-2 py-1 text-[10.5px] font-semibold transition disabled:opacity-50"
-                            style={
-                              allowed
-                                ? {
-                                    background: "rgba(34, 197, 94, 0.16)",
-                                    color: "var(--status-success-text)",
-                                  }
-                                : {
-                                    background: "var(--danger-bg)",
-                                    color: "var(--danger-text)",
-                                  }
-                            }
+                            style={stateStyle}
                           >
-                            {allowed ? t("miniAppPermStateAllowed") : t("miniAppPermStateBlocked")}
+                            {stateLabel}
                           </button>
                         ) : (
                           <span

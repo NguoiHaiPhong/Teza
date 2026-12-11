@@ -257,6 +257,7 @@ const THREAD_NOTES_JS: &str = r#"(function () {
   var drainingForwards = false;
   var memoSaveTimer = null;
   var memoDirty = false;
+  var pendingFlushPromise = Promise.resolve();
 
   var el = {
     threadLabel: document.getElementById('threadLabel'),
@@ -325,30 +326,44 @@ const THREAD_NOTES_JS: &str = r#"(function () {
   async function saveMemo(showToast) {
     clearPendingMemoSave();
     if (!state.booted) {
-      return;
+      return false;
     }
     if (isThreadScopeBlocked()) {
       if (showToast) {
         await Teza.ui.toast('Hãy chọn một hội thoại hoặc chuyển sang tab Ghi chú chung', 'warn');
       }
-      return;
+      return false;
     }
     var targetPerThread = state.perThread;
     var targetThreadId = activeThreadIdOf(state.activeThread);
     var textToSave = el.memoInput.value;
-    state.memo = textToSave;
-    memoDirty = false;
     var saveOpts = targetPerThread
       ? (targetThreadId ? { perThread: true, threadId: targetThreadId } : { perThread: true })
       : { perThread: false };
-    await Teza.local.set('memo', textToSave, saveOpts);
+    try {
+      await Teza.local.set('memo', textToSave, saveOpts);
+    } catch (err) {
+      if (state.perThread === targetPerThread && activeThreadIdOf(state.activeThread) === targetThreadId) {
+        memoDirty = true;
+        el.memoStatus.textContent = 'Lỗi lưu ghi chú';
+      }
+      try {
+        await Teza.ui.toast(
+          'Không lưu được ghi chú: ' + (err && err.message ? err.message : String(err)),
+          'error'
+        );
+      } catch (_) {}
+      return false;
+    }
     if (state.perThread === targetPerThread && activeThreadIdOf(state.activeThread) === targetThreadId) {
+      state.memo = textToSave;
       memoDirty = el.memoInput.value !== textToSave;
       el.memoStatus.textContent = memoDirty ? 'Chưa lưu...' : 'Đã lưu';
     }
     if (showToast) {
       await Teza.ui.toast('Đã lưu ghi chú', 'success');
     }
+    return true;
   }
 
   function updateHeader() {
@@ -423,9 +438,30 @@ const THREAD_NOTES_JS: &str = r#"(function () {
           cb.checked = Boolean(task.done);
           return;
         }
+        var seqAtStart = state.scopeSeq;
+        var prevTasks = state.tasks.map(function (x) { return Object.assign({}, x); });
+        var prevDone = Boolean(task.done);
         task.done = cb.checked;
-        await saveTasks();
-        renderTasks();
+        var saved = false;
+        try {
+          saved = await saveTasks();
+        } catch (err) {
+          saved = false;
+          try {
+            await Teza.ui.toast(
+              'Không lưu được trạng thái đầu việc: ' + (err && err.message ? err.message : String(err)),
+              'error'
+            );
+          } catch (_) {}
+        }
+        if (!saved && seqAtStart === state.scopeSeq) {
+          state.tasks = prevTasks;
+          task.done = prevDone;
+          el.memoStatus.textContent = 'Lỗi lưu đầu việc';
+        }
+        if (seqAtStart === state.scopeSeq) {
+          renderTasks();
+        }
       });
 
       var body = document.createElement('div');
@@ -464,9 +500,28 @@ const THREAD_NOTES_JS: &str = r#"(function () {
       delBtn.textContent = 'Xóa';
       delBtn.addEventListener('click', async function () {
         if (!state.booted) return;
+        var seqAtStart = state.scopeSeq;
+        var prevTasks = state.tasks.slice();
         state.tasks = state.tasks.filter(function (x) { return x.id !== task.id; });
-        await saveTasks();
-        renderTasks();
+        var saved = false;
+        try {
+          saved = await saveTasks();
+        } catch (err) {
+          saved = false;
+          try {
+            await Teza.ui.toast(
+              'Không xóa được đầu việc: ' + (err && err.message ? err.message : String(err)),
+              'error'
+            );
+          } catch (_) {}
+        }
+        if (!saved && seqAtStart === state.scopeSeq) {
+          state.tasks = prevTasks;
+          el.memoStatus.textContent = 'Lỗi lưu đầu việc';
+        }
+        if (seqAtStart === state.scopeSeq) {
+          renderTasks();
+        }
       });
 
       top.appendChild(cb);
@@ -509,12 +564,19 @@ const THREAD_NOTES_JS: &str = r#"(function () {
     var saved = false;
     try {
       saved = await saveTasks();
-    } catch (_) {
+    } catch (err) {
       saved = false;
+      try {
+        await Teza.ui.toast(
+          'Không lưu được đầu việc: ' + (err && err.message ? err.message : String(err)),
+          'error'
+        );
+      } catch (_) {}
     }
     if (!saved) {
       if (seqAtStart === state.scopeSeq) {
         state.tasks = state.tasks.filter(function (x) { return x.id !== newTask.id; });
+        el.memoStatus.textContent = 'Lỗi lưu đầu việc';
       }
       return false;
     }
@@ -524,6 +586,43 @@ const THREAD_NOTES_JS: &str = r#"(function () {
     return true;
   }
 
+  function extractForwardedTaskText(msg) {
+    if (!msg || typeof msg !== 'object') return '';
+    var text = String(msg.text || '').trim();
+    if (text) return text;
+    var rawAtt = String(msg.attachmentName || msg.attachment_name || '').trim();
+    var mType = String(msg.msgType || msg.msg_type || '').trim().toLowerCase();
+    if (rawAtt.indexOf('sticker:') === 0 || mType.indexOf('sticker') !== -1) {
+      return '[Nhãn dán]';
+    }
+    var cleanAtt = rawAtt && rawAtt.indexOf('teza-') !== 0 ? rawAtt : '';
+    if (mType.indexOf('photo') !== -1 || mType.indexOf('image') !== -1) {
+      return cleanAtt ? '[Hình ảnh] ' + cleanAtt : '[Hình ảnh]';
+    }
+    if (mType.indexOf('video') !== -1) {
+      return cleanAtt ? '[Video] ' + cleanAtt : '[Video]';
+    }
+    if (mType.indexOf('voice') !== -1 || mType.indexOf('audio') !== -1) {
+      return '[Tin nhắn thoại]';
+    }
+    if (mType.indexOf('gif') !== -1) {
+      return '[GIF]';
+    }
+    if (mType.indexOf('file') !== -1 || cleanAtt) {
+      return cleanAtt ? '[Tệp] ' + cleanAtt : '[Tệp đính kèm]';
+    }
+    if (mType.indexOf('link') !== -1) {
+      return '[Liên kết]';
+    }
+    if (mType.indexOf('card') !== -1 || mType.indexOf('contact') !== -1) {
+      return '[Danh thiếp]';
+    }
+    if (mType.indexOf('location') !== -1) {
+      return '[Vị trí]';
+    }
+    return '';
+  }
+
   async function drainPendingForwards(expectedSeq) {
     if (drainingForwards) return;
     drainingForwards = true;
@@ -531,9 +630,10 @@ const THREAD_NOTES_JS: &str = r#"(function () {
       while (state.pendingForwards.length > 0) {
         if (!state.booted || expectedSeq !== state.scopeSeq) break;
         var msg = state.pendingForwards.shift();
-        if (!msg || !msg.text) continue;
-        var sender = msg.senderName || 'Tin nhắn';
-        var ok = await addTask(msg.text, '', 'high', sender);
+        var taskText = extractForwardedTaskText(msg);
+        if (!taskText) continue;
+        var sender = (msg && (msg.senderName || msg.sender_name)) || 'Tin nhắn';
+        var ok = await addTask(taskText, '', 'high', sender);
         if (ok) {
           await Teza.ui.toast('Đã tạo đầu việc từ tin nhắn của ' + sender, 'success');
         }
@@ -574,6 +674,10 @@ const THREAD_NOTES_JS: &str = r#"(function () {
       renderTasks();
       return;
     }
+    try {
+      await pendingFlushPromise;
+    } catch (_) {}
+    if (mySeq !== state.scopeSeq) return;
     var opts = storageOpts();
     try {
       var storedTasks = await Teza.local.get('tasks', opts);
@@ -636,6 +740,7 @@ const THREAD_NOTES_JS: &str = r#"(function () {
   });
 
   el.taskInput.addEventListener('keydown', function (ev) {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === 'Enter') {
       ev.preventDefault();
       el.addTaskBtn.click();
@@ -655,17 +760,25 @@ const THREAD_NOTES_JS: &str = r#"(function () {
       memoSaveTimer = setTimeout(function () {
         memoSaveTimer = null;
         if (memoDirty && state.booted) {
-          saveMemo(false);
+          saveMemo(false).catch(function () {
+            el.memoStatus.textContent = 'Lỗi lưu ghi chú';
+          });
         }
       }, 500);
     }
   });
   el.memoInput.addEventListener('blur', function () {
     if (state.booted && memoDirty && !isThreadScopeBlocked()) {
-      saveMemo(false);
+      saveMemo(false).catch(function () {
+        el.memoStatus.textContent = 'Lỗi lưu ghi chú';
+      });
     }
   });
-  el.saveMemoBtn.addEventListener('click', function () { saveMemo(true); });
+  el.saveMemoBtn.addEventListener('click', function () {
+    saveMemo(true).catch(function () {
+      el.memoStatus.textContent = 'Lỗi lưu ghi chú';
+    });
+  });
 
   el.insertMemoBtn.addEventListener('click', async function () {
     var txt = el.memoInput.value.trim();
@@ -699,8 +812,13 @@ const THREAD_NOTES_JS: &str = r#"(function () {
       clearPendingMemoSave();
       if (state.booted && memoDirty && prevThreadId && prevThreadId !== nextThreadId) {
         var pendingText = el.memoInput.value;
+        var flushThreadId = prevThreadId;
         memoDirty = false;
-        Teza.local.set('memo', pendingText, { perThread: true, threadId: prevThreadId }).catch(function () {});
+        pendingFlushPromise = pendingFlushPromise.then(function () {
+          return Teza.local
+            .set('memo', pendingText, { perThread: true, threadId: flushThreadId })
+            .catch(function () {});
+        });
       }
       if (prevThreadId && prevThreadId !== nextThreadId) {
         state.pendingForwards = [];
@@ -718,13 +836,14 @@ const THREAD_NOTES_JS: &str = r#"(function () {
   });
 
   Teza.messages.onForwarded(async function (msg) {
-    if (!msg || !msg.text) return;
+    var taskText = extractForwardedTaskText(msg);
+    if (!taskText) return;
     if (!state.booted) {
       state.pendingForwards.push(msg);
       return;
     }
-    var sender = msg.senderName || 'Tin nhắn';
-    var ok = await addTask(msg.text, '', 'high', sender);
+    var sender = (msg && (msg.senderName || msg.sender_name)) || 'Tin nhắn';
+    var ok = await addTask(taskText, '', 'high', sender);
     if (ok) {
       await Teza.ui.toast('Đã tạo đầu việc từ tin nhắn của ' + sender, 'success');
     }
@@ -5067,11 +5186,7 @@ html, body {
   padding: 1px 6px;
   border-radius: 999px;
   background: rgba(217, 119, 6, 0.16);
-  color: #d97706;
-}
-
-[data-color-mode="dark"] .bb-lock-badge {
-  color: #fcd34d;
+  color: var(--status-warn-text, #fbbf24);
 }
 
 .bb-topbar-actions {
@@ -5091,7 +5206,7 @@ html, body {
   border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
-  color: var(--text-secondary, #64748b);
+  color: var(--text-secondary, #9c9ca8);
   font-size: 14px;
   font-weight: 700;
   line-height: 1;
@@ -5125,7 +5240,7 @@ html, body {
   font-size: 12px;
   font-weight: 600;
   background: transparent;
-  color: var(--text-secondary, #64748b);
+  color: var(--text-secondary, #9c9ca8);
   cursor: pointer;
   white-space: nowrap;
   overflow: hidden;
@@ -5138,15 +5253,17 @@ html, body {
 }
 
 .bb-mode-btn.is-active {
-  background: var(--bg-surface, #ffffff);
-  color: var(--text-primary, #0f172a);
+  background: var(--bg-surface, var(--bg-elevated, #1d1a15));
+  color: var(--text-primary, #e2dacd);
   border-color: var(--border-subtle, rgba(127, 127, 127, 0.22));
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.14);
 }
 
-[data-color-mode="dark"] .bb-mode-btn.is-active {
-  background: var(--bg-surface, rgba(30, 41, 59, 0.95));
-  color: var(--text-primary, #f8fafc);
+[data-color-mode="light"] .bb-mode-btn.is-active,
+[data-theme="light"] .bb-mode-btn.is-active {
+  background: var(--bg-surface, #ffffff);
+  color: var(--text-primary, #26211b);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
 .bb-mode-btn.is-locked {
@@ -5159,29 +5276,21 @@ html, body {
   padding: 4px 8px;
   border-radius: 7px;
   background: rgba(37, 99, 235, 0.08);
-  color: var(--text-secondary, #475569);
+  color: var(--text-secondary, #9c9ca8);
   border: 1px solid rgba(37, 99, 235, 0.16);
   flex-shrink: 0;
 }
 
 .bb-mode-notice.is-group-zalo {
-  background: rgba(217, 119, 6, 0.1);
+  background: rgba(217, 119, 6, 0.12);
   border-color: rgba(217, 119, 6, 0.24);
-  color: #b45309;
-}
-
-[data-color-mode="dark"] .bb-mode-notice.is-group-zalo {
-  color: #fcd34d;
+  color: var(--status-warn-text, #fbbf24);
 }
 
 .bb-mode-notice.is-group-quiet {
-  background: rgba(22, 163, 74, 0.1);
+  background: rgba(22, 163, 74, 0.12);
   border-color: rgba(22, 163, 74, 0.24);
-  color: #15803d;
-}
-
-[data-color-mode="dark"] .bb-mode-notice.is-group-quiet {
-  color: #86efac;
+  color: var(--status-success-text, #4ade80);
 }
 
 .bb-compose-hint {
@@ -5190,16 +5299,12 @@ html, body {
   padding: 5px 8px;
   border-radius: 7px;
   background: var(--bg-input, rgba(127, 127, 127, 0.09));
-  color: var(--text-secondary, #475569);
+  color: var(--text-secondary, #9c9ca8);
 }
 
 .bb-compose-hint.is-warn {
   background: rgba(217, 119, 6, 0.12);
-  color: #b45309;
-}
-
-[data-color-mode="dark"] .bb-compose-hint.is-warn {
-  color: #fcd34d;
+  color: var(--status-warn-text, #fbbf24);
 }
 
 .bb-drawer {
@@ -5473,18 +5578,17 @@ html, body {
   line-height: 1.6;
 }
 
-.bb-tag-notice { background: rgba(37, 99, 235, 0.13); color: #2563eb; }
-.bb-tag-important { background: rgba(220, 38, 38, 0.14); color: #dc2626; }
-.bb-tag-policy { background: rgba(124, 58, 237, 0.14); color: #7c3aed; }
-.bb-tag-doc { background: rgba(13, 148, 136, 0.14); color: #0d9488; }
-.bb-tag-plan { background: rgba(22, 163, 74, 0.14); color: #16a34a; }
-.bb-tag-due { background: rgba(100, 116, 139, 0.14); color: var(--text-secondary, #64748b); }
+.bb-tag-notice { background: rgba(37, 99, 235, 0.14); color: var(--status-info-text, #60a5fa); }
+.bb-tag-important { background: rgba(220, 38, 38, 0.16); color: var(--danger-text, #f87171); }
+.bb-tag-policy { background: rgba(124, 58, 237, 0.16); color: #c4b5fd; }
+.bb-tag-doc { background: rgba(13, 148, 136, 0.16); color: #5eead4; }
+.bb-tag-plan { background: rgba(22, 163, 74, 0.15); color: var(--status-success-text, #4ade80); }
+.bb-tag-due { background: rgba(100, 116, 139, 0.16); color: var(--text-secondary, #9c9ca8); }
 
-[data-color-mode="dark"] .bb-tag-notice { color: #93c5fd; }
-[data-color-mode="dark"] .bb-tag-important { color: #fca5a5; }
-[data-color-mode="dark"] .bb-tag-policy { color: #c4b5fd; }
-[data-color-mode="dark"] .bb-tag-doc { color: #5eead4; }
-[data-color-mode="dark"] .bb-tag-plan { color: #86efac; }
+[data-color-mode="light"] .bb-tag-policy,
+[data-theme="light"] .bb-tag-policy { color: #7c3aed; }
+[data-color-mode="light"] .bb-tag-doc,
+[data-theme="light"] .bb-tag-doc { color: #0d9488; }
 
 .bb-post-title {
   margin: 0;
@@ -5534,12 +5638,8 @@ html, body {
 }
 
 .bb-star-mark {
-  color: #d97706;
+  color: var(--status-warn-text, #fbbf24);
   font-weight: 700;
-}
-
-[data-color-mode="dark"] .bb-star-mark {
-  color: #fcd34d;
 }
 
 .bb-post-comments-bar {
@@ -5707,7 +5807,7 @@ html, body {
 
 .bb-comment-del:hover {
   opacity: 1;
-  color: #dc2626;
+  color: var(--danger-text, #f87171);
 }
 
 .bb-comment-text {
@@ -5797,11 +5897,7 @@ html, body {
 }
 
 .bb-menu-item.is-danger {
-  color: #dc2626;
-}
-
-[data-color-mode="dark"] .bb-menu-item.is-danger {
-  color: #f87171;
+  color: var(--danger-text, #f87171);
 }
 
 .bb-menu-sep {
@@ -6810,6 +6906,43 @@ const BULLETIN_BOARD_JS: &str = r#"
     return false;
   }
 
+  function extractMessageDisplayText(msg) {
+    if (!msg || typeof msg !== 'object') return '';
+    var raw = String(msg.text || '').trim();
+    if (raw) return raw;
+    var rawAtt = String(msg.attachmentName || msg.attachment_name || '').trim();
+    var mType = String(msg.msgType || msg.msg_type || '').trim().toLowerCase();
+    if (rawAtt.indexOf('sticker:') === 0 || mType.indexOf('sticker') !== -1) {
+      return '[Nhãn dán]';
+    }
+    var cleanAtt = rawAtt && rawAtt.indexOf('teza-') !== 0 ? rawAtt : '';
+    if (mType.indexOf('photo') !== -1 || mType.indexOf('image') !== -1) {
+      return cleanAtt ? '[Hình ảnh] ' + cleanAtt : '[Hình ảnh]';
+    }
+    if (mType.indexOf('video') !== -1) {
+      return cleanAtt ? '[Video] ' + cleanAtt : '[Video]';
+    }
+    if (mType.indexOf('voice') !== -1 || mType.indexOf('audio') !== -1) {
+      return '[Tin nhắn thoại]';
+    }
+    if (mType.indexOf('gif') !== -1) {
+      return '[GIF]';
+    }
+    if (mType.indexOf('file') !== -1 || cleanAtt) {
+      return cleanAtt ? '[Tệp] ' + cleanAtt : '[Tệp đính kèm]';
+    }
+    if (mType.indexOf('link') !== -1) {
+      return '[Liên kết]';
+    }
+    if (mType.indexOf('card') !== -1 || mType.indexOf('contact') !== -1) {
+      return '[Danh thiếp]';
+    }
+    if (mType.indexOf('location') !== -1) {
+      return '[Vị trí]';
+    }
+    return '';
+  }
+
   async function pinMessageToBoard(msg, categoryOverride, targetModeOverride) {
     if (!state.booted) return false;
     var targetMode = targetModeOverride === 'group' || targetModeOverride === 'personal'
@@ -6823,10 +6956,10 @@ const BULLETIN_BOARD_JS: &str = r#"
       await Teza.ui.toast('Hãy chọn một cuộc hội thoại trước khi ghim tin nhắn.', 'warn');
       return false;
     }
-    var text = String((msg && msg.text) || '').trim();
+    var text = extractMessageDisplayText(msg);
     var msgId = String((msg && (msg.msgId || msg.msg_id)) || '').trim();
     if (!text) {
-      await Teza.ui.toast('Tin nhắn không có nội dung văn bản để đưa lên bảng tin.', 'warn');
+      await Teza.ui.toast('Tin nhắn không có nội dung để đưa lên bảng tin.', 'warn');
       return false;
     }
     if (text.indexOf('[TezaApp|v1|') !== -1 || text.indexOf('[TezaApp-Approve|') !== -1) {
@@ -6952,7 +7085,7 @@ const BULLETIN_BOARD_JS: &str = r#"
     clearNode(el.recentMsgList);
     var q = foldVi(state.recentQuery);
     var filtered = state.recentMessages.filter(function (m) {
-      var txt = String((m && m.text) || '').trim();
+      var txt = extractMessageDisplayText(m);
       if (!txt) return false;
       if (txt.indexOf('[TezaApp|v1|') !== -1 || txt.indexOf('[TezaApp-Approve|') !== -1) return false;
       if (!q) return true;
@@ -6974,7 +7107,7 @@ const BULLETIN_BOARD_JS: &str = r#"
       (function (msg) {
         var msgId = String(msg.msgId || msg.msg_id || '');
         var sender = String(msg.senderName || msg.sender_name || 'Thành viên');
-        var text = String(msg.text || '').trim();
+        var text = extractMessageDisplayText(msg);
         var already = hasPinnedMessageId(msgId);
 
         var row = document.createElement('div');
@@ -8049,9 +8182,24 @@ mod tests {
         assert!(bb_js.contains("pendingForwards"));
         assert!(bb_js.contains("state.scopeSeq"));
         assert!(bb_js.contains("if (!state.booted) return false;"));
+        assert!(bb_js.contains("extractMessageDisplayText("));
 
-        // Thread Notes must queue cold-start forwards until existing tasks finish loading
-        // and isolate async scope loads via scopeSeq so switching threads cannot overwrite data.
+        let bb_css = std::str::from_utf8(
+            get_builtin_asset(BUILTIN_ID_BULLETIN_BOARD, "style.css").unwrap(),
+        )
+        .unwrap();
+        assert!(bb_css.contains("var(--danger-text"));
+        assert!(bb_css.contains("var(--status-warn-text"));
+        assert!(bb_css.contains("var(--status-info-text"));
+        assert!(bb_css.contains("var(--status-success-text"));
+        assert!(!bb_css.contains("color: #dc2626;"));
+        assert!(!bb_css.contains("color: #2563eb;"));
+        assert!(!bb_css.contains("color: #b45309;"));
+        assert!(!bb_css.contains("color: #d97706;"));
+
+        // Thread Notes must queue cold-start forwards until existing tasks finish loading,
+        // isolate async scope loads via scopeSeq, serialize prev-thread flush before reading,
+        // guard Enter against IME composition, and synthesize attachment-only forwards.
         let tn_js = std::str::from_utf8(
             get_builtin_asset(BUILTIN_ID_THREAD_NOTES, "app.js").unwrap(),
         )
@@ -8061,5 +8209,8 @@ mod tests {
         assert!(tn_js.contains("state.pendingForwards"));
         assert!(tn_js.contains("state.loadingPromise"));
         assert!(tn_js.contains("drainPendingForwards("));
+        assert!(tn_js.contains("ev.isComposing"));
+        assert!(tn_js.contains("pendingFlushPromise"));
+        assert!(tn_js.contains("extractForwardedTaskText("));
     }
 }

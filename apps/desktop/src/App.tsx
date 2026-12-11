@@ -790,21 +790,25 @@ export default function App() {
   const [aliasEditing, setAliasEditing] = useState(false);
   const [aliasDraft, setAliasDraft] = useState("");
   const [aliasSaving, setAliasSaving] = useState(false);
-  const [serverMediaStore, setServerMediaStore] = useState<{
-    threadId: string;
-    tab: "media" | "files" | "links";
-    items: MediaStoreItemDto[];
-    hasMore: boolean;
-    lastId: string | null;
-    loading: boolean;
-  }>({
-    threadId: "",
-    tab: "media",
-    items: [],
-    hasMore: false,
-    lastId: null,
-    loading: false,
-  });
+  const [serverMediaStoreCache, setServerMediaStoreCache] = useState<
+    Record<
+      string,
+      Partial<
+        Record<
+          "media" | "files" | "links",
+          {
+            items: MediaStoreItemDto[];
+            hasMore: boolean;
+            lastId: string | null;
+            loading: boolean;
+            fetched: boolean;
+          }
+        >
+      >
+    >
+  >({});
+  const serverMediaStoreCacheRef = useRef(serverMediaStoreCache);
+  serverMediaStoreCacheRef.current = serverMediaStoreCache;
   const [serverMediaStoreRefreshTick, setServerMediaStoreRefreshTick] = useState(0);
   const [typingByThread, setTypingByThread] = useState<
     Record<string, Array<{ senderId: string; ts: number }>>
@@ -876,6 +880,11 @@ export default function App() {
   const [pinnedMessages, setPinnedMessages] = useState<MessageDto[]>([]);
   const [pinnedIdx, setPinnedIdx] = useState(0);
   const [pinnedListOpen, setPinnedListOpen] = useState(false);
+  const [dismissedPinBannerByThread, setDismissedPinBannerByThread] = useState<
+    Record<string, string[]>
+  >({});
+  const [confirmUnpinId, setConfirmUnpinId] = useState<string | null>(null);
+  const [pinnedFilterQuery, setPinnedFilterQuery] = useState("");
   const [detailsRefreshTick, setDetailsRefreshTick] = useState(0);
   const [windowWidth, setWindowWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
@@ -1430,7 +1439,9 @@ export default function App() {
   hasBlockingOverlayRef.current = hasBlockingOverlay;
   progressiveEscStateRef.current = {
     hasOverlay: Boolean(hasBlockingOverlay || selectMode),
-    hasMenu: Boolean(threadMenu || folderMenu || drawerMuteOpen || pinnedListOpen),
+    hasMenu: Boolean(
+      threadMenu || folderMenu || drawerMuteOpen || pinnedListOpen || drawerContextMenu,
+    ),
     hasDrawerStack: Boolean(drawerOpen && !aiChatOpen && drawerStack.length > 0),
     hasCompactDrawer: false,
     inChatSearch: inChatSearchOpen,
@@ -1447,6 +1458,7 @@ export default function App() {
   useEffect(() => {
     if (!drawerOpen || aiChatOpen) {
       setDrawerStack([]);
+      setDrawerContextMenu(null);
     }
   }, [drawerOpen, aiChatOpen]);
 
@@ -2136,6 +2148,7 @@ export default function App() {
           setFolderMenu(null);
           setDrawerMuteOpen(false);
           setPinnedListOpen(false);
+          setDrawerContextMenu(null);
         } else if (esc.inChatSearch) {
           e.preventDefault();
           setInChatSearchOpen(false);
@@ -2981,14 +2994,10 @@ export default function App() {
     setActiveThreadStorageUsage(null);
     setThreadCleanupOpen(false);
     setMediaHubOpen(false);
-    setServerMediaStore({
-      threadId: "",
-      tab: "media",
-      items: [],
-      hasMore: false,
-      lastId: null,
-      loading: false,
-    });
+    setServerMediaStoreCache({});
+    setDismissedPinBannerByThread({});
+    setConfirmUnpinId(null);
+    setPinnedFilterQuery("");
     loadedDraftsUidRef.current = null;
     draftsSnapshotRef.current = {};
     setDraftsByThread({});
@@ -4369,6 +4378,12 @@ export default function App() {
         .hasHiddenPin()
         .then(setHasHiddenPin)
         .catch(() => undefined);
+      void bridge
+        .syncRemoteLabelFolders()
+        .then((updated) => {
+          if (authedRef.current) setCustomFolders(updated);
+        })
+        .catch(() => undefined);
       const curTid = selectedIdRef.current;
       if (curTid) {
         const wasVisible = prevThreads.some((t) => t.id === curTid && !t.is_hidden);
@@ -4436,6 +4451,12 @@ export default function App() {
       void bridge
         .hasHiddenPin()
         .then(setHasHiddenPin)
+        .catch(() => undefined);
+      void bridge
+        .syncRemoteLabelFolders()
+        .then((updated) => {
+          if (authedRef.current) setCustomFolders(updated);
+        })
         .catch(() => undefined);
       const curTid = selectedIdRef.current;
       if (curTid) {
@@ -5948,6 +5969,12 @@ export default function App() {
             })
             .catch(() => undefined);
         }
+        void bridge
+          .syncRemoteLabelFolders()
+          .then((updated) => {
+            if (authedRef.current) setCustomFolders(updated);
+          })
+          .catch(() => undefined);
         void refreshFriendRequestsCount();
       }, 260);
       return () => {
@@ -5970,6 +5997,12 @@ export default function App() {
     void bridge
       .listChatFolders()
       .then(setCustomFolders)
+      .catch(() => undefined);
+    void bridge
+      .syncRemoteLabelFolders()
+      .then((updated) => {
+        if (authedRef.current) setCustomFolders(updated);
+      })
       .catch(() => undefined);
     void bridge
       .hasHiddenPin()
@@ -6676,7 +6709,12 @@ export default function App() {
   }, [threadMenu]);
 
   useEffect(() => {
-    if (!pinnedListOpen || effectiveLocked) return;
+    if (!pinnedListOpen) {
+      setConfirmUnpinId(null);
+      setPinnedFilterQuery("");
+      return;
+    }
+    if (effectiveLocked) return;
     const onPointerDown = (e: Event) => {
       const target = e.target as Node | null;
       if (target && pinnedBarRef.current?.contains(target)) return;
@@ -8605,6 +8643,29 @@ export default function App() {
     setForwardedToMiniApp(null);
   }, []);
 
+  useEffect(() => {
+    if (!miniAppSidePanelOpen || miniAppFullMode || !layout.autoCompactDrawer || effectiveLocked) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || isImeComposingEvent(e)) return;
+      if (hasBlockingOverlayRef.current || document.querySelector("[data-teza-floating-popup]")) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      handleCloseMiniAppSidePanel();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    miniAppSidePanelOpen,
+    miniAppFullMode,
+    layout.autoCompactDrawer,
+    effectiveLocked,
+    handleCloseMiniAppSidePanel,
+  ]);
+
   const handleForwardedMiniAppConsumed = useCallback((seq: number) => {
     setForwardedToMiniApp((prev) => (prev && prev.seq === seq ? null : prev));
   }, []);
@@ -8764,23 +8825,42 @@ export default function App() {
     (msg: MessageDto) => {
       const targetAppId = "vn.teza.bulletin-board";
       const curSession = activeMiniAppSessionRef.current;
+      const normalizeGroupId = (raw?: string | null): string => {
+        const s = (raw || "").trim();
+        if (!s) return "";
+        if (s.startsWith("group_")) return s.slice(6);
+        if (/^g\d+$/i.test(s)) return s.slice(1);
+        return s;
+      };
+      const targetThread =
+        threadsRef.current.find((th) => th.id === msg.thread_id) ??
+        (selectedIdRef.current
+          ? threadsRef.current.find((th) => th.id === selectedIdRef.current)
+          : null);
+      const approvedGroupBinding =
+        targetThread?.kind === "group"
+          ? groupMiniAppOverviewRef.current?.bindings.find(
+              (b) => b.app_id === targetAppId && b.status === "approved",
+            )
+          : undefined;
+      const curGroupNorm = normalizeGroupId(curSession?.group_id);
+      const msgThreadNorm = normalizeGroupId(msg.thread_id);
+      const sameBulletinContext =
+        targetThread?.kind === "group" && approvedGroupBinding
+          ? Boolean(curGroupNorm && msgThreadNorm && curGroupNorm === msgThreadNorm)
+          : !curGroupNorm ||
+            (targetThread?.kind === "group" &&
+              Boolean(msgThreadNorm) &&
+              curGroupNorm === msgThreadNorm);
       const alreadyOpenBulletin = Boolean(
-        miniAppSidePanelOpen && curSession && curSession.app_id === targetAppId,
+        miniAppSidePanelOpen &&
+          curSession &&
+          curSession.app_id === targetAppId &&
+          sameBulletinContext,
       );
 
       let targetGroupId: string | null = alreadyOpenBulletin ? curSession?.group_id ?? null : null;
       if (!alreadyOpenBulletin) {
-        const targetThread =
-          threadsRef.current.find((th) => th.id === msg.thread_id) ??
-          (selectedIdRef.current
-            ? threadsRef.current.find((th) => th.id === selectedIdRef.current)
-            : null);
-        const approvedGroupBinding =
-          targetThread?.kind === "group"
-            ? groupMiniAppOverviewRef.current?.bindings.find(
-                (b) => b.app_id === targetAppId && b.status === "approved",
-              )
-            : undefined;
         const installed = miniAppsRef.current.find((a) => a.app_id === targetAppId);
         targetGroupId = approvedGroupBinding ? targetThread?.id ?? null : null;
         void openMiniAppWithPermissionCheck({
@@ -8804,9 +8884,9 @@ export default function App() {
           sender_name: msg.sender_name,
           text: msg.text,
           ts: msg.ts,
-          // When opening Bulletin Board fresh from a message context menu, default to private personal pin
-          // so it never accidentally posts a group notification message unless the user already has the Group tab open.
-          msg_type: alreadyOpenBulletin ? msg.msg_type : "teza_bulletin_pin_personal",
+          // Context-menu "Ghim vào Bảng tin Teza" ALWAYS defaults to a private personal pin
+          // so it never silently broadcasts to the group even if the side panel was open on the group tab.
+          msg_type: "teza_bulletin_pin_personal",
           attachment_name: msg.attachment_name,
         },
       });
@@ -10129,14 +10209,17 @@ export default function App() {
         m.msg_type === "18" ||
         m.msg_type === "44" ||
         /^data:video\//i.test(norm);
+      const thumbUrl = normalizeMediaRequestUrl(m.thumb_url) || m.thumb_url || undefined;
       if (isVid) {
-        out.push({
+        const videoItem: LightboxItem & { thumbUrl?: string } = {
           url: norm,
           title: m.attachment_name || "Video",
           kind: "video",
           threadId: m.thread_id,
           msgId: m.msg_id,
-        });
+          thumbUrl,
+        };
+        out.push(videoItem);
         continue;
       }
       if (
@@ -10153,13 +10236,15 @@ export default function App() {
         isDataImageUrl(norm) ||
         /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(norm)
       ) {
-        out.push({
+        const imageItem: LightboxItem & { thumbUrl?: string } = {
           url: norm,
           title: m.attachment_name || "Hình ảnh",
           kind: "image",
           threadId: m.thread_id,
           msgId: m.msg_id,
-        });
+          thumbUrl,
+        };
+        out.push(imageItem);
       }
     }
     return out;
@@ -10456,6 +10541,14 @@ export default function App() {
       void bridge
         .togglePinMessage(targetTid, target.msg_id, !target.is_pinned)
         .then((updated) => {
+          if (updated.is_pinned) {
+            setDismissedPinBannerByThread((prev) => {
+              if (!prev[targetTid]) return prev;
+              const next = { ...prev };
+              delete next[targetTid];
+              return next;
+            });
+          }
           if (selectedIdRef.current === targetTid) {
             setMessages((list) => upsertMsg(list, updated));
             void refreshPinnedMessages(targetTid);
@@ -10936,46 +11029,70 @@ export default function App() {
     const supportsServerMediaStore =
       activeThread && (activeThread.kind === "group" || activeThread.kind === "cloud");
     if (!drawerOpen || !authed || !supportsServerMediaStore) {
-      setServerMediaStore({
-        threadId: "",
-        tab: detailsTab,
-        items: [],
-        hasMore: false,
-        lastId: null,
-        loading: false,
-      });
       return;
     }
     const tid = activeThread.id;
     const tab = detailsTab;
+    const existing = serverMediaStoreCacheRef.current[tid]?.[tab];
+    if (existing?.fetched) {
+      return;
+    }
     const apiType = tab === "files" ? "file" : tab === "links" ? "link" : "media";
     let cancelled = false;
-    setServerMediaStore({
-      threadId: tid,
-      tab,
-      items: [],
-      hasMore: false,
-      lastId: null,
-      loading: true,
+    setServerMediaStoreCache((prev) => {
+      const prevThread = prev[tid] ?? {};
+      const prevTab = prevThread[tab];
+      return {
+        ...prev,
+        [tid]: {
+          ...prevThread,
+          [tab]: {
+            items: prevTab?.items ?? [],
+            hasMore: prevTab?.hasMore ?? false,
+            lastId: prevTab?.lastId ?? null,
+            loading: true,
+            fetched: prevTab?.fetched ?? false,
+          },
+        },
+      };
     });
     void bridge
       .fetchMediaStore(tid, apiType, 50, null)
       .then((page) => {
         if (cancelled) return;
-        setServerMediaStore({
-          threadId: tid,
-          tab,
-          items: page.items ?? [],
-          hasMore: Boolean(page.has_more && page.last_id),
-          lastId: page.last_id ?? null,
-          loading: false,
+        setServerMediaStoreCache((prev) => {
+          const next = { ...prev };
+          const keys = Object.keys(next);
+          if (!next[tid] && keys.length >= 24) {
+            delete next[keys[0]];
+          }
+          next[tid] = {
+            ...(next[tid] ?? {}),
+            [tab]: {
+              items: page.items ?? [],
+              hasMore: Boolean(page.has_more && page.last_id),
+              lastId: page.last_id ?? null,
+              loading: false,
+              fetched: true,
+            },
+          };
+          return next;
         });
       })
       .catch(() => {
         if (!cancelled) {
-          setServerMediaStore((prev) =>
-            prev.threadId === tid && prev.tab === tab ? { ...prev, loading: false } : prev,
-          );
+          setServerMediaStoreCache((prev) => {
+            const prevThread = prev[tid];
+            const prevTab = prevThread?.[tab];
+            if (!prevTab) return prev;
+            return {
+              ...prev,
+              [tid]: {
+                ...prevThread,
+                [tab]: { ...prevTab, loading: false, fetched: true },
+              },
+            };
+          });
         }
       });
     return () => {
@@ -10991,25 +11108,35 @@ export default function App() {
   ]);
 
   const handleLoadMoreMediaStore = useCallback(() => {
-    if (
-      !activeThread ||
-      serverMediaStore.loading ||
-      !serverMediaStore.hasMore ||
-      !serverMediaStore.lastId
-    ) {
-      return;
-    }
+    if (!activeThread) return;
     const tid = activeThread.id;
     const tab = detailsTab;
+    const cur = serverMediaStoreCacheRef.current[tid]?.[tab];
+    if (!cur || cur.loading || !cur.hasMore || !cur.lastId) {
+      return;
+    }
     const apiType = tab === "files" ? "file" : tab === "links" ? "link" : "media";
-    const cursor = serverMediaStore.lastId;
-    setServerMediaStore((prev) => ({ ...prev, loading: true }));
+    const cursor = cur.lastId;
+    setServerMediaStoreCache((prev) => {
+      const prevThread = prev[tid];
+      const prevTab = prevThread?.[tab];
+      if (!prevTab) return prev;
+      return {
+        ...prev,
+        [tid]: {
+          ...prevThread,
+          [tab]: { ...prevTab, loading: true },
+        },
+      };
+    });
     void bridge
       .fetchMediaStore(tid, apiType, 50, cursor)
       .then((page) => {
-        setServerMediaStore((prev) => {
-          if (prev.threadId !== tid || prev.tab !== tab) return prev;
-          const seen = new Set(prev.items.map((x) => x.global_msg_id || x.id || x.src_url));
+        setServerMediaStoreCache((prev) => {
+          const prevThread = prev[tid];
+          const prevTab = prevThread?.[tab];
+          if (!prevTab) return prev;
+          const seen = new Set(prevTab.items.map((x) => x.global_msg_id || x.id || x.src_url));
           const appended = (page.items ?? []).filter((x) => {
             const k = x.global_msg_id || x.id || x.src_url;
             if (!k || seen.has(k)) return false;
@@ -11018,17 +11145,35 @@ export default function App() {
           });
           return {
             ...prev,
-            items: [...prev.items, ...appended],
-            hasMore: Boolean(page.has_more && page.last_id && page.last_id !== cursor),
-            lastId: page.last_id ?? null,
-            loading: false,
+            [tid]: {
+              ...prevThread,
+              [tab]: {
+                ...prevTab,
+                items: [...prevTab.items, ...appended],
+                hasMore: Boolean(page.has_more && page.last_id && page.last_id !== cursor),
+                lastId: page.last_id ?? null,
+                loading: false,
+                fetched: true,
+              },
+            },
           };
         });
       })
       .catch(() => {
-        setServerMediaStore((prev) => ({ ...prev, loading: false }));
+        setServerMediaStoreCache((prev) => {
+          const prevThread = prev[tid];
+          const prevTab = prevThread?.[tab];
+          if (!prevTab) return prev;
+          return {
+            ...prev,
+            [tid]: {
+              ...prevThread,
+              [tab]: { ...prevTab, loading: false },
+            },
+          };
+        });
       });
-  }, [activeThread, detailsTab, serverMediaStore]);
+  }, [activeThread, detailsTab]);
 
   const formatLocalBytes = useCallback((bytes: number): string => {
     if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -11065,13 +11210,26 @@ export default function App() {
   useEffect(() => {
     if (!drawerContextMenu) return;
     const dismiss = () => setDrawerContextMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented && !isImeComposingEvent(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        dismiss();
+      }
+    };
     window.addEventListener("click", dismiss);
+    window.addEventListener("contextmenu", dismiss);
+    window.addEventListener("scroll", dismiss, true);
     window.addEventListener("resize", dismiss);
     window.addEventListener("blur", dismiss);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("click", dismiss);
+      window.removeEventListener("contextmenu", dismiss);
+      window.removeEventListener("scroll", dismiss, true);
       window.removeEventListener("resize", dismiss);
       window.removeEventListener("blur", dismiss);
+      window.removeEventListener("keydown", onKeyDown);
     };
   }, [drawerContextMenu]);
 
@@ -11133,10 +11291,14 @@ export default function App() {
         collectUrl(it.thumb_url);
       }
     }
-    if (serverMediaStore.threadId === tid) {
-      for (const s of serverMediaStore.items) {
-        collectUrl(s.src_url);
-        collectUrl(s.thumb_url);
+    const cachedTabsForThread = serverMediaStoreCacheRef.current[tid];
+    if (cachedTabsForThread) {
+      for (const tabEntry of Object.values(cachedTabsForThread)) {
+        if (!tabEntry) continue;
+        for (const s of tabEntry.items) {
+          collectUrl(s.src_url);
+          collectUrl(s.thumb_url);
+        }
       }
     }
 
@@ -11187,11 +11349,12 @@ export default function App() {
             })
             .catch(() => {});
           void refreshPinnedMessages(tid);
-          setServerMediaStore((prev) =>
-            prev.threadId === tid
-              ? { ...prev, items: [], hasMore: false, lastId: null }
-              : prev,
-          );
+          setServerMediaStoreCache((prev) => {
+            if (!prev[tid]) return prev;
+            const next = { ...prev };
+            delete next[tid];
+            return next;
+          });
           setServerMediaStoreRefreshTick((n) => n + 1);
         }
       } else {
@@ -11216,8 +11379,6 @@ export default function App() {
     refreshActiveThreadStorageUsage,
     refreshPinnedMessages,
     scheduleRefreshLocalThreads,
-    serverMediaStore.items,
-    serverMediaStore.threadId,
     showError,
     showSocialNotice,
     t,
@@ -11227,22 +11388,209 @@ export default function App() {
     threadCleanupKinds,
   ]);
 
+  const activeMediaStoreByTab = activeThread ? serverMediaStoreCache[activeThread.id] : undefined;
+  const activeMediaStoreMediaEntry = activeMediaStoreByTab?.media;
+  const activeMediaStoreFilesEntry = activeMediaStoreByTab?.files;
+  const activeMediaStoreLinksEntry = activeMediaStoreByTab?.links;
+  const currentMediaStoreEntry = activeMediaStoreByTab?.[detailsTab];
+
+  const drawerSenderNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    const put = (rawId: string | undefined | null, rawName: string | undefined | null) => {
+      const sid = (rawId || "").trim();
+      const nm = (rawName || "").trim();
+      if (!sid || !nm) return;
+      const existing = map.get(sid);
+      if (!existing || (existing === sid && nm !== sid)) {
+        map.set(sid, nm);
+      }
+    };
+    if (myProfile?.uid) {
+      put(myProfile.uid, myProfile.display_name);
+    }
+    if (activeThread && activeThread.kind === "direct") {
+      put(activeThread.id, activeThread.title);
+    }
+    for (const m of activeThreadDetails?.members ?? []) {
+      put(m.id, m.name);
+    }
+    if (activeThread?.kind === "group") {
+      for (const m of groupMembersCache[activeThread.id] ?? []) {
+        put(m.id, m.name);
+      }
+    }
+    for (const [uid, info] of directDirectory.entries()) {
+      put(uid, info.name);
+    }
+    for (const m of messages) {
+      put(m.sender_id, m.sender_name);
+    }
+    for (const item of activeThreadDetails?.media_items ?? []) {
+      put(item.sender_id, item.sender_name);
+    }
+    for (const item of activeThreadDetails?.file_items ?? []) {
+      put(item.sender_id, item.sender_name);
+    }
+    for (const item of activeThreadDetails?.link_items ?? []) {
+      put(item.sender_id, item.sender_name);
+    }
+    return map;
+  }, [
+    activeThread,
+    activeThreadDetails?.members,
+    activeThreadDetails?.media_items,
+    activeThreadDetails?.file_items,
+    activeThreadDetails?.link_items,
+    groupMembersCache,
+    directDirectory,
+    myProfile,
+    messages,
+  ]);
+
+  const drawerAllMediaItems = useMemo(() => {
+    const local = activeThreadDetails?.media_items ?? [];
+    const srv = activeMediaStoreMediaEntry?.items ?? [];
+    const seen = new Set<string>();
+    const out: MessageDto[] = [];
+    for (const item of local) {
+      const k = item.msg_id || item.attachment_url || "";
+      if (k) seen.add(k);
+      out.push(item);
+    }
+    for (const s of srv) {
+      const msgKey = s.global_msg_id || s.id;
+      const k = msgKey || s.src_url || "";
+      if (!k || seen.has(k) || !s.src_url) continue;
+      seen.add(k);
+      const ownerId = (s.owner_id || "").trim();
+      out.push({
+        msg_id: msgKey || `srv-media-${s.ts}-${out.length}`,
+        thread_id: activeThread?.id ?? "",
+        sender_id: ownerId,
+        sender_name: ownerId ? drawerSenderNameMap.get(ownerId) || "" : "",
+        text: s.title || s.file_name || "",
+        msg_type:
+          s.sub_type === 2 || s.media_type.toLowerCase() === "video"
+            ? "chat.video"
+            : "chat.photo",
+        ts: s.ts,
+        is_outgoing: Boolean(ownerId && myProfile?.uid && ownerId === myProfile.uid),
+        is_recalled: false,
+        is_pinned: false,
+        quote: null,
+        reactions: [],
+        attachment_url: s.src_url,
+        attachment_name: s.file_name || s.title || null,
+        thumb_url: s.thumb_url || null,
+        duration_ms: s.duration_ms || null,
+      });
+    }
+    return out;
+  }, [
+    activeThread?.id,
+    activeThreadDetails?.media_items,
+    activeMediaStoreMediaEntry?.items,
+    drawerSenderNameMap,
+    myProfile?.uid,
+  ]);
+
+  const drawerAllFileItems = useMemo(() => {
+    const local = activeThreadDetails?.file_items ?? [];
+    const srv = activeMediaStoreFilesEntry?.items ?? [];
+    const seen = new Set<string>();
+    const out: MessageDto[] = [];
+    for (const item of local) {
+      const k = item.msg_id || item.attachment_url || "";
+      if (k) seen.add(k);
+      out.push(item);
+    }
+    for (const s of srv) {
+      const msgKey = s.global_msg_id || s.id;
+      const k = msgKey || s.src_url || "";
+      if (!k || seen.has(k) || !s.src_url) continue;
+      seen.add(k);
+      const ownerId = (s.owner_id || "").trim();
+      out.push({
+        msg_id: msgKey || `srv-file-${s.ts}-${out.length}`,
+        thread_id: activeThread?.id ?? "",
+        sender_id: ownerId,
+        sender_name: ownerId ? drawerSenderNameMap.get(ownerId) || "" : "",
+        text: s.file_name || s.title || s.src_url,
+        msg_type: "share.file",
+        ts: s.ts,
+        is_outgoing: Boolean(ownerId && myProfile?.uid && ownerId === myProfile.uid),
+        is_recalled: false,
+        is_pinned: false,
+        quote: null,
+        reactions: [],
+        attachment_url: s.src_url,
+        attachment_name: s.file_name || s.title || null,
+      });
+    }
+    return out;
+  }, [
+    activeThread?.id,
+    activeThreadDetails?.file_items,
+    activeMediaStoreFilesEntry?.items,
+    drawerSenderNameMap,
+    myProfile?.uid,
+  ]);
+
+  const drawerAllLinkItems = useMemo(() => {
+    const local = activeThreadDetails?.link_items ?? [];
+    const srv = activeMediaStoreLinksEntry?.items ?? [];
+    const seen = new Set<string>();
+    const out: MessageDto[] = [];
+    for (const item of local) {
+      const k = item.msg_id || item.attachment_url || item.text || "";
+      if (k) seen.add(k);
+      out.push(item);
+    }
+    for (const s of srv) {
+      const msgKey = s.global_msg_id || s.id;
+      const k = msgKey || s.src_url || "";
+      if (!k || seen.has(k) || !s.src_url) continue;
+      seen.add(k);
+      const ownerId = (s.owner_id || "").trim();
+      out.push({
+        msg_id: msgKey || `srv-link-${s.ts}-${out.length}`,
+        thread_id: activeThread?.id ?? "",
+        sender_id: ownerId,
+        sender_name: ownerId ? drawerSenderNameMap.get(ownerId) || "" : "",
+        text: s.src_url,
+        msg_type: "chat.link",
+        ts: s.ts,
+        is_outgoing: Boolean(ownerId && myProfile?.uid && ownerId === myProfile.uid),
+        is_recalled: false,
+        is_pinned: false,
+        quote: null,
+        reactions: [],
+        attachment_url: s.src_url,
+        attachment_name: s.title || s.file_name || s.src_url,
+        thumb_url: s.thumb_url || null,
+      });
+    }
+    return out;
+  }, [
+    activeThread?.id,
+    activeThreadDetails?.link_items,
+    activeMediaStoreLinksEntry?.items,
+    drawerSenderNameMap,
+    myProfile?.uid,
+  ]);
+
   const drawerSenderOptions = useMemo(() => {
     const map = new Map<string, { id: string; name: string; count: number }>();
-    const memberNames = new Map<string, string>();
-    for (const m of activeThreadDetails?.members ?? []) {
-      if (m.id && m.name) memberNames.set(m.id, m.name);
-    }
     const sources: MessageDto[] = [
-      ...(activeThreadDetails?.media_items ?? []),
-      ...(activeThreadDetails?.file_items ?? []),
-      ...(activeThreadDetails?.link_items ?? []),
+      ...drawerAllMediaItems,
+      ...drawerAllFileItems,
+      ...drawerAllLinkItems,
     ];
     for (const item of sources) {
       const sid = (item.sender_id || "").trim();
       if (!sid) continue;
       const resolvedName =
-        (item.sender_name || "").trim() || memberNames.get(sid) || sid;
+        (item.sender_name || "").trim() || drawerSenderNameMap.get(sid) || sid;
       const prev = map.get(sid);
       if (prev) {
         prev.count += 1;
@@ -11254,108 +11602,24 @@ export default function App() {
     return Array.from(map.values()).sort(
       (a, b) => b.count - a.count || a.name.localeCompare(b.name),
     );
-  }, [
-    activeThreadDetails?.members,
-    activeThreadDetails?.media_items,
-    activeThreadDetails?.file_items,
-    activeThreadDetails?.link_items,
-  ]);
+  }, [drawerAllMediaItems, drawerAllFileItems, drawerAllLinkItems, drawerSenderNameMap]);
 
   const drawerMediaItems = useMemo(() => {
-    const local = activeThreadDetails?.media_items ?? [];
-    const srv =
-      activeThread && serverMediaStore.threadId === activeThread.id && serverMediaStore.tab === "media"
-        ? serverMediaStore.items
-        : [];
-    const seen = new Set<string>();
-    const out: MessageDto[] = [];
-    for (const item of local) {
-      const k = item.msg_id || item.attachment_url || "";
-      if (k) seen.add(k);
-      out.push(item);
-    }
-    for (const s of srv) {
-      const msgKey = s.global_msg_id || s.id;
-      const k = msgKey || s.src_url || "";
-      if (!k || seen.has(k) || !s.src_url) continue;
-      seen.add(k);
-      out.push({
-        msg_id: msgKey || `srv-media-${s.ts}-${out.length}`,
-        thread_id: activeThread?.id ?? "",
-        sender_id: s.owner_id,
-        sender_name: "",
-        text: s.title || s.file_name || "",
-        msg_type:
-          s.sub_type === 2 || s.media_type.toLowerCase() === "video"
-            ? "chat.video"
-            : "chat.photo",
-        ts: s.ts,
-        is_outgoing: false,
-        is_recalled: false,
-        is_pinned: false,
-        quote: null,
-        reactions: [],
-        attachment_url: s.src_url,
-        attachment_name: s.file_name || s.title || null,
-        thumb_url: s.thumb_url || null,
-        duration_ms: s.duration_ms || null,
-      });
-    }
     const q = drawerMediaQuery.trim();
     const sender = drawerSenderFilter.trim();
-    return out.filter((item) => {
+    return drawerAllMediaItems.filter((item) => {
       if (sender && (item.sender_id || "").trim() !== sender) return false;
       if (q && !matchesSearchQuery(`${item.attachment_name || ""}\n${item.text || ""}`, q)) {
         return false;
       }
       return true;
     });
-  }, [
-    activeThread,
-    activeThreadDetails?.media_items,
-    serverMediaStore,
-    drawerMediaQuery,
-    drawerSenderFilter,
-  ]);
+  }, [drawerAllMediaItems, drawerMediaQuery, drawerSenderFilter]);
 
   const drawerFileItems = useMemo(() => {
-    const local = activeThreadDetails?.file_items ?? [];
-    const srv =
-      activeThread && serverMediaStore.threadId === activeThread.id && serverMediaStore.tab === "files"
-        ? serverMediaStore.items
-        : [];
-    const seen = new Set<string>();
-    const out: MessageDto[] = [];
-    for (const item of local) {
-      const k = item.msg_id || item.attachment_url || "";
-      if (k) seen.add(k);
-      out.push(item);
-    }
-    for (const s of srv) {
-      const msgKey = s.global_msg_id || s.id;
-      const k = msgKey || s.src_url || "";
-      if (!k || seen.has(k) || !s.src_url) continue;
-      seen.add(k);
-      out.push({
-        msg_id: msgKey || `srv-file-${s.ts}-${out.length}`,
-        thread_id: activeThread?.id ?? "",
-        sender_id: s.owner_id,
-        sender_name: "",
-        text: s.file_name || s.title || s.src_url,
-        msg_type: "share.file",
-        ts: s.ts,
-        is_outgoing: false,
-        is_recalled: false,
-        is_pinned: false,
-        quote: null,
-        reactions: [],
-        attachment_url: s.src_url,
-        attachment_name: s.file_name || s.title || null,
-      });
-    }
     const q = drawerMediaQuery.trim();
     const sender = drawerSenderFilter.trim();
-    return out.filter((item) => {
+    return drawerAllFileItems.filter((item) => {
       if (sender && (item.sender_id || "").trim() !== sender) return false;
       if (drawerFileSubFilter !== "all") {
         const ext = (item.attachment_name || item.text || "")
@@ -11396,54 +11660,12 @@ export default function App() {
       }
       return true;
     });
-  }, [
-    activeThread,
-    activeThreadDetails?.file_items,
-    serverMediaStore,
-    drawerMediaQuery,
-    drawerSenderFilter,
-    drawerFileSubFilter,
-  ]);
+  }, [drawerAllFileItems, drawerMediaQuery, drawerSenderFilter, drawerFileSubFilter]);
 
   const drawerLinkItems = useMemo(() => {
-    const local = activeThreadDetails?.link_items ?? [];
-    const srv =
-      activeThread && serverMediaStore.threadId === activeThread.id && serverMediaStore.tab === "links"
-        ? serverMediaStore.items
-        : [];
-    const seen = new Set<string>();
-    const out: MessageDto[] = [];
-    for (const item of local) {
-      const k = item.msg_id || item.attachment_url || item.text || "";
-      if (k) seen.add(k);
-      out.push(item);
-    }
-    for (const s of srv) {
-      const msgKey = s.global_msg_id || s.id;
-      const k = msgKey || s.src_url || "";
-      if (!k || seen.has(k) || !s.src_url) continue;
-      seen.add(k);
-      out.push({
-        msg_id: msgKey || `srv-link-${s.ts}-${out.length}`,
-        thread_id: activeThread?.id ?? "",
-        sender_id: s.owner_id,
-        sender_name: "",
-        text: s.src_url,
-        msg_type: "chat.link",
-        ts: s.ts,
-        is_outgoing: false,
-        is_recalled: false,
-        is_pinned: false,
-        quote: null,
-        reactions: [],
-        attachment_url: s.src_url,
-        attachment_name: s.title || s.file_name || s.src_url,
-        thumb_url: s.thumb_url || null,
-      });
-    }
     const q = drawerMediaQuery.trim();
     const sender = drawerSenderFilter.trim();
-    return out.filter((item) => {
+    return drawerAllLinkItems.filter((item) => {
       if (sender && (item.sender_id || "").trim() !== sender) return false;
       if (
         q &&
@@ -11456,13 +11678,7 @@ export default function App() {
       }
       return true;
     });
-  }, [
-    activeThread,
-    activeThreadDetails?.link_items,
-    serverMediaStore,
-    drawerMediaQuery,
-    drawerSenderFilter,
-  ]);
+  }, [drawerAllLinkItems, drawerMediaQuery, drawerSenderFilter]);
 
   const formatTypingForThread = useCallback(
     (thread: ThreadDto): string | null => {
@@ -11603,8 +11819,18 @@ export default function App() {
     return nextList;
   }, [activeMentionMembers, messages, myProfile, activeThread, directDirectory]);
 
+  const activePinnedIdx =
+    pinnedMessages.length > 0 ? pinnedIdx % pinnedMessages.length : 0;
   const currentPinned =
-    pinnedMessages.length > 0 ? pinnedMessages[pinnedIdx % pinnedMessages.length] : null;
+    pinnedMessages.length > 0 ? pinnedMessages[activePinnedIdx] : null;
+  const isPinBannerDismissed = useMemo(() => {
+    if (!activeThread || pinnedMessages.length === 0) return false;
+    const dismissedIds = dismissedPinBannerByThread[activeThread.id];
+    if (!dismissedIds || dismissedIds.length === 0) return false;
+    const dismissedSet = new Set(dismissedIds);
+    // Automatically restore banner if any new pinned message arrived since dismissal
+    return pinnedMessages.every((pm) => dismissedSet.has(pm.msg_id));
+  }, [activeThread, pinnedMessages, dismissedPinBannerByThread]);
 
   const replyGraph = useMemo(() => {
     const byId = new Map<string, MessageDto>();
@@ -13523,7 +13749,7 @@ export default function App() {
                   ? "var(--danger-bg)"
                   : callNotice.tone === "warn"
                     ? "rgba(245, 158, 11, 0.16)"
-                    : "var(--bg-sidebar)",
+                    : "var(--bg-panel-solid)",
               border:
                 callNotice.tone === "warn"
                   ? "1px solid rgba(245, 158, 11, 0.45)"
@@ -13532,7 +13758,7 @@ export default function App() {
                 callNotice.tone === "error"
                   ? "var(--danger-text)"
                   : callNotice.tone === "warn"
-                    ? "#f59e0b"
+                    ? "var(--status-warn-text)"
                     : "var(--text-primary)",
             }}
           >
@@ -13553,7 +13779,7 @@ export default function App() {
             className="flex w-full items-center gap-2 rounded-xl px-3 py-1.5 text-left text-xs font-medium shadow transition hover:opacity-90"
             style={{
               background:
-                socialNotice.tone === "error" ? "var(--danger-bg)" : "var(--bg-sidebar)",
+                socialNotice.tone === "error" ? "var(--danger-bg)" : "var(--bg-panel-solid)",
               border:
                 socialNotice.tone === "error"
                   ? "1px solid rgba(244, 63, 94, 0.45)"
@@ -13583,7 +13809,10 @@ export default function App() {
                 scheduleAlertNotice.tone === "error"
                   ? "1px solid rgba(244, 63, 94, 0.45)"
                   : "1px solid rgba(245, 158, 11, 0.45)",
-              color: scheduleAlertNotice.tone === "error" ? "var(--danger-text)" : "#f59e0b",
+              color:
+                scheduleAlertNotice.tone === "error"
+                  ? "var(--danger-text)"
+                  : "var(--status-warn-text)",
             }}
           >
             <Clock className="h-3.5 w-3.5 shrink-0" />
@@ -13724,6 +13953,7 @@ export default function App() {
               senderAvatar={avatarByUserId.get(firstMsg.sender_id)}
               selectMode={selectMode}
               selectedMsgIds={selectedMsgIds}
+              timeUndoMsgSecs={shareFileLimits.time_undomsg_secs}
               onToggleSelect={handleToggleSelectMsg}
               onStartSelect={handleStartSelect}
               onTogglePin={handleTogglePinMessage}
@@ -13983,7 +14213,7 @@ export default function App() {
             onSyncRemoteLabels={async () => {
               const updated = await bridge.syncRemoteLabelFolders();
               setCustomFolders(updated);
-              return updated.length;
+              return updated.filter((f) => Boolean(f.remote_label_id)).length;
             }}
           />
         </Suspense>
@@ -14784,10 +15014,11 @@ export default function App() {
                         }
                         style={{
                           background: "var(--accent)",
+                          color: "var(--text-on-accent)",
                           boxShadow: "0 0 0 2px var(--bg-rail, rgba(56,189,248,0.35))",
                         }}
                       >
-                        {isTextOnly && <Loader2 className="h-3 w-3 animate-spin text-white" />}
+                        {isTextOnly && <Loader2 className="h-3 w-3 animate-spin" />}
                       </span>
                     ) : bgUnread > 0 ? (
                       <span
@@ -15202,173 +15433,200 @@ export default function App() {
           </div>
         ) : (
           <div className="p-3 pb-2">
-            <div className="flex items-center gap-1.5">
-              <div
-                className="flex min-w-0 flex-1 items-center gap-2 rounded-full px-3 py-1.5"
-                style={{ background: "var(--bg-surface)" }}
+            <div className="mb-2 flex items-center justify-between gap-1">
+              <span
+                className="min-w-0 truncate pl-1 text-[12px] font-semibold tracking-wide"
+                style={{ color: "var(--text-secondary)" }}
               >
-                <Search className="h-4 w-4 shrink-0" style={{ color: "var(--text-secondary)" }} />
-                <input
-                  value={filterText}
-                  onChange={(e) => setFilterText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (isImeComposingEvent(e)) return;
-                    if (e.key === "Escape" && filterText.length > 0) {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setFilterText("");
-                    } else if (e.key === "Enter" && filterText.trim()) {
-                      if (visibleThreads.length > 0) {
-                        e.preventDefault();
-                        const firstThread = visibleThreads[0];
-                        if (firstThread.is_hidden && !isHiddenListVisible) {
-                          handleRequestOpenHiddenThread(firstThread);
-                        } else {
-                          selectAndRevealThread(firstThread.id);
-                          if (layout.mode === "single") setMobilePane("chat");
-                        }
-                      } else if (sidebarMutualGroups.length > 0) {
-                        e.preventDefault();
-                        selectAndRevealThread(sidebarMutualGroups[0].thread.id);
-                        if (layout.mode === "single") setMobilePane("chat");
-                      } else if (looksLikePhoneQuery(filterText)) {
-                        e.preventDefault();
-                        setFindUserInitialPhone(filterText.trim());
-                        setFindUserOpen(true);
-                      }
-                    }
-                  }}
-                  placeholder={t("searchThreadPlaceholder")}
-                  className="w-full min-w-0 bg-transparent text-[15px] outline-none"
-                />
-                {filterText.length > 0 && (
+                {isHiddenListVisible
+                  ? t("hiddenBadge")
+                  : lang === "en"
+                    ? "Messages"
+                    : lang === "ko"
+                      ? "메시지"
+                      : "Tin nhắn"}
+              </span>
+              <div className="flex shrink-0 items-center gap-1">
+                {hiddenThreads.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => setFilterText("")}
-                    title={t("clearSearchTitle")}
-                    aria-label={t("clearSearchTitle")}
-                    className="hover-menu shrink-0 rounded-full p-0.5 transition"
-                    style={{ color: "var(--text-secondary)" }}
+                    data-testid="hidden-chats-open-btn"
+                    onClick={() => {
+                      if (isHiddenListVisible) {
+                        handleLockHiddenChatsAgain();
+                      } else if (hasHiddenPin) {
+                        setHiddenPinModal({ mode: "unlock", targetThread: null });
+                      } else {
+                        setHiddenListUnlocked(true);
+                      }
+                    }}
+                    title={
+                      isHiddenListVisible
+                        ? t("hideHiddenChatsAgain")
+                        : lang === "en"
+                          ? `Hidden conversations (${hiddenThreads.length})`
+                          : lang === "ko"
+                            ? `숨긴 대화 (${hiddenThreads.length})`
+                            : `Trò chuyện ẩn (${hiddenThreads.length})`
+                    }
+                    aria-label={
+                      isHiddenListVisible
+                        ? t("hideHiddenChatsAgain")
+                        : lang === "en"
+                          ? `Hidden conversations (${hiddenThreads.length})`
+                          : lang === "ko"
+                            ? `숨긴 대화 (${hiddenThreads.length})`
+                            : `Trò chuyện ẩn (${hiddenThreads.length})`
+                    }
+                    className="hover-menu relative shrink-0 rounded-lg p-1.5 transition"
+                    style={{
+                      background: isHiddenListVisible ? "var(--accent-soft)" : "var(--bg-surface)",
+                      color: isHiddenListVisible ? "var(--accent)" : "var(--text-secondary)",
+                    }}
                   >
-                    <X className="h-3.5 w-3.5" />
+                    <Lock className="h-3.5 w-3.5" />
+                    {!isHiddenListVisible && hiddenThreads.some((ht) => ht.unread_count > 0) && (
+                      <span
+                        className="absolute right-0.5 top-0.5 h-2 w-2 rounded-full"
+                        style={{ background: "var(--accent)" }}
+                      />
+                    )}
                   </button>
                 )}
-              </div>
-              {hiddenThreads.length > 0 && (
                 <button
                   type="button"
-                  data-testid="hidden-chats-open-btn"
                   onClick={() => {
-                    if (isHiddenListVisible) {
-                      handleLockHiddenChatsAgain();
-                    } else if (hasHiddenPin) {
-                      setHiddenPinModal({ mode: "unlock", targetThread: null });
-                    } else {
-                      setHiddenListUnlocked(true);
-                    }
+                    setFindUserInitialPhone(looksLikePhoneQuery(filterText) ? filterText.trim() : "");
+                    setFindUserOpen(true);
+                  }}
+                  title={t("findFriendByPhoneTitle")}
+                  aria-label={t("findFriendByPhoneTitle")}
+                  className="hover-menu shrink-0 rounded-lg p-1.5 transition"
+                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCreateGroupOpen(true)}
+                  title={t("createGroupBtnTitle")}
+                  aria-label={t("createGroupBtnTitle")}
+                  className="hover-menu shrink-0 rounded-lg p-1.5 transition"
+                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                >
+                  <UsersRound className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  data-testid="sidebar-join-group-link-btn"
+                  onClick={() => {
+                    const found = extractZaloGroupInviteLink(filterText);
+                    setJoinGroupInitialLink(found ?? "");
+                    setJoinGroupLinkOpen(true);
                   }}
                   title={
-                    isHiddenListVisible
-                      ? t("hideHiddenChatsAgain")
-                      : lang === "en"
-                        ? `Hidden conversations (${hiddenThreads.length})`
-                        : lang === "ko"
-                          ? `숨긴 대화 (${hiddenThreads.length})`
-                          : `Trò chuyện ẩn (${hiddenThreads.length})`
+                    lang === "en"
+                      ? "Join group via invite link"
+                      : lang === "ko"
+                        ? "초대 링크로 그룹 참여"
+                        : "Tham gia nhóm bằng link mời"
                   }
                   aria-label={
-                    isHiddenListVisible
-                      ? t("hideHiddenChatsAgain")
-                      : lang === "en"
-                        ? `Hidden conversations (${hiddenThreads.length})`
-                        : lang === "ko"
-                          ? `숨긴 대화 (${hiddenThreads.length})`
-                          : `Trò chuyện ẩn (${hiddenThreads.length})`
+                    lang === "en"
+                      ? "Join group via invite link"
+                      : lang === "ko"
+                        ? "초대 링크로 그룹 참여"
+                        : "Tham gia nhóm bằng link mời"
                   }
-                  className="hover-menu relative shrink-0 rounded-lg p-2 transition"
+                  className="hover-menu shrink-0 rounded-lg p-1.5 transition"
+                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                >
+                  <Link2 className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFriendRequestsOpen(true)}
+                  title={t("friendRequestsMenu")}
+                  aria-label={t("friendRequestsMenu")}
+                  className="hover-menu relative shrink-0 rounded-lg p-1.5 transition"
                   style={{
-                    background: isHiddenListVisible ? "var(--accent-soft)" : "var(--bg-surface)",
-                    color: isHiddenListVisible ? "var(--accent)" : "var(--text-secondary)",
+                    background: "var(--bg-surface)",
+                    color: pendingFriendRequestsCount > 0 ? "var(--accent)" : "var(--text-secondary)",
                   }}
                 >
-                  <Lock className="h-4 w-4" />
-                  {!isHiddenListVisible && hiddenThreads.some((ht) => ht.unread_count > 0) && (
+                  <UserCheck className="h-3.5 w-3.5" />
+                  {pendingFriendRequestsCount > 0 && (
                     <span
-                      className="absolute right-1 top-1 h-2 w-2 rounded-full"
-                      style={{ background: "var(--accent)" }}
-                    />
+                      className="absolute -right-1 -top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
+                      style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
+                    >
+                      {pendingFriendRequestsCount > 99 ? "99+" : pendingFriendRequestsCount}
+                    </span>
                   )}
                 </button>
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={() => void syncRemoteThreads(true)}
+                  title={t("syncThreadsTitle")}
+                  aria-label={t("syncThreadsTitle")}
+                  className="hover-menu shrink-0 rounded-lg p-1.5 transition disabled:opacity-55"
+                  style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
+                </button>
+              </div>
+            </div>
+            <div
+              className="flex w-full min-w-0 items-center gap-2 rounded-full px-3 py-1.5"
+              style={{ background: "var(--bg-surface)" }}
+            >
+              <Search className="h-4 w-4 shrink-0" style={{ color: "var(--text-secondary)" }} />
+              <input
+                value={filterText}
+                onChange={(e) => setFilterText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isImeComposingEvent(e)) return;
+                  if (e.key === "Escape" && filterText.length > 0) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setFilterText("");
+                  } else if (e.key === "Enter" && filterText.trim()) {
+                    if (visibleThreads.length > 0) {
+                      e.preventDefault();
+                      const firstThread = visibleThreads[0];
+                      if (firstThread.is_hidden && !isHiddenListVisible) {
+                        handleRequestOpenHiddenThread(firstThread);
+                      } else {
+                        selectAndRevealThread(firstThread.id);
+                        if (layout.mode === "single") setMobilePane("chat");
+                      }
+                    } else if (sidebarMutualGroups.length > 0) {
+                      e.preventDefault();
+                      selectAndRevealThread(sidebarMutualGroups[0].thread.id);
+                      if (layout.mode === "single") setMobilePane("chat");
+                    } else if (looksLikePhoneQuery(filterText)) {
+                      e.preventDefault();
+                      setFindUserInitialPhone(filterText.trim());
+                      setFindUserOpen(true);
+                    }
+                  }
+                }}
+                placeholder={t("searchThreadPlaceholder")}
+                className="w-full min-w-0 bg-transparent text-[15px] outline-none"
+              />
+              {filterText.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setFilterText("")}
+                  title={t("clearSearchTitle")}
+                  aria-label={t("clearSearchTitle")}
+                  className="hover-menu shrink-0 rounded-full p-0.5 transition"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               )}
-              <button
-                type="button"
-                onClick={() => {
-                  setFindUserInitialPhone(looksLikePhoneQuery(filterText) ? filterText.trim() : "");
-                  setFindUserOpen(true);
-                }}
-                title={t("findFriendByPhoneTitle")}
-                className="hover-menu shrink-0 rounded-lg p-2 transition"
-                style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-              >
-                <UserPlus className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setCreateGroupOpen(true)}
-                title={t("createGroupBtnTitle")}
-                aria-label={t("createGroupBtnTitle")}
-                className="hover-menu shrink-0 rounded-lg p-2 transition"
-                style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-              >
-                <UsersRound className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                data-testid="sidebar-join-group-link-btn"
-                onClick={() => {
-                  const found = extractZaloGroupInviteLink(filterText);
-                  setJoinGroupInitialLink(found ?? "");
-                  setJoinGroupLinkOpen(true);
-                }}
-                title={
-                  lang === "en"
-                    ? "Join group via invite link"
-                    : lang === "ko"
-                      ? "초대 링크로 그룹 참여"
-                      : "Tham gia nhóm bằng link mời"
-                }
-                aria-label={
-                  lang === "en"
-                    ? "Join group via invite link"
-                    : lang === "ko"
-                      ? "초대 링크로 그룹 참여"
-                      : "Tham gia nhóm bằng link mời"
-                }
-                className="hover-menu shrink-0 rounded-lg p-2 transition"
-                style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
-              >
-                <Link2 className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setFriendRequestsOpen(true)}
-                title={t("friendRequestsMenu")}
-                className="hover-menu relative shrink-0 rounded-lg p-2 transition"
-                style={{
-                  background: "var(--bg-surface)",
-                  color: pendingFriendRequestsCount > 0 ? "var(--accent)" : "var(--text-secondary)",
-                }}
-              >
-                <UserCheck className="h-4 w-4" />
-                {pendingFriendRequestsCount > 0 && (
-                  <span
-                    className="absolute -right-1 -top-1 min-w-[16px] rounded-full px-1 py-0.5 text-center text-[10px] font-bold leading-none"
-                    style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
-                  >
-                    {pendingFriendRequestsCount > 99 ? "99+" : pendingFriendRequestsCount}
-                  </span>
-                )}
-              </button>
             </div>
             {looksLikePhoneQuery(filterText) && (
               <button
@@ -16391,7 +16649,7 @@ export default function App() {
 
       {/* Column 3: Chat Stage */}
       <main
-        className={`relative z-10 min-w-0 flex-1 flex-col ${
+        className={`@container relative z-10 min-w-0 flex-1 flex-col ${
           layout.mode === "single" && mobilePane === "list" ? "hidden" : "flex"
         }`}
       >
@@ -16586,7 +16844,10 @@ export default function App() {
               }}
               onSendThreadReply={handleSendThreadReply}
               onSendThreadAttachment={handleSendThreadAttachment}
-              onBuzz={handleSendBuzz}
+              onSendVoice={handleSendVoice}
+              quickMessages={quickMessages}
+              onSendLink={handleSendLink}
+              onBuzz={activeThread.kind === "cloud" ? undefined : handleSendBuzz}
               buzzCooldownSec={buzzCooldownSec}
               sendOnEnter={sendOnEnter}
               stickerSuggestEnabled={stickerSuggestEnabled}
@@ -16597,9 +16858,20 @@ export default function App() {
               onRetrySend={handleRetryFailedMessage}
               onDiscardFailed={handleDiscardFailedMessage}
               activeUploadIds={activeAttachmentUploadIds}
+              currentUserId={myProfile?.uid}
+              canManagePolls={canManageActivePolls}
               onReact={handleReactMessage}
+              onTapReaction={handleTapReaction}
               onRecall={handleRecallMessage}
               onDeleteLocal={handleDeleteLocalMessage}
+              onDeleteForEveryone={handleDeleteForEveryone}
+              canDeleteForEveryone={activeThread.kind === "group" && canManageActivePolls}
+              timeUndoMsgSecs={shareFileLimits.time_undomsg_secs}
+              onVotePoll={handleVotePoll}
+              onAddPollOption={handleAddPollOption}
+              onLockPoll={handleLockPoll}
+              onRefreshPoll={handleRefreshPoll}
+              onReminderRsvp={handleReminderRsvp}
               onOpenImage={openLightboxForUrl}
               onOpenVideoPip={handleOpenMediaVideoPip}
               onOpenProfile={(uid) => setProfileUid(uid)}
@@ -16633,19 +16905,19 @@ export default function App() {
           ) : (
             <>
               <header
-              className="flex h-14 shrink-0 items-center justify-between px-4"
+              className="@container flex h-14 shrink-0 items-center justify-between gap-2 px-4"
               style={{
                 background: "var(--bg-sidebar)",
                 borderBottom: "1px solid var(--border-subtle)",
               }}
             >
-              <div className="flex min-w-0 items-center gap-3">
+              <div className="flex min-w-0 flex-1 items-center gap-2.5">
                 {layout.mode === "single" && (
                   <button
                     type="button"
                     onClick={() => setMobilePane("list")}
                     title={t("backToConversationList")}
-                    className="hover-menu -ml-1.5 rounded-lg p-1.5 transition"
+                    className="hover-menu -ml-1.5 shrink-0 rounded-lg p-1.5 transition"
                     style={{ color: "var(--text-secondary)" }}
                   >
                     <ArrowLeft className="h-5 w-5" />
@@ -16702,9 +16974,9 @@ export default function App() {
                           size="sm"
                         />
                       )}
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <h2 className="truncate text-[16px] font-semibold">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <h2 className="min-w-0 truncate text-[16px] font-semibold">
                             {headerPrimaryTitle || activeThread.title}
                           </h2>
                           {headerOriginalTitle && (
@@ -16825,7 +17097,44 @@ export default function App() {
                   );
                 })()}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex shrink-0 items-center gap-1 @[640px]:gap-1.5">
+                {pinnedMessages.length > 0 && isPinBannerDismissed && (
+                  <button
+                    type="button"
+                    data-testid="restore-pinned-banner-btn"
+                    onClick={() => {
+                      const tid = activeThread.id;
+                      setDismissedPinBannerByThread((prev) => {
+                        if (!prev[tid]) return prev;
+                        const next = { ...prev };
+                        delete next[tid];
+                        return next;
+                      });
+                    }}
+                    title={
+                      lang === "en"
+                        ? `Show pinned messages (${pinnedMessages.length})`
+                        : lang === "ko"
+                          ? `고정 메시지 표시 (${pinnedMessages.length})`
+                          : `Hiện tin đã ghim (${pinnedMessages.length})`
+                    }
+                    aria-label={
+                      lang === "en"
+                        ? `Show pinned messages (${pinnedMessages.length})`
+                        : lang === "ko"
+                          ? `고정 메시지 표시 (${pinnedMessages.length})`
+                          : `Hiện tin đã ghim (${pinnedMessages.length})`
+                    }
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-semibold transition hover:opacity-85"
+                    style={{
+                      background: "var(--accent-soft)",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    <Pin className="h-3.5 w-3.5 shrink-0 rotate-45" />
+                    <span className="tabular-nums">{pinnedMessages.length}</span>
+                  </button>
+                )}
                 {activeThread.kind === "direct" &&
                   activeThread.id !== "cloud-me" &&
                   activeThread.id !== myProfile?.uid && (
@@ -16841,7 +17150,7 @@ export default function App() {
                               ? t("callAlreadyActiveTooltip")
                               : t("callVoiceTitle")
                         }
-                        className="rounded-lg p-2 transition hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-40"
+                        className="shrink-0 rounded-lg p-2 transition hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-40"
                         style={{
                           color: activeCallCheck.allowed
                             ? "var(--accent)"
@@ -16865,7 +17174,7 @@ export default function App() {
                               : t("callVideoTitle")
                         }
                         aria-label={t("callVideoTitle")}
-                        className="rounded-lg p-2 transition hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-40"
+                        className="shrink-0 rounded-lg p-2 transition hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-40"
                         style={{
                           color: activeCallCheck.allowed
                             ? "var(--accent)"
@@ -16904,7 +17213,7 @@ export default function App() {
                           }
                         }}
                         title={binding.manifest.name}
-                        className="hidden items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-85 md:inline-flex"
+                        className="hidden shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-85 @[760px]:inline-flex"
                         style={{
                           background: isActivePill ? "var(--accent)" : "var(--accent-soft)",
                           color: isActivePill ? "var(--text-on-accent)" : "var(--accent)",
@@ -16953,7 +17262,7 @@ export default function App() {
                   }}
                   title={t("miniAppSidePanelToggleTitle")}
                   aria-label={t("miniAppSidePanelToggleTitle")}
-                  className="rounded-lg p-2 transition hover:opacity-80"
+                  className="shrink-0 rounded-lg p-2 transition hover:opacity-80"
                   style={{
                     color:
                       miniAppSidePanelOpen && !miniAppFullMode
@@ -16981,7 +17290,7 @@ export default function App() {
                       ? t("autoTranslateOn", { lang: activeThreadLang })
                       : t("autoTranslateOff", { lang: translateCode })
                   }
-                  className="rounded-lg p-2 transition hover:opacity-80"
+                  className="shrink-0 rounded-lg p-2 transition hover:opacity-80"
                   style={{
                     color: activeThreadLang ? "var(--accent)" : "var(--text-secondary)",
                     background: activeThreadLang ? "var(--accent-soft)" : "transparent",
@@ -16998,7 +17307,7 @@ export default function App() {
                     });
                   }}
                   title={t("searchInChatTitle")}
-                  className="rounded-lg p-2 hover:opacity-80"
+                  className="shrink-0 rounded-lg p-2 hover:opacity-80"
                   style={{
                     color: inChatSearchOpen ? "var(--accent)" : "var(--text-secondary)",
                     background: inChatSearchOpen ? "var(--accent-soft)" : "transparent",
@@ -17016,7 +17325,7 @@ export default function App() {
                     }
                   }}
                   title={t("threadInfoTitle")}
-                  className="rounded-lg p-2 hover:opacity-80"
+                  className="shrink-0 rounded-lg p-2 hover:opacity-80"
                   style={{
                     color: drawerOpen && !activeThreadRootId ? "var(--accent)" : "var(--text-secondary)",
                   }}
@@ -17026,7 +17335,7 @@ export default function App() {
               </div>
             </header>
 
-            {currentPinned && (
+            {currentPinned && !isPinBannerDismissed && (
               <div
                 ref={pinnedBarRef}
                 className="relative shrink-0 text-[13px]"
@@ -17035,7 +17344,7 @@ export default function App() {
                   borderBottom: "1px solid var(--border-subtle)",
                 }}
               >
-                <div className="flex items-center justify-between gap-3 px-4 py-2">
+                <div className="flex items-center justify-between gap-2 px-4 py-2">
                   <button
                     type="button"
                     onClick={() => void jumpToMsg(currentPinned.msg_id)}
@@ -17055,8 +17364,8 @@ export default function App() {
                       >
                         <span>{t("pinnedBadgeTitle")}</span>
                         {pinnedMessages.length > 1 && (
-                          <span>
-                            ({(pinnedIdx % pinnedMessages.length) + 1}/{pinnedMessages.length})
+                          <span className="tabular-nums">
+                            ({activePinnedIdx + 1}/{pinnedMessages.length})
                           </span>
                         )}
                       </div>
@@ -17068,17 +17377,46 @@ export default function App() {
                       </div>
                     </div>
                   </button>
-                  <div className="flex shrink-0 items-center gap-1">
+                  <div className="flex shrink-0 items-center gap-0.5">
                     {pinnedMessages.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => setPinnedIdx((i) => (i + 1) % pinnedMessages.length)}
-                        title={t("pinnedNextTitle")}
-                        className="hover-menu rounded-lg p-1.5"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        <ChevronDown className="h-4 w-4" />
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPinnedIdx(
+                              (i) => (i - 1 + pinnedMessages.length) % pinnedMessages.length,
+                            )
+                          }
+                          title={
+                            lang === "en"
+                              ? "Previous pinned message"
+                              : lang === "ko"
+                                ? "이전 고정 메시지"
+                                : "Tin ghim trước"
+                          }
+                          aria-label={
+                            lang === "en"
+                              ? "Previous pinned message"
+                              : lang === "ko"
+                                ? "이전 고정 메시지"
+                                : "Tin ghim trước"
+                          }
+                          className="hover-menu rounded-lg p-1.5"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          <ChevronUp className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPinnedIdx((i) => (i + 1) % pinnedMessages.length)}
+                          title={t("pinnedNextTitle")}
+                          aria-label={t("pinnedNextTitle")}
+                          className="hover-menu rounded-lg p-1.5"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          <ChevronDown className="h-4 w-4" />
+                        </button>
+                      </>
                     )}
                     <button
                       type="button"
@@ -17095,8 +17433,28 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleTogglePinMessage(currentPinned)}
-                      title={t("unpinThisMsg")}
+                      data-testid="dismiss-pinned-banner-btn"
+                      onClick={() => {
+                        setPinnedListOpen(false);
+                        setDismissedPinBannerByThread((prev) => ({
+                          ...prev,
+                          [activeThread.id]: pinnedMessages.map((pm) => pm.msg_id),
+                        }));
+                      }}
+                      title={
+                        lang === "en"
+                          ? "Hide pinned banner"
+                          : lang === "ko"
+                            ? "고정 배너 숨기기"
+                            : "Ẩn thanh tin ghim"
+                      }
+                      aria-label={
+                        lang === "en"
+                          ? "Hide pinned banner"
+                          : lang === "ko"
+                            ? "고정 배너 숨기기"
+                            : "Ẩn thanh tin ghim"
+                      }
                       className="hover-menu rounded-lg p-1.5"
                       style={{ color: "var(--text-secondary)" }}
                     >
@@ -17108,55 +17466,179 @@ export default function App() {
                 {pinnedListOpen && (
                   <div
                     data-teza-floating-popup="true"
-                    className="absolute inset-x-0 top-full z-30 max-h-64 overflow-y-auto px-3 py-2 shadow-2xl"
+                    className="absolute inset-x-0 top-full z-30 flex max-h-[min(420px,60vh)] flex-col overflow-hidden shadow-2xl"
                     style={{
-                      background: "var(--bg-sidebar)",
+                      background: "var(--bg-panel-solid)",
                       borderBottom: "1px solid var(--border-subtle)",
                     }}
                   >
-                    <div
-                      className="mb-1.5 px-1 text-xs font-semibold uppercase tracking-wider"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      {t("pinnedListHeader", { count: pinnedMessages.length })}
-                    </div>
-                    <div className="space-y-1">
-                      {pinnedMessages.map((pm, idx) => (
+                    <div className="shrink-0 space-y-2 px-3 pt-2 pb-1.5">
+                      <div
+                        className="flex items-center justify-between px-1 text-xs font-semibold uppercase tracking-wider"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <span>{t("pinnedListHeader", { count: pinnedMessages.length })}</span>
+                        <span className="tabular-nums opacity-75">
+                          {activePinnedIdx + 1}/{pinnedMessages.length}
+                        </span>
+                      </div>
+                      {pinnedMessages.length > 5 && (
                         <div
-                          key={pm.msg_id}
-                          className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5"
-                          style={{ background: "var(--bg-surface)" }}
+                          className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs"
+                          style={{
+                            background: "var(--bg-surface)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
                         >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setPinnedIdx(idx);
-                              setPinnedListOpen(false);
-                              void jumpToMsg(pm.msg_id);
-                            }}
-                            className="min-w-0 flex-1 text-left transition hover:opacity-85"
-                          >
-                            <div className="truncate text-xs font-semibold" style={{ color: "var(--accent)" }}>
-                              {pm.sender_name || t("msgFallbackLabel")} ·{" "}
-                              {pm.ts > 0 ? formatThreadTime(pm.ts, lang) : ""}
-                            </div>
-                            <div className="truncate text-[13px]" style={{ color: "var(--text-primary)" }}>
-                              {formatTezaAppPreview(pm.text) ||
-                                pm.attachment_name ||
-                                t("attachmentFallbackLabel")}
-                            </div>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleTogglePinMessage(pm)}
-                            title={t("unpinThisMsg")}
-                            className="hover-menu shrink-0 rounded-lg p-1.5"
+                          <Search
+                            className="h-3.5 w-3.5 shrink-0"
                             style={{ color: "var(--text-secondary)" }}
-                          >
-                            <PinOff className="h-3.5 w-3.5" />
-                          </button>
+                          />
+                          <input
+                            value={pinnedFilterQuery}
+                            onChange={(e) => setPinnedFilterQuery(e.target.value)}
+                            placeholder={
+                              lang === "en"
+                                ? "Filter pinned messages..."
+                                : lang === "ko"
+                                  ? "고정 메시지 필터..."
+                                  : "Lọc nhanh tin đã ghim..."
+                            }
+                            className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+                          />
+                          {pinnedFilterQuery && (
+                            <button
+                              type="button"
+                              onClick={() => setPinnedFilterQuery("")}
+                              title={t("clearSearchTitle")}
+                              className="hover-menu rounded p-0.5"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          )}
                         </div>
-                      ))}
+                      )}
+                    </div>
+                    <div className="min-h-0 flex-1 space-y-1 overflow-y-auto px-3 pb-2.5">
+                      {(() => {
+                        const fq = pinnedFilterQuery.trim();
+                        const indexed = pinnedMessages.map((pm, origIdx) => ({ pm, origIdx }));
+                        const filteredPins = fq
+                          ? indexed.filter(({ pm }) =>
+                              matchesSearchQuery(
+                                `${pm.sender_name || ""}\n${formatTezaAppPreview(pm.text) || ""}\n${pm.attachment_name || ""}`,
+                                fq,
+                              ),
+                            )
+                          : indexed;
+                        if (filteredPins.length === 0) {
+                          return (
+                            <div
+                              className="py-4 text-center text-xs"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {t("emptySearch")}
+                            </div>
+                          );
+                        }
+                        return filteredPins.map(({ pm, origIdx }) => {
+                          const isCurrentPin = origIdx === activePinnedIdx;
+                          const isConfirmingUnpin = confirmUnpinId === pm.msg_id;
+                          return (
+                            <div
+                              key={pm.msg_id}
+                              className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 transition"
+                              style={{
+                                background: isCurrentPin
+                                  ? "var(--accent-soft)"
+                                  : "var(--bg-surface)",
+                                border: isCurrentPin
+                                  ? "1px solid var(--accent)"
+                                  : "1px solid transparent",
+                              }}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPinnedIdx(origIdx);
+                                  setPinnedListOpen(false);
+                                  void jumpToMsg(pm.msg_id);
+                                }}
+                                className="min-w-0 flex-1 text-left transition hover:opacity-85"
+                              >
+                                <div
+                                  className="flex items-center gap-1.5 truncate text-xs font-semibold"
+                                  style={{ color: "var(--accent)" }}
+                                >
+                                  <span className="shrink-0 tabular-nums opacity-80">
+                                    #{origIdx + 1}
+                                  </span>
+                                  <span className="truncate">
+                                    {pm.sender_name || t("msgFallbackLabel")} ·{" "}
+                                    {pm.ts > 0 ? formatThreadTime(pm.ts, lang) : ""}
+                                  </span>
+                                </div>
+                                <div
+                                  className="truncate text-[13px]"
+                                  style={{ color: "var(--text-primary)" }}
+                                >
+                                  {formatTezaAppPreview(pm.text) ||
+                                    pm.attachment_name ||
+                                    t("attachmentFallbackLabel")}
+                                </div>
+                              </button>
+                              {isConfirmingUnpin ? (
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setConfirmUnpinId(null);
+                                      handleTogglePinMessage(pm);
+                                    }}
+                                    className="rounded-lg px-2 py-1 text-[11px] font-semibold transition hover:opacity-90"
+                                    style={{
+                                      background: "var(--danger-bg)",
+                                      color: "var(--danger-text)",
+                                    }}
+                                  >
+                                    {lang === "en"
+                                      ? "Confirm"
+                                      : lang === "ko"
+                                        ? "확인"
+                                        : "Xác nhận"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmUnpinId(null)}
+                                    className="hover-menu rounded-lg px-1.5 py-1 text-[11px] font-medium"
+                                    style={{ color: "var(--text-secondary)" }}
+                                  >
+                                    {t("cancel")}
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmUnpinId(pm.msg_id)}
+                                  title={t("unpinThisMsg")}
+                                  className="hover-menu inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium transition"
+                                  style={{ color: "var(--text-secondary)" }}
+                                >
+                                  <PinOff className="h-3.5 w-3.5 shrink-0" />
+                                  <span>
+                                    {lang === "en"
+                                      ? "Unpin"
+                                      : lang === "ko"
+                                        ? "고정 해제"
+                                        : "Bỏ ghim"}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          );
+                        });
+                      })()}
                     </div>
                   </div>
                 )}
@@ -17833,7 +18315,7 @@ export default function App() {
                     ? () => void bridge.sendTyping(activeThread.id)
                     : undefined
                 }
-                onBuzz={handleSendBuzz}
+                onBuzz={activeThread.kind === "cloud" ? undefined : handleSendBuzz}
                 onOpenReminder={
                   activeThread.kind !== "cloud" ? () => setCreateReminderOpen(true) : undefined
                 }
@@ -17892,52 +18374,68 @@ export default function App() {
         )}
       </main>
 
-      {/* Mini App Side Panel beside the chat view (HTML flex layout — zero WebView2 Z-order bugs) */}
-      {miniAppSidePanelOpen && !miniAppFullMode && !aiChatOpen && (
-        <Suspense fallback={null}>
-          <MiniAppSidePanel
-            open
-            fullMode={false}
-            isLocked={effectiveLocked}
-            theme={theme}
-            activeThread={
-              activeThread
-                ? {
-                    threadId: activeThread.id,
-                    title: activeThread.title,
-                    kind: activeThread.kind,
-                  }
-                : null
-            }
-            personalApps={miniApps}
-            groupActiveApps={activeGroupApprovedMiniApps}
-            session={activeMiniAppSession}
-            loading={miniAppSessionLoading}
-            error={miniAppSessionError}
-            permissions={activeMiniAppPermissions}
-            forwardedEvent={forwardedToMiniApp}
-            groupDbEvent={groupDbUpdateForMiniApp}
-            onSelectApp={(appId, opts) =>
-              void openMiniAppWithPermissionCheck({
-                appId,
-                mode: "side-panel",
-                groupId: opts?.groupId ?? null,
-              })
-            }
-            onReloadSession={handleReloadMiniAppSession}
-            onToggleFullMode={() => setMiniAppFullMode(true)}
-            onOpenHub={() => {
-              setMiniAppFullMode(false);
-              setWebAppHubOpen(true);
-            }}
-            onClose={handleCloseMiniAppSidePanel}
-            onForwardedConsumed={handleForwardedMiniAppConsumed}
-            onSetPermission={handleSetMiniAppPermission}
-            onPermissionRequired={handleMiniAppPermissionRequired}
-            onRpcError={showError}
-          />
-        </Suspense>
-      )}
+      {/* Mini App Side Panel beside the chat view (overlay drawer on narrow windows < 1160px) */}
+      {miniAppSidePanelOpen && !miniAppFullMode && !aiChatOpen && (() => {
+        const panelNode = (
+          <Suspense fallback={null}>
+            <MiniAppSidePanel
+              open
+              fullMode={false}
+              isLocked={effectiveLocked}
+              theme={theme}
+              activeThread={
+                activeThread
+                  ? {
+                      threadId: activeThread.id,
+                      title: activeThread.title,
+                      kind: activeThread.kind,
+                    }
+                  : null
+              }
+              personalApps={miniApps}
+              groupActiveApps={activeGroupApprovedMiniApps}
+              session={activeMiniAppSession}
+              loading={miniAppSessionLoading}
+              error={miniAppSessionError}
+              permissions={activeMiniAppPermissions}
+              forwardedEvent={forwardedToMiniApp}
+              groupDbEvent={groupDbUpdateForMiniApp}
+              onSelectApp={(appId, opts) =>
+                void openMiniAppWithPermissionCheck({
+                  appId,
+                  mode: "side-panel",
+                  groupId: opts?.groupId ?? null,
+                })
+              }
+              onReloadSession={handleReloadMiniAppSession}
+              onToggleFullMode={() => setMiniAppFullMode(true)}
+              onOpenHub={() => {
+                setMiniAppFullMode(false);
+                setWebAppHubOpen(true);
+              }}
+              onClose={handleCloseMiniAppSidePanel}
+              onForwardedConsumed={handleForwardedMiniAppConsumed}
+              onSetPermission={handleSetMiniAppPermission}
+              onPermissionRequired={handleMiniAppPermissionRequired}
+              onRpcError={showError}
+            />
+          </Suspense>
+        );
+        if (layout.autoCompactDrawer) {
+          return (
+            <>
+              <div
+                className="fixed inset-0 z-30 bg-black/40"
+                onClick={handleCloseMiniAppSidePanel}
+              />
+              <div className="miniapp-compact-overlay teza-anim-slide-right fixed inset-y-0 right-0 z-40 flex w-[min(420px,100vw)] overflow-hidden shadow-2xl">
+                {panelNode}
+              </div>
+            </>
+          );
+        }
+        return panelNode;
+      })()}
 
       {/* Right Info Drawer */}
       {drawerOpen && activeThread && !aiChatOpen && (
@@ -18026,7 +18524,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setDrawerOpen(false)}
-                  className="rounded-lg p-1 hover:bg-white/10"
+                  className="hover-menu rounded-lg p-1"
                   style={{ color: "var(--text-secondary)" }}
                   title={t("close")}
                 >
@@ -18078,7 +18576,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setDrawerOpen(false)}
-              className="rounded-lg p-1 hover:bg-white/10"
+              className="hover-menu rounded-lg p-1"
               style={{ color: "var(--text-secondary)" }}
               title={t("close")}
             >
@@ -18242,7 +18740,9 @@ export default function App() {
             <div className="selectable-text mt-0.5 text-xs opacity-60">ID: {activeThread.id}</div>
           </div>
 
-          <div className="mt-4 grid grid-cols-4 gap-1.5 text-xs">
+          <div
+            className={`mt-4 grid ${activeThread.kind === "cloud" ? "grid-cols-2" : "grid-cols-4"} gap-1.5 text-xs`}
+          >
             <button
               type="button"
               onClick={() => void handleTogglePin(activeThread)}
@@ -18255,34 +18755,40 @@ export default function App() {
               {activeThread.is_pinned ? <PinOff className="h-4 w-4" /> : <Pin className="h-4 w-4" />}
               <span>{activeThread.is_pinned ? t("unpinShort") : t("pinShort")}</span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (isThreadCurrentlyMuted(activeThread)) {
-                  void handleToggleMute(activeThread);
-                } else {
-                  setDrawerMuteOpen((v) => !v);
-                }
-              }}
-              className="flex flex-col items-center gap-1 rounded-xl py-2 transition hover:opacity-85"
-              style={{
-                background: "var(--bg-surface)",
-                color: isThreadCurrentlyMuted(activeThread) ? "var(--status-warn-text)" : "var(--text-secondary)",
-              }}
-            >
-              {isThreadCurrentlyMuted(activeThread) ? (
-                <Bell className="h-4 w-4" />
-              ) : (
-                <BellOff className="h-4 w-4" />
-              )}
-              <span>
-                {isThreadCurrentlyMuted(activeThread)
-                  ? formatMuteUntil(activeThread.muted_until_ts)
-                    ? t("unmuteUntilShort", { time: formatMuteUntil(activeThread.muted_until_ts) ?? "" })
-                    : t("unmuteShort")
-                  : t("muteShort")}
-              </span>
-            </button>
+            {activeThread.kind !== "cloud" && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (isThreadCurrentlyMuted(activeThread)) {
+                    void handleToggleMute(activeThread);
+                  } else {
+                    setDrawerMuteOpen((v) => !v);
+                  }
+                }}
+                className="flex flex-col items-center gap-1 rounded-xl py-2 transition hover:opacity-85"
+                style={{
+                  background: "var(--bg-surface)",
+                  color: isThreadCurrentlyMuted(activeThread)
+                    ? "var(--status-warn-text)"
+                    : "var(--text-secondary)",
+                }}
+              >
+                {isThreadCurrentlyMuted(activeThread) ? (
+                  <Bell className="h-4 w-4" />
+                ) : (
+                  <BellOff className="h-4 w-4" />
+                )}
+                <span>
+                  {isThreadCurrentlyMuted(activeThread)
+                    ? formatMuteUntil(activeThread.muted_until_ts)
+                      ? t("unmuteUntilShort", {
+                          time: formatMuteUntil(activeThread.muted_until_ts) ?? "",
+                        })
+                      : t("unmuteShort")
+                    : t("muteShort")}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() =>
@@ -18308,30 +18814,32 @@ export default function App() {
                 </>
               )}
             </button>
-            <button
-              type="button"
-              onClick={() => void handleToggleArchive(activeThread, !activeThread.is_archived)}
-              className="flex flex-col items-center gap-1 rounded-xl py-2 transition hover:opacity-85"
-              style={{
-                background: "var(--bg-surface)",
-                color: activeThread.is_archived ? "var(--accent)" : "var(--text-secondary)",
-              }}
-            >
-              {activeThread.is_archived ? (
-                <>
-                  <ArchiveRestore className="h-4 w-4" />
-                  <span>{t("unarchiveShort")}</span>
-                </>
-              ) : (
-                <>
-                  <Archive className="h-4 w-4" />
-                  <span>{t("archiveShort")}</span>
-                </>
-              )}
-            </button>
+            {activeThread.kind !== "cloud" && (
+              <button
+                type="button"
+                onClick={() => void handleToggleArchive(activeThread, !activeThread.is_archived)}
+                className="flex flex-col items-center gap-1 rounded-xl py-2 transition hover:opacity-85"
+                style={{
+                  background: "var(--bg-surface)",
+                  color: activeThread.is_archived ? "var(--accent)" : "var(--text-secondary)",
+                }}
+              >
+                {activeThread.is_archived ? (
+                  <>
+                    <ArchiveRestore className="h-4 w-4" />
+                    <span>{t("unarchiveShort")}</span>
+                  </>
+                ) : (
+                  <>
+                    <Archive className="h-4 w-4" />
+                    <span>{t("archiveShort")}</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
 
-          {drawerMuteOpen && !isThreadCurrentlyMuted(activeThread) && (
+          {activeThread.kind !== "cloud" && drawerMuteOpen && !isThreadCurrentlyMuted(activeThread) && (
             <div
               className="mt-2 rounded-xl p-2"
               style={{ background: "var(--bg-surface)", border: "1px solid var(--border-subtle)" }}
@@ -18520,7 +19028,10 @@ export default function App() {
                       </span>
                     </label>
                     {kickError && (
-                      <div className="mt-1.5 text-[11px] leading-snug text-rose-400">
+                      <div
+                        className="mt-1.5 text-[11px] leading-snug"
+                        style={{ color: "var(--danger-text)" }}
+                      >
                         {kickError}
                       </div>
                     )}
@@ -18836,7 +19347,16 @@ export default function App() {
                   onOpenCreatePoll={
                     activeThread.kind === "group" ? () => setCreatePollOpen(true) : undefined
                   }
-                  onJumpToMsg={(msgId) => jumpToActiveThreadMsg(msgId)}
+                  onJumpToMsg={(msgId) => {
+                    const tid = activeThread.id;
+                    setDismissedPinBannerByThread((prev) => {
+                      if (!prev[tid]) return prev;
+                      const next = { ...prev };
+                      delete next[tid];
+                      return next;
+                    });
+                    jumpToActiveThreadMsg(msgId);
+                  }}
                   onOpenProfile={(uid) => pushDrawerProfile(uid)}
                 />
               </Suspense>
@@ -19016,44 +19536,86 @@ export default function App() {
                 )}
               </div>
 
-              <div className="mb-2 flex gap-1 rounded-xl p-1" style={{ background: "var(--bg-surface)" }}>
-                <button
-                  type="button"
-                  onClick={() => setDetailsTab("media")}
-                  className="flex flex-1 items-center justify-center gap-1 rounded-lg py-1 text-[12px] font-medium transition"
-                  style={{
-                    background: detailsTab === "media" ? "var(--bg-hover)" : "transparent",
-                    color: detailsTab === "media" ? "var(--accent)" : "var(--text-secondary)",
-                  }}
-                >
-                  <ImageIcon className="h-3.5 w-3.5" />
-                  {t("tabMedia", { count: drawerMediaItems.length })}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDetailsTab("files")}
-                  className="flex flex-1 items-center justify-center gap-1 rounded-lg py-1 text-[12px] font-medium transition"
-                  style={{
-                    background: detailsTab === "files" ? "var(--bg-hover)" : "transparent",
-                    color: detailsTab === "files" ? "var(--accent)" : "var(--text-secondary)",
-                  }}
-                >
-                  <FileText className="h-3.5 w-3.5" />
-                  {t("tabFiles", { count: drawerFileItems.length })}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDetailsTab("links")}
-                  className="flex flex-1 items-center justify-center gap-1 rounded-lg py-1 text-[12px] font-medium transition"
-                  style={{
-                    background: detailsTab === "links" ? "var(--bg-hover)" : "transparent",
-                    color: detailsTab === "links" ? "var(--accent)" : "var(--text-secondary)",
-                  }}
-                >
-                  <Link2 className="h-3.5 w-3.5" />
-                  {t("tabLinks", { count: drawerLinkItems.length })}
-                </button>
-              </div>
+              {(() => {
+                const supportsServerStore =
+                  activeThread.kind === "group" || activeThread.kind === "cloud";
+                const showMediaCount =
+                  (!supportsServerStore && (!detailsLoading || Boolean(activeThreadDetails))) ||
+                  Boolean(activeMediaStoreMediaEntry?.fetched) ||
+                  drawerMediaItems.length > 0;
+                const showFilesCount =
+                  (!supportsServerStore && (!detailsLoading || Boolean(activeThreadDetails))) ||
+                  Boolean(activeMediaStoreFilesEntry?.fetched) ||
+                  drawerFileItems.length > 0;
+                const showLinksCount =
+                  (!supportsServerStore && (!detailsLoading || Boolean(activeThreadDetails))) ||
+                  Boolean(activeMediaStoreLinksEntry?.fetched) ||
+                  drawerLinkItems.length > 0;
+                const mediaTabLabel = showMediaCount
+                  ? t("tabMedia", { count: drawerMediaItems.length })
+                  : lang === "en"
+                    ? "Media"
+                    : lang === "ko"
+                      ? "사진"
+                      : "Ảnh";
+                const filesTabLabel = showFilesCount
+                  ? t("tabFiles", { count: drawerFileItems.length })
+                  : lang === "en"
+                    ? "Files"
+                    : lang === "ko"
+                      ? "파일"
+                      : "Tệp";
+                const linksTabLabel = showLinksCount
+                  ? t("tabLinks", { count: drawerLinkItems.length })
+                  : lang === "en"
+                    ? "Links"
+                    : lang === "ko"
+                      ? "링크"
+                      : "Link";
+                return (
+                  <div
+                    className="mb-2 flex gap-1 rounded-xl p-1"
+                    style={{ background: "var(--bg-surface)" }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setDetailsTab("media")}
+                      className="flex flex-1 items-center justify-center gap-1 rounded-lg py-1 text-[12px] font-medium transition"
+                      style={{
+                        background: detailsTab === "media" ? "var(--bg-hover)" : "transparent",
+                        color: detailsTab === "media" ? "var(--accent)" : "var(--text-secondary)",
+                      }}
+                    >
+                      <ImageIcon className="h-3.5 w-3.5" />
+                      {mediaTabLabel}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDetailsTab("files")}
+                      className="flex flex-1 items-center justify-center gap-1 rounded-lg py-1 text-[12px] font-medium transition"
+                      style={{
+                        background: detailsTab === "files" ? "var(--bg-hover)" : "transparent",
+                        color: detailsTab === "files" ? "var(--accent)" : "var(--text-secondary)",
+                      }}
+                    >
+                      <FileText className="h-3.5 w-3.5" />
+                      {filesTabLabel}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDetailsTab("links")}
+                      className="flex flex-1 items-center justify-center gap-1 rounded-lg py-1 text-[12px] font-medium transition"
+                      style={{
+                        background: detailsTab === "links" ? "var(--bg-hover)" : "transparent",
+                        color: detailsTab === "links" ? "var(--accent)" : "var(--text-secondary)",
+                      }}
+                    >
+                      <Link2 className="h-3.5 w-3.5" />
+                      {linksTabLabel}
+                    </button>
+                  </div>
+                );
+              })()}
 
               <div className="mb-2 space-y-1.5">
                 <div
@@ -19147,7 +19709,7 @@ export default function App() {
                             e.preventDefault();
                             e.stopPropagation();
                             setDrawerContextMenu({
-                              x: Math.max(8, Math.min(e.clientX, window.innerWidth - 220)),
+                              x: Math.max(8, Math.min(e.clientX, window.innerWidth - 232)),
                               y: Math.max(8, Math.min(e.clientY, window.innerHeight - 230)),
                               item,
                               tab: "media",
@@ -19231,11 +19793,11 @@ export default function App() {
                     </button>
                   )}
                   </div>
-                ) : (
+                ) : !currentMediaStoreEntry?.loading ? (
                   <div className="py-4 text-center text-xs opacity-60">
                     {drawerMediaQuery.trim() ? t("mediaStoreEmpty") : t("noMediaYet")}
                   </div>
-                )
+                ) : null
               ) : detailsTab === "files" ? (
                 drawerFileItems.length > 0 ? (
                 <div className="space-y-1.5">
@@ -19250,7 +19812,7 @@ export default function App() {
                           e.preventDefault();
                           e.stopPropagation();
                           setDrawerContextMenu({
-                            x: Math.max(8, Math.min(e.clientX, window.innerWidth - 220)),
+                            x: Math.max(8, Math.min(e.clientX, window.innerWidth - 232)),
                             y: Math.max(8, Math.min(e.clientY, window.innerHeight - 230)),
                             item,
                             tab: "files",
@@ -19308,11 +19870,11 @@ export default function App() {
                     </button>
                   )}
                 </div>
-                ) : (
+                ) : !currentMediaStoreEntry?.loading ? (
                   <div className="py-4 text-center text-xs opacity-60">
                     {drawerMediaQuery.trim() ? t("mediaStoreEmpty") : t("noFilesYet")}
                   </div>
-                )
+                ) : null
               ) : drawerLinkItems.length > 0 ? (
                 <div className="space-y-1.5">
                   {drawerLinkItems.slice(0, drawerLimits.links).map((item) => {
@@ -19327,7 +19889,7 @@ export default function App() {
                           e.preventDefault();
                           e.stopPropagation();
                           setDrawerContextMenu({
-                            x: Math.max(8, Math.min(e.clientX, window.innerWidth - 220)),
+                            x: Math.max(8, Math.min(e.clientX, window.innerWidth - 232)),
                             y: Math.max(8, Math.min(e.clientY, window.innerHeight - 230)),
                             item,
                             tab: "links",
@@ -19383,24 +19945,23 @@ export default function App() {
                     </button>
                   )}
                 </div>
-              ) : (
+              ) : !currentMediaStoreEntry?.loading ? (
                 <div className="py-4 text-center text-xs opacity-60">
                   {drawerMediaQuery.trim() ? t("mediaStoreEmpty") : t("noLinksYet")}
                 </div>
-              )}
+              ) : null}
 
               {(activeThread.kind === "group" || activeThread.kind === "cloud") &&
-                serverMediaStore.threadId === activeThread.id &&
-                serverMediaStore.tab === detailsTab &&
-                (serverMediaStore.loading || serverMediaStore.hasMore) && (
+                currentMediaStoreEntry &&
+                (currentMediaStoreEntry.loading || currentMediaStoreEntry.hasMore) && (
                   <button
                     type="button"
-                    disabled={serverMediaStore.loading}
+                    disabled={currentMediaStoreEntry.loading}
                     onClick={handleLoadMoreMediaStore}
                     className="hover-surface mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-center text-xs font-medium transition disabled:opacity-60"
                     style={{ color: "var(--accent)", background: "var(--bg-surface)" }}
                   >
-                    {serverMediaStore.loading ? (
+                    {currentMediaStoreEntry.loading ? (
                       <>
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         <span>{t("mediaStoreLoading")}</span>
@@ -19410,6 +19971,44 @@ export default function App() {
                     )}
                   </button>
                 )}
+
+              {(activeThread.kind === "direct" ||
+                (activeThread.kind === "cloud" &&
+                  Boolean(currentMediaStoreEntry?.fetched) &&
+                  !currentMediaStoreEntry?.loading &&
+                  (currentMediaStoreEntry?.items.length ?? 0) === 0)) && (
+                <div
+                  className="mt-2.5 flex items-start gap-2 rounded-lg px-2.5 py-2 text-[11px] leading-relaxed"
+                  style={{
+                    background: "var(--bg-surface)",
+                    color: "var(--text-secondary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-80" />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <p>
+                      {lang === "en"
+                        ? "Media, files, and links reflect locally synced history. Scroll up in chat or use Phone Sync to load older messages."
+                        : lang === "ko"
+                          ? "사진, 파일 및 링크는 로컬에 동기화된 대화 기록을 기준으로 표시됩니다. 이전 메시지를 불러오려면 채팅에서 위로 스크롤하거나 휴대폰 동기화를 사용하세요."
+                          : "Ảnh, tệp và liên kết hiển thị theo lịch sử đã đồng bộ trên máy này. Kéo lên trong cuộc trò chuyện hoặc dùng Đồng bộ điện thoại để tải thêm tin cũ."}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setPhoneSyncModalOpen(true)}
+                      className="font-medium hover:underline"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      {lang === "en"
+                        ? "Open Phone Sync"
+                        : lang === "ko"
+                          ? "휴대폰 동기화 열기"
+                          : "Mở Đồng bộ từ điện thoại"}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
@@ -19528,119 +20127,123 @@ export default function App() {
               </>
             )}
           </button>
-          {isThreadCurrentlyMuted(threadMenu.thread, muteTickNow) ? (
-            <button
-              type="button"
-              onClick={() => {
-                void handleToggleMute(threadMenu.thread);
-                setThreadMenu(null);
-              }}
-              className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-            >
-              <Bell className="h-3.5 w-3.5" />
-              <span>
-                {formatMuteUntil(threadMenu.thread.muted_until_ts)
-                  ? t("unmuteUntil", { time: formatMuteUntil(threadMenu.thread.muted_until_ts) ?? "" })
-                  : t("unmuteThread")}
-              </span>
-            </button>
-          ) : (
-            <div className="px-3 py-1.5">
-              <div
-                className="mb-1.5 flex items-center gap-1.5 text-[12px] font-medium"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                <BellOff className="h-3.5 w-3.5" />
-                <span>{t("muteTitle")}</span>
-              </div>
-              <div className="flex flex-wrap gap-1">
-                {[
-                  { label: "1h", secs: 3600 },
-                  { label: "4h", secs: 14400 },
-                  { label: "8h", secs: 28800 },
-                  { label: "24h", secs: 86400 },
-                  { label: t("muteForever"), secs: undefined },
-                ].map((opt) => (
-                  <button
-                    key={opt.label}
-                    type="button"
-                    onClick={() => {
-                      void handleToggleMute(threadMenu.thread, opt.secs);
-                      setThreadMenu(null);
-                    }}
-                    className="hover-menu rounded-md px-2 py-1 text-[11px] font-medium transition"
-                    style={{
-                      background: "var(--bg-surface)",
-                      color: "var(--text-primary)",
-                    }}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-          <div className="my-1 h-px" style={{ background: "var(--border-subtle)" }} />
-          {!threadMenu.thread.is_archived && !threadMenu.thread.is_hidden && (
-            <button
-              type="button"
-              onClick={() => {
-                void handleToggleLowPriority(
-                  threadMenu.thread,
-                  !threadMenu.thread.is_low_priority,
-                );
-                setThreadMenu(null);
-              }}
-              className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-            >
-              {threadMenu.thread.is_low_priority ? (
-                <>
-                  <ArrowUpCircle className="h-3.5 w-3.5" /> {t("moveToPriorityThread")}
-                </>
+          {threadMenu.thread.kind !== "cloud" && (
+            <>
+              {isThreadCurrentlyMuted(threadMenu.thread, muteTickNow) ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleToggleMute(threadMenu.thread);
+                    setThreadMenu(null);
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
+                >
+                  <Bell className="h-3.5 w-3.5" />
+                  <span>
+                    {formatMuteUntil(threadMenu.thread.muted_until_ts)
+                      ? t("unmuteUntil", { time: formatMuteUntil(threadMenu.thread.muted_until_ts) ?? "" })
+                      : t("unmuteThread")}
+                  </span>
+                </button>
               ) : (
-                <>
-                  <ArrowDownCircle className="h-3.5 w-3.5" /> {t("moveToLowPriorityThread")}
-                </>
+                <div className="px-3 py-1.5">
+                  <div
+                    className="mb-1.5 flex items-center gap-1.5 text-[12px] font-medium"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <BellOff className="h-3.5 w-3.5" />
+                    <span>{t("muteTitle")}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {[
+                      { label: "1h", secs: 3600 },
+                      { label: "4h", secs: 14400 },
+                      { label: "8h", secs: 28800 },
+                      { label: "24h", secs: 86400 },
+                      { label: t("muteForever"), secs: undefined },
+                    ].map((opt) => (
+                      <button
+                        key={opt.label}
+                        type="button"
+                        onClick={() => {
+                          void handleToggleMute(threadMenu.thread, opt.secs);
+                          setThreadMenu(null);
+                        }}
+                        className="hover-menu rounded-md px-2 py-1 text-[11px] font-medium transition"
+                        style={{
+                          background: "var(--bg-surface)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               )}
-            </button>
+              <div className="my-1 h-px" style={{ background: "var(--border-subtle)" }} />
+              {!threadMenu.thread.is_archived && !threadMenu.thread.is_hidden && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleToggleLowPriority(
+                      threadMenu.thread,
+                      !threadMenu.thread.is_low_priority,
+                    );
+                    setThreadMenu(null);
+                  }}
+                  className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
+                >
+                  {threadMenu.thread.is_low_priority ? (
+                    <>
+                      <ArrowUpCircle className="h-3.5 w-3.5" /> {t("moveToPriorityThread")}
+                    </>
+                  ) : (
+                    <>
+                      <ArrowDownCircle className="h-3.5 w-3.5" /> {t("moveToLowPriorityThread")}
+                    </>
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  const target = threadMenu.thread;
+                  setThreadMenu(null);
+                  handleRequestHideThread(target);
+                }}
+                className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
+              >
+                {threadMenu.thread.is_hidden ? (
+                  <>
+                    <Eye className="h-3.5 w-3.5" /> {t("unhideThread")}
+                  </>
+                ) : (
+                  <>
+                    <EyeOff className="h-3.5 w-3.5" /> {t("hideThread")}
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void handleToggleArchive(threadMenu.thread, !threadMenu.thread.is_archived);
+                  setThreadMenu(null);
+                }}
+                className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
+              >
+                {threadMenu.thread.is_archived ? (
+                  <>
+                    <ArchiveRestore className="h-3.5 w-3.5" /> {t("unarchiveThread")}
+                  </>
+                ) : (
+                  <>
+                    <Archive className="h-3.5 w-3.5" /> {t("archiveThread")}
+                  </>
+                )}
+              </button>
+            </>
           )}
-          <button
-            type="button"
-            onClick={() => {
-              const target = threadMenu.thread;
-              setThreadMenu(null);
-              handleRequestHideThread(target);
-            }}
-            className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-          >
-            {threadMenu.thread.is_hidden ? (
-              <>
-                <Eye className="h-3.5 w-3.5" /> {t("unhideThread")}
-              </>
-            ) : (
-              <>
-                <EyeOff className="h-3.5 w-3.5" /> {t("hideThread")}
-              </>
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              void handleToggleArchive(threadMenu.thread, !threadMenu.thread.is_archived);
-              setThreadMenu(null);
-            }}
-            className="hover-menu flex w-full items-center gap-2 px-3 py-2 text-left text-[13.5px]"
-          >
-            {threadMenu.thread.is_archived ? (
-              <>
-                <ArchiveRestore className="h-3.5 w-3.5" /> {t("unarchiveThread")}
-              </>
-            ) : (
-              <>
-                <Archive className="h-3.5 w-3.5" /> {t("archiveThread")}
-              </>
-            )}
-          </button>
           {threadMenu.thread.kind !== "cloud" && (
             <div>
               <button
@@ -20186,7 +20789,7 @@ export default function App() {
           style={{
             left: `${drawerContextMenu.x}px`,
             top: `${drawerContextMenu.y}px`,
-            background: "var(--bg-sidebar)",
+            background: "var(--bg-panel-solid)",
             border: "1px solid var(--border-subtle)",
             color: "var(--text-primary)",
           }}
@@ -20327,12 +20930,13 @@ export default function App() {
             onOpenLightbox={(item: MediaHubItemDto, allVisual: MediaHubItemDto[]) => {
               const gallery: LightboxItem[] = allVisual
                 .filter((it) => Boolean(it.attachment_url))
-                .map((it) => ({
+                .map((it): LightboxItem & { thumbUrl?: string } => ({
                   url: normalizeMediaRequestUrl(it.attachment_url) || it.attachment_url || "",
                   title: it.attachment_name || it.thread_title || "Media",
                   kind: it.category === "video" ? "video" : "image",
                   threadId: it.thread_id,
                   msgId: it.msg_id,
+                  thumbUrl: normalizeMediaRequestUrl(it.thumb_url) || it.thumb_url || undefined,
                 }));
               const idx = gallery.findIndex(
                 (g) => g.msgId === item.msg_id && g.threadId === item.thread_id,
@@ -20340,16 +20944,16 @@ export default function App() {
               if (idx >= 0) {
                 setLightboxState({ items: gallery, index: idx });
               } else if (item.attachment_url) {
+                const singleItem: LightboxItem & { thumbUrl?: string } = {
+                  url: normalizeMediaRequestUrl(item.attachment_url) || item.attachment_url,
+                  title: item.attachment_name || item.thread_title || "Media",
+                  kind: item.category === "video" ? "video" : "image",
+                  threadId: item.thread_id,
+                  msgId: item.msg_id,
+                  thumbUrl: normalizeMediaRequestUrl(item.thumb_url) || item.thumb_url || undefined,
+                };
                 setLightboxState({
-                  items: [
-                    {
-                      url: normalizeMediaRequestUrl(item.attachment_url) || item.attachment_url,
-                      title: item.attachment_name || item.thread_title || "Media",
-                      kind: item.category === "video" ? "video" : "image",
-                      threadId: item.thread_id,
-                      msgId: item.msg_id,
-                    },
-                  ],
+                  items: [singleItem],
                   index: 0,
                 });
               }
@@ -20372,9 +20976,14 @@ export default function App() {
                   invalidateCachedMediaUrl(it.thumb_url);
                 }
               }
-              for (const s of serverMediaStore.items) {
-                invalidateCachedMediaUrl(s.src_url);
-                invalidateCachedMediaUrl(s.thumb_url);
+              for (const threadTabs of Object.values(serverMediaStoreCacheRef.current)) {
+                for (const entry of Object.values(threadTabs)) {
+                  if (!entry) continue;
+                  for (const s of entry.items) {
+                    invalidateCachedMediaUrl(s.src_url);
+                    invalidateCachedMediaUrl(s.thumb_url);
+                  }
+                }
               }
               if (activeThread?.id) void refreshActiveThreadStorageUsage(activeThread.id);
             }}
@@ -20859,7 +21468,7 @@ export default function App() {
                   : "bottom-4 right-4"
           }`}
           style={{
-            background: "var(--bg-sidebar)",
+            background: "var(--bg-panel-solid)",
             border: webNotifyToast.is_buzz
               ? "1px solid rgba(245, 158, 11, 0.55)"
               : "1px solid var(--border-subtle)",
@@ -20869,7 +21478,9 @@ export default function App() {
           <span
             aria-hidden="true"
             className="absolute inset-y-0 left-0 w-[3px]"
-            style={{ background: webNotifyToast.is_buzz ? "#f59e0b" : "var(--accent)" }}
+            style={{
+              background: webNotifyToast.is_buzz ? "var(--status-warn-text)" : "var(--accent)",
+            }}
           />
           <div className="shrink-0 pl-0.5">
             <ThreadAvatar
@@ -21020,7 +21631,7 @@ export default function App() {
                   ? "var(--danger-bg)"
                   : callNotice.tone === "warn"
                     ? "rgba(245, 158, 11, 0.16)"
-                    : "var(--bg-sidebar)",
+                    : "var(--bg-panel-solid)",
               border:
                 callNotice.tone === "warn"
                   ? "1px solid rgba(245, 158, 11, 0.45)"
@@ -21029,7 +21640,7 @@ export default function App() {
                 callNotice.tone === "error"
                   ? "var(--danger-text)"
                   : callNotice.tone === "warn"
-                    ? "#f59e0b"
+                    ? "var(--status-warn-text)"
                     : "var(--text-primary)",
             }}
           >
@@ -21131,7 +21742,12 @@ export default function App() {
         >
           <Clock
             className="h-4 w-4 shrink-0"
-            style={{ color: scheduleAlertNotice.tone === "error" ? "var(--danger-text)" : "#f59e0b" }}
+            style={{
+              color:
+                scheduleAlertNotice.tone === "error"
+                  ? "var(--danger-text)"
+                  : "var(--status-warn-text)",
+            }}
           />
           <span className="min-w-0 flex-1 break-words">{scheduleAlertNotice.text}</span>
           <button
@@ -21304,8 +21920,8 @@ export default function App() {
                 type="button"
                 disabled={enablingMiniAppBuilder}
                 onClick={() => void handleConfirmEnableAiMiniAppBuilder()}
-                className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-60"
-                style={{ background: "var(--accent)" }}
+                className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition hover:opacity-90 disabled:opacity-60"
+                style={{ background: "var(--accent)", color: "var(--text-on-accent)" }}
               >
                 {enablingMiniAppBuilder ? (
                   <>

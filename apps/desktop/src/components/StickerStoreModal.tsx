@@ -285,7 +285,7 @@ export function StickerStoreModal({
   return (
     <div
       data-testid="sticker-store-modal"
-      className="fixed inset-0 z-[95] flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-[85] flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
       onClick={onClose}
     >
       <div

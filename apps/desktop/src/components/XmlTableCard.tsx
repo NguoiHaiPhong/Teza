@@ -87,7 +87,7 @@ export function XmlTableCard({
   onSaveFile,
   onShowNotice,
 }: XmlTableCardProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const cacheKey = `${threadId}|${msgId}|${url}`;
   const cached = XML_CARD_CACHE.get(cacheKey);
 
@@ -95,11 +95,30 @@ export function XmlTableCard({
   const [rawXml, setRawXml] = useState<string>(cached?.rawXml ?? "");
   const [table, setTable] = useState<ParsedTableData | null>(cached?.table ?? null);
   const [failed, setFailed] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copiedKind, setCopiedKind] = useState<"excel" | "xml" | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [modalTab, setModalTab] = useState<"table" | "raw">("table");
   const [searchQuery, setSearchQuery] = useState("");
   const backdropMouseDownRef = useRef(false);
+
+  const clearCopiedTimer = () => {
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      clearCopiedTimer();
+    };
+  }, []);
+
+  useEffect(() => {
+    clearCopiedTimer();
+    setCopiedKind(null);
+  }, [modalTab]);
 
   useEffect(() => {
     const hit = XML_CARD_CACHE.get(cacheKey);
@@ -162,9 +181,13 @@ export function XmlTableCard({
     if (!table) return;
     try {
       await copyTableForExcel(table);
-      setCopied(true);
+      clearCopiedTimer();
+      setCopiedKind("excel");
       onShowNotice?.(t("xmlTableCopiedForExcel"), "success");
-      window.setTimeout(() => setCopied(false), 2000);
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedKind((prev) => (prev === "excel" ? null : prev));
+      }, 2000);
     } catch (err) {
       onShowNotice?.(
         err instanceof Error ? err.message : t("xmlTableLoadFallback"),
@@ -178,9 +201,13 @@ export function XmlTableCard({
     if (!rawXml) return;
     try {
       await copyTextReliable(rawXml);
-      setCopied(true);
+      clearCopiedTimer();
+      setCopiedKind("xml");
       onShowNotice?.(t("xmlTableCopiedRawXml"), "success");
-      window.setTimeout(() => setCopied(false), 2000);
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedKind((prev) => (prev === "xml" ? null : prev));
+      }, 2000);
     } catch (err) {
       onShowNotice?.(
         err instanceof Error ? err.message : t("xmlTableLoadFallback"),
@@ -196,28 +223,42 @@ export function XmlTableCard({
   };
 
   const isFiltered = searchQuery.trim().length > 0;
-  const filteredModalRows = useMemo(() => {
+  const hasModalHeaderRow = Boolean(table && table.rows.length > 1);
+  const modalHeaderRow = hasModalHeaderRow && table ? table.rows[0] : null;
+  const totalDataRows = table ? (hasModalHeaderRow ? table.rows.length - 1 : table.rows.length) : 0;
+  const matchedDataRows = useMemo(() => {
     if (!table) return [];
+    const dataStartIdx = table.rows.length > 1 ? 1 : 0;
+    const dataRows = table.rows.slice(dataStartIdx);
     const q = searchQuery.trim().toLowerCase();
     if (!q) {
-      return table.rows.slice(0, MODAL_MAX_RENDER_ROWS).map((row, idx) => ({ row, idx }));
+      return dataRows.map((row, offset) => ({ row, idx: offset + dataStartIdx }));
     }
     const out: Array<{ row: TableCell[]; idx: number }> = [];
-    for (let i = 0; i < table.rows.length; i++) {
-      const row = table.rows[i];
-      if (i === 0 || row.some((c) => c.text.toLowerCase().includes(q))) {
-        out.push({ row, idx: i });
-        if (out.length >= MODAL_MAX_RENDER_ROWS) break;
+    for (let i = 0; i < dataRows.length; i++) {
+      const row = dataRows[i];
+      if (row.some((c) => c.text.toLowerCase().includes(q))) {
+        out.push({ row, idx: i + dataStartIdx });
       }
     }
     return out;
   }, [table, searchQuery]);
+  const renderedModalDataRows = useMemo(
+    () => matchedDataRows.slice(0, MODAL_MAX_RENDER_ROWS),
+    [matchedDataRows],
+  );
+  const noMatchingRowsLabel =
+    lang === "en"
+      ? "No matching rows"
+      : lang === "ko"
+        ? "일치하는 행이 없습니다"
+        : "Không tìm thấy dòng phù hợp";
 
   // Loading state
   if (loading) {
     return (
       <div
-        className="mb-1 flex min-w-[230px] items-center gap-2.5 rounded-xl px-3 py-2"
+        className="mb-1 flex min-w-0 max-w-full items-center gap-2.5 rounded-xl px-3 py-2"
         style={{
           background: "var(--card-bg)",
           border: "1px solid var(--border-subtle)",
@@ -295,8 +336,9 @@ export function XmlTableCard({
         onDoubleClick={(e) => {
           if (!selectMode) e.stopPropagation();
         }}
-        className="mb-1 w-full min-w-[250px] max-w-[520px] overflow-hidden rounded-xl"
+        className="mb-1 w-full min-w-0 max-w-full overflow-hidden rounded-xl"
         style={{
+          maxWidth: "min(520px, 100%)",
           background: "var(--bg-sidebar)",
           border: "1px solid var(--border-subtle)",
           color: "var(--text-primary)",
@@ -332,9 +374,15 @@ export function XmlTableCard({
                 onClick={(e) => void handleCopyForExcel(e)}
                 title={t("xmlTableCopyForExcel")}
                 className="hover-menu rounded-md p-1 transition"
-                style={{ color: copied ? "#10b981" : "var(--text-secondary)" }}
+                style={{
+                  color: copiedKind === "excel" ? "var(--status-success-text)" : "var(--text-secondary)",
+                }}
               >
-                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedKind === "excel" ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
               </button>
               <button
                 type="button"
@@ -444,7 +492,7 @@ export function XmlTableCard({
               onClick={(e) => e.stopPropagation()}
               className="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl shadow-2xl"
               style={{
-                background: "var(--bg-sidebar)",
+                background: "var(--bg-panel-solid)",
                 border: "1px solid var(--border-subtle)",
                 color: "var(--text-primary)",
               }}
@@ -475,7 +523,7 @@ export function XmlTableCard({
                       className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition"
                       style={
                         modalTab === "table"
-                          ? { background: "var(--accent)", color: "#fff" }
+                          ? { background: "var(--accent)", color: "var(--text-on-accent)" }
                           : { color: "var(--text-secondary)" }
                       }
                     >
@@ -488,7 +536,7 @@ export function XmlTableCard({
                       className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition"
                       style={
                         modalTab === "raw"
-                          ? { background: "var(--accent)", color: "#fff" }
+                          ? { background: "var(--accent)", color: "var(--text-on-accent)" }
                           : { color: "var(--text-secondary)" }
                       }
                     >
@@ -497,22 +545,32 @@ export function XmlTableCard({
                     </button>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={(e) =>
-                      void (modalTab === "raw" ? handleCopyRawXml(e) : handleCopyForExcel(e))
-                    }
-                    className="hover-menu inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition"
-                    style={{
-                      background: "var(--accent-soft)",
-                      color: copied ? "#10b981" : "var(--accent)",
-                    }}
-                  >
-                    {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                    <span>
-                      {modalTab === "raw" ? t("xmlTableCopyRawXml") : t("xmlTableCopyForExcel")}
-                    </span>
-                  </button>
+                  {(() => {
+                    const isModalCopied =
+                      modalTab === "raw" ? copiedKind === "xml" : copiedKind === "excel";
+                    return (
+                      <button
+                        type="button"
+                        onClick={(e) =>
+                          void (modalTab === "raw" ? handleCopyRawXml(e) : handleCopyForExcel(e))
+                        }
+                        className="hover-menu inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition"
+                        style={{
+                          background: "var(--accent-soft)",
+                          color: isModalCopied ? "var(--status-success-text)" : "var(--accent)",
+                        }}
+                      >
+                        {isModalCopied ? (
+                          <Check className="h-3.5 w-3.5" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {modalTab === "raw" ? t("xmlTableCopyRawXml") : t("xmlTableCopyForExcel")}
+                        </span>
+                      </button>
+                    );
+                  })()}
 
                   {onSaveFile && (
                     <button
@@ -567,8 +625,8 @@ export function XmlTableCard({
                   </div>
                   <span className="select-none text-xs tabular-nums" style={{ color: "var(--text-secondary)" }}>
                     {t("xmlTableMatchedRows", {
-                      shown: filteredModalRows.length,
-                      total: table.rowCount,
+                      shown: matchedDataRows.length,
+                      total: totalDataRows,
                     })}
                   </span>
                 </div>
@@ -578,28 +636,65 @@ export function XmlTableCard({
               <div className="min-h-0 flex-1 overflow-auto p-3">
                 {modalTab === "table" ? (
                   <table className="selectable-text w-full border-collapse text-[13px] leading-snug">
+                    {modalHeaderRow && (
+                      <thead
+                        className="sticky top-0 z-10"
+                        style={{ background: "var(--bg-panel-solid)" }}
+                      >
+                        <tr>
+                          {modalHeaderRow.map((cell, cIdx) => (
+                            <th
+                              key={cIdx}
+                              colSpan={cell.colSpan}
+                              className="cursor-text border px-2.5 py-1.5 align-middle whitespace-pre-wrap break-words"
+                              style={{
+                                ...getCellInlineStyle(cell, true),
+                                ...(!cell.bgColor
+                                  ? { background: "var(--bg-panel-solid)" }
+                                  : undefined),
+                                boxShadow: "inset 0 -1px 0 var(--border-subtle)",
+                              }}
+                            >
+                              {cell.text}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                    )}
                     <tbody>
-                      {filteredModalRows.map(({ row, idx }) => {
-                        const isFirstHeader = idx === 0 && table.rowCount > 1;
-                        return (
+                      {renderedModalDataRows.length === 0 ? (
+                        <tr data-testid="xml-table-empty-search">
+                          <td
+                            colSpan={Math.max(1, table.colCount)}
+                            className="border px-4 py-10 text-center text-xs"
+                            style={{
+                              borderColor: "var(--border-subtle)",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            {noMatchingRowsLabel}
+                          </td>
+                        </tr>
+                      ) : (
+                        renderedModalDataRows.map(({ row, idx }) => (
                           <tr key={idx}>
                             {row.map((cell, cIdx) => {
-                              const Tag = cell.isHeader || isFirstHeader ? "th" : "td";
+                              const Tag = cell.isHeader ? "th" : "td";
                               return (
                                 <Tag
                                   key={cIdx}
                                   colSpan={cell.colSpan}
                                   rowSpan={isFiltered ? undefined : cell.rowSpan}
                                   className="cursor-text border px-2.5 py-1.5 align-middle whitespace-pre-wrap break-words"
-                                  style={getCellInlineStyle(cell, isFirstHeader)}
+                                  style={getCellInlineStyle(cell, false)}
                                 >
                                   {cell.text}
                                 </Tag>
                               );
                             })}
                           </tr>
-                        );
-                      })}
+                        ))
+                      )}
                     </tbody>
                   </table>
                 ) : (

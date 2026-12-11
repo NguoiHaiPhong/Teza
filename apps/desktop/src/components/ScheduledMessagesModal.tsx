@@ -197,6 +197,7 @@ export function ScheduledMessagesModal({
   const [submitting, setSubmitting] = useState(false);
   const [busyRowId, setBusyRowId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [timeBumpedNotice, setTimeBumpedNotice] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{
     tone: "ok" | "warn" | "error";
     text: string;
@@ -225,6 +226,7 @@ export function ScheduledMessagesModal({
   useEffect(() => {
     if (!open) return;
     setEditingItem(null);
+    setFilterTab("pending");
     setTaskKind("message");
     setNoTargetForAi(false);
     setText("");
@@ -238,6 +240,7 @@ export function ScheduledMessagesModal({
     setConfirmRowAction(null);
     setConfirmCloseDraft(false);
     setThreadSearch("");
+    setTimeBumpedNotice(null);
     setFeedback(null);
 
     const currentThreads = threadsRef.current;
@@ -284,10 +287,15 @@ export function ScheduledMessagesModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, isLocked, confirmCloseDraft, onClose]);
 
-  const filteredThreads = useMemo(
-    () => filterThreadsBySearchQuery(threads, threadSearch, 60),
-    [threads, threadSearch],
-  );
+  const RECIPIENT_THREAD_LIMIT = 60;
+  const { filteredThreads, totalMatchingThreads } = useMemo(() => {
+    const all = filterThreadsBySearchQuery(threads, threadSearch);
+    return {
+      filteredThreads: all.slice(0, RECIPIENT_THREAD_LIMIT),
+      totalMatchingThreads: all.length,
+    };
+  }, [threads, threadSearch]);
+  const isRecipientListTruncated = totalMatchingThreads > filteredThreads.length;
 
   const selectedThread = useMemo(
     () => threads.find((t) => t.id === selectedThreadId) ?? null,
@@ -329,6 +337,7 @@ export function ScheduledMessagesModal({
 
   const applyTimePreset = (mode: "10m" | "1h" | "today18" | "tomorrow9") => {
     const now = Date.now();
+    setTimeBumpedNotice(null);
     if (mode === "10m") {
       setDateTimeStr(toLocalDatetimeInputValue(now + 10 * 60_000));
       return;
@@ -363,6 +372,7 @@ export function ScheduledMessagesModal({
     setMisfirePolicy("send_on_resume");
     setMisfireGraceSecs(600);
     setConfirmCloseDraft(false);
+    setTimeBumpedNotice(null);
   };
 
   const resetFormToCreate = () => {
@@ -379,8 +389,16 @@ export function ScheduledMessagesModal({
     setAttachmentPath(item.attachment_path || "");
     setSnapshotAttachment(Boolean(item.snapshot_attachment));
     setAttachmentSizeBytes(null);
-    const futureFallback = item.send_at_ts > now ? item.send_at_ts : now + 10 * 60_000;
+    const wasPast = item.send_at_ts <= now;
+    const futureFallback = wasPast ? now + 10 * 60_000 : item.send_at_ts;
     setDateTimeStr(toLocalDatetimeInputValue(futureFallback, now));
+    setTimeBumpedNotice(
+      wasPast
+        ? t("schedPastTimeBumpedNotice", {
+            original: formatLocalDateTime(item.send_at_ts, false, locale),
+          })
+        : null,
+    );
     setRecurrence(item.recurrence);
     setMisfirePolicy(item.misfire_policy);
     setMisfireGraceSecs(item.misfire_grace_secs > 0 ? item.misfire_grace_secs : 600);
@@ -703,7 +721,10 @@ export function ScheduledMessagesModal({
     }
   };
 
-  const hasDraftContent = Boolean(text.trim() || attachmentPath.trim());
+  const hasDraftContent =
+    taskKind === "ai_prompt"
+      ? Boolean(text.trim())
+      : Boolean(text.trim() || attachmentPath.trim());
   const selectedAttachmentBasename = extractAttachmentBasename(attachmentPath);
   const editingUntargetedAiItem = Boolean(
     editingItem && !(editingItem.thread_id || "").trim(),
@@ -715,6 +736,9 @@ export function ScheduledMessagesModal({
       onClick={requestCloseModal}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("navScheduledMessagesMenu")}
         className="flex h-[86vh] max-h-[760px] w-full max-w-5xl flex-col overflow-hidden rounded-2xl shadow-2xl"
         style={{
           background: "var(--bg-panel-solid)",
@@ -1070,6 +1094,14 @@ export function ScheduledMessagesModal({
                         })
                       )}
                     </div>
+                    {isRecipientListTruncated && (
+                      <p className="px-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                        {t("folderThreadListTruncatedHint", {
+                          shown: filteredThreads.length,
+                          total: totalMatchingThreads,
+                        })}
+                      </p>
+                    )}
                   </div>
                 ) : (
                   <div className="space-y-2">
@@ -1139,7 +1171,7 @@ export function ScheduledMessagesModal({
                 </label>
                 <span
                   className="font-mono text-[11px]"
-                  style={{ color: text.length > 4000 ? "#f87171" : "var(--text-secondary)" }}
+                  style={{ color: text.length > 4000 ? "var(--danger-text)" : "var(--text-secondary)" }}
                 >
                   {text.length}/4000
                 </span>
@@ -1300,7 +1332,10 @@ export function ScheduledMessagesModal({
               <input
                 type="datetime-local"
                 value={dateTimeStr}
-                onChange={(e) => setDateTimeStr(e.target.value)}
+                onChange={(e) => {
+                  setDateTimeStr(e.target.value);
+                  if (timeBumpedNotice) setTimeBumpedNotice(null);
+                }}
                 className="w-full rounded-xl px-3 py-2 text-xs outline-none"
                 style={{
                   background: "var(--bg-surface)",
@@ -1308,6 +1343,19 @@ export function ScheduledMessagesModal({
                   color: "var(--text-primary)",
                 }}
               />
+              {timeBumpedNotice && (
+                <div
+                  className="mt-1.5 flex items-start gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] leading-relaxed"
+                  style={{
+                    background: "rgba(245, 158, 11, 0.14)",
+                    color: "var(--status-warn-text)",
+                    border: "1px solid rgba(245, 158, 11, 0.3)",
+                  }}
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{timeBumpedNotice}</span>
+                </div>
+              )}
             </div>
 
             {/* Recurrence */}

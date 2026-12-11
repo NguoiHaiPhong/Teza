@@ -254,7 +254,7 @@ export function PasscodeLockScreen({
       aria-modal="true"
       aria-labelledby="passcode-lock-title"
       tabIndex={-1}
-      className="fixed inset-0 z-[90] flex flex-col items-center justify-center gap-4 p-4 outline-none"
+      className="fixed inset-0 z-[100] flex flex-col items-center justify-center gap-4 p-4 outline-none"
       style={{ background: "var(--bg-stage)", color: "var(--text-primary)" }}
     >
       {activeCallBanner && (

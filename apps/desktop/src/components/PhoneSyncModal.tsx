@@ -6,6 +6,7 @@ import type {
   LocalMediaRelinkProgressDto,
   PhoneSyncStatusDto,
 } from "../types";
+import { isImeComposingEvent } from "../utils/searchNormalize";
 import PhoneHistorySyncPanel from "./PhoneHistorySyncPanel";
 
 interface Props {
@@ -34,6 +35,7 @@ export default function PhoneSyncModal({
   useEffect(() => {
     if (!open || isLocked) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isImeComposingEvent(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

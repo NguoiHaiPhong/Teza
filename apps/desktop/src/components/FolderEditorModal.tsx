@@ -22,23 +22,29 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useI18n } from "../i18n";
+import { useI18n, type TranslationKey } from "../i18n";
 import type { ChatFolderDto, ThreadDto, ThreadKind } from "../types";
 import { filterThreadsBySearchQuery, isImeComposingEvent } from "../utils/searchNormalize";
 import { filterThreadsByFolder, moveArrayItem } from "../utils/threadState";
 import { ThreadAvatar } from "./ThreadAvatar";
 
-export const FOLDER_ICON_OPTIONS: { id: string; label: string; icon: typeof Folder }[] = [
-  { id: "folder", label: "Thư mục", icon: Folder },
-  { id: "briefcase", label: "Công việc", icon: Briefcase },
-  { id: "star", label: "Quan trọng", icon: Star },
-  { id: "heart", label: "Gia đình", icon: Heart },
-  { id: "users", label: "Nhóm", icon: Users },
-  { id: "user", label: "Cá nhân", icon: User },
-  { id: "tag", label: "Thẻ nhãn", icon: Tag },
-  { id: "bookmark", label: "Lưu trữ", icon: Bookmark },
-  { id: "flame", label: "Ưu tiên", icon: Flame },
-  { id: "shield", label: "Nội bộ", icon: Shield },
+const FOLDER_THREAD_LIST_LIMIT = 120;
+
+export const FOLDER_ICON_OPTIONS: {
+  id: string;
+  labelKey: TranslationKey;
+  icon: typeof Folder;
+}[] = [
+  { id: "folder", labelKey: "folderIconFolder", icon: Folder },
+  { id: "briefcase", labelKey: "folderIconBriefcase", icon: Briefcase },
+  { id: "star", labelKey: "folderIconStar", icon: Star },
+  { id: "heart", labelKey: "folderIconHeart", icon: Heart },
+  { id: "users", labelKey: "folderIconUsers", icon: Users },
+  { id: "user", labelKey: "folderIconUser", icon: User },
+  { id: "tag", labelKey: "folderIconTag", icon: Tag },
+  { id: "bookmark", labelKey: "folderIconBookmark", icon: Bookmark },
+  { id: "flame", labelKey: "folderIconFlame", icon: Flame },
+  { id: "shield", labelKey: "folderIconShield", icon: Shield },
 ];
 
 export function renderFolderIcon(iconId: string, className = "h-5 w-5") {
@@ -147,10 +153,14 @@ export function FolderEditorModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, isLocked, saving, onClose]);
 
-  const filteredThreads = useMemo(
-    () => filterThreadsBySearchQuery(threads, threadSearch, 120),
-    [threads, threadSearch],
-  );
+  const { filteredThreads, totalMatchingThreads } = useMemo(() => {
+    const all = filterThreadsBySearchQuery(threads, threadSearch);
+    return {
+      filteredThreads: all.slice(0, FOLDER_THREAD_LIST_LIMIT),
+      totalMatchingThreads: all.length,
+    };
+  }, [threads, threadSearch]);
+  const isThreadListTruncated = totalMatchingThreads > filteredThreads.length;
 
   if (!open) return null;
 
@@ -256,6 +266,9 @@ export function FolderEditorModal({
       }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("folderModalTitle")}
         className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl shadow-2xl"
         style={{
           background: "var(--bg-panel-solid)",
@@ -274,9 +287,13 @@ export function FolderEditorModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
-            className="hover-menu rounded-lg p-1.5"
+            disabled={saving}
+            onClick={() => {
+              if (!saving) onClose();
+            }}
+            className="hover-menu rounded-lg p-1.5 disabled:cursor-not-allowed disabled:opacity-50"
             title={t("close")}
+            aria-label={t("close")}
           >
             <X className="h-4 w-4" style={{ color: "var(--text-secondary)" }} />
           </button>
@@ -497,11 +514,13 @@ export function FolderEditorModal({
                   {FOLDER_ICON_OPTIONS.map((opt) => {
                     const Icon = opt.icon;
                     const active = editing.icon === opt.id;
+                    const iconLabel = t(opt.labelKey);
                     return (
                       <button
                         key={opt.id}
                         type="button"
-                        title={opt.label}
+                        title={iconLabel}
+                        aria-label={iconLabel}
                         onClick={() => setEditing((prev) => ({ ...prev, icon: opt.id }))}
                         className="rounded-lg p-2 transition"
                         style={{
@@ -599,73 +618,101 @@ export function FolderEditorModal({
                 className="max-h-56 flex-1 space-y-1 overflow-y-auto rounded-xl p-2"
                 style={{ background: "var(--bg-stage)", border: "1px solid var(--border-subtle)" }}
               >
-                {filteredThreads.map((thread) => {
-                  const excluded = (editing.excluded_thread_ids ?? []).includes(thread.id);
-                  const picked =
-                    threadListTab === "include" ? editing.thread_ids.includes(thread.id) : excluded;
-                  return (
-                    <button
-                      key={thread.id}
-                      type="button"
-                      onClick={() =>
-                        threadListTab === "include"
-                          ? toggleThreadId(thread.id)
-                          : toggleExcludedThreadId(thread.id)
-                      }
-                      className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition"
-                      style={{
-                        background: picked
-                          ? threadListTab === "exclude"
-                            ? "rgba(244,63,94,0.16)"
-                            : "var(--accent-soft)"
-                          : "transparent",
-                      }}
-                    >
-                      <span
-                        className="flex h-4 w-4 shrink-0 items-center justify-center rounded border"
-                        style={{
-                          borderColor: picked
-                            ? threadListTab === "exclude"
-                              ? "#fb7185"
-                              : "var(--accent)"
-                            : "var(--border-subtle)",
-                          background: picked
-                            ? threadListTab === "exclude"
-                              ? "#e11d48"
-                              : "var(--accent)"
-                            : "transparent",
-                          color: "var(--text-on-accent)",
-                        }}
+                {filteredThreads.length === 0 ? (
+                  <div
+                    className="py-6 text-center text-xs"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {threadSearch.trim() ? t("schedNoMatchingThreads") : t("folderNoThreadsEmpty")}
+                  </div>
+                ) : (
+                  <>
+                    {filteredThreads.map((thread) => {
+                      const excluded = (editing.excluded_thread_ids ?? []).includes(thread.id);
+                      const picked =
+                        threadListTab === "include" ? editing.thread_ids.includes(thread.id) : excluded;
+                      return (
+                        <button
+                          key={thread.id}
+                          type="button"
+                          onClick={() =>
+                            threadListTab === "include"
+                              ? toggleThreadId(thread.id)
+                              : toggleExcludedThreadId(thread.id)
+                          }
+                          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition"
+                          style={{
+                            background: picked
+                              ? threadListTab === "exclude"
+                                ? "rgba(244,63,94,0.16)"
+                                : "var(--accent-soft)"
+                              : "transparent",
+                          }}
+                        >
+                          <span
+                            className="flex h-4 w-4 shrink-0 items-center justify-center rounded border"
+                            style={{
+                              borderColor: picked
+                                ? threadListTab === "exclude"
+                                  ? "#fb7185"
+                                  : "var(--accent)"
+                                : "var(--border-subtle)",
+                              background: picked
+                                ? threadListTab === "exclude"
+                                  ? "#e11d48"
+                                  : "var(--accent)"
+                                : "transparent",
+                              color:
+                                picked && threadListTab === "exclude"
+                                  ? "#ffffff"
+                                  : "var(--text-on-accent)",
+                            }}
+                          >
+                            {picked &&
+                              (threadListTab === "exclude" ? (
+                                <Ban className="h-3 w-3" />
+                              ) : (
+                                <Check className="h-3 w-3" />
+                              ))}
+                          </span>
+                          <ThreadAvatar avatar={thread.avatar} title={thread.title} kind={thread.kind} size="sm" />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[13.5px] font-medium">{thread.title}</div>
+                          </div>
+                          <span className="shrink-0 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                            {thread.kind === "group"
+                              ? t("threadKindGroupShort")
+                              : thread.kind === "cloud"
+                                ? t("folderCloud")
+                                : t("threadKindDirectShort")}
+                          </span>
+                        </button>
+                      );
+                    })}
+                    {isThreadListTruncated && (
+                      <div
+                        className="px-2 py-1.5 text-center text-[11px]"
+                        style={{ color: "var(--text-secondary)" }}
                       >
-                        {picked &&
-                          (threadListTab === "exclude" ? (
-                            <Ban className="h-3 w-3" />
-                          ) : (
-                            <Check className="h-3 w-3" />
-                          ))}
-                      </span>
-                      <ThreadAvatar avatar={thread.avatar} title={thread.title} kind={thread.kind} size="sm" />
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-[13.5px] font-medium">{thread.title}</div>
+                        {t("folderThreadListTruncatedHint", {
+                          shown: filteredThreads.length,
+                          total: totalMatchingThreads,
+                        })}
                       </div>
-                      <span className="shrink-0 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                        {thread.kind === "group"
-                          ? t("threadKindGroupShort")
-                          : thread.kind === "cloud"
-                            ? t("folderCloud")
-                            : t("threadKindDirectShort")}
-                      </span>
-                    </button>
-                  );
-                })}
+                    )}
+                  </>
+                )}
               </div>
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
-                onClick={onClose}
-                className="hover-menu rounded-xl px-4 py-2 text-[13.5px] font-medium"
+                disabled={saving}
+                onClick={() => {
+                  if (!saving) onClose();
+                }}
+                className="hover-menu rounded-xl px-4 py-2 text-[13.5px] font-medium disabled:cursor-not-allowed disabled:opacity-50"
                 style={{ background: "var(--bg-surface)" }}
               >
                 {t("close")}

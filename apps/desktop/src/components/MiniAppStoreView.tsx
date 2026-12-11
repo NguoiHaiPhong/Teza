@@ -40,7 +40,7 @@ import {
   normalizeStoreSourceUrl,
   shortSha256,
 } from "../utils/miniAppBridge";
-import { matchesSearchQuery } from "../utils/searchNormalize";
+import { isImeComposingEvent, matchesSearchQuery } from "../utils/searchNormalize";
 import { getMiniAppPermissionMeta } from "./MiniAppPermissionModal";
 
 type StoreCategoryId = "all" | "personal" | "group" | "hr" | "business" | "utility";
@@ -74,7 +74,13 @@ export function MiniAppStoreView({
   onLaunchMiniApp,
   onCatalogCountChange,
 }: MiniAppStoreViewProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const deleteSourceConfirmPrompt =
+    lang === "en"
+      ? "Remove this custom store source?"
+      : lang === "ko"
+        ? "이 사용자 지정 스토어 소스를 삭제할까요?"
+        : "Xóa nguồn Store tùy chỉnh này?";
 
   const [catalog, setCatalog] = useState<MiniAppStoreCatalogDto | null>(null);
   const [sources, setSources] = useState<MiniAppStoreSourceDto[]>([]);
@@ -85,8 +91,12 @@ export function MiniAppStoreView({
   const [category, setCategory] = useState<StoreCategoryId>("all");
   const [selectedSourceId, setSelectedSourceId] = useState<string>("all");
 
-  // App detail modal state
-  const [selectedItem, setSelectedItem] = useState<MiniAppStoreCatalogItemDto | null>(null);
+  // App detail modal state (derived by ID from catalog?.items so installs/updates refresh immediately)
+  const [selectedItemId, setSelectedItemId] = useState<{
+    sourceId: string;
+    appId: string;
+    fallback: MiniAppStoreCatalogItemDto;
+  } | null>(null);
   const [targetGroupId, setTargetGroupId] = useState<string>(activeGroupId || "");
   const [probedAdminByGroup, setProbedAdminByGroup] = useState<Record<string, boolean | null>>({});
   const [escalationApproved, setEscalationApproved] = useState(false);
@@ -99,6 +109,7 @@ export function MiniAppStoreView({
   // Manage Store Sources modal state
   const [sourcesModalOpen, setSourcesModalOpen] = useState(false);
   const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
+  const [confirmDeleteSourceId, setConfirmDeleteSourceId] = useState<string | null>(null);
   const [srcName, setSrcName] = useState("");
   const [srcUrl, setSrcUrl] = useState("");
   const [srcPubKey, setSrcPubKey] = useState("");
@@ -114,6 +125,18 @@ export function MiniAppStoreView({
       mountedRef.current = false;
     };
   }, []);
+
+  const selectedItem = useMemo<MiniAppStoreCatalogItemDto | null>(() => {
+    if (!selectedItemId) return null;
+    const items = catalog?.items ?? [];
+    return (
+      items.find(
+        (it) => it.source_id === selectedItemId.sourceId && it.app_id === selectedItemId.appId,
+      ) ??
+      items.find((it) => it.app_id === selectedItemId.appId) ??
+      selectedItemId.fallback
+    );
+  }, [selectedItemId, catalog?.items]);
 
   const fetchCatalog = useCallback(
     async (sourceFilter?: string) => {
@@ -150,22 +173,29 @@ export function MiniAppStoreView({
     void fetchCatalog(selectedSourceId);
   }, [fetchCatalog, selectedSourceId]);
 
-  // Keep Escape closing top-most modal
+  // Keep Escape closing top-most modal (capture phase + IME/defaultPrevented guards)
   useEffect(() => {
     if (!selectedItem && !sourcesModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isImeComposingEvent(e)) return;
       if (e.key !== "Escape") return;
       if (sourcesModalOpen && !savingSources) {
         e.preventDefault();
-        setSourcesModalOpen(false);
+        e.stopPropagation();
+        if (confirmDeleteSourceId) {
+          setConfirmDeleteSourceId(null);
+        } else {
+          setSourcesModalOpen(false);
+        }
       } else if (selectedItem && !installingTarget) {
         e.preventDefault();
-        setSelectedItem(null);
+        e.stopPropagation();
+        setSelectedItemId(null);
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedItem, sourcesModalOpen, savingSources, installingTarget]);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [selectedItem, sourcesModalOpen, savingSources, installingTarget, confirmDeleteSourceId]);
 
   const groupTargetsRef = useRef(groupTargets);
   groupTargetsRef.current = groupTargets;
@@ -240,6 +270,7 @@ export function MiniAppStoreView({
 
   const resetSourceForm = () => {
     setEditingSourceId(null);
+    setConfirmDeleteSourceId(null);
     setSrcName("");
     setSrcUrl("");
     setSrcPubKey("");
@@ -248,6 +279,7 @@ export function MiniAppStoreView({
 
   const handleEditSource = (src: MiniAppStoreSourceDto) => {
     setEditingSourceId(src.id);
+    setConfirmDeleteSourceId(null);
     setSrcName(src.name);
     setSrcUrl(src.url);
     setSrcPubKey(src.public_key || "");
@@ -400,8 +432,8 @@ export function MiniAppStoreView({
           text: t("miniAppInstalledToast", { name: item.name }),
         });
       }
-      // Refresh catalog so installed_version & update_available stay accurate
-      void fetchCatalog(selectedSourceId);
+      // Refresh catalog so derived selectedItem (installed_version & update_available) updates immediately
+      await fetchCatalog(selectedSourceId);
     } catch (err) {
       setInstallNotice({
         tone: "error",
@@ -765,7 +797,13 @@ export function MiniAppStoreView({
                   <button
                     type="button"
                     data-testid={`miniapp-store-details-btn-${item.app_id}`}
-                    onClick={() => setSelectedItem(item)}
+                    onClick={() =>
+                      setSelectedItemId({
+                        sourceId: item.source_id,
+                        appId: item.app_id,
+                        fallback: item,
+                      })
+                    }
                     className="hover-menu inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold"
                     style={{
                       background: "var(--bg-surface)",
@@ -798,7 +836,7 @@ export function MiniAppStoreView({
       {selectedItem && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]"
-          onClick={() => !installingTarget && setSelectedItem(null)}
+          onClick={() => !installingTarget && setSelectedItemId(null)}
         >
           <div
             role="dialog"
@@ -847,7 +885,7 @@ export function MiniAppStoreView({
               <button
                 type="button"
                 disabled={Boolean(installingTarget)}
-                onClick={() => setSelectedItem(null)}
+                onClick={() => setSelectedItemId(null)}
                 className="hover-menu rounded-lg p-1.5"
                 style={{ color: "var(--text-secondary)" }}
                 title={t("close")}
@@ -876,6 +914,19 @@ export function MiniAppStoreView({
                 >
                   {scopeBadgeLabel(selectedItem.scope)}
                 </span>
+                {(selectedItem.installed_version || installedById.get(selectedItem.app_id)?.version) &&
+                  !selectedItem.update_available && (
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-semibold"
+                      style={{
+                        background: "rgba(34, 197, 94, 0.16)",
+                        color: "var(--status-success-text)",
+                      }}
+                    >
+                      <Check className="h-3 w-3" />
+                      {t("miniAppStoreInstalledBadge")}
+                    </span>
+                  )}
                 {selectedItem.sha256 && (
                   <span
                     className="rounded-md px-1.5 py-0.5 font-mono text-[10.5px]"
@@ -941,7 +992,8 @@ export function MiniAppStoreView({
                           {selectedItem.added_permissions.map((perm) => (
                             <span
                               key={perm}
-                              className="rounded bg-black/20 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold"
+                              className="rounded px-1.5 py-0.5 font-mono text-[10.5px] font-semibold"
+                              style={{ background: "var(--bg-hover)" }}
                             >
                               + {perm}
                             </span>
@@ -953,7 +1005,8 @@ export function MiniAppStoreView({
                           {selectedItem.added_network_allowlist.map((dom) => (
                             <span
                               key={dom}
-                              className="inline-flex items-center gap-1 rounded bg-black/20 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold"
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-semibold"
+                              style={{ background: "var(--bg-hover)" }}
                             >
                               <Globe className="h-3 w-3" />+ {dom}
                             </span>
@@ -1004,7 +1057,8 @@ export function MiniAppStoreView({
                     ).map((domain) => (
                       <span
                         key={domain}
-                        className="inline-flex items-center gap-1 rounded-md bg-black/20 px-2 py-0.5 font-mono text-[11px] font-semibold"
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold"
+                        style={{ background: "var(--bg-hover)" }}
                       >
                         <Globe className="h-3 w-3 shrink-0" />
                         <span className="break-all">{domain}</span>
@@ -1172,7 +1226,7 @@ export function MiniAppStoreView({
               <button
                 type="button"
                 disabled={Boolean(installingTarget)}
-                onClick={() => setSelectedItem(null)}
+                onClick={() => setSelectedItemId(null)}
                 className="hover-menu rounded-xl px-3.5 py-2 text-xs font-semibold disabled:opacity-50"
                 style={{ background: "var(--bg-surface)", color: "var(--text-primary)" }}
               >
@@ -1245,7 +1299,11 @@ export function MiniAppStoreView({
       {sourcesModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]"
-          onClick={() => !savingSources && setSourcesModalOpen(false)}
+          onClick={() => {
+            if (savingSources) return;
+            setConfirmDeleteSourceId(null);
+            setSourcesModalOpen(false);
+          }}
         >
           <div
             role="dialog"
@@ -1276,7 +1334,10 @@ export function MiniAppStoreView({
               <button
                 type="button"
                 disabled={savingSources}
-                onClick={() => setSourcesModalOpen(false)}
+                onClick={() => {
+                  setConfirmDeleteSourceId(null);
+                  setSourcesModalOpen(false);
+                }}
                 className="hover-menu rounded-lg p-1.5"
                 style={{ color: "var(--text-secondary)" }}
                 title={t("close")}
@@ -1288,94 +1349,140 @@ export function MiniAppStoreView({
             <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-xs">
               {/* Existing Sources */}
               <div className="space-y-2">
-                {sources.map((src) => (
-                  <div
-                    key={src.id}
-                    className="flex items-start justify-between gap-2 rounded-xl p-3"
-                    style={{
-                      background: "var(--bg-surface)",
-                      border: "1px solid var(--border-subtle)",
-                      opacity: src.enabled ? 1 : 0.65,
-                    }}
-                  >
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate font-semibold">{src.name}</span>
-                        {src.official && (
-                          <span
-                            className="rounded-full px-1.5 py-0.5 text-[10px] font-bold"
-                            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                {sources.map((src) => {
+                  const isConfirmingDel = confirmDeleteSourceId === src.id;
+                  return (
+                    <div
+                      key={src.id}
+                      className="space-y-2 rounded-xl p-3"
+                      style={{
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--border-subtle)",
+                        opacity: src.enabled ? 1 : 0.65,
+                      }}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate font-semibold">{src.name}</span>
+                            {src.official && (
+                              <span
+                                className="rounded-full px-1.5 py-0.5 text-[10px] font-bold"
+                                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                              >
+                                {t("miniAppStoreOfficialBadge")}
+                              </span>
+                            )}
+                            {src.public_key && (
+                              <span
+                                className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                                style={{
+                                  background: "rgba(34, 197, 94, 0.14)",
+                                  color: "var(--status-success-text)",
+                                }}
+                              >
+                                <KeyRound className="h-2.5 w-2.5" />
+                                Minisign
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            className="truncate font-mono text-[11px]"
+                            style={{ color: "var(--text-secondary)" }}
+                            title={src.url}
                           >
-                            {t("miniAppStoreOfficialBadge")}
-                          </span>
-                        )}
-                        {src.public_key && (
-                          <span
-                            className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                            {src.url}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={src.enabled}
+                            disabled={savingSources}
+                            onClick={() => void handleToggleSourceEnabled(src)}
+                            className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition disabled:opacity-50"
                             style={{
-                              background: "rgba(34, 197, 94, 0.14)",
-                              color: "var(--status-success-text)",
+                              background: src.enabled ? "var(--accent)" : "var(--chip-bg)",
                             }}
                           >
-                            <KeyRound className="h-2.5 w-2.5" />
-                            Minisign
-                          </span>
-                        )}
+                            <span
+                              className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
+                                src.enabled ? "translate-x-[18px]" : "translate-x-[3px]"
+                              }`}
+                            />
+                          </button>
+                          {!src.official && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={savingSources}
+                                onClick={() => handleEditSource(src)}
+                                title={t("edit")}
+                                className="hover-menu rounded-lg p-1.5"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingSources}
+                                onClick={() =>
+                                  setConfirmDeleteSourceId(isConfirmingDel ? null : src.id)
+                                }
+                                title={t("delete")}
+                                className="hover-menu rounded-lg p-1.5"
+                                style={{ color: "var(--danger-text)" }}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
-                      <div
-                        className="truncate font-mono text-[11px]"
-                        style={{ color: "var(--text-secondary)" }}
-                        title={src.url}
-                      >
-                        {src.url}
-                      </div>
-                    </div>
 
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={src.enabled}
-                        disabled={savingSources}
-                        onClick={() => void handleToggleSourceEnabled(src)}
-                        className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition disabled:opacity-50"
-                        style={{
-                          background: src.enabled ? "var(--accent)" : "var(--chip-bg)",
-                        }}
-                      >
-                        <span
-                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
-                            src.enabled ? "translate-x-[18px]" : "translate-x-[3px]"
-                          }`}
-                        />
-                      </button>
-                      {!src.official && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={savingSources}
-                            onClick={() => handleEditSource(src)}
-                            title={t("edit")}
-                            className="hover-menu rounded-lg p-1.5"
-                            style={{ color: "var(--text-secondary)" }}
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={savingSources}
-                            onClick={() => void handleDeleteSource(src)}
-                            title={t("delete")}
-                            className="hover-menu rounded-lg p-1.5"
-                            style={{ color: "var(--danger-text)" }}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </>
+                      {isConfirmingDel && !src.official && (
+                        <div
+                          data-testid={`miniapp-store-source-delete-confirm-${src.id}`}
+                          className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[11px]"
+                          style={{
+                            background: "var(--danger-bg)",
+                            color: "var(--danger-text)",
+                          }}
+                        >
+                          <span className="font-medium">{deleteSourceConfirmPrompt}</span>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={savingSources}
+                              onClick={() => setConfirmDeleteSourceId(null)}
+                              className="rounded-md px-2 py-0.5 text-[11px] font-medium disabled:opacity-50"
+                              style={{
+                                background: "var(--bg-surface)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              {t("cancel")}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingSources}
+                              onClick={() => {
+                                setConfirmDeleteSourceId(null);
+                                void handleDeleteSource(src);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-semibold text-white transition hover:bg-rose-500 disabled:opacity-50"
+                            >
+                              {savingSources && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
+                              <span>{t("delete")}</span>
+                            </button>
+                          </div>
+                        </div>
                       )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
 
               {/* Add / Edit Custom Source Form */}

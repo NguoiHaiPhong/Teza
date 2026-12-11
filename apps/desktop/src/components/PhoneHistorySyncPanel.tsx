@@ -11,6 +11,7 @@ import {
   Shield,
   Smartphone,
   Square,
+  X,
   Zap,
 } from "lucide-react";
 import { bridge } from "../bridge";
@@ -278,6 +279,16 @@ export default function PhoneHistorySyncPanel({
     }
   };
 
+  const handleRemoveCustomDir = (path: string) => {
+    setDetectedDirs((prev) => prev.filter((d) => !(d.kind === "custom" && d.path === path)));
+    setSelectedPaths((prev) => {
+      if (!prev.has(path)) return prev;
+      const next = new Set(prev);
+      next.delete(path);
+      return next;
+    });
+  };
+
   const handleRunRelink = async () => {
     if (relinking || relinkInvokeInFlightRef.current) return;
     const dirs = Array.from(selectedPaths);
@@ -410,12 +421,13 @@ export default function PhoneHistorySyncPanel({
             <select
               id="teza-phone-sync-scope"
               value={syncScope}
-              disabled={isSyncActive || isSyncStarting}
+              disabled={isSyncActive || isSyncStarting || hasResumeCheckpoint}
+              title={hasResumeCheckpoint ? t("phoneSyncScopeLockedResumeNote") : undefined}
               onChange={(e) => {
                 const v = e.target.value;
                 setSyncScope(v === "recent10" || v === "recent100" ? v : "all");
               }}
-              className="rounded-lg px-2.5 py-1 text-xs font-medium outline-none disabled:opacity-50"
+              className="rounded-lg px-2.5 py-1 text-xs font-medium outline-none disabled:cursor-not-allowed disabled:opacity-50"
               style={{
                 background: "var(--bg-sidebar)",
                 border: "1px solid var(--border-subtle)",
@@ -521,13 +533,18 @@ export default function PhoneHistorySyncPanel({
               className="mt-0.5 h-3.5 w-3.5 shrink-0"
               style={{ color: "var(--accent)" }}
             />
-            <span>
-              {t("phoneSyncResumeNotice", {
-                done: resumeDone,
-                total: resumeTotal,
-                remaining: resumeRemaining,
-              })}
-            </span>
+            <div className="space-y-0.5">
+              <div>
+                {t("phoneSyncResumeNotice", {
+                  done: resumeDone,
+                  total: resumeTotal,
+                  remaining: resumeRemaining,
+                })}
+              </div>
+              <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                {t("phoneSyncScopeLockedResumeNote")}
+              </div>
+            </div>
           </div>
         )}
 
@@ -539,7 +556,10 @@ export default function PhoneHistorySyncPanel({
               color: "var(--text-secondary)",
             }}
           >
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <AlertTriangle
+              className="h-3.5 w-3.5 shrink-0"
+              style={{ color: "var(--status-warn-text)" }}
+            />
             <span>{t("phoneSyncOfflineNote")}</span>
           </div>
         )}
@@ -573,7 +593,7 @@ export default function PhoneHistorySyncPanel({
             className="flex items-start gap-2.5 rounded-xl px-3 py-2.5 text-xs"
             style={{
               background: "rgba(245, 158, 11, 0.12)",
-              color: "#fbbf24",
+              color: "var(--status-warn-text)",
             }}
           >
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -772,12 +792,12 @@ export default function PhoneHistorySyncPanel({
             {detectedDirs.map((dir) => {
               const checked = selectedPaths.has(dir.path);
               return (
-                <label
+                <div
                   key={dir.path}
-                  className="flex cursor-pointer items-center justify-between gap-3 px-3 py-2 text-xs transition hover:opacity-90"
+                  className="flex items-center justify-between gap-2 px-3 py-2 text-xs transition hover:opacity-90"
                   style={{ borderColor: "var(--border-subtle)" }}
                 >
-                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5">
                     <input
                       type="checkbox"
                       checked={checked}
@@ -812,8 +832,21 @@ export default function PhoneHistorySyncPanel({
                         {dir.path}
                       </div>
                     </div>
-                  </div>
-                </label>
+                  </label>
+                  {dir.kind === "custom" && (
+                    <button
+                      type="button"
+                      disabled={relinking}
+                      onClick={() => handleRemoveCustomDir(dir.path)}
+                      title={t("localMediaRelinkRemoveCustomDirTitle")}
+                      aria-label={t("localMediaRelinkRemoveCustomDirTitle")}
+                      className="hover-menu shrink-0 rounded-md p-1 transition disabled:opacity-45"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
               );
             })}
           </div>
